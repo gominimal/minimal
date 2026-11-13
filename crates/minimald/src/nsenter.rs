@@ -859,6 +859,13 @@ pub fn shim_main(args: ShimArgs) -> Result<i32, NsenterError> {
             // instructions wide, and what escapes through it is bounded by the
             // session: the sandbox's PID namespace dies with its shell, taking
             // anything left in it.
+            //
+            // Armed here, before the credentials drop below, and again by
+            // `sandbox::assume_box_credentials` after it: under a root daemon
+            // the switch to the box kernel ids clears the signal (the kernel
+            // resets it on any change of effective or filesystem ids), so the
+            // re-arm is what holds once the process runs as the box. This one
+            // still covers the setup before the drop.
             if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
                 return Err(std::io::Error::last_os_error());
             }

@@ -148,8 +148,9 @@ impl<C: Channel> Sandbox<C> {
     }
 
     /// The host-side twin of the report file a leaf-bearing box's pre-exec
-    /// closure writes into its `/run` — the same file, through the sandbox's
-    /// read-write `/run` bind, named by the leaf ([`classifier::closure_report_name`]).
+    /// closure writes into its daemon run directory (`/run/.minimal`, see
+    /// [`DAEMON_RUN_DIR_NAME`]) — the same file, through that directory's
+    /// bind, named by the leaf ([`classifier::closure_report_name`]).
     ///
     /// For the daemon to read after the spawn: which cover the box took over
     /// its classifier tree (the design's read-only cgroup2 mount of the
@@ -168,7 +169,7 @@ impl<C: Channel> Sandbox<C> {
             .and_then(std::ffi::OsStr::to_str)
             .map(classifier::closure_report_name)
             .unwrap_or_else(|| classifier::closure_report_name("unnamed-leaf"));
-        self.base_dir.join("run").join(name)
+        daemon_run_dir(&self.base_dir).join(name)
     }
 
     /// Holds the program of every command `container` spawns at a start gate:
@@ -183,7 +184,8 @@ impl<C: Channel> Sandbox<C> {
     /// whose startup files are the user's own and must not run before those
     /// hooks have.
     ///
-    /// The gate is a FIFO in the box's `/run`, which the daemon creates and
+    /// The gate is a FIFO in the box's daemon run directory (`/run/.minimal`,
+    /// see [`DAEMON_RUN_DIR_NAME`]), which the daemon creates and
     /// holds open for writing; the box opens it for reading and waits for
     /// end-of-file, which the kernel delivers when the last writer closes.
     /// Each call makes a FIFO of its own, so two gates on one sandbox never
@@ -200,7 +202,7 @@ impl<C: Channel> Sandbox<C> {
             "{START_GATE_NAME}-{}",
             NEXT_GATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
-        let path = self.base_dir.join("run").join(&name);
+        let path = daemon_run_dir(&self.base_dir).join(&name);
         // A FIFO left at this name by an earlier daemon process has no
         // writer; replace it rather than share it.
         match fs::remove_file(&path) {
@@ -225,8 +227,15 @@ impl<C: Channel> Sandbox<C> {
         }
         // `O_RDWR` on a FIFO opens without waiting for a reader (Linux
         // `fifo(7)`), and makes this the writer whose close releases the box.
+        // `O_NOFOLLOW` and `O_NOCTTY`: the open is the one just made, never
+        // a symlink or a terminal something else put at the name.
         // SAFETY: `open(2)` with a NUL-terminated path.
-        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NOCTTY,
+            )
+        };
         if fd < 0 {
             return Err(Error::IO(
                 "opening the start gate",
@@ -234,7 +243,7 @@ impl<C: Channel> Sandbox<C> {
                 std::io::Error::last_os_error(),
             ));
         }
-        container.start_gate = Some(Path::new("/run").join(&name));
+        container.start_gate = Some(daemon_run_dir_in_box().join(&name));
         Ok(StartGate {
             // SAFETY: `fd` is a fresh descriptor nothing else owns.
             _writer: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
@@ -427,10 +436,10 @@ impl<C: Channel> Sandbox<C> {
             .map_err(|e| Error::IO("creating env socket", sock_path, e))?;
         // Under a root daemon the box runs as the box kernel ids, and `/run`
         // is the one bind it uses that is not idmapped (the launch closure
-        // writes there as the namespace's root, which no idmap maps). The
-        // directory and the socket are given to the box kernel ids, so the box
-        // can still reach the socket and owns the directory as it did when it
-        // ran as the daemon's own uid.
+        // writes below it, in `/run/.minimal`, as the namespace's root, which
+        // no idmap maps). The directory and the socket are given to the box
+        // kernel ids, so the box can still reach the socket and owns the
+        // directory as it did when it ran as the daemon's own uid.
         #[cfg(target_os = "linux")]
         if nix::unistd::geteuid().is_root() {
             for owned in [run_dir.clone(), run_dir.join("minenv_sock")] {
@@ -442,6 +451,41 @@ impl<C: Channel> Sandbox<C> {
                 .map_err(|e| Error::IO("giving /run to the box kernel ids", owned.clone(), e))?;
             }
         }
+        // The daemon run directory (`DAEMON_RUN_DIR_NAME`): where the closure
+        // report and the start gates live, out of the box's reach under a root
+        // daemon. Made here, after the chown above, so it stays the daemon's:
+        // nothing gives it to the box's ids on either path. Under an
+        // unprivileged daemon the box's kernel uid is the daemon's own, which
+        // owns this directory as it owns the rest of `/run`.
+        let daemon_run = daemon_run_dir(&base_dir);
+        use std::os::unix::fs::DirBuilderExt as _;
+        match fs::DirBuilder::new().mode(0o700).create(&daemon_run) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Only a real directory (not a symlink) the daemon owns is
+                // reused; anything else at the name is refused, not followed.
+                let meta = fs::symlink_metadata(&daemon_run)
+                    .map_err(|e| Error::IO("inspecting /run/.minimal", daemon_run.clone(), e))?;
+                #[cfg(target_os = "linux")]
+                let owned =
+                    std::os::unix::fs::MetadataExt::uid(&meta) == nix::unistd::geteuid().as_raw();
+                #[cfg(not(target_os = "linux"))]
+                let owned = true;
+                if !meta.file_type().is_dir() || !owned {
+                    return Err(Error::IO(
+                        "reusing /run/.minimal",
+                        daemon_run,
+                        std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            "the entry is not a directory the daemon owns",
+                        ),
+                    ));
+                }
+            }
+            Err(e) => return Err(Error::IO("mkdir /run/.minimal", daemon_run, e)),
+        }
+        fs::set_permissions(&daemon_run, Permissions::from_mode(0o700))
+            .map_err(|e| Error::IO("set perms /run/.minimal", daemon_run.clone(), e))?;
 
         let stdout = fs::File::create(base_dir.join("stdout"))
             .map_err(|e| Error::IO("creating stdout", base_dir.join("stdout"), e))?;
@@ -505,7 +549,7 @@ pub struct Container {
     /// the host's (or VM's) namespace leaves its `lo` alone.
     fresh_netns: bool,
     /// The start gate a command from this container waits at before it execs
-    /// its program, as the box spells it (`/run/<START_GATE_NAME>-<n>`). Set by
+    /// its program, as the box spells it (`/run/.minimal/<START_GATE_NAME>-<n>`). Set by
     /// [`Sandbox::hold_start`]; `None` runs the program at once.
     start_gate: Option<PathBuf>,
     /// Whether a command from this container calls `setsid(2)` in its
@@ -514,9 +558,42 @@ pub struct Container {
     new_session: bool,
 }
 
-/// The prefix of a start gate's FIFO name in the box's `/run`; each gate adds
-/// its own number. See [`Sandbox::hold_start`].
+/// The prefix of a start gate's FIFO name in the box's daemon run directory
+/// ([`DAEMON_RUN_DIR_NAME`]); each gate adds its own number. See
+/// [`Sandbox::hold_start`].
 pub const START_GATE_NAME: &str = "minimal-start-gate";
+
+/// The directory below the box's `/run` that holds the two files the daemon's
+/// side of a launch writes and reads: the closure report
+/// ([`Sandbox::closure_report_path`]) and the start gates
+/// ([`Sandbox::hold_start`]).
+///
+/// Under a root daemon the box owns `/run` itself (see `Sandbox::new`), so an
+/// entry there is one the box can rename, remove or replace between two
+/// launches of the same sandbox, and the root-side writers and readers would
+/// follow whatever it left. This directory is the daemon's: mode 0700, never
+/// given to the box's ids, and bound into the box as a mountpoint of its own,
+/// which the box can neither rename nor unlink, and as a uid other than its
+/// owner cannot traverse. Under an unprivileged daemon the box's kernel uid
+/// is the daemon's own, so the box can reach it as it reaches the rest of
+/// `/run`, which is the trust that path has always had.
+///
+/// Spelled host-side by [`daemon_run_dir`] and in the box by
+/// `daemon_run_dir_in_box`.
+pub const DAEMON_RUN_DIR_NAME: &str = ".minimal";
+
+/// The host side of the daemon run directory ([`DAEMON_RUN_DIR_NAME`]) of the
+/// sandbox whose base directory is `base_dir`.
+#[must_use]
+pub fn daemon_run_dir(base_dir: &Path) -> PathBuf {
+    base_dir.join("run").join(DAEMON_RUN_DIR_NAME)
+}
+
+/// The daemon run directory ([`DAEMON_RUN_DIR_NAME`]) as the box spells it.
+#[cfg(target_os = "linux")]
+fn daemon_run_dir_in_box() -> PathBuf {
+    Path::new("/run").join(DAEMON_RUN_DIR_NAME)
+}
 
 /// The daemon's half of a box's start gate: the one writer of the FIFO the
 /// box's first process waits on, just before it execs its program. The
@@ -1339,8 +1416,9 @@ fn install_box_credentials(
             .join(leaf.relative_dir())
             .join("cgroup.procs")
     });
-    // The closure's report file, in the sandbox's read-write `/run`, named by
-    // the leaf so two sessions never share one: the closure knows the leaf
+    // The closure's report file, in the box's daemon run directory
+    // (`/run/.minimal`, see `DAEMON_RUN_DIR_NAME`), named by the leaf so two
+    // sessions never share one: the closure knows the leaf
     // only as the `cgroup.procs` it joins, so the name is derived from that
     // path here, and the daemon derives the same name from the leaf
     // directory it created — see [`Sandbox::closure_report_path`], the
@@ -1350,7 +1428,7 @@ fn install_box_credentials(
             .parent()
             .and_then(Path::file_name)
             .and_then(std::ffi::OsStr::to_str)
-            .map(|box_id| Path::new("/run").join(classifier::closure_report_name(box_id)))
+            .map(|box_id| daemon_run_dir_in_box().join(classifier::closure_report_name(box_id)))
     });
     // SAFETY: `command_from_closure` is unsafe because the closure runs in a
     // forked child.  `socket_family_filter` is `&'static`: it is one of the
@@ -1384,8 +1462,9 @@ fn install_box_credentials(
     Ok(())
 }
 
-/// Writes the one line the box's pre-exec closure reports into the sandbox's
-/// read-write `/run` — the one directory the box and the daemon share — so
+/// Writes the one line the box's pre-exec closure reports into the box's
+/// daemon run directory (`/run/.minimal`, see [`DAEMON_RUN_DIR_NAME`]) — the
+/// one directory the closure and the daemon share, and the box does not — so
 /// the daemon can say, after the spawn, what nothing else can carry: which
 /// cover the box took over its classifier tree, or the errno that killed the
 /// closure before the program ran (the `127` the spawn then reports, whose
@@ -1401,7 +1480,13 @@ fn install_box_credentials(
 /// an empty line and take the file away before the real one landed. A temp
 /// file beside the report, renamed over it, leaves no such window —
 /// `rename(2)` is atomic, and the temp sits in the same directory, the one
-/// read-write `/run` both sides share.
+/// both sides share.
+///
+/// Under a root daemon the closure can write here only while it is still the
+/// namespace's root: once `assume_box_credentials` has switched it to the box
+/// kernel ids, the directory is closed to it, so a failure after the switch
+/// (the socket-family filter, the exec) reaches the box's stderr and the 127
+/// but not this report.
 ///
 /// Best-effort by design: a box that cannot say what it did still runs, and
 /// the daemon says so when the report never appears.
@@ -1417,8 +1502,16 @@ fn write_closure_report(report: Option<&Path>, line: &str) {
 /// still replaces everything, which is the line worth reading then.
 #[cfg(target_os = "linux")]
 fn append_closure_report(report: Option<&Path>, line: &str) {
+    use std::os::unix::fs::OpenOptionsExt as _;
     let Some(path) = report else { return };
-    let mut content = std::fs::read_to_string(path).unwrap_or_default();
+    // `O_NOFOLLOW`: what is read back is the report itself, never a file a
+    // symlink at its name points to.
+    let mut content = String::new();
+    let _read = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .and_then(|mut file| file.read_to_string(&mut content));
     content.push_str(line);
     content.push('\n');
     replace_closure_report(report, &content);
@@ -1434,7 +1527,31 @@ fn replace_closure_report(report: Option<&Path>, content: &str) {
         .and_then(std::ffi::OsStr::to_str)
         .unwrap_or("closure-report");
     let temp = report.with_file_name(format!("{name}.tmp{}", std::process::id()));
-    let written = std::fs::write(&temp, content).and_then(|()| std::fs::rename(&temp, report));
+    // The temp is always a new file: `create_new` (`O_EXCL`) and `O_NOFOLLOW`
+    // refuse anything already at its name, symlink or not, so the write lands
+    // in a file this closure made. A temp an earlier launch left behind (one
+    // killed between the write and the rename: the pid is the box's own, and
+    // repeats) is removed and the create tried once more.
+    let create = || {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temp)
+    };
+    let file = create().or_else(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            std::fs::remove_file(&temp)?;
+            create()
+        } else {
+            Err(e)
+        }
+    });
+    let written = file
+        .and_then(|mut file| file.write_all(content.as_bytes()))
+        .and_then(|()| std::fs::rename(&temp, report));
     // A rename that failed leaves the line nowhere — the state the daemon's
     // watch already names — so the temp never lingers either.
     if written.is_err() {
@@ -1726,9 +1843,9 @@ fn exec_box_program(
         );
     }
     // Opened before the credentials drop, while the box still holds its
-    // user namespace's root: the FIFO sits in the daemon-owned `/run`, which
-    // the box uid cannot open. Waited on only after the seal is in, the last
-    // step before the exec.
+    // user namespace's root: the FIFO sits in the daemon run directory
+    // (`/run/.minimal`), which under a root daemon the box uid cannot open.
+    // Waited on only after the seal is in, the last step before the exec.
     let start_gate = start_gate.and_then(open_start_gate);
     // SAFETY: `assume_box_credentials` is async-signal-safe; this is the
     // pre-exec moment it is for, with the namespace built and CAP_SETPCAP in
@@ -1762,7 +1879,19 @@ fn exec_box_program(
 /// drops each capability no box may hold
 /// ([`config::BOX_FORBIDDEN_CAPABILITIES`]) from the bounding set, switches to
 /// the box uid and gid ([`config::BOX_UID`], [`config::BOX_GID`]) with no
-/// supplementary groups, and clears the remaining capability sets.
+/// supplementary groups, clears the remaining capability sets, and arms the
+/// parent-death signal (`PR_SET_PDEATHSIG`, `SIGKILL`) again.
+///
+/// The re-arm is there because a credential change clears that signal: the
+/// kernel's `commit_creds` resets a task's parent-death signal whenever its
+/// effective or filesystem uid or gid changes. Both callers arm it before this
+/// runs (hakoniwa in the box's program process, `nsenter` in the injected
+/// process), and under an unprivileged daemon the ids never change, so it
+/// survives; under a root daemon the switch to the box kernel ids is a real
+/// change and clears it, which would let the process outlive the parent meant
+/// to end it. Arming it costs no privilege. Between the switch and the re-arm
+/// the signal is unset for a few instructions; a parent that dies in that
+/// window leaves the process to the box's PID namespace, which ends with it.
 ///
 /// The bounding set is the one capability set an exec does not clear, so a
 /// capability dropped from it can never be granted back — not by the process
@@ -1797,7 +1926,9 @@ fn exec_box_program(
 /// Only async-signal-safe syscalls (`prctl`, `getuid`, `setgroups`, `setgid`,
 /// `setuid`, `capset`) are used, so this is safe to call from a pre-exec
 /// closure; it is `unsafe` because it takes over the calling process's
-/// credentials.
+/// credentials. The parent-death signal it leaves armed is `SIGKILL`, whatever
+/// the caller had set: a credential change clears the signal, so it is armed
+/// again at the end rather than left to the caller.
 #[cfg(target_os = "linux")]
 pub unsafe fn assume_box_credentials() -> std::io::Result<()> {
     // no_new_privs, first: nothing that follows, and no file the box execs
@@ -1858,6 +1989,23 @@ pub unsafe fn assume_box_credentials() -> std::io::Result<()> {
     // capabilities, but doing it here makes that hold by construction instead
     // of resting on the uid and the no_new_privs bit staying as they are.
     clear_capability_sets()?;
+
+    // The parent-death signal, armed again after the switch: `commit_creds`
+    // clears it when the effective or filesystem ids change, which the switch
+    // above does under a root daemon. No privilege is needed to set it.
+    // SAFETY: prctl with valid arguments; async-signal-safe.
+    if unsafe {
+        libc::prctl(
+            libc::PR_SET_PDEATHSIG,
+            libc::c_ulong::from(libc::SIGKILL.unsigned_abs()),
+            0,
+            0,
+            0,
+        )
+    } == -1
+    {
+        return Err(std::io::Error::last_os_error());
+    }
 
     Ok(())
 }
@@ -1940,7 +2088,7 @@ fn open_start_gate(path: &Path) -> Option<std::os::fd::OwnedFd> {
     let fd = unsafe {
         libc::open(
             path.as_ptr(),
-            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NOCTTY,
         )
     };
     if fd < 0 {
@@ -2532,9 +2680,22 @@ impl<C: Channel> Sandbox<C> {
             &mut container,
         )?;
         // `/run` stays a plain bind: the launch closure writes its report
-        // there as the namespace's root, which no idmap maps. `Sandbox::new`
+        // below it as the namespace's root, which no idmap maps. `Sandbox::new`
         // gives the directory and its socket to the box kernel ids instead.
         Self::bind_mount(&self.base_dir.join("run"), "/run", rec, &mut container)?;
+        // The daemon run directory (`DAEMON_RUN_DIR_NAME`: the closure report
+        // and the start gates) gets a plain bind of its own on top, never
+        // idmapped and never given to the box's ids. A mountpoint is one entry
+        // the box cannot rename or unlink, even in the `/run` it owns under a
+        // root daemon, and the directory's 0700 keeps the box uid from
+        // traversing it there. hakoniwa mounts in order of target path, so
+        // this lands after `/run` (a prefix sorts first) and on top of it.
+        Self::bind_mount(
+            &daemon_run_dir(&self.base_dir),
+            &daemon_run_dir_in_box().to_string_lossy(),
+            rec,
+            &mut container,
+        )?;
 
         // MINIMAL_INTERNAL_CS_BUILD: undocumented bundle of behaviors
         // needed for running minimal as a library inside a GCP
@@ -7898,15 +8059,13 @@ int main(int argc, char **argv) {
         let held = launch_box_probe("cg-probe", Some(leaf.clone()), &probe_args, false).await;
         // The channel the daemon reads, proved end to end: the box's
         // pre-exec closure leaves its one-line report in the sandbox's
-        // `/run`, spelled there from the join path and here from the leaf
+        // `/run/.minimal`, spelled there from the join path and here from the leaf
         // directory, so the daemon can say after the spawn which cover the
         // box took — or why it never reached its program. The closure has
         // written it before the probe it execs runs at all, so it is there
         // while the box is held.
-        let report_path = held
-            .base
-            .join("run")
-            .join(classifier::closure_report_name("cg-probe"));
+        let report_path =
+            daemon_run_dir(&held.base).join(classifier::closure_report_name("cg-probe"));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let closure_report = loop {
             match std::fs::read_to_string(&report_path) {
@@ -8287,10 +8446,7 @@ int main(int argc, char **argv) {
         // is still held: the channel the daemon reads after every launch, on
         // the real tree too — the cover the box took is not something the
         // daemon has to guess from the absence of a 127.
-        let report_path = held
-            .base
-            .join("run")
-            .join(classifier::closure_report_name(&box_id));
+        let report_path = daemon_run_dir(&held.base).join(classifier::closure_report_name(&box_id));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let closure_report = loop {
             match std::fs::read_to_string(&report_path) {

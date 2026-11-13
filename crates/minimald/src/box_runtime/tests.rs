@@ -2896,6 +2896,48 @@ async fn every_line_of_a_multi_line_closure_report_is_read() {
     );
 }
 
+/// The watch reads only the regular file the closure writes: a symlink at the
+/// report's name is not followed and a FIFO there is not waited on. Either
+/// ends the watch at once, with a warning, and leaves the entry and anything
+/// it names as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_closure_report_watch_reads_only_a_regular_file() {
+    let dir = tempfile::tempdir().expect("a temp dir for the closure reports");
+
+    let target = dir.path().join("a-file-the-report-name-points-at");
+    std::fs::write(&target, "failed exec /bin/sh errno 2\n").expect("the symlink's target");
+    let linked = dir.path().join("a-symlinked-report");
+    std::os::unix::fs::symlink(&target, &linked).expect("a symlink at the report's name");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        super::report_box_closure(
+            linked.clone(),
+            "a session".to_string(),
+            Duration::from_secs(10),
+        ),
+    )
+    .await
+    .expect("a symlink at the report's name ends the watch at once");
+    assert!(
+        target.exists() && std::fs::symlink_metadata(&linked).is_ok(),
+        "the watch neither follows the symlink nor removes what it names"
+    );
+
+    let fifo = dir.path().join("a-fifo-report");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600))
+        .expect("a FIFO at the report's name");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        super::report_box_closure(
+            fifo.clone(),
+            "a session".to_string(),
+            Duration::from_secs(10),
+        ),
+    )
+    .await
+    .expect("a FIFO at the report's name ends the watch at once, without waiting for a writer");
+}
+
 /// A [`SandboxLauncher`] for the launch-path test: the fakerepo context the
 /// channel tests use, a switch client pointed at a binary that is not there,
 /// and no composition — everything a launch needs to reach its own

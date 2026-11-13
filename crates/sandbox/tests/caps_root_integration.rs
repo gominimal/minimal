@@ -29,6 +29,14 @@
 //!   with the file landing on disk as the daemon's own uid and gid: root under
 //!   a root daemon, through the idmap.
 //!
+//! * `boxes_keep_their_parent_death_signal_and_not_the_daemon_run_dir` — the
+//!   same open box, read for what the credentials drop leaves. The kernel
+//!   clears a process's parent-death signal when its ids change, which the drop
+//!   to the box kernel ids does under a root daemon, so the box must report
+//!   `SIGKILL` still armed. Under a root daemon the box must not list
+//!   `/run/.minimal`, the daemon's own directory for the closure report and
+//!   the start gates (`EACCES`), and must still connect to `/run/minenv_sock`.
+//!
 //! These proofs launch a real box, which needs the unprivileged user namespace
 //! every sandbox starts by unsharing. A host that would deny it (stock Ubuntu
 //! 24.04 restricts it for unconfined processes) cannot run them at all, so they
@@ -156,6 +164,7 @@ fn announce_to_the_runner(proof: &str) {
 /// value` line per fact, parsed by the caller.
 const CAP_PROBE_C: &str = r#"
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -163,7 +172,9 @@ const CAP_PROBE_C: &str = r#"
 #include <sched.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -230,6 +241,35 @@ static int open_for_write_errno(const char *path) {
     return 0;
 }
 
+/* The parent-death signal this process holds, or -errno when the query
+   fails. */
+static int pdeathsig(void) {
+    int sig = 0;
+    if (prctl(PR_GET_PDEATHSIG, &sig, 0, 0, 0) == -1) return -errno;
+    return sig;
+}
+
+/* The errno of listing the directory at `path`, or 0. */
+static int opendir_errno(const char *path) {
+    DIR *dir = opendir(path);
+    if (!dir) return errno;
+    closedir(dir);
+    return 0;
+}
+
+/* The errno of connecting to the unix socket at `path`, or 0. */
+static int unix_connect_errno(const char *path) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return errno;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, path, sizeof addr.sun_path - 1);
+    int err = connect(fd, (struct sockaddr *)&addr, sizeof addr) == 0 ? 0 : errno;
+    close(fd);
+    return err;
+}
+
 /* The errno of writing a file in the box's own /state bind, or 0. */
 static int owned_write_errno(void) {
     int fd = open("/state/cache/box-owned-write", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -283,6 +323,12 @@ int main(void) {
     printf("pid_max_open_errno: %d\n", open_for_write_errno("/proc/sys/kernel/pid_max"));
     printf("sysrq_trigger_open_errno: %d\n", open_for_write_errno("/proc/sysrq-trigger"));
     printf("owned_write_errno: %d\n", owned_write_errno());
+
+    /* The parent-death signal after the credentials drop, the daemon's own
+       directory below /run, and the environment socket beside it. */
+    printf("pdeathsig: %d\n", pdeathsig());
+    printf("daemon_run_dir_opendir_errno: %d\n", opendir_errno("/run/.minimal"));
+    printf("minenv_sock_connect_errno: %d\n", unix_connect_errno("/run/minenv_sock"));
 
     /* Whether a nested sandbox can mount its own procfs: what hakoniwa
        does inside a box. The child unshares a user, mount and pid namespace,
@@ -734,6 +780,72 @@ async fn boxes_run_as_a_nonzero_kernel_uid() {
              daemon's own id ({key}), as root under a root daemon through the idmap"
         );
     }
+}
+
+/// The credentials drop leaves the box's parent-death signal armed, and the
+/// daemon run directory out of its reach.
+///
+/// hakoniwa arms `PR_SET_PDEATHSIG(SIGKILL)` in the box's program process
+/// before the launch closure runs, and the kernel clears it when the process's
+/// effective or filesystem ids change: under a root daemon the drop to the box
+/// kernel ids is such a change, so `assume_box_credentials` arms it again, and
+/// the probe the box execs must still hold `SIGKILL` (exec keeps it, as the
+/// probe is neither setuid nor file-capable). Under an unprivileged daemon the
+/// ids never change and the same holds.
+///
+/// Under a root daemon `/run/.minimal` is a 0700 directory the daemon owns, so
+/// the box uid cannot list it, while the environment socket beside it, which
+/// `Sandbox::new` gives to the box kernel ids, still connects. Under an
+/// unprivileged daemon the box's kernel uid is the daemon's own, which owns
+/// the directory, so the listing succeeds; that is the trust the native path
+/// has always had, and the proof says so rather than skip it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boxes_keep_their_parent_death_signal_and_not_the_daemon_run_dir() {
+    if let Some(reason) = sandbox::user_namespaces_restriction() {
+        eprintln!(
+            "skipping boxes_keep_their_parent_death_signal_and_not_the_daemon_run_dir: \
+             this host denies the unprivileged user namespace every sandbox starts \
+             by unsharing: {reason}"
+        );
+        return;
+    }
+    announce_to_the_runner("boxes_keep_their_parent_death_signal_and_not_the_daemon_run_dir");
+    // The probe spells the directory itself, in C.
+    assert_eq!(
+        sandbox::DAEMON_RUN_DIR_NAME,
+        ".minimal",
+        "the probe opens /run/.minimal: keep its spelling and the constant together"
+    );
+
+    let what = "an open box";
+    let report = box_report(NetPlan::host()).await;
+    assert_eq!(
+        reported(&report, "pdeathsig", what),
+        libc::SIGKILL.to_string(),
+        "{what}: the box's program must still hold SIGKILL as its parent-death \
+         signal after the credentials drop, which clears it when the ids change"
+    );
+
+    let listed = reported_errno(&report, "daemon_run_dir_opendir_errno", what);
+    if nix::unistd::geteuid().is_root() {
+        assert_eq!(
+            listed,
+            libc::EACCES,
+            "{what}: under a root daemon the box must not list /run/.minimal, the \
+             daemon's own directory for the closure report and the start gates"
+        );
+    } else {
+        assert_eq!(
+            listed, 0,
+            "{what}: under an unprivileged daemon the box's kernel uid owns \
+             /run/.minimal, as it owns the rest of /run"
+        );
+    }
+    assert_eq!(
+        reported_errno(&report, "minenv_sock_connect_errno", what),
+        0,
+        "{what}: the box must still connect to /run/minenv_sock"
+    );
 }
 
 /// What every box's report must show: the unprivileged box uid and gid, the

@@ -987,8 +987,9 @@ pub(super) fn launch_mountinfo(knob: Option<String>) -> Option<String> {
 }
 
 /// Reads the one line the box's pre-exec closure reported into the
-/// sandbox's `/run`, and says what it means: which cover the box took over
-/// the classifier tree the launch bound for its join, or the errno that
+/// sandbox's `/run/.minimal` (`sandbox::DAEMON_RUN_DIR_NAME`), and says what
+/// it means: which cover the box took over the classifier tree the launch
+/// bound for its join, or the errno that
 /// killed the closure before the program ran — the `127` the spawn then
 /// reports, whose stderr is the session's own terminal and reaches no
 /// daemon log without this file.
@@ -1003,7 +1004,7 @@ pub(super) fn launch_mountinfo(knob: Option<String>) -> Option<String> {
 /// until the deadline even after a line was read. A report that never
 /// appears is itself a finding — a box that could not say what it did still
 /// ran — and it is warned, not debugged: a leaf-bearing box whose closure
-/// could not write `/run` is exactly the state this channel exists to
+/// could not write its report is exactly the state this channel exists to
 /// catch. Runs off the launch's critical path (`crate::traced::spawn`ed), so
 /// a session is never held up by what its box did in its first
 /// milliseconds.
@@ -1022,7 +1023,7 @@ pub(super) async fn report_box_closure(
     // as a repeat — and a line already said is not said twice.
     let mut seen: Vec<String> = Vec::new();
     loop {
-        match tokio::fs::read_to_string(&report).await {
+        match read_closure_report(&report).await {
             Ok(content) => {
                 for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
                     if seen.iter().any(|s| s == line) {
@@ -1071,6 +1072,35 @@ pub(super) async fn report_box_closure(
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
+}
+
+/// The most of a closure report the watch reads: the closure writes a line or
+/// three, each well under a kilobyte.
+const CLOSURE_REPORT_MAX_BYTES: u64 = 64 * 1024;
+
+/// Reads the closure report at `report`, refusing anything but the regular
+/// file the closure writes: the open does not follow a symlink at the name
+/// (`O_NOFOLLOW`), does not wait for a writer when the name is a FIFO
+/// (`O_NONBLOCK`, which a regular file's reads ignore), and what it opened
+/// must be a regular file. At most [`CLOSURE_REPORT_MAX_BYTES`] are read.
+async fn read_closure_report(report: &std::path::Path) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt as _;
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(report)
+        .await?;
+    if !file.metadata().await?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the closure report is not a regular file",
+        ));
+    }
+    let mut content = String::new();
+    file.take(CLOSURE_REPORT_MAX_BYTES)
+        .read_to_string(&mut content)
+        .await?;
+    Ok(content)
 }
 
 /// How long a launch watches its box's closure report: the closure writes
