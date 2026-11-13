@@ -425,6 +425,23 @@ impl<C: Channel> Sandbox<C> {
         let sock_path = run_dir.join("minenv_sock");
         let listener = listener::Listener::new(&sock_path, &rootfs, channel)
             .map_err(|e| Error::IO("creating env socket", sock_path, e))?;
+        // Under a root daemon the box runs as the box kernel ids, and `/run`
+        // is the one bind it uses that is not idmapped (the launch closure
+        // writes there as the namespace's root, which no idmap maps). The
+        // directory and the socket are given to the box kernel ids, so the box
+        // can still reach the socket and owns the directory as it did when it
+        // ran as the daemon's own uid.
+        #[cfg(target_os = "linux")]
+        if nix::unistd::geteuid().is_root() {
+            for owned in [run_dir.clone(), run_dir.join("minenv_sock")] {
+                std::os::unix::fs::chown(
+                    &owned,
+                    Some(config::BOX_KERNEL_UID),
+                    Some(config::BOX_KERNEL_GID),
+                )
+                .map_err(|e| Error::IO("giving /run to the box kernel ids", owned.clone(), e))?;
+            }
+        }
 
         let stdout = fs::File::create(base_dir.join("stdout"))
             .map_err(|e| Error::IO("creating stdout", base_dir.join("stdout"), e))?;
@@ -1743,9 +1760,9 @@ fn exec_box_program(
 
 /// Takes the credentials every box process execs with: sets `no_new_privs`,
 /// drops each capability no box may hold
-/// ([`config::BOX_FORBIDDEN_CAPABILITIES`]) from the bounding set, clears the
-/// remaining capability sets, and switches to the box uid and gid
-/// ([`config::BOX_UID`], [`config::BOX_GID`]).
+/// ([`config::BOX_FORBIDDEN_CAPABILITIES`]) from the bounding set, switches to
+/// the box uid and gid ([`config::BOX_UID`], [`config::BOX_GID`]) with no
+/// supplementary groups, and clears the remaining capability sets.
 ///
 /// The bounding set is the one capability set an exec does not clear, so a
 /// capability dropped from it can never be granted back — not by the process
@@ -1753,6 +1770,19 @@ fn exec_box_program(
 /// bit, which `no_new_privs` makes the kernel ignore at exec. The other sets
 /// are cleared here too, so the program that execs next holds no capability at
 /// all whatever the daemon's own credential state was.
+///
+/// Two starting points reach this, and the order serves both. Under a root
+/// daemon the box's user namespace maps its root onto the daemon's root and
+/// [`config::BOX_UID`] onto [`config::BOX_KERNEL_UID`], so the caller is root
+/// in the namespace and the switch is a real change of ids: it needs
+/// `CAP_SETGID` for `setgroups` and `setgid`, then `CAP_SETUID` for `setuid`,
+/// so the sets are cleared only after it. `setgroups(0, NULL)` drops the
+/// daemon's supplementary groups, which the box must not keep, and has to
+/// succeed. Under an unprivileged daemon the namespace maps only the box ids
+/// onto the daemon's own, so the caller already holds them: `setgroups` is
+/// denied in such a namespace and there are no groups to drop, so it is
+/// skipped when the real uid is already [`config::BOX_UID`], and `setgid` and
+/// `setuid` to the caller's own ids need no capability.
 ///
 /// The caller must still hold `CAP_SETPCAP` in the user namespace it is about
 /// to exec in — the drops need it — and `CAP_SETUID`/`CAP_SETGID` unless the
@@ -1764,9 +1794,10 @@ fn exec_box_program(
 ///
 /// # Safety
 ///
-/// Only async-signal-safe syscalls (`prctl`, `capset`, `setgid`, `setuid`) are
-/// used, so this is safe to call from a pre-exec closure; it is `unsafe`
-/// because it takes over the calling process's credentials.
+/// Only async-signal-safe syscalls (`prctl`, `getuid`, `setgroups`, `setgid`,
+/// `setuid`, `capset`) are used, so this is safe to call from a pre-exec
+/// closure; it is `unsafe` because it takes over the calling process's
+/// credentials.
 #[cfg(target_os = "linux")]
 pub unsafe fn assume_box_credentials() -> std::io::Result<()> {
     // no_new_privs, first: nothing that follows, and no file the box execs
@@ -1794,16 +1825,24 @@ pub unsafe fn assume_box_credentials() -> std::io::Result<()> {
         }
     }
 
-    // Every other set, cleared by hand: exec recomputes them empty for a
-    // process that is not root in its user namespace and carries no file
-    // capabilities, but doing it here makes that hold by construction instead
-    // of resting on the uid and the no_new_privs bit staying as they are.
-    clear_capability_sets()?;
+    // No supplementary groups, while CAP_SETGID is still held: a caller that
+    // is not yet the box uid is root in a namespace a root daemon made, and
+    // carries the daemon's groups. A caller that already is the box uid sits
+    // in a namespace an unprivileged daemon made, where setgroups is denied
+    // and the call would fail the launch for nothing.
+    // SAFETY: getuid takes no arguments, cannot fail and is async-signal-safe.
+    if unsafe { libc::getuid() } != config::BOX_UID {
+        // SAFETY: setgroups with an empty list; async-signal-safe.
+        if unsafe { libc::setgroups(0, std::ptr::null()) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
 
-    // The box uid and gid, last: both resolve through the namespace's map onto
-    // the daemon's own ids, so this asserts the identity the box's rootfs and
-    // its plan describe, and fails the launch rather than exec a box that is
-    // someone else.
+    // The box uid and gid: both resolve through the namespace's map, onto
+    // the daemon's own ids or onto the box kernel ids, so this asserts the
+    // identity the box's rootfs and its plan describe, and fails the launch
+    // rather than exec a box that is someone else. The gid goes first, while
+    // the process still holds CAP_SETGID.
     // SAFETY: setgid with a valid id; async-signal-safe.
     if unsafe { libc::setgid(config::BOX_GID) } == -1 {
         return Err(std::io::Error::last_os_error());
@@ -1812,6 +1851,13 @@ pub unsafe fn assume_box_credentials() -> std::io::Result<()> {
     if unsafe { libc::setuid(config::BOX_UID) } == -1 {
         return Err(std::io::Error::last_os_error());
     }
+
+    // Every other set, cleared by hand and last, since the switch above may
+    // need CAP_SETUID and CAP_SETGID: exec recomputes them empty for a
+    // process that is not root in its user namespace and carries no file
+    // capabilities, but doing it here makes that hold by construction instead
+    // of resting on the uid and the no_new_privs bit staying as they are.
+    clear_capability_sets()?;
 
     Ok(())
 }
@@ -1975,6 +2021,38 @@ fn exit_child_hinted(
     }
 }
 
+/// The user namespace every box's idmapped binds map through: on-disk id 0
+/// onto the box kernel ids ([`config::BOX_KERNEL_UID`],
+/// [`config::BOX_KERNEL_GID`]). It holds no process and maps the same ids for
+/// every box, so one per daemon process serves every launch.
+#[cfg(target_os = "linux")]
+fn box_idmap_userns() -> Result<std::sync::Arc<std::os::fd::OwnedFd>, Error> {
+    static USERNS: std::sync::OnceLock<std::sync::Arc<std::os::fd::OwnedFd>> =
+        std::sync::OnceLock::new();
+    if let Some(userns) = USERNS.get() {
+        return Ok(std::sync::Arc::clone(userns));
+    }
+    let userns = hakoniwa::idmap_userns(
+        &[(0, config::BOX_KERNEL_UID, 1)],
+        &[(0, config::BOX_KERNEL_GID, 1)],
+    )
+    .map_err(|e| {
+        Error::IO(
+            "creating the user namespace the box's idmapped binds map through",
+            PathBuf::from("/proc/self/ns/user"),
+            std::io::Error::other(e.to_string()),
+        )
+    })?;
+    // Two launches racing here each made one; either maps the same ids, and
+    // the one that lost the race is closed when it drops.
+    let _lost_race = USERNS.set(std::sync::Arc::new(userns));
+    Ok(std::sync::Arc::clone(
+        USERNS
+            .get()
+            .expect("the idmap namespace was set just above"),
+    ))
+}
+
 /// Options for [`Sandbox::bind_mount`].
 #[derive(Debug, Default, Clone, Copy)]
 #[cfg(target_os = "linux")]
@@ -2013,6 +2091,161 @@ impl<C: Channel> Sandbox<C> {
             flags,
         );
         Ok(())
+    }
+
+    /// Binds `path` at `container_path` for the box to use as its own. With
+    /// `idmapped` (a root daemon) the bind goes through the box idmap, so
+    /// on-disk root reads as the box's kernel uid inside it and the box's
+    /// writes land on disk as root, and the bind is recorded in `owned` for
+    /// [`precreate_mount_target`](Self::precreate_mount_target). Without it
+    /// this is [`bind_mount`](Self::bind_mount), unchanged.
+    ///
+    /// hakoniwa's idmapped binds take no flags: they are always recursive and
+    /// `nosuid`, so a file mapping's non-recursive bind becomes a recursive
+    /// one (the same thing for a file), and the source mount's locked flags
+    /// are hakoniwa's to keep.
+    fn bind_box_mount(
+        path: &Path,
+        container_path: &str,
+        opts: BindOpts,
+        idmapped: bool,
+        owned: &mut Vec<(String, PathBuf)>,
+        container: &mut hakoniwa::Container,
+    ) -> Result<(), Error> {
+        if !idmapped {
+            return Self::bind_mount(path, container_path, opts, container);
+        }
+        let host = path.to_str().ok_or_else(|| {
+            Error::Execution(ExecutionError::MountError {
+                msg: "Unable to convert path to unicode string",
+                path: path.to_path_buf(),
+            })
+        })?;
+        if opts.read_only {
+            container.bindmount_ro_idmapped(host, container_path);
+        } else {
+            container.bindmount_rw_idmapped(host, container_path);
+        }
+        owned.push((container_path.to_string(), path.to_path_buf()));
+        Ok(())
+    }
+
+    /// Makes the mount target `target` (a file when `is_file`) in the host
+    /// directory it will appear in inside the box, when that directory is
+    /// one of the idmapped binds in `owned` or the box rootfs, whose
+    /// top-level directories are idmapped binds too. hakoniwa would create
+    /// it at launch as kernel uid 0, which the box idmap does not map, so
+    /// the create would be refused. An entry that already exists is left as
+    /// it is. A target directly under `/` lands in hakoniwa's own root, a
+    /// plain directory, and needs nothing.
+    ///
+    /// The host directories are ones a box writes, and this runs as root, so
+    /// the walk never follows a symlink: each component is opened with
+    /// `O_NOFOLLOW` below the bind's source and made with `mkdirat` or an
+    /// exclusive `openat`. A target behind a symlink is left to hakoniwa, as
+    /// it was before the binds were idmapped, with a warning, since the
+    /// launch will fail if the target does not already exist.
+    fn precreate_mount_target(
+        &self,
+        owned: &[(String, PathBuf)],
+        target: &str,
+        is_file: bool,
+    ) -> Result<(), Error> {
+        use nix::errno::Errno;
+        use nix::fcntl::{OFlag, open, openat};
+        use nix::sys::stat::{Mode, mkdirat};
+        use std::path::Component;
+
+        let target_path = Path::new(target);
+        // The longest bind that holds the target, other than the target's
+        // own: hakoniwa mounts in target order, so that bind is in place
+        // when the target is created.
+        let covering = owned
+            .iter()
+            .filter(|(at, _)| Path::new(at) != target_path)
+            .filter(|(at, _)| target_path.starts_with(at))
+            .max_by_key(|(at, _)| Path::new(at).components().count());
+        let (base, rel) = match covering {
+            Some((at, host)) => (
+                host.clone(),
+                target_path
+                    .strip_prefix(at)
+                    .unwrap_or(target_path)
+                    .to_path_buf(),
+            ),
+            None => {
+                let rel = target_path
+                    .strip_prefix("/")
+                    .unwrap_or(target_path)
+                    .to_path_buf();
+                if rel.components().count() < 2 {
+                    return Ok(());
+                }
+                (self.rootfs(), rel)
+            }
+        };
+        let names: Vec<&std::ffi::OsStr> = rel
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .collect();
+        let Some((leaf, parents)) = names.split_last() else {
+            return Ok(());
+        };
+
+        let io = |what: &'static str, at: &Path, e: Errno| {
+            Error::IO(what, at.to_path_buf(), std::io::Error::from(e))
+        };
+        let dir_flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+        let mut at = base.clone();
+        let mut dir = open(
+            &base,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| io("opening a box bind to make a mount target in", &at, e))?;
+        for name in parents {
+            at.push(name);
+            match mkdirat(&dir, *name, Mode::from_bits_truncate(0o755)) {
+                Ok(()) | Err(Errno::EEXIST) => {}
+                Err(e) => return Err(io("making a mount target's directory", &at, e)),
+            }
+            dir = match openat(&dir, *name, dir_flags, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::ELOOP | Errno::ENOTDIR) => {
+                    tracing::warn!(
+                        mount_target = %target,
+                        at = %at.display(),
+                        "sandbox launch: a mount target lies behind a symlink in an idmapped \
+                         bind; it is not made ahead of the launch, which fails if it is missing"
+                    );
+                    return Ok(());
+                }
+                Err(e) => return Err(io("opening a mount target's directory", &at, e)),
+            };
+        }
+        at.push(leaf);
+        let made = if is_file {
+            openat(
+                &dir,
+                *leaf,
+                OFlag::O_WRONLY
+                    | OFlag::O_CREAT
+                    | OFlag::O_EXCL
+                    | OFlag::O_NOFOLLOW
+                    | OFlag::O_CLOEXEC,
+                Mode::from_bits_truncate(0o644),
+            )
+            .map(drop)
+        } else {
+            mkdirat(&dir, *leaf, Mode::from_bits_truncate(0o755))
+        };
+        match made {
+            Ok(()) | Err(Errno::EEXIST) => Ok(()),
+            Err(e) => Err(io("making a mount target", &at, e)),
+        }
     }
 
     /// The network plan this sandbox's own configuration implies: its
@@ -2055,16 +2288,50 @@ impl<C: Channel> Sandbox<C> {
     #[cfg(target_os = "linux")]
     pub fn new_container(&self, plan: &network::NetPlan) -> Result<Container, Error> {
         let mut container = hakoniwa::Container::new();
+        // Under a root daemon the box must not run as kernel uid 0 (see
+        // `config::BOX_KERNEL_UID`), so every bind it owns is idmapped and its
+        // root and `/dev/shm` are opened up for a uid that does not own them.
+        // Under an unprivileged daemon none of this applies and the container
+        // is built exactly as before.
+        let box_kernel_ids = nix::unistd::geteuid().is_root();
+        if box_kernel_ids {
+            // The box uid and gid inside its user namespace, mapped onto the
+            // box kernel ids, with the namespace's root mapped onto the
+            // daemon's: the launch closure runs as that root, which is what
+            // lets it switch to the box ids (see `assume_box_credentials`).
+            container.uidmaps(&[(0, 0, 1), (config::BOX_UID, config::BOX_KERNEL_UID, 1)]);
+            container.gidmaps(&[(0, 0, 1), (config::BOX_GID, config::BOX_KERNEL_GID, 1)]);
+            // What the daemon wrote as root reads as the box's own inside the
+            // idmapped binds, and what the box writes there lands as root.
+            container.idmap(box_idmap_userns()?);
+            container.rootfs_idmapped(self.rootfs()).map_err(|e| {
+                Error::IO(
+                    "binding the box rootfs through the box idmap",
+                    self.rootfs(),
+                    std::io::Error::other(e.to_string()),
+                )
+            })?;
+            // hakoniwa's default root is a fresh 0700 directory the daemon
+            // owns, which the box uid could not traverse. The tempdir is the
+            // launch's own, so a mode on it reaches no other launch.
+            container.dir("/", 0o755);
+            // The devfs `/dev/shm` is created 0755 by the namespace's root;
+            // POSIX shared memory needs the sticky world-writable mode.
+            container.dir("/dev/shm", 0o1777);
+        } else {
+            container
+                .rootfs(self.rootfs())
+                .unwrap()
+                // The box's uid and gid inside its user namespace, mapped onto
+                // the daemon's own. Every box execs as this unprivileged uid
+                // with no_new_privs set, so the kernel clears its capability
+                // sets at exec; see `assume_box_credentials` for what the
+                // launch applies on top of the map, and `config::BOX_UID` for
+                // why this uid.
+                .uidmap(config::BOX_UID)
+                .gidmap(config::BOX_GID);
+        }
         container
-            .rootfs(self.rootfs())
-            .unwrap()
-            // The box's uid and gid inside its user namespace, mapped onto the
-            // daemon's own. Every box execs as this unprivileged uid with
-            // no_new_privs set, so the kernel clears its capability sets at
-            // exec; see `assume_box_credentials` for what the launch applies
-            // on top of the map, and `config::BOX_UID` for why this uid.
-            .uidmap(config::BOX_UID)
-            .gidmap(config::BOX_GID)
             .devfsmount("/dev")
             .tmpfsmount("/tmp")
             .runctl(hakoniwa::Runctl::IgnoreCgroupSetupFailed);
@@ -2072,8 +2339,9 @@ impl<C: Channel> Sandbox<C> {
         // The IPC namespace is part of box isolation, whatever the network
         // plan: every box gets its own System V message queues, semaphores
         // and shared memory segments, and its own POSIX message queues. Every
-        // box maps onto the daemon's one kernel uid, so IPC permission bits
-        // cannot keep boxes apart; only the namespace does. A `host_ip` box
+        // box maps onto one kernel uid (the daemon's own, or the box kernel
+        // uid under a root daemon), so IPC permission bits cannot keep boxes
+        // apart; only the namespace does. A `host_ip` box
         // shares the network namespace, never this one. An mqueue filesystem
         // is bound to the namespace it was mounted in, so a box that ever
         // mounts `/dev/mqueue` has to do it after this unshare.
@@ -2250,7 +2518,22 @@ impl<C: Channel> Sandbox<C> {
             recursive: true,
             read_only: false,
         };
-        Self::bind_mount(&self.state_dir, "/state", rec, &mut container)?;
+        // The binds the box owns go through the box idmap under a root daemon
+        // (`box_kernel_ids`), and each is recorded with its host source, so
+        // the mount targets hakoniwa would otherwise create inside one can be
+        // made before the launch (see `precreate_mount_target`).
+        let mut owned_binds: Vec<(String, PathBuf)> = Vec::new();
+        Self::bind_box_mount(
+            &self.state_dir,
+            "/state",
+            rec,
+            box_kernel_ids,
+            &mut owned_binds,
+            &mut container,
+        )?;
+        // `/run` stays a plain bind: the launch closure writes its report
+        // there as the namespace's root, which no idmap maps. `Sandbox::new`
+        // gives the directory and its socket to the box kernel ids instead.
         Self::bind_mount(&self.base_dir.join("run"), "/run", rec, &mut container)?;
 
         // MINIMAL_INTERNAL_CS_BUILD: undocumented bundle of behaviors
@@ -2328,7 +2611,14 @@ impl<C: Channel> Sandbox<C> {
         // Mount in the working directory
         match &self.config.wd {
             WdSetup::Isolated { .. } => {
-                Self::bind_mount(&self.base_dir.join("build"), "/build", rec, &mut container)?;
+                Self::bind_box_mount(
+                    &self.base_dir.join("build"),
+                    "/build",
+                    rec,
+                    box_kernel_ids,
+                    &mut owned_binds,
+                    &mut container,
+                )?;
             }
             WdSetup::BoundDir {
                 path, read_only, ..
@@ -2346,7 +2636,14 @@ impl<C: Channel> Sandbox<C> {
                     recursive: true,
                     read_only: *read_only,
                 };
-                Self::bind_mount(path, &container_path, opts, &mut container)?;
+                Self::bind_box_mount(
+                    path,
+                    &container_path,
+                    opts,
+                    box_kernel_ids,
+                    &mut owned_binds,
+                    &mut container,
+                )?;
             }
             WdSetup::Session {
                 home,
@@ -2355,17 +2652,19 @@ impl<C: Channel> Sandbox<C> {
                 ..
             } => {
                 // mount the given home path to /{SESSION_HOME}
-                Self::bind_mount(
+                Self::bind_box_mount(
                     home,
                     &format!("/{SESSION_HOME}"),
                     BindOpts {
                         recursive: true,
                         read_only: false,
                     },
+                    box_kernel_ids,
+                    &mut owned_binds,
                     &mut container,
                 )?;
                 // mount the given working directory to /{SESSION_DEFAULT_WD} (unless overridden)
-                Self::bind_mount(
+                Self::bind_box_mount(
                     working,
                     &format!(
                         "/{}",
@@ -2378,6 +2677,8 @@ impl<C: Channel> Sandbox<C> {
                         recursive: true,
                         read_only: false,
                     },
+                    box_kernel_ids,
+                    &mut owned_binds,
                     &mut container,
                 )?;
             }
@@ -2390,12 +2691,26 @@ impl<C: Channel> Sandbox<C> {
                 recursive: !m.is_file,
                 read_only: m.read_only,
             };
-            Self::bind_mount(
+            Self::bind_box_mount(
                 Path::new(&m.host_path),
                 &m.path_in_sandbox(),
                 opts,
+                box_kernel_ids,
+                &mut owned_binds,
                 &mut container,
             )?;
+        }
+        // A mapping's target inside another idmapped bind (a file under the
+        // session's `/home`, say) cannot be created by hakoniwa: it creates
+        // targets as the namespace's root, kernel uid 0, which the box idmap
+        // does not map, so the kernel refuses the create. The daemon makes
+        // each one here, in the host directory it will appear in, before the
+        // launch. Targets directly in the rootfs were made by `Sandbox::new`
+        // except for a file's own entry, which is made here too.
+        if box_kernel_ids {
+            for m in self.config.wd.fs_mappings() {
+                self.precreate_mount_target(&owned_binds, &m.path_in_sandbox(), m.is_file)?;
+            }
         }
 
         if let Some(hn) = &self.config.hostname {

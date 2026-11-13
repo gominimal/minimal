@@ -18,6 +18,17 @@
 //!   example when a mount covers `/proc/sys`. The mount must succeed, so a
 //!   box keeps its nested sandboxes.
 //!
+//! * `boxes_run_as_a_nonzero_kernel_uid` — the same open box, read for the
+//!   kernel ids behind its uid and gid. The kernel compares a process's kernel
+//!   uid against root in places a user namespace does not reach, such as the
+//!   files under `/proc/sys` and `/proc/sysrq-trigger`, so a box whose uid maps
+//!   onto kernel uid 0 passes those checks as root. The box's `uid_map` must
+//!   map its uid onto a non-zero kernel uid (the box kernel uid under a root
+//!   daemon, the daemon's own otherwise), opening either file for writing must
+//!   be refused with `EACCES`, and the box must still write in a bind it owns,
+//!   with the file landing on disk as the daemon's own uid and gid: root under
+//!   a root daemon, through the idmap.
+//!
 //! These proofs launch a real box, which needs the unprivileged user namespace
 //! every sandbox starts by unsharing. A host that would deny it (stock Ubuntu
 //! 24.04 restricts it for unconfined processes) cannot run them at all, so they
@@ -53,7 +64,10 @@
 #![cfg(target_os = "linux")]
 
 use sandbox::NetPlan;
-use sandbox::config::{BOX_FORBIDDEN_CAPABILITIES, BOX_GID, BOX_UID, Config, SandboxMapped};
+use sandbox::config::{
+    BOX_FORBIDDEN_CAPABILITIES, BOX_GID, BOX_KERNEL_GID, BOX_KERNEL_UID, BOX_UID, Config,
+    SandboxMapped,
+};
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
@@ -190,6 +204,41 @@ static int nested_procfs_child(void) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : 255;
 }
 
+/* The kernel id that `id` maps onto in the id map file at `path`, or -1 when
+   the map does not hold it. */
+static long long kernel_id(const char *path, unsigned id) {
+    FILE *map = fopen(path, "r");
+    if (!map) return -1;
+    unsigned inside, outside, count;
+    long long found = -1;
+    while (fscanf(map, "%u %u %u", &inside, &outside, &count) == 3) {
+        if (id >= inside && id - inside < count) {
+            found = (long long)outside + (id - inside);
+            break;
+        }
+    }
+    fclose(map);
+    return found;
+}
+
+/* The errno of opening `path` for writing, or 0. Nothing is written: the
+   open is the permission check. */
+static int open_for_write_errno(const char *path) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return errno;
+    close(fd);
+    return 0;
+}
+
+/* The errno of writing a file in the box's own /state bind, or 0. */
+static int owned_write_errno(void) {
+    int fd = open("/state/cache/box-owned-write", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return errno;
+    int err = write(fd, "box\n", 4) == 4 ? 0 : errno;
+    close(fd);
+    return err;
+}
+
 static int nested_procfs_mount_errno(void) {
     fflush(stdout);
     pid_t child = fork();
@@ -226,6 +275,14 @@ int main(void) {
     int stream = socket(AF_INET, SOCK_STREAM, 0);
     printf("stream_socket_errno: %d\n", stream >= 0 ? 0 : errno);
     if (stream >= 0) close(stream);
+
+    /* The kernel ids behind the box's own uid and gid, and two files the
+       kernel guards by comparing the kernel uid against root. */
+    printf("kernel_uid: %lld\n", kernel_id("/proc/self/uid_map", (unsigned)getuid()));
+    printf("kernel_gid: %lld\n", kernel_id("/proc/self/gid_map", (unsigned)getgid()));
+    printf("pid_max_open_errno: %d\n", open_for_write_errno("/proc/sys/kernel/pid_max"));
+    printf("sysrq_trigger_open_errno: %d\n", open_for_write_errno("/proc/sysrq-trigger"));
+    printf("owned_write_errno: %d\n", owned_write_errno());
 
     /* Whether a nested sandbox can mount its own procfs: what hakoniwa
        does inside a box. The child unshares a user, mount and pid namespace,
@@ -482,7 +539,24 @@ async fn box_report(plan: NetPlan) -> BTreeMap<String, String> {
         String::from_utf8_lossy(&report)
     );
 
-    parse_report(&String::from_utf8_lossy(&report))
+    let mut report = parse_report(&String::from_utf8_lossy(&report));
+    // Who owns, on disk, the file the probe wrote in its `/state` bind: the
+    // daemon side of the box's writes, which no report from inside can show.
+    // The keys are absent when the probe could not write it, and the proof
+    // that reads them names that.
+    let written = sandbox
+        .rootfs()
+        .parent()
+        .expect("the box rootfs sits in the sandbox's base directory")
+        .join("state")
+        .join("cache")
+        .join("box-owned-write");
+    if let Ok(meta) = std::fs::metadata(&written) {
+        use std::os::unix::fs::MetadataExt as _;
+        report.insert("owned_write_disk_uid".to_string(), meta.uid().to_string());
+        report.insert("owned_write_disk_gid".to_string(), meta.gid().to_string());
+    }
+    report
 }
 
 /// NET-083. Every box runs without `CAP_NET_RAW`, and without any other
@@ -581,6 +655,85 @@ async fn boxes_mount_a_nested_procfs() {
          unshare, the id maps or the mount, and EPERM from the mount means a \
          mount covers part of the box's /proc"
     );
+}
+
+/// A box never holds kernel uid 0. The kernel compares a process's kernel uid,
+/// not its uid inside a user namespace, against root where the namespace does
+/// not reach: `/proc/sys` files that are not per-namespace, `/proc/sysrq-trigger`,
+/// and anything else root owns outside the box. A box whose uid maps onto a
+/// root daemon's own uid therefore passes those checks as root, which is why a
+/// root daemon maps the box uid onto the box kernel uid and makes the box's own
+/// binds idmapped.
+///
+/// The proof reads the box's own id maps, opens two root-only files for writing
+/// (writing nothing), and writes a file in its `/state` bind. Under an
+/// unprivileged daemon the same assertions hold with the daemon's own ids, so
+/// the proof runs either way; the root daemon is the case it is for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boxes_run_as_a_nonzero_kernel_uid() {
+    if let Some(reason) = sandbox::user_namespaces_restriction() {
+        eprintln!(
+            "skipping boxes_run_as_a_nonzero_kernel_uid: this host denies the \
+             unprivileged user namespace every sandbox starts by unsharing: \
+             {reason}"
+        );
+        return;
+    }
+    announce_to_the_runner("boxes_run_as_a_nonzero_kernel_uid");
+
+    let what = "an open box";
+    let report = box_report(NetPlan::host()).await;
+    let daemon_uid = nix::unistd::getuid().as_raw();
+    let daemon_gid = nix::unistd::getgid().as_raw();
+    let (kernel_uid, kernel_gid) = if daemon_uid == 0 {
+        (BOX_KERNEL_UID, BOX_KERNEL_GID)
+    } else {
+        (daemon_uid, daemon_gid)
+    };
+    for (key, expected) in [("kernel_uid", kernel_uid), ("kernel_gid", kernel_gid)] {
+        let value = reported(&report, key, what);
+        assert_ne!(
+            value, "0",
+            "{what}: the box's id must map onto a non-zero kernel id, or the kernel \
+             treats the box as root wherever it compares the kernel id: {key} {value}"
+        );
+        assert_eq!(
+            value,
+            expected.to_string(),
+            "{what}: {key} must be {expected} for a daemon running as uid {daemon_uid}"
+        );
+    }
+
+    assert_eq!(
+        reported_errno(&report, "pid_max_open_errno", what),
+        libc::EACCES,
+        "{what}: opening /proc/sys/kernel/pid_max for writing must be refused: \
+         the kernel lets only kernel uid 0 write it"
+    );
+    let sysrq = reported_errno(&report, "sysrq_trigger_open_errno", what);
+    assert!(
+        sysrq == libc::EACCES || sysrq == libc::ENOENT,
+        "{what}: opening /proc/sysrq-trigger for writing must be refused with \
+         EACCES (or the file be absent, ENOENT, on a kernel built without \
+         magic SysRq): errno {sysrq}"
+    );
+
+    assert_eq!(
+        reported_errno(&report, "owned_write_errno", what),
+        0,
+        "{what}: the box must still write a file in its own /state bind"
+    );
+    for (key, expected) in [
+        ("owned_write_disk_uid", daemon_uid),
+        ("owned_write_disk_gid", daemon_gid),
+    ] {
+        assert_eq!(
+            reported(&report, key, what),
+            expected.to_string(),
+            "{what}: a file the box writes in its own bind must land on disk as the \
+             daemon's own id ({key}), as root under a root daemon through the idmap"
+        );
+    }
 }
 
 /// What every box's report must show: the unprivileged box uid and gid, the
