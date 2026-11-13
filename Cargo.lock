@@ -2721,7 +2721,7 @@ dependencies = [
 [[package]]
 name = "hakoniwa"
 version = "1.7.2"
-source = "git+https://github.com/souk4711/hakoniwa.git?rev=0810ffa37620ef5c57de263c8eaa1f4d7633c14a#0810ffa37620ef5c57de263c8eaa1f4d7633c14a"
+source = "git+https://github.com/gominimal/hakoniwa.git?rev=ecffd0b59e2391bb22b072a3a0f4ea686c900ef1#ecffd0b59e2391bb22b072a3a0f4ea686c900ef1"
 dependencies = [
  "bitflags 2.13.1",
  "caps",
