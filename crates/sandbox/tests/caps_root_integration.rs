@@ -37,6 +37,13 @@
 //!   `/run/.minimal`, the daemon's own directory for the closure report and
 //!   the start gates (`EACCES`), and must still connect to `/run/minenv_sock`.
 //!
+//! * `boxes_reopen_their_standard_streams_by_path` — a box whose stdout and
+//!   stderr are pipes the daemon made opens `/dev/stdout` and `/dev/stderr`
+//!   by path and writes a line into each, as `echo err > /dev/stderr` does.
+//!   Under a root daemon the box runs as the box kernel uid and the pipes
+//!   were made as kernel uid 0, so the opens work only because the launch
+//!   gives the box uid its standard streams before the credentials drop.
+//!
 //! These proofs launch a real box, which needs the unprivileged user namespace
 //! every sandbox starts by unsharing. A host that would deny it (stock Ubuntu
 //! 24.04 restricts it for unconfined processes) cannot run them at all, so they
@@ -347,9 +354,16 @@ int main(void) {
 /// compiler is a host that promised to run it and cannot — a skip here would be
 /// a vacuous green on a security proof.
 fn compile_cap_probe(base: &Path) -> PathBuf {
-    let src = base.join("cap_probe.c");
-    let bin = base.join("cap_probe");
-    std::fs::write(&src, CAP_PROBE_C).expect("writing capability probe source");
+    compile_probe(base, "cap_probe", CAP_PROBE_C)
+}
+
+/// Compile the C probe `source` statically as `<base>/<name>` and return its
+/// path, failing rather than skipping without a compiler, as
+/// [`compile_cap_probe`] says.
+fn compile_probe(base: &Path, name: &str, source: &str) -> PathBuf {
+    let src = base.join(format!("{name}.c"));
+    let bin = base.join(name);
+    std::fs::write(&src, source).expect("writing the probe source");
     let status = Command::new("gcc")
         .args(["-static", "-o"])
         .arg(&bin)
@@ -845,6 +859,148 @@ async fn boxes_keep_their_parent_death_signal_and_not_the_daemon_run_dir() {
         reported_errno(&report, "minenv_sock_connect_errno", what),
         0,
         "{what}: the box must still connect to /run/minenv_sock"
+    );
+}
+
+/// C source for a static probe that opens its own standard output and error
+/// again by path, as a shell does for `echo out > /dev/stdout`, and writes one
+/// line through each new descriptor. A refused open or write is said on the
+/// inherited stderr, which needs no open, with the errno, and fails the probe.
+const STDIO_REOPEN_PROBE_C: &str = r#"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+static int reopen_and_write(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    if (fd < 0) return errno;
+    size_t len = strlen(text);
+    ssize_t written = write(fd, text, len);
+    int err = written < 0 ? errno : (size_t)written == len ? 0 : EIO;
+    close(fd);
+    return err;
+}
+
+int main(void) {
+    int out = reopen_and_write("/dev/stdout", "out\n");
+    int err = reopen_and_write("/dev/stderr", "err\n");
+    if (out != 0 || err != 0) {
+        dprintf(2, "reopen errno: /dev/stdout %d, /dev/stderr %d\n", out, err);
+        return 1;
+    }
+    return 0;
+}
+"#;
+
+/// A box opens its own standard streams again by path. `/dev/stdout` and
+/// `/dev/stderr` are `/proc/self/fd/1` and `/proc/self/fd/2`, so the open
+/// reaches the pipe the daemon made, with the pipe's own owner and mode: a pipe
+/// a root daemon made belongs to kernel uid 0 with mode 0600, and the box runs
+/// as the box kernel uid. The launch gives the box uid its standard streams
+/// before the credentials drop, so both opens work, and both pipes carry the
+/// line written through them. Under an unprivileged daemon the box's kernel
+/// uid owns the pipes already and the same holds; the root daemon is the case
+/// the proof is for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boxes_reopen_their_standard_streams_by_path() {
+    if let Some(reason) = sandbox::user_namespaces_restriction() {
+        eprintln!(
+            "skipping boxes_reopen_their_standard_streams_by_path: this host denies \
+             the unprivileged user namespace every sandbox starts by unsharing: \
+             {reason}"
+        );
+        return;
+    }
+    announce_to_the_runner("boxes_reopen_their_standard_streams_by_path");
+
+    let base_dir = base_dir();
+    let no_base_dir = format!("base temp dir under {}", base_dir.display());
+    let base = tempfile::tempdir_in(&base_dir).expect(&no_base_dir);
+    let probe = compile_probe(base.path(), "stdio_reopen_probe", STDIO_REOPEN_PROBE_C);
+    let source = base.path().join("rootfs-src");
+    probe_rootfs(&source, &probe);
+
+    // The name the socket room in `BELOW_BASE` is sized for.
+    let config = Config::new("cap-probe")
+        .with_rootfs(std::iter::once(SandboxMapped::Dir(source)))
+        .with_dns(false)
+        .with_plan(NetPlan::host());
+    let no_sandbox_dir = format!("sandbox temp dir under {}", base_dir.display());
+    let sandbox_base = tempfile::tempdir_in(&base_dir).expect(&no_sandbox_dir);
+    let mut sandbox = config
+        .build(sandbox_base.path().join("sandbox"), ())
+        .await
+        .expect("building the box");
+    let plan = sandbox.built_in_plan();
+    let container = sandbox
+        .new_container(&plan)
+        .expect("building the box's container");
+
+    let mut command = sandbox
+        .command(
+            &container,
+            "/usr/bin/probe",
+            [""; 0],
+            std::iter::empty::<(&str, &str)>(),
+        )
+        .expect("building the probe command");
+    // stdin is /dev/null rather than this test's own: the launch gives the
+    // box's streams to the box uid, and the test's stdin is not the box's.
+    let null = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+        .expect("opening /dev/null for the probe's stdin");
+    command.stdin(hakoniwa::Stdio::from(null));
+    command.stdout(hakoniwa::Stdio::MakePipe);
+    command.stderr(hakoniwa::Stdio::MakePipe);
+    let mut child = command.spawn().expect("spawning the probe in the box");
+
+    let stdout = child.stdout.take().expect("the probe's stdout pipe");
+    let stderr = child.stderr.take().expect("the probe's stderr pipe");
+    let read_all = |pipe: Box<dyn std::io::Read + Send>| {
+        tokio::task::spawn_blocking(move || {
+            let mut buf = Vec::new();
+            std::io::BufReader::new(pipe)
+                .read_to_end(&mut buf)
+                .expect("reading a pipe of the probe's");
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    };
+    let (out, err) = tokio::time::timeout(Duration::from_secs(30), async {
+        let out = read_all(Box::new(stdout));
+        let err = read_all(Box::new(stderr));
+        (
+            out.await.expect("spawn_blocking join"),
+            err.await.expect("spawn_blocking join"),
+        )
+    })
+    .await
+    .expect("the probe in the box did not finish writing in time");
+    let status = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || child.wait()),
+    )
+    .await
+    .expect("waiting for the probe in the box timed out")
+    .expect("spawn_blocking join")
+    .expect("waiting for the probe in the box");
+
+    let daemon_uid = nix::unistd::getuid().as_raw();
+    assert!(
+        status.success(),
+        "a box run for a daemon of uid {daemon_uid} must open its stdout and stderr \
+         pipes again by path: {status:?}\nstdout: {out:?}\nstderr: {err:?}"
+    );
+    assert_eq!(
+        out, "out\n",
+        "the line written through /dev/stdout must arrive on the stdout pipe"
+    );
+    assert_eq!(
+        err, "err\n",
+        "the line written through /dev/stderr must arrive on the stderr pipe"
     );
 }
 

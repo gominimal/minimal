@@ -1880,7 +1880,10 @@ fn exec_box_program(
 /// ([`config::BOX_FORBIDDEN_CAPABILITIES`]) from the bounding set, switches to
 /// the box uid and gid ([`config::BOX_UID`], [`config::BOX_GID`]) with no
 /// supplementary groups, clears the remaining capability sets, and arms the
-/// parent-death signal (`PR_SET_PDEATHSIG`, `SIGKILL`) again.
+/// parent-death signal (`PR_SET_PDEATHSIG`, `SIGKILL`) again. When the switch
+/// is a real change of ids (a root daemon), the box uid is first given its
+/// standard streams (`give_stdio_to_box_user`), so it can open them again
+/// by path.
 ///
 /// The re-arm is there because a credential change clears that signal: the
 /// kernel's `commit_creds` resets a task's parent-death signal whenever its
@@ -1923,8 +1926,9 @@ fn exec_box_program(
 ///
 /// # Safety
 ///
-/// Only async-signal-safe syscalls (`prctl`, `getuid`, `setgroups`, `setgid`,
-/// `setuid`, `capset`) are used, so this is safe to call from a pre-exec
+/// Only async-signal-safe syscalls (`prctl`, `getuid`, `fstat`, `fchown`,
+/// `setgroups`, `setgid`, `setuid`, `capset`) are used, and nothing is
+/// allocated, so this is safe to call from a pre-exec
 /// closure; it is `unsafe` because it takes over the calling process's
 /// credentials. The parent-death signal it leaves armed is `SIGKILL`, whatever
 /// the caller had set: a credential change clears the signal, so it is armed
@@ -1956,13 +1960,25 @@ pub unsafe fn assume_box_credentials() -> std::io::Result<()> {
         }
     }
 
-    // No supplementary groups, while CAP_SETGID is still held: a caller that
-    // is not yet the box uid is root in a namespace a root daemon made, and
-    // carries the daemon's groups. A caller that already is the box uid sits
-    // in a namespace an unprivileged daemon made, where setgroups is denied
-    // and the call would fail the launch for nothing.
+    // A caller that is not yet the box uid is root in a namespace a root
+    // daemon made, and the switch below gives it a kernel uid of its own
+    // (`config::BOX_KERNEL_UID`). A caller that already is the box uid sits
+    // in a namespace an unprivileged daemon made and keeps the daemon's own
+    // kernel uid, so neither step in this block applies to it.
     // SAFETY: getuid takes no arguments, cannot fail and is async-signal-safe.
     if unsafe { libc::getuid() } != config::BOX_UID {
+        // The box's standard streams, given to the box uid before the switch,
+        // while CAP_CHOWN is still held: the daemon made them as kernel uid 0
+        // with modes that give others nothing, so after the switch the box
+        // could use the descriptors it inherits but not open them again by
+        // path (`/dev/stdout`, `/proc/self/fd/2`). See
+        // `give_stdio_to_box_user`.
+        give_stdio_to_box_user()?;
+
+        // No supplementary groups, while CAP_SETGID is still held: the caller
+        // carries the daemon's groups. In a namespace an unprivileged daemon
+        // made, setgroups is denied and there are none to drop, which is why
+        // the call sits in this block.
         // SAFETY: setgroups with an empty list; async-signal-safe.
         if unsafe { libc::setgroups(0, std::ptr::null()) } == -1 {
             return Err(std::io::Error::last_os_error());
@@ -2008,6 +2024,124 @@ pub unsafe fn assume_box_credentials() -> std::io::Result<()> {
     }
 
     Ok(())
+}
+
+/// Gives the box uid ([`config::BOX_UID`]) ownership of the calling process's
+/// standard streams, descriptors 0, 1 and 2, before
+/// [`assume_box_credentials`] switches to it under a root daemon.
+///
+/// The daemon makes a box's streams as kernel uid 0: the pipes of a task run,
+/// a `min session exec` or a build step, and the terminal of a session or a
+/// tty exec. A pipe's mode is 0600 and a terminal's 0620, so once the box runs
+/// as [`config::BOX_KERNEL_UID`] it can still use the descriptors it inherits
+/// but cannot open the same files again by path, which is what `/dev/stdout`,
+/// `/dev/stderr` and `/proc/self/fd/N` do (`tee /dev/stderr` fails with
+/// `EACCES`). Under an unprivileged daemon the box holds the daemon's own
+/// kernel uid, which owns them, and this is never called. Container runtimes
+/// do the same before they switch to the container's user (runc's
+/// `fixStdioPermissions`).
+///
+/// The uid passed to `fchown` is read in the caller's user namespace, which
+/// is the box's: there [`config::BOX_UID`] names the box user (the namespace
+/// maps it onto [`config::BOX_KERNEL_UID`]), while
+/// [`config::BOX_KERNEL_UID`] itself is not mapped and would be refused with
+/// `EINVAL`. The group is left as it is: a terminal's group is the `tty`
+/// group, and owning the file is all a re-open needs.
+///
+/// A stream is given only when it is a kind the daemon hands a box as the
+/// box's own: a pipe, a socket, a regular file or a pty slave. Any other
+/// device is left alone: `/dev/null` (the held network's stdio, a detached
+/// exec's stdin) is the machine's one null device, and a console the daemon
+/// itself inherited is not the box's to own. The box still uses such a
+/// stream through the descriptor it inherits. See
+/// [`give_stream_to_box_user`] for the errors that leave a stream as it is.
+///
+/// # Errors
+///
+/// The first `fstat` or `fchown` error that is not one of those, which fails
+/// the launch: it means the descriptor is in a state nothing here expects.
+#[cfg(target_os = "linux")]
+fn give_stdio_to_box_user() -> std::io::Result<()> {
+    for fd in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        give_stream_to_box_user(fd, config::BOX_UID)?;
+    }
+    Ok(())
+}
+
+/// What [`give_stream_to_box_user`] did with one descriptor.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamHandover {
+    /// The descriptor's file is now owned by the uid.
+    Given,
+    /// The uid owned it already.
+    AlreadyOwned,
+    /// Not a pipe, socket, regular file or pty slave (`/dev/null`, a
+    /// console), so left as it is.
+    LeftAlone,
+    /// The descriptor is not open (`EBADF` from `fstat`): nothing to give.
+    Closed,
+    /// The kernel refused the change with an errno that says it cannot be made
+    /// here (`EPERM`, `EROFS`); the stream is left as it is.
+    Refused,
+}
+
+/// Gives `uid` (an id of the caller's user namespace) ownership of the file
+/// open on `fd`, when it is a kind a box owns (see [`give_stdio_to_box_user`]).
+///
+/// Two refusals of the `fchown` are tolerated, as runc tolerates them, because
+/// each means the change cannot be made here rather than that something is
+/// wrong, and the box can still use the descriptor it inherits:
+///
+/// * `EPERM`: the file's current owner or group is not mapped in the caller's
+///   namespace, so the namespace's root holds no `CAP_CHOWN` over it (a
+///   terminal whose group is `tty`, which the box's two-line gid map leaves
+///   out);
+/// * `EROFS`: the file sits on a read-only filesystem.
+///
+/// A closed descriptor (`EBADF` from `fstat`) is tolerated too: there is no
+/// stream to give. Every other error is returned.
+///
+/// Async-signal-safe: `fstat` and `fchown` with a buffer on the stack, and no
+/// allocation.
+#[cfg(target_os = "linux")]
+fn give_stream_to_box_user(fd: libc::c_int, uid: libc::uid_t) -> std::io::Result<StreamHandover> {
+    // The Unix 98 pty slave majors: `UNIX98_PTY_SLAVE_MAJOR` (136) and the
+    // seven after it (`UNIX98_PTY_MAJOR_COUNT`, `include/uapi/linux/major.h`).
+    const PTY_SLAVE_MAJORS: std::ops::RangeInclusive<libc::c_uint> = 136..=143;
+
+    // SAFETY: `stat` is a plain C struct, for which all zeroes is a valid
+    // value; `fstat` overwrites it.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat with a live out-pointer; async-signal-safe.
+    if unsafe { libc::fstat(fd, &mut st) } == -1 {
+        let e = std::io::Error::last_os_error();
+        return match e.raw_os_error() {
+            Some(libc::EBADF) => Ok(StreamHandover::Closed),
+            _ => Err(e),
+        };
+    }
+    if st.st_uid == uid {
+        return Ok(StreamHandover::AlreadyOwned);
+    }
+    let the_boxs = match st.st_mode & libc::S_IFMT {
+        libc::S_IFIFO | libc::S_IFSOCK | libc::S_IFREG => true,
+        libc::S_IFCHR => PTY_SLAVE_MAJORS.contains(&libc::major(st.st_rdev)),
+        _ => false,
+    };
+    if !the_boxs {
+        return Ok(StreamHandover::LeftAlone);
+    }
+    // SAFETY: fchown on a descriptor this process holds, with the group left
+    // as it is (`(gid_t)-1`); async-signal-safe.
+    if unsafe { libc::fchown(fd, uid, libc::gid_t::MAX) } == -1 {
+        let e = std::io::Error::last_os_error();
+        return match e.raw_os_error() {
+            Some(libc::EPERM | libc::EROFS) => Ok(StreamHandover::Refused),
+            _ => Err(e),
+        };
+    }
+    Ok(StreamHandover::Given)
 }
 
 /// Clears this process's inheritable, permitted and effective capability sets
@@ -4909,6 +5043,89 @@ mod tests {
     fn locked_mount_flags_empty_on_statfs_failure() {
         let opts = locked_mount_flags(Path::new("/nonexistent-path-for-statfs-test"));
         assert!(opts.is_empty());
+    }
+
+    /// The owner of the file open on `fd`, as `fstat` reports it.
+    #[cfg(target_os = "linux")]
+    fn fd_owner(fd: std::os::fd::RawFd) -> libc::uid_t {
+        // SAFETY: an all-zero `stat` is a valid value; `fstat` overwrites it.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fstat with a live out-pointer.
+        let rc = unsafe { libc::fstat(fd, &mut st) };
+        assert_eq!(rc, 0, "fstat {fd}: {}", std::io::Error::last_os_error());
+        st.st_uid
+    }
+
+    /// A box's stdio handover leaves `/dev/null` alone, whoever asks, and
+    /// passes over a descriptor that is not open: neither is a stream the box
+    /// owns, and neither may fail a launch.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stdio_handover_leaves_dev_null_and_a_closed_descriptor() {
+        use std::os::fd::AsRawFd as _;
+
+        let null = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .expect("opening /dev/null");
+        let owner = fd_owner(null.as_raw_fd());
+        assert_eq!(
+            give_stream_to_box_user(null.as_raw_fd(), config::BOX_KERNEL_UID)
+                .expect("the handover of /dev/null"),
+            StreamHandover::LeftAlone,
+            "/dev/null is the machine's one null device, never the box's"
+        );
+        assert_eq!(
+            fd_owner(null.as_raw_fd()),
+            owner,
+            "/dev/null kept its owner"
+        );
+
+        // No process holds this many descriptors, so it is never open; a
+        // descriptor closed here could be reopened by another test's thread.
+        assert_eq!(
+            give_stream_to_box_user(libc::c_int::MAX, config::BOX_KERNEL_UID)
+                .expect("the handover of a closed descriptor"),
+            StreamHandover::Closed,
+        );
+    }
+
+    /// A pipe is a stream the box owns: one the uid owns already is left as it
+    /// is, and one it does not is given to it, or, where this process may not
+    /// give it away (an unprivileged test run, `EPERM`), left without failing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stdio_handover_gives_a_pipe_or_tolerates_the_refusal() {
+        use std::os::fd::AsRawFd as _;
+
+        let (reader, _writer) = std::io::pipe().expect("making a pipe");
+        let fd = reader.as_raw_fd();
+        let me = nix::unistd::geteuid().as_raw();
+        assert_eq!(
+            give_stream_to_box_user(fd, me).expect("the handover to the pipe's owner"),
+            StreamHandover::AlreadyOwned,
+        );
+
+        let other = config::BOX_KERNEL_UID;
+        assert_ne!(me, other, "the test needs a uid the pipe's owner is not");
+        let handover = give_stream_to_box_user(fd, other).expect("the handover of a pipe");
+        if me == 0 {
+            assert_eq!(handover, StreamHandover::Given);
+            assert_eq!(fd_owner(fd), other, "the pipe is the other uid's now");
+        } else {
+            assert_eq!(
+                handover,
+                StreamHandover::Refused,
+                "an unprivileged process may not give its pipe away (EPERM), and \
+                 the handover must tolerate that rather than fail the launch"
+            );
+            assert_eq!(
+                fd_owner(fd),
+                me,
+                "a refused handover leaves the pipe as it was"
+            );
+        }
     }
 
     /// A provider that records which operations ran, in order, so the sequence
