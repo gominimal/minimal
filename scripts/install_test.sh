@@ -4419,11 +4419,14 @@ seed_0_8_versions() {
 }
 
 # tilde_of <home> <path> — <path> as the installer prints it for a run with
-# HOME=<home>: a ~ in place of <home>, when <path> is under it.
+# HOME=<home>: a ~ in place of <home>, or of <home>'s physical path, when
+# <path> is under it.
 tilde_of() {
+    _to_p="$(cd -P "$1" 2>/dev/null && pwd -P)" || _to_p=
     case "$2" in
-        "$1"/*) printf '~%s\n' "${2#"$1"}" ;;
-        *)      printf '%s\n' "$2" ;;
+        "$1"/*)    printf '~%s\n' "${2#"$1"}" ;;
+        "$_to_p"/*) printf '~%s\n' "${2#"$_to_p"}" ;;
+        *)         printf '%s\n' "$2" ;;
     esac
 }
 
@@ -4493,6 +4496,8 @@ case_state_archive_on_upgrade_from_0_7() {
         diff -r "$root/sa1.before" "$HSA/xdg-state/minimal.0.7.3"
     want_ok "the table shows the saved copy (R5.7)" \
         grep -q "box state  *saved  *~/xdg-state/minimal.0.7.3" "$OUT"
+    want_ok "the card says the boxes are kept (R10.5)" \
+        grep -qF "Your boxes from Minimal 0.7.3 are kept." "$OUT"
     want_ok "the card names min box list --all (R10.5)" grep -q "> min box list --all  *list your boxes in every project" "$OUT"
     want_ok "the card names min box attach (R10.5)" \
         grep -q "> min box attach <box>  *open a shell in a box, and start it again if it stopped" "$OUT"
@@ -4512,6 +4517,7 @@ case_state_archive_on_upgrade_from_0_7() {
     check 1 "$(find "$HSA/xdg-state" -maxdepth 1 -name 'minimal.0.7.3*' | wc -l | tr -d ' ')" \
         "an upgrade within 0.8 makes no second copy (R5.7)"
     want_err "an upgrade within 0.8 prints no box rows (R10.5)" grep -q "min box list" "$OUT"
+    want_err "an upgrade within 0.8 says nothing about kept boxes (R10.5)" grep -q "are kept" "$OUT"
 
     # The on-disk `min` alone decides when install.toml names no 0.8 version.
     HSB="$root/sa2"; mkdir -p "$HSB"
@@ -4832,6 +4838,29 @@ case_refuses_0_7_over_0_8_state() {
         test -d "$HRJ/other/minimal.0.8"
     run rd10_restored "$HRJ" --version 0.7.3
     check 0 "$rc" "rd10: 0.7.3 over the restored 0.7 state installs (R2.6)"
+
+    # HOME runs through a link (/home -> /var/home on Fedora Atomic), so the
+    # link's resolved target starts with the physical HOME, not with $HOME.
+    # The table, the card and the refusal still print it from ~.
+    mkdir -p "$root/rd12-real"
+    ln -s rd12-real "$root/rd12"
+    HRL="$root/rd12"
+    stage_0_7_upgrade "$HRL" rd12
+    mkdir -p "$HRL/other"
+    mv "$HRL/xdg-state/minimal" "$HRL/other/minimal"
+    ln -s ../other/minimal "$HRL/xdg-state/minimal"
+    run rd12_up "$HRL" --version 0.8.0
+    check 0 "$rc" "rd12: the upgrade with HOME through a link exits 0 (R5.7)"
+    want_ok "rd12: the table names the copy from ~ (R5.7)" \
+        grep -q "box state  *saved  *~/other/minimal.0.7.3" "$OUT"
+    want_ok "rd12: the card names the copy from ~ (R10.5)" \
+        grep -qF "A copy of the box state from Minimal 0.7.3 is in ~/other/minimal.0.7.3." "$OUT"
+    reset_dl
+    run rd12 "$HRL" --version 0.7.3
+    check 1 "$rc" "rd12: 0.7.3 over the 0.8 state is refused (R2.6)"
+    # shellcheck disable=SC2088 # the installer's printed ~, matched literally
+    want_ok "rd12: the refusal names the link's target from ~ (R2.6)" \
+        grep -qxF "~/xdg-state/minimal is a link to ~/other/minimal. The steps below move ~/other/minimal and keep the link." "$OUT"
 
     # A copy that an earlier installer saved beside the link, not beside the
     # target. The restore copies it back to the target, and keeps the link.

@@ -187,12 +187,24 @@ shq() {
 }
 
 # $HOME-relative display path: the card and the table are meant to be read, and
-# an absolute /Users/... prefix on every line is noise.
+# an absolute /Users/... prefix on every line is noise. A path resolved with
+# `pwd -P` (a symlinked state's target) starts with the physical $HOME, which
+# differs from $HOME when $HOME runs through a link (/home -> /var/home on
+# Fedora Atomic), so that prefix takes the ~ as well.
 tilde() {
     case "$1" in
-        "$HOME"/*) printf '~%s\n' "${1#"$HOME"}" ;;
-        *)         printf '%s\n' "$1" ;;
+        "${HOME:-}"/*) printf '~%s\n' "${1#"$HOME"}"; return ;;
     esac
+    if [ -z "${home_phys+x}" ]; then
+        home_phys="$(cd -P "${HOME:-/nonexistent}" 2>/dev/null && pwd -P)" || home_phys=
+        [ "$home_phys" != / ] || home_phys=
+    fi
+    if [ -n "$home_phys" ]; then
+        case "$1" in
+            "$home_phys"/*) printf '~%s\n' "${1#"$home_phys"}"; return ;;
+        esac
+    fi
+    printf '%s\n' "$1"
 }
 
 # The mark, character-for-character the one in the README's session demo
@@ -2288,7 +2300,9 @@ say "  $mark ${b}min$rst                               ${dim}build the sandbox a
 # After an upgrade from 0.7, the commands that work on the boxes the
 # earlier release left, and where the copy of its state is.
 if [ -n "$upgrade_from_0_7" ]; then
-    say "  $mark ${b}min box list --all$rst                ${dim}list your boxes in every project$rst"
+    say ""
+    say "  ${dim}Your boxes from Minimal $upgrade_from_0_7 are kept.$rst"
+    say "  $mark ${b}min box list --all$rst               ${dim}list your boxes in every project$rst"
     say "  $mark ${b}min box attach <box>$rst              ${dim}open a shell in a box, and start it again if it stopped$rst"
     say "  $mark ${b}min box rm <box>$rst                  ${dim}remove a box$rst"
     if [ -n "$archive_dest" ]; then
