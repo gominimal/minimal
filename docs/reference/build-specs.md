@@ -109,7 +109,7 @@ embedded standard library, in
 
 | **Field name** | **Type** | **Usage** |
 |---|---|---|
-| `name` | String | The name of the package. It can hold lowercase letters, digits, `-`, `.` and `_`. It must be the name of the directory that holds `build.ncl`. `mip check` reports a name that breaks either rule. |
+| `name` | String | The name of the package. It can hold lowercase ASCII letters, digits, `-`, `.` and `_`. It must be the name of the directory that holds `build.ncl`. `mip check` reports a name that breaks either rule. |
 | `build_deps` | Array&lt;BuildDep> | A list of dependencies that are needed at build time. This may be:<br>- Other packages<br>- `Subset`s of other packages<br>- `Source` objects<br>- `Local` objects |
 | `runtime_deps` | Array&lt;RuntimeDep> | A list of dependencies that are needed both at build time, and wherever the package is needed. These may be:<br>- Other packages<br>- Subsets of other packages |
 | `cmd` | String or Array&lt;String> | The command that is invoked to build the package, either as a single string or as an array of arguments. |
@@ -120,8 +120,8 @@ embedded standard library, in
 | `needs` | Needs | Any abstract needs declared on a given package. |
 | `tests` | Map&lt;String, Test> | A list of tests that are run by [`mip check`](./cli-mip.md#check). |
 | `target` | String | The target string this package supports. Defaults to the current target. |
-| `prebuilt` | Bool | The package is not built. It is the unpacked files of the first `Source` object in `build_deps`. |
-| `replace_on_cycle` | BuildSpec | A prebuilt build spec that takes this package's place where its dependencies form a cycle. Name it `<name> (prebuilt)`. `mip check` reports a cycle breaker with another name. |
+| `prebuilt` | Bool | The package is not built. It is the unpacked files of its `Source`. A prebuilt spec must have exactly one entry in `build_deps`, a `Source`, and it cannot set `cmd`, `cmds` or `replace_on_cycle`. |
+| `replace_on_cycle` | BuildSpec | An inline build spec that takes this package's place where its dependencies form a cycle. It is usually a `prebuilt` spec. Name it `<name> (prebuilt)`. `mip check` reports a cycle breaker with another name. |
 
 ## Build boxes
 
