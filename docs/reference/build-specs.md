@@ -120,7 +120,7 @@ embedded standard library, in
 | `needs` | Needs | Any abstract needs declared on a given package. |
 | `tests` | Map&lt;String, Test> | A list of tests that are run by [`mip check`](./cli-mip.md#check). |
 | `target` | String | The target string this package supports. Defaults to the current target. |
-| `prebuilt` | Bool | The package is not built. It is the unpacked files of its `Source`. A prebuilt spec must have exactly one entry in `build_deps`, a `Source`, and it cannot set `cmd`, `cmds` or `replace_on_cycle`. |
+| `prebuilt` | Bool | The package is not built. It is the unpacked files of its `Source`. Its `build_deps` must hold exactly one entry, a `Source`. A prebuilt spec cannot set the build commands (`cmd` or `cmds`) or `replace_on_cycle`. |
 | `replace_on_cycle` | BuildSpec | An inline build spec that takes this package's place where its dependencies form a cycle. It is usually a `prebuilt` spec. Name it `<name> (prebuilt)`. `mip check` reports a cycle breaker with another name. |
 
 ## Build boxes
