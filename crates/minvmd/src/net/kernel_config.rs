@@ -1421,6 +1421,7 @@ impl KernelConfig {
                 .get_mut()
                 .unwrap_or_else(PoisonError::into_inner)
                 .pins = pins;
+            fresh.node_tables.wire = std::mem::take(&mut self.node_tables.wire);
             fresh.node_tables.names = std::mem::take(&mut self.node_tables.names);
         } else {
             std::mem::swap(&mut fresh.node_tables, &mut self.node_tables);
@@ -3248,6 +3249,82 @@ mod tests {
         assert_eq!(records_at(&config, poisoned), (false, 0));
         assert!(!config.node_tables.tables.is_poisoned());
         assert!(!config.cohort_pins.tables.is_poisoned());
+    }
+
+    /// A rebuild that meets the node's tables poisoned gives the node empty
+    /// tables with its names and their wire forms: the question asked before
+    /// is gone, a question for the name is asked again, its answer is taken
+    /// by the name's wire form, and the answer's address admits the node's
+    /// TLS opening frame through the deciding entry point.
+    #[test]
+    fn a_rebuild_that_meets_the_nodes_tables_poisoned_keeps_the_nodes_wire_forms() {
+        use boxes::core::egress::TCP_SYN;
+        use netcore::node::NodeJudged;
+        let mut config = KernelConfig::new(subnet()).unwrap();
+        config.adopt_baseline(true, ["cache.example"], strings(&["cache.example"]), &[]);
+        let node = Ipv4Addr::from(config.config.sources.plan().node());
+        let resolver = subnet().dns_server();
+        let instant = |ms| netcore::time::Instant { ms };
+        let ask = |config: &KernelConfig, port: u16| {
+            config.record_question(
+                node.octets(),
+                false,
+                resolver.octets(),
+                "cache.example",
+                0x522a,
+                port,
+                instant(1),
+            )
+        };
+        assert!(ask(&config, 40000).is_some(), "the node asks its own name");
+        poison(&config.node_tables.tables);
+        config.rebuild(
+            std::iter::empty::<(Ipv4Addr, RowShape<'static>)>(),
+            Diverged::missing("test", at(9)),
+        );
+        assert!(!config.node_tables.tables.is_poisoned());
+        let asked_before =
+            config
+                .node_tables
+                .tables
+                .lock()
+                .unwrap()
+                .pins
+                .asked_live(0, 0x522a, 40000, instant(2));
+        assert!(!asked_before, "the rebuilt node's tables hold no record");
+
+        assert!(
+            ask(&config, 40001).is_some(),
+            "the node asks its name again"
+        );
+        let site = Ipv4Addr::new(203, 0, 113, 31);
+        let answer = crate::net::dns_pins::tests::dns_response("cache.example.", &[site]);
+        let answered = config.record_answer(
+            SocketAddrV4::new(resolver, 53),
+            node.octets(),
+            40001,
+            &answer,
+            instant(2),
+        );
+        assert_eq!(
+            answered.len(),
+            1,
+            "the node's table takes the answer by the name's wire form"
+        );
+        let syn = crate::net::dns_pins::tests::tcp_frame(node, 50000, site, 443, TCP_SYN);
+        let decided = config
+            .decide_egress(&syn, None, instant(3))
+            .expect("no lock is poisoned")
+            .expect("a frame to no alias needs no exposure list");
+        assert!(
+            matches!(
+                decided.outcome,
+                Some(Outcome::Node(NodeJudged::Pinned(egress)))
+                    if egress != netcore::pins::Egress::Refused
+            ),
+            "the answer's address admits the node's frame at TCP 443: {:?}",
+            decided.outcome
+        );
     }
 
     /// A question meeting a row's tables whose lock was poisoned is recorded
