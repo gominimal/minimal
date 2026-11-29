@@ -7,7 +7,8 @@ with none, by module. File work only.
                                         coverage-RUN[+RUN].tsv
 
 The statements are read from STATEMENTS.lock's per-file sections: an `items` line ending in `contract` (a function
-with a contract), and each `spec fn` / `proof fn` header of the specifications part. A place counts for a statement
+with a contract), and each `spec fn` / `proof fn` header of the specifications part, a theorem (the index cites it,
+and the lock holds it in full) or a lemma (held by digest). A place counts for a statement
 when the place's file is the statement's file and its enclosing function (computed by --judge from the control's own
 copy) has the statement's name. A name defined twice in one file (two impls) is counted once for both: said in the
 row's note.
@@ -56,7 +57,8 @@ for line in open(LOCK):
         m = re.match(r'^\s+(?:pub(?:\([^)]*\))?\s+)?(?:(?:open|closed|broadcast)\s+)*(spec|proof)\s+fn\s+(\w+)', line)
         if m:
             name = m.group(2)
-            kind = 'spec fn' if m.group(1) == 'spec' else ('theorem' if name.startswith('theorem') else 'lemma')
+            # the lock holds a theorem the index cites in full, any other lemma by digest
+            kind = 'spec fn' if m.group(1) == 'spec' else ('lemma' if '  sha256 ' in line else 'theorem')
             stm.append((cur, name, kind))
 import tomllib
 

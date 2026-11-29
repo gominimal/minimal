@@ -11,6 +11,8 @@ compiler. Verus runs of the copies are the lab's. Paths are relative to this fil
                                                          (--rejudge keeps an existing one as <id>.before-TAG.tsv)
     controls.py --confirm RUN                            confirmed = RUN where the run's places are within fail_in
     controls.py --format                                 controls.toml written again in the writer's layout
+    controls.py --digests                                the runs that count, and each control's id, state, fail_in,
+                                                         confirmed and canonical digest, as JSON (statements.py's lock)
     controls.py --lists OUT [--run RUN[,RUN]] [--crate SRC]  one Markdown list per module, from the file and the
                                                          results (default: the runs the file names)
 
@@ -635,6 +637,12 @@ def main(a):
         return confirm(opt('--confirm'))
     if '--format' in a:
         return format_file()
+    if '--digests' in a:
+        doc = load_doc()
+        json.dump({'runs': doc.get('runs'), 'control': [
+            {'id': c.get('id'), 'state': c.get('state'), 'fail_in': c.get('fail_in', []),
+             'confirmed': field(c, 'confirmed'), 'digest': digest(c)} for c in doc.get('control', [])]}, sys.stdout)
+        return
     if '--lists' in a:
         return lists(opt('--lists'), opt('--run'), crate)
     print(__doc__)

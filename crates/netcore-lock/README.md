@@ -4,15 +4,15 @@ The gates that keep `crates/netcore`'s claims fixed. A proof checker says a proo
 
 | File | What it is |
 |---|---|
-| `statements.py` | The text lock's extractor and gate: `--check`, `--write`, `--counts` |
-| `STATEMENTS.lock` | The text lock: every specification, contract, lemma statement, Kani harness, cited unit check, registry row and control, extracted from the source |
+| `statements.py` | The text lock's extractor and gate: `--check`, `--write`, `--counts`, `--items`, `--index` |
+| `STATEMENTS.lock` | The text lock: every specification, public contract, theorem statement, cited unit check and registry row in full, every lemma statement, private contract and Kani function by digest, and each control by one line, extracted from the source |
 | `view.py` | The second lock: the verifier's own account of the crate (the `crate.vir` that `verus --log vir` writes), digested per function, compared with the text lock's items |
 | `VIEW.lock` | The second lock, as written from that account |
 | `statements_selftest.py` | Attacks both locks must catch, honest edits they must pass, and the known gaps they let through, each run on a copy |
 | `controls.toml` | The negative controls: for each, the edit to the crate, what it breaks, where the verifier must reject it, and the run that showed it |
 | `controls.py`, `scan.py` | The controls' tool: `--check` (every live control applies to the crate exactly once, and is bound to its recorded run), `--cut` (one changed copy per control), `--judge` (reads the verifier's output for each copy, naming each place's function by `scan.py`), `--confirm`, `--format`, `--lists` |
 | `coverage-by-statement.py` | For every statement in the lock, how many controls the runs rejected inside it |
-| `headers/`, `results/` | The paragraph at the top of each generated list, and the runs the lists cite |
+| `headers/`, `results/` | The paragraph at the top of each list `controls.py --lists` writes, and the recorded runs |
 
 ## How to run
 
@@ -21,14 +21,19 @@ python3 statements.py --check                  # the gate: exit 1 on any differe
 python3 statements.py --write                  # after reading the diff
 python3 view.py --check --vir CRATE.VIR        # the second lock, against a dump of the same source
 python3 statements_selftest.py --vir CRATE.VIR # every attack, honest edit and gap, on copies
-python3 controls.py --check                    # every live control applies to the crate and is bound to its run (Python 3.11 or later)
+python3 controls.py --check                    # every live control applies to the crate and is bound to its run
+python3 controls.py --lists OUT                # the controls by module, as Markdown, from the file and the runs
 ```
+
+The scripts need Python 3.11 or later.
 
 The crate defaults to `../netcore`. The CI script whose pinned count the lock holds defaults to `../../scripts/verus.sh`; `--verus-script PATH` names another. Each script restarts itself in Python's isolated mode before its first import, so no file beside it and no `PYTHONPATH` can answer an import; `scan.py` is a module, which `controls.py` and `coverage-by-statement.py` load by its path, without adding their directory to the search path. `scripts/verus.sh` runs the verifier with the dump and then `statements.py --check`, `view.py --check`, `controls.py --check` and the self-test on the same dump, and fails on any of them.
 
 ## What is locked, and what is free
 
-Locked: the manifest; every specification function whole; every `requires`, `ensures`, `recommends` and `decreases` of a function; the statement of every lemma and theorem; every Kani harness and its helpers, whole; the unit checks a row of the theorem index cites, with their helpers; the rows of `axioms/REGISTRY.md`; the rows of every control table in `crates/netcore/verus/`; `controls.toml` whole; the theorem index in `src/lib.rs`, every path it cites naming an item of the crate; the count the CI script pins; a digest of each file of `results/`; and a digest of each script here, `scan.py` and `coverage-by-statement.py` included.
+Locked: the manifest; every specification function whole; every `requires`, `ensures`, `recommends` and `decreases` of a function; the statement of every lemma and theorem; every Kani harness and its helpers; the unit checks a row of the theorem index cites, with their helpers; the rows of `axioms/REGISTRY.md`; each control of `controls.toml` and the runs that count; the theorem index in `src/lib.rs`, every path it cites naming an item of the crate; the count the CI script pins; a digest of each file of `results/`; and a digest of each script here, `scan.py` and `coverage-by-statement.py` included.
+
+The lock holds in full what states a claim to the outside: `src/lib.rs`, the items, every specification function, the statement of every proof function the index in `src/lib.rs` cites by `module::name` (a theorem: the tier is set by the index, not by a name), every contract on a public function (under the function's name; its signature is in the items), the cited unit checks and the lines of the Kani code outside its functions. It holds by digest, the sha256 of exactly the text it would hold in full, keyed by name: the statement of every other proof function (a lemma), every contract on a private function with its signature, and each Kani function with the attributes above it. A change to either shows as a changed line, and `--check` prints the current text of each item held by digest whose digest changed. Each control is one line: its id, state, `fail_in` and `confirmed` in clear, and its canonical digest (below), in the order of the ids.
 
 Free: proof bodies, `proof!` blocks, loop invariants, function bodies, comments outside `src/lib.rs`, unit tests no row cites, and prose files.
 
@@ -40,7 +45,7 @@ The text lock reads what is written. `view.py` reads what the verifier resolved:
 
 ## Negative controls
 
-A control is a deliberate defect in a copy of the crate, which the verifier must reject inside the functions the control names. Each name of a live control's `fail_in` is `fn`, `Impl::fn` or `module::fn`, and exactly one function of the verified part of the crate answers to it; `controls.py --check` refuses a name that none, or more than one, answers to. `controls.toml` is the file of record. The lists in `crates/netcore/verus/` are generated from it and from `results/`, and are not edited by hand. A control is live (run on every text), accepted with a reason (the verifier accepts it, and why that is fine), retired or not cuttable (with a reason), or caught by the compiler. An error whose message is exactly the verifier's resource-limit message (`controls.py`'s `RLIMIT`) is recorded as a cost, never as a place; any other error is a place, whatever its message says. A cost is the function's `rlimit` in the verifier's per-function breakdown of that run: its total over its queries, not the count at which the solver gave up.
+A control is a deliberate defect in a copy of the crate, which the verifier must reject inside the functions the control names. Each name of a live control's `fail_in` is `fn`, `Impl::fn` or `module::fn`, and exactly one function of the verified part of the crate answers to it; `controls.py --check` refuses a name that none, or more than one, answers to. `controls.toml` is the file of record. `controls.py --lists OUT` writes a list of the controls of each module from it and from `results/`, for reading; the lists are not kept in the tree, and `scripts/verus.sh` checks that they can be written. A control is live (run on every text), accepted with a reason (the verifier accepts it, and why that is fine), retired or not cuttable (with a reason), or caught by the compiler. An error whose message is exactly the verifier's resource-limit message (`controls.py`'s `RLIMIT`) is recorded as a cost, never as a place; any other error is a place, whatever its message says. A cost is the function's `rlimit` in the verifier's per-function breakdown of that run: its total over its queries, not the count at which the solver gave up.
 
 `controls.toml` holds one `[[control]]` table per control, each field on a line of its own and each edit table inline on a line of its own, with no blank lines. A field left out has its default, the same for every reader (`controls.py`'s `DEFAULTS`: `clause` and `what` empty, `kind` verus, `confirmed` seeded), and the layout leaves out every field at its default. `--confirm` and `--format` write the file from its parsed tables in that layout, and write nothing unless the text reads back as the same tables; `--format` also refuses a change to any control's digest.
 
@@ -58,5 +63,4 @@ The runs that count are named by `runs` at the head of `controls.toml`. `control
 The self-test lists what these gates let through, and checks that each still passes, so the list stays true:
 
 - a module's own statement of its theorems in a doc comment outside `src/lib.rs` (comments are free there; the index in `src/lib.rs` is locked);
-- a non-live control's reason edited in a generated list alone (the list's second table is not a control table; `controls.toml`, which is locked, still holds the reason);
 - the crate's README (free prose).

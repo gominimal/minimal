@@ -16,7 +16,7 @@ This script extracts every statement of the crate into one text,
 `STATEMENTS.lock`, so that such a change is a visible diff in a file whose
 owner is a person, and the gate fails until that file is updated on purpose.
 
-What is locked, as text:
+What is locked:
   * every file under the crate, by name and by how the lock holds it;
   * the manifest, and the crate root (`src/lib.rs`) whole, its doc comments
     included: the theorem index is written there;
@@ -24,20 +24,28 @@ What is locked, as text:
     order: each import, each type and constant whole, each function's
     signature and attributes; a function that carries no contract, whole;
   * in each `verus! { ... }` block: every specification function whole, and
-    every proof function's attributes and signature with its `requires`,
-    `ensures` and `decreases`, but not its body;
-  * every `verus_spec` contract on an executable function, with the
-    function's signature; not the contracts of loops (their invariants);
-  * every item under `#[cfg(kani)]`, whole: a harness has no proof body;
+    the attributes and signature with `requires`, `ensures` and `decreases`,
+    but not the body, of every proof function the theorem index in
+    `src/lib.rs` cites by `module::name`; of every other proof function
+    (a lemma), the sha256 of that same text;
+  * every `verus_spec` contract on a public executable function, whole, its
+    signature being in the items; of a private one, the sha256 of its
+    contract and signature; not the contracts of loops (their invariants);
+  * every item under `#[cfg(kani)]`: the lines outside its functions whole,
+    and the sha256 of each function with the attributes above it (a harness
+    has no proof body, so this is all of it);
   * the unit checks a row of the theorem index cites (CITED_TESTS), each
     function whole; the rest of the test module is free;
   * the line `expect netcore <count>` of the CI script that runs Verus, and
     that script but for other crates' counts, by hash;
   * the rows of `axioms/REGISTRY.md`;
-  * the rows of every table of a control document (`verus/*.md`; the copies
-    in `public/controls/` are regenerated from these and are free) whose header names where a control must fail,
-    the harness that must fail, or a control's replacement text;
-And by content hash: this script and its selftest.
+  * of `controls.toml`, the runs that count and, for each control, its id,
+    state, `fail_in` and `confirmed`, and the sha256 of its canonical text
+    (`controls.py --digests`);
+  * by sha256: each file of `results/`, and this script, its selftest and
+    the other scripts beside it.
+`--check` prints, beside the diff, the current text of each item held by
+digest whose digest changed.
 
 Free: proof bodies, `proof!`, `proof_decl!` and `proof_with!` blocks, loop
 invariants, the bodies of functions with a contract, comments (but in
@@ -50,8 +58,9 @@ not run over a line end, and every compiler condition is judged a second
 time by lines alone, where no string can hide it.
 
 What this cannot do: it reads text, and what Verus checks is decided by the
-compiler. The template's second lock (`view.py`, what Verus reports having
-checked) is not adapted for this crate.
+compiler. The second lock, `view.py`, reads what Verus reports having
+checked and compares it with the items this script lists (`--items`).
+Needs Python 3.11 or later, for `controls.py --digests`.
 """
 
 import sys
@@ -68,6 +77,7 @@ import difflib
 import hashlib
 import os
 import re
+import subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CRATE = os.path.join(os.path.dirname(HERE), "netcore")
@@ -104,10 +114,8 @@ FILES = [
     (r"Cargo\.toml", "text"),
     (r"src/[a-z]+\.rs", "source"),
     (r"axioms/REGISTRY\.md", "rows"),
-    (r"verus/[A-Za-z0-9-]+\.md", "controls"),
-    # Prose, designs, drafts and the fuzz crate: not compiled into netcore and not a statement. The
-    # controls in `public/controls/` are regenerated from `verus/`, which is the record.
-    (r"README\.md|public/README\.md|public/controls/[A-Za-z]+\.md|design/[A-Za-z0-9-]+\.md", "free"),
+    # Prose, designs, drafts and the fuzz crate: not compiled into netcore and not a statement.
+    (r"README\.md|public/README\.md|design/[A-Za-z0-9-]+\.md", "free"),
     (r"next/[a-z0-9-]+\.(md|rs)|fuzz/Cargo\.toml|fuzz/fuzz_targets/[a-z_]+\.rs", "free"),
 ]
 
@@ -182,13 +190,12 @@ AFTER_SPINOFF = re.compile(r"(pub )?proof fn [a-z0-9_]+\(.*")
 LEAVES_A_LINE = re.compile(r"\b(?:return|break|continue)\b|\?")
 GHOST_QUALIFIERS = {"open", "closed", "spec", "proof"}
 STARTS_A_GHOST_ITEM = GHOST_QUALIFIERS | {"#", "pub", "fn"}
-# A control document's table is a table of controls when its header names where a control must fail, the
-# harness that must fail, or the replacement text a control applies.
-CONTROL_HEADER = re.compile(r"fail|harness|replacement", re.IGNORECASE)
 REGISTRY_ROW = re.compile(r"\| [A-Z]+[0-9]+ \|")
 # A name the theorem index cites: a path of the crate in a code span on a row of a table in `src/lib.rs`.
 INDEX_ROW = "//! |"
 CITED = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+)`")
+# A run of names the index cites by its ends, `m::name3` to `m::name8`: it cites each name between, too.
+CITED_RUN = re.compile(r"`([A-Za-z_][A-Za-z0-9_:]*?)([0-9]+)` to `\1([0-9]+)`")
 
 Token = collections.namedtuple("Token", "kind text line")
 RAW_STRING = re.compile(r'[bc]?r(#*)"')
@@ -205,6 +212,8 @@ CLOSES = {"(": ")", "[": "]", "{": "}"}
 
 
 ITEMS = []
+# The text of each item the lock holds by digest, by (file, the lock's line for it): what `--check` shows of it.
+DIGESTED = {}
 # The items the theorem index cites, once the crate is read: [(path, item)].
 INDEX = []
 
@@ -764,8 +773,17 @@ def condition(relative, lines, number, within):
     return last, None
 
 
-def ghost_blocks(relative, lines):
-    """The `verus! { ... }` blocks, with each lemma's proof body left out; and the lines of those bodies."""
+def held_by_digest(relative, label, text):
+    """The lock's line for an item it holds by digest: `label` and the sha256 of `text`, the item's lines as the
+    lock would hold them in full (without the lock's indent), joined by line feeds. The text is kept for `--check`."""
+    line = f"{label}  sha256 {hashlib.sha256(text.encode()).hexdigest()}"
+    DIGESTED[(relative, line)] = text
+    return line
+
+
+def ghost_blocks(relative, lines, theorems=frozenset()):
+    """The `verus! { ... }` blocks, with each lemma's proof body left out; and the lines of those bodies. A proof
+    function the theorem index names (`theorems`: names) is held in full, any other by digest."""
     out, bodies, index = [], [], 0
     while index < len(lines):
         if lines[index] != "verus! {":
@@ -777,23 +795,44 @@ def ghost_blocks(relative, lines):
             out.append(line)
             index += 1
             if re.match(r"(pub )?proof fn ", line):
-                # The statement runs to a line that is exactly `{`; the body to exactly `}`.
+                # The statement runs to a line that is exactly `{`; the body to exactly `}`. The attributes and
+                # comments just above belong to it.
+                statement = [out.pop()]
+                while out and isinstance(out[-1], str) and (not out[-1].strip() or out[-1].lstrip().startswith(("#[", "//"))):
+                    statement.insert(0, out.pop())
                 while lines[index] != "{":
                     if lines[index] == "} // verus!":
                         raise Refused(f"{relative}:{index + 1}: a lemma whose body does not start on a line `{{`")
-                    out.append(lines[index])
+                    statement.append(lines[index])
                     index += 1
                 opened = index + 1
                 while lines[index] != "}":
                     index += 1
                 bodies.append((opened, index + 1))
-                out.append("{ proof }")
+                statement.append("{ proof }")
+                out.append((re.match(r"(?:pub )?proof fn ([A-Za-z0-9_]+)", line).group(1), statement))
                 index += 1
             if index >= len(lines):
                 raise Refused(f"{relative}: a ghost block that does not close on a line `}} // verus!`")
         out.append("")
         index += 1
-    return code(out), bodies
+    held, text = [], []
+    for entry in out + [None]:
+        if isinstance(entry, str):
+            text.append(entry)
+            continue
+        held.extend(code(text))
+        text = []
+        if entry is not None:
+            name, statement = entry
+            statement = code(statement)
+            if name in theorems:
+                held.extend(statement)
+            else:
+                label = re.match(r"(?:pub(?:\([a-z]+\))? )?proof fn [A-Za-z0-9_]+", next(
+                    one for one in statement if re.match(r"(pub )?proof fn ", one))).group(0)
+                held.append(held_by_digest(relative, label, "\n".join(statement)))
+    return held, bodies
 
 
 def bracketed(relative, lines, start):
@@ -826,7 +865,8 @@ def contracts(relative, lines):
         first = lines[after].lstrip()
         if first.startswith(("while ", "for ", "loop ")):
             continue  # a loop invariant: part of the proof
-        if not re.match(r"(pub(\([a-z]+\))? )?(const )?fn ", first):
+        function = re.match(r"(pub(\([a-z]+\))? )?(const )?fn ([A-Za-z0-9_]+)", first)
+        if not function:
             raise Refused(f"{relative}:{after + 1}: a contract on something that is not a function or a loop")
         signature = []
         while True:
@@ -834,18 +874,51 @@ def contracts(relative, lines):
             if without_comment(lines[after]).rstrip().endswith("{"):
                 break
             after += 1
-        out.extend(line.strip() for line in code(attribute + signature))
-        out.append("")
+        # A public contract is held in full under the function's name; its signature is in the items above. A
+        # private one, with its signature, by digest.
+        if function.group(1):
+            clauses = [line.strip() for line in code(attribute)]
+            out.append(f"fn {function.group(4)}  {clauses[0]}")
+            out.extend(clauses[1:])
+        else:
+            whole = "\n".join(line.strip() for line in code(attribute + signature))
+            out.append(held_by_digest(relative, f"fn {function.group(4)}  contract", whole))
         count += 1
     return out, count, spans
 
 
-def kani_text(spans, lines):
-    """Every item for Kani alone, whole but for comments: what a harness lets in and how far it unwinds is what it claims."""
+def braces(line):
+    """How many more `{` than `}` a line of code holds, outside strings and character literals."""
+    line = re.sub(r'"(?:[^"\\]|\\.)*"|\'(?:\\.|[^\\\'])\'', "", line)
+    return line.count("{") - line.count("}")
+
+
+def kani_text(relative, spans, lines):
+    """Every item for Kani alone, but for comments: what a harness lets in and how far it unwinds is what it claims.
+    Each function, with the attributes just above it, is held by digest; the lines around them in full."""
     out = []
     for first, last in spans:
-        out.append(f"Kani code, whole: {lines[first].strip().rstrip(' {')}")
-        out.extend("  " + line for line in code(lines[first - 1:last]))
+        out.append(f"Kani code: {lines[first].strip().rstrip(' {')}")
+        region, index = code(lines[first - 1:last]), 0
+        while index < len(region):
+            function = re.match(r"(\s*)(?:pub(?:\([a-z]+\))? )?(?:const )?fn ([A-Za-z0-9_]+)", region[index])
+            if not function:
+                out.append("  " + region[index])
+                index += 1
+                continue
+            start = index
+            while start > 0 and region[start - 1].startswith(function.group(1) + "#[") and out[-1] == "  " + region[start - 1]:
+                start -= 1
+                out.pop()
+            depth, opened = 0, False
+            while True:
+                depth += braces(region[index])
+                opened = opened or "{" in region[index]
+                index += 1
+                if opened and depth <= 0 or index == len(region):
+                    break
+            label = f"{function.group(1)}kani fn {function.group(2)}"
+            out.append("  " + held_by_digest(relative, label, "\n".join(region[start:index])))
         out.append("")
     return out
 
@@ -872,14 +945,15 @@ def files():
     return dict(sorted(out.items())), refused
 
 
-def source(relative):
-    """One source file read both ways: (the lock's lines for it, what is refused in it, what was counted)."""
+def source(relative, theorems=frozenset()):
+    """One source file read both ways: (the lock's lines for it, what is refused in it, what was counted).
+    `theorems`: the names of this file's proof functions the theorem index cites, held in full."""
     lines = read(relative)
     spans = regions(relative, lines)
     refused = refusals(relative, lines, spans)
     tokens = Source(relative, lines)
     refused.extend(tokens.found)
-    statements, bodies = ghost_blocks(relative, lines)
+    statements, bodies = ghost_blocks(relative, lines, theorems)
     contract_text, contract_count, contract_spans = contracts(relative, lines)
     if sorted(bodies) != sorted(tokens.proof_bodies):
         refused.append(f"{relative}: the lemmas' bodies are not the same read by lines and as tokens")
@@ -950,13 +1024,14 @@ def source(relative):
     out.extend("  " + line for line in tokens.inventory)
     if statements:
         out.append("")
-        out.append("the specifications, and the lemmas' statements (`{ proof }` stands for a body):")
+        out.append("the specifications, the statements of the theorems the index cites (`{ proof }` stands for a body),"
+                   " and the other lemmas' statements by digest:")
         out.extend("  " + line for line in statements)
     if contract_text:
         out.append("")
-        out.append("the contracts on functions:")
-        out.extend("  " + line if line else "" for line in contract_text)
-    out.extend(kani_text(spans["kani"], lines))
+        out.append("the contracts on functions (a public one in full, its signature in the items above; a private one by digest):")
+        out.extend("  " + line for line in contract_text)
+    out.extend(kani_text(relative, spans["kani"], lines))
     if cited_text:
         out.append("the unit checks the theorem index cites:")
         out.extend("  " + line for line in cited_text)
@@ -985,11 +1060,14 @@ def table_rows(relative, header=None):
 
 
 def index_names(lines):
-    """The paths the theorem index cites: each code span that is a path, on a table row of `src/lib.rs`; once each, in order."""
+    """The paths the theorem index cites: each code span that is a path, on a table row of `src/lib.rs`, and each
+    path of a run written by its ends (CITED_RUN); once each, in order."""
     found = []
     for line in lines:
         if line.startswith(INDEX_ROW):
-            found.extend(path for path in CITED.findall(line) if path not in found)
+            between = [f"{stem}{number}" for stem, first, last in CITED_RUN.findall(line)
+                       for number in range(int(first) + 1, int(last))]
+            found.extend(path for path in CITED.findall(line) + between if path not in found)
     return found
 
 
@@ -1025,6 +1103,25 @@ def cited(held):
     return [(path, resolve(path, modules)) for path in index_names(root)]
 
 
+def manifest_lines():
+    """The controls as the lock holds them: from `controls.py --digests` beside this script, which alone defines a
+    control's canonical text; one line each, in the order of their ids, so that the order of the tables is free."""
+    import json
+    done = subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "controls.py"), "--digests"],
+                          capture_output=True, text=True, check=False)
+    try:
+        found = json.loads(done.stdout)
+        controls = sorted(found["control"], key=lambda one: one["id"])
+    except (ValueError, KeyError, TypeError):
+        raise Refused(f"controls.py --digests does not read {MANIFEST}: {(done.stdout + done.stderr)[:2000]}") from None
+    if len({one["id"] for one in controls}) != len(controls):
+        raise Refused(f"{MANIFEST}: two controls of one id")
+    compact = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return [f"  runs {compact(found['runs'])}"] + [
+        f"  {one['id']}  {one['state']}  fail_in {compact(one['fail_in'])}  confirmed {one['confirmed']}  {one['digest']}"
+        for one in controls]
+
+
 def lock_text():
     """(the text of the lock, the counts of what it holds)."""
     out, counts = [], collections.Counter()
@@ -1032,14 +1129,20 @@ def lock_text():
     out.append("# A change here changes what is claimed. It is made on purpose, by `--write`, and reviewed by the owner.")
     held, refused = files()
     out.append("")
-    out.append("==== the crate's files (text: whole below; source: its statements below; rows and controls: their rows below; free: not locked)")
+    out.append("==== the crate's files (text: whole below; source: its statements below; rows: their rows below; free: not locked)")
     out.extend(f"  {how:8} {relative}" for relative, how in held.items())
     out.append("")
     out.append("==== Cargo.toml (what is built), but for comments")
     out.extend("  " + line for line in read("Cargo.toml") if line.strip() and not line.lstrip().startswith("#"))
+    # The proof functions the theorem index names by `module::name` are its theorems: held in full.
+    root = read("src/lib.rs") if "src/lib.rs" in held else []
+    theorems = collections.defaultdict(set)
+    for path in index_names(root):
+        if path.count("::") == 1:
+            theorems[f"src/{path.split('::')[0]}.rs"].add(path.split("::")[1])
     for relative in (relative for relative, how in held.items() if how == "source"):
         try:
-            text, found, found_counts = source(relative)
+            text, found, found_counts = source(relative, frozenset(theorems[relative]))
         except Refused as refusal:
             refused.append(str(refusal))
             continue
@@ -1061,29 +1164,19 @@ def lock_text():
         if line.startswith("  ") and not REGISTRY_ROW.match(line[2:]):
             refused.append(f"axioms/REGISTRY.md: a row without an id: {line.strip()}")
     out.append("")
-    out.append("==== the control documents, the rows of each table that says where a control must fail")
-    for relative in (relative for relative, how in held.items() if how == "controls"):
-        try:
-            found = table_rows(relative, CONTROL_HEADER)
-        except Refused as refusal:
-            refused.append(str(refusal))
-            continue
-        out.extend(found)
-        counts["control rows"] += sum(line.startswith("  ") for line in found)
-        counts["control tables"] += sum(not line.startswith("  ") for line in found)
-    out.append("")
-    out.append(f"==== {MANIFEST} (every control, what it breaks and where it must fail), whole but for blank lines")
+    out.append(f"==== {MANIFEST} (the runs that count; each control by id: its state, where it must fail, the run that"
+               " confirmed it, and the sha256 of its canonical text, as `controls.py --digests` gives them)")
     manifest = os.path.join(HERE, MANIFEST)
-    if not os.path.isfile(manifest):
+    if not os.path.isfile(manifest) or os.path.islink(manifest):
         refused.append(f"{manifest}: the control manifest is not there")
     else:
         try:
-            lines = read(manifest, ALSO_IN_DOCUMENTS)
+            read(manifest, ALSO_IN_DOCUMENTS)
+            held_controls = manifest_lines()
+            out.extend(held_controls)
+            counts["manifest controls"] = len(held_controls) - 1
         except Refused as refusal:
             refused.append(str(refusal))
-            lines = []
-        out.extend("  " + line for line in lines if line.strip())
-        counts["manifest controls"] = sum(line.strip() == "[[control]]" for line in lines)
     out.append("")
     out.append("==== the verified count CI pins (scripts/verus.sh, or the script `--verus-script` names)")
     if not os.path.isfile(VERUS_SCRIPT):
@@ -1204,6 +1297,13 @@ def main():
     print("\nwhere the statements changed (file, and the part of its section):")
     for place in places(old, new):
         print(f"  {place}")
+    was, now = {line.strip() for line in old}, {line.strip() for line in new}
+    shown = [(relative, line) for relative, line in DIGESTED if line.strip() in now - was]
+    if shown:
+        print("\nthe current text of each item held by digest whose digest changed:")
+        for relative, line in shown:
+            print(f"  {relative}: {line.split('  sha256 ')[0].strip()}")
+            print("\n".join("      " + one for one in DIGESTED[(relative, line)].split("\n")))
     print("\nTHE STATEMENTS CHANGED. If the change is intended, the owner runs `--write` and reviews the diff.")
     return 1
 

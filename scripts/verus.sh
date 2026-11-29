@@ -109,6 +109,15 @@ locks() {
         echo "verus.sh: $1 FAILED: the controls do not apply to the crate, or not as their run records" >&2
         failed=1
     fi
+    # The lists of the controls by module are written from controls.toml and
+    # the runs on demand, and not kept; that they can be written is checked.
+    lists="$(mktemp -d)"
+    if [ -f "$dir/controls.py" ] &&
+        ! python3 -I -B "$dir/controls.py" --lists "$lists" --crate "$root/crates/$1/src" >/dev/null; then
+        echo "verus.sh: $1 FAILED: controls.py --lists does not write the lists of the controls" >&2
+        failed=1
+    fi
+    rm -rf "$lists"
     if [ -f "$dir/statements_selftest.py" ] &&
         ! python3 -I -B "$dir/statements_selftest.py" --vir "$2" --crate "$root/crates/$1" \
             --verus-script "$root/scripts/verus.sh"; then
