@@ -1981,10 +1981,11 @@ impl KernelConfig {
         let dnsa::Answer::Read(given) = dnsa::answer_addresses(datagram) else {
             return said;
         };
-        // The floor first, as the kernel's own answer does (netcore, GD2): no
-        // address of the plane or of the plan's own block reaches a box's DNS
-        // table, wherever the plan lies. For a plan inside the plane it
-        // removes nothing the check below would admit (FL1).
+        // The floor first, applied here: `answer::answer` does not floor, so
+        // this call is what keeps an address of the plane or of the plan's own
+        // block out of a box's DNS table, wherever the plan lies. For a plan
+        // inside the plane it removes nothing the check below would admit
+        // (FL1).
         let addrs = rebind::floor(&plan, &given.addrs);
         let own = [plan.gateway(), plan.host_alias()];
         let offered = Offered {
