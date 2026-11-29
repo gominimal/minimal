@@ -3445,7 +3445,7 @@ mod proofs {
     //! Bounded checks of the compiled code against a second reading of what
     //! each operation does, written with plain scans of the contents.
     //!
-    //! As for `Pool`: one operation, from an arbitrary table that satisfies
+    //! One operation, from an arbitrary table that satisfies
     //! the invariant, with arbitrary arguments. An arbitrary table here has
     //! unused slots and positions in any order of the slab. What the table
     //! holds afterwards is read by row and key through arbitrary indices,
