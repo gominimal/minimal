@@ -11781,12 +11781,12 @@ axioms/REGISTRY.md:| Id | What became of it |
 
 ==== the recorded runs of the controls (results/ beside this script; sha256 of each file)
   7d84d9e5b3a2715fc7363b57b87d47f3de223eafdd4332ac56b2c38dca80cb84  results/README.md
-  77ec8f465e3b57fe7d385a8008696c024aac5f9d1b1119aa632ce1663f9fefa1  results/cost.md
+  72105d17fe0ea2f36c3ff2ee3ec403532873990698ae5e53f711e653479255c9  results/cost.md
   1a9946bd2398adba104a8a081b6c58e1045db28bde69a8ddfa2783a679001ae5  results/run-1.tsv
 
 ==== the gates themselves (sha256; a change here is reviewed in the script's own diff)
-  71a06d6480ec358bf2b70c023cba8dea508467986dfdc68f9e02fc01a1538a87  statements.py
-  2e5f0ed859b4f083e1f698f3a73b815676ef1e8e7840ba29416b7165256d9d98  statements_selftest.py
+  edc7ce0f01b8cada40a6eac9c32d91a18c52983fc0ff32e86ec2413ab883f394  statements.py
+  a7e0e91c8e8b1f72f41e5e359e10a81a23aeb69594598b5c003cbfa451bbdb8a  statements_selftest.py
   7a33de323873bd6e5a52635e68cedcc8437e1ae36a704b78c5fc1df802264b7c  view.py
   a57a9f3959b107068f2c6445f4ab70ecce97c2a5bbdb3b856ecf67f82915eecd  controls.py
   9da03cf5b93ca2968a522a968aab640dac151b55cea1ce162fdb3e94e166539a  scan.py

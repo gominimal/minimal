@@ -114,9 +114,8 @@ FILES = [
     (r"Cargo\.toml", "text"),
     (r"src/[a-z]+\.rs", "source"),
     (r"axioms/REGISTRY\.md", "rows"),
-    # Prose, designs, drafts and the fuzz crate: not compiled into netcore and not a statement.
-    (r"README\.md|public/README\.md|design/[A-Za-z0-9-]+\.md", "free"),
-    (r"next/[a-z0-9-]+\.(md|rs)|fuzz/Cargo\.toml|fuzz/fuzz_targets/[a-z_]+\.rs", "free"),
+    # The crate's README: prose, not compiled into netcore and not a statement.
+    (r"README\.md", "free"),
 ]
 
 # Beside printable ASCII and the line feed, the characters a file may hold. Source and manifest: none.
@@ -194,7 +193,8 @@ REGISTRY_ROW = re.compile(r"\| [A-Z]+[0-9]+ \|")
 # A name the theorem index cites: a path of the crate in a code span on a row of a table in `src/lib.rs`.
 INDEX_ROW = "//! |"
 CITED = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+)`")
-# A run of names the index cites by its ends, `m::name3` to `m::name8`: it cites each name between, too.
+# A run of names the index cites by its ends on one row, `m::name3` to `m::name8`: it cites `m::name<k>` for each
+# number k between the two, by number, not by the order of the source.
 CITED_RUN = re.compile(r"`([A-Za-z_][A-Za-z0-9_:]*?)([0-9]+)` to `\1([0-9]+)`")
 
 Token = collections.namedtuple("Token", "kind text line")

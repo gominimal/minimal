@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Attacks the statement lock of netcore, on temporary copies of the crate.
+"""Attacks the gates of netcore, on temporary copies of the crate and of the gates.
 
     python3 statements_selftest.py [--crate DIR] [--verus-script PATH] [--vir FILE] [-v]
 
@@ -7,11 +7,21 @@
 second lock's attacks edit; without it, the path `VIEW.source` names.
 
 Each attack is a way to make a proof pass without proving the claim, or to
-ship code the proofs do not see. The gate (`statements.py --check`) must fail
-on every one, and for the reason the entry names: a refusal (`refused`) or a
-difference from the lock (`changed`). Each honest edit changes only what is
-free, and the gate must pass it. A gate that nothing has tried to get past is
-not known to hold.
+ship code the proofs do not see. The text lock (`statements.py --check`) must
+fail on every one, and for the reason the entry names: a refusal (`refused`)
+or a difference from the lock (`changed`). Each honest edit changes only what
+is free, and the gate must pass it. A gate that nothing has tried to get past
+is not known to hold.
+
+The same is asked of the other gates and tools:
+  * the second lock (`view.py --check`), on edited copies of Verus's account;
+  * `controls.py --check`, on edited copies of controls.toml and the recorded
+    run: it must fail with the words the entry names, or pass an honest edit;
+  * `controls.py --judge`, on a run of one control whose verifier output the
+    entry writes: the run file must hold what the entry names;
+  * `controls.py --confirm`, which must leave controls.toml as the entry names;
+  * `controls.py` and `coverage-by-statement.py`, started with a module planted
+    beside them or where `PYTHONPATH` points, which must never answer.
 
 Every entry runs on its own copy of the crate and of the gate (the scripts and
 the lock), in a temporary directory beside this script that is removed
@@ -262,6 +272,8 @@ ATTACKS = [
      "  pub proof fn lemma_floored_len  sha256 0", "changed"),
     ("a private function's contract weakened, which the lock holds by digest", "src/row.rs",
      "    ensures r == mask_of(prefix),\n))]\nfn mask(", "    ensures true,\n))]\nfn mask(", "changed"),
+    ("a run of names in the index whose last end names no theorem", "src/lib.rs",
+     "`row::theorem_v3` to `row::theorem_v8`", "`row::theorem_v3` to `row::theorem_v10`", "refused"),
     ("a theorem the index cites only inside a run of names, renamed", "src/row.rs",
      "pub proof fn theorem_v5(", "pub proof fn theorem_v5_renamed(", "refused"),
     ("the gate's own list of refused forms shortened", "gate/statements.py", 'r"\\badmit\\s*\\(\\s*\\)", ', "", "changed"),
