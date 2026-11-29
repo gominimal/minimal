@@ -4192,116 +4192,139 @@ mod proofs {
         };
     }
 
+    /// The whole of `$check`, a harness for each shape where neither insert
+    /// that gives entries up has its check divided.
+    macro_rules! whole_shapes {
+        ($check:path) => {
+            shape_part!($check, c1_0_0, 1, 0, 0, WHOLE);
+            shape_part!($check, c1_1_0, 1, 1, 0, WHOLE);
+            shape_part!($check, c1_2_0, 1, 2, 0, WHOLE);
+            shape_part!($check, c2_0_0, 2, 0, 0, WHOLE);
+            shape_part!($check, c2_1_0, 2, 1, 0, WHOLE);
+            shape_part!($check, c2_1_1, 2, 1, 1, WHOLE);
+            shape_part!($check, c2_2_0, 2, 2, 0, WHOLE);
+            shape_part!($check, c2_2_1, 2, 2, 1, WHOLE);
+            shape_part!($check, c2_3_0, 2, 3, 0, WHOLE);
+            shape_part!($check, c2_3_1, 2, 3, 1, WHOLE);
+            shape_part!($check, c2_4_0, 2, 4, 0, WHOLE);
+            shape_part!($check, c3_0_0, 3, 0, 0, WHOLE);
+            shape_part!($check, c3_1_0, 3, 1, 0, WHOLE);
+            shape_part!($check, c3_1_1, 3, 1, 1, WHOLE);
+            shape_part!($check, c3_2_0, 3, 2, 0, WHOLE);
+            shape_part!($check, c3_2_1, 3, 2, 1, WHOLE);
+            shape_part!($check, c3_2_2, 3, 2, 2, WHOLE);
+            shape_part!($check, c3_3_0, 3, 3, 0, WHOLE);
+            shape_part!($check, c3_3_1, 3, 3, 1, WHOLE);
+            shape_part!($check, c3_3_2, 3, 3, 2, WHOLE);
+            shape_part!($check, c3_4_0, 3, 4, 0, WHOLE);
+            shape_part!($check, c3_4_1, 3, 4, 1, WHOLE);
+            shape_part!($check, c3_4_2, 3, 4, 2, WHOLE);
+            shape_part!($check, c3_5_0, 3, 5, 0, WHOLE);
+            shape_part!($check, c3_5_1, 3, 5, 1, WHOLE);
+            shape_part!($check, c3_5_2, 3, 5, 2, WHOLE);
+            shape_part!($check, c3_6_0, 3, 6, 0, WHOLE);
+        };
+    }
+
+    /// One part of `$check` to a harness, at each shape where both inserts
+    /// that give entries up have their checks divided: capacity zero and
+    /// every full table.
+    macro_rules! divided_shapes {
+        ($check:path) => {
+            shape_part!($check, c0_0_0_result, 0, 0, 0, RESULT);
+            shape_part!($check, c0_0_0_kept, 0, 0, 0, KEPT);
+            shape_part!($check, c0_0_0_nothing_new, 0, 0, 0, NOTHING_NEW);
+            shape_part!($check, c0_0_0_limits, 0, 0, 0, LIMITS);
+            shape_part!($check, c0_0_0_in_range, 0, 0, 0, IN_RANGE);
+            shape_part!($check, c0_0_0_sorted, 0, 0, 0, SORTED);
+            shape_part!($check, c0_0_0_quota, 0, 0, 0, QUOTA);
+            shape_part!($check, c0_0_0_floor, 0, 0, 0, FLOOR);
+            shape_part!($check, c1_1_1_result, 1, 1, 1, RESULT);
+            shape_part!($check, c1_1_1_kept, 1, 1, 1, KEPT);
+            shape_part!($check, c1_1_1_nothing_new, 1, 1, 1, NOTHING_NEW);
+            shape_part!($check, c1_1_1_limits, 1, 1, 1, LIMITS);
+            shape_part!($check, c1_1_1_in_range, 1, 1, 1, IN_RANGE);
+            shape_part!($check, c1_1_1_sorted, 1, 1, 1, SORTED);
+            shape_part!($check, c1_1_1_quota, 1, 1, 1, QUOTA);
+            shape_part!($check, c1_1_1_floor, 1, 1, 1, FLOOR);
+            shape_part!($check, c1_2_1_result, 1, 2, 1, RESULT);
+            shape_part!($check, c1_2_1_kept, 1, 2, 1, KEPT);
+            shape_part!($check, c1_2_1_nothing_new, 1, 2, 1, NOTHING_NEW);
+            shape_part!($check, c1_2_1_limits, 1, 2, 1, LIMITS);
+            shape_part!($check, c1_2_1_in_range, 1, 2, 1, IN_RANGE);
+            shape_part!($check, c1_2_1_sorted, 1, 2, 1, SORTED);
+            shape_part!($check, c1_2_1_quota, 1, 2, 1, QUOTA);
+            shape_part!($check, c1_2_1_floor, 1, 2, 1, FLOOR);
+            shape_part!($check, c2_2_2_result, 2, 2, 2, RESULT);
+            shape_part!($check, c2_2_2_kept, 2, 2, 2, KEPT);
+            shape_part!($check, c2_2_2_nothing_new, 2, 2, 2, NOTHING_NEW);
+            shape_part!($check, c2_2_2_limits, 2, 2, 2, LIMITS);
+            shape_part!($check, c2_2_2_in_range, 2, 2, 2, IN_RANGE);
+            shape_part!($check, c2_2_2_sorted, 2, 2, 2, SORTED);
+            shape_part!($check, c2_2_2_quota, 2, 2, 2, QUOTA);
+            shape_part!($check, c2_2_2_floor, 2, 2, 2, FLOOR);
+            shape_part!($check, c2_3_2_result, 2, 3, 2, RESULT);
+            shape_part!($check, c2_3_2_kept, 2, 3, 2, KEPT);
+            shape_part!($check, c2_3_2_nothing_new, 2, 3, 2, NOTHING_NEW);
+            shape_part!($check, c2_3_2_limits, 2, 3, 2, LIMITS);
+            shape_part!($check, c2_3_2_in_range, 2, 3, 2, IN_RANGE);
+            shape_part!($check, c2_3_2_sorted, 2, 3, 2, SORTED);
+            shape_part!($check, c2_3_2_quota, 2, 3, 2, QUOTA);
+            shape_part!($check, c2_3_2_floor, 2, 3, 2, FLOOR);
+            shape_part!($check, c2_4_2_result, 2, 4, 2, RESULT);
+            shape_part!($check, c2_4_2_kept, 2, 4, 2, KEPT);
+            shape_part!($check, c2_4_2_nothing_new, 2, 4, 2, NOTHING_NEW);
+            shape_part!($check, c2_4_2_limits, 2, 4, 2, LIMITS);
+            shape_part!($check, c2_4_2_in_range, 2, 4, 2, IN_RANGE);
+            shape_part!($check, c2_4_2_sorted, 2, 4, 2, SORTED);
+            shape_part!($check, c2_4_2_quota, 2, 4, 2, QUOTA);
+            shape_part!($check, c2_4_2_floor, 2, 4, 2, FLOOR);
+            shape_part!($check, c3_3_3_result, 3, 3, 3, RESULT);
+            shape_part!($check, c3_3_3_kept, 3, 3, 3, KEPT);
+            shape_part!($check, c3_3_3_nothing_new, 3, 3, 3, NOTHING_NEW);
+            shape_part!($check, c3_3_3_limits, 3, 3, 3, LIMITS);
+            shape_part!($check, c3_3_3_in_range, 3, 3, 3, IN_RANGE);
+            shape_part!($check, c3_3_3_sorted, 3, 3, 3, SORTED);
+            shape_part!($check, c3_3_3_quota, 3, 3, 3, QUOTA);
+            shape_part!($check, c3_3_3_floor, 3, 3, 3, FLOOR);
+            shape_part!($check, c3_4_3_result, 3, 4, 3, RESULT);
+            shape_part!($check, c3_4_3_kept, 3, 4, 3, KEPT);
+            shape_part!($check, c3_4_3_nothing_new, 3, 4, 3, NOTHING_NEW);
+            shape_part!($check, c3_4_3_limits, 3, 4, 3, LIMITS);
+            shape_part!($check, c3_4_3_in_range, 3, 4, 3, IN_RANGE);
+            shape_part!($check, c3_4_3_sorted, 3, 4, 3, SORTED);
+            shape_part!($check, c3_4_3_quota, 3, 4, 3, QUOTA);
+            shape_part!($check, c3_4_3_floor, 3, 4, 3, FLOOR);
+            shape_part!($check, c3_5_3_result, 3, 5, 3, RESULT);
+            shape_part!($check, c3_5_3_kept, 3, 5, 3, KEPT);
+            shape_part!($check, c3_5_3_nothing_new, 3, 5, 3, NOTHING_NEW);
+            shape_part!($check, c3_5_3_limits, 3, 5, 3, LIMITS);
+            shape_part!($check, c3_5_3_in_range, 3, 5, 3, IN_RANGE);
+            shape_part!($check, c3_5_3_sorted, 3, 5, 3, SORTED);
+            shape_part!($check, c3_5_3_quota, 3, 5, 3, QUOTA);
+            shape_part!($check, c3_5_3_floor, 3, 5, 3, FLOOR);
+            shape_part!($check, c3_6_3_result, 3, 6, 3, RESULT);
+            shape_part!($check, c3_6_3_kept, 3, 6, 3, KEPT);
+            shape_part!($check, c3_6_3_nothing_new, 3, 6, 3, NOTHING_NEW);
+            shape_part!($check, c3_6_3_limits, 3, 6, 3, LIMITS);
+            shape_part!($check, c3_6_3_in_range, 3, 6, 3, IN_RANGE);
+            shape_part!($check, c3_6_3_sorted, 3, 6, 3, SORTED);
+            shape_part!($check, c3_6_3_quota, 3, 6, 3, QUOTA);
+            shape_part!($check, c3_6_3_floor, 3, 6, 3, FLOOR);
+        };
+    }
+
     #[cfg(feature = "kani-full")]
     mod insert_reclaiming_step {
         use super::*;
 
         // The whole check, where the operation cannot both give an entry up
         // and rewrite the slab.
-        shape_part!(insert_reclaiming_from, c1_0_0, 1, 0, 0, WHOLE);
-        shape_part!(insert_reclaiming_from, c1_1_0, 1, 1, 0, WHOLE);
-        shape_part!(insert_reclaiming_from, c1_2_0, 1, 2, 0, WHOLE);
-        shape_part!(insert_reclaiming_from, c2_0_0, 2, 0, 0, WHOLE);
-        shape_part!(insert_reclaiming_from, c2_1_0, 2, 1, 0, WHOLE);
-        shape_part!(insert_reclaiming_from, c2_1_1, 2, 1, 1, WHOLE);
-        shape_part!(insert_reclaiming_from, c2_2_0, 2, 2, 0, WHOLE);
-        shape_part!(insert_reclaiming_from, c2_2_1, 2, 2, 1, WHOLE);
-        shape_part!(insert_reclaiming_from, c2_3_0, 2, 3, 0, WHOLE);
-        shape_part!(insert_reclaiming_from, c2_3_1, 2, 3, 1, WHOLE);
-        shape_part!(insert_reclaiming_from, c2_4_0, 2, 4, 0, WHOLE);
-        shape_part!(insert_reclaiming_from, c3_0_0, 3, 0, 0, WHOLE);
-        shape_part!(insert_reclaiming_from, c3_1_0, 3, 1, 0, WHOLE);
-        shape_part!(insert_reclaiming_from, c3_1_1, 3, 1, 1, WHOLE);
-        shape_part!(insert_reclaiming_from, c3_2_0, 3, 2, 0, WHOLE);
-        shape_part!(insert_reclaiming_from, c3_2_1, 3, 2, 1, WHOLE);
-        shape_part!(insert_reclaiming_from, c3_2_2, 3, 2, 2, WHOLE);
-        shape_part!(insert_reclaiming_from, c3_3_0, 3, 3, 0, WHOLE);
-        shape_part!(insert_reclaiming_from, c3_3_1, 3, 3, 1, WHOLE);
-        shape_part!(insert_reclaiming_from, c3_3_2, 3, 3, 2, WHOLE);
-        shape_part!(insert_reclaiming_from, c3_4_0, 3, 4, 0, WHOLE);
-        shape_part!(insert_reclaiming_from, c3_4_1, 3, 4, 1, WHOLE);
-        shape_part!(insert_reclaiming_from, c3_4_2, 3, 4, 2, WHOLE);
-        shape_part!(insert_reclaiming_from, c3_5_0, 3, 5, 0, WHOLE);
-        shape_part!(insert_reclaiming_from, c3_5_1, 3, 5, 1, WHOLE);
-        shape_part!(insert_reclaiming_from, c3_5_2, 3, 5, 2, WHOLE);
-        shape_part!(insert_reclaiming_from, c3_6_0, 3, 6, 0, WHOLE);
+        whole_shapes!(insert_reclaiming_from);
 
-        // One part to a harness.
-        shape_part!(insert_reclaiming_from, c0_0_0_result, 0, 0, 0, RESULT);
-        shape_part!(insert_reclaiming_from, c0_0_0_kept, 0, 0, 0, KEPT);
-        shape_part!(
-            insert_reclaiming_from,
-            c0_0_0_nothing_new,
-            0,
-            0,
-            0,
-            NOTHING_NEW
-        );
-        shape_part!(insert_reclaiming_from, c0_0_0_limits, 0, 0, 0, LIMITS);
-        shape_part!(insert_reclaiming_from, c0_0_0_in_range, 0, 0, 0, IN_RANGE);
-        shape_part!(insert_reclaiming_from, c0_0_0_sorted, 0, 0, 0, SORTED);
-        shape_part!(insert_reclaiming_from, c0_0_0_quota, 0, 0, 0, QUOTA);
-        shape_part!(insert_reclaiming_from, c0_0_0_floor, 0, 0, 0, FLOOR);
-        shape_part!(insert_reclaiming_from, c1_1_1_result, 1, 1, 1, RESULT);
-        shape_part!(insert_reclaiming_from, c1_1_1_kept, 1, 1, 1, KEPT);
-        shape_part!(
-            insert_reclaiming_from,
-            c1_1_1_nothing_new,
-            1,
-            1,
-            1,
-            NOTHING_NEW
-        );
-        shape_part!(insert_reclaiming_from, c1_1_1_limits, 1, 1, 1, LIMITS);
-        shape_part!(insert_reclaiming_from, c1_1_1_in_range, 1, 1, 1, IN_RANGE);
-        shape_part!(insert_reclaiming_from, c1_1_1_sorted, 1, 1, 1, SORTED);
-        shape_part!(insert_reclaiming_from, c1_1_1_quota, 1, 1, 1, QUOTA);
-        shape_part!(insert_reclaiming_from, c1_1_1_floor, 1, 1, 1, FLOOR);
-        shape_part!(insert_reclaiming_from, c1_2_1_result, 1, 2, 1, RESULT);
-        shape_part!(insert_reclaiming_from, c1_2_1_kept, 1, 2, 1, KEPT);
-        shape_part!(
-            insert_reclaiming_from,
-            c1_2_1_nothing_new,
-            1,
-            2,
-            1,
-            NOTHING_NEW
-        );
-        shape_part!(insert_reclaiming_from, c1_2_1_limits, 1, 2, 1, LIMITS);
-        shape_part!(insert_reclaiming_from, c1_2_1_in_range, 1, 2, 1, IN_RANGE);
-        shape_part!(insert_reclaiming_from, c1_2_1_sorted, 1, 2, 1, SORTED);
-        shape_part!(insert_reclaiming_from, c1_2_1_quota, 1, 2, 1, QUOTA);
-        shape_part!(insert_reclaiming_from, c1_2_1_floor, 1, 2, 1, FLOOR);
-        shape_part!(insert_reclaiming_from, c2_2_2_result, 2, 2, 2, RESULT);
-        shape_part!(insert_reclaiming_from, c2_2_2_kept, 2, 2, 2, KEPT);
-        shape_part!(
-            insert_reclaiming_from,
-            c2_2_2_nothing_new,
-            2,
-            2,
-            2,
-            NOTHING_NEW
-        );
-        shape_part!(insert_reclaiming_from, c2_2_2_limits, 2, 2, 2, LIMITS);
-        shape_part!(insert_reclaiming_from, c2_2_2_in_range, 2, 2, 2, IN_RANGE);
-        shape_part!(insert_reclaiming_from, c2_2_2_sorted, 2, 2, 2, SORTED);
-        shape_part!(insert_reclaiming_from, c2_2_2_quota, 2, 2, 2, QUOTA);
-        shape_part!(insert_reclaiming_from, c2_2_2_floor, 2, 2, 2, FLOOR);
-        shape_part!(insert_reclaiming_from, c2_3_2_result, 2, 3, 2, RESULT);
-        shape_part!(insert_reclaiming_from, c2_3_2_kept, 2, 3, 2, KEPT);
-        shape_part!(
-            insert_reclaiming_from,
-            c2_3_2_nothing_new,
-            2,
-            3,
-            2,
-            NOTHING_NEW
-        );
-        shape_part!(insert_reclaiming_from, c2_3_2_limits, 2, 3, 2, LIMITS);
-        shape_part!(insert_reclaiming_from, c2_3_2_in_range, 2, 3, 2, IN_RANGE);
-        shape_part!(insert_reclaiming_from, c2_3_2_sorted, 2, 3, 2, SORTED);
-        shape_part!(insert_reclaiming_from, c2_3_2_quota, 2, 3, 2, QUOTA);
-        shape_part!(insert_reclaiming_from, c2_3_2_floor, 2, 3, 2, FLOOR);
+        // One part to a harness. The last three shapes, a slab at twice the
+        // capacity that holds an entry, are divided for this insert alone.
+        divided_shapes!(insert_reclaiming_from);
         shape_part!(insert_reclaiming_from, c2_4_1_result, 2, 4, 1, RESULT);
         shape_part!(insert_reclaiming_from, c2_4_1_kept, 2, 4, 1, KEPT);
         shape_part!(
@@ -4317,66 +4340,6 @@ mod proofs {
         shape_part!(insert_reclaiming_from, c2_4_1_sorted, 2, 4, 1, SORTED);
         shape_part!(insert_reclaiming_from, c2_4_1_quota, 2, 4, 1, QUOTA);
         shape_part!(insert_reclaiming_from, c2_4_1_floor, 2, 4, 1, FLOOR);
-        shape_part!(insert_reclaiming_from, c2_4_2_result, 2, 4, 2, RESULT);
-        shape_part!(insert_reclaiming_from, c2_4_2_kept, 2, 4, 2, KEPT);
-        shape_part!(
-            insert_reclaiming_from,
-            c2_4_2_nothing_new,
-            2,
-            4,
-            2,
-            NOTHING_NEW
-        );
-        shape_part!(insert_reclaiming_from, c2_4_2_limits, 2, 4, 2, LIMITS);
-        shape_part!(insert_reclaiming_from, c2_4_2_in_range, 2, 4, 2, IN_RANGE);
-        shape_part!(insert_reclaiming_from, c2_4_2_sorted, 2, 4, 2, SORTED);
-        shape_part!(insert_reclaiming_from, c2_4_2_quota, 2, 4, 2, QUOTA);
-        shape_part!(insert_reclaiming_from, c2_4_2_floor, 2, 4, 2, FLOOR);
-        shape_part!(insert_reclaiming_from, c3_3_3_result, 3, 3, 3, RESULT);
-        shape_part!(insert_reclaiming_from, c3_3_3_kept, 3, 3, 3, KEPT);
-        shape_part!(
-            insert_reclaiming_from,
-            c3_3_3_nothing_new,
-            3,
-            3,
-            3,
-            NOTHING_NEW
-        );
-        shape_part!(insert_reclaiming_from, c3_3_3_limits, 3, 3, 3, LIMITS);
-        shape_part!(insert_reclaiming_from, c3_3_3_in_range, 3, 3, 3, IN_RANGE);
-        shape_part!(insert_reclaiming_from, c3_3_3_sorted, 3, 3, 3, SORTED);
-        shape_part!(insert_reclaiming_from, c3_3_3_quota, 3, 3, 3, QUOTA);
-        shape_part!(insert_reclaiming_from, c3_3_3_floor, 3, 3, 3, FLOOR);
-        shape_part!(insert_reclaiming_from, c3_4_3_result, 3, 4, 3, RESULT);
-        shape_part!(insert_reclaiming_from, c3_4_3_kept, 3, 4, 3, KEPT);
-        shape_part!(
-            insert_reclaiming_from,
-            c3_4_3_nothing_new,
-            3,
-            4,
-            3,
-            NOTHING_NEW
-        );
-        shape_part!(insert_reclaiming_from, c3_4_3_limits, 3, 4, 3, LIMITS);
-        shape_part!(insert_reclaiming_from, c3_4_3_in_range, 3, 4, 3, IN_RANGE);
-        shape_part!(insert_reclaiming_from, c3_4_3_sorted, 3, 4, 3, SORTED);
-        shape_part!(insert_reclaiming_from, c3_4_3_quota, 3, 4, 3, QUOTA);
-        shape_part!(insert_reclaiming_from, c3_4_3_floor, 3, 4, 3, FLOOR);
-        shape_part!(insert_reclaiming_from, c3_5_3_result, 3, 5, 3, RESULT);
-        shape_part!(insert_reclaiming_from, c3_5_3_kept, 3, 5, 3, KEPT);
-        shape_part!(
-            insert_reclaiming_from,
-            c3_5_3_nothing_new,
-            3,
-            5,
-            3,
-            NOTHING_NEW
-        );
-        shape_part!(insert_reclaiming_from, c3_5_3_limits, 3, 5, 3, LIMITS);
-        shape_part!(insert_reclaiming_from, c3_5_3_in_range, 3, 5, 3, IN_RANGE);
-        shape_part!(insert_reclaiming_from, c3_5_3_sorted, 3, 5, 3, SORTED);
-        shape_part!(insert_reclaiming_from, c3_5_3_quota, 3, 5, 3, QUOTA);
-        shape_part!(insert_reclaiming_from, c3_5_3_floor, 3, 5, 3, FLOOR);
         shape_part!(insert_reclaiming_from, c3_6_1_result, 3, 6, 1, RESULT);
         shape_part!(insert_reclaiming_from, c3_6_1_kept, 3, 6, 1, KEPT);
         shape_part!(
@@ -4407,21 +4370,6 @@ mod proofs {
         shape_part!(insert_reclaiming_from, c3_6_2_sorted, 3, 6, 2, SORTED);
         shape_part!(insert_reclaiming_from, c3_6_2_quota, 3, 6, 2, QUOTA);
         shape_part!(insert_reclaiming_from, c3_6_2_floor, 3, 6, 2, FLOOR);
-        shape_part!(insert_reclaiming_from, c3_6_3_result, 3, 6, 3, RESULT);
-        shape_part!(insert_reclaiming_from, c3_6_3_kept, 3, 6, 3, KEPT);
-        shape_part!(
-            insert_reclaiming_from,
-            c3_6_3_nothing_new,
-            3,
-            6,
-            3,
-            NOTHING_NEW
-        );
-        shape_part!(insert_reclaiming_from, c3_6_3_limits, 3, 6, 3, LIMITS);
-        shape_part!(insert_reclaiming_from, c3_6_3_in_range, 3, 6, 3, IN_RANGE);
-        shape_part!(insert_reclaiming_from, c3_6_3_sorted, 3, 6, 3, SORTED);
-        shape_part!(insert_reclaiming_from, c3_6_3_quota, 3, 6, 3, QUOTA);
-        shape_part!(insert_reclaiming_from, c3_6_3_floor, 3, 6, 3, FLOOR);
 
         // The cases reached, read from the result alone.
         #[kani::proof]
@@ -4442,189 +4390,15 @@ mod proofs {
         use super::*;
 
         // The whole check, where the operation cannot both give an entry up
-        // and rewrite the slab.
-        shape_part!(insert_sweeping_from, c1_0_0, 1, 0, 0, WHOLE);
-        shape_part!(insert_sweeping_from, c1_1_0, 1, 1, 0, WHOLE);
-        shape_part!(insert_sweeping_from, c1_2_0, 1, 2, 0, WHOLE);
-        shape_part!(insert_sweeping_from, c2_0_0, 2, 0, 0, WHOLE);
-        shape_part!(insert_sweeping_from, c2_1_0, 2, 1, 0, WHOLE);
-        shape_part!(insert_sweeping_from, c2_1_1, 2, 1, 1, WHOLE);
-        shape_part!(insert_sweeping_from, c2_2_0, 2, 2, 0, WHOLE);
-        shape_part!(insert_sweeping_from, c2_2_1, 2, 2, 1, WHOLE);
-        shape_part!(insert_sweeping_from, c2_3_0, 2, 3, 0, WHOLE);
-        shape_part!(insert_sweeping_from, c2_3_1, 2, 3, 1, WHOLE);
-        shape_part!(insert_sweeping_from, c2_4_0, 2, 4, 0, WHOLE);
+        // and rewrite the slab. The last three shapes are whole for this
+        // insert alone.
+        whole_shapes!(insert_sweeping_from);
         shape_part!(insert_sweeping_from, c2_4_1, 2, 4, 1, WHOLE);
-        shape_part!(insert_sweeping_from, c3_0_0, 3, 0, 0, WHOLE);
-        shape_part!(insert_sweeping_from, c3_1_0, 3, 1, 0, WHOLE);
-        shape_part!(insert_sweeping_from, c3_1_1, 3, 1, 1, WHOLE);
-        shape_part!(insert_sweeping_from, c3_2_0, 3, 2, 0, WHOLE);
-        shape_part!(insert_sweeping_from, c3_2_1, 3, 2, 1, WHOLE);
-        shape_part!(insert_sweeping_from, c3_2_2, 3, 2, 2, WHOLE);
-        shape_part!(insert_sweeping_from, c3_3_0, 3, 3, 0, WHOLE);
-        shape_part!(insert_sweeping_from, c3_3_1, 3, 3, 1, WHOLE);
-        shape_part!(insert_sweeping_from, c3_3_2, 3, 3, 2, WHOLE);
-        shape_part!(insert_sweeping_from, c3_4_0, 3, 4, 0, WHOLE);
-        shape_part!(insert_sweeping_from, c3_4_1, 3, 4, 1, WHOLE);
-        shape_part!(insert_sweeping_from, c3_4_2, 3, 4, 2, WHOLE);
-        shape_part!(insert_sweeping_from, c3_5_0, 3, 5, 0, WHOLE);
-        shape_part!(insert_sweeping_from, c3_5_1, 3, 5, 1, WHOLE);
-        shape_part!(insert_sweeping_from, c3_5_2, 3, 5, 2, WHOLE);
-        shape_part!(insert_sweeping_from, c3_6_0, 3, 6, 0, WHOLE);
         shape_part!(insert_sweeping_from, c3_6_1, 3, 6, 1, WHOLE);
         shape_part!(insert_sweeping_from, c3_6_2, 3, 6, 2, WHOLE);
 
         // One part to a harness.
-        shape_part!(insert_sweeping_from, c0_0_0_result, 0, 0, 0, RESULT);
-        shape_part!(insert_sweeping_from, c0_0_0_kept, 0, 0, 0, KEPT);
-        shape_part!(
-            insert_sweeping_from,
-            c0_0_0_nothing_new,
-            0,
-            0,
-            0,
-            NOTHING_NEW
-        );
-        shape_part!(insert_sweeping_from, c0_0_0_limits, 0, 0, 0, LIMITS);
-        shape_part!(insert_sweeping_from, c0_0_0_in_range, 0, 0, 0, IN_RANGE);
-        shape_part!(insert_sweeping_from, c0_0_0_sorted, 0, 0, 0, SORTED);
-        shape_part!(insert_sweeping_from, c0_0_0_quota, 0, 0, 0, QUOTA);
-        shape_part!(insert_sweeping_from, c0_0_0_floor, 0, 0, 0, FLOOR);
-        shape_part!(insert_sweeping_from, c1_1_1_result, 1, 1, 1, RESULT);
-        shape_part!(insert_sweeping_from, c1_1_1_kept, 1, 1, 1, KEPT);
-        shape_part!(
-            insert_sweeping_from,
-            c1_1_1_nothing_new,
-            1,
-            1,
-            1,
-            NOTHING_NEW
-        );
-        shape_part!(insert_sweeping_from, c1_1_1_limits, 1, 1, 1, LIMITS);
-        shape_part!(insert_sweeping_from, c1_1_1_in_range, 1, 1, 1, IN_RANGE);
-        shape_part!(insert_sweeping_from, c1_1_1_sorted, 1, 1, 1, SORTED);
-        shape_part!(insert_sweeping_from, c1_1_1_quota, 1, 1, 1, QUOTA);
-        shape_part!(insert_sweeping_from, c1_1_1_floor, 1, 1, 1, FLOOR);
-        shape_part!(insert_sweeping_from, c1_2_1_result, 1, 2, 1, RESULT);
-        shape_part!(insert_sweeping_from, c1_2_1_kept, 1, 2, 1, KEPT);
-        shape_part!(
-            insert_sweeping_from,
-            c1_2_1_nothing_new,
-            1,
-            2,
-            1,
-            NOTHING_NEW
-        );
-        shape_part!(insert_sweeping_from, c1_2_1_limits, 1, 2, 1, LIMITS);
-        shape_part!(insert_sweeping_from, c1_2_1_in_range, 1, 2, 1, IN_RANGE);
-        shape_part!(insert_sweeping_from, c1_2_1_sorted, 1, 2, 1, SORTED);
-        shape_part!(insert_sweeping_from, c1_2_1_quota, 1, 2, 1, QUOTA);
-        shape_part!(insert_sweeping_from, c1_2_1_floor, 1, 2, 1, FLOOR);
-        shape_part!(insert_sweeping_from, c2_2_2_result, 2, 2, 2, RESULT);
-        shape_part!(insert_sweeping_from, c2_2_2_kept, 2, 2, 2, KEPT);
-        shape_part!(
-            insert_sweeping_from,
-            c2_2_2_nothing_new,
-            2,
-            2,
-            2,
-            NOTHING_NEW
-        );
-        shape_part!(insert_sweeping_from, c2_2_2_limits, 2, 2, 2, LIMITS);
-        shape_part!(insert_sweeping_from, c2_2_2_in_range, 2, 2, 2, IN_RANGE);
-        shape_part!(insert_sweeping_from, c2_2_2_sorted, 2, 2, 2, SORTED);
-        shape_part!(insert_sweeping_from, c2_2_2_quota, 2, 2, 2, QUOTA);
-        shape_part!(insert_sweeping_from, c2_2_2_floor, 2, 2, 2, FLOOR);
-        shape_part!(insert_sweeping_from, c2_3_2_result, 2, 3, 2, RESULT);
-        shape_part!(insert_sweeping_from, c2_3_2_kept, 2, 3, 2, KEPT);
-        shape_part!(
-            insert_sweeping_from,
-            c2_3_2_nothing_new,
-            2,
-            3,
-            2,
-            NOTHING_NEW
-        );
-        shape_part!(insert_sweeping_from, c2_3_2_limits, 2, 3, 2, LIMITS);
-        shape_part!(insert_sweeping_from, c2_3_2_in_range, 2, 3, 2, IN_RANGE);
-        shape_part!(insert_sweeping_from, c2_3_2_sorted, 2, 3, 2, SORTED);
-        shape_part!(insert_sweeping_from, c2_3_2_quota, 2, 3, 2, QUOTA);
-        shape_part!(insert_sweeping_from, c2_3_2_floor, 2, 3, 2, FLOOR);
-        shape_part!(insert_sweeping_from, c2_4_2_result, 2, 4, 2, RESULT);
-        shape_part!(insert_sweeping_from, c2_4_2_kept, 2, 4, 2, KEPT);
-        shape_part!(
-            insert_sweeping_from,
-            c2_4_2_nothing_new,
-            2,
-            4,
-            2,
-            NOTHING_NEW
-        );
-        shape_part!(insert_sweeping_from, c2_4_2_limits, 2, 4, 2, LIMITS);
-        shape_part!(insert_sweeping_from, c2_4_2_in_range, 2, 4, 2, IN_RANGE);
-        shape_part!(insert_sweeping_from, c2_4_2_sorted, 2, 4, 2, SORTED);
-        shape_part!(insert_sweeping_from, c2_4_2_quota, 2, 4, 2, QUOTA);
-        shape_part!(insert_sweeping_from, c2_4_2_floor, 2, 4, 2, FLOOR);
-        shape_part!(insert_sweeping_from, c3_3_3_result, 3, 3, 3, RESULT);
-        shape_part!(insert_sweeping_from, c3_3_3_kept, 3, 3, 3, KEPT);
-        shape_part!(
-            insert_sweeping_from,
-            c3_3_3_nothing_new,
-            3,
-            3,
-            3,
-            NOTHING_NEW
-        );
-        shape_part!(insert_sweeping_from, c3_3_3_limits, 3, 3, 3, LIMITS);
-        shape_part!(insert_sweeping_from, c3_3_3_in_range, 3, 3, 3, IN_RANGE);
-        shape_part!(insert_sweeping_from, c3_3_3_sorted, 3, 3, 3, SORTED);
-        shape_part!(insert_sweeping_from, c3_3_3_quota, 3, 3, 3, QUOTA);
-        shape_part!(insert_sweeping_from, c3_3_3_floor, 3, 3, 3, FLOOR);
-        shape_part!(insert_sweeping_from, c3_4_3_result, 3, 4, 3, RESULT);
-        shape_part!(insert_sweeping_from, c3_4_3_kept, 3, 4, 3, KEPT);
-        shape_part!(
-            insert_sweeping_from,
-            c3_4_3_nothing_new,
-            3,
-            4,
-            3,
-            NOTHING_NEW
-        );
-        shape_part!(insert_sweeping_from, c3_4_3_limits, 3, 4, 3, LIMITS);
-        shape_part!(insert_sweeping_from, c3_4_3_in_range, 3, 4, 3, IN_RANGE);
-        shape_part!(insert_sweeping_from, c3_4_3_sorted, 3, 4, 3, SORTED);
-        shape_part!(insert_sweeping_from, c3_4_3_quota, 3, 4, 3, QUOTA);
-        shape_part!(insert_sweeping_from, c3_4_3_floor, 3, 4, 3, FLOOR);
-        shape_part!(insert_sweeping_from, c3_5_3_result, 3, 5, 3, RESULT);
-        shape_part!(insert_sweeping_from, c3_5_3_kept, 3, 5, 3, KEPT);
-        shape_part!(
-            insert_sweeping_from,
-            c3_5_3_nothing_new,
-            3,
-            5,
-            3,
-            NOTHING_NEW
-        );
-        shape_part!(insert_sweeping_from, c3_5_3_limits, 3, 5, 3, LIMITS);
-        shape_part!(insert_sweeping_from, c3_5_3_in_range, 3, 5, 3, IN_RANGE);
-        shape_part!(insert_sweeping_from, c3_5_3_sorted, 3, 5, 3, SORTED);
-        shape_part!(insert_sweeping_from, c3_5_3_quota, 3, 5, 3, QUOTA);
-        shape_part!(insert_sweeping_from, c3_5_3_floor, 3, 5, 3, FLOOR);
-        shape_part!(insert_sweeping_from, c3_6_3_result, 3, 6, 3, RESULT);
-        shape_part!(insert_sweeping_from, c3_6_3_kept, 3, 6, 3, KEPT);
-        shape_part!(
-            insert_sweeping_from,
-            c3_6_3_nothing_new,
-            3,
-            6,
-            3,
-            NOTHING_NEW
-        );
-        shape_part!(insert_sweeping_from, c3_6_3_limits, 3, 6, 3, LIMITS);
-        shape_part!(insert_sweeping_from, c3_6_3_in_range, 3, 6, 3, IN_RANGE);
-        shape_part!(insert_sweeping_from, c3_6_3_sorted, 3, 6, 3, SORTED);
-        shape_part!(insert_sweeping_from, c3_6_3_quota, 3, 6, 3, QUOTA);
-        shape_part!(insert_sweeping_from, c3_6_3_floor, 3, 6, 3, FLOOR);
+        divided_shapes!(insert_sweeping_from);
 
         // The cases reached, read from the result alone.
         #[kani::proof]
