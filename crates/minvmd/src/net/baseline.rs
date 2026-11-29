@@ -40,7 +40,9 @@
 //! the node row never does either.
 
 use crate::net::host_exposures::{Holder, HostExposure, HostExposures, PortRange};
-use boxes::core::egress::{EgressRules, Ipv4Cidr};
+#[cfg(test)]
+use boxes::core::egress::EgressRules;
+use boxes::core::egress::Ipv4Cidr;
 use std::sync::Arc;
 use switch::SwitchSubnet;
 
@@ -269,23 +271,27 @@ pub(crate) const ALIAS_FETCH_PROTOCOL: u8 = boxes::core::egress::IPPROTO_TCP;
 pub(crate) const ALIAS_FETCH_PORTS: [u16; 1] = [443];
 
 /// The node-plane baseline set: the categories in force, each with the
-/// endpoints it admits, and the compiled rules the host-side gate decides
-/// node-plane frames by.
+/// endpoints it admits, the ports they open at the host alias, and the host
+/// exposures over it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodePlaneBaseline {
     /// The in-VM daemon's own address on the fabric — the one source
     /// identity the set's verdict accepts, carried as the compiled rules'
     /// lease.
     node_addr: [u8; 4],
-    /// The switch's resolver, carried into every recompilation so the
-    /// resolver carve-out survives a re-pointed category.
+    /// The switch's resolver, carried into every recompilation of the tests'
+    /// compiled rules so the resolver carve-out survives a re-pointed
+    /// category.
+    #[cfg(test)]
     resolver: [u8; 4],
     /// The categories in force, in the order the display spells them.
     entries: Vec<BaselineEntry>,
-    /// The compiled allow list the gate decides node-plane frames by: every
-    /// category's subnet endpoints, every IP protocol within them, keyed to
-    /// the daemon's own address as its lease. A named endpoint is not in it:
-    /// its addresses are the node plane's own pins.
+    /// The categories' subnet endpoints compiled into an allow list, every
+    /// IP protocol within them, keyed to the daemon's own address as its
+    /// lease: what the tests check the set's verdict by. A named endpoint is
+    /// not in it: its addresses are the node plane's own pins. The network
+    /// kernel's adoption of the baseline takes its names and blocks itself.
+    #[cfg(test)]
     rules: EgressRules,
     /// The posture the gate decides the set under: the shipped constant.
     phase: NodeBaselinePhase,
@@ -335,9 +341,7 @@ impl NodePlaneBaseline {
     #[must_use]
     pub fn built_in(subnet: SwitchSubnet) -> Self {
         let mut baseline = Self::from_entries(
-            subnet.daemon_ip().octets(),
-            subnet.dns_server().octets(),
-            subnet.host_alias().octets(),
+            subnet,
             vec![
                 BaselineEntry {
                     category: BaselineCategory::Registry,
@@ -374,15 +378,8 @@ impl NodePlaneBaseline {
 
     /// The set's entries compiled into frame rules, keyed to the resolver and
     /// the node's address.
+    #[cfg(test)]
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no product code reads the compiled set: the network kernel's adoption of \
-                      the baseline takes its names and blocks itself"
-        )
-    )]
     pub(crate) fn rules(&self) -> &EgressRules {
         &self.rules
     }
@@ -544,23 +541,26 @@ impl NodePlaneBaseline {
             endpoints = %endpoints.join(","),
             "re-pointed a node-plane baseline entry",
         );
-        self.rules = Self::compile_rules(&self.entries, self.resolver, self.node_addr);
+        #[cfg(test)]
+        {
+            self.rules = Self::compile_rules(&self.entries, self.resolver, self.node_addr);
+        }
         self.alias_ports = Self::compile_alias_ports(&self.entries, self.alias);
     }
 
     /// Assembles the set from its parts: the categories carried, and the
-    /// addresses the compiled rules are keyed to. The host exposures start
-    /// empty, the alias closed; the run path hands the live table in.
-    fn from_entries(
-        node_addr: [u8; 4],
-        resolver: [u8; 4],
-        alias: [u8; 4],
-        entries: Vec<BaselineEntry>,
-    ) -> Self {
+    /// switch's addresses: the node's, the host alias's and, for the tests'
+    /// compiled rules, the resolver's. The host exposures start empty, the
+    /// alias closed; the run path hands the live table in.
+    fn from_entries(subnet: SwitchSubnet, entries: Vec<BaselineEntry>) -> Self {
+        let node_addr = subnet.daemon_ip().octets();
+        let alias = subnet.host_alias().octets();
         Self {
             node_addr,
-            resolver,
-            rules: Self::compile_rules(&entries, resolver, node_addr),
+            #[cfg(test)]
+            resolver: subnet.dns_server().octets(),
+            #[cfg(test)]
+            rules: Self::compile_rules(&entries, subnet.dns_server().octets(), node_addr),
             alias,
             alias_ports: Self::compile_alias_ports(&entries, alias),
             entries,
@@ -590,6 +590,7 @@ impl NodePlaneBaseline {
     /// gate decides node-plane frames by: every category's subnets, every IP
     /// protocol within them, the daemon's own address as the lease the
     /// verdict checks the frame's source against.
+    #[cfg(test)]
     fn compile_rules(
         entries: &[BaselineEntry],
         resolver: [u8; 4],
