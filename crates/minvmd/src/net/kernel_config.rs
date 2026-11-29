@@ -230,12 +230,16 @@ struct Held<T> {
     /// A box's reply table has reached its cap since these tables were made:
     /// the once-per-box line is said.
     filled: AtomicBool,
-    /// The frames toward the box its reply table refused at its cap.
+    /// The frames toward the box its reply table refused at its cap, for
+    /// the tests ([`KernelConfig::refused_at_cap_of`]).
+    #[cfg(test)]
     refused_at_cap: AtomicU64,
     /// The DNS table has admitted its first address since it was made: the
     /// once-per-box line is said.
     first_pin: AtomicBool,
-    /// The addresses answers offered the DNS table that it refused for room.
+    /// The addresses answers offered the DNS table that it refused for room,
+    /// for the tests ([`KernelConfig::refused_for_room_of`]).
+    #[cfg(test)]
     refused_for_room: AtomicU64,
     /// The DNS table's flow capacity, as it was made.
     dns_flows_cap: usize,
@@ -256,8 +260,10 @@ impl<T> Held<T> {
             tables: Mutex::new(tables),
             first_flow: AtomicBool::new(false),
             filled: AtomicBool::new(false),
+            #[cfg(test)]
             refused_at_cap: AtomicU64::new(0),
             first_pin: AtomicBool::new(false),
+            #[cfg(test)]
             refused_for_room: AtomicU64::new(0),
             dns_flows_cap: DNS_MAX_FLOWS_PER_BOX,
             at_cap_admitted: AtomicU64::new(0),
@@ -366,14 +372,17 @@ impl Offered<'_> {
             .collect();
         let mut first_pin = false;
         if let Answer::Fates(fates, _) = &answer {
-            let no_room = fates
-                .iter()
-                .filter(|fate| matches!(fate, netcore::answer::Fate::NoRoom))
-                .count();
-            held.refused_for_room.fetch_add(
-                u64::try_from(no_room).unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
+            #[cfg(test)]
+            {
+                let no_room = fates
+                    .iter()
+                    .filter(|fate| matches!(fate, netcore::answer::Fate::NoRoom))
+                    .count();
+                held.refused_for_room.fetch_add(
+                    u64::try_from(no_room).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
+            }
             if fates
                 .iter()
                 .any(|fate| matches!(fate, netcore::answer::Fate::Held { .. }))
@@ -408,8 +417,11 @@ fn said_of(
     before: usize,
 ) -> Recorded {
     let opened = matches!(seen, Seen::Flow(Inbound::Opened));
-    if matches!(seen, Seen::Flow(Inbound::TableFull)) {
-        held.refused_at_cap.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    {
+        if matches!(seen, Seen::Flow(Inbound::TableFull)) {
+            held.refused_at_cap.fetch_add(1, Ordering::Relaxed);
+        }
     }
     Recorded {
         seen,
@@ -1747,14 +1759,7 @@ impl KernelConfig {
 
     /// The addresses answers offered the DNS table at `addr` that it refused
     /// for room: the node's at the node's address, else the row's there.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read by the tests alone: no surface outside them reads it; the counter is \
-                      kept at the refusal in every build"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn refused_for_room_of(&self, addr: [u8; 4]) -> Option<u64> {
         let at = u32::from_be_bytes(addr);
         let held = if at == self.config.sources.plan().node() {
@@ -1767,14 +1772,7 @@ impl KernelConfig {
 
     /// The frames toward the box at `addr` its reply table refused at its
     /// cap: the node's at the node's address, else the row's there.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read by the tests alone: no surface outside them reads it; the counter is \
-                      kept at the refusal in every build"
-        )
-    )]
+    #[cfg(test)]
     pub(crate) fn refused_at_cap_of(&self, addr: [u8; 4]) -> Option<u64> {
         let at = u32::from_be_bytes(addr);
         let held = if at == self.config.sources.plan().node() {
