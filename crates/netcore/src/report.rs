@@ -744,77 +744,33 @@ mod tests {
 
     #[test]
     fn each_number_used_here_has_the_products_string() {
-        assert_eq!(
-            NAMES[usize::from(DENY_ALL_DNS)],
-            "egress-deny-all-dns-query"
-        );
-        assert_eq!(NAMES[usize::from(IPV6)], "egress-ipv6");
-        assert_eq!(
-            NAMES[usize::from(UNDECLARED_ETHERTYPE)],
-            "egress-undeclared-ethertype"
-        );
-        assert_eq!(NAMES[usize::from(TRUNCATED_IPV4)], "egress-truncated-ipv4");
-        assert_eq!(NAMES[usize::from(UNKNOWN_SOURCE)], "egress-unknown-source");
-        assert_eq!(
-            NAMES[usize::from(NODE_PLANE_UNPINNED)],
-            "egress-node-plane-unpinned"
-        );
-        assert_eq!(
-            NAMES[usize::from(SWITCH_CONTROL)],
-            "egress-switch-control-surface"
-        );
-        assert_eq!(
-            NAMES[usize::from(INBOUND_FLOW_CAP)],
-            "egress-inbound-flow-cap"
-        );
-        assert_eq!(
-            NAMES[usize::from(INFRASTRUCTURE)],
-            "egress-infrastructure-destination"
-        );
-        assert_eq!(NAMES[usize::from(HOST_ALIAS)], "host-alias");
-        assert_eq!(NAMES[usize::from(BOX_NAME)], "box-name");
-        assert_eq!(
-            NAMES[usize::from(PROXY_LANE)],
-            "egress-uncredentialed-proxy-destination"
-        );
-        assert_eq!(
-            NAMES[usize::from(PROXY_OPENING)],
-            "egress-proxy-opening-toward-box"
-        );
-        assert_eq!(
-            NAMES[usize::from(UNREGISTERED)],
-            "egress-unregistered-source"
-        );
-        assert_eq!(
-            NAMES[usize::from(LIVE_LEASE)],
-            "egress-unregistered-live-lease"
-        );
-        assert_eq!(
-            NAMES[usize::from(LEDGER_FULL)],
-            "egress-publish-ledger-full"
-        );
-        assert_eq!(
-            NAMES[usize::from(LISTENER_HELD)],
-            "egress-publish-listener-held"
-        );
-        assert_eq!(NAMES[usize::from(HOST_IP_BOXES)], "egress-host-ip-boxes");
-        assert_eq!(
-            NAMES[usize::from(UNDECLARED_PROTOCOL)],
-            "egress-undeclared-protocol"
-        );
-        assert_eq!(NAMES[usize::from(DENIED_SUBNET)], "egress-denied-subnet");
-        assert_eq!(
-            NAMES[usize::from(UNDECLARED_SUBNET)],
-            "egress-undeclared-subnet"
-        );
-        assert_eq!(
-            NAMES[usize::from(DNS_REBIND_DENIED)],
-            "dns-rebinding-denied-subnet"
-        );
-        assert_eq!(
-            NAMES[usize::from(DNS_REBIND_INFRA)],
-            "dns-rebinding-infrastructure"
-        );
+        for (rule, name) in [
+            (DENY_ALL_DNS, "egress-deny-all-dns-query"),
+            (IPV6, "egress-ipv6"),
+            (UNDECLARED_ETHERTYPE, "egress-undeclared-ethertype"),
+            (TRUNCATED_IPV4, "egress-truncated-ipv4"),
+            (UNKNOWN_SOURCE, "egress-unknown-source"),
+            (NODE_PLANE_UNPINNED, "egress-node-plane-unpinned"),
+            (SWITCH_CONTROL, "egress-switch-control-surface"),
+            (INBOUND_FLOW_CAP, "egress-inbound-flow-cap"),
+            (INFRASTRUCTURE, "egress-infrastructure-destination"),
+            (HOST_ALIAS, "host-alias"),
+            (BOX_NAME, "box-name"),
+            (PROXY_LANE, "egress-uncredentialed-proxy-destination"),
+            (PROXY_OPENING, "egress-proxy-opening-toward-box"),
+            (UNREGISTERED, "egress-unregistered-source"),
+            (LIVE_LEASE, "egress-unregistered-live-lease"),
+            (LEDGER_FULL, "egress-publish-ledger-full"),
+            (LISTENER_HELD, "egress-publish-listener-held"),
+            (HOST_IP_BOXES, "egress-host-ip-boxes"),
+            (UNDECLARED_PROTOCOL, "egress-undeclared-protocol"),
+            (DENIED_SUBNET, "egress-denied-subnet"),
+            (UNDECLARED_SUBNET, "egress-undeclared-subnet"),
+            (DNS_REBIND_DENIED, "dns-rebinding-denied-subnet"),
+            (DNS_REBIND_INFRA, "dns-rebinding-infrastructure"),
+        ] {
+            assert_eq!(NAMES[usize::from(rule)], name);
+        }
     }
 
     #[test]

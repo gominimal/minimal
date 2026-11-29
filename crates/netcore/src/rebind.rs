@@ -413,26 +413,15 @@ mod tests {
     #[test]
     fn a_zone_name_reaches_the_plane_only_and_never_the_switchs_own_addresses() {
         let own = [ip(100, 64, 3, 1), ip(100, 64, 3, 254)];
-        assert_eq!(
-            rebind(ip(100, 64, 3, 9), true, &[], &None, &own),
-            Rebind::Admitted
-        );
-        assert_eq!(
-            rebind(ip(100, 64, 3, 1), true, &[], &None, &own),
-            Rebind::Infrastructure
-        );
-        assert_eq!(
-            rebind(ip(100, 64, 3, 254), true, &[], &None, &own),
-            Rebind::Infrastructure
-        );
-        assert_eq!(
-            rebind(ip(93, 184, 216, 34), true, &[], &None, &own),
-            Rebind::Infrastructure
-        );
-        assert_eq!(
-            rebind(ip(10, 0, 0, 5), true, &[], &None, &own),
-            Rebind::Infrastructure
-        );
+        for (address, verdict) in [
+            (ip(100, 64, 3, 9), Rebind::Admitted),
+            (ip(100, 64, 3, 1), Rebind::Infrastructure),
+            (ip(100, 64, 3, 254), Rebind::Infrastructure),
+            (ip(93, 184, 216, 34), Rebind::Infrastructure),
+            (ip(10, 0, 0, 5), Rebind::Infrastructure),
+        ] {
+            assert_eq!(rebind(address, true, &[], &None, &own), verdict);
+        }
     }
 
     #[test]

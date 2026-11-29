@@ -535,23 +535,15 @@ mod tests {
     #[test]
     fn the_gateway_answers_dns_and_nothing_else() {
         let p = plan();
-        assert_eq!(
-            decide_row(&p, &open(), false, v4(GW, 17, 53)),
-            RowArm::Resolver
-        );
-        assert_eq!(decide_row(&p, &open(), false, v4(GW, 6, 53)), RowArm::Rules);
-        assert_eq!(
-            decide_row(&p, &open(), false, v4(GW, 6, 80)),
-            RowArm::ControlSurface
-        );
-        assert_eq!(
-            decide_row(&p, &open(), false, v4(GW, 1, 0)),
-            RowArm::ControlSurface
-        );
-        assert_eq!(
-            decide_row(&p, &open(), false, v4(GW, 17, 0)),
-            RowArm::ControlSurface
-        );
+        for (dest, arm) in [
+            (v4(GW, 17, 53), RowArm::Resolver),
+            (v4(GW, 6, 53), RowArm::Rules),
+            (v4(GW, 6, 80), RowArm::ControlSurface),
+            (v4(GW, 1, 0), RowArm::ControlSurface),
+            (v4(GW, 17, 0), RowArm::ControlSurface),
+        ] {
+            assert_eq!(decide_row(&p, &open(), false, dest), arm);
+        }
     }
 
     #[test]
