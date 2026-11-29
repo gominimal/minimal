@@ -2420,30 +2420,6 @@ impl Pins {
         self.flows.len()
     }
 
-    /// Removes the flow record toward `dst` for this transport, expired or
-    /// not, and says whether the table held one. Nothing else changes.
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires
-            pinv(*old(self)),
-        ensures
-            pinv(*final(self)),
-            same_limits(*final(self), *old(self)),
-            asked(*final(self)) == asked(*old(self)),
-            admitted(*final(self)) == admitted(*old(self)),
-            r == holds(flows(*old(self)), dst, transport_key(t)),
-            !holds(flows(*final(self)), dst, transport_key(t)),
-            keeps_others(flows(*final(self)), flows(*old(self)), dst, transport_key(t)),
-            flows(*final(self)).len() + (if r { 1int } else { 0int }) == flows(*old(self)).len(),
-            !r ==> flows(*final(self)) == flows(*old(self)),
-    ))]
-    pub fn forget_flow(&mut self, dst: u32, t: Transport) -> bool {
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            reveal(pinv);
-        }
-        self.flows.remove(dst, key(t.proto, t.sport, t.dport))
-    }
-
     /// Removes expired admissions, at most `budget`, and returns how many.
     /// An admission that has not expired is never removed, and the other two
     /// tables are as they were.

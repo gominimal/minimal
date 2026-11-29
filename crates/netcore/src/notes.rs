@@ -677,27 +677,6 @@ impl Notes {
             .drop_expired(client, key(client_port, box_port), now)
     }
 
-    /// Removes expired notes, at most `budget`, and returns how many.
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires
-            ninv(*old(self)),
-        ensures
-            ninv(*final(self)),
-            same_frame(*final(self), *old(self)),
-            r <= budget,
-            table(*final(self)).len() + r == table(*old(self)).len(),
-            subset_of(table(*final(self)), table(*old(self))),
-            keeps_live(table(*final(self)), table(*old(self)), now.ms),
-            r < budget ==> none_expired(table(*final(self)), now.ms),
-    ))]
-    pub fn expire(&mut self, now: Instant, budget: usize) -> usize {
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            reveal(ninv);
-        }
-        self.pool.expire(now, budget)
-    }
-
     /// Ends every note: the box stopped, or its row was replaced.
     #[cfg_attr(verus_keep_ghost, verus_spec(
         requires
