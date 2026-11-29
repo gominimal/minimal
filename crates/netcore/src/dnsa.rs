@@ -1545,16 +1545,17 @@ mod tests {
         assert!(g.more);
     }
 
-    /// The domain pre-check of the Kani harnesses in `mod proofs`: each
-    /// harness's inputs drawn under its own assumptions, in its own order,
-    /// and the turns of every loop it reaches counted. Kani's
-    /// `#[kani::unwind(N)]` passes a loop that goes round at most N - 1
-    /// times in one call: above that a check FAILS, and at N - 2 or above it
-    /// prints a WARN. The loops are counted in COPIES kept here, each checked
-    /// against the code on every draw (the lines marked `counted` are the
-    /// only additions to a copy); that each copy is still of the text it was
-    /// copied from is checked outside the crate. A failure here is a finding
-    /// about a harness, never a reason to change the code.
+    /// The domain pre-check of the Kani harnesses in `mod proofs`, and of the
+    /// checks of a name, a record and the opening, which have no harness and
+    /// are kept here written as one: each one's inputs drawn under its own
+    /// assumptions, in its own order, and the turns of every loop it reaches
+    /// counted. Kani's `#[kani::unwind(N)]` passes a loop that goes round at
+    /// most N - 1 times in one call: above that a check FAILS, and at N - 2 or
+    /// above it prints a WARN. The loops are counted in COPIES kept here, each
+    /// checked against the code on every draw (the lines marked `counted` are
+    /// the only additions to a copy); that each copy is still of the text it
+    /// was copied from is checked outside the crate. A failure here is a
+    /// finding about a harness, never a reason to change the code.
     mod domain_check {
         use super::super::*;
 
@@ -1650,7 +1651,7 @@ mod tests {
         }
 
         /// For five bytes the reader tells no two bytes of one class apart
-        /// (dnsa.rs:917-943): 0 the root; 1 to 4 labels that can fit; 5 for
+        /// (`piece`): 0 the root; 1 to 4 labels that can fit; 5 for
         /// 5..=63, labels that cannot; 64 for 64..=191; 192 a pointer whose
         /// target is the next byte; 193 for 193..=255, pointers past every
         /// bound. A pointer's second byte is itself one of these.
@@ -1750,7 +1751,7 @@ mod tests {
         // Copies of the code's loops, and of the functions between a
         // harness and them.
 
-        /// COPY of `copy_label` (dnsa.rs:971-996), proof blocks left out.
+        /// COPY of `copy_label`, proof blocks left out.
         fn copy_label_c(d: &[u8], p: usize, len: usize, out: &mut Vec<u8>, most: &mut Most) {
             out.push(d[p]);
             let mut i: usize = 0;
@@ -1764,7 +1765,7 @@ mod tests {
             }
         }
 
-        /// COPY of `read_name` (dnsa.rs:1008-1080), proof blocks left out.
+        /// COPY of `read_name`, proof blocks left out.
         fn read_name_c(d: &[u8], start: usize, most: &mut Most) -> Option<(Vec<u8>, usize)> {
             let mut out: Vec<u8> = Vec::new();
             let mut p = start;
@@ -1807,7 +1808,7 @@ mod tests {
             }
         }
 
-        /// COPY of `same` (dnsa.rs:1088-1111), proof blocks left out.
+        /// COPY of `same`, proof blocks left out.
         fn same_c(a: &[u8], b: &[u8], most: &mut Most) -> bool {
             if a.len() != b.len() {
                 return false;
@@ -1825,7 +1826,7 @@ mod tests {
             true
         }
 
-        /// COPY of `in_chain` (dnsa.rs:1119-1144), proof blocks left out.
+        /// COPY of `in_chain`, proof blocks left out.
         fn in_chain_c(chain: &Vec<Vec<u8>>, n: &[u8], most: &mut Most) -> bool {
             let mut i: usize = 0;
             let mut back = 0; // counted
@@ -1840,7 +1841,7 @@ mod tests {
             false
         }
 
-        /// COPY of `read_record` (dnsa.rs:1194-1214), proof blocks left out.
+        /// COPY of `read_record`, proof blocks left out.
         fn read_record_c(
             d: &[u8],
             p: usize,
@@ -1863,8 +1864,8 @@ mod tests {
             Some((owner, be16(d, o), be16(d, o + 2), at, len))
         }
 
-        /// COPY of `take` (dnsa.rs:1234-1287), proof blocks left out; the
-        /// type and class come as one pair, to keep to seven arguments.
+        /// COPY of `take`, proof blocks left out; the type and class come as
+        /// one pair, to keep to seven arguments.
         fn take_c(
             d: &[u8],
             h: Held,
@@ -1914,7 +1915,7 @@ mod tests {
             }
         }
 
-        /// COPY of `read_opening` (dnsa.rs:1299-1332), proof blocks left out.
+        /// COPY of `read_opening`, proof blocks left out.
         fn read_opening_c(d: &[u8], most: &mut Most) -> Result<(Vec<u8>, u16, usize), Unread> {
             if d.len() < HEADER {
                 return Err(Unread::Short);
@@ -1946,8 +1947,7 @@ mod tests {
             Ok((q, be16(d, e), e + 4))
         }
 
-        /// COPY of `answer_addresses` (dnsa.rs:1341-1416), proof blocks
-        /// left out.
+        /// COPY of `answer_addresses`, proof blocks left out.
         fn answer_addresses_c(d: &[u8], most: &mut Most) -> Answer {
             let (first, qtype, at) = match read_opening_c(d, most) {
                 Ok(x) => x,
@@ -2019,15 +2019,18 @@ mod tests {
             }
         }
 
-        // Copies of the harnesses' helpers in `mod proofs`, which is built
-        // only under Kani.
+        // The second reading, written apart from the code. `piece2_c` and
+        // `written_c` are copies of the harnesses' helpers in `mod proofs`,
+        // which is built only under Kani; the rest stands here alone.
 
-        /// COPY of `N` (dnsa.rs:1562).
+        /// The longest run of bytes a name is read from here. Five holds a
+        /// root, a label of up to three bytes with its root, and a pointer
+        /// behind a one-label name.
         const N: usize = 5;
-        /// COPY of `TURNS` (dnsa.rs:1564).
+        /// How many pieces the second reading follows.
         const TURNS: usize = 7;
 
-        /// COPY of `piece2` (dnsa.rs:1568-1596).
+        /// COPY of `piece2` in `mod proofs`.
         fn piece2_c(d: &[u8], p: usize, bound: usize) -> Piece {
             if p >= d.len() {
                 return Piece::Bad;
@@ -2058,7 +2061,7 @@ mod tests {
             }
         }
 
-        /// COPY of `Walk` (dnsa.rs:1599-1612).
+        /// A name read apart from the code, without holding it.
         enum WalkC {
             NoName,
             Past,
@@ -2069,7 +2072,7 @@ mod tests {
             },
         }
 
-        /// COPY of `walk2` (dnsa.rs:1615-1678).
+        /// The name that starts at `start`, and its byte at `want`.
         fn walk2_c(d: &[u8], start: usize, want: usize, most: &mut Most) -> WalkC {
             let mut p = start;
             let mut bound = start;
@@ -2138,17 +2141,17 @@ mod tests {
             WalkC::Past
         }
 
-        /// COPY of `quiet` (dnsa.rs:1681-1683).
+        /// A byte that does not stand as a label of more than three bytes.
         fn quiet_c(b: u8) -> bool {
             b <= 3 || b >= 0x40
         }
 
-        /// COPY of `word2` (dnsa.rs:1685-1687).
+        /// The word at `i`, its high byte first.
         fn word2_c(d: &[u8], i: usize) -> u16 {
             u16::from_be_bytes([d[i], d[i + 1]])
         }
 
-        /// COPY of `written` (dnsa.rs:1942-1947).
+        /// COPY of `written` in `mod proofs`.
         fn written_c(x: u8, records: u8, class: [u8; 2], data: [u8; 4]) -> [u8; 35] {
             [
                 0xbe, 0xef, 0x81, 0x80, 0, 1, 0, records, 0, 0, 0, 0, 1, x, 0, 0, 1, 0, 1, 0xc0,
@@ -2157,13 +2160,14 @@ mod tests {
             ]
         }
 
-        // Copies of the harness bodies, in their statement order: the free
-        // inputs come as arguments, an assumption is a return where it
-        // stands (so what ran before it is counted), each call to the code
-        // goes to a counted copy whose result is checked against the code,
-        // and `kani::cover!` is left out.
+        // The bodies of the checks, written as a harness's and in its
+        // statement order: the free inputs come as arguments, an assumption is
+        // a return where it stands (so what ran before it is counted), each
+        // call to the code goes to a counted copy whose result is checked
+        // against the code, and `kani::cover!` is left out. Four are copies of
+        // harness bodies in `mod proofs`.
 
-        /// COPY of the body of `kani_same_is_equality` (dnsa.rs:1725-1743).
+        /// COPY of the body of `kani_same_is_equality` in `mod proofs`.
         fn same_is_equality_c(a: [u8; 4], b: [u8; 4], n: usize, m: usize, most: &mut Most) {
             // kani::assume(n <= 4 && m <= 4): the draw gives no other.
             let mut equal = n == m;
@@ -2182,8 +2186,9 @@ mod tests {
             assert!(got == equal);
         }
 
-        /// COPY of `a_name_agrees_from` (dnsa.rs:1750-1779), the body of
-        /// `kani_a_name_agrees_from_0` to `_5` (dnsa.rs:1782-1833).
+        /// A name in five free bytes, from `start`: the code gives a name
+        /// exactly when the second reading does, of the same length, ending at
+        /// the same index, with the same byte at `want`.
         fn a_name_agrees_from_c(start: usize, d: [u8; N], want: usize, most: &mut Most) {
             // kani::assume(want <= 2 * N): the draw gives no other.
             let got = read_name_c(&d, start, most);
@@ -2210,7 +2215,11 @@ mod tests {
             }
         }
 
-        /// COPY of the body of `kani_a_record_agrees` (dnsa.rs:1841-1871).
+        /// A record whose owner is a name in the first five bytes, in fifteen
+        /// free bytes: its type, class and data are where the second reading
+        /// finds them, and it is no record when its data does not fit. The
+        /// owner is settled from the first five bytes before the code is
+        /// called, so the code reads no name that runs past them.
         fn a_record_agrees_c(d: [u8; N + 10], p: usize, most: &mut Most) {
             // kani::assume(p <= 2): the draw gives no other.
             let owner = walk2_c(&d[..N], p, 0, most);
@@ -2241,16 +2250,16 @@ mod tests {
             }
         }
 
-        /// The record harness as the brief describes it before its fix,
-        /// RECONSTRUCTED, not copied: the owner is settled after the call,
-        /// so the assumption that follows cuts nothing already counted.
+        /// The record check with a past fault, RECONSTRUCTED, not copied: the
+        /// owner is settled after the call, so the assumption that follows
+        /// cuts nothing already counted.
         fn old_record_c(d: [u8; N + 10], p: usize, most: &mut Most) {
             let got = read_record_c(&d, p, most);
             assert_eq!(got, read_record(&d, p));
             let _owner = walk2_c(&d[..N], p, 0, most);
         }
 
-        /// COPY of the body of `kani_too_short_is_unread` (dnsa.rs:1874-1883).
+        /// COPY of the body of `kani_too_short_is_unread` in `mod proofs`.
         fn too_short_is_unread_c(d: [u8; 11], most: &mut Most) {
             let mut n = 0;
             let mut back = 0; // counted
@@ -2264,13 +2273,16 @@ mod tests {
             }
         }
 
-        /// COPY of the body of `kani_the_opening_decides_in_order`
-        /// (dnsa.rs:1891-1937). With `quiet_header` false it is the harness
-        /// before its fix as the brief describes it (RECONSTRUCTED): the
-        /// header's free bytes not kept quiet.
+        /// The header decides in its order: a response, a standard query, no
+        /// error, one question; then the question, free in five bytes, and its
+        /// class. A pointer in the question reaches back into the header, so
+        /// the header's bytes that the opening does not read (the id and the
+        /// three later counts) are kept from standing as a label of more than
+        /// three bytes. With `quiet_header` false it is the check with a past
+        /// fault (RECONSTRUCTED): the header's free bytes not kept quiet.
         #[expect(
             clippy::manual_unwrap_or_default,
-            reason = "a copy of the harness kani_the_opening_decides_in_order, kept as its text is"
+            reason = "the text of the opening check, kept as it is"
         )]
         fn opening_c(d: [u8; HEADER + N], quiet_header: bool, most: &mut Most) {
             if quiet_header {
@@ -2326,8 +2338,8 @@ mod tests {
             }
         }
 
-        /// COPY of the body of `kani_a_written_answer_gives_its_address`
-        /// (dnsa.rs:1952-1973).
+        /// COPY of the body of `kani_a_written_answer_gives_its_address` in
+        /// `mod proofs`.
         fn written_answer_c(x: u8, class: [u8; 2], data: [u8; 4], most: &mut Most) {
             let d = written_c(x, 1, class, data);
             let got = answer_addresses_c(&d, most);
@@ -2348,8 +2360,8 @@ mod tests {
             }
         }
 
-        /// COPY of the body of `kani_no_counted_record_reads_nothing_more`
-        /// (dnsa.rs:1977-1991).
+        /// COPY of the body of `kani_no_counted_record_reads_nothing_more` in
+        /// `mod proofs`.
         fn no_counted_record_c(rest: [u8; 16], most: &mut Most) {
             let mut d = written_c(b'x', 0, [0, 1], [0; 4]);
             let mut i = 0;
@@ -2701,8 +2713,8 @@ mod tests {
         // What the draws reach.
 
         /// The directed draws reach what the checks above need, and
-        /// `kani_a_piece_agrees`'s statement (dnsa.rs:1691-1704) holds on
-        /// drawn bytes, which keeps the copy of `piece2` in use.
+        /// `kani_a_piece_agrees`'s statement holds on drawn bytes, which keeps
+        /// the copy of `piece2` in use.
         #[test]
         fn the_draws_reach_what_the_checks_need() {
             let mut g = seed("the_draws_reach_what_the_checks_need");
@@ -2817,10 +2829,9 @@ mod tests {
             }
         }
 
-        /// The statements of `a_name_agrees_from` (dnsa.rs:1750-1779) on
-        /// one string from one start, at every `want` up to `wants`: the
-        /// real `read_name` against the copied `walk2`. `want` decides only
-        /// the byte `walk2` gives (dnsa.rs:1629-1631, 1647-1656), not which
+        /// The statements of `a_name_agrees_from_c` on one string from one
+        /// start, at every `want` up to `wants`: the real `read_name` against
+        /// `walk2_c`. `want` decides only the byte `walk2_c` gives, not which
         /// arm it returns, so a string with no name (or past the second
         /// reading) is checked at `want` 0 alone.
         fn name_case(d: &[u8], start: usize, wants: usize, seen: &mut Seen) {
@@ -2981,8 +2992,8 @@ mod tests {
             report("every_name_of_six_edge_bytes_agrees", &seen);
         }
 
-        /// The statements of `kani_a_record_agrees` (dnsa.rs:1841-1871) on
-        /// one input, the real `read_record` against the copied `walk2`.
+        /// The statements of `a_record_agrees_c` on one input, the real
+        /// `read_record` against `walk2_c`.
         fn record_case(d: &[u8; N + 10], p: usize, seen: &mut Seen) {
             let mut scratch = ZERO;
             seen.pairs += 1;
@@ -3056,9 +3067,8 @@ mod tests {
             assert!(seen.none > 0, "no record was refused");
         }
 
-        /// The statements of `kani_the_opening_decides_in_order`
-        /// (dnsa.rs:1891-1937) on one input, the real `read_opening`
-        /// against the copied `walk2` and `quiet`.
+        /// The statements of `opening_c` on one input, the real `read_opening`
+        /// against `walk2_c` and `quiet_c`.
         fn opening_case(d: &[u8; HEADER + N], seen: &mut Seen) {
             let mut scratch = ZERO;
             seen.pairs += 1;
@@ -3266,12 +3276,11 @@ mod tests {
             assert!(seen.other > 0, "no header was refused");
         }
 
-        /// `kani_a_name_agrees_from_5`'s own assertion (dnsa.rs:1829-1833):
-        /// from the end of five bytes, `a_name_agrees_from` gives nothing,
-        /// which is its `Walk::Name` arm not being taken. Over every five
-        /// bytes of [`EDGE_CLASSES`] (1,889,568) and every `want` 0 to 10;
-        /// no byte is read from the end (dnsa.rs:918, 1624), so the class
-        /// set stands for every string.
+        /// From the end of five bytes there is no name: `a_name_agrees_from_c`
+        /// holds, the second reading's `WalkC::Name` arm is not taken, and the
+        /// code gives none. Over every five bytes of [`EDGE_CLASSES`]
+        /// (1,889,568) and every `want` 0 to 10; no byte is read from the end,
+        /// so the class set stands for every string.
         #[test]
         fn kani_a_name_agrees_from_5_gives_nothing() {
             let mut scratch = ZERO;
@@ -3293,8 +3302,8 @@ mod tests {
             assert!(cases == 1_889_568 * 11);
         }
 
-        /// `kani_only_capitals_are_lowered`'s statement (dnsa.rs:1707-1712)
-        /// for every byte: all 256, exact.
+        /// `kani_only_capitals_are_lowered`'s statement for every byte: all
+        /// 256, exact.
         #[test]
         fn kani_only_capitals_are_lowered_for_every_byte() {
             let mut cases = 0;
@@ -3307,12 +3316,11 @@ mod tests {
             assert!(cases == 256);
         }
 
-        /// `kani_words_are_big_endian`'s statements (dnsa.rs:1715-1722),
-        /// `i` 0 to 2 as assumed. `be16`: every value of the two bytes it
-        /// reads (65,536 at each `i`). `be32`: the four bytes it reads
-        /// cannot all be walked here, so each byte POSITION walks all 256
-        /// values with the other three at 0x00, at 0xff, and at 16 random
-        /// draws (18 fillings: 55,296 inputs in all).
+        /// `kani_words_are_big_endian`'s statements, `i` 0 to 2 as assumed.
+        /// `be16`: every value of the two bytes it reads (65,536 at each `i`).
+        /// `be32`: the four bytes it reads cannot all be walked here, so each
+        /// byte POSITION walks all 256 values with the other three at 0x00, at
+        /// 0xff, and at 16 random draws (18 fillings: 55,296 inputs in all).
         #[test]
         fn kani_words_are_big_endian_over_the_bytes_read() {
             let mut g = seed("kani_words_are_big_endian");
@@ -3353,11 +3361,10 @@ mod tests {
             assert!(cases16 == 3 * 65_536 && cases32 == 3 * 4 * 18 * 256);
         }
 
-        /// `kani_a_piece_agrees`'s statement (dnsa.rs:1691-1704): `piece`
-        /// reads at most the byte at `p` and the one after it
-        /// (dnsa.rs:921, 934). So: every value of those two bytes (65,536;
-        /// 256 when `p` is 4, the last byte), every `n` 0 to 5, every `p`
-        /// and `bound` 0 to 6 and usize::MAX - 1 and usize::MAX; the other
+        /// `kani_a_piece_agrees`'s statement: `piece` reads at most the byte
+        /// at `p` and the one after it. So: every value of those two bytes
+        /// (65,536; 256 when `p` is 4, the last byte), every `n` 0 to 5, every
+        /// `p` and `bound` 0 to 6 and usize::MAX - 1 and usize::MAX; the other
         /// three bytes drawn at random (one draw when `p` is past the five
         /// bytes, where nothing is read).
         #[test]
