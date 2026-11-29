@@ -57,8 +57,10 @@ above, `pnpm` runs as `/bin/pnpm`.
 bash = "echo \"hello\" > hello.txt"
 ```
 
-A third action, `echo`, prints a fixed string without composing a sandbox at
-all; useful for pointers and reminders:
+A third action, `echo`, prints a fixed string, such as a pointer or a
+reminder. `min task run` and `min run` inside a session print it without a
+sandbox or packages. `mip run` runs it as `/bin/echo` in a sandbox. An `echo`
+task that a stack provides runs in a sandbox in every case.
 
 ```toml
 [tasks.docs]
