@@ -19,13 +19,13 @@
 //! of a swept table depends on position.
 //!
 //! This file holds specification and proof only. The operations are in
-//! [`crate::slab`] and [`crate::pool`].
+//! [`crate::slab`] and [`crate::table`].
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use crate::pool::{
+use crate::table::{
     Entry, Throttle, added, distinct_keys, has, holds, keeps_live, none_expired, only_adds,
     subset_of, theorem_added_members,
 };
@@ -191,7 +191,7 @@ pub proof fn theorem_drop_exact(after: Seq<Entry>, before: Seq<Entry>, row: u32,
     ensures
         has(after, x) == !(x.row == row && x.key == key && x.deadline_ms <= now_ms),
 {
-    reveal(crate::pool::distinct_keys);
+    reveal(crate::table::distinct_keys);
     reveal(dropped_if_expired);
     let k = choose|k: int| 0 <= k < before.len() && before[k] == x;
     if expired_held(before, row, key, now_ms) {

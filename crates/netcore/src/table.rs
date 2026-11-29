@@ -394,7 +394,7 @@ pub proof fn lemma_remove_within_caps(s: Seq<Entry>, i: int, cap: int, quota: in
     ensures
         within_caps(s.remove(i), cap, quota),
 {
-    reveal(crate::pool::distinct_keys);
+    reveal(crate::table::distinct_keys);
     let after = s.remove(i);
     assert forall|r: u32| count(after, r) <= quota by {
         lemma_count_remove(s, i, r);
@@ -538,7 +538,7 @@ pub proof fn lemma_only_entry(s: Seq<Entry>, e: Entry, j: int)
     ensures
         s[j] == e,
 {
-    reveal(crate::pool::distinct_keys);
+    reveal(crate::table::distinct_keys);
     let k = choose|k: int| 0 <= k < s.len() && s[k] == e;
     if j < k {
         assert(!(s[j].row == s[k].row && s[j].key == s[k].key));
@@ -595,7 +595,7 @@ pub proof fn lemma_sorted_distinct(s: Seq<Entry>)
     ensures
         distinct_keys(s),
 {
-    reveal(crate::pool::distinct_keys);
+    reveal(crate::table::distinct_keys);
     assert forall|i: int, j: int| 0 <= i < j < s.len() implies !(s[i].row == s[j].row && s[i].key == s[j].key) by {
         assert(rank(s[i]) < rank(s[j]));
         lemma_rank_eq(s[i].row, s[i].key, s[j].row, s[j].key);
@@ -701,7 +701,7 @@ pub proof fn lemma_added_push(before: Seq<Entry>, e: Entry)
     ensures
         added(before.push(e), before, e),
 {
-    reveal(crate::pool::distinct_keys);
+    reveal(crate::table::distinct_keys);
     reveal(added);
     let after = before.push(e);
     assert(after[before.len() as int] == e);
@@ -738,7 +738,7 @@ pub proof fn theorem_added_keeps_keys(after: Seq<Entry>, before: Seq<Entry>, e: 
         distinct_keys(before) ==> distinct_keys(after),
         unique_keys(before) && !held_key(before, e.key) ==> unique_keys(after),
 {
-    reveal(crate::pool::distinct_keys);
+    reveal(crate::table::distinct_keys);
     reveal(added);
 }
 
@@ -836,7 +836,7 @@ pub proof fn lemma_unique_subset(now: Seq<Entry>, before: Seq<Entry>)
     ensures
         unique_keys(now),
 {
-    reveal(crate::pool::distinct_keys);
+    reveal(crate::table::distinct_keys);
     assert forall|i: int, j: int| 0 <= i < j < now.len() implies now[i].key != now[j].key by {
         assert(has(before, now[i]));
         assert(has(before, now[j]));
@@ -949,7 +949,7 @@ impl Pool {
     pub fn new(cap: usize, quota: usize) -> Option<Pool> {
         #[cfg(verus_keep_ghost)]
         proof! {
-            reveal(crate::pool::distinct_keys);
+            reveal(crate::table::distinct_keys);
         }
         if quota > cap {
             return None;
@@ -1162,7 +1162,7 @@ impl Pool {
     fn set_at(&mut self, i: usize, entry: Entry) {
         #[cfg(verus_keep_ghost)]
         proof! {
-            reveal(crate::pool::distinct_keys);
+            reveal(crate::table::distinct_keys);
         }
         self.entries[i] = entry;
         #[cfg(verus_keep_ghost)]
@@ -1203,7 +1203,7 @@ impl Pool {
     fn push_new(&mut self, entry: Entry) {
         #[cfg(verus_keep_ghost)]
         proof! {
-            reveal(crate::pool::distinct_keys);
+            reveal(crate::table::distinct_keys);
         }
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -1262,7 +1262,7 @@ impl Pool {
     pub fn live(&self, row: u32, key: u64, now: Instant) -> bool {
         #[cfg(verus_keep_ghost)]
         proof! {
-            reveal(crate::pool::distinct_keys);
+            reveal(crate::table::distinct_keys);
         }
         match self.find(row, key) {
             Some(i) => {
@@ -1388,7 +1388,7 @@ impl Pool {
     pub fn clear(&mut self) {
         #[cfg(verus_keep_ghost)]
         proof! {
-            reveal(crate::pool::distinct_keys);
+            reveal(crate::table::distinct_keys);
         }
         self.entries = Vec::new();
     }
@@ -1636,7 +1636,7 @@ impl Pool {
     fn remove_at(&mut self, i: usize) {
         #[cfg(verus_keep_ghost)]
         proof! {
-            reveal(crate::pool::distinct_keys);
+            reveal(crate::table::distinct_keys);
         }
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -1675,7 +1675,7 @@ impl Pool {
     pub fn remove(&mut self, row: u32, key: u64) -> bool {
         #[cfg(verus_keep_ghost)]
         proof! {
-            reveal(crate::pool::distinct_keys);
+            reveal(crate::table::distinct_keys);
         }
         match self.find(row, key) {
             Some(i) => {
@@ -1850,7 +1850,7 @@ impl Pool {
     pub fn drop_expired(&mut self, row: u32, key: u64, now: Instant) -> bool {
         #[cfg(verus_keep_ghost)]
         proof! {
-            reveal(crate::pool::distinct_keys);
+            reveal(crate::table::distinct_keys);
         }
         match self.find(row, key) {
             Some(i) => {

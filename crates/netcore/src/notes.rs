@@ -37,15 +37,15 @@ use vstd::prelude::*;
 use crate::flow::{ACK, FIN, RST, SYN};
 #[cfg(verus_keep_ghost)]
 use crate::flow::{add_ms_spec, lemma_same_no_new_keys, lemma_subset_no_new_keys, no_new_keys};
-use crate::pool::Inserted;
-#[cfg(verus_keep_ghost)]
-use crate::pool::{
-    Entry, bounded_by, count, distinct_keys, extended, has, holds, keeps_live, keeps_others,
-    none_expired, not_shortened, only_adds, refreshed_from, row_live, subset_of,
-};
 use crate::slab::Slab;
 #[cfg(verus_keep_ghost)]
 use crate::slab::{scap, sinv, squota, sview};
+use crate::table::Inserted;
+#[cfg(verus_keep_ghost)]
+use crate::table::{
+    Entry, bounded_by, count, distinct_keys, extended, has, holds, keeps_live, keeps_others,
+    none_expired, not_shortened, only_adds, refreshed_from, row_live, subset_of,
+};
 use crate::time::{Instant, Span};
 
 /// A TCP segment between a client and a box, named by its ends. For
@@ -188,7 +188,7 @@ pub proof fn lemma_not_noted(s: Seq<Entry>, e: Entry, now_ms: u64, ack: u32)
     ensures
         !noted_live(s, e.row, e.key, now_ms, ack),
 {
-    reveal(crate::pool::distinct_keys);
+    reveal(crate::table::distinct_keys);
     let k = choose|k: int| 0 <= k < s.len() && s[k] == e;
     assert(s[k].row == e.row && s[k].key == e.key);
     if noted_live(s, e.row, e.key, now_ms, ack) {
@@ -486,7 +486,7 @@ impl Notes {
         requires
             ninv(*self),
         ensures
-            r == crate::pool::live_number(table(*self), now.ms),
+            r == crate::table::live_number(table(*self), now.ms),
     ))]
     pub fn live_count(&self, now: Instant) -> usize {
         #[cfg(verus_keep_ghost)]
@@ -526,7 +526,7 @@ impl Notes {
     pub fn note_connect(&mut self, s: Segment, now: Instant) -> Noted {
         #[cfg(verus_keep_ghost)]
         proof! {
-            reveal(crate::pool::distinct_keys);
+            reveal(crate::table::distinct_keys);
         }
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -927,7 +927,7 @@ mod proofs {
     //! The harnesses `reached*` say which outcomes the largest shapes reach.
 
     use super::*;
-    use crate::pool::{Entry, kani_count_row, kani_lookup};
+    use crate::table::{Entry, kani_count_row, kani_lookup};
 
     const MAX: usize = 3;
 

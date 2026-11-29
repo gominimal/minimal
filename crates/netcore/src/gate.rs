@@ -775,7 +775,7 @@ pub proof fn theorem_gd1_d_admitted_by_its_own_question(now: Pins, before: Pins,
     requires
         offered(now, before, Some(name), txid, port, addrs, now_ms, r),
         0 <= j < crate::pins::admitted(now).len(),
-        !crate::pool::holds(crate::pins::admitted(before), crate::pins::admitted(now)[j].row, crate::pins::admitted(now)[j].key),
+        !crate::table::holds(crate::pins::admitted(before), crate::pins::admitted(now)[j].row, crate::pins::admitted(now)[j].key),
     ensures
         crate::flow::live(crate::pins::asked(before), name, crate::pins::question_key(txid, port), now_ms),
         crate::pins::admitted(now)[j].row == name,
@@ -824,7 +824,7 @@ pub proof fn theorem_gd2_a_admitted_addresses_pass_the_floor(plan: Plan, now: Pi
     requires
         offered(now, before, Some(name), txid, port, floored(plan, addrs), now_ms, r),
         0 <= j < crate::pins::admitted(now).len(),
-        !crate::pool::holds(crate::pins::admitted(before), crate::pins::admitted(now)[j].row, crate::pins::admitted(now)[j].key),
+        !crate::table::holds(crate::pins::admitted(before), crate::pins::admitted(now)[j].row, crate::pins::admitted(now)[j].key),
     ensures
         exists|i: int| 0 <= i < addrs.len() && addrs[i] as u64 == crate::pins::admitted(now)[j].key
             && floor_ok(plan, addrs[i]),
@@ -1454,12 +1454,12 @@ pub proof fn theorem_gp1_a_retracted_port_holds_no_record(before: Gate, after: G
         retracted(before, after, Some(e)),
         !dials_in(lview(ledger_of(after)), e.addr, e.inside, e.proto),
     ensures
-        crate::flow::box_of(node_of(before).flows) == e.addr ==> !crate::pool::holds(
+        crate::flow::box_of(node_of(before).flows) == e.addr ==> !crate::table::holds(
             crate::flow::table(node_of(after).flows), client, crate::flow::key_of(e.proto, cp, e.inside)),
-        crate::flow::box_of(cohort_of(before).flows) == e.addr ==> !crate::pool::holds(
+        crate::flow::box_of(cohort_of(before).flows) == e.addr ==> !crate::table::holds(
             crate::flow::table(cohort_of(after).flows), client, crate::flow::key_of(e.proto, cp, e.inside)),
         0 <= i < rows_view(before).len() && rows_of(sources_of(before))[i] == e.addr
-            && first_at(rows_of(sources_of(before)), e.addr, i) ==> !crate::pool::holds(
+            && first_at(rows_of(sources_of(before)), e.addr, i) ==> !crate::table::holds(
             crate::flow::table(rows_view(after)[i].tables.flows), client, crate::flow::key_of(e.proto, cp, e.inside)),
 {
     reveal(rows_bound);

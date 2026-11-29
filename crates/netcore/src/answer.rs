@@ -49,13 +49,13 @@ use crate::policy::Rules;
 #[cfg(verus_keep_ghost)]
 use crate::policy::rules_of;
 #[cfg(verus_keep_ghost)]
-use crate::pool::{Entry, count, has, held_key};
-#[cfg(verus_keep_ghost)]
 use crate::rebind::rebind_spec;
 use crate::rebind::{Rebind, rebind};
 use crate::row::RowRules;
 #[cfg(verus_keep_ghost)]
 use crate::slab::{scap, squota};
+#[cfg(verus_keep_ghost)]
+use crate::table::{Entry, count, has, held_key};
 use crate::time::Instant;
 
 /// What became of one address of an answer.

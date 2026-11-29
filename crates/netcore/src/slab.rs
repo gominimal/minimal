@@ -4,7 +4,7 @@
 //! Layer 1 of the crate, a bounded table. It uses modules of its own
 //! layer and of the layers below, and no other ([`crate`] lists them).
 //!
-//! The same table as [`crate::pool::Pool`], kept another way: the entries
+//! The same table as [`crate::table::Pool`], kept another way: the entries
 //! sit in a slab and do not move between two rewrites of it; a second array
 //! holds their positions in the slab, in order of row and then key. The table's
 //! contents, as every guarantee here speaks of them, are the entries in that
@@ -33,9 +33,14 @@ use vstd::arithmetic::logarithm::log;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-use crate::pool::{Entry, Inserted, Swept, Throttle};
 #[cfg(verus_keep_ghost)]
-use crate::pool::{
+use crate::sweep::{
+    dropped_if_expired, due, expired_at, expired_held, lemma_subset_not_held, lemma_swept_added,
+    swept_and_added,
+};
+use crate::table::{Entry, Inserted, Swept, Throttle};
+#[cfg(verus_keep_ghost)]
+use crate::table::{
     added, changed_only_to, count, distinct_keys, has, held_key, holds, keeps_live,
     keeps_other_rows, keeps_others, keeps_unmatched, keeps_unvalued, key_ends, lemma_count_le_len,
     lemma_count_remove, lemma_count_update, lemma_rank_eq, lemma_reclaim_not_held,
@@ -44,11 +49,6 @@ use crate::pool::{
     lemma_remove_within_caps, lemma_sorted_distinct, lemma_subset_member, live_key, live_number,
     none_ending, none_expired, none_valued, only_adds, rank, rank_of, refreshed_from, row_live,
     sorted, subset_of, within_caps,
-};
-#[cfg(verus_keep_ghost)]
-use crate::sweep::{
-    dropped_if_expired, due, expired_at, expired_held, lemma_subset_not_held, lemma_swept_added,
-    swept_and_added,
 };
 use crate::time::Instant;
 
@@ -855,12 +855,12 @@ proof fn lemma_reclaim_more(first: Seq<Entry>, mid: Seq<Entry>, last: Seq<Entry>
         (count(first, row) < quota && first.len() < cap) ==> added(last, first, e),
         count(first, row) >= quota ==> keeps_other_rows(last, first, row),
 {
-    crate::pool::theorem_added_members(last, mid, e, e, 0);
+    crate::table::theorem_added_members(last, mid, e, e, 0);
     if gone != -1 && first[gone].row == row {
         assert forall|k: int| 0 <= k < first.len() && first[k].row != row implies has(last, #[trigger] first[k]) by {
             assert(has(first, first[k]));
-            crate::pool::lemma_remove_keeps(first, gone, first[k]);
-            crate::pool::theorem_added_members(last, mid, e, first[k], 0);
+            crate::table::lemma_remove_keeps(first, gone, first[k]);
+            crate::table::theorem_added_members(last, mid, e, first[k], 0);
         }
     }
 }
@@ -1040,7 +1040,7 @@ impl Slab {
     pub fn new(cap: usize, quota: usize) -> Option<Slab> {
         #[cfg(verus_keep_ghost)]
         proof! {
-            reveal(crate::pool::distinct_keys);
+            reveal(crate::table::distinct_keys);
         }
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -1587,7 +1587,7 @@ impl Slab {
             lemma_mapped_remove(self.slab@, self.order@, i as int);
             lemma_sorted_remove(before, i as int);
             lemma_floored_steps(before, i as int, before[i as int], self.floor_ms, self.floor_ms);
-            crate::pool::lemma_remove_within_caps(before, i as int, self.cap as int, self.quota as int);
+            crate::table::lemma_remove_within_caps(before, i as int, self.cap as int, self.quota as int);
             // Every position left was a position before.
             assert forall|j: int| 0 <= j < self.order@.remove(i as int).len() implies (#[trigger] self.order@.remove(
                 i as int,
@@ -1850,7 +1850,7 @@ impl Slab {
     pub fn clear(&mut self) {
         #[cfg(verus_keep_ghost)]
         proof! {
-            reveal(crate::pool::distinct_keys);
+            reveal(crate::table::distinct_keys);
         }
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -3462,7 +3462,7 @@ mod proofs {
     //! shapes and in eight parts, a harness each, at the others.
 
     use super::*;
-    use crate::pool::{kani_count_row, kani_lookup};
+    use crate::table::{kani_count_row, kani_lookup};
 
     const NONE: Entry = Entry {
         row: 0,

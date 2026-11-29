@@ -108,19 +108,19 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-use crate::pool::{Entry, Inserted, Swept, Throttle};
-#[cfg(verus_keep_ghost)]
-use crate::pool::{
-    bounded_by, changed_only_to, distinct_keys, has, holds, keeps_live, keeps_others,
-    keeps_unmatched, keeps_unvalued, key_ends, lemma_refresh_bounded, lemma_refresh_not_shortened,
-    none_ending, none_expired, none_valued, not_shortened, only_adds, refreshed_from, subset_of,
-};
 use crate::slab::Slab;
 #[cfg(verus_keep_ghost)]
 use crate::slab::{scap, sinv, squota, sview};
 #[cfg(verus_keep_ghost)]
 use crate::sweep::{
     dropped_if_expired, due, lemma_dropped_subset, lemma_not_held_untouched, swept_and_added,
+};
+use crate::table::{Entry, Inserted, Swept, Throttle};
+#[cfg(verus_keep_ghost)]
+use crate::table::{
+    bounded_by, changed_only_to, distinct_keys, has, holds, keeps_live, keeps_others,
+    keeps_unmatched, keeps_unvalued, key_ends, lemma_refresh_bounded, lemma_refresh_not_shortened,
+    none_ending, none_expired, none_valued, not_shortened, only_adds, refreshed_from, subset_of,
 };
 use crate::time::{Instant, Span};
 
@@ -329,7 +329,7 @@ pub open spec fn tcp_stepped(after: Seq<Entry>, before: Seq<Entry>, w: Windows, 
 pub open spec fn open_refresh(after: Seq<Entry>, before: Seq<Entry>, row: u32, key: u64, limit: u64, v: Option<u32>) -> bool {
     &&& not_shortened(after, before)
     &&& bounded_by(after, before, limit)
-    &&& crate::pool::extended(after, before, row, key, limit, v)
+    &&& crate::table::extended(after, before, row, key, limit, v)
 }
 
 /// The frame finds its record open on both sides and leaves it so: UDP, or
@@ -710,7 +710,7 @@ pub proof fn lemma_expired_not_live(s: Seq<Entry>, e: Entry, now_ms: u64)
         !live(s, e.row, e.key, now_ms),
         holds(s, e.row, e.key),
 {
-    reveal(crate::pool::distinct_keys);
+    reveal(crate::table::distinct_keys);
     let k = choose|k: int| 0 <= k < s.len() && s[k] == e;
     assert(s[k].row == e.row && s[k].key == e.key);
     if live(s, e.row, e.key, now_ms) {
@@ -875,7 +875,7 @@ proof fn lemma_live_with_only(s: Seq<Entry>, e: Entry, now_ms: u64, v: u32)
     if live_with(s, e.row, e.key, now_ms, v) {
         let j = choose|j: int| 0 <= j < s.len() && s[j].row == e.row && s[j].key == e.key
             && s[j].deadline_ms > now_ms && s[j].value == v;
-        crate::pool::lemma_only_entry(s, e, j);
+        crate::table::lemma_only_entry(s, e, j);
     }
     if e.value == v {
         lemma_has_live_with(s, e, now_ms);
@@ -925,7 +925,7 @@ proof fn lemma_tcp_stepped(
     assert forall|j: int| 0 <= j < before.len() && (#[trigger] before[j]).row == e.row
         && before[j].key == e.key
         implies has(now, tcp_after(w, before[j], flags, from_box, now_ms)) by {
-        crate::pool::lemma_only_entry(before, e, j);
+        crate::table::lemma_only_entry(before, e, j);
     }
 }
 
@@ -983,7 +983,7 @@ proof fn lemma_inbound_refreshed(
     if !mark_of(a) {
         lemma_valued_changed(table(a), table(b), Entry { row: c.client, key: conv_key(c), deadline_ms: deadline, value }, BOTH_FIN);
     }
-    reveal(crate::pool::extended);
+    reveal(crate::table::extended);
     let is = Entry { row: c.client, key: conv_key(c), deadline_ms: deadline, value };
     lemma_has_live(table(b), e, now_ms);
     lemma_live_with_only(table(b), e, now_ms, 1);
@@ -1123,7 +1123,7 @@ proof fn lemma_reply_refreshed_udp(
         lemma_valued_changed(table(a), table(b), Entry { row: c.client, key: conv_key(c), deadline_ms: deadline, value }, BOTH_FIN);
     }
     reveal(open_refresh);
-    reveal(crate::pool::extended);
+    reveal(crate::table::extended);
     let is = Entry { row: c.client, key: conv_key(c), deadline_ms: deadline, value };
     let limit = add_ms_spec(now_ms, windows_of(b).udp_replied_ms);
     lemma_has_live(table(b), e, now_ms);
@@ -1194,7 +1194,7 @@ proof fn lemma_reply_refreshed_tcp(
     lemma_has_live(table(a), is, now_ms);
     if stays_open(table(b), c.client, conv_key(c), c.proto, flags, now_ms) {
         reveal(open_refresh);
-        reveal(crate::pool::extended);
+        reveal(crate::table::extended);
         let limit = add_ms_spec(now_ms, windows_of(b).tcp_idle_ms);
         // The open record is `e`, unanswered or answered; either way the box's
         // segment leaves it answered.
@@ -1265,10 +1265,10 @@ proof fn lemma_room_after_give_up(before: Seq<Entry>, mid: Seq<Entry>, cap: int,
     ensures
         mid.len() < cap,
         !holds(mid, row, key),
-        crate::pool::count(mid, row) < quota,
+        crate::table::count(mid, row) < quota,
 {
     crate::sweep::lemma_subset_not_held(before, mid, row, key);
-    crate::pool::lemma_count_le_len(mid, row);
+    crate::table::lemma_count_le_len(mid, row);
 }
 
 /// `inbound` opening a conversation no record holds: a new record is added.
@@ -1291,7 +1291,7 @@ proof fn lemma_inbound_inserted(b: Flows, a: Flows, c: Conversation, flags: u8, 
         only_adds(table(a), table(b), Entry { row: c.client, key: conv_key(c), deadline_ms: fresh, value: 0 }),
         keeps_live(table(a), table(b), now_ms),
         table(a).len() <= table(b).len() + 1,
-        table(b).len() < scap(pool_of(b)) ==> crate::pool::added(table(a), table(b), Entry { row: c.client, key: conv_key(c), deadline_ms: fresh, value: 0 }),
+        table(b).len() < scap(pool_of(b)) ==> crate::table::added(table(a), table(b), Entry { row: c.client, key: conv_key(c), deadline_ms: fresh, value: 0 }),
         table(b).len() >= scap(pool_of(b)) ==> due(throttle_of(b), now_ms) && !none_expired(table(b), now_ms)
             && swept_and_added(table(a), table(b), Entry { row: c.client, key: conv_key(c), deadline_ms: fresh, value: 0 }, now_ms),
         mark_of(a) == mark_of(b),
@@ -1337,7 +1337,7 @@ proof fn lemma_gave_up(
         mid.len() + 1 == table(b).len(),
         keeps_others(mid, table(b), table(b)[i].row, table(b)[i].key),
         // What the insert made of it.
-        crate::pool::added(table(a), mid, Entry { row: c.client, key: conv_key(c), deadline_ms: fresh, value: 0 }),
+        crate::table::added(table(a), mid, Entry { row: c.client, key: conv_key(c), deadline_ms: fresh, value: 0 }),
         mark_of(a) == mark_of(b),
     ensures
         finv(a),
@@ -1346,7 +1346,7 @@ proof fn lemma_gave_up(
 {
     reveal(finv);
     reveal(gave_up_and_added);
-    reveal(crate::pool::added);
+    reveal(crate::table::added);
     let s = table(b);
     let t = table(a);
     let e = Entry { row: c.client, key: conv_key(c), deadline_ms: fresh, value: 0 };
@@ -1364,7 +1364,7 @@ proof fn lemma_gave_up(
     }
     // Every entry but the one given up is still held: keys are distinct.
     assert forall|j: int| 0 <= j < s.len() && j != i implies has(t, #[trigger] s[j]) by {
-        reveal(crate::pool::distinct_keys);
+        reveal(crate::table::distinct_keys);
         if j < i {
             assert(!(s[j].row == s[i].row && s[j].key == s[i].key));
         } else {
@@ -1412,14 +1412,14 @@ proof fn lemma_room_from_closed(b: Flows, mid: Seq<Entry>, a: Flows, e: Entry)
         subset_of(mid, table(b)),
         keeps_unvalued(mid, table(b), BOTH_FIN),
         none_valued(mid, BOTH_FIN),
-        crate::pool::added(table(a), mid, e),
+        crate::table::added(table(a), mid, e),
     ensures
         finv(a),
         closed_gave_room(table(a), table(b), e),
 {
     reveal(finv);
     reveal(closed_gave_room);
-    reveal(crate::pool::added);
+    reveal(crate::table::added);
     let s = table(b);
     let t = table(a);
     assert forall|j: int| 0 <= j < t.len() implies has(s, #[trigger] t[j]) || t[j] == e by {
@@ -1536,14 +1536,14 @@ pub proof fn theorem_g6f_unreplied_window(before: Flows, after: Flows, c: Conver
         replied == (c.proto == UDP && e.value == 1),
         c.proto == UDP && e.value == 0 ==> bounded_by(table(after), table(before),
             add_ms_spec(now_ms, windows_of(before).udp_unreplied_ms)),
-        c.proto == UDP && e.value == 1 ==> crate::pool::extended(table(after), table(before), c.client, conv_key(c),
+        c.proto == UDP && e.value == 1 ==> crate::table::extended(table(after), table(before), c.client, conv_key(c),
             add_ms_spec(now_ms, windows_of(before).udp_replied_ms), None),
 {
     reveal(finv);
     let s = table(before);
     let j = choose|j: int| 0 <= j < s.len() && s[j].row == c.client && s[j].key == conv_key(c)
         && s[j].deadline_ms > now_ms;
-    crate::pool::lemma_only_entry(s, e, j);
+    crate::table::lemma_only_entry(s, e, j);
     lemma_live_with_only(s, e, now_ms, 1);
     reveal(open_refresh);
 }
@@ -1936,7 +1936,7 @@ pub proof fn theorem_g6c_reset_lingers(before: Flows, after: Flows, c: Conversat
     // The live record is `e`, and the segment made it into its step.
     let j = choose|j: int| 0 <= j < s.len() && s[j].row == c.client && s[j].key == conv_key(c)
         && s[j].deadline_ms > now_ms;
-    crate::pool::lemma_only_entry(s, e, j);
+    crate::table::lemma_only_entry(s, e, j);
     assert(s[j].row == c.client && s[j].key == conv_key(c));
     assert(has(table(after), tcp_after(windows_of(before), e, flags, false, now_ms)));
 }
@@ -1991,7 +1991,7 @@ pub proof fn theorem_g6m_the_box_is_heard_after_its_fin(before: Flows, after: Fl
     // The live record is `e`.
     let j = choose|j: int| 0 <= j < s.len() && s[j].row == c.client && s[j].key == conv_key(c)
         && s[j].deadline_ms > now_ms;
-    crate::pool::lemma_only_entry(s, e, j);
+    crate::table::lemma_only_entry(s, e, j);
     // The segment made `e` into `x`, which the table now holds.
     assert(s[j].row == c.client && s[j].key == conv_key(c));
     let x = tcp_after(w, e, flags, true, now_ms);
@@ -2039,7 +2039,7 @@ pub open spec fn inbound_post(before: Flows, after: Flows, c: Conversation, flag
                     ==> keeps_live(table(after), table(before), now_ms)
                 // Below the capacity nothing is removed. At it, room was
                 // made as `made_room` says.
-                &&& table(before).len() < scap(pool_of(before)) ==> crate::pool::added(table(after), table(before), Entry {
+                &&& table(before).len() < scap(pool_of(before)) ==> crate::table::added(table(after), table(before), Entry {
                     row: c.client,
                     key: conv_key(c),
                     deadline_ms: add_ms_spec(now_ms, inbound_window(windows_of(before), c.proto, false)),
@@ -2411,7 +2411,7 @@ impl Flows {
         requires
             finv(*self),
         ensures
-            r == crate::pool::live_number(table(*self), now.ms),
+            r == crate::table::live_number(table(*self), now.ms),
     ))]
     pub fn live_count(&self, now: Instant) -> usize {
         #[cfg(verus_keep_ghost)]
@@ -2459,7 +2459,7 @@ impl Flows {
         }
         #[cfg(verus_keep_ghost)]
         proof! {
-            reveal(crate::pool::extended);
+            reveal(crate::table::extended);
         }
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -2807,7 +2807,7 @@ impl Flows {
             Swept::New | Swept::SweptNew => {
                 #[cfg(verus_keep_ghost)]
                 proof! {
-                    reveal(crate::pool::added);
+                    reveal(crate::table::added);
                     reveal(swept_and_added);
                     lemma_inbound_inserted(*old(self), *self, c, flags, now_ms, window, fresh);
                 }
@@ -2894,7 +2894,7 @@ impl Flows {
                             // The pass left `mid` a part of the table, shorter than the
                             // capacity, without the key.
                             lemma_subset_no_new_keys(mid, table(*old(self)));
-                            crate::pool::lemma_count_le_len(mid, c.client);
+                            crate::table::lemma_count_le_len(mid, c.client);
                             assert(!holds(mid, c.client, k));
                             assert(false);
                         }
@@ -3870,7 +3870,7 @@ mod proofs {
     //! The harnesses `reached*` say which outcomes the largest shapes reach.
 
     use super::*;
-    use crate::pool::{Entry, kani_lookup};
+    use crate::table::{Entry, kani_lookup};
 
     const MAX: usize = 3;
 

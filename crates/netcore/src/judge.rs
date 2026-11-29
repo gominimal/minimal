@@ -64,12 +64,12 @@ use crate::policy::Rules;
 #[cfg(verus_keep_ghost)]
 use crate::policy::rules_of;
 #[cfg(verus_keep_ghost)]
-use crate::pool::live_key;
-#[cfg(verus_keep_ghost)]
 use crate::row::RowRules;
 #[cfg(verus_keep_ghost)]
 use crate::row::row_spec;
 use crate::row::{Dest, RowArm, decide_row};
+#[cfg(verus_keep_ghost)]
+use crate::table::live_key;
 use crate::time::Instant;
 
 /// The transport facts of a TCP or UDP first fragment the box sent. For UDP,

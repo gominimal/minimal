@@ -60,18 +60,18 @@ use crate::flow::{
     lemma_refreshed_no_new_keys, lemma_same_no_new_keys, lemma_subset_no_new_keys, live,
     no_new_keys,
 };
-use crate::pool::{Entry, Inserted};
+use crate::slab::Slab;
 #[cfg(verus_keep_ghost)]
-use crate::pool::{
+use crate::slab::{scap, sinv, squota, sview};
+use crate::table::{Entry, Inserted};
+#[cfg(verus_keep_ghost)]
+use crate::table::{
     added, bounded_by, bounded_by_key, changed_only_to, count, has, held_key, held_until, holds,
     keeps_live, keeps_other_rows, keeps_others, kept_by_key, lemma_refresh_bounded,
     lemma_refresh_not_shortened, lemma_unique_push, lemma_unique_refreshed, lemma_unique_subset,
     live_key, none_expired, not_shortened, only_adds, refreshed_from, row_live, subset_of,
     unique_keys,
 };
-use crate::slab::Slab;
-#[cfg(verus_keep_ghost)]
-use crate::slab::{scap, sinv, squota, sview};
 use crate::time::Instant;
 
 /// The sizes and windows of one box's tables.
@@ -391,7 +391,7 @@ pub open spec fn admit_post(before: Pins, after: Pins, a: Answered, addr: u32, r
             &&& not_shortened(admitted(after), admitted(before))
             &&& bounded_by(admitted(after), admitted(before),
                 add_ms_spec(answered_at(a), window_ms_of(before)))
-            &&& crate::pool::extended(admitted(after), admitted(before), holder, addr as u64,
+            &&& crate::table::extended(admitted(after), admitted(before), holder, addr as u64,
                 add_ms_spec(answered_at(a), window_ms_of(before)), None)
         },
         Admitted::NameAtQuota => {
@@ -552,7 +552,7 @@ pub open spec fn egress_post(before: Pins, after: Pins, dst: u32, t: Option<Tran
             &&& !closes(t) ==> refreshed_from(flows(after), flows(before), dst, opt_key(t))
             &&& !closes(t) ==> bounded_by(flows(after), flows(before),
                 add_ms_spec(now_ms, idle_ms_of(before)))
-            &&& !closes(t) ==> crate::pool::extended(flows(after), flows(before), dst, opt_key(t),
+            &&& !closes(t) ==> crate::table::extended(flows(after), flows(before), dst, opt_key(t),
                 add_ms_spec(now_ms, idle_ms_of(before)), None)
         },
         Egress::Window => {
@@ -660,7 +660,7 @@ pub proof fn theorem_g5_new_is_the_names(before: Pins, after: Pins, a: Answered,
         }),
         admitted(after).len() == admitted(before).len() + 1,
 {
-    crate::pool::theorem_added_members(
+    crate::table::theorem_added_members(
         admitted(after),
         admitted(before),
         Entry {
@@ -844,7 +844,7 @@ pub proof fn theorem_gd_f_expired_comes_back_fresh(before: Pins, after: Pins, na
     let b = admitted(before);
     if kept_at(b, name, e.key, name, now_ms) {
         let k = choose|k: int| 0 <= k < b.len() && b[k].row == name && b[k].key == e.key && release_keeps(b[k], name, now_ms);
-        crate::pool::lemma_only_entry(b, e, k);
+        crate::table::lemma_only_entry(b, e, k);
     }
 }
 
@@ -1101,10 +1101,10 @@ proof fn lemma_added_key(as_: Seq<Entry>, ms: Seq<Entry>, e: Entry, key: u64, li
         held_until(ms, key, limit) ==> held_until(as_, key, limit),
         key == e.key && e.deadline_ms >= limit ==> held_until(as_, key, limit),
 {
-    crate::pool::theorem_added_members(as_, ms, e, e, 0);
+    crate::table::theorem_added_members(as_, ms, e, e, 0);
     if held_key(as_, key) {
         let j = choose|j: int| 0 <= j < as_.len() && as_[j].key == key;
-        crate::pool::theorem_added_members(as_, ms, e, as_[j], 0);
+        crate::table::theorem_added_members(as_, ms, e, as_[j], 0);
         assert(has(as_, as_[j]));
         if as_[j] != e {
             let m = choose|m: int| 0 <= m < ms.len() && ms[m] == as_[j];
@@ -1113,14 +1113,14 @@ proof fn lemma_added_key(as_: Seq<Entry>, ms: Seq<Entry>, e: Entry, key: u64, li
     }
     if held_key(ms, key) {
         let m = choose|m: int| 0 <= m < ms.len() && ms[m].key == key;
-        crate::pool::theorem_added_members(as_, ms, e, ms[m], 0);
+        crate::table::theorem_added_members(as_, ms, e, ms[m], 0);
         assert(has(ms, ms[m]));
         let j = choose|j: int| 0 <= j < as_.len() && as_[j] == ms[m];
         assert(as_[j].key == key);
     }
     if held_until(ms, key, limit) {
         let m = choose|m: int| 0 <= m < ms.len() && ms[m].key == key && ms[m].deadline_ms >= limit;
-        crate::pool::theorem_added_members(as_, ms, e, ms[m], 0);
+        crate::table::theorem_added_members(as_, ms, e, ms[m], 0);
         assert(has(ms, ms[m]));
         let j = choose|j: int| 0 <= j < as_.len() && as_[j] == ms[m];
         assert(as_[j].key == key && as_[j].deadline_ms >= limit);
@@ -1139,7 +1139,7 @@ proof fn lemma_added_entry(as_: Seq<Entry>, ms: Seq<Entry>, e: Entry, j: int)
     ensures
         as_[j] == e || has(ms, as_[j]),
 {
-    crate::pool::theorem_added_members(as_, ms, e, as_[j], 0);
+    crate::table::theorem_added_members(as_, ms, e, as_[j], 0);
     assert(has(as_, as_[j]));
 }
 
@@ -1155,7 +1155,7 @@ proof fn lemma_resolve_kept_added(bs: Seq<Entry>, ms: Seq<Entry>, as_: Seq<Entry
         assert(kept_by_key(ms, bs[k]));
         let m = choose|m: int| 0 <= m < ms.len() && ms[m].row == bs[k].row && ms[m].key == bs[k].key
             && ms[m].deadline_ms >= bs[k].deadline_ms;
-        crate::pool::theorem_added_members(as_, ms, e, ms[m], 0);
+        crate::table::theorem_added_members(as_, ms, e, ms[m], 0);
         assert(has(ms, ms[m]));
         let j = choose|j: int| 0 <= j < as_.len() && as_[j] == ms[m];
         assert(as_[j].row == bs[k].row && as_[j].key == bs[k].key && as_[j].deadline_ms >= bs[k].deadline_ms);
@@ -1258,7 +1258,7 @@ proof fn lemma_resolve_step_new(bs: Seq<Entry>, ms: Seq<Entry>, as_: Seq<Entry>,
         lemma_listed_take(addrs, i, key);
     }
     // The name and the table had room before the address was added.
-    crate::pool::theorem_added_members(as_, ms, e, e, name);
+    crate::table::theorem_added_members(as_, ms, e, e, name);
     assert(count(ms, name) < quota);
     assert(ms.len() < cap);
     // So every earlier address is held until the limit, in `ms` and in `as_`.
@@ -1306,7 +1306,7 @@ proof fn lemma_refreshed_shape(ms: Seq<Entry>, as_: Seq<Entry>, holder: u32, x: 
         unique_keys(ms),
         unique_keys(as_),
         refreshed_from(as_, ms, holder, x),
-        crate::pool::extended(as_, ms, holder, x, limit, None),
+        crate::table::extended(as_, ms, holder, x, limit, None),
     ensures
         0 <= j0 < ms.len(),
         as_.len() == ms.len(),
@@ -1319,7 +1319,7 @@ proof fn lemma_refreshed_shape(ms: Seq<Entry>, as_: Seq<Entry>, holder: u32, x: 
         }),
         forall|j: int| 0 <= j < as_.len() && j != j0 ==> #[trigger] as_[j] == ms[j],
 {
-    reveal(crate::pool::extended);
+    reveal(crate::table::extended);
     let w = choose|w: Entry| #[trigger] has(ms, w) && w.row == holder && w.key == x
         && has(as_, Entry {
             row: holder,
@@ -1973,8 +1973,8 @@ impl Pins {
         requires
             pinv(*self),
         ensures
-            r.0 == crate::pool::live_number(asked(*self), now.ms),
-            r.1 == crate::pool::live_number(admitted(*self), now.ms),
+            r.0 == crate::table::live_number(asked(*self), now.ms),
+            r.1 == crate::table::live_number(admitted(*self), now.ms),
     ))]
     pub fn live_counts(&self, now: Instant) -> (usize, usize) {
         #[cfg(verus_keep_ghost)]
@@ -2124,7 +2124,7 @@ impl Pins {
         }
         #[cfg(verus_keep_ghost)]
         proof! {
-            reveal(crate::pool::extended);
+            reveal(crate::table::extended);
         }
         if a.owner != self.owner || a.epoch != self.epoch {
             return Admitted::Stale;
@@ -2161,7 +2161,7 @@ impl Pins {
                                 assert(s[j].key == k);
                             }
                         }
-                        crate::pool::theorem_added_keeps_keys(
+                        crate::table::theorem_added_keeps_keys(
                             sview(self.admitted),
                             s,
                             Entry { row: a.name, key: k, deadline_ms: deadline, value: 0 },
@@ -2312,7 +2312,7 @@ impl Pins {
         }
         #[cfg(verus_keep_ghost)]
         proof! {
-            reveal(crate::pool::extended);
+            reveal(crate::table::extended);
         }
         let x = match t {
             Some(x) => x,
@@ -2895,7 +2895,7 @@ mod proofs {
     //! together they assert what the whole check asserts.
 
     use super::*;
-    use crate::pool::{Entry, kani_count_row, kani_lookup};
+    use crate::table::{Entry, kani_count_row, kani_lookup};
 
     const MAX: usize = 3;
 
