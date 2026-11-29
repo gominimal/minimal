@@ -25477,6 +25477,12 @@ mod tests {
         dropped_before(&mut h, &cohort_frame, &node_query).await;
         wait_for_poisoned_drop(&h.log, node).await;
         let later = Ipv4Addr::new(203, 0, 113, 61);
+        // Delivery toward the node's address is decided on the node's
+        // tables, which are sound, and the cohort's DNS table takes no part
+        // in it: a UDP datagram at a port nothing publishes is passed with
+        // nothing recorded (netcore's `observe`). The cohort's table is
+        // reached only by the answer offered after delivery, which a
+        // poisoned lock skips.
         let answer = answer_toward(node, 40001, "b.example.com", later);
         delivered(&mut h.switch, &mut h.guest, &answer).await;
         assert!(
