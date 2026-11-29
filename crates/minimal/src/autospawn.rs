@@ -69,7 +69,7 @@ fn boot_failure_error(stderr: &str) -> io::Error {
     // A newer build wrote the box state: the refusal is the whole error.
     // A retry meets the same refusal, so no retry advice follows it.
     if let Some(refusal) = state_refusal(stderr) {
-        return io::Error::other(refusal);
+        return io::Error::other(StateRefusal(refusal));
     }
     if stderr.contains(bep::UNREADABLE_AUDIT_LOG_REFUSAL) {
         return io::Error::other(format!(
@@ -84,6 +84,29 @@ fn boot_failure_error(stderr: &str) -> io::Error {
          if it keeps failing, run `min bug` to collect a diagnostic bundle.",
         stderr.trim()
     ))
+}
+
+/// A daemon's refusal of a box state that a newer build wrote, as the
+/// error that [`ensure_daemon_running`] returns. Its text is the whole
+/// message for the user. [`is_state_refusal`] finds it, so that a caller
+/// adds no "failed to start" lead in front of it: the daemon refused on
+/// purpose and changed nothing.
+#[derive(Debug)]
+pub struct StateRefusal(pub(crate) String);
+
+impl std::fmt::Display for StateRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StateRefusal {}
+
+/// Whether `error` is a [`StateRefusal`].
+pub fn is_state_refusal(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<StateRefusal>())
 }
 
 /// The refusal of a newer box state in a daemon's `stderr`, from its first
@@ -388,7 +411,9 @@ pub fn ensure_daemon_running(use_minvmd: bool, minimal_dir: Option<&Path>) -> io
 pub fn ensure_daemon_running(use_minvmd: bool, minimal_dir: Option<&Path>) -> io::Result<()> {
     if use_minvmd {
         return ensure_minvmd_running(minimal_dir).map_err(|error| {
-            if crate::hosts::vm_chosen_by_kvm() {
+            // A refusal is not a failed VM start, so the provider note
+            // does not apply to it.
+            if !is_state_refusal(&error) && crate::hosts::vm_chosen_by_kvm() {
                 vm_chosen_by_kvm_error(&error)
             } else {
                 error
@@ -630,7 +655,9 @@ mod tests {
             (format!("Error: {vm}\n"), vm.as_str()),
             (format!("{refusal}\n"), refusal.as_str()),
         ] {
-            let msg = boot_failure_error(&stderr).to_string();
+            let error = boot_failure_error(&stderr);
+            assert!(super::is_state_refusal(&error), "{error}");
+            let msg = error.to_string();
             assert_eq!(msg, want);
             assert!(!msg.contains("Re-run"), "{msg}");
             assert!(!msg.contains("min bug"), "{msg}");
