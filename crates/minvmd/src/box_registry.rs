@@ -18031,6 +18031,182 @@ mod tests {
         registry.assert_kernel_in_step();
     }
 
+    /// How a change of the resident `host_ip` boxes reaches the kernel's
+    /// configuration in [`mispaired_decisions`].
+    #[derive(Debug, Clone, Copy)]
+    enum MemberWrite {
+        /// The registry's admit and retire: the members and the record's
+        /// generation in one write section.
+        Registry,
+        /// The control: the members in one write section, and the new
+        /// generation in a second one after it.
+        GenerationApart,
+    }
+
+    /// The destination the changing member's rules admit and the resident
+    /// one's do not.
+    const REACHED: [u8; 4] = [198, 51, 100, 9];
+
+    /// Admits `member`, whose rules `reach` admit [`REACHED`], when
+    /// `present`, and retires it otherwise, by `write`: the generation of
+    /// the resident boxes' record after the change.
+    fn change_member(
+        registry: &BoxRegistry,
+        member: boxes::SessionId,
+        reach: &EgressPolicy,
+        present: bool,
+        write: MemberWrite,
+    ) -> u64 {
+        match write {
+            MemberWrite::Registry => {
+                if present {
+                    assert!(registry.admit_host_ip_box(member, Some(reach)));
+                } else {
+                    assert!(registry.retire_host_ip_box(member, HostIpBoxEnd::Stopped));
+                }
+                registry
+                    .table()
+                    .host_ip_cohort()
+                    .expect("the resident member declares a DNS host")
+                    .generation()
+            }
+            MemberWrite::GenerationApart => {
+                let before = kernel_of(registry).cohort_generation();
+                {
+                    let mut kernel = registry.kernel_config();
+                    if present {
+                        let facts = MemberFacts {
+                            policy: Some(reach),
+                            laned: false,
+                        };
+                        kernel.keep_member(member, &facts, before);
+                    } else {
+                        kernel.drop_member(member, before);
+                    }
+                }
+                std::thread::yield_now();
+                let generation = record_generation();
+                // A session no member has: the call writes the generation
+                // alone.
+                registry
+                    .kernel_config()
+                    .drop_member(boxes::SessionId::from_bytes([0xee; 16]), Some(generation));
+                generation
+            }
+        }
+    }
+
+    /// One run: a thread decides a cohort frame to [`REACHED`] in a loop
+    /// while this one admits and retires a member whose rules admit it
+    /// fifty times each, by `write`, with a member that names a DNS host
+    /// and admits nothing resident throughout. The decisions, each as the
+    /// generation it reports and whether it admitted, that pair a
+    /// generation with the verdict of members it was not written with.
+    fn mispaired_decisions(write: MemberWrite) -> Vec<(Option<u64>, bool)> {
+        use netcore::cohort::{CohortArm, CohortJudged};
+        use netcore::finish::Outcome;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register_node_namespace(7654);
+        let names = EgressPolicy {
+            allow_dns_hosts: Some(vec!["b.example.com".to_string()]),
+            ..EgressPolicy::deny_all()
+        };
+        let reach = EgressPolicy {
+            allow_protocols: Some(vec![IpProto::Tcp]),
+            allow_subnets: Some(vec!["198.51.100.0/24".to_string()]),
+            allow_dns_hosts: None,
+            deny_subnets: None,
+        };
+        let changing = boxes::SessionId::from_bytes([0xa1; 16]);
+        let resident = boxes::SessionId::from_bytes([0xb1; 16]);
+        assert!(registry.admit_host_ip_box(resident, Some(&names)));
+        let table = registry.table();
+        table.adopt_node_baseline(&crate::net::NodePlaneBaseline::built_in(SUBNET));
+        let first = table
+            .host_ip_cohort()
+            .expect("the resident member declares a DNS host")
+            .generation();
+        let mut made = BTreeMap::from([(first, false)]);
+        let frame = crate::net::egress_gate::test_support::box_cohort_frame(ipv4_frame(
+            SUBNET.daemon_ip().octets(),
+            6,
+            REACHED,
+            443,
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(2));
+        let deciding = {
+            let (stop, start) = (Arc::clone(&stop), Arc::clone(&start));
+            std::thread::spawn(move || {
+                let mut seen = std::collections::BTreeSet::new();
+                start.wait();
+                while !stop.load(Ordering::Relaxed) {
+                    let decided = table
+                        .decide_egress(&frame, None, table.kernel_now())
+                        .expect("no lock is poisoned")
+                        .expect("a frame to no alias needs no exposure list");
+                    let admitted = matches!(
+                        decided.outcome,
+                        Some(Outcome::Cohort(CohortJudged::Cohort(CohortArm::Member)))
+                    );
+                    seen.insert((decided.asked.cohort, admitted));
+                }
+                seen
+            })
+        };
+        start.wait();
+        for _ in 0..50 {
+            for present in [true, false] {
+                made.insert(
+                    change_member(&registry, changing, &reach, present, write),
+                    present,
+                );
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let seen = deciding.join().expect("the deciding thread");
+        seen.into_iter()
+            .filter(|(generation, admitted)| {
+                generation.and_then(|held| made.get(&held)) != Some(admitted)
+            })
+            .collect()
+    }
+
+    /// The resident `host_ip` boxes' members and their record's generation
+    /// change in one write of the kernel's configuration
+    /// ([`KernelConfig::keep_member`], [`KernelConfig::drop_member`]): over a
+    /// hundred runs of [`mispaired_decisions`] through the registry's admit
+    /// and retire, no decision pairs a generation with the verdict of
+    /// members it was not written with.
+    #[test]
+    fn a_cohort_decision_pairs_each_generation_with_the_members_it_was_written_with() {
+        for run in 0..100 {
+            let mispaired = mispaired_decisions(MemberWrite::Registry);
+            assert!(
+                mispaired.is_empty(),
+                "run {run}: decisions pairing a generation with other members' verdict: \
+                 {mispaired:?}"
+            );
+        }
+    }
+
+    /// The control of the test above, seen to fail: with the generation
+    /// written in a second write section after the members, some run of a
+    /// hundred has a decision that pairs a generation with the verdict of
+    /// members it was not written with.
+    #[test]
+    fn a_generation_written_apart_from_the_members_is_seen_with_other_members() {
+        let failing = (0..100)
+            .filter(|_| !mispaired_decisions(MemberWrite::GenerationApart).is_empty())
+            .count();
+        assert!(
+            failing > 0,
+            "no run of a hundred saw a generation paired with other members' verdict"
+        );
+    }
+
     /// Every address the switch-address book can hand out, for every prefix
     /// a switch subnet accepts at a few bases, is one the network kernel may
     /// hold, and so is the node's: a row the registry registers at a drawn
