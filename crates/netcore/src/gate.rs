@@ -4,7 +4,7 @@
 //! layer and of the layers below, and no other ([`crate`] lists them).
 //!
 //! [`Stray`] says why a frame was refused before any decision. [`Decision`]
-//! and [`Arrived`] are the forms [`crate::report`] names a rule for.
+//! is the form [`crate::report`] names a rule for.
 //!
 //! THEOREM GR1, for every gate:
 //!   (a) `register` adds one row after the others and `retire` removes one;
@@ -22,9 +22,6 @@ use vstd::prelude::*;
 use crate::cohort::CohortJudged;
 #[cfg(verus_keep_ghost)]
 use crate::cohort::cohort_judged_ok;
-use crate::ingress::Seen;
-#[cfg(verus_keep_ghost)]
-use crate::ingress::delivers;
 use crate::judge::Judged;
 #[cfg(verus_keep_ghost)]
 use crate::judge::{BoxTables, Sent, SentKind, judged_ok};
@@ -49,20 +46,6 @@ pub enum Stray {
     ControlSurface,
     Unregistered,
     Unknown,
-}
-
-/// What a frame toward a guest did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub enum Arrived {
-    /// Deliver; nothing recorded: no row holds the destination address.
-    NotARow,
-    /// For the row at this index.
-    Row(usize, Seen),
-    /// For the node.
-    Node(Seen),
-    /// For the cohort, at its own address.
-    Cohort(Seen),
 }
 
 /// The gate's answer for one frame.
@@ -165,16 +148,6 @@ pub open spec fn decision_admits(d: Decision) -> bool {
         Decision::Row(_, j) => judged_ok(j),
         Decision::Node(j) => node_judged_ok(j),
         Decision::Cohort(j) => cohort_judged_ok(j),
-    }
-}
-
-/// The frame is delivered.
-pub open spec fn arrived_delivers(a: Arrived) -> bool {
-    match a {
-        Arrived::NotARow => true,
-        Arrived::Row(_, s) => delivers(s),
-        Arrived::Node(s) => delivers(s),
-        Arrived::Cohort(s) => delivers(s),
     }
 }
 

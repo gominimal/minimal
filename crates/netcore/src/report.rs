@@ -8,9 +8,8 @@
 //! one place that says which rule belongs to which outcome of the kernel.
 //! Rules are numbers here; [`NAMES`] gives the name each is reported under.
 //!
-//! The map is a table for each kind of outcome: [`egress_rule`],
-//! [`ingress_rule`], [`rebind_rule`], [`publish_rule`], and for a frame
-//! refused before any decision [`said_rule`] and [`heard_rule`].
+//! The map is a table for each kind of outcome: [`egress_rule`], and for a
+//! frame refused before any decision [`said_rule`] and [`heard_rule`].
 //!
 //! THEOREM RP1, for every outcome:
 //!   (a) [`egress`], [`ingress`], [`rebind`] and [`publish`] return their
@@ -43,18 +42,14 @@
 use vstd::prelude::*;
 
 use crate::cohort::{CohortArm, CohortJudged};
-use crate::flow::Inbound;
 use crate::frame::Reason;
-use crate::gate::{Arrived, Decision, Stray};
 #[cfg(verus_keep_ghost)]
-use crate::gate::{arrived_delivers, decision_admits};
-use crate::ingress::{Heard, Seen};
+use crate::gate::decision_admits;
+use crate::gate::{Decision, Stray};
+use crate::ingress::Heard;
 use crate::judge::Judged;
-use crate::ledger::Published;
 use crate::node::{NodeArm, NodeJudged};
-use crate::notes::Noted;
 use crate::pins::Egress;
-use crate::rebind::Rebind;
 use crate::route::Said;
 use crate::row::RowArm;
 use crate::split::Arm;
@@ -269,52 +264,6 @@ pub open spec fn egress_rule(d: Decision, lease_live: bool) -> Reported {
     }
 }
 
-/// The table for what a box's tables saw of a frame toward it.
-pub open spec fn seen_rule(s: Seen) -> Reported {
-    match s {
-        Seen::Passed => Reported::Rule(NONE),
-        Seen::ProxyOpening => Reported::Rule(PROXY_OPENING),
-        Seen::Noted(n) => if n == Noted::NotThisBox { Reported::Internal } else { Reported::Rule(NONE) },
-        Seen::Flow(x) => if x == Inbound::TableFull {
-            Reported::Rule(INBOUND_FLOW_CAP)
-        } else if x == Inbound::NotThisBox {
-            Reported::Internal
-        } else {
-            Reported::Rule(NONE)
-        },
-    }
-}
-
-/// The table for a frame toward a box.
-pub open spec fn ingress_rule(a: Arrived) -> Reported {
-    match a {
-        Arrived::NotARow => Reported::Rule(NONE),
-        Arrived::Row(_, s) => seen_rule(s),
-        Arrived::Node(s) => seen_rule(s),
-        Arrived::Cohort(s) => seen_rule(s),
-    }
-}
-
-/// The table for one answer address.
-pub open spec fn rebind_rule(r: Rebind) -> u8 {
-    match r {
-        Rebind::Admitted => NONE,
-        Rebind::DeniedSubnet => DNS_REBIND_DENIED,
-        Rebind::Infrastructure => DNS_REBIND_INFRA,
-    }
-}
-
-/// The table for a publish.
-pub open spec fn publish_rule(p: Published) -> u8 {
-    match p {
-        Published::Noted => NONE,
-        Published::NotedEvicting(_) => NONE,
-        Published::Held => NONE,
-        Published::HeldElsewhere => LISTENER_HELD,
-        Published::Full => LEDGER_FULL,
-    }
-}
-
 /// An egress decision the gate does not build.
 pub open spec fn unbuilt(d: Decision) -> bool {
     match d {
@@ -325,11 +274,6 @@ pub open spec fn unbuilt(d: Decision) -> bool {
     }
 }
 
-/// What a box's tables say of a frame for another box.
-pub open spec fn misdirected(s: Seen) -> bool {
-    s == Seen::Noted(Noted::NotThisBox) || s == Seen::Flow(Inbound::NotThisBox)
-}
-
 /// RP1 (b), (c), (e) for an egress decision.
 pub proof fn theorem_rp1_egress(d: Decision, lease_live: bool)
     ensures
@@ -338,31 +282,6 @@ pub proof fn theorem_rp1_egress(d: Decision, lease_live: bool)
             Reported::Internal => !decision_admits(d) && unbuilt(d),
         },
         unbuilt(d) ==> egress_rule(d, lease_live) == Reported::Internal,
-{
-}
-
-/// RP1 (b), (d), (e) for a frame toward a box.
-pub proof fn theorem_rp1_ingress(a: Arrived)
-    ensures
-        match ingress_rule(a) {
-            Reported::Rule(n) => n < RULES && (n == NONE) == arrived_delivers(a),
-            Reported::Internal => match a {
-                Arrived::NotARow => false,
-                Arrived::Row(_, s) => misdirected(s),
-                Arrived::Node(s) => misdirected(s),
-                Arrived::Cohort(s) => misdirected(s),
-            },
-        },
-{
-}
-
-/// RP1 (b), (f).
-pub proof fn theorem_rp1_answers_and_publishes(r: Rebind, p: Published)
-    ensures
-        rebind_rule(r) < RULES,
-        (rebind_rule(r) == NONE) == (r == Rebind::Admitted),
-        publish_rule(p) < RULES,
-        (publish_rule(p) == NONE) == (p != Published::HeldElsewhere && p != Published::Full),
 {
 }
 
@@ -558,34 +477,6 @@ pub fn egress(d: Decision, lease_live: bool) -> Reported {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures
-        r == seen_rule(s),
-))]
-fn seen(s: Seen) -> Reported {
-    match s {
-        Seen::Passed => Reported::Rule(NONE),
-        Seen::ProxyOpening => Reported::Rule(PROXY_OPENING),
-        Seen::Noted(n) => match n {
-            Noted::NotThisBox => Reported::Internal,
-            Noted::Noted => Reported::Rule(NONE),
-            Noted::Renoted => Reported::Rule(NONE),
-            Noted::NotAConnect => Reported::Rule(NONE),
-            Noted::ClientAtQuota => Reported::Rule(NONE),
-            Noted::Full => Reported::Rule(NONE),
-        },
-        Seen::Flow(x) => match x {
-            Inbound::TableFull => Reported::Rule(INBOUND_FLOW_CAP),
-            Inbound::NotThisBox => Reported::Internal,
-            Inbound::Opened => Reported::Rule(NONE),
-            Inbound::Refreshed { .. } => Reported::Rule(NONE),
-            Inbound::Ended => Reported::Rule(NONE),
-            Inbound::Untracked => Reported::Rule(NONE),
-        },
-    }
-}
-
 /// The rule for a frame a guest sent that was refused before routing, or
 /// `None` when it was not. RP1 (a), (g).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -652,51 +543,6 @@ pub fn not_a_frame(why: Reason) -> u8 {
         Reason::BadVersion => TRUNCATED_IPV4,
         Reason::BadHeaderLength => TRUNCATED_IPV4,
         Reason::BadTotalLength => TRUNCATED_IPV4,
-    }
-}
-
-/// The rule for a frame toward a box. RP1 (a).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures
-        r == ingress_rule(a),
-))]
-pub fn ingress(a: Arrived) -> Reported {
-    match a {
-        Arrived::NotARow => Reported::Rule(NONE),
-        Arrived::Row(_, s) => seen(s),
-        Arrived::Node(s) => seen(s),
-        Arrived::Cohort(s) => seen(s),
-    }
-}
-
-/// The rule for one answer address. RP1 (a).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures
-        r == rebind_rule(x),
-))]
-pub fn rebind(x: Rebind) -> u8 {
-    match x {
-        Rebind::Admitted => NONE,
-        Rebind::DeniedSubnet => DNS_REBIND_DENIED,
-        Rebind::Infrastructure => DNS_REBIND_INFRA,
-    }
-}
-
-/// The rule for a publish. RP1 (a).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures
-        r == publish_rule(p),
-))]
-pub fn publish(p: Published) -> u8 {
-    match p {
-        Published::Noted => NONE,
-        Published::NotedEvicting(_) => NONE,
-        Published::Held => NONE,
-        Published::HeldElsewhere => LISTENER_HELD,
-        Published::Full => LEDGER_FULL,
     }
 }
 
@@ -817,19 +663,5 @@ mod tests {
             egress(Decision::Row(0, Judged::Pinned(Egress::Refused)), false),
             Reported::Internal
         );
-        assert_eq!(
-            ingress(Arrived::Row(0, Seen::Flow(Inbound::TableFull))),
-            Reported::Rule(INBOUND_FLOW_CAP)
-        );
-        assert_eq!(
-            ingress(Arrived::Node(Seen::ProxyOpening)),
-            Reported::Rule(PROXY_OPENING)
-        );
-        assert_eq!(
-            ingress(Arrived::Row(0, Seen::Noted(Noted::Full))),
-            Reported::Rule(NONE)
-        );
-        assert_eq!(rebind(Rebind::Infrastructure), DNS_REBIND_INFRA);
-        assert_eq!(publish(Published::HeldElsewhere), LISTENER_HELD);
     }
 }
