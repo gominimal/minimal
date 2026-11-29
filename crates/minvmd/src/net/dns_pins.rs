@@ -44,8 +44,7 @@ pub(crate) const MAX_DATAGRAM: usize = 4096;
 
 /// The L4 addressing of a TCP/UDP-over-IPv4 frame, built from the network
 /// kernel's reading of it ([`crate::net::kernel_facts::l4_packet`]): the
-/// ports, the TCP flags and the sequence numbers, in the shape the gate's
-/// lines and checks take.
+/// ports and the TCP flags, in the shape the gate's lines and checks take.
 pub(crate) struct L4Packet {
     /// Source `ip:port` — the box's own lease and its ephemeral port.
     pub(crate) src: SocketAddrV4,
@@ -55,38 +54,6 @@ pub(crate) struct L4Packet {
     pub(crate) proto: u8,
     /// TCP flags byte; `0` for UDP.
     pub(crate) tcp_flags: u8,
-    /// TCP sequence number; `0` for UDP.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no product code reads it: the kernel's reply tables take the frame's TCP \
-                      fields from the kernel's own reading of the frame"
-        )
-    )]
-    pub(crate) tcp_seq: u32,
-    /// TCP acknowledgement number; `0` for UDP.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no product code reads it: the kernel's reply tables take the frame's TCP \
-                      fields from the kernel's own reading of the frame"
-        )
-    )]
-    pub(crate) tcp_ack: u32,
-    /// TCP payload length in bytes — the IPv4 total length less both
-    /// headers, bounded by the bytes the frame carries; `0` for UDP and for
-    /// a TCP header too short to say.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no product code reads it: the kernel's reply tables take the frame's TCP \
-                      fields from the kernel's own reading of the frame"
-        )
-    )]
-    pub(crate) tcp_payload_len: u16,
 }
 
 /// The first question's name of a DNS query `datagram`, read by the

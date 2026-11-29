@@ -36,26 +36,18 @@ pub(crate) fn l4_packet(facts: &Facts) -> Option<L4Packet> {
             sport,
             dport,
             flags,
-            seq,
-            ack,
-            payload_len,
+            ..
         } => Some(L4Packet {
             src: SocketAddrV4::new(src, sport),
             dst: SocketAddrV4::new(dst, dport),
             proto: IPPROTO_TCP,
             tcp_flags: flags,
-            tcp_seq: seq,
-            tcp_ack: ack,
-            tcp_payload_len: payload_len,
         }),
         L4::Udp { sport, dport, .. } => Some(L4Packet {
             src: SocketAddrV4::new(src, sport),
             dst: SocketAddrV4::new(dst, dport),
             proto: IPPROTO_UDP,
             tcp_flags: 0,
-            tcp_seq: 0,
-            tcp_ack: 0,
-            tcp_payload_len: 0,
         }),
         L4::NoPorts | L4::LaterFragment | L4::ShortHeader => None,
     }
@@ -167,12 +159,9 @@ mod tests {
             l4.dst,
             SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 443)
         );
-        assert_eq!(
-            (l4.proto, l4.tcp_flags, l4.tcp_seq, l4.tcp_ack),
-            (6, TCP_SYN, 7, 9)
-        );
-        assert_eq!(l4.tcp_payload_len, 3);
+        assert_eq!((l4.proto, l4.tcp_flags), (6, TCP_SYN));
         let segment = tcp_segment(&facts).unwrap();
+        assert_eq!((segment.seq, segment.ack), (7, 9));
         assert_eq!(segment.dst_mac, [2, 0, 0, 0, 0, 1]);
         assert_eq!(segment.src_mac, [2, 0, 0, 0, 0, 2]);
         assert_eq!(segment.advance, 4);
@@ -184,7 +173,7 @@ mod tests {
         let facts = parse_frame(&bytes);
         let (l4, payload) = udp_datagram(&bytes, &facts).unwrap();
         assert_eq!(payload, b"query");
-        assert_eq!((l4.proto, l4.dst.port(), l4.tcp_payload_len), (17, 53, 0));
+        assert_eq!((l4.proto, l4.dst.port()), (17, 53));
         // More fragments to follow: the payload is not the whole datagram.
         let first = frame(IPPROTO_UDP, 0x2000, &udp(b"query"));
         let facts = parse_frame(&first);
