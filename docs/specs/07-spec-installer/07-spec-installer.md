@@ -134,12 +134,16 @@ components manifest, into a temp file. A fetch failure exits with an error.
 version the installer does not support, it exits with an actionable error rather
 than misparsing.
 
-**R2.5**, `--version VER` (or `--version=VER`) names the version directly and
-replaces R2.1 and R2.2: the script fetches no pointer and goes straight to the
-manifest (R2.3). The value is validated like a target, `^[A-Za-z0-9._-]+$`
-with `.` and `..` rejected, before any fetch. A missing value or one starting
-with `-` (in either form), or a target passed alongside it (positional or `MINIMAL_INSTALL_TARGET_OVERRIDE`), exits
-with an error. This installs a staged version that no channel points at.
+**R2.5**, `--version VER` (or `--version=VER`) names the version directly. It
+replaces R2.1 and R2.2. The script does not fetch a pointer, and goes straight
+to the manifest (R2.3). Before any fetch, the script checks the value as it
+checks a target: `^[A-Za-z0-9._-]+$`, with `.` and `..` refused. The script
+exits with an error for a missing value, or for one that starts with `-` in
+either form. It also exits with an error for a positional target together with
+`--version`. `--version` replaces `MINIMAL_INSTALL_TARGET_OVERRIDE`, because the
+download endpoint injects that into every script it serves. So
+`go.minimal.dev/<channel> | sh -s -- --version VER` installs `VER`. This
+installs a staged version that no channel points at.
 
 **R2.6**, Minimal 0.7 cannot read the box state that Minimal 0.8 or later
 writes. When the resolved version is before 0.8 and the state on disk is from
