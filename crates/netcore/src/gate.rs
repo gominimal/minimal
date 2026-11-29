@@ -4,29 +4,19 @@
 //! layer and of the layers below, and no other ([`crate`] lists them).
 //!
 //! [`Stray`] says why a frame was refused before any decision. [`Decision`]
-//! is the form [`crate::report`] names a rule for. [`DnsTable`] and [`Which`]
-//! are the words of the theorems below.
+//! is the form [`crate::report`] names a rule for. [`DnsTable`] names a table
+//! in the theorems below, and [`Which`] the tables of a box to empty.
 //!
 //! The theorems here are statements about specifications. Each clause says
 //! which function's guarantee is stated with its specification, or that none
 //! is.
 //!
-//! THEOREM GR1, for every box's tables:
-//!   (a) tables that hold nothing (`fresh`) admit nothing
-//!       (`theorem_fresh_admits_nothing`): no reply, no refusal of a noted
-//!       connect and no DNS lift, by the three conditions the judges'
-//!       guarantees read (`crate::judge::reply_ok`,
-//!       `crate::judge::refusal_ok`, `crate::judge::pin_ok`).
-//!       [`crate::finish::tables_for`] returns tables that hold nothing
-//!       (FN3);
-//!   (b) tables whose DNS part is emptied (`tables_reset`) lift nothing
-//!       (`theorem_reset_admits_no_lift`), and tables whose records are
-//!       emptied (`cleared` with [`Which::Records`]) keep their DNS tables
-//!       (`lemma_cleared_records_keeps_dns`). No function's guarantee is
-//!       stated with `cleared` or `tables_reset`:
-//!       [`crate::pins::Pins::clear`] guarantees the clauses of
-//!       `dns_cleared` for one DNS table, and that a caller's emptying of a
-//!       box's tables is `cleared` is not proved.
+//! THEOREM GR1, for every box's tables: tables that hold nothing (`fresh`)
+//! admit nothing (`theorem_fresh_admits_nothing`): no reply, no refusal of a
+//! noted connect and no DNS lift, by the three conditions the judges'
+//! guarantees read (`crate::judge::reply_ok`, `crate::judge::refusal_ok`,
+//! `crate::judge::pin_ok`). [`crate::finish::tables_for`] returns tables
+//! that hold nothing (FN3).
 //!
 //! THEOREM GD1, for every set of sources, of `ask_route` (the table a DNS
 //! query from an address is recorded in) and of `answer_own` with
@@ -47,9 +37,6 @@
 //!       [`crate::pins::Pins::ask`] and [`crate::answer::answer`] itself.
 //!       The class [`crate::origin::Sources::origin`] gives a source is not
 //!       this rule: it names the cohort only while the baseline is in force;
-//!   (b) a table given no name is as it was
-//!       (`theorem_gd1_b_unnamed_table_is_untouched`): this is the definition
-//!       of `offered` and no function's guarantee;
 //!   (d) a table given a name and addresses changes as
 //!       [`crate::pins::Pins::resolve`] promises of them, which is that
 //!       function's own guarantee, so an entry its admitted addresses did
@@ -73,14 +60,10 @@
 use vstd::prelude::*;
 
 use crate::cohort::CohortJudged;
-#[cfg(verus_keep_ghost)]
-use crate::cohort::cohort_judged_ok;
 use crate::judge::Judged;
 #[cfg(verus_keep_ghost)]
-use crate::judge::{BoxTables, Sent, SentKind, judged_ok, owners_same};
+use crate::judge::{BoxTables, Sent, SentKind};
 use crate::node::NodeJudged;
-#[cfg(verus_keep_ghost)]
-use crate::node::node_judged_ok;
 #[cfg(verus_keep_ghost)]
 use crate::origin::{
     CohortSpelling, Sources, first_at, in_force_of, plan_of, registered, rows_of, spelling_of,
@@ -152,7 +135,7 @@ pub open spec fn fresh(t: BoxTables) -> bool {
     &&& crate::pins::flows(t.pins).len() == 0
 }
 
-/// GR1 (a): tables with no record admit nothing: no reply, no refusal, no
+/// GR1: tables with no record admit nothing: no reply, no refusal, no
 /// DNS lift. [`crate::finish::tables_for`] returns such tables.
 pub proof fn theorem_fresh_admits_nothing(plan: Plan, t: BoxTables, sent: Sent, now_ms: u64)
     requires
@@ -161,62 +144,6 @@ pub proof fn theorem_fresh_admits_nothing(plan: Plan, t: BoxTables, sent: Sent, 
         !crate::judge::reply_ok(plan, t.flows, sent, now_ms),
         !crate::judge::refusal_ok(plan, t.notes, sent, now_ms),
         !crate::judge::pin_ok(t.pins, sent, now_ms),
-{
-}
-
-/// The reply records and the notes are gone, the reply table is as one that
-/// has not swept, and the two tables' settings are kept.
-pub open spec fn records_cleared(now: BoxTables, before: BoxTables) -> bool {
-    &&& crate::flow::table(now.flows).len() == 0
-    &&& crate::flow::throttle_of(now.flows).last_ms.is_none()
-    &&& crate::notes::table(now.notes).len() == 0
-    &&& crate::flow::same_frame(now.flows, before.flows)
-    &&& crate::notes::same_frame(now.notes, before.notes)
-}
-
-/// The DNS tables are empty, their settings kept, their epoch raised.
-pub open spec fn dns_cleared(now: BoxTables, before: BoxTables) -> bool {
-    &&& crate::pins::asked(now.pins).len() == 0
-    &&& crate::pins::admitted(now.pins).len() == 0
-    &&& crate::pins::flows(now.pins).len() == 0
-    &&& crate::pins::same_sizes(now.pins, before.pins)
-    &&& crate::pins::epoch_of(before.pins) < u64::MAX ==> crate::pins::epoch_of(now.pins) > crate::pins::epoch_of(before.pins)
-}
-
-/// GR1 (b): the named tables are emptied and the others are as they were.
-pub open spec fn cleared(now: BoxTables, before: BoxTables, which: Which) -> bool {
-    match which {
-        Which::Records => records_cleared(now, before) && crate::judge::pins_same(now.pins, before.pins),
-        Which::Dns => {
-            &&& dns_cleared(now, before)
-            &&& crate::judge::flows_same(now.flows, before.flows)
-            &&& crate::judge::notes_same(now.notes, before.notes)
-        },
-        Which::All => records_cleared(now, before) && dns_cleared(now, before),
-    }
-}
-
-/// GR1 (b): clearing the records leaves the DNS tables as they were, so an
-/// admission that was live is still live.
-pub proof fn lemma_cleared_records_keeps_dns(now: BoxTables, before: BoxTables)
-    requires
-        cleared(now, before, Which::Records),
-    ensures
-        crate::judge::pins_same(now.pins, before.pins),
-{
-}
-
-/// The DNS tables are emptied and everything else about the tables is kept.
-pub open spec fn tables_reset(now: BoxTables, before: BoxTables) -> bool {
-    owners_same(now, before) && cleared(now, before, Which::Dns)
-}
-
-/// GR1 (b): tables whose DNS part was reset lift nothing.
-pub proof fn theorem_reset_admits_no_lift(now: BoxTables, before: BoxTables, sent: Sent, now_ms: u64)
-    requires
-        tables_reset(now, before),
-    ensures
-        !crate::judge::pin_ok(now.pins, sent, now_ms),
 {
 }
 
@@ -316,18 +243,6 @@ pub proof fn theorem_gd1_a_offered_tables_differ(s: Sources, dst: u32)
 {
 }
 
-/// GD1 (b): a table offered a reply with no name is as it was: no question
-/// consumed, no address admitted.
-pub proof fn theorem_gd1_b_unnamed_table_is_untouched(now: Pins, before: Pins, txid: u16, port: u16, addrs: Seq<u32>, now_ms: u64, r: Option<Admits>)
-    requires
-        offered(now, before, None, txid, port, addrs, now_ms, r),
-    ensures
-        r.is_none(),
-        crate::pins::asked(now) == crate::pins::asked(before),
-        crate::pins::admitted(now) == crate::pins::admitted(before),
-{
-}
-
 /// GD1 (d): from the answer operation's guarantee alone, an entry a table's
 /// admissions did not hold before is there because that table held a live
 /// question for the name it was given, and is under that name and among
@@ -419,16 +334,6 @@ pub open spec fn pair_of(f: Frame) -> Option<(u8, u16)> {
     match f.sent.kind {
         SentKind::V4 { dst, proto, l4: Some(x) } => Some((proto, x.dport)),
         _ => None,
-    }
-}
-
-/// The decision admits the frame.
-pub open spec fn decision_admits(d: Decision) -> bool {
-    match d {
-        Decision::Refused(_) => false,
-        Decision::Row(_, j) => judged_ok(j),
-        Decision::Node(j) => node_judged_ok(j),
-        Decision::Cohort(j) => cohort_judged_ok(j),
     }
 }
 

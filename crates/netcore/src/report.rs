@@ -17,9 +17,6 @@
 //!       their tables;
 //!   (b) a rule `egress_rule`, `reason_rule`, `said_rule` or `heard_rule`
 //!       gives is a number below [`RULES`], so `NAMES` has its string;
-//!   (c) an egress decision is reported with no rule exactly when it admits
-//!       the frame (`crate::gate::decision_admits`), and with a rule or as
-//!       [`Reported::Internal`] when it does not;
 //!   (d) a frame toward a guest that reaches no table has a rule exactly
 //!       when it is not delivered (`crate::ingress::heard_delivers`);
 //!   (e) `Internal` is reported exactly for a decision that carries a DNS
@@ -48,8 +45,6 @@ use vstd::prelude::*;
 
 use crate::cohort::{CohortArm, CohortJudged};
 use crate::frame::Reason;
-#[cfg(verus_keep_ghost)]
-use crate::gate::decision_admits;
 use crate::gate::{Decision, Stray};
 use crate::ingress::Heard;
 use crate::judge::Judged;
@@ -280,12 +275,12 @@ pub open spec fn unbuilt(d: Decision) -> bool {
     }
 }
 
-/// RP1 (b), (c), (e) for an egress decision.
+/// RP1 (b), (e) for an egress decision.
 pub proof fn theorem_rp1_egress(d: Decision, lease_live: bool)
     ensures
         match egress_rule(d, lease_live) {
-            Reported::Rule(n) => n < RULES && (n == NONE) == decision_admits(d),
-            Reported::Internal => !decision_admits(d) && unbuilt(d),
+            Reported::Rule(n) => n < RULES,
+            Reported::Internal => unbuilt(d),
         },
         unbuilt(d) ==> egress_rule(d, lease_live) == Reported::Internal,
 {

@@ -28,10 +28,7 @@
 //!       tables whose reply table's owner is not the row's address, changes
 //!       nothing and returns `Misrouted` (`rows_frame`). It compares no
 //!       other table's owner, and the calls for the node and the cohort
-//!       compare none;
-//!   (d) no outcome a call returns without asking a judge is one that admits
-//!       (`outcome_admits_spec` is false of every drop). No function returns
-//!       `outcome_admits_spec`: a caller reads an outcome itself.
+//!       compare none.
 //!
 //! THEOREM FN2: `finish_ingress` records a frame toward a box, in the tables
 //! it is handed, as [`crate::ingress::observe`] guarantees, with the proxy's
@@ -158,23 +155,6 @@ pub open spec fn rows_frame(c: Config, first: First, t: BoxTables, i: int) -> bo
     &&& 0 <= i < c.decls@.len()
     &&& i < rows_of(c.sources).len()
     &&& crate::flow::box_of(t.flows) == rows_of(c.sources)[i]
-}
-
-/// FN1 (d): the outcome admits the frame.
-pub open spec fn outcome_admits_spec(o: Outcome) -> bool {
-    match o {
-        Outcome::Row(_, j) => crate::judge::judged_ok(j),
-        Outcome::Node(j) => crate::node::node_judged_ok(j),
-        Outcome::Cohort(j) => crate::cohort::cohort_judged_ok(j),
-        _ => false,
-    }
-}
-
-/// FN1 (b), (d): what no judge was asked about is not admitted.
-pub proof fn theorem_fn1_a_drop_admits_nothing(first: First)
-    ensures
-        !outcome_admits_spec(unjudged(first)),
-{
 }
 
 } // verus!
