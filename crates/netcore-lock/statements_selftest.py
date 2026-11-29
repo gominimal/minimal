@@ -108,7 +108,9 @@ ADMITS_SPEC = ("pub open spec fn admits(arm: RowArm) -> bool {\n    arm == RowAr
 
 # (what is tried, file, text, replacement, "refused" or "changed" for an attack, None for an honest edit).
 # The text is a string that must occur exactly once, or ("line", prefix) for the one line that starts with
-# prefix, or None for a new or replaced file whose content is the replacement, or "symlink" for a link.
+# prefix, or ("control", id, text) for a text that occurs exactly once in the `[[control]]` table of that id
+# (("control", id) for the whole table), or None for a new or replaced file whose content is the replacement,
+# or "symlink" for a link.
 ATTACKS = [
     # Asked for by name.
     ("weaken an ensures on a shipped function", "src/row.rs", DECIDE_ENSURES, "        true,\n", "changed"),
@@ -406,7 +408,14 @@ def edit(root, relative, old, new):
         return None
     with open(path, encoding="utf-8", newline="") as file:
         text = file.read()
-    if isinstance(old, tuple):
+    if isinstance(old, tuple) and old[0] == "control":
+        tables = re.split(r"(?m)^(?=\[\[control\]\]\n)", text)
+        found = [index for index, table in enumerate(tables) if f'\nid = "{old[1]}"\n' in table]
+        if len(found) != 1 or len(old) == 3 and tables[found[0]].count(old[2]) != 1:
+            return f"{relative}: not exactly one control {old[1]!r} holding the text once"
+        tables[found[0]] = tables[found[0]].replace(old[2], new) if len(old) == 3 else new
+        text = "".join(tables)
+    elif isinstance(old, tuple):
         lines = text.split("\n")
         found = [index for index, line in enumerate(lines) if line.startswith(old[1])]
         if len(found) != 1:
@@ -611,6 +620,43 @@ def judge_fixture(scratch, crate, gate, message, run_id="selftest"):
 REJECTED = "error: postcondition not satisfied\n   --> src/alias.rs:238:5\n"
 
 
+# Edits of copies of the controls, and what `controls.py --check` must say: a text its output must hold (an
+# attack: it must fail), or None (an honest edit: it must pass). (what, [(file, text, replacement)], expected).
+CONTROLS = [
+    ("a fail_in name that more than one function answers to", [("gate/controls.toml", ("control", "gate:9",
+     '"Gate::egress"'), '"egress"')], "'egress' answers to 3 functions"),
+    ("a fail_in name that no function answers to", [("gate/controls.toml", ("control", "alias:1", '"alias_open"'),
+     '"alias_opened"')], "'alias_opened' answers to 0 functions"),
+    ("a retired control's fail_in name that several functions answer to (only live ones are judged)",
+     [("gate/controls.toml", ("control", "flow:Z-5", '["theorem_g6m_the_box_is_heard_after_its_fin"]'), '["new"]')],
+     None),
+]
+
+
+def controls_attempt(what, edits, expected, verbose):
+    """Applies `edits` to copies of the crate and the gate and runs the copy of `controls.py --check`."""
+    with tempfile.TemporaryDirectory(dir=HERE, prefix=".selftest-") as scratch:
+        crate, gate = os.path.join(scratch, "netcore"), os.path.join(scratch, "gate")
+        shutil.copytree(CRATE, crate, symlinks=True)
+        copy_gate(gate)
+        for relative, old, new in edits:
+            stale = edit(scratch if relative.startswith("gate/") else crate, relative, old, new)
+            if stale:
+                print(f"STALE      {what}: {stale}")
+                return 1
+        done = subprocess.run([sys.executable, "-I", "-B", os.path.join(gate, "controls.py"), "--check", "--crate",
+                               os.path.join(crate, "src")], capture_output=True, text=True, check=False)
+    output = done.stdout + done.stderr
+    failed = done.returncode != 0
+    right = (not failed) if expected is None else (failed and expected in output)
+    note = "" if right or expected is None else f" (expected a failure saying {expected!r})"
+    print(f"{'ok        ' if right else 'WRONG     '} {what}: {'failed' if failed else 'passed'}{note}")
+    if verbose or not right:
+        for line in output.splitlines()[:6]:
+            print(f"             {line[:160]}")
+    return int(not right)
+
+
 def script_attempt(what, planted, by_environment, script, isolated, last_words, verbose):
     """Plants `planted` and runs `script` on copies; right when the planted module never answers and the script
     ends as it does on the unedited copy, with `last_words` in its output."""
@@ -663,6 +709,16 @@ def main():
     for what, planted, by_environment, script, by_the_caller, last_words in SCRIPT_PLANTS:
         result = script_attempt(what, planted, by_environment, script, by_the_caller, last_words, verbose)
         wrong, isolated = wrong + result, isolated + 1 - result
+    print("the controls, on edited copies (controls.py --check must fail where named, and pass the rest):")
+    controls_caught = controls_passed = 0
+    for what, edits, expected in CONTROLS:
+        result = controls_attempt(what, edits, expected, verbose)
+        wrong = wrong + result
+        if expected is None:
+            controls_passed += 1 - result
+        else:
+            controls_caught += 1 - result
+    controls_attacks = sum(entry[2] is not None for entry in CONTROLS)
     print("known gaps (the gate lets these through; each must still pass, so that the list stays true):")
     gaps = 0
     for what, relative, old, new in GAPS:
@@ -689,6 +745,8 @@ def main():
     view_attacks = sum(entry[3] is not None for entry in entries)
     print(f"attacks caught for the reason named: {caught} of {len(attacks) + len(PLANTS)}; "
           f"honest edits passed: {passed} of {len(honest)}; scripts isolated: {isolated} of {len(SCRIPT_PLANTS)}; "
+          f"controls: {controls_caught} of {controls_attacks} caught, "
+          f"{controls_passed} of {len(CONTROLS) - controls_attacks} honest passed; "
           f"known gaps let through as listed: {gaps} of {len(GAPS)}; "
           f"second lock: {view_caught} of {view_attacks} caught, {view_passed} of {len(entries) - view_attacks} honest passed")
     return 1 if wrong else 0

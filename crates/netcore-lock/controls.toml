@@ -353,7 +353,7 @@ id = "added:T2-3"
 module = "answer"
 clause = ""
 what = "an admitted address is recorded under the answer's name instead of the record's holder"
-fail_in = ["answer"]
+fail_in = ["answer::answer"]
 state = "live"
 confirmed = "run-1"
 
@@ -367,7 +367,7 @@ id = "added:T2-4"
 module = "answer"
 clause = ""
 what = "an address in a denied subnet is reported as refused for room instead of by its rule"
-fail_in = ["answer"]
+fail_in = ["answer::answer"]
 state = "live"
 confirmed = "run-1"
 
@@ -381,7 +381,7 @@ id = "added:T2-5"
 module = "answer"
 clause = ""
 what = "the last address's fate is dropped from the answer's result"
-fail_in = ["answer"]
+fail_in = ["answer::answer"]
 state = "live"
 confirmed = "run-1"
 
@@ -395,7 +395,7 @@ id = "added:T2-6"
 module = "answer"
 clause = ""
 what = "an answer matched to its question is reported as matching no question"
-fail_in = ["answer"]
+fail_in = ["answer::answer"]
 state = "live"
 confirmed = "run-1"
 
@@ -1283,7 +1283,7 @@ id = "added:S-1"
 module = "flow"
 clause = ""
 what = "the flow table's capacity is reported as the number of records it holds"
-fail_in = ["capacity"]
+fail_in = ["Flows::capacity"]
 state = "live"
 confirmed = "run-1"
 
@@ -1325,7 +1325,7 @@ id = "ag-cPL2-FC10"
 module = "flow"
 clause = ""
 what = "the invariant no longer says a clear mark means no conversation closed by both sides is held"
-fail_in = ["end_port", "expire", "lemma_gave_up", "lemma_inbound_inserted", "lemma_inbound_refreshed", "lemma_inbound_reopened", "lemma_reply_refreshed_tcp", "lemma_reply_refreshed_udp", "open_at_capacity", "reply", "theorem_g6r_a_clear_mark_holds_none", "theorem_g6r_a_set_mark_is_a_closed_conversation", "touch_expired"]
+fail_in = ["end_port", "Flows::expire", "lemma_gave_up", "lemma_inbound_inserted", "lemma_inbound_refreshed", "lemma_inbound_reopened", "lemma_reply_refreshed_tcp", "lemma_reply_refreshed_udp", "open_at_capacity", "reply", "theorem_g6r_a_clear_mark_holds_none", "theorem_g6r_a_set_mark_is_a_closed_conversation", "touch_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -1358,7 +1358,7 @@ id = "ag-cPL2-FC12"
 module = "flow"
 clause = ""
 what = "clearing the table leaves the mark set"
-fail_in = ["clear"]
+fail_in = ["Flows::clear"]
 state = "live"
 confirmed = "run-1"
 
@@ -1372,7 +1372,7 @@ id = "ag-cPL2-FC13"
 module = "flow"
 clause = ""
 what = "an expiry clears the mark while closed conversations may remain"
-fail_in = ["expire"]
+fail_in = ["Flows::expire"]
 state = "live"
 confirmed = "run-1"
 
@@ -1562,7 +1562,7 @@ id = "flow:13"
 module = "flow"
 clause = "K1"
 what = "The key overlaps two fields"
-fail_in = ["key"]
+fail_in = ["flow::key"]
 state = "live"
 confirmed = "run-1"
 
@@ -1604,7 +1604,7 @@ id = "flow:14'"
 module = "flow"
 clause = "G6"
 what = "A zero window is accepted"
-fail_in = ["new"]
+fail_in = ["Flows::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -1618,7 +1618,7 @@ id = "flow:14b"
 module = "flow"
 clause = "G6"
 what = "A replied window shorter than the unreplied one is accepted"
-fail_in = ["new"]
+fail_in = ["Flows::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -2027,7 +2027,7 @@ id = "flow:FB3"
 module = "flow"
 clause = ""
 what = "`Flows::new` builds `Slab::new(cap, 0)`"
-fail_in = ["new"]
+fail_in = ["Flows::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -2083,7 +2083,7 @@ id = "flow:FC4"
 module = "flow"
 clause = ""
 what = "`clear` keeps the instant"
-fail_in = ["clear"]
+fail_in = ["Flows::clear"]
 state = "live"
 confirmed = "run-1"
 
@@ -2125,7 +2125,7 @@ id = "flow:FC8"
 module = "flow"
 clause = ""
 what = "`Flows::new` starts with `last_ms: Some(0)`"
-fail_in = ["new"]
+fail_in = ["Flows::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -2162,7 +2162,7 @@ id = "flow:L-10"
 module = "flow"
 clause = ""
 what = "the windows no longer require a closed window above zero"
-fail_in = ["lemma_inbound_refreshed", "lemma_inbound_reset", "lemma_tcp_after", "new", "theorem_g6c_life"]
+fail_in = ["lemma_inbound_refreshed", "lemma_inbound_reset", "lemma_tcp_after", "Flows::new", "theorem_g6c_life"]
 state = "live"
 confirmed = "run-1"
 
@@ -2176,7 +2176,7 @@ id = "flow:L-11"
 module = "flow"
 clause = ""
 what = "the table is made with a closed window longer than the closing one"
-fail_in = ["new"]
+fail_in = ["Flows::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -2601,7 +2601,7 @@ id = "flow:O-15"
 module = "flow"
 clause = ""
 what = "the table is made with an eviction floor of zero"
-fail_in = ["new"]
+fail_in = ["Flows::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -3099,7 +3099,7 @@ id = "swapnew/st2a"
 module = "flow"
 clause = ""
 what = "the invariant no longer requires the flags of every record to be well formed"
-fail_in = ["drop_closed", "end_port", "expire", "lemma_gave_up", "lemma_inbound_inserted", "lemma_inbound_refreshed", "lemma_inbound_reopened", "lemma_inbound_reset", "lemma_reply_refreshed_tcp", "lemma_reply_refreshed_udp", "lemma_room_from_closed", "reply", "theorem_g6n_inbound_keeps_the_floor", "touch_expired"]
+fail_in = ["drop_closed", "end_port", "Flows::expire", "lemma_gave_up", "lemma_inbound_inserted", "lemma_inbound_refreshed", "lemma_inbound_reopened", "lemma_inbound_reset", "lemma_reply_refreshed_tcp", "lemma_reply_refreshed_udp", "lemma_room_from_closed", "reply", "theorem_g6n_inbound_keeps_the_floor", "touch_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -3229,7 +3229,7 @@ id = "views:V3"
 module = "flow"
 clause = ""
 what = "`Flows::has_live` looks under the box's address"
-fail_in = ["has_live"]
+fail_in = ["Flows::has_live"]
 state = "live"
 confirmed = "run-1"
 
@@ -3822,7 +3822,7 @@ id = "added:W1-2"
 module = "gate"
 clause = ""
 what = "the box name rule is asked about destination 0 instead of the frame's"
-fail_in = ["egress"]
+fail_in = ["Gate::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -3906,7 +3906,7 @@ id = "flow:MT2"
 module = "gate"
 clause = ""
 what = "the proof block removed from `Gate::ingress`"
-fail_in = ["ingress"]
+fail_in = ["Gate::ingress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4079,7 +4079,7 @@ id = "gate-dns:B1"
 module = "gate"
 clause = ""
 what = "Adopting a baseline empties the cohort's DNS tables (what a clearing rebuild of the gate would do; the product was observed not to, S-D6)"
-fail_in = ["adopt_baseline"]
+fail_in = ["Gate::adopt_baseline"]
 state = "live"
 confirmed = "run-1"
 
@@ -4112,7 +4112,7 @@ id = "gate-dns:B2"
 module = "gate"
 clause = ""
 what = "Adopting a baseline keeps what the node resolved"
-fail_in = ["adopt_baseline"]
+fail_in = ["Gate::adopt_baseline"]
 state = "live"
 confirmed = "run-1"
 
@@ -4126,7 +4126,7 @@ id = "gate-dns:B3"
 module = "gate"
 clause = ""
 what = "It keeps what the row at the node's address resolved"
-fail_in = ["adopt_baseline"]
+fail_in = ["Gate::adopt_baseline"]
 state = "live"
 confirmed = "run-1"
 
@@ -4140,7 +4140,7 @@ id = "gate-dns:B4"
 module = "gate"
 clause = ""
 what = "It empties the node's reply records too"
-fail_in = ["adopt_baseline"]
+fail_in = ["Gate::adopt_baseline"]
 state = "live"
 confirmed = "run-1"
 
@@ -4154,7 +4154,7 @@ id = "gate-dns:B5"
 module = "gate"
 clause = ""
 what = "The phase is not set"
-fail_in = ["adopt_baseline"]
+fail_in = ["Gate::adopt_baseline"]
 state = "live"
 confirmed = "run-1"
 
@@ -4168,7 +4168,7 @@ id = "gate-dns:B6"
 module = "gate"
 clause = ""
 what = "The entries are not set"
-fail_in = ["adopt_baseline"]
+fail_in = ["Gate::adopt_baseline"]
 state = "live"
 confirmed = "run-1"
 
@@ -4215,7 +4215,7 @@ id = "gate-dns:D1"
 module = "gate"
 clause = ""
 what = "A new gate keeps a handed-in row's admissions"
-fail_in = ["new"]
+fail_in = ["Gate::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -4309,7 +4309,7 @@ id = "gate-dns:D2"
 module = "gate"
 clause = ""
 what = "A new gate keeps the cohort's handed-in admissions"
-fail_in = ["new"]
+fail_in = ["Gate::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -4323,7 +4323,7 @@ id = "gate-dns:D3"
 module = "gate"
 clause = ""
 what = "A new gate keeps the node's"
-fail_in = ["new"]
+fail_in = ["Gate::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -4337,7 +4337,7 @@ id = "gate-dns:D4"
 module = "gate"
 clause = ""
 what = "A new gate empties the node's reply records too"
-fail_in = ["new"]
+fail_in = ["Gate::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -4445,7 +4445,7 @@ id = "gate:1"
 module = "gate"
 clause = "GE1(a)"
 what = "A row's frame is decided with another row's tables"
-fail_in = ["egress"]
+fail_in = ["Gate::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4459,7 +4459,7 @@ id = "gate:10"
 module = "gate"
 clause = "GI1"
 what = "A frame is recorded in row 0's tables whatever its destination"
-fail_in = ["ingress"]
+fail_in = ["Gate::ingress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4473,7 +4473,7 @@ id = "gate:11"
 module = "gate"
 clause = "GI1"
 what = "A frame to the node is recorded in a row's tables"
-fail_in = ["ingress"]
+fail_in = ["Gate::ingress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4487,7 +4487,7 @@ id = "gate:12"
 module = "gate"
 clause = "GI1"
 what = "The proxy's address is taken from the frame"
-fail_in = ["ingress"]
+fail_in = ["Gate::ingress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4501,7 +4501,7 @@ id = "gate:14"
 module = "gate"
 clause = "GI1"
 what = "A record opens at a port nothing publishes"
-fail_in = ["ingress"]
+fail_in = ["Gate::ingress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4515,7 +4515,7 @@ id = "gate:15"
 module = "gate"
 clause = "GI1"
 what = "The ledger is asked about the client's port"
-fail_in = ["ingress"]
+fail_in = ["Gate::ingress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4529,7 +4529,7 @@ id = "gate:16"
 module = "gate"
 clause = "GI1"
 what = "The ledger is asked about the client's address"
-fail_in = ["ingress"]
+fail_in = ["Gate::ingress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4543,7 +4543,7 @@ id = "gate:17"
 module = "gate"
 clause = "`retract`"
 what = "A retraction also clears the node's reply records"
-fail_in = ["retract"]
+fail_in = ["Gate::retract"]
 state = "live"
 confirmed = "run-1"
 
@@ -4557,7 +4557,7 @@ id = "gate:18"
 module = "gate"
 clause = "GE1(b)"
 what = "A row asks for the alias as the node"
-fail_in = ["egress"]
+fail_in = ["Gate::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4571,7 +4571,7 @@ id = "gate:19"
 module = "gate"
 clause = "GE1(b)"
 what = "A row counts as naming the host whatever it declared"
-fail_in = ["egress"]
+fail_in = ["Gate::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4585,7 +4585,7 @@ id = "gate:2"
 module = "gate"
 clause = "GE1(a)"
 what = "The gate is built without checking that tables belong to their rows"
-fail_in = ["new"]
+fail_in = ["Gate::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -4599,7 +4599,7 @@ id = "gate:20"
 module = "gate"
 clause = "GE1(b)"
 what = "The alias is asked about the source port"
-fail_in = ["egress"]
+fail_in = ["Gate::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4613,7 +4613,7 @@ id = "gate:21"
 module = "gate"
 clause = "GE1(b)"
 what = "The cohort asks as a box that does not name the host"
-fail_in = ["egress"]
+fail_in = ["Gate::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4627,7 +4627,7 @@ id = "gate:22"
 module = "gate"
 clause = "`set_alias`"
 what = "Replacing the alias state also empties the ledger"
-fail_in = ["set_alias"]
+fail_in = ["Gate::set_alias"]
 state = "live"
 confirmed = "run-1"
 
@@ -4641,7 +4641,7 @@ id = "gate:23"
 module = "gate"
 clause = "box name"
 what = "A task row is reachable by name"
-fail_in = ["box_name"]
+fail_in = ["Gate::box_name"]
 state = "live"
 confirmed = "run-1"
 
@@ -4655,7 +4655,7 @@ id = "gate:24"
 module = "gate"
 clause = "box name"
 what = "The rule speaks for the node's address"
-fail_in = ["box_name"]
+fail_in = ["Gate::box_name"]
 state = "live"
 confirmed = "run-1"
 
@@ -4669,7 +4669,7 @@ id = "gate:25"
 module = "gate"
 clause = "box name"
 what = "A row that lists any name reaches every row"
-fail_in = ["box_name"]
+fail_in = ["Gate::box_name"]
 state = "live"
 confirmed = "run-1"
 
@@ -4683,7 +4683,7 @@ id = "gate:26"
 module = "gate"
 clause = "box name"
 what = "The target's own list is read in place of the source's"
-fail_in = ["box_name"]
+fail_in = ["Gate::box_name"]
 state = "live"
 confirmed = "run-1"
 
@@ -4712,7 +4712,7 @@ id = "gate:27"
 module = "gate"
 clause = "GE1(b)"
 what = "The row decision is told the rule is silent"
-fail_in = ["egress"]
+fail_in = ["Gate::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4726,7 +4726,7 @@ id = "gate:28"
 module = "gate"
 clause = "box name"
 what = "An unlisted box is treated as nothing said"
-fail_in = ["box_name"]
+fail_in = ["Gate::box_name"]
 state = "live"
 confirmed = "run-1"
 
@@ -4740,7 +4740,7 @@ id = "gate:29"
 module = "gate"
 clause = "GE1(a)"
 what = "The node's flow table may belong to any address"
-fail_in = ["new"]
+fail_in = ["Gate::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -4754,7 +4754,7 @@ id = "gate:3"
 module = "gate"
 clause = "GE1(a)"
 what = "Only the flow table's owner is checked at construction"
-fail_in = ["new"]
+fail_in = ["Gate::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -4768,7 +4768,7 @@ id = "gate:30"
 module = "gate"
 clause = "GE1(a)"
 what = "The cohort's DNS tables may belong to any address"
-fail_in = ["new"]
+fail_in = ["Gate::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -4782,7 +4782,7 @@ id = "gate:31"
 module = "gate"
 clause = "GE1(a)"
 what = "Under its own address the cohort's DNS tables are checked against the node's"
-fail_in = ["new"]
+fail_in = ["Gate::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -4796,7 +4796,7 @@ id = "gate:32"
 module = "gate"
 clause = "GI1(c), table and code"
 what = "Nothing binds the node's flow table: the clause is removed from `shared_bound` and the check from `new` (as in 29)"
-fail_in = ["egress", "ingress"]
+fail_in = ["Gate::egress", "Gate::ingress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4815,7 +4815,7 @@ id = "gate:33"
 module = "gate"
 clause = "GI1(c), table and code"
 what = "Nothing binds the node's notes"
-fail_in = ["egress", "ingress"]
+fail_in = ["Gate::egress", "Gate::ingress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4834,7 +4834,7 @@ id = "gate:34"
 module = "gate"
 clause = "GE1(a), table and code"
 what = "Nothing binds the node's DNS tables"
-fail_in = ["egress"]
+fail_in = ["Gate::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4853,7 +4853,7 @@ id = "gate:35"
 module = "gate"
 clause = "GE1(a), table and code"
 what = "Nothing binds the cohort's DNS tables"
-fail_in = ["egress"]
+fail_in = ["Gate::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4872,7 +4872,7 @@ id = "gate:36"
 module = "gate"
 clause = "GE1(d)"
 what = "A refusal counts as an admit"
-fail_in = ["admits"]
+fail_in = ["Decision::admits"]
 state = "live"
 confirmed = "run-1"
 
@@ -4886,7 +4886,7 @@ id = "gate:37"
 module = "gate"
 clause = "GE1(d), table and code"
 what = "A refusal counts as an admit in the specification too"
-fail_in = ["egress", "theorem_rp1_egress"]
+fail_in = ["Gate::egress", "theorem_rp1_egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4905,7 +4905,7 @@ id = "gate:38"
 module = "gate"
 clause = "`delivers`"
 what = "A frame to no row is dropped"
-fail_in = ["delivers"]
+fail_in = ["Arrived::delivers"]
 state = "live"
 confirmed = "run-1"
 
@@ -4919,7 +4919,7 @@ id = "gate:39"
 module = "gate"
 clause = "GI1(a)"
 what = "A frame to a row is recorded in the node's tables"
-fail_in = ["ingress"]
+fail_in = ["Gate::ingress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4933,7 +4933,7 @@ id = "gate:4"
 module = "gate"
 clause = "GE1(a)"
 what = "The gate accepts fewer states than rows"
-fail_in = ["new"]
+fail_in = ["Gate::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -4947,7 +4947,7 @@ id = "gate:40"
 module = "gate"
 clause = "GE1(a)"
 what = "Under its own address the cohort is still decided with the node's tables"
-fail_in = ["egress"]
+fail_in = ["Gate::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4961,7 +4961,7 @@ id = "gate:41"
 module = "gate"
 clause = "GI1(a)"
 what = "A frame to the cohort's address is recorded in the node's tables"
-fail_in = ["ingress"]
+fail_in = ["Gate::ingress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4975,7 +4975,7 @@ id = "gate:42"
 module = "gate"
 clause = "GI1(a)"
 what = "Under the mark spelling a frame to the plan's cohort address is taken for the cohort's"
-fail_in = ["ingress"]
+fail_in = ["Gate::ingress"]
 state = "live"
 confirmed = "run-1"
 
@@ -4989,7 +4989,7 @@ id = "gate:43"
 module = "gate"
 clause = "GE1(a)"
 what = "The cohort's own tables may belong to any address"
-fail_in = ["new"]
+fail_in = ["Gate::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -5003,7 +5003,7 @@ id = "gate:44"
 module = "gate"
 clause = "GI1(c), table and code"
 what = "Nothing binds the cohort's flow table"
-fail_in = ["egress", "ingress"]
+fail_in = ["Gate::egress", "Gate::ingress"]
 state = "live"
 confirmed = "run-1"
 
@@ -5022,7 +5022,7 @@ id = "gate:45"
 module = "gate"
 clause = "GR1(b)"
 what = "A registered row keeps the reply records its tables came with"
-fail_in = ["register"]
+fail_in = ["Gate::register"]
 state = "live"
 confirmed = "run-1"
 
@@ -5036,7 +5036,7 @@ id = "gate:46"
 module = "gate"
 clause = "GR1(b)"
 what = "The DNS tables' owner is not checked at registration"
-fail_in = ["register"]
+fail_in = ["Gate::register"]
 state = "live"
 confirmed = "run-1"
 
@@ -5083,7 +5083,7 @@ id = "gate:49"
 module = "gate"
 clause = "GR1(a)"
 what = "A registered row is put first, moving every other row"
-fail_in = ["register"]
+fail_in = ["Gate::register"]
 state = "live"
 confirmed = "run-1"
 
@@ -5097,7 +5097,7 @@ id = "gate:5"
 module = "gate"
 clause = "GE1(d)"
 what = "An unregistered source is decided as row 0"
-fail_in = ["egress"]
+fail_in = ["Gate::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -5223,7 +5223,7 @@ id = "gate:6"
 module = "gate"
 clause = "GE1(c)"
 what = "A refused frame clears the node's notes"
-fail_in = ["egress"]
+fail_in = ["Gate::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -5237,7 +5237,7 @@ id = "gate:7"
 module = "gate"
 clause = "GE1(b)"
 what = "The node is told no destination is a row"
-fail_in = ["egress"]
+fail_in = ["Gate::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -5251,7 +5251,7 @@ id = "gate:8"
 module = "gate"
 clause = "GE1(b)"
 what = "A row's own \"resolves names\" is replaced by `true`"
-fail_in = ["egress"]
+fail_in = ["Gate::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -5265,7 +5265,7 @@ id = "gate:O1"
 module = "gate"
 clause = ""
 what = "`Gate::egress` does not reveal `rows_bound`"
-fail_in = ["egress"]
+fail_in = ["Gate::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -5338,7 +5338,7 @@ id = "landingd/ts1"
 module = "gate"
 clause = ""
 what = "renaming a box that is not held reports success"
-fail_in = ["rename_at"]
+fail_in = ["Gate::rename_at"]
 state = "live"
 confirmed = "run-1"
 
@@ -5352,7 +5352,7 @@ id = "landingd/ts2"
 module = "gate"
 clause = ""
 what = "a rename renames the first row instead of the one named"
-fail_in = ["rename_at"]
+fail_in = ["Gate::rename_at"]
 state = "live"
 confirmed = "run-1"
 
@@ -5394,7 +5394,7 @@ id = "origin:G50"
 module = "gate"
 clause = "`gate.rs`, GR1"
 what = "`register` adds the row's state although the address was refused"
-fail_in = ["register"]
+fail_in = ["Gate::register"]
 state = "live"
 confirmed = "run-1"
 
@@ -5408,7 +5408,7 @@ id = "review2:6"
 module = "gate"
 clause = "GE1(c)"
 what = "A cohort frame clears the node's DNS tables. Accepted before"
-fail_in = ["egress"]
+fail_in = ["Gate::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -5422,7 +5422,7 @@ id = "review2:7"
 module = "gate"
 clause = "GE1(d)"
 what = "An unregistered lease is reported as an unknown address"
-fail_in = ["egress"]
+fail_in = ["Gate::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -5436,7 +5436,7 @@ id = "review2:8"
 module = "gate"
 clause = "L1(b) at the gate"
 what = "The gate reports \"held elsewhere\" as \"held\" (hand cut)"
-fail_in = ["publish"]
+fail_in = ["Gate::publish"]
 state = "live"
 confirmed = "run-1"
 
@@ -5450,7 +5450,7 @@ id = "review3:5"
 module = "gate"
 clause = "GR1(b)"
 what = "A registered row's DNS tables are not cleared, so their epoch is not raised"
-fail_in = ["register"]
+fail_in = ["Gate::register"]
 state = "live"
 confirmed = "run-1"
 
@@ -5525,7 +5525,7 @@ id = "sweep:E4"
 module = "gate"
 clause = ""
 what = "A retraction ends the port although another forward dials it"
-fail_in = ["retract"]
+fail_in = ["Gate::retract"]
 state = "live"
 confirmed = "run-1"
 
@@ -5539,7 +5539,7 @@ id = "sweep:E5"
 module = "gate"
 clause = ""
 what = "A retraction never ends the port"
-fail_in = ["retract"]
+fail_in = ["Gate::retract"]
 state = "live"
 confirmed = "run-1"
 
@@ -5553,7 +5553,7 @@ id = "sweep:E6"
 module = "gate"
 clause = ""
 what = "A forward of another protocol keeps the records"
-fail_in = ["retract"]
+fail_in = ["Gate::retract"]
 state = "live"
 confirmed = "run-1"
 
@@ -5567,7 +5567,7 @@ id = "sweep:E7"
 module = "gate"
 clause = ""
 what = "The listener's port is ended, not the inside port"
-fail_in = ["retract"]
+fail_in = ["Gate::retract"]
 state = "live"
 confirmed = "run-1"
 
@@ -5637,7 +5637,7 @@ id = "views:V8"
 module = "gate"
 clause = ""
 what = "`set_members` also empties the baseline"
-fail_in = ["set_members"]
+fail_in = ["Gate::set_members"]
 state = "live"
 confirmed = "run-1"
 
@@ -5651,7 +5651,7 @@ id = "views:V9"
 module = "gate"
 clause = ""
 what = "`set_members` keeps the old members"
-fail_in = ["set_members"]
+fail_in = ["Gate::set_members"]
 state = "live"
 confirmed = "run-1"
 
@@ -6078,7 +6078,7 @@ id = "gate:9"
 module = "judge"
 clause = ""
 what = "specification: `owners_same` removed from `judge_row`'s ensures"
-fail_in = ["egress", "finish_row"]
+fail_in = ["Gate::egress", "finish_row"]
 state = "live"
 reason = "finish_row's owners_same guarantee is carried from judge_row's, and finish.rs is a caller added since the control's first run"
 confirmed = "run-1"
@@ -6771,7 +6771,7 @@ id = "ledger:0"
 module = "ledger"
 clause = ""
 what = "`Ledger::new` storing the interim bound as the row bound (`row_cap,` becomes `row_cap: interim_cap,`)"
-fail_in = ["new"]
+fail_in = ["Ledger::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -6785,7 +6785,7 @@ id = "ledger:1"
 module = "ledger"
 clause = "L1(a)"
 what = "A held listener is published again"
-fail_in = ["publish"]
+fail_in = ["Ledger::publish"]
 state = "live"
 confirmed = "run-1"
 
@@ -6799,7 +6799,7 @@ id = "ledger:10"
 module = "ledger"
 clause = "L1(d)"
 what = "`dials` ignores the address"
-fail_in = ["dials"]
+fail_in = ["Ledger::dials"]
 state = "live"
 confirmed = "run-1"
 
@@ -6813,7 +6813,7 @@ id = "ledger:11"
 module = "ledger"
 clause = "L1(d)"
 what = "`dials_in` ignores the protocol"
-fail_in = ["dials_in"]
+fail_in = ["Ledger::dials_in"]
 state = "live"
 confirmed = "run-1"
 
@@ -6827,7 +6827,7 @@ id = "ledger:12"
 module = "ledger"
 clause = "`count`"
 what = "The count skips the last forward"
-fail_in = ["count"]
+fail_in = ["Ledger::count"]
 state = "live"
 confirmed = "run-1"
 
@@ -6841,7 +6841,7 @@ id = "ledger:2"
 module = "ledger"
 clause = "L1(b)"
 what = "Another address takes over a held listener"
-fail_in = ["publish"]
+fail_in = ["Ledger::publish"]
 state = "live"
 confirmed = "run-1"
 
@@ -6855,7 +6855,7 @@ id = "ledger:3"
 module = "ledger"
 clause = "L1(b)"
 what = "The holder test compares nothing"
-fail_in = ["publish"]
+fail_in = ["Ledger::publish"]
 state = "live"
 confirmed = "run-1"
 
@@ -6869,7 +6869,7 @@ id = "ledger:4"
 module = "ledger"
 clause = "L1(c)"
 what = "A row's publish past the bound is noted"
-fail_in = ["publish"]
+fail_in = ["Ledger::publish"]
 state = "live"
 confirmed = "run-1"
 
@@ -6883,7 +6883,7 @@ id = "ledger:5"
 module = "ledger"
 clause = "L1(c)"
 what = "A row's publish past the bound evicts the oldest interim forward"
-fail_in = ["publish"]
+fail_in = ["Ledger::publish"]
 state = "live"
 confirmed = "run-1"
 
@@ -6921,7 +6921,7 @@ id = "ledger:7"
 module = "ledger"
 clause = "L1(c)"
 what = "The interim eviction takes a row's forward"
-fail_in = ["publish"]
+fail_in = ["Ledger::publish"]
 state = "live"
 confirmed = "run-1"
 
@@ -6935,7 +6935,7 @@ id = "ledger:8"
 module = "ledger"
 clause = "L1(e)"
 what = "A retraction removes the wrong forward"
-fail_in = ["retract"]
+fail_in = ["Ledger::retract"]
 state = "live"
 confirmed = "run-1"
 
@@ -6949,7 +6949,7 @@ id = "ledger:9"
 module = "ledger"
 clause = "L1(e)"
 what = "A retraction clears the ledger"
-fail_in = ["retract"]
+fail_in = ["Ledger::retract"]
 state = "live"
 confirmed = "run-1"
 
@@ -7019,7 +7019,7 @@ id = "review2:10"
 module = "ledger"
 clause = "L1(e), order"
 what = "A retraction also moves the oldest forward to the end (hand cut)"
-fail_in = ["retract"]
+fail_in = ["Ledger::retract"]
 state = "live"
 confirmed = "run-1"
 
@@ -7033,7 +7033,7 @@ id = "review2:9"
 module = "ledger"
 clause = "L1(c)"
 what = "The interim evicts before its bound is reached"
-fail_in = ["publish"]
+fail_in = ["Ledger::publish"]
 state = "live"
 confirmed = "run-1"
 
@@ -7389,7 +7389,7 @@ id = "landingd/sr1"
 module = "notes"
 clause = ""
 what = "a note is removed whether or not it has expired"
-fail_in = ["drop_expired"]
+fail_in = ["Notes::drop_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -7449,7 +7449,7 @@ id = "notes:11'"
 module = "notes"
 clause = "key"
 what = "The key overlaps the two ports"
-fail_in = ["key"]
+fail_in = ["notes::key"]
 state = "live"
 confirmed = "run-1"
 
@@ -7856,7 +7856,7 @@ id = "views:LC2"
 module = "notes"
 clause = ""
 what = "Every entry is counted"
-fail_in = ["live_count"]
+fail_in = ["Notes::live_count"]
 state = "live"
 confirmed = "run-1"
 
@@ -7870,7 +7870,7 @@ id = "views:V4"
 module = "notes"
 clause = ""
 what = "`Notes::has_live` swaps the ports"
-fail_in = ["has_live"]
+fail_in = ["Notes::has_live"]
 state = "live"
 confirmed = "run-1"
 
@@ -7917,7 +7917,7 @@ id = "gate:53"
 module = "origin"
 clause = "GR1, statement and code"
 what = "Rows need not be distinct: `distinct(rows)` is dropped from `rows_ok` in `origin.rs` and the held test from `Sources::add` (origin row 10's cut)"
-fail_in = ["add", "adopt_baseline", "dns_expire", "lemma_answered_row", "lemma_asked_row", "new", "retire_at", "theorem_sp1_egress_reads_the_gates"]
+fail_in = ["add", "Gate::adopt_baseline", "dns_expire", "lemma_answered_row", "lemma_asked_row", "Sources::new", "Gate::retire_at", "Config::retire_at", "theorem_sp1_egress_reads_the_gates"]
 state = "live"
 confirmed = "run-1"
 
@@ -8025,7 +8025,7 @@ id = "origin:14"
 module = "origin"
 clause = "`new`"
 what = "The constructor stops at the first row"
-fail_in = ["new"]
+fail_in = ["Sources::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -8137,7 +8137,7 @@ id = "route:6"
 module = "origin"
 clause = "`holds`"
 what = "The row search stops one short"
-fail_in = ["holds"]
+fail_in = ["Sources::holds"]
 state = "live"
 confirmed = "run-1"
 
@@ -8193,7 +8193,7 @@ id = "added:M-2"
 module = "pins"
 clause = ""
 what = "a frame first releases the destination's expired flows"
-fail_in = ["egress"]
+fail_in = ["Pins::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -8291,7 +8291,7 @@ id = "pins:1"
 module = "pins"
 clause = "G5(a)"
 what = "A late answer matches"
-fail_in = ["answer"]
+fail_in = ["Pins::answer"]
 state = "live"
 confirmed = "run-1"
 
@@ -8305,7 +8305,7 @@ id = "pins:10"
 module = "pins"
 clause = "G5(e)"
 what = "A closing segment leaves its flow record"
-fail_in = ["egress"]
+fail_in = ["Pins::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -8319,7 +8319,7 @@ id = "pins:11"
 module = "pins"
 clause = "G5(f)"
 what = "A refresh can shorten a flow record"
-fail_in = ["egress"]
+fail_in = ["Pins::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -8333,7 +8333,7 @@ id = "pins:13"
 module = "pins"
 clause = "G5(g)"
 what = "A zero window is accepted"
-fail_in = ["new"]
+fail_in = ["Pins::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -8347,7 +8347,7 @@ id = "pins:14"
 module = "pins"
 clause = "G5(f)"
 what = "A refused frame removes an expired flow record"
-fail_in = ["egress"]
+fail_in = ["Pins::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -8361,7 +8361,7 @@ id = "pins:2"
 module = "pins"
 clause = "G5(a)"
 what = "A matched question is not consumed"
-fail_in = ["answer"]
+fail_in = ["Pins::answer"]
 state = "live"
 confirmed = "run-1"
 
@@ -8375,7 +8375,7 @@ id = "pins:3"
 module = "pins"
 clause = "G5(a)"
 what = "The match ignores the transaction id"
-fail_in = ["answer"]
+fail_in = ["Pins::answer"]
 state = "live"
 confirmed = "run-1"
 
@@ -8412,7 +8412,7 @@ id = "pins:6"
 module = "pins"
 clause = "G5(c)"
 what = "A frame with no admission and no flow is admitted"
-fail_in = ["egress"]
+fail_in = ["Pins::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -8426,7 +8426,7 @@ id = "pins:7"
 module = "pins"
 clause = "G5(c)"
 what = "An expired flow record carries a frame"
-fail_in = ["egress"]
+fail_in = ["Pins::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -8440,7 +8440,7 @@ id = "pins:8"
 module = "pins"
 clause = "G5(c)"
 what = "The flow lookup ignores the source port"
-fail_in = ["egress"]
+fail_in = ["Pins::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -8454,7 +8454,7 @@ id = "pins:9"
 module = "pins"
 clause = "G5(d)"
 what = "A closing segment opens a flow record"
-fail_in = ["egress"]
+fail_in = ["Pins::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -8482,7 +8482,7 @@ id = "pins:F10"
 module = "pins"
 clause = ""
 what = "`Pins::release_expired` releases the question table instead"
-fail_in = ["release_expired"]
+fail_in = ["Pins::release_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -8496,7 +8496,7 @@ id = "pins:F11"
 module = "pins"
 clause = ""
 what = "statement only: the invariant no longer says one entry per address"
-fail_in = ["admit", "expire", "expire_admissions", "lemma_resolve_base", "lemma_resolve_step", "release_expired", "theorem_g5_first_owner", "theorem_gd_b_first_owner_keeps"]
+fail_in = ["admit", "Pins::expire", "expire_admissions", "lemma_resolve_base", "lemma_resolve_step", "Pins::release_expired", "theorem_g5_first_owner", "theorem_gd_b_first_owner_keeps"]
 state = "live"
 confirmed = "run-1"
 
@@ -8810,7 +8810,7 @@ id = "pool:41"
 module = "pins"
 clause = "G5, value kept"
 what = "A frame on a live DNS flow zeroes the record's value"
-fail_in = ["egress"]
+fail_in = ["Pins::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -9036,7 +9036,7 @@ id = "review3:4"
 module = "pins"
 clause = "G5"
 what = "A frame on a live DNS flow leaves its record where it was. Accepted before"
-fail_in = ["egress"]
+fail_in = ["Pins::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -9050,7 +9050,7 @@ id = "swapnew/rv3"
 module = "pins"
 clause = ""
 what = "`egress` no longer reveals the table's invariant"
-fail_in = ["egress"]
+fail_in = ["Pins::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -9064,7 +9064,7 @@ id = "swapnew/st3"
 module = "pins"
 clause = ""
 what = "the invariant no longer requires each address to be held once"
-fail_in = ["admit", "expire", "expire_admissions", "lemma_resolve_base", "lemma_resolve_step", "release_expired", "theorem_g5_first_owner", "theorem_gd_b_first_owner_keeps"]
+fail_in = ["admit", "Pins::expire", "expire_admissions", "lemma_resolve_base", "lemma_resolve_step", "Pins::release_expired", "theorem_g5_first_owner", "theorem_gd_b_first_owner_keeps"]
 state = "live"
 confirmed = "run-1"
 
@@ -9078,7 +9078,7 @@ id = "tighten:P2"
 module = "pins"
 clause = "`Pins::egress`, `Refused`: `!live_key`"
 what = "A frame with no live flow is refused without asking the window"
-fail_in = ["egress"]
+fail_in = ["Pins::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -9092,7 +9092,7 @@ id = "tighten:T10"
 module = "pins"
 clause = "`Pins::clear`: the epoch rises"
 what = "`clear` leaves old tokens valid"
-fail_in = ["clear"]
+fail_in = ["Pins::clear"]
 state = "live"
 confirmed = "run-1"
 
@@ -9106,7 +9106,7 @@ id = "tighten:T12"
 module = "pins"
 clause = "`Pins::egress`, `Retained`: the exact new table"
 what = "Opening one flow record also opens another"
-fail_in = ["egress"]
+fail_in = ["Pins::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -9120,7 +9120,7 @@ id = "tighten:T13"
 module = "pins"
 clause = "`Pins::egress`, `Window`: the reason"
 what = "A frame inside a live window is never retained"
-fail_in = ["egress"]
+fail_in = ["Pins::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -9134,7 +9134,7 @@ id = "tighten:T14"
 module = "pins"
 clause = "`Pins::answer`: `keeps_others`"
 what = "Matching one answer drops the other outstanding questions"
-fail_in = ["answer"]
+fail_in = ["Pins::answer"]
 state = "live"
 confirmed = "run-1"
 
@@ -9148,7 +9148,7 @@ id = "tighten:T15"
 module = "pins"
 clause = "`Pins::egress`, `ByFlow`: `bounded_by`"
 what = "A frame on a live flow sets the record to never expire"
-fail_in = ["egress"]
+fail_in = ["Pins::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -9190,7 +9190,7 @@ id = "tighten:W4"
 module = "pins"
 clause = "`Pins::egress`, `Window`: the reason"
 what = "A flow is left unretained while its destination holds an expired record"
-fail_in = ["egress"]
+fail_in = ["Pins::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -9433,7 +9433,7 @@ id = "plan:5"
 module = "plan"
 clause = "wf"
 what = "The alignment check is removed"
-fail_in = ["new"]
+fail_in = ["Plan::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -10032,7 +10032,7 @@ id = "added:A7"
 module = "pool"
 clause = ""
 what = "statement only: `push_new` does not promise `added`"
-fail_in = ["insert", "insert_reclaiming", "insert_sweeping"]
+fail_in = ["Pool::insert", "Pool::insert_reclaiming", "Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
 
@@ -10046,7 +10046,7 @@ id = "added:A8"
 module = "pool"
 clause = ""
 what = "code: the entry pushed has another value"
-fail_in = ["push_new"]
+fail_in = ["Pool::push_new"]
 state = "live"
 reason = "its own function's error is real; the rlimit error in Pool::expire is cost, not place"
 confirmed = "run-1"
@@ -10075,7 +10075,7 @@ id = "flow:12"
 module = "pool"
 clause = "`set_at`"
 what = "The one place a held entry is rewritten writes the wrong position"
-fail_in = ["set_at"]
+fail_in = ["Pool::set_at"]
 state = "live"
 confirmed = "run-1"
 
@@ -10089,7 +10089,7 @@ id = "landingf/rc1"
 module = "pool"
 clause = ""
 what = "releasing expired entries no longer has to stay within the table's caps"
-fail_in = ["release_expired"]
+fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -10103,7 +10103,7 @@ id = "landingf/rc2"
 module = "pool"
 clause = ""
 what = "releasing expired entries no longer has to remove only"
-fail_in = ["release_expired"]
+fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -10117,7 +10117,7 @@ id = "landingf/rc3"
 module = "pool"
 clause = ""
 what = "releasing expired entries no longer has to keep the live ones"
-fail_in = ["release_expired"]
+fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -10131,7 +10131,7 @@ id = "landingf/rc4"
 module = "pool"
 clause = ""
 what = "releasing expired entries no longer has to keep other rows'"
-fail_in = ["release_expired"]
+fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -10145,7 +10145,7 @@ id = "landingf/rc5"
 module = "pool"
 clause = ""
 what = "the release no longer reveals what it carries, in its loop"
-fail_in = ["release_expired"]
+fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -10159,7 +10159,7 @@ id = "landingf/rc6"
 module = "pool"
 clause = ""
 what = "the release no longer reveals what it carries, at its end"
-fail_in = ["release_expired"]
+fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -10187,7 +10187,7 @@ id = "onepass/o13r"
 module = "pool"
 clause = ""
 what = "the count returned is wrong, either function"
-fail_in = ["release_expired"]
+fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -10271,7 +10271,7 @@ id = "onepass:P1"
 module = "pool"
 clause = ""
 what = "An entry that stays is not written down"
-fail_in = ["expire"]
+fail_in = ["Pool::expire"]
 state = "live"
 confirmed = "run-1"
 
@@ -10285,7 +10285,7 @@ id = "onepass:P10"
 module = "pool"
 clause = ""
 what = "`remove_ends`: a kept entry is not written down"
-fail_in = ["remove_ends"]
+fail_in = ["Pool::remove_ends"]
 state = "live"
 confirmed = "run-1"
 
@@ -10299,7 +10299,7 @@ id = "onepass:P11"
 module = "pool"
 clause = ""
 what = "`remove_ends` matches on the high field alone"
-fail_in = ["remove_ends"]
+fail_in = ["Pool::remove_ends"]
 state = "live"
 confirmed = "run-1"
 
@@ -10313,7 +10313,7 @@ id = "onepass:P12"
 module = "pool"
 clause = ""
 what = "`remove_ends` stops after one"
-fail_in = ["remove_ends"]
+fail_in = ["Pool::remove_ends"]
 state = "live"
 confirmed = "run-1"
 
@@ -10327,7 +10327,7 @@ id = "onepass:P13"
 module = "pool"
 clause = ""
 what = "the count returned is wrong, either function"
-fail_in = ["remove_ends"]
+fail_in = ["Pool::remove_ends"]
 state = "live"
 confirmed = "run-1"
 
@@ -10341,7 +10341,7 @@ id = "onepass:P14"
 module = "pool"
 clause = ""
 what = "releasing a row's expired entries releases its live ones too"
-fail_in = ["release_expired"]
+fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -10355,7 +10355,7 @@ id = "onepass:P2"
 module = "pool"
 clause = ""
 what = "The tail is not dropped"
-fail_in = ["expire"]
+fail_in = ["Pool::expire"]
 state = "live"
 confirmed = "run-1"
 
@@ -10369,7 +10369,7 @@ id = "onepass:P3"
 module = "pool"
 clause = ""
 what = "One place too many is dropped"
-fail_in = ["expire"]
+fail_in = ["Pool::expire"]
 state = "live"
 confirmed = "run-1"
 
@@ -10383,7 +10383,7 @@ id = "onepass:P4"
 module = "pool"
 clause = ""
 what = "A live entry is skipped"
-fail_in = ["expire"]
+fail_in = ["Pool::expire"]
 state = "live"
 confirmed = "run-1"
 
@@ -10397,7 +10397,7 @@ id = "onepass:P5"
 module = "pool"
 clause = ""
 what = "The budget is ignored"
-fail_in = ["expire"]
+fail_in = ["Pool::expire"]
 state = "live"
 confirmed = "run-1"
 
@@ -10411,7 +10411,7 @@ id = "onepass:P6"
 module = "pool"
 clause = ""
 what = "The count returned is wrong"
-fail_in = ["expire"]
+fail_in = ["Pool::expire"]
 state = "live"
 confirmed = "run-1"
 
@@ -10425,7 +10425,7 @@ id = "onepass:P7"
 module = "pool"
 clause = ""
 what = "`release_expired`: a kept entry is not written down"
-fail_in = ["release_expired"]
+fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -10439,7 +10439,7 @@ id = "onepass:P8"
 module = "pool"
 clause = ""
 what = "`release_expired` removes another row's expired entry"
-fail_in = ["release_expired"]
+fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -10453,7 +10453,7 @@ id = "onepass:P9"
 module = "pool"
 clause = ""
 what = "`release_expired` keeps an expired entry of the row after the first"
-fail_in = ["release_expired"]
+fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -10467,7 +10467,7 @@ id = "onepass:T1'"
 module = "pool"
 clause = ""
 what = "expiry removes nothing"
-fail_in = ["expire"]
+fail_in = ["Pool::expire"]
 state = "live"
 confirmed = "run-1"
 
@@ -10481,7 +10481,7 @@ id = "pins:12"
 module = "pool"
 clause = "`any_live`"
 what = "The lookup accepts an expired entry"
-fail_in = ["any_live"]
+fail_in = ["Pool::any_live"]
 state = "live"
 confirmed = "run-1"
 
@@ -10495,7 +10495,7 @@ id = "pins:F6"
 module = "pool"
 clause = ""
 what = "`holder` looks at the first entry only"
-fail_in = ["holder"]
+fail_in = ["Pool::holder"]
 state = "live"
 reason = "its own function's error is real; the rlimit error in Pool::expire is cost, not place"
 confirmed = "run-1"
@@ -10537,7 +10537,7 @@ id = "pool:1"
 module = "pool"
 clause = "G7(b)"
 what = "The quota check is removed: a row can grow without bound. This is the shape of the uncapped tables the review found"
-fail_in = ["insert"]
+fail_in = ["Pool::insert"]
 state = "live"
 confirmed = "run-1"
 
@@ -10569,7 +10569,7 @@ id = "pool:12"
 module = "pool"
 clause = "`remove`"
 what = "It reports success without removing"
-fail_in = ["remove"]
+fail_in = ["Pool::remove"]
 state = "live"
 confirmed = "run-1"
 
@@ -10583,7 +10583,7 @@ id = "pool:13"
 module = "pool"
 clause = "`remove_at`"
 what = "It removes the wrong entry"
-fail_in = ["remove_at"]
+fail_in = ["Pool::remove_at"]
 state = "live"
 confirmed = "run-1"
 
@@ -10597,7 +10597,7 @@ id = "pool:2"
 module = "pool"
 clause = "G7(a)"
 what = "The capacity check is removed"
-fail_in = ["insert"]
+fail_in = ["Pool::insert"]
 state = "live"
 reason = "its own function's error is real; the rlimit error in Pool::expire is cost, not place"
 confirmed = "run-1"
@@ -10612,7 +10612,7 @@ id = "pool:3"
 module = "pool"
 clause = "G7(b)"
 what = "The quota check is off by one"
-fail_in = ["insert"]
+fail_in = ["Pool::insert"]
 state = "live"
 confirmed = "run-1"
 
@@ -10626,7 +10626,7 @@ id = "pool:35"
 module = "pool"
 clause = "`set`"
 what = "On a missing key the entry is inserted"
-fail_in = ["set"]
+fail_in = ["Pool::set"]
 state = "live"
 confirmed = "run-1"
 
@@ -10640,7 +10640,7 @@ id = "pool:36"
 module = "pool"
 clause = "`set`"
 what = "The value asked for is not written"
-fail_in = ["set"]
+fail_in = ["Pool::set"]
 state = "live"
 confirmed = "run-1"
 
@@ -10654,7 +10654,7 @@ id = "pool:37"
 module = "pool"
 clause = "G7(d), insert"
 what = "An insert on a held key keeps the old value"
-fail_in = ["insert"]
+fail_in = ["Pool::insert"]
 state = "live"
 confirmed = "run-1"
 
@@ -10668,7 +10668,7 @@ id = "pool:4"
 module = "pool"
 clause = "G7(c)"
 what = "The lookup is skipped, so a held key is added again"
-fail_in = ["insert"]
+fail_in = ["Pool::insert"]
 state = "live"
 confirmed = "run-1"
 
@@ -10682,7 +10682,7 @@ id = "pool:5"
 module = "pool"
 clause = "G7(d)"
 what = "A refusal still inserts"
-fail_in = ["insert"]
+fail_in = ["Pool::insert"]
 state = "live"
 confirmed = "run-1"
 
@@ -10696,7 +10696,7 @@ id = "pool:6"
 module = "pool"
 clause = "`row_count`"
 what = "The count skips the last entry"
-fail_in = ["row_count"]
+fail_in = ["Pool::row_count"]
 state = "live"
 confirmed = "run-1"
 
@@ -10710,7 +10710,7 @@ id = "pool:7"
 module = "pool"
 clause = "`find`"
 what = "The lookup compares the key only"
-fail_in = ["find"]
+fail_in = ["Pool::find"]
 state = "live"
 confirmed = "run-1"
 
@@ -10724,7 +10724,7 @@ id = "pool:8"
 module = "pool"
 clause = "G7(e)"
 what = "A quota above the capacity is accepted"
-fail_in = ["new"]
+fail_in = ["Pool::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -10821,7 +10821,7 @@ id = "sweep:W10"
 module = "pool"
 clause = ""
 what = "statement only: an expiry may remove with nothing expired"
-fail_in = ["insert_sweeping"]
+fail_in = ["Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
 
@@ -10835,7 +10835,7 @@ id = "sweep:W2"
 module = "pool"
 clause = ""
 what = "`drop_expired` removes a live entry"
-fail_in = ["drop_expired"]
+fail_in = ["Pool::drop_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -10849,7 +10849,7 @@ id = "sweep:W3"
 module = "pool"
 clause = ""
 what = "An entry at its deadline is kept"
-fail_in = ["drop_expired"]
+fail_in = ["Pool::drop_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -10863,7 +10863,7 @@ id = "sweep:W4"
 module = "pool"
 clause = ""
 what = "Another entry is removed"
-fail_in = ["drop_expired"]
+fail_in = ["Pool::drop_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -10877,7 +10877,7 @@ id = "sweep:W5"
 module = "pool"
 clause = ""
 what = "A drop is reported as none"
-fail_in = ["drop_expired"]
+fail_in = ["Pool::drop_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -10891,7 +10891,7 @@ id = "sweep:W8"
 module = "pool"
 clause = ""
 what = "statement and code: a touch removes the entry whether or not it has expired"
-fail_in = ["drop_expired", "lemma_dropped_keeps", "theorem_drop_exact"]
+fail_in = ["Slab::drop_expired", "lemma_dropped_keeps", "theorem_drop_exact"]
 state = "live"
 confirmed = "run-1"
 
@@ -10910,7 +10910,7 @@ id = "sweep:W9"
 module = "pool"
 clause = ""
 what = "statement only: an expiry that removes nothing may change the table"
-fail_in = ["insert_sweeping"]
+fail_in = ["Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
 
@@ -10924,7 +10924,7 @@ id = "sweep:X1"
 module = "pool"
 clause = ""
 what = "The throttle is ignored"
-fail_in = ["insert_sweeping"]
+fail_in = ["Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
 
@@ -10957,7 +10957,7 @@ id = "sweep:X2"
 module = "pool"
 clause = ""
 what = "A sweep that frees nothing is not stamped"
-fail_in = ["insert_sweeping"]
+fail_in = ["Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
 
@@ -10971,7 +10971,7 @@ id = "sweep:X3"
 module = "pool"
 clause = ""
 what = "A throttled insert is stamped"
-fail_in = ["insert_sweeping"]
+fail_in = ["Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
 
@@ -10985,7 +10985,7 @@ id = "sweep:X4"
 module = "pool"
 clause = ""
 what = "The sweep stops after one entry"
-fail_in = ["insert_sweeping"]
+fail_in = ["Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
 
@@ -10999,7 +10999,7 @@ id = "sweep:X5"
 module = "pool"
 clause = ""
 what = "The interval is changed by a sweep"
-fail_in = ["insert_sweeping"]
+fail_in = ["Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
 
@@ -11013,7 +11013,7 @@ id = "sweep:X6"
 module = "pool"
 clause = ""
 what = "An insert that swept one entry is reported as refused"
-fail_in = ["insert_sweeping"]
+fail_in = ["Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
 
@@ -11027,7 +11027,7 @@ id = "sweep:X7"
 module = "pool"
 clause = ""
 what = "Below the capacity it sweeps too"
-fail_in = ["insert_sweeping"]
+fail_in = ["Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
 
@@ -11041,7 +11041,7 @@ id = "sweep:X8"
 module = "pool"
 clause = ""
 what = "A sweep is due only after more than the interval"
-fail_in = ["due"]
+fail_in = ["Throttle::due"]
 state = "live"
 reason = "its own function's error is real; the rlimit error in Pool::expire is cost, not place"
 confirmed = "run-1"
@@ -11056,7 +11056,7 @@ id = "sweep:X9"
 module = "pool"
 clause = ""
 what = "Time behind the last sweep makes one due"
-fail_in = ["due"]
+fail_in = ["Throttle::due"]
 state = "live"
 confirmed = "run-1"
 
@@ -11084,7 +11084,7 @@ id = "tighten:M2"
 module = "pool"
 clause = "`insert_reclaiming` calls the lemma with the truth"
 what = "The ghost index is never set after a removal in the quota arm"
-fail_in = ["insert_reclaiming"]
+fail_in = ["Pool::insert_reclaiming"]
 state = "live"
 confirmed = "run-1"
 
@@ -11098,7 +11098,7 @@ id = "tighten:P1"
 module = "pool"
 clause = "`push_new`: requires the key absent"
 what = "`insert_reclaiming` adds a key the table already holds"
-fail_in = ["insert_reclaiming"]
+fail_in = ["Pool::insert_reclaiming"]
 state = "live"
 confirmed = "run-1"
 
@@ -11112,7 +11112,7 @@ id = "tighten:R1"
 module = "pool"
 clause = "`New`: `keeps_live`"
 what = "Making room by removing an entry that has not expired"
-fail_in = ["find_expired"]
+fail_in = ["Pool::find_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -11126,7 +11126,7 @@ id = "tighten:R2"
 module = "pool"
 clause = "`RowAtQuota`: `row_live`"
 what = "Refusing a row that holds an expired entry"
-fail_in = ["insert_reclaiming"]
+fail_in = ["Pool::insert_reclaiming"]
 state = "live"
 confirmed = "run-1"
 
@@ -11140,7 +11140,7 @@ id = "tighten:R3"
 module = "pool"
 clause = "`PoolFull`: `none_expired`"
 what = "Refusing at capacity while an expired entry is held"
-fail_in = ["insert_reclaiming"]
+fail_in = ["Pool::insert_reclaiming"]
 state = "live"
 confirmed = "run-1"
 
@@ -11154,7 +11154,7 @@ id = "tighten:R4"
 module = "pool"
 clause = "`New`: `only_adds`, length"
 what = "Making room in a full row by removing another row's entry"
-fail_in = ["insert_reclaiming"]
+fail_in = ["Pool::insert_reclaiming"]
 state = "live"
 confirmed = "run-1"
 
@@ -11168,7 +11168,7 @@ id = "tighten:R5"
 module = "pool"
 clause = "`find_expired_in_row`"
 what = "The lookup ignores the row"
-fail_in = ["find_expired_in_row"]
+fail_in = ["Pool::find_expired_in_row"]
 state = "live"
 confirmed = "run-1"
 
@@ -11210,7 +11210,7 @@ id = "tighten:S3"
 module = "pool"
 clause = "`rank_exec`"
 what = "The rank overlaps row and key"
-fail_in = ["rank_exec"]
+fail_in = ["pool::rank_exec"]
 state = "live"
 confirmed = "run-1"
 
@@ -11224,7 +11224,7 @@ id = "tighten:S4"
 module = "pool"
 clause = "`lemma_rank_eq`"
 what = "(statement control) the same change made in `rank_of`"
-fail_in = ["lemma_rank_eq", "lemma_rank_row", "lemma_rank_rows_ordered", "rank_exec"]
+fail_in = ["lemma_rank_eq", "lemma_rank_row", "lemma_rank_rows_ordered", "pool::rank_exec", "slab::rank_exec"]
 state = "live"
 confirmed = "run-1"
 
@@ -11238,7 +11238,7 @@ id = "tighten:S4b"
 module = "pool"
 clause = ""
 what = "the rank's row and key overlap, in the specification and the code"
-fail_in = ["lemma_rank_eq", "lemma_rank_row", "lemma_rank_rows_ordered", "rank_exec"]
+fail_in = ["lemma_rank_eq", "lemma_rank_row", "lemma_rank_rows_ordered", "slab::rank_exec"]
 state = "live"
 confirmed = "run-1"
 
@@ -11257,7 +11257,7 @@ id = "tighten:T2"
 module = "pool"
 clause = "`Pool::remove`: `keeps_others`"
 what = "Removing one entry also drops another row's entry"
-fail_in = ["remove"]
+fail_in = ["Pool::remove"]
 state = "live"
 confirmed = "run-1"
 
@@ -11271,7 +11271,7 @@ id = "tighten:T3"
 module = "pool"
 clause = "`Pool::get`: the value"
 what = "A lookup that returns a deadline the table does not hold"
-fail_in = ["get"]
+fail_in = ["Pool::get"]
 state = "live"
 confirmed = "run-1"
 
@@ -11285,7 +11285,7 @@ id = "tighten:T4"
 module = "pool"
 clause = "`Pool::insert`, `Refreshed` arm"
 what = "A refresh through `insert` that leaves the deadline unchanged"
-fail_in = ["insert"]
+fail_in = ["Pool::insert"]
 state = "live"
 confirmed = "run-1"
 
@@ -11299,7 +11299,7 @@ id = "views:LC1"
 module = "pool"
 clause = ""
 what = "An entry at its deadline is counted"
-fail_in = ["live_count"]
+fail_in = ["Pool::live_count"]
 state = "live"
 confirmed = "run-1"
 
@@ -11313,7 +11313,7 @@ id = "views:V1"
 module = "pool"
 clause = ""
 what = "An entry at its deadline counts as live"
-fail_in = ["live"]
+fail_in = ["Pool::live"]
 state = "live"
 confirmed = "run-1"
 
@@ -11327,7 +11327,7 @@ id = "views:V2"
 module = "pool"
 clause = ""
 what = "A held key is live whatever its deadline"
-fail_in = ["live"]
+fail_in = ["Pool::live"]
 state = "live"
 confirmed = "run-1"
 
@@ -11464,7 +11464,7 @@ id = "rebind:B1"
 module = "rebind"
 clause = ""
 what = "The denied subnets are not read"
-fail_in = ["rebind"]
+fail_in = ["rebind::rebind"]
 state = "live"
 confirmed = "run-1"
 
@@ -11564,7 +11564,7 @@ id = "rebind:B2"
 module = "rebind"
 clause = ""
 what = "This-host space is admitted"
-fail_in = ["rebind"]
+fail_in = ["rebind::rebind"]
 state = "live"
 confirmed = "run-1"
 
@@ -11578,7 +11578,7 @@ id = "rebind:B3"
 module = "rebind"
 clause = ""
 what = "The switch's own addresses are admitted"
-fail_in = ["rebind"]
+fail_in = ["rebind::rebind"]
 state = "live"
 confirmed = "run-1"
 
@@ -11592,7 +11592,7 @@ id = "rebind:B4"
 module = "rebind"
 clause = ""
 what = "An ordinary name may answer inside the plane"
-fail_in = ["rebind"]
+fail_in = ["rebind::rebind"]
 state = "live"
 confirmed = "run-1"
 
@@ -11606,7 +11606,7 @@ id = "rebind:B5"
 module = "rebind"
 clause = ""
 what = "A zone name may answer outside the plane"
-fail_in = ["rebind"]
+fail_in = ["rebind::rebind"]
 state = "live"
 confirmed = "run-1"
 
@@ -11620,7 +11620,7 @@ id = "rebind:B6"
 module = "rebind"
 clause = ""
 what = "Private space needs no cover"
-fail_in = ["rebind"]
+fail_in = ["rebind::rebind"]
 state = "live"
 confirmed = "run-1"
 
@@ -11634,7 +11634,7 @@ id = "rebind:B7"
 module = "rebind"
 clause = ""
 what = "The plane is read one bit short"
-fail_in = ["rebind"]
+fail_in = ["rebind::rebind"]
 state = "live"
 confirmed = "run-1"
 
@@ -12257,7 +12257,7 @@ id = "added:M-3"
 module = "slab"
 clause = ""
 what = "asking at the row's quota no longer has to keep other rows' entries"
-fail_in = ["ask", "egress"]
+fail_in = ["ask", "Pins::egress"]
 state = "live"
 confirmed = "run-1"
 
@@ -12271,7 +12271,7 @@ id = "added:S-3"
 module = "slab"
 clause = ""
 what = "the table's capacity is reported as its quota"
-fail_in = ["capacity"]
+fail_in = ["Slab::capacity"]
 state = "live"
 confirmed = "run-1"
 
@@ -12495,7 +12495,7 @@ id = "slab:SC6"
 module = "slab"
 clause = ""
 what = "`row_count`: first search's target `rank_exec(row, 0)` → `rank_exec(row, 1)`"
-fail_in = ["row_count"]
+fail_in = ["Slab::row_count"]
 state = "live"
 confirmed = "run-1"
 
@@ -12509,7 +12509,7 @@ id = "slab:SC7"
 module = "slab"
 clause = ""
 what = "`row_count`: second search's target `rank_exec(row + 1, 0)` → `rank_exec(row, 0)`"
-fail_in = ["row_count"]
+fail_in = ["Slab::row_count"]
 state = "live"
 confirmed = "run-1"
 
@@ -12523,7 +12523,7 @@ id = "slab:SC8"
 module = "slab"
 clause = ""
 what = "`row_count`: delete the `row < u32::MAX` test, always searching for `row + 1`"
-fail_in = ["row_count"]
+fail_in = ["Slab::row_count"]
 state = "live"
 confirmed = "run-1"
 
@@ -12546,7 +12546,7 @@ id = "slab:SD1"
 module = "slab"
 clause = ""
 what = "`live`: `> now_ms` → `>= now_ms`"
-fail_in = ["live"]
+fail_in = ["Slab::live"]
 state = "live"
 confirmed = "run-1"
 
@@ -12560,7 +12560,7 @@ id = "slab:SD10"
 module = "slab"
 clause = ""
 what = "`insert_reclaiming`: delete the `else if` arm for the full table"
-fail_in = ["insert_reclaiming"]
+fail_in = ["Slab::insert_reclaiming"]
 state = "live"
 confirmed = "run-1"
 
@@ -12574,7 +12574,7 @@ id = "slab:SD11"
 module = "slab"
 clause = ""
 what = "`insert_reclaiming`: `None => return Inserted::RowAtQuota` → `None => {}`"
-fail_in = ["insert_reclaiming"]
+fail_in = ["Slab::insert_reclaiming"]
 state = "live"
 confirmed = "run-1"
 
@@ -12588,7 +12588,7 @@ id = "slab:SD12"
 module = "slab"
 clause = ""
 what = "statement only: `find_expired` ensures `<= now_ms` loosened to no deadline claim"
-fail_in = ["insert_reclaiming"]
+fail_in = ["Slab::insert_reclaiming"]
 state = "live"
 confirmed = "run-1"
 
@@ -12616,7 +12616,7 @@ id = "slab:SD2"
 module = "slab"
 clause = ""
 what = "`live_count`: `if e.deadline_ms > now_ms` → `>=`"
-fail_in = ["live_count"]
+fail_in = ["Slab::live_count"]
 state = "live"
 confirmed = "run-1"
 
@@ -12630,7 +12630,7 @@ id = "slab:SD3"
 module = "slab"
 clause = ""
 what = "`any_live`: drop `&& e.deadline_ms > now_ms` from the test (and from the proof line that repeats it)"
-fail_in = ["any_live"]
+fail_in = ["Slab::any_live"]
 state = "live"
 confirmed = "run-1"
 
@@ -12649,7 +12649,7 @@ id = "slab:SD4"
 module = "slab"
 clause = ""
 what = "`clear`: delete `self.order = Vec::new();`"
-fail_in = ["clear"]
+fail_in = ["Slab::clear"]
 state = "live"
 confirmed = "run-1"
 
@@ -12663,7 +12663,7 @@ id = "slab:SD5"
 module = "slab"
 clause = ""
 what = "`find_expired`: `<= now_ms` → `< now_ms`"
-fail_in = ["find_expired"]
+fail_in = ["Slab::find_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -12677,7 +12677,7 @@ id = "slab:SD6"
 module = "slab"
 clause = ""
 what = "`find_expired_in_row`: `if e.row != row { … return None; }` deleted whole"
-fail_in = ["find_expired_in_row"]
+fail_in = ["Slab::find_expired_in_row"]
 state = "live"
 confirmed = "run-1"
 
@@ -12691,7 +12691,7 @@ id = "slab:SD7"
 module = "slab"
 clause = ""
 what = "`find_expired_in_row`: start at `self.lower(rank_exec(row, 1))`"
-fail_in = ["find_expired_in_row"]
+fail_in = ["Slab::find_expired_in_row"]
 state = "live"
 confirmed = "run-1"
 
@@ -12705,7 +12705,7 @@ id = "slab:SD8"
 module = "slab"
 clause = ""
 what = "`find_expired_in_row`: `<= now_ms` → `< now_ms`"
-fail_in = ["find_expired_in_row"]
+fail_in = ["Slab::find_expired_in_row"]
 state = "live"
 confirmed = "run-1"
 
@@ -12719,7 +12719,7 @@ id = "slab:SD9"
 module = "slab"
 clause = ""
 what = "`insert_reclaiming`: the quota arm calls `find_expired` in place of `find_expired_in_row`"
-fail_in = ["insert_reclaiming"]
+fail_in = ["Slab::insert_reclaiming"]
 state = "live"
 confirmed = "run-1"
 
@@ -12747,7 +12747,7 @@ id = "slab:SE10"
 module = "slab"
 clause = ""
 what = "`release_expired`, filter: `!(e.row == row && e.deadline_ms <= now_ms)` → `!(e.deadline_ms <= now_ms)`"
-fail_in = ["release_expired"]
+fail_in = ["Slab::release_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -12761,7 +12761,7 @@ id = "slab:SE11"
 module = "slab"
 clause = ""
 what = "`release_expired`, filter: the same test → `!(e.row == row)`"
-fail_in = ["release_expired"]
+fail_in = ["Slab::release_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -12775,7 +12775,7 @@ id = "slab:SE12"
 module = "slab"
 clause = ""
 what = "`remove_ends`, filter: delete `&& e.key % 65536 == lo`"
-fail_in = ["remove_ends"]
+fail_in = ["Slab::remove_ends"]
 state = "live"
 confirmed = "run-1"
 
@@ -12789,7 +12789,7 @@ id = "slab:SE13"
 module = "slab"
 clause = ""
 what = "`remove_ends`, kept branch: delete `w += 1;`"
-fail_in = ["remove_ends"]
+fail_in = ["Slab::remove_ends"]
 state = "live"
 confirmed = "run-1"
 
@@ -12803,7 +12803,7 @@ id = "slab:SE14"
 module = "slab"
 clause = ""
 what = "`insert_sweeping`: delete the `if !th.due(now_ms) { … }`"
-fail_in = ["insert_sweeping"]
+fail_in = ["Slab::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
 
@@ -12817,7 +12817,7 @@ id = "slab:SE15"
 module = "slab"
 clause = ""
 what = "`insert_sweeping`: `self.expire(now_ms, n)` → `self.expire(now_ms, 1)`"
-fail_in = ["insert_sweeping"]
+fail_in = ["Slab::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
 
@@ -12831,7 +12831,7 @@ id = "slab:SE16"
 module = "slab"
 clause = ""
 what = "`insert_sweeping`: delete the `if removed == 0 { … }`"
-fail_in = ["insert_sweeping"]
+fail_in = ["Slab::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
 
@@ -12859,7 +12859,7 @@ id = "slab:SE2"
 module = "slab"
 clause = ""
 what = "statement only: `lemma_sweep_drop` ensures `sweeping(slab, after, g, w, i2)` (nothing removed from `g`)"
-fail_in = ["expire", "lemma_sweep_drop", "release_expired", "remove_ends", "remove_valued"]
+fail_in = ["Slab::expire", "lemma_sweep_drop", "Slab::release_expired", "Slab::remove_ends", "remove_valued"]
 state = "live"
 confirmed = "run-1"
 
@@ -12873,7 +12873,7 @@ id = "slab:SE3"
 module = "slab"
 clause = ""
 what = "`expire`, filter: `e.deadline_ms > now_ms` → `e.deadline_ms >= now_ms`"
-fail_in = ["expire"]
+fail_in = ["Slab::expire"]
 state = "live"
 confirmed = "run-1"
 
@@ -12887,7 +12887,7 @@ id = "slab:SE4"
 module = "slab"
 clause = ""
 what = "`expire`, filter: delete `|| i - w >= budget`"
-fail_in = ["expire"]
+fail_in = ["Slab::expire"]
 state = "live"
 confirmed = "run-1"
 
@@ -12901,7 +12901,7 @@ id = "slab:SE5"
 module = "slab"
 clause = ""
 what = "`expire`, first loop: `e.deadline_ms <= now_ms` → `e.deadline_ms < now_ms`"
-fail_in = ["expire"]
+fail_in = ["Slab::expire"]
 state = "live"
 confirmed = "run-1"
 
@@ -12915,7 +12915,7 @@ id = "slab:SE6"
 module = "slab"
 clause = ""
 what = "`expire`: delete `self.order[w] = p;`"
-fail_in = ["expire"]
+fail_in = ["Slab::expire"]
 state = "live"
 confirmed = "run-1"
 
@@ -12929,7 +12929,7 @@ id = "slab:SE7"
 module = "slab"
 clause = ""
 what = "`expire`: delete `self.order.truncate(w);`"
-fail_in = ["expire"]
+fail_in = ["Slab::expire"]
 state = "live"
 confirmed = "run-1"
 
@@ -12943,7 +12943,7 @@ id = "slab:SE8"
 module = "slab"
 clause = ""
 what = "`expire`: delete the `if budget == 0 { … }`"
-fail_in = ["expire"]
+fail_in = ["Slab::expire"]
 state = "live"
 confirmed = "run-1"
 
@@ -12957,7 +12957,7 @@ id = "slab:SE9"
 module = "slab"
 clause = ""
 what = "`expire`: delete the `if i == n { return 0; }`"
-fail_in = ["expire"]
+fail_in = ["Slab::expire"]
 state = "live"
 confirmed = "run-1"
 
@@ -12985,7 +12985,7 @@ id = "slab:SG1"
 module = "slab"
 clause = ""
 what = "`set_at`: delete the `if entry.deadline_ms < self.floor_ms { … }`"
-fail_in = ["set_at"]
+fail_in = ["Slab::set_at"]
 state = "live"
 confirmed = "run-1"
 
@@ -13013,7 +13013,7 @@ id = "slab:SG3"
 module = "slab"
 clause = ""
 what = "`find_expired`: `if now_ms < self.floor_ms` → `<=`"
-fail_in = ["find_expired"]
+fail_in = ["Slab::find_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -13027,7 +13027,7 @@ id = "slab:SG4"
 module = "slab"
 clause = ""
 what = "`find_expired`: `self.floor_ms = low;` → `self.floor_ms = u64::MAX;`"
-fail_in = ["find_expired"]
+fail_in = ["Slab::find_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -13041,7 +13041,7 @@ id = "slab:SG5"
 module = "slab"
 clause = ""
 what = "`find_expired`: delete `if d < low { low = d; }`"
-fail_in = ["find_expired"]
+fail_in = ["Slab::find_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -13055,7 +13055,7 @@ id = "slab:SG6"
 module = "slab"
 clause = ""
 what = "`expire`: `if now_ms < self.floor_ms` → `<=`"
-fail_in = ["expire"]
+fail_in = ["Slab::expire"]
 state = "live"
 confirmed = "run-1"
 
@@ -13069,7 +13069,7 @@ id = "slab:SG7"
 module = "slab"
 clause = ""
 what = "`release_expired`: the same"
-fail_in = ["release_expired"]
+fail_in = ["Slab::release_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -13083,7 +13083,7 @@ id = "slab:SG8"
 module = "slab"
 clause = ""
 what = "statement only: `rep` loses its `floored` line"
-fail_in = ["expire", "find_expired", "lemma_slab_insert", "push_new_at", "release_expired", "remove_at", "remove_ends", "remove_valued", "set_at"]
+fail_in = ["Slab::expire", "Slab::find_expired", "lemma_slab_insert", "push_new_at", "Slab::release_expired", "Slab::remove_at", "Slab::remove_ends", "remove_valued", "Slab::set_at"]
 state = "live"
 confirmed = "run-1"
 
@@ -13111,7 +13111,7 @@ id = "slab:SH1"
 module = "slab"
 clause = ""
 what = "`count = count + 1;` removed in `lower`'s loop"
-fail_in = ["lower"]
+fail_in = ["Slab::lower"]
 state = "live"
 confirmed = "run-1"
 
@@ -13125,7 +13125,7 @@ id = "slab:SH2"
 module = "slab"
 clause = ""
 what = "`count = count + 2;` in `lower`'s loop"
-fail_in = ["lower"]
+fail_in = ["Slab::lower"]
 state = "live"
 confirmed = "run-1"
 
@@ -13139,7 +13139,7 @@ id = "slab:SH3"
 module = "slab"
 clause = ""
 what = "`lower`'s upper bound tightened to `log(2, n)`"
-fail_in = ["lower"]
+fail_in = ["Slab::lower"]
 state = "live"
 confirmed = "run-1"
 
@@ -13153,7 +13153,7 @@ id = "slab:SH4"
 module = "slab"
 clause = ""
 what = "`lower`'s lower bound raised to `log(2, n + 1) + 1`"
-fail_in = ["lower"]
+fail_in = ["Slab::lower"]
 state = "live"
 confirmed = "run-1"
 
@@ -13209,7 +13209,7 @@ id = "slab:SL1"
 module = "slab"
 clause = ""
 what = "The search goes the wrong way"
-fail_in = ["lower"]
+fail_in = ["Slab::lower"]
 state = "live"
 confirmed = "run-1"
 
@@ -13223,7 +13223,7 @@ id = "slab:SL10"
 module = "slab"
 clause = ""
 what = "`set` writes another entry's slot"
-fail_in = ["set_at"]
+fail_in = ["Slab::set_at"]
 state = "live"
 confirmed = "run-1"
 
@@ -13237,7 +13237,7 @@ id = "slab:SL11"
 module = "slab"
 clause = ""
 what = "`set` changes the key"
-fail_in = ["set_at"]
+fail_in = ["Slab::set_at"]
 state = "live"
 confirmed = "run-1"
 
@@ -13251,7 +13251,7 @@ id = "slab:SL12"
 module = "slab"
 clause = ""
 what = "A capacity too large for a position is accepted"
-fail_in = ["new"]
+fail_in = ["Slab::new"]
 state = "live"
 confirmed = "run-1"
 
@@ -13274,7 +13274,7 @@ id = "slab:SL14"
 module = "slab"
 clause = ""
 what = "statement only: the positions need not be in order"
-fail_in = ["drop_expired", "expire", "find_expired_in_row", "lemma_slab_insert", "live", "lower", "place", "release_expired", "remove", "remove_at", "remove_ends", "remove_valued", "row_count", "set_at"]
+fail_in = ["Slab::drop_expired", "Slab::expire", "Slab::find_expired_in_row", "lemma_slab_insert", "Slab::live", "Slab::lower", "place", "Slab::release_expired", "Slab::remove", "Slab::remove_at", "Slab::remove_ends", "remove_valued", "Slab::row_count", "Slab::set_at"]
 state = "live"
 confirmed = "run-1"
 
@@ -13288,7 +13288,7 @@ id = "slab:SL15"
 module = "slab"
 clause = ""
 what = "statement only: a position may be outside the slab"
-fail_in = ["at", "compact", "expire", "lemma_slab_insert", "release_expired", "remove_at", "remove_ends", "remove_valued", "set_at"]
+fail_in = ["at", "compact", "Slab::expire", "lemma_slab_insert", "Slab::release_expired", "Slab::remove_at", "Slab::remove_ends", "remove_valued", "Slab::set_at"]
 state = "live"
 confirmed = "run-1"
 
@@ -13316,7 +13316,7 @@ id = "slab:SL2"
 module = "slab"
 clause = ""
 what = "The search stops one short"
-fail_in = ["lower"]
+fail_in = ["Slab::lower"]
 state = "live"
 confirmed = "run-1"
 
@@ -13390,7 +13390,7 @@ id = "slab:SL8"
 module = "slab"
 clause = ""
 what = "The quota is not checked"
-fail_in = ["insert"]
+fail_in = ["Slab::insert"]
 state = "live"
 confirmed = "run-1"
 
@@ -13404,7 +13404,7 @@ id = "slab:SL9"
 module = "slab"
 clause = ""
 what = "The capacity is not checked"
-fail_in = ["insert"]
+fail_in = ["Slab::insert"]
 state = "live"
 confirmed = "run-1"
 
@@ -13418,7 +13418,7 @@ id = "slab:SR1"
 module = "slab"
 clause = ""
 what = "`remove_at` removes the neighbour"
-fail_in = ["remove_at"]
+fail_in = ["Slab::remove_at"]
 state = "live"
 confirmed = "run-1"
 
@@ -13432,7 +13432,7 @@ id = "slab:SR2"
 module = "slab"
 clause = ""
 what = "`remove_at` also forgets the slot's bound (the slab is truncated)"
-fail_in = ["remove_at"]
+fail_in = ["Slab::remove_at"]
 state = "live"
 confirmed = "run-1"
 
@@ -13446,7 +13446,7 @@ id = "slab:SR3"
 module = "slab"
 clause = ""
 what = "`remove` reports a removal it did not make"
-fail_in = ["remove"]
+fail_in = ["Slab::remove"]
 state = "live"
 confirmed = "run-1"
 
@@ -13460,7 +13460,7 @@ id = "slab:SR4"
 module = "slab"
 clause = ""
 what = "`drop_expired` removes a live entry"
-fail_in = ["drop_expired"]
+fail_in = ["Slab::drop_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -13474,7 +13474,7 @@ id = "slab:SR5"
 module = "slab"
 clause = ""
 what = "An entry at its deadline is kept"
-fail_in = ["drop_expired"]
+fail_in = ["Slab::drop_expired"]
 state = "live"
 confirmed = "run-1"
 
@@ -13506,7 +13506,7 @@ id = "slab:SR8"
 module = "slab"
 clause = ""
 what = "statement only: removal keeps nothing"
-fail_in = ["remove"]
+fail_in = ["Slab::remove"]
 state = "live"
 confirmed = "run-1"
 
@@ -13685,7 +13685,7 @@ id = "split:C5"
 module = "split"
 clause = ""
 what = "`box_name` reads the wrong row's list"
-fail_in = ["box_name"]
+fail_in = ["Config::box_name"]
 state = "live"
 confirmed = "run-1"
 
@@ -13699,7 +13699,7 @@ id = "split:C6"
 module = "split"
 clause = ""
 what = "A task row's name is honoured"
-fail_in = ["box_name"]
+fail_in = ["Config::box_name"]
 state = "live"
 confirmed = "run-1"
 

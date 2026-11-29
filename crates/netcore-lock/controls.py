@@ -16,7 +16,9 @@ replacement), applied in order; every live control has at least one, and each te
 VERIFIED part of its file (before the first line-start `#[cfg(test)]` or `#[cfg(kani)]`) after the edits before it
 are applied. A non-live control may have edits (the text it had) or none. A verdict is `accepted` only when the run printed its
 summary with a verified count above 0 and 0 errors; no summary, a compiler error or 0 verified is `not_compiled`.
-A fail_in name may be `fn`, `Impl::fn` or `module::fn` (module = the file's stem).
+A fail_in name may be `fn`, `Impl::fn` or `module::fn` (module = the file's stem). A place answers to a name when
+the name is its function's, its `Impl::fn` or its `module::fn`; --check refuses a live control's name that no
+function, or more than one, of the verified part of the crate answers to.
 An rlimit-exceeded error is `cost`: recorded with its function and rlimit count, it does not count against fail_in;
 a control whose only errors are cost is `not_judged`, never rejected.
 The enclosing function of each observed place is computed from that control's own copy by scan.py.
@@ -64,6 +66,23 @@ def dirname(cid):
     return re.sub(r'[^A-Za-z0-9._-]', '_', cid.replace(':', '__').replace('/', '--').replace("'", 'p'))
 
 
+def answers(name, file, imp, fn):
+    """Whether the function `fn` of `file` (in `impl imp`, or '' for none) answers to the fail_in name `name`."""
+    return name in (fn, '%s::%s' % (imp, fn) if imp else None, '%s::%s' % (file[:-3], fn))
+
+
+def within(fail_in, places):
+    """Whether every place (file, line, fn, impl) answers to a name of fail_in; False when there is no place."""
+    return bool(places) and all(any(answers(n, f, imp, fn) for n in fail_in) for f, ln, fn, imp in places)
+
+
+def functions(crate):
+    """Every function of the verified part of each file of the crate, by scan.py: [(file, impl, fn)]."""
+    items_of = beside('scan').items_of
+    return [(f, imp, fn) for f in sorted(os.listdir(crate)) if f.endswith('.rs')
+            for _, _, _, fn, _, imp in items_of(split(open(crate + '/' + f).read())[0])]
+
+
 def tree_hash(src):
     h = hashlib.sha256()
     for f in sorted(os.listdir(src)):
@@ -94,6 +113,7 @@ def check(crate):
     cs = load_file()
     bad = []
     seen = {}
+    fns = functions(crate)
     for c in cs:
         cid = c.get('id', '?')
         unk = set(c) - KEYS
@@ -119,6 +139,12 @@ def check(crate):
         if st == 'live':
             if kind == 'verus' and not c.get('fail_in'):
                 bad.append('%s: live verus control with an empty fail_in' % cid)
+            for name in c.get('fail_in', []) if kind == 'verus' else []:
+                found = ['%s::%s' % (imp or f[:-3], fn) for f, imp, fn in fns if answers(name, f, imp, fn)]
+                if len(found) != 1:
+                    bad.append('%s: fail_in name %r answers to %d functions of the crate%s' % (
+                        cid, name, len(found), ': ' + ', '.join(found) + '; name one as Impl::fn or module::fn'
+                        if found else ''))
             if not c.get('edit'):
                 bad.append('%s: live control with no edit' % cid)
             else:
@@ -257,13 +283,8 @@ def judge(rundir, cutdir, crate, run_id, rejudge=None, rlimit=None, seed=None):
             verdict = 'not_judged'   # its only errors are cost
         else:
             verdict = 'rejected'
-        fi = set(c.get('fail_in', [])) if c else set()
-        obs = {p[2] for p in places} | {'%s::%s' % (p[3], p[2]) for p in places if p[3]}
-        fns = {p[2] for p in places}
-        # a place is within when fail_in names its fn as `fn`, `Impl::fn` or `module::fn` (module: the place's file stem)
-        within = bool(fns) and all(fn in fi or ('%s::%s' % (p[3], fn)) in fi or ('%s::%s' % (p[0][:-3], fn)) in fi
-                                   for p in places for fn in [p[2]])
-        tag = verdict if verdict != 'rejected' else ('rejected_within' if within else 'rejected_elsewhere')
+        inside = within(c.get('fail_in', []) if c else [], places)
+        tag = verdict if verdict != 'rejected' else ('rejected_within' if inside else 'rejected_elsewhere')
         if tag != 'rejected_within':
             fails.append(cid)
         note = ''
@@ -286,19 +307,29 @@ def judge(rundir, cutdir, crate, run_id, rejudge=None, rlimit=None, seed=None):
     return not fails
 
 
+def places_of(cell):
+    """The places of a run file's `places` cell, `file:line fn` or `file:line Impl::fn` each: [(file, line, fn, impl)]."""
+    out = []
+    for p in cell.split('; ') if cell else []:
+        m = re.fullmatch(r'(\w+\.rs):(\d+) (?:(\w+)::)?(\w+|\(outside any fn\))', p)
+        if not m:
+            sys.exit('a place this script did not write: %r' % p)
+        out.append((m.group(1), int(m.group(2)), m.group(4), m.group(3) or ''))
+    return out
+
+
 def confirm(run):
     """For each live control rejected within its fail_in in RUN: a control confirmed by an earlier run keeps that
-    run when RUN observed exactly the functions of its fail_in (the earlier run's places, as seeded): the runs agree;
-    otherwise it is confirmed by RUN. A control still `seeded` stays `seeded` (its places are read first).
-    A control not rejected within fail_in is left as it is and listed."""
+    run when RUN observed exactly the functions of its fail_in (every place answers to a name of fail_in, and every
+    name to a place): the runs agree; otherwise it is confirmed by RUN. A control still `seeded` stays `seeded` (its
+    places are read first). A control not rejected within fail_in is left as it is and listed."""
     import collections
     res = {}
     for l in open(HERE + '/results/%s.tsv' % run):
         if l.startswith('#') or l.startswith('id\t'):
             continue
         c = l.rstrip('\n').split('\t')
-        fns = {re.sub(r'^\w+::', '', p.split(' ', 1)[1]) for p in c[5].split('; ') if ' ' in p}
-        res[c[0]] = (c[2], fns)
+        res[c[0]] = (c[2], places_of(c[5]))
     cs = {c['id']: c for c in load_file()}
     want, tally, left = {}, collections.Counter(), []
     for cid, c in cs.items():
@@ -312,7 +343,8 @@ def confirm(run):
         if old == 'seeded':
             tally['stays seeded'] += 1
             continue
-        if fns == set(c.get('fail_in', [])):
+        names = c.get('fail_in', [])
+        if within(names, fns) and all(any(answers(n, f, imp, fn) for f, ln, fn, imp in fns) for n in names):
             tally['agrees with ' + old] += 1
             continue
         want[cid] = run

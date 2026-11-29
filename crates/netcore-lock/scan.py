@@ -2,7 +2,7 @@
 
 It is the scan that computed the places of the first full run of the controls, and was checked
 there against Verus's own function names. Patterns HDR, IMPL, MOD, _cache; functions scan, _bisect,
-items, where; nothing else. where(path, line1) -> (fn, kind, impl, span, note).
+items_of, items, where; nothing else. where(path, line1) -> (fn, kind, impl, span, note).
 """
 import re
 
@@ -93,8 +93,11 @@ _cache = {}
 
 def items(path):
     """-> list of (start0, header0, end0, name, kind, impl) for the fns in a file (0-based lines)."""
-    if path in _cache: return _cache[path]
-    text = open(path).read()
+    if path not in _cache: _cache[path] = items_of(open(path).read())
+    return _cache[path]
+
+def items_of(text):
+    """items() of a text."""
     lines, da_at, db_at, braces = scan(text)
     out, impls = [], []
     for h, l in enumerate(lines):
@@ -129,7 +132,6 @@ def items(path):
         im = [x for x in impls if x[0] < h <= x[1]]
         imp = min(im, key=lambda x: x[1] - x[0])[2] if im else ""
         out.append((s, h, end, m.group(3), kind, imp))
-    _cache[path] = out
     return out
 
 def where(path, line1):
