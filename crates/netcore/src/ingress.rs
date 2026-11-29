@@ -348,8 +348,8 @@ pub fn received_of(facts: &Facts) -> Heard {
 }
 
 /// Records what a frame toward a box does to that box's tables. `proxy` is
-/// the egress proxy's address; `published` says the gate's ledger holds a
-/// forward to this box at the frame's destination port. IG1.
+/// the egress proxy's address; `published` says a forward dials this box at
+/// the frame's destination port. IG1.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(s =>
     requires

@@ -41,7 +41,6 @@ A module uses modules of its own layer and of the layers below, and no other.
 | | `flow` | One box's table of inbound conversations and the replies it admits | G6, G6c, K1 |
 | | `notes` | Connects noted on the way in, and the one reset from the box that refuses each | N1 |
 | | `pins` | One box's DNS admissions: questions asked, addresses admitted, flows opened to them | G5 |
-| | `ledger` | Published forwards: one holder for a listener, a bound, eviction | L1 |
 | 2, readers | `frame` | One reading of an Ethernet frame: the facts of the IPv4 datagram or ARP packet a receiver would act on, or the reason there are none | P1, P2, P2c |
 | | `dnsq` | Whether a DNS query asks only about names in one zone | DQ1, DQ2, DQ4, DQ5 |
 | | `dnsa` | The addresses a DNS answer gives for the name it was asked, following its aliases forward | DA1 to DA4 |
