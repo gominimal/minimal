@@ -1895,6 +1895,59 @@ where
     out.write_until(bytes, until_client_lost(end)).await
 }
 
+/// The loss of the client of a channel that the daemon writes to and takes
+/// no input from: a build, a check, or an answer to a request. It is
+/// [`ExecEnd::ClientLost`] in [`end`](Self::end) once the channel's close
+/// comes, or its sender is dropped with the connection, and every write to
+/// the channel goes through [`write_unless_lost`] with it. A write that waits
+/// for a window grant a dead session never sends then ends when the
+/// connection does, and a client that is only slow is waited for.
+///
+/// A task reads the channel's messages, so the session's sends to the
+/// channel never wait on a reader. Dropping this ends the task.
+pub(super) struct ClientLoss {
+    end: watch::Receiver<Option<ExecEnd>>,
+    reader: JoinHandle<()>,
+}
+
+impl ClientLoss {
+    /// Watches the read half `rs` of a client's channel.
+    pub(super) fn of(rs: russh::ChannelReadHalf) -> Self {
+        Self::watch(Box::pin(stream::unfold(rs, |mut rs| async move {
+            rs.wait().await.map(|msg| (msg, rs))
+        })))
+    }
+
+    /// Watches `msgs`, the messages of a client's channel. Input, an EOF and
+    /// anything else but the close are read and dropped.
+    pub(super) fn watch<M>(mut msgs: M) -> Self
+    where
+        M: Stream<Item = russh::ChannelMsg> + Unpin + Send + 'static,
+    {
+        let (end_tx, end) = watch::channel(None);
+        let reader = spawn(async move {
+            while let Some(msg) = msgs.next().await {
+                if matches!(msg, russh::ChannelMsg::Close) {
+                    break;
+                }
+            }
+            let _ = end_tx.send(Some(ExecEnd::ClientLost));
+        });
+        Self { end, reader }
+    }
+
+    /// The client's loss, for [`write_unless_lost`] and [`until_client_lost`].
+    pub(super) fn end(&self) -> &watch::Receiver<Option<ExecEnd>> {
+        &self.end
+    }
+}
+
+impl Drop for ClientLoss {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
 /// [`write_unless_lost`] for the output of a process still being waited
 /// on: while the write waits on the client, the process is waited on too.
 ///
@@ -2407,6 +2460,31 @@ impl TranscriptRead {
             out.write_all(&buf[..n]).await?;
         }
     }
+
+    /// [`copy_to`](Self::copy_to) for the client's channel `out`: each chunk
+    /// is raced against the client's loss in `end` ([`write_unless_lost`]),
+    /// so a client that reads slowly gets the whole transcript, and one lost
+    /// while a chunk waits on it ends the copy. Returns how the last write
+    /// came out; any but [`Relayed::Written`] ends the copy.
+    pub(super) async fn relay_to<W: AsyncWrite + Unpin>(
+        self,
+        out: &mut ChannelOut<W>,
+        end: &watch::Receiver<Option<ExecEnd>>,
+    ) -> io::Result<Relayed> {
+        let mut file = tokio::fs::File::from_std(self.file).take(self.len);
+        let mut buf = vec![0u8; TRANSCRIPT_READ_CHUNK];
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(Relayed::Written);
+            }
+            let chunk = buf.get(..n).unwrap_or_default();
+            let relayed = write_unless_lost(out, chunk, end).await;
+            if !matches!(relayed, Relayed::Written) {
+                return Ok(relayed);
+            }
+        }
+    }
 }
 
 /// Every exec started under an id, by its id. An entry is small once its
@@ -2683,18 +2761,35 @@ where
 }
 
 /// Answers an exec request on its channel: `stdout` and `stderr`, then
-/// `status`, then the close.
+/// `status`, then the close. A client lost while the answer waits on it
+/// ([`write_answer`]) gets the status and the close without the rest.
 pub(crate) async fn answer_exec(channel: Channel<Msg>, stdout: &[u8], stderr: &[u8], status: u32) {
-    let (_rs, ws) = channel.split();
-    let mut w = ws.make_writer();
-    let mut e = ws.make_writer_ext(Some(1));
-    let _ = w.write_all(stdout).await;
-    let _ = e.write_all(stderr).await;
+    let (rs, ws) = channel.split();
+    let loss = ClientLoss::of(rs);
+    let mut w = ChannelOut::new(ws.make_writer());
+    let mut e = ChannelOut::new(ws.make_writer_ext(Some(1)));
+    write_answer(&mut w, &mut e, stdout, stderr, loss.end()).await;
     let _ = w.flush().await;
     let _ = e.flush().await;
     let _ = ws.eof().await;
     let _ = ws.exit_status(status).await;
     let _ = ws.close().await;
+}
+
+/// Writes an answer's `stdout` to `w` and its `stderr` to `e`, each raced
+/// against the client's loss in `end` ([`write_unless_lost`]).
+pub(super) async fn write_answer<W, E>(
+    w: &mut ChannelOut<W>,
+    e: &mut ChannelOut<E>,
+    stdout: &[u8],
+    stderr: &[u8],
+    end: &watch::Receiver<Option<ExecEnd>>,
+) where
+    W: AsyncWrite + Unpin,
+    E: AsyncWrite + Unpin,
+{
+    let _ = write_unless_lost(w, stdout, end).await;
+    let _ = write_unless_lost(e, stderr, end).await;
 }
 
 /// The exit status of a refusal to run a command in a box that is not
@@ -2721,15 +2816,21 @@ pub(crate) fn not_running_message(box_label: &str, status: boxes::BoxState) -> S
 }
 
 /// Answers `min://exec/output` with the transcript `output` on stdout,
-/// read in chunks, then status 0. A read that fails part way ends the
-/// output there, with status 1.
+/// read in chunks, then status 0. A read or a write that fails part way
+/// ends the output there, with status 1, and so does a client lost while a
+/// chunk waits on it ([`TranscriptRead::relay_to`]).
 async fn answer_exec_output(channel: Channel<Msg>, output: TranscriptRead, id: &ExecId) {
-    let (_rs, ws) = channel.split();
-    let mut w = ws.make_writer();
-    let status = match output.copy_to(&mut w).await {
-        Ok(()) => 0,
-        Err(error) => {
+    let (rs, ws) = channel.split();
+    let loss = ClientLoss::of(rs);
+    let mut w = ChannelOut::new(ws.make_writer());
+    let status = match output.relay_to(&mut w, loss.end()).await {
+        Ok(Relayed::Written) => 0,
+        Err(error) | Ok(Relayed::Failed(error)) => {
             tracing::warn!(exec_id = %id, %error, "exec: could not send the exec's output");
+            1
+        }
+        Ok(Relayed::Lost | Relayed::Cut) => {
+            tracing::debug!(exec_id = %id, "exec: the client was lost while the exec's output waited on it");
             1
         }
     };
@@ -2787,26 +2888,21 @@ pub(crate) async fn serve_exec_wait(channel: Channel<Msg>, session: BoxHandle, i
         }
         return;
     };
-    let (mut rs, ws) = channel.split();
-    let gone = async {
-        while let Some(msg) = rs.wait().await {
-            if matches!(msg, russh::ChannelMsg::Close) {
-                break;
-            }
-        }
-    };
+    let (rs, ws) = channel.split();
+    let loss = ClientLoss::of(rs);
     tokio::select! {
         exit = entry.wait() => {
             if exit.reason == ExecExitReason::Timeout {
-                let mut e = ws.make_writer_ext(Some(1));
-                let _ = e.write_all(timeout_message(&id).as_bytes()).await;
+                let mut e = ChannelOut::new(ws.make_writer_ext(Some(1)));
+                let notice = timeout_message(&id);
+                let _ = write_unless_lost(&mut e, notice.as_bytes(), loss.end()).await;
                 let _ = e.flush().await;
             }
             let _ = ws.eof().await;
             let _ = ws.exit_status(exit.status()).await;
             let _ = ws.close().await;
         }
-        () = gone => {
+        () = until_client_lost(loss.end()) => {
             tracing::debug!(exec_id = %id, "exec: a wait's client went away; the exec runs on");
         }
     }

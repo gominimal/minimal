@@ -6690,6 +6690,179 @@ async fn an_unread_input_bound_notice_does_not_hold_the_exec() {
     assert!(bridge_stderr.is_cut());
 }
 
+/// A client's loss, as [`super::ClientLoss`] reads it from the channel: its
+/// close, or the end of its messages with the connection. Input and an EOF
+/// are not a loss: a client that sends no more input still reads.
+#[tokio::test(start_paused = true)]
+async fn a_client_loss_is_the_close_or_the_end_of_the_channel() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    for close in [true, false] {
+        let (msg_tx, msgs) = msg_stream();
+        let loss = super::ClientLoss::watch(msgs);
+        msg_tx.send(data(4, b'x')).unwrap();
+        msg_tx.send(russh::ChannelMsg::Eof).unwrap();
+        let lost = timeout(Duration::from_secs(1), super::until_client_lost(loss.end())).await;
+        assert!(
+            lost.is_err(),
+            "input and an EOF are not a loss (close: {close})"
+        );
+
+        if close {
+            msg_tx.send(russh::ChannelMsg::Close).unwrap();
+        } else {
+            drop(msg_tx);
+        }
+        timeout(
+            Duration::from_secs(10),
+            super::until_client_lost(loss.end()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the client is lost (close: {close})"));
+    }
+}
+
+/// Drives `work` until a write of its waits on the client (`parked`), then
+/// closes the client's channel, and returns what `work` returns once that
+/// ends it. Fails if `work` ends before a write waits, or does not end
+/// within ten seconds of the close.
+async fn close_while_a_write_waits<F: std::future::Future>(
+    work: F,
+    parked: &tokio::sync::Notify,
+    msg_tx: &tokio::sync::mpsc::UnboundedSender<russh::ChannelMsg>,
+) -> F::Output {
+    tokio::pin!(work);
+    tokio::select! {
+        biased;
+        _ = &mut work => panic!("the work ended before a write of its waited on the client"),
+        () = parked.notified() => {}
+    }
+    msg_tx.send(russh::ChannelMsg::Close).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), work)
+        .await
+        .expect("a client lost while a write waits on it must end the work")
+}
+
+/// gominimal/inbox#1302: a client lost while a line of a build's or a
+/// check's output waits on it ends the relay of the side-op's updates, as a
+/// failed write does, so the exec answers and the update receiver is let go.
+/// The channel has one byte of room and a client that reads nothing, so the
+/// write can never finish, as a russh writer at zero window waits for a
+/// grant a dead session never sends. A relay whose write was not raced
+/// against the loss would wait on for good, and this test would fail on the
+/// timeout in [`close_while_a_write_waits`]. Run for stdout and for stderr.
+#[tokio::test(start_paused = true)]
+async fn a_lost_client_ends_a_side_op_relay_whose_line_waits_on_it() {
+    use super::run::LineTo;
+    use std::sync::Arc;
+
+    for to in [LineTo::Stdout, LineTo::Stderr] {
+        let parked = Arc::new(tokio::sync::Notify::new());
+        let (out_room, err_room) = match to {
+            LineTo::Stdout => (1, 64 * 1024),
+            LineTo::Stderr => (64 * 1024, 1),
+        };
+        let (bridge_stdout, _client_stdout) = watched_channel(out_room, &parked);
+        let (bridge_stderr, _client_stderr) = watched_channel(err_room, &parked);
+        let mut w = super::bridge::ChannelOut::new(bridge_stdout);
+        let mut e = super::bridge::ChannelOut::new(bridge_stderr);
+        let (msg_tx, msgs) = msg_stream();
+        let loss = super::ClientLoss::watch(msgs);
+        // The sender stays open: only the loss can end the relay.
+        let (updates_tx, mut updates) = tokio::sync::mpsc::channel(64);
+        updates_tx
+            .send("a line longer than the room")
+            .await
+            .unwrap();
+
+        let relay = super::run::relay_side_op_lines(
+            &"test",
+            "test",
+            &mut updates,
+            |line: &str| vec![(to, line.to_owned())],
+            &mut w,
+            &mut e,
+            loss.end(),
+        );
+        close_while_a_write_waits(relay, &parked, &msg_tx).await;
+        let cut = match to {
+            LineTo::Stdout => w.is_cut(),
+            LineTo::Stderr => e.is_cut(),
+        };
+        assert!(cut, "the write given up cuts its stream ({to:?})");
+        drop(updates_tx);
+    }
+}
+
+/// gominimal/inbox#1302: a client lost while the answer to its request waits
+/// on it ends the answer, so the status and the close follow. One byte of
+/// room and a client that reads nothing, as in
+/// [`a_lost_client_ends_a_side_op_relay_whose_line_waits_on_it`]; an answer
+/// written without the race would wait on for good, and this test would fail
+/// on the timeout in [`close_while_a_write_waits`]. Run for stdout and for
+/// stderr.
+#[tokio::test(start_paused = true)]
+async fn a_lost_client_ends_an_answer_whose_write_waits_on_it() {
+    use std::sync::Arc;
+
+    for on_stderr in [false, true] {
+        let parked = Arc::new(tokio::sync::Notify::new());
+        let (out_room, err_room) = if on_stderr {
+            (64 * 1024, 1)
+        } else {
+            (1, 64 * 1024)
+        };
+        let (bridge_stdout, _client_stdout) = watched_channel(out_room, &parked);
+        let (bridge_stderr, _client_stderr) = watched_channel(err_room, &parked);
+        let mut w = super::bridge::ChannelOut::new(bridge_stdout);
+        let mut e = super::bridge::ChannelOut::new(bridge_stderr);
+        let (msg_tx, msgs) = msg_stream();
+        let loss = super::ClientLoss::watch(msgs);
+        let (stdout, stderr): (&[u8], &[u8]) = if on_stderr {
+            (b"", b"a refusal longer than the room\n")
+        } else {
+            (b"an answer longer than the room\n", b"")
+        };
+
+        let answer = super::write_answer(&mut w, &mut e, stdout, stderr, loss.end());
+        close_while_a_write_waits(answer, &parked, &msg_tx).await;
+        let cut = if on_stderr { e.is_cut() } else { w.is_cut() };
+        assert!(
+            cut,
+            "the write given up cuts its stream (on stderr: {on_stderr})"
+        );
+    }
+}
+
+/// gominimal/inbox#1302: a client lost while a chunk of an exec's output
+/// (`min://exec/output`) waits on it ends the read of the transcript. One
+/// byte of room and a client that reads nothing, as in
+/// [`a_lost_client_ends_a_side_op_relay_whose_line_waits_on_it`]; a copy
+/// written without the race would wait on for good, and this test would fail
+/// on the timeout in [`close_while_a_write_waits`]. Not on a paused clock: the
+/// transcript is read from a file.
+#[tokio::test]
+async fn a_lost_client_ends_an_output_read_whose_chunk_waits_on_it() {
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = camino::Utf8PathBuf::from_path_buf(dir.path().join("transcript")).unwrap();
+    std::fs::write(&path, vec![b'x'; 4096]).unwrap();
+    let output = super::TranscriptRead::open(&path).unwrap();
+    let parked = Arc::new(tokio::sync::Notify::new());
+    let (bridge_stdout, _client_stdout) = watched_channel(1, &parked);
+    let mut w = super::bridge::ChannelOut::new(bridge_stdout);
+    let (msg_tx, msgs) = msg_stream();
+    let loss = super::ClientLoss::watch(msgs);
+
+    let relayed = close_while_a_write_waits(output.relay_to(&mut w, loss.end()), &parked, &msg_tx)
+        .await
+        .unwrap();
+    assert!(matches!(relayed, super::Relayed::Lost), "got {relayed:?}");
+    assert!(w.is_cut());
+}
+
 /// The lines an exec writes to the client's stderr read as the product's:
 /// none opens with, or names, the daemon's process name, and a refusal's
 /// reason reaches the client unchanged, as the sandbox-failure line does.
