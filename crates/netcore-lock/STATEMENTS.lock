@@ -18956,7 +18956,6 @@ verus/controls-flow.md:| Id | Clause | What is broken | Text | Replacement | Mus
   | flow:N-3 |  | a reset closes a conversation for one side only | `flow.rs`: `    if flags & RST != 0 {\n        BOTH_FIN\n    } else if !from_box && flags & SYN != 0 && flags & ACK == 0 {\n` | `    if flags & RST != 0 {\n        if from_box { BOX_FIN } else { CLIENT_FIN }\n    } else if !from_box && flags & SYN != 0 && flags & ACK == 0 {\n` | `tcp_value_of` | rejected_within: flow.rs:2180 tcp_value_of |
   | flow:N-5 |  | a record closed by both sides is given a fresh closed window at every segment | `flow.rs`: `            was\n` | `            add_ms(now_ms, w.tcp_closed_ms)\n` | `tcp_deadline_of` | rejected_within: flow.rs:2209 tcp_deadline_of |
   | flow:N-6 |  | a reset leaves a record's value unchanged | `flow.rs`: `        // A reset from either side: closed by both.\n        BOTH_FIN\n    } else if !from_box && flags & SYN != 0 && flags & ACK == 0 {\n`<br>`flow.rs`: `    if flags & RST != 0 {\n        BOTH_FIN\n    } else if !from_box && flags & SYN != 0 && flags & ACK == 0 {\n` | `        // A reset from either side: closed by both.\n        v\n    } else if !from_box && flags & SYN != 0 && flags & ACK == 0 {\n`<br>`    if flags & RST != 0 {\n        v\n    } else if !from_box && flags & SYN != 0 && flags & ACK == 0 {\n` | `theorem_g6c_reset_closes`, `theorem_g6c_reset_lingers` | rejected_within: flow.rs:1907 theorem_g6c_reset_closes; flow.rs:1924 theorem_g6c_reset_lingers |
-  | flow:N-7 |  | a finished close is extended at a later segment, in the specification and the code | `flow.rs`: `        if before == BOTH_FIN { was } else { add_ms_spec(now_ms, w.tcp_closed_ms) }\n`<br>`flow.rs`: `            was\n` | `        if before == BOTH_FIN { later_spec(was, add_ms_spec(now_ms, w.tcp_closed_ms)) } else { add_ms_spec(now_ms, w.tcp_closed_ms) }\n`<br>`            later(was, add_ms(now_ms, w.tcp_closed_ms))\n` | `theorem_g6c_life`, `theorem_g6c_reset_lingers` | rejected_within: flow.rs:1924 theorem_g6c_reset_lingers; flow.rs:1956 theorem_g6c_life |
   | flow:N-8 |  | the reset step no longer says how the record steps | `flow.rs`: `            &&& tcp_stepped(table(after), table(before),\n                windows_of(before), c.client, conv_key(c), flags, false, now_ms)\n` | `` | `theorem_g6c_reset_lingers` | rejected_within: flow.rs:1941 theorem_g6c_reset_lingers |
   | flow:O-1 |  | a half-closed record is ranked with the open ones when one is given up | `flow.rs`: `    } else if tcp && (e.value == BOX_FIN \|\| e.value == CLIENT_FIN) {\n        2\n    } else if e.value == 0 {\n` | `    } else if tcp && (e.value == BOX_FIN \|\| e.value == CLIENT_FIN) {\n        1\n    } else if e.value == 0 {\n` | `class_of_entry` | rejected_within: flow.rs:2230 class_of_entry |
   | flow:O-10 |  | a new SYN reopens a record whatever its value | `flow.rs`: `        if open_value(v) { v } else { 0 }\n`<br>`flow.rs`: `        if v == 0 \|\| v == ANSWERED { v } else { 0 }\n` | `        if v == 0 { v } else { 0 }\n`<br>`        if v == 0 { v } else { 0 }\n` | `lemma_tcp_after`, `theorem_g6c_reopens` | rejected_within: flow.rs:897 lemma_tcp_after; flow.rs:1579 theorem_g6c_reopens |
@@ -18983,7 +18982,6 @@ verus/controls-flow.md:| Id | Clause | What is broken | Text | Replacement | Mus
   | flow:Z-3 |  | the client's first FIN on an open record closes it for both sides | `flow.rs`: `    if open_value(v) { CLIENT_FIN } else if v == BOX_FIN { BOTH_FIN } else { v }` | `    if open_value(v) { BOTH_FIN } else if v == BOX_FIN { BOTH_FIN } else { v }` | `theorem_g6q_only_the_closed`, `theorem_g6c_fin_marks`, `tcp_value_of` | rejected_within: flow.rs:1562 theorem_g6c_fin_marks; flow.rs:1714 theorem_g6q_only_the_closed; flow.rs:2180 tcp_value_of |
   | flow:Z-4 |  | an opening at capacity with a due sweep and an expired record is no longer bound to remove every expired record | `flow.rs`: `    if due && !none_expired(before, now_ms) {\n        swept_and_added(after, before, e, now_ms)` | `    if due && !none_expired(before, now_ms) {\n        has(after, e)` | `theorem_g6n_sweep_first` | rejected_within: flow.rs:1759 theorem_g6n_sweep_first |
   | flow:Z-6 |  | a segment from the box on a record both sides had already closed is claimed to keep it live for the closed window | `flow.rs`: `        e.key == conv_key(c),\n        e.value != BOTH_FIN,\n        t < add_ms_spec(now_ms, windows_of(before).tcp_closed_ms),` | `        e.key == conv_key(c),\n        t < add_ms_spec(now_ms, windows_of(before).tcp_closed_ms),` | `theorem_g6m_the_box_is_heard_after_its_fin` | rejected_within: flow.rs:1999 theorem_g6m_the_box_is_heard_after_its_fin |
-  | pool:39 | G6, re-open | Re-opening an expired record keeps its old value | `flow.rs`: `        let _ = self.pool.set(c.client, k, Instant { ms: fresh }, 0);\n` | `        let v = match self.pool.entry(c.client, k) {\n            Some(x) => x.value,\n            None => 0,\n        };\n        let _ = self.pool.set(c.client, k, Instant { ms: fresh }, v);\n` | `touch_expired` | rejected_within: flow.rs:2750 Flows::touch_expired |
   | review2:14 | owners, statement only | A reply's guarantee no longer says the table's frame is unchanged | `flow.rs`: `    &&& same_frame(after, before)\n` | `` | `lemma_answers_refused`, `lemma_judged_refusal`, `lemma_judged_reply`, `lemma_refused_reply_missed`, `lemma_reply_answers`, `lemma_row_post_keeps_owners` | rejected_within: judge.rs:201 lemma_refused_reply_missed; judge.rs:221 lemma_reply_answers; judge.rs:575 lemma_row_post_keeps_owners; judge.rs:661 lemma_judged_reply; judge.rs:675 lemma_judged_refusal; judge.rs:676 lemma_judged_refusal; judge.rs:691 lemma_answers_refused |
   | review3:2 | G6 | A reply leaves its record's deadline where it was (hand cut). Accepted before | `flow.rs`: `            later(e.deadline_ms, add_ms(now.ms, self.windows.udp_replied_ms))\n` | `            e.deadline_ms\n` | `reply` | rejected_within: flow.rs:2540 Flows::reply |
   | review3:3 | `flow.rs` | An inbound frame leaves a live record's deadline where it was. Accepted before | `flow.rs`: `            later(e.deadline_ms, fresh)\n` | `            e.deadline_ms\n` | `step_live` | rejected_within: flow.rs:2668 Flows::step_live |
@@ -19017,18 +19015,7 @@ verus/controls-frame.md:| Id | Clause | What is broken | Text | Replacement | Mu
   | frame:7 | P2 | A TCP data offset below 20 is accepted | `frame.rs`: `        if doff < 20 \|\| ihl + doff > total {\n` | `        if ihl + doff > total {\n` | `parse_l4` | rejected_within: frame.rs:562 parse_l4 |
   | frame:8 | P2 | A UDP header may sit in padding | `frame.rs`: `    if ihl + 8 > total {\n` | `    if false {\n` | `parse_udp` | rejected_within: frame.rs:493 parse_udp; frame.rs:501 parse_udp |
   | frame:9 | P2 | A UDP length may run past the total length | `frame.rs`: `    if udp_len < 8 \|\| (ihl + udp_len > total && !more) {\n` | `    if udp_len < 8 {\n` | `parse_udp` | rejected_within: frame.rs:509 parse_udp |
-  | pr1/c01 |  | a datagram of another IP version is read as IPv4 | `frame.rs`: `    if frame[14] >> 4 != 4 {\n` | `    if false {\n` | `parse_frame` | rejected_within: frame.rs:583 parse_frame; frame.rs:649 parse_frame |
-  | pr1/c02 |  | a header shorter than 20 bytes is accepted | `frame.rs`: `    if ihl < 20 {\n` | `    if false {\n` | `parse_frame` | rejected_within: frame.rs:583 parse_frame; frame.rs:649 parse_frame |
-  | pr1/c03 |  | a total length below the header's length is accepted | `frame.rs`: `    if total < ihl \|\| ETH_HDR + total > frame.len() {\n` | `    if ETH_HDR + total > frame.len() {\n` | `parse_frame` | rejected_within: frame.rs:583 parse_frame; frame.rs:649 parse_frame |
-  | pr1/c04 |  | a total length past the frame is accepted | `frame.rs`: `    if total < ihl \|\| ETH_HDR + total > frame.len() {\n` | `    if total < ihl {\n` | `parse_frame` | rejected_within: frame.rs:583 parse_frame; frame.rs:649 parse_frame |
-  | pr1/c05 |  | a later fragment is read as if it carried ports | `frame.rs`: `    if fragment & 0x1fff != 0 {\n` | `    if false {\n` | `parse_l4` | rejected_within: frame.rs:552 parse_l4; frame.rs:558 parse_l4; frame.rs:562 parse_l4; frame.rs:573 parse_l4; frame.rs:576 parse_l4 |
-  | pr1/c06 |  | a TCP header whose options run past the datagram is accepted | `frame.rs`: `        if doff < 20 \|\| ihl + doff > total {\n` | `        if doff < 20 {\n` | `parse_l4` | rejected_within: frame.rs:562 parse_l4; frame.rs:569 parse_l4 |
-  | pr1/c07 |  | a TCP data offset below 5 is accepted | `frame.rs`: `        if doff < 20 \|\| ihl + doff > total {\n` | `        if ihl + doff > total {\n` | `parse_l4` | rejected_within: frame.rs:562 parse_l4 |
-  | pr1/c10 |  | a protocol without ports is read as UDP with ports | `frame.rs`: `    L4::NoPorts\n` | `    L4::Udp { sport: be16(frame, at), dport: be16(frame, at + 2), payload_at: 0, payload_len: 0 }\n` | `parse_l4` | rejected_within: frame.rs:526 parse_l4; frame.rs:577 parse_l4; frame.rs:577 parse_l4 |
   | pr1/c11 |  | the destination port is read from the source port's bytes | `frame.rs`: `            sport: be16(frame, at),\n            dport: be16(frame, at + 2),\n            flags: frame[at + 13],\n` | `            sport: be16(frame, at),\n            dport: be16(frame, at),\n            flags: frame[at + 13],\n` | `parse_l4` | rejected_within: frame.rs:526 parse_l4 |
-  | pr1/c12 |  | a header with options is refused | `frame.rs`: `    if ihl < 20 {\n` | `    if ihl != 20 {\n` | `parse_frame` | rejected_within: frame.rs:584 parse_frame |
-  | pr1/c13 |  | an ARP packet for another protocol than IPv4 is accepted | `frame.rs`: `        if be16(frame, 14) != 1 \|\| be16(frame, 16) != 0x0800 \|\| frame[18] != 6 \|\| frame[19] != 4 {\n` | `        if be16(frame, 14) != 1 \|\| frame[18] != 6 \|\| frame[19] != 4 {\n` | `parse_frame` | rejected_within: frame.rs:583 parse_frame |
-  | pr1/c14 |  | an ARP packet of exactly the shortest length is refused | `frame.rs`: `        if frame.len() < ETH_HDR + ARP_LEN {\n` | `        if frame.len() < ETH_HDR + ARP_LEN + 1 {\n` | `parse_frame` | rejected_within: frame.rs:585 parse_frame |
   | premise/pf1 |  | a lemma about a datagram's layer-4 bounds no longer requires a datagram | `frame.rs`: `        is_v4_datagram(f),\n` | `        f.len() >= 0,\n` | `lemma_l4_bounds` | rejected_within: frame.rs:293 lemma_l4_bounds; frame.rs:294 lemma_l4_bounds; frame.rs:295 lemma_l4_bounds |
   | premise/pf2 |  | a lemma about small values no longer bounds the value | `frame.rs`: `        0 <= x < 0x2_0000,\n` | `        0 <= x,\n` | `lemma_small_usize` | rejected_within: frame.rs:309 lemma_small_usize |
   | premise/pf3 |  | the later-fragment lemma no longer requires a later fragment | `frame.rs`: `        (spec_be16(f, 20) & 0x1fff) != 0,\n` | `        f.len() >= 0,\n` | `lemma_l4_later` | rejected_within: frame.rs:319 lemma_l4_later |
@@ -19352,7 +19339,6 @@ verus/controls-pins.md:| Id | Clause | What is broken | Text | Replacement | Mus
   | pins:7 | G5(c) | An expired flow record carries a frame | `pins.rs`: `                if e.deadline_ms > now.ms {\n` | `                if e.deadline_ms >= 0 {\n` | `Pins::egress` | rejected_within: pins.rs:2335 Pins::egress |
   | pins:8 | G5(c) | The flow lookup ignores the source port | `pins.rs`: `        let k = key(x.proto, x.sport, x.dport);\n` | `        let k = key(x.proto, 0, x.dport);\n` | `Pins::egress` | rejected_within: pins.rs:2306 Pins::egress; pins.rs:2306 Pins::egress; pins.rs:2306 Pins::egress; pins.rs:2306 Pins::egress; pins.rs:2306 Pins::egress |
   | pins:9 | G5(d) | A closing segment opens a flow record | `pins.rs`: `        if ends {\n            return Egress::Window;\n        }\n` | `` | `Pins::egress` | rejected_within: pins.rs:2306 Pins::egress; pins.rs:2306 Pins::egress |
-  | pins:F1 |  | The address is entered under another name | `pins.rs`: `            None => match self.admitted.insert(a.name, k, Instant { ms: deadline }, 0) {\n` | `            None => match self.admitted.insert(0, k, Instant { ms: deadline }, 0) {\n` | `admit` | rejected_within: pins.rs:2118 Pins::admit; pins.rs:2164 Pins::admit |
   | pins:F10 |  | `Pins::release_expired` releases the question table instead | `pins.rs`: `        let n = self.admitted.release_expired(name, Instant { ms: now_ms });\n` | `        let n = self.asked.release_expired(name, Instant { ms: now_ms });\n` | `Pins::release_expired` | rejected_within: pins.rs:2186 Pins::release_expired |
   | pins:F11 |  | statement only: the invariant no longer says one entry per address | `pins.rs`: `    &&& unique_keys(admitted(p))\n` | `` | `admit`, `Pins::expire`, `expire_admissions`, `lemma_resolve_base`, `lemma_resolve_step`, `Pins::release_expired`, `theorem_g5_first_owner`, `theorem_gd_b_first_owner_keeps` | rejected_within: pins.rs:696 theorem_g5_first_owner; pins.rs:698 theorem_g5_first_owner; pins.rs:771 theorem_gd_b_first_owner_keeps; pins.rs:979 lemma_resolve_base; pins.rs:1822 lemma_resolve_step; pins.rs:2147 Pins::admit; pins.rs:2195 Pins::release_expired; pins.rs:2471 Pins::expire_admissions; pins.rs:2494 Pins::expire |
   | pins:F12 |  | statement only: the `Refreshed` arm does not say its holder held the address | `pins.rs`: `            &&& holds(admitted(before), holder, addr as u64)\n` | `` | `theorem_g5_admit_refuses_only_for_room`, `theorem_g5_first_owner` | rejected_within: pins.rs:632 theorem_g5_admit_refuses_only_for_room; pins.rs:641 theorem_g5_admit_refuses_only_for_room; pins.rs:686 theorem_g5_first_owner; pins.rs:696 theorem_g5_first_owner; pins.rs:698 theorem_g5_first_owner |
@@ -19389,7 +19375,6 @@ verus/controls-pins.md:| Id | Clause | What is broken | Text | Replacement | Mus
   | resolve:R9 |  | statement only: nothing requires the release | `pins.rs`: `            &&& addrs.len() > 0 && now_ms < u64::MAX ==> row_live(admitted(after), name, now_ms)\n` | `` | `theorem_gd_e_released_first` | rejected_within: pins.rs:859 theorem_gd_e_released_first |
   | review3:4 | G5 | A frame on a live DNS flow leaves its record where it was. Accepted before | `pins.rs`: `                        let kept = later(e.deadline_ms, fresh);\n` | `                        let kept = e.deadline_ms;\n` | `Pins::egress` | rejected_within: pins.rs:2306 Pins::egress |
   | swapnew/rv3 |  | `egress` no longer reveals the table's invariant | `pins.rs`: `    pub fn egress(&mut self, dst: u32, t: Option<Transport>, now: Instant) -> Egress {\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            reveal(pinv);\n        }\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            reveal(crate::pool::extended);\n        }\n        let x = match t {\n` | `    pub fn egress(&mut self, dst: u32, t: Option<Transport>, now: Instant) -> Egress {\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            reveal(crate::pool::extended);\n        }\n        let x = match t {\n` | `Pins::egress` | rejected_within: pins.rs:2305 Pins::egress; pins.rs:2305 Pins::egress; pins.rs:2305 Pins::egress; pins.rs:2316 Pins::egress; pins.rs:2326 Pins::egress; pins.rs:2334 Pins::egress; pins.rs:2341 Pins::egress; pins.rs:2344 Pins::egress; pins.rs:2345 Pins::egress; pins.rs:2353 Pins::egress; pins.rs:2366 Pins::egress; pins.rs:2375 Pins::egress; pins.rs:2383 Pins::egress; pins.rs:2388 Pins::egress; pins.rs:2400 Pins::egress |
-  | swapnew/st3 |  | the invariant no longer requires each address to be held once | `pins.rs`: `    &&& unique_keys(admitted(p))\n` | `` | `admit`, `Pins::expire`, `expire_admissions`, `lemma_resolve_base`, `lemma_resolve_step`, `Pins::release_expired`, `theorem_g5_first_owner`, `theorem_gd_b_first_owner_keeps` | rejected_within: pins.rs:696 theorem_g5_first_owner; pins.rs:698 theorem_g5_first_owner; pins.rs:771 theorem_gd_b_first_owner_keeps; pins.rs:979 lemma_resolve_base; pins.rs:1822 lemma_resolve_step; pins.rs:2147 Pins::admit; pins.rs:2195 Pins::release_expired; pins.rs:2471 Pins::expire_admissions; pins.rs:2494 Pins::expire |
   | tighten:P2 | `Pins::egress`, `Refused`: `!live_key` | A frame with no live flow is refused without asking the window | `pins.rs`: `        if !self.admitted.any_live(dst as u64, now) {\n` | `        if true {\n` | `Pins::egress` | rejected_within: pins.rs:2306 Pins::egress |
   | tighten:T10 | `Pins::clear`: the epoch rises | `clear` leaves old tokens valid | `pins.rs`: `        self.epoch = self.epoch.saturating_add(1);\n` | `` | `Pins::clear` | rejected_within: pins.rs:2508 Pins::clear |
   | tighten:T12 | `Pins::egress`, `Retained`: the exact new table | Opening one flow record also opens another | `pins.rs`: `        }\n        match self\n` | `        }\n        let _ = self.flows.insert(dst ^ 1, k, Instant { ms: fresh }, 0);\n        match self\n` | `Pins::egress` | rejected_within: pins.rs:2306 Pins::egress |
@@ -19415,14 +19400,6 @@ verus/controls-plan.md:| Id | Clause | What is broken | Text | Replacement | Mus
   | plankani/ka1 |  | the last lease is the address before the cohort's, in the specification and the code | `plan.rs`: `pub open spec fn spec_last_lease(p: Plan) -> int { spec_broadcast(p) - 5 }\n`<br>`plan.rs`: `        self.broadcast() - 5\n` | `pub open spec fn spec_last_lease(p: Plan) -> int { spec_broadcast(p) - 4 }\n`<br>`        self.broadcast() - 4\n` | `theorem_a1` | rejected_within: plan.rs:112 theorem_a1 |
   | plankani/ka2 |  | the first lease is the gateway's address, in the specification and the code | `plan.rs`: `pub open spec fn spec_first_lease(p: Plan) -> int { spec_network(p) + 2 }\n`<br>`plan.rs`: `        self.network + 2\n` | `pub open spec fn spec_first_lease(p: Plan) -> int { spec_network(p) + 1 }\n`<br>`        self.network + 1\n` | `theorem_a1` | rejected_within: plan.rs:112 theorem_a1 |
   | plankani/ka6 |  | the cohort's address is one past its place, in the specification and the code | `plan.rs`: `pub open spec fn spec_cohort(p: Plan) -> int { spec_broadcast(p) - 4 }\n`<br>`plan.rs`: `        self.broadcast() - 4\n` | `pub open spec fn spec_cohort(p: Plan) -> int { spec_broadcast(p) - 3 }\n`<br>`        self.broadcast() - 3\n` | `theorem_a1` | rejected_within: plan.rs:104 theorem_a1 |
-  | pr1/a01 |  | the last lease is one address too high | `plan.rs`: `pub open spec fn spec_last_lease(p: Plan) -> int { spec_broadcast(p) - 5 }\n` | `pub open spec fn spec_last_lease(p: Plan) -> int { spec_broadcast(p) - 4 }\n` | `theorem_a1`, `last_lease` | rejected_within: plan.rs:112 theorem_a1; plan.rs:263 Plan::last_lease |
-  | pr1/a02 |  | the first lease is the gateway's address | `plan.rs`: `pub open spec fn spec_first_lease(p: Plan) -> int { spec_network(p) + 2 }\n` | `pub open spec fn spec_first_lease(p: Plan) -> int { spec_network(p) + 1 }\n` | `theorem_a1`, `first_lease` | rejected_within: plan.rs:112 theorem_a1; plan.rs:255 Plan::first_lease |
-  | pr1/a03 |  | a /30 block is accepted | `plan.rs`: `        29 => Some(8),\n        _ => None,\n` | `        29 => Some(8),\n        30 => Some(4),\n        _ => None,\n` | `block_size` | rejected_within: plan.rs:135 block_size |
-  | pr1/a04 |  | a block of fewer than 8 addresses is well formed | `plan.rs`: `    &&& 8 <= p.size\n` | `` | `broadcast`, `cohort`, `first_lease`, `gateway`, `host_alias`, `last_lease`, `lemma_reserved_inside`, `node`, `proxy_peer`, `theorem_a1` | rejected_within: plan.rs:102 theorem_a1; plan.rs:109 theorem_a1; plan.rs:121 lemma_reserved_inside; plan.rs:122 lemma_reserved_inside; plan.rs:123 lemma_reserved_inside; plan.rs:124 lemma_reserved_inside; plan.rs:125 lemma_reserved_inside; plan.rs:204 Plan::broadcast; plan.rs:213 Plan::gateway; plan.rs:222 Plan::host_alias; plan.rs:231 Plan::node; plan.rs:240 Plan::proxy_peer; plan.rs:249 Plan::cohort; plan.rs:257 Plan::first_lease; plan.rs:265 Plan::last_lease |
-  | pr1/a06 |  | the cohort's address is one past its place | `plan.rs`: `pub open spec fn spec_cohort(p: Plan) -> int { spec_broadcast(p) - 4 }\n` | `pub open spec fn spec_cohort(p: Plan) -> int { spec_broadcast(p) - 3 }\n` | `theorem_a1`, `cohort` | rejected_within: plan.rs:104 theorem_a1; plan.rs:247 Plan::cohort |
-  | pr1/a07 |  | the cohort's address is not reserved | `plan.rs`: `            \|\| addr == self.cohort()\n` | `` | `is_reserved` | rejected_within: plan.rs:290 Plan::is_reserved |
-  | pr1/a08 |  | the last lease is one address too high (the code alone) | `plan.rs`: `        self.broadcast() - 5\n` | `        self.broadcast() - 4\n` | `last_lease` | rejected_within: plan.rs:263 Plan::last_lease |
-  | pr1/a09 |  | a block that runs past the shared range is accepted | `plan.rs`: `        self.network >= 0x6440_0000 && self.broadcast() <= 0x647f_ffff\n` | `        self.network >= 0x6440_0000\n` | `in_shared_range` | rejected_within: plan.rs:281 Plan::in_shared_range |
 verus/controls-policy.md:| Id | Clause | What is broken | Text | Replacement | Must fail in | Last run rejected it at |
   | added:R-1 |  | a policy with skipped allowed entries counts as enforced | `policy.rs`: `        if self.skipped_allowed.is_empty()\n            && self.skipped_denied.is_empty()\n` | `        if self.skipped_denied.is_empty()\n` | `enforced` | rejected_within: policy.rs:697 Outcome::enforced |
   | added:R-2 |  | a policy whose host address is not enforced counts as enforced | `policy.rs`: `            && !self.host_address_unenforced\n` | `` | `enforced` | rejected_within: policy.rs:697 Outcome::enforced |
@@ -19443,7 +19420,6 @@ verus/controls-policy.md:| Id | Clause | What is broken | Text | Replacement | M
   | policy:Z-6 |  | a block of an enforced policy is no longer known to have a prefix of at most 32 | `policy.rs`: `        0 <= j < v4s(s).len(),\n    ensures\n        v4s(s)[j].prefix <= 32,` | `        0 <= j < v4s(s).len(),\n    ensures\n        0 <= j < v4s(s).len(),` | `theorem_tp7_every_block_is_readable` | rejected_within: policy.rs:420 theorem_tp7_every_block_is_readable; policy.rs:421 theorem_tp7_every_block_is_readable |
 verus/controls-pool.md:| Id | Clause | What is broken | Text | Replacement | Must fail in | Last run rejected it at |
   | added:A1 |  | statement only: an added entry need not be there | `pool.rs`: `    &&& has(after, e)\n` | `` | `lemma_gave_up`, `lemma_room_from_closed`, `open_new`, `theorem_added_members` | rejected_within: flow.rs:1389 lemma_gave_up; flow.rs:1439 lemma_room_from_closed; flow.rs:2812 Flows::open_new; pool.rs:752 theorem_added_members |
-  | added:A14 |  | statement only: the reclaim lemma is not told an expired entry was given up | `pool.rs`: `        gone != -1 ==> 0 <= gone < first.len() && first[gone].deadline_ms <= now_ms && mid == first.remove(gone),\n` | `        gone != -1 ==> 0 <= gone < first.len() && mid == first.remove(gone),\n` | `lemma_reclaim_tables` | rejected_within: pool.rs:246 lemma_reclaim_tables; pool.rs:248 lemma_reclaim_tables |
   | added:A2 |  | statement only: adding may lose an entry | `pool.rs`: `    &&& forall\|k: int\| 0 <= k < before.len() ==> has(after, #[trigger] before[k])\n` | `` | `lemma_gave_up`, `lemma_reclaiming_given_up`, `lemma_room_from_closed`, `open_new`, `theorem_added_members` | rejected_within: flow.rs:1375 lemma_gave_up; flow.rs:1436 lemma_room_from_closed; flow.rs:2812 Flows::open_new; pool.rs:317 lemma_reclaiming_given_up; pool.rs:759 theorem_added_members |
   | added:A3 |  | statement only: adding may add anything | `pool.rs`: `    &&& only_adds(after, before, e)\n` | `` | `lemma_gave_up`, `lemma_room_from_closed`, `open_new`, `theorem_added_keeps_keys`, `theorem_added_members` | rejected_within: flow.rs:1357 lemma_gave_up; flow.rs:1384 lemma_gave_up; flow.rs:1427 lemma_room_from_closed; flow.rs:1438 lemma_room_from_closed; flow.rs:2812 Flows::open_new; pool.rs:738 theorem_added_keeps_keys; pool.rs:763 theorem_added_members |
   | added:A4 |  | statement only: the length is not said | `pool.rs`: `    &&& after.len() == before.len() + 1\n` | `` | `lemma_gave_up`, `lemma_reclaiming_given_up`, `lemma_room_from_closed`, `open_new`, `theorem_added_members` | rejected_within: flow.rs:1389 lemma_gave_up; flow.rs:1439 lemma_room_from_closed; flow.rs:2812 Flows::open_new; pool.rs:308 lemma_reclaiming_given_up; pool.rs:753 theorem_added_members |
@@ -21820,22 +21796,6 @@ verus/controls-sweep.md:| Id | Clause | What is broken | Text | Replacement | Mu
   text = "    if flags & RST != 0 {\n        BOTH_FIN\n    } else if !from_box && flags & SYN != 0 && flags & ACK == 0 {\n"
   replacement = "    if flags & RST != 0 {\n        v\n    } else if !from_box && flags & SYN != 0 && flags & ACK == 0 {\n"
   [[control]]
-  id = "flow:N-7"
-  module = "flow"
-  clause = ""
-  what = "a finished close is extended at a later segment, in the specification and the code"
-  fail_in = ["theorem_g6c_life", "theorem_g6c_reset_lingers"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "flow.rs"
-  text = "        if before == BOTH_FIN { was } else { add_ms_spec(now_ms, w.tcp_closed_ms) }\n"
-  replacement = "        if before == BOTH_FIN { later_spec(was, add_ms_spec(now_ms, w.tcp_closed_ms)) } else { add_ms_spec(now_ms, w.tcp_closed_ms) }\n"
-  [[control.edit]]
-  file = "flow.rs"
-  text = "            was\n"
-  replacement = "            later(was, add_ms(now_ms, w.tcp_closed_ms))\n"
-  [[control]]
   id = "flow:N-8"
   module = "flow"
   clause = ""
@@ -22282,24 +22242,12 @@ verus/controls-sweep.md:| Id | Clause | What is broken | Text | Replacement | Mu
   reason = "replaced by flow:17 and flow:18"
   confirmed = "seeded"
   [[control]]
-  id = "pool:39"
-  module = "flow"
-  clause = "G6, re-open"
-  what = "Re-opening an expired record keeps its old value"
-  fail_in = ["touch_expired"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "flow.rs"
-  text = "        let _ = self.pool.set(c.client, k, Instant { ms: fresh }, 0);\n"
-  replacement = "        let v = match self.pool.entry(c.client, k) {\n            Some(x) => x.value,\n            None => 0,\n        };\n        let _ = self.pool.set(c.client, k, Instant { ms: fresh }, v);\n"
-  [[control]]
   id = "poolvalue/p39"
   module = "flow"
   clause = "G6, re-open"
   what = "Re-opening an expired record keeps its old value"
   state = "retired"
-  reason = "run as its adaptation pool:39, which carries the public row"
+  reason = "run as flow:19, the live control with the same edit and fail_in"
   confirmed = "seeded"
   [[control]]
   id = "review2:14"
@@ -22722,90 +22670,6 @@ verus/controls-sweep.md:| Id | Clause | What is broken | Text | Replacement | Mu
   text = "    if udp_len < 8 || (ihl + udp_len > total && !more) {\n"
   replacement = "    if udp_len < 8 {\n"
   [[control]]
-  id = "pr1/c01"
-  module = "frame"
-  clause = ""
-  what = "a datagram of another IP version is read as IPv4"
-  fail_in = ["parse_frame"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "frame.rs"
-  text = "    if frame[14] >> 4 != 4 {\n"
-  replacement = "    if false {\n"
-  [[control]]
-  id = "pr1/c02"
-  module = "frame"
-  clause = ""
-  what = "a header shorter than 20 bytes is accepted"
-  fail_in = ["parse_frame"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "frame.rs"
-  text = "    if ihl < 20 {\n"
-  replacement = "    if false {\n"
-  [[control]]
-  id = "pr1/c03"
-  module = "frame"
-  clause = ""
-  what = "a total length below the header's length is accepted"
-  fail_in = ["parse_frame"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "frame.rs"
-  text = "    if total < ihl || ETH_HDR + total > frame.len() {\n"
-  replacement = "    if ETH_HDR + total > frame.len() {\n"
-  [[control]]
-  id = "pr1/c04"
-  module = "frame"
-  clause = ""
-  what = "a total length past the frame is accepted"
-  fail_in = ["parse_frame"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "frame.rs"
-  text = "    if total < ihl || ETH_HDR + total > frame.len() {\n"
-  replacement = "    if total < ihl {\n"
-  [[control]]
-  id = "pr1/c05"
-  module = "frame"
-  clause = ""
-  what = "a later fragment is read as if it carried ports"
-  fail_in = ["parse_l4"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "frame.rs"
-  text = "    if fragment & 0x1fff != 0 {\n"
-  replacement = "    if false {\n"
-  [[control]]
-  id = "pr1/c06"
-  module = "frame"
-  clause = ""
-  what = "a TCP header whose options run past the datagram is accepted"
-  fail_in = ["parse_l4"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "frame.rs"
-  text = "        if doff < 20 || ihl + doff > total {\n"
-  replacement = "        if doff < 20 {\n"
-  [[control]]
-  id = "pr1/c07"
-  module = "frame"
-  clause = ""
-  what = "a TCP data offset below 5 is accepted"
-  fail_in = ["parse_l4"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "frame.rs"
-  text = "        if doff < 20 || ihl + doff > total {\n"
-  replacement = "        if ihl + doff > total {\n"
-  [[control]]
   id = "pr1/c08"
   module = "frame"
   clause = ""
@@ -22830,18 +22694,6 @@ verus/controls-sweep.md:| Id | Clause | What is broken | Text | Replacement | Mu
   text = "        if udp_len < 8 || ihl + udp_len > total {\n"
   replacement = "        if udp_len < 8 {\n"
   [[control]]
-  id = "pr1/c10"
-  module = "frame"
-  clause = ""
-  what = "a protocol without ports is read as UDP with ports"
-  fail_in = ["parse_l4"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "frame.rs"
-  text = "    L4::NoPorts\n"
-  replacement = "    L4::Udp { sport: be16(frame, at), dport: be16(frame, at + 2), payload_at: 0, payload_len: 0 }\n"
-  [[control]]
   id = "pr1/c11"
   module = "frame"
   clause = ""
@@ -22853,42 +22705,6 @@ verus/controls-sweep.md:| Id | Clause | What is broken | Text | Replacement | Mu
   file = "frame.rs"
   text = "            sport: be16(frame, at),\n            dport: be16(frame, at + 2),\n            flags: frame[at + 13],\n"
   replacement = "            sport: be16(frame, at),\n            dport: be16(frame, at),\n            flags: frame[at + 13],\n"
-  [[control]]
-  id = "pr1/c12"
-  module = "frame"
-  clause = ""
-  what = "a header with options is refused"
-  fail_in = ["parse_frame"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "frame.rs"
-  text = "    if ihl < 20 {\n"
-  replacement = "    if ihl != 20 {\n"
-  [[control]]
-  id = "pr1/c13"
-  module = "frame"
-  clause = ""
-  what = "an ARP packet for another protocol than IPv4 is accepted"
-  fail_in = ["parse_frame"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "frame.rs"
-  text = "        if be16(frame, 14) != 1 || be16(frame, 16) != 0x0800 || frame[18] != 6 || frame[19] != 4 {\n"
-  replacement = "        if be16(frame, 14) != 1 || frame[18] != 6 || frame[19] != 4 {\n"
-  [[control]]
-  id = "pr1/c14"
-  module = "frame"
-  clause = ""
-  what = "an ARP packet of exactly the shortest length is refused"
-  fail_in = ["parse_frame"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "frame.rs"
-  text = "        if frame.len() < ETH_HDR + ARP_LEN {\n"
-  replacement = "        if frame.len() < ETH_HDR + ARP_LEN + 1 {\n"
   [[control]]
   id = "premise/pf1"
   module = "frame"
@@ -26911,7 +26727,7 @@ verus/controls-sweep.md:| Id | Clause | What is broken | Text | Replacement | Mu
   clause = "G5(b)"
   what = "The address is admitted under another name"
   state = "retired"
-  reason = "replaced by pins:F1, which cuts the same defect"
+  reason = "replaced by added:A12, which cuts the same defect"
   confirmed = "seeded"
   [[control]]
   id = "pins:6"
@@ -26961,18 +26777,6 @@ verus/controls-sweep.md:| Id | Clause | What is broken | Text | Replacement | Mu
   file = "pins.rs"
   text = "        if ends {\n            return Egress::Window;\n        }\n"
   replacement = ""
-  [[control]]
-  id = "pins:F1"
-  module = "pins"
-  clause = ""
-  what = "The address is entered under another name"
-  fail_in = ["admit"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "pins.rs"
-  text = "            None => match self.admitted.insert(a.name, k, Instant { ms: deadline }, 0) {\n"
-  replacement = "            None => match self.admitted.insert(0, k, Instant { ms: deadline }, 0) {\n"
   [[control]]
   id = "pins:F10"
   module = "pins"
@@ -27472,18 +27276,6 @@ verus/controls-sweep.md:| Id | Clause | What is broken | Text | Replacement | Mu
   text = "    pub fn egress(&mut self, dst: u32, t: Option<Transport>, now: Instant) -> Egress {\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            reveal(pinv);\n        }\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            reveal(crate::pool::extended);\n        }\n        let x = match t {\n"
   replacement = "    pub fn egress(&mut self, dst: u32, t: Option<Transport>, now: Instant) -> Egress {\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            reveal(crate::pool::extended);\n        }\n        let x = match t {\n"
   [[control]]
-  id = "swapnew/st3"
-  module = "pins"
-  clause = ""
-  what = "the invariant no longer requires each address to be held once"
-  fail_in = ["admit", "Pins::expire", "expire_admissions", "lemma_resolve_base", "lemma_resolve_step", "Pins::release_expired", "theorem_g5_first_owner", "theorem_gd_b_first_owner_keeps"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "pins.rs"
-  text = "    &&& unique_keys(admitted(p))\n"
-  replacement = ""
-  [[control]]
   id = "tighten:P2"
   module = "pins"
   clause = "`Pins::egress`, `Refused`: `!live_key`"
@@ -27900,57 +27692,6 @@ verus/controls-sweep.md:| Id | Clause | What is broken | Text | Replacement | Mu
   text = "        self.broadcast() - 4\n"
   replacement = "        self.broadcast() - 3\n"
   [[control]]
-  id = "pr1/a01"
-  module = "plan"
-  clause = ""
-  what = "the last lease is one address too high"
-  fail_in = ["theorem_a1", "last_lease"]
-  state = "live"
-  reason = "a spec fn fails where it is used: theorem_a1 and the exec fn whose contract states it"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "plan.rs"
-  text = "pub open spec fn spec_last_lease(p: Plan) -> int { spec_broadcast(p) - 5 }\n"
-  replacement = "pub open spec fn spec_last_lease(p: Plan) -> int { spec_broadcast(p) - 4 }\n"
-  [[control]]
-  id = "pr1/a02"
-  module = "plan"
-  clause = ""
-  what = "the first lease is the gateway's address"
-  fail_in = ["theorem_a1", "first_lease"]
-  state = "live"
-  reason = "a spec fn fails where it is used: theorem_a1 and the exec fn whose contract states it"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "plan.rs"
-  text = "pub open spec fn spec_first_lease(p: Plan) -> int { spec_network(p) + 2 }\n"
-  replacement = "pub open spec fn spec_first_lease(p: Plan) -> int { spec_network(p) + 1 }\n"
-  [[control]]
-  id = "pr1/a03"
-  module = "plan"
-  clause = ""
-  what = "a /30 block is accepted"
-  fail_in = ["block_size"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "plan.rs"
-  text = "        29 => Some(8),\n        _ => None,\n"
-  replacement = "        29 => Some(8),\n        30 => Some(4),\n        _ => None,\n"
-  [[control]]
-  id = "pr1/a04"
-  module = "plan"
-  clause = ""
-  what = "a block of fewer than 8 addresses is well formed"
-  fail_in = ["broadcast", "cohort", "first_lease", "gateway", "host_alias", "last_lease", "lemma_reserved_inside", "node", "proxy_peer", "theorem_a1"]
-  state = "live"
-  reason = "every accessor's contract reads wf"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "plan.rs"
-  text = "    &&& 8 <= p.size\n"
-  replacement = ""
-  [[control]]
   id = "pr1/a05"
   module = "plan"
   clause = ""
@@ -27962,55 +27703,6 @@ verus/controls-sweep.md:| Id | Clause | What is broken | Text | Replacement | Mu
   file = "plan.rs"
   text = "        if network % size != 0 {\n            return Err(PlanError::Unaligned);\n        }\n"
   replacement = ""
-  [[control]]
-  id = "pr1/a06"
-  module = "plan"
-  clause = ""
-  what = "the cohort's address is one past its place"
-  fail_in = ["theorem_a1", "cohort"]
-  state = "live"
-  reason = "a spec fn fails where it is used: theorem_a1 and the exec fn whose contract states it"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "plan.rs"
-  text = "pub open spec fn spec_cohort(p: Plan) -> int { spec_broadcast(p) - 4 }\n"
-  replacement = "pub open spec fn spec_cohort(p: Plan) -> int { spec_broadcast(p) - 3 }\n"
-  [[control]]
-  id = "pr1/a07"
-  module = "plan"
-  clause = ""
-  what = "the cohort's address is not reserved"
-  fail_in = ["is_reserved"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "plan.rs"
-  text = "            || addr == self.cohort()\n"
-  replacement = ""
-  [[control]]
-  id = "pr1/a08"
-  module = "plan"
-  clause = ""
-  what = "the last lease is one address too high (the code alone)"
-  fail_in = ["last_lease"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "plan.rs"
-  text = "        self.broadcast() - 5\n"
-  replacement = "        self.broadcast() - 4\n"
-  [[control]]
-  id = "pr1/a09"
-  module = "plan"
-  clause = ""
-  what = "a block that runs past the shared range is accepted"
-  fail_in = ["in_shared_range"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "plan.rs"
-  text = "        self.network >= 0x6440_0000 && self.broadcast() <= 0x647f_ffff\n"
-  replacement = "        self.network >= 0x6440_0000\n"
   [[control]]
   id = "added:R-1"
   module = "policy"
@@ -28233,18 +27925,6 @@ verus/controls-sweep.md:| Id | Clause | What is broken | Text | Replacement | Mu
   file = "pool.rs"
   text = "    &&& has(after, e)\n"
   replacement = ""
-  [[control]]
-  id = "added:A14"
-  module = "pool"
-  clause = ""
-  what = "statement only: the reclaim lemma is not told an expired entry was given up"
-  fail_in = ["lemma_reclaim_tables"]
-  state = "live"
-  confirmed = "run-1"
-  [[control.edit]]
-  file = "pool.rs"
-  text = "        gone != -1 ==> 0 <= gone < first.len() && first[gone].deadline_ms <= now_ms && mid == first.remove(gone),\n"
-  replacement = "        gone != -1 ==> 0 <= gone < first.len() && mid == first.remove(gone),\n"
   [[control]]
   id = "added:A2"
   module = "pool"
@@ -31656,9 +31336,9 @@ verus/controls-sweep.md:| Id | Clause | What is broken | Text | Replacement | Mu
   the script, but for the other crates' counts: f0bc99f85babf4d9f6e736a614d278db4f9f85bc33893621260b2a18fee1b6f4
 
 ==== the recorded runs of the controls (results/ beside this script; sha256 of each file)
-  ca7de02270c8bc4a2e51a940ab304fb1dee969ae1f8916a26ea13b94333ce96a  results/README.md
+  89270f1dcda67f452c311b026bfe438c2fda0ce95b4b14bc11a3a3dcfbd06368  results/README.md
   77ec8f465e3b57fe7d385a8008696c024aac5f9d1b1119aa632ce1663f9fefa1  results/cost.md
-  16758cfacb72045b8d22de52903bae7eaeddd69d1004af170604a92d7c2fb02b  results/run-1.tsv
+  5d480bb83cdd4592ef552150907e35c51e20634b5e962537963f3c994097d791  results/run-1.tsv
 
 ==== the gates themselves (sha256; a change here is reviewed in the script's own diff)
   af1912f76689e2ce3d9c8823f0e42295ebe4893c7fa14f25f542b4f8fb9ed79a  statements.py

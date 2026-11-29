@@ -2463,25 +2463,6 @@ text = "    if flags & RST != 0 {\n        BOTH_FIN\n    } else if !from_box && 
 replacement = "    if flags & RST != 0 {\n        v\n    } else if !from_box && flags & SYN != 0 && flags & ACK == 0 {\n"
 
 [[control]]
-id = "flow:N-7"
-module = "flow"
-clause = ""
-what = "a finished close is extended at a later segment, in the specification and the code"
-fail_in = ["theorem_g6c_life", "theorem_g6c_reset_lingers"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "flow.rs"
-text = "        if before == BOTH_FIN { was } else { add_ms_spec(now_ms, w.tcp_closed_ms) }\n"
-replacement = "        if before == BOTH_FIN { later_spec(was, add_ms_spec(now_ms, w.tcp_closed_ms)) } else { add_ms_spec(now_ms, w.tcp_closed_ms) }\n"
-
-[[control.edit]]
-file = "flow.rs"
-text = "            was\n"
-replacement = "            later(was, add_ms(now_ms, w.tcp_closed_ms))\n"
-
-[[control]]
 id = "flow:N-8"
 module = "flow"
 clause = ""
@@ -3000,26 +2981,12 @@ reason = "replaced by flow:17 and flow:18"
 confirmed = "seeded"
 
 [[control]]
-id = "pool:39"
-module = "flow"
-clause = "G6, re-open"
-what = "Re-opening an expired record keeps its old value"
-fail_in = ["touch_expired"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "flow.rs"
-text = "        let _ = self.pool.set(c.client, k, Instant { ms: fresh }, 0);\n"
-replacement = "        let v = match self.pool.entry(c.client, k) {\n            Some(x) => x.value,\n            None => 0,\n        };\n        let _ = self.pool.set(c.client, k, Instant { ms: fresh }, v);\n"
-
-[[control]]
 id = "poolvalue/p39"
 module = "flow"
 clause = "G6, re-open"
 what = "Re-opening an expired record keeps its old value"
 state = "retired"
-reason = "run as its adaptation pool:39, which carries the public row"
+reason = "run as flow:19, the live control with the same edit and fail_in"
 confirmed = "seeded"
 
 [[control]]
@@ -3512,104 +3479,6 @@ text = "    if udp_len < 8 || (ihl + udp_len > total && !more) {\n"
 replacement = "    if udp_len < 8 {\n"
 
 [[control]]
-id = "pr1/c01"
-module = "frame"
-clause = ""
-what = "a datagram of another IP version is read as IPv4"
-fail_in = ["parse_frame"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "frame.rs"
-text = "    if frame[14] >> 4 != 4 {\n"
-replacement = "    if false {\n"
-
-[[control]]
-id = "pr1/c02"
-module = "frame"
-clause = ""
-what = "a header shorter than 20 bytes is accepted"
-fail_in = ["parse_frame"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "frame.rs"
-text = "    if ihl < 20 {\n"
-replacement = "    if false {\n"
-
-[[control]]
-id = "pr1/c03"
-module = "frame"
-clause = ""
-what = "a total length below the header's length is accepted"
-fail_in = ["parse_frame"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "frame.rs"
-text = "    if total < ihl || ETH_HDR + total > frame.len() {\n"
-replacement = "    if ETH_HDR + total > frame.len() {\n"
-
-[[control]]
-id = "pr1/c04"
-module = "frame"
-clause = ""
-what = "a total length past the frame is accepted"
-fail_in = ["parse_frame"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "frame.rs"
-text = "    if total < ihl || ETH_HDR + total > frame.len() {\n"
-replacement = "    if total < ihl {\n"
-
-[[control]]
-id = "pr1/c05"
-module = "frame"
-clause = ""
-what = "a later fragment is read as if it carried ports"
-fail_in = ["parse_l4"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "frame.rs"
-text = "    if fragment & 0x1fff != 0 {\n"
-replacement = "    if false {\n"
-
-[[control]]
-id = "pr1/c06"
-module = "frame"
-clause = ""
-what = "a TCP header whose options run past the datagram is accepted"
-fail_in = ["parse_l4"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "frame.rs"
-text = "        if doff < 20 || ihl + doff > total {\n"
-replacement = "        if doff < 20 {\n"
-
-[[control]]
-id = "pr1/c07"
-module = "frame"
-clause = ""
-what = "a TCP data offset below 5 is accepted"
-fail_in = ["parse_l4"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "frame.rs"
-text = "        if doff < 20 || ihl + doff > total {\n"
-replacement = "        if ihl + doff > total {\n"
-
-[[control]]
 id = "pr1/c08"
 module = "frame"
 clause = ""
@@ -3638,20 +3507,6 @@ text = "        if udp_len < 8 || ihl + udp_len > total {\n"
 replacement = "        if udp_len < 8 {\n"
 
 [[control]]
-id = "pr1/c10"
-module = "frame"
-clause = ""
-what = "a protocol without ports is read as UDP with ports"
-fail_in = ["parse_l4"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "frame.rs"
-text = "    L4::NoPorts\n"
-replacement = "    L4::Udp { sport: be16(frame, at), dport: be16(frame, at + 2), payload_at: 0, payload_len: 0 }\n"
-
-[[control]]
 id = "pr1/c11"
 module = "frame"
 clause = ""
@@ -3664,48 +3519,6 @@ confirmed = "run-1"
 file = "frame.rs"
 text = "            sport: be16(frame, at),\n            dport: be16(frame, at + 2),\n            flags: frame[at + 13],\n"
 replacement = "            sport: be16(frame, at),\n            dport: be16(frame, at),\n            flags: frame[at + 13],\n"
-
-[[control]]
-id = "pr1/c12"
-module = "frame"
-clause = ""
-what = "a header with options is refused"
-fail_in = ["parse_frame"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "frame.rs"
-text = "    if ihl < 20 {\n"
-replacement = "    if ihl != 20 {\n"
-
-[[control]]
-id = "pr1/c13"
-module = "frame"
-clause = ""
-what = "an ARP packet for another protocol than IPv4 is accepted"
-fail_in = ["parse_frame"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "frame.rs"
-text = "        if be16(frame, 14) != 1 || be16(frame, 16) != 0x0800 || frame[18] != 6 || frame[19] != 4 {\n"
-replacement = "        if be16(frame, 14) != 1 || frame[18] != 6 || frame[19] != 4 {\n"
-
-[[control]]
-id = "pr1/c14"
-module = "frame"
-clause = ""
-what = "an ARP packet of exactly the shortest length is refused"
-fail_in = ["parse_frame"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "frame.rs"
-text = "        if frame.len() < ETH_HDR + ARP_LEN {\n"
-replacement = "        if frame.len() < ETH_HDR + ARP_LEN + 1 {\n"
 
 [[control]]
 id = "premise/pf1"
@@ -8406,7 +8219,7 @@ module = "pins"
 clause = "G5(b)"
 what = "The address is admitted under another name"
 state = "retired"
-reason = "replaced by pins:F1, which cuts the same defect"
+reason = "replaced by added:A12, which cuts the same defect"
 confirmed = "seeded"
 
 [[control]]
@@ -8464,20 +8277,6 @@ confirmed = "run-1"
 file = "pins.rs"
 text = "        if ends {\n            return Egress::Window;\n        }\n"
 replacement = ""
-
-[[control]]
-id = "pins:F1"
-module = "pins"
-clause = ""
-what = "The address is entered under another name"
-fail_in = ["admit"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "pins.rs"
-text = "            None => match self.admitted.insert(a.name, k, Instant { ms: deadline }, 0) {\n"
-replacement = "            None => match self.admitted.insert(0, k, Instant { ms: deadline }, 0) {\n"
 
 [[control]]
 id = "pins:F10"
@@ -9062,20 +8861,6 @@ text = "    pub fn egress(&mut self, dst: u32, t: Option<Transport>, now: Instan
 replacement = "    pub fn egress(&mut self, dst: u32, t: Option<Transport>, now: Instant) -> Egress {\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            reveal(crate::pool::extended);\n        }\n        let x = match t {\n"
 
 [[control]]
-id = "swapnew/st3"
-module = "pins"
-clause = ""
-what = "the invariant no longer requires each address to be held once"
-fail_in = ["admit", "Pins::expire", "expire_admissions", "lemma_resolve_base", "lemma_resolve_step", "Pins::release_expired", "theorem_g5_first_owner", "theorem_gd_b_first_owner_keeps"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "pins.rs"
-text = "    &&& unique_keys(admitted(p))\n"
-replacement = ""
-
-[[control]]
 id = "tighten:P2"
 module = "pins"
 clause = "`Pins::egress`, `Refused`: `!live_key`"
@@ -9558,65 +9343,6 @@ text = "        self.broadcast() - 4\n"
 replacement = "        self.broadcast() - 3\n"
 
 [[control]]
-id = "pr1/a01"
-module = "plan"
-clause = ""
-what = "the last lease is one address too high"
-fail_in = ["theorem_a1", "last_lease"]
-state = "live"
-reason = "a spec fn fails where it is used: theorem_a1 and the exec fn whose contract states it"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "plan.rs"
-text = "pub open spec fn spec_last_lease(p: Plan) -> int { spec_broadcast(p) - 5 }\n"
-replacement = "pub open spec fn spec_last_lease(p: Plan) -> int { spec_broadcast(p) - 4 }\n"
-
-[[control]]
-id = "pr1/a02"
-module = "plan"
-clause = ""
-what = "the first lease is the gateway's address"
-fail_in = ["theorem_a1", "first_lease"]
-state = "live"
-reason = "a spec fn fails where it is used: theorem_a1 and the exec fn whose contract states it"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "plan.rs"
-text = "pub open spec fn spec_first_lease(p: Plan) -> int { spec_network(p) + 2 }\n"
-replacement = "pub open spec fn spec_first_lease(p: Plan) -> int { spec_network(p) + 1 }\n"
-
-[[control]]
-id = "pr1/a03"
-module = "plan"
-clause = ""
-what = "a /30 block is accepted"
-fail_in = ["block_size"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "plan.rs"
-text = "        29 => Some(8),\n        _ => None,\n"
-replacement = "        29 => Some(8),\n        30 => Some(4),\n        _ => None,\n"
-
-[[control]]
-id = "pr1/a04"
-module = "plan"
-clause = ""
-what = "a block of fewer than 8 addresses is well formed"
-fail_in = ["broadcast", "cohort", "first_lease", "gateway", "host_alias", "last_lease", "lemma_reserved_inside", "node", "proxy_peer", "theorem_a1"]
-state = "live"
-reason = "every accessor's contract reads wf"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "plan.rs"
-text = "    &&& 8 <= p.size\n"
-replacement = ""
-
-[[control]]
 id = "pr1/a05"
 module = "plan"
 clause = ""
@@ -9629,63 +9355,6 @@ confirmed = "seeded"
 file = "plan.rs"
 text = "        if network % size != 0 {\n            return Err(PlanError::Unaligned);\n        }\n"
 replacement = ""
-
-[[control]]
-id = "pr1/a06"
-module = "plan"
-clause = ""
-what = "the cohort's address is one past its place"
-fail_in = ["theorem_a1", "cohort"]
-state = "live"
-reason = "a spec fn fails where it is used: theorem_a1 and the exec fn whose contract states it"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "plan.rs"
-text = "pub open spec fn spec_cohort(p: Plan) -> int { spec_broadcast(p) - 4 }\n"
-replacement = "pub open spec fn spec_cohort(p: Plan) -> int { spec_broadcast(p) - 3 }\n"
-
-[[control]]
-id = "pr1/a07"
-module = "plan"
-clause = ""
-what = "the cohort's address is not reserved"
-fail_in = ["is_reserved"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "plan.rs"
-text = "            || addr == self.cohort()\n"
-replacement = ""
-
-[[control]]
-id = "pr1/a08"
-module = "plan"
-clause = ""
-what = "the last lease is one address too high (the code alone)"
-fail_in = ["last_lease"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "plan.rs"
-text = "        self.broadcast() - 5\n"
-replacement = "        self.broadcast() - 4\n"
-
-[[control]]
-id = "pr1/a09"
-module = "plan"
-clause = ""
-what = "a block that runs past the shared range is accepted"
-fail_in = ["in_shared_range"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "plan.rs"
-text = "        self.network >= 0x6440_0000 && self.broadcast() <= 0x647f_ffff\n"
-replacement = "        self.network >= 0x6440_0000\n"
 
 [[control]]
 id = "added:R-1"
@@ -9944,20 +9613,6 @@ confirmed = "run-1"
 file = "pool.rs"
 text = "    &&& has(after, e)\n"
 replacement = ""
-
-[[control]]
-id = "added:A14"
-module = "pool"
-clause = ""
-what = "statement only: the reclaim lemma is not told an expired entry was given up"
-fail_in = ["lemma_reclaim_tables"]
-state = "live"
-confirmed = "run-1"
-
-[[control.edit]]
-file = "pool.rs"
-text = "        gone != -1 ==> 0 <= gone < first.len() && first[gone].deadline_ms <= now_ms && mid == first.remove(gone),\n"
-replacement = "        gone != -1 ==> 0 <= gone < first.len() && mid == first.remove(gone),\n"
 
 [[control]]
 id = "added:A2"

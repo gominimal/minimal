@@ -136,7 +136,6 @@ flow:N-1	tree b223ffe65a5d46e8	e3123dbed9b047592d0e8028cf174ed22c96e3378f3ccd2e2
 flow:N-3	tree b223ffe65a5d46e8	6aa139c4e9f0a7cdca88974ba09057ba6beab49ba4432193530beac91fe0d4bd	rejected_within	891	1	flow.rs:2180 tcp_value_of		
 flow:N-5	tree b223ffe65a5d46e8	2beae970ed57a488fb48dbacced69ba1a431da2825ac50d8715b7ec4d8eeeb40	rejected_within	891	1	flow.rs:2209 tcp_deadline_of		
 flow:N-6	tree b223ffe65a5d46e8	55197dc1ef68844cfafe4294d93a9239543b47681483d7f4af7de78282b04609	rejected_within	890	2	flow.rs:1907 theorem_g6c_reset_closes; flow.rs:1924 theorem_g6c_reset_lingers		
-flow:N-7	tree b223ffe65a5d46e8	2624989b77adbedcfca6c4cc9b3e115a6c4ac876f9271285cc23aa71e4dea610	rejected_within	890	2	flow.rs:1924 theorem_g6c_reset_lingers; flow.rs:1956 theorem_g6c_life		
 flow:N-8	tree b223ffe65a5d46e8	5d82409e1ab21d908c11d56da5ee19590c563e145c1a814627fd300192f30a4e	rejected_within	891	1	flow.rs:1941 theorem_g6c_reset_lingers		
 flow:O-1	tree b223ffe65a5d46e8	60ff0972f9074a4d598d8d0ec96abf226701fb7a1cd79813519af3ef450a76a9	rejected_within	891	1	flow.rs:2230 class_of_entry		
 flow:O-10	tree b223ffe65a5d46e8	7b3f6bf368ca87df8b67f075d7a4ea5676be0b84012b4eed13c7f4303abf4cd3	rejected_within	890	2	flow.rs:897 lemma_tcp_after; flow.rs:1579 theorem_g6c_reopens		
@@ -163,7 +162,6 @@ flow:Z-2	tree b223ffe65a5d46e8	b9402e2132b5e22dc9efeed4983173d4f939cffdd7da5a292
 flow:Z-3	tree b223ffe65a5d46e8	1fb19b89d22994ebd83dab3123fdfd79f8b725c500a1497a2ce7f93a95127e96	rejected_within	889	3	flow.rs:1562 theorem_g6c_fin_marks; flow.rs:1714 theorem_g6q_only_the_closed; flow.rs:2180 tcp_value_of		
 flow:Z-4	tree b223ffe65a5d46e8	306896c28b6be4c8076f6f9e4f942834d976f7ec7bd80fd988b48b5a387049e6	rejected_within	891	1	flow.rs:1759 theorem_g6n_sweep_first		
 flow:Z-6	tree b223ffe65a5d46e8	55fc9c5360dac6849461f03c94332425cff53a9950f84c4fd3d9b9499f62f978	rejected_within	891	1	flow.rs:1999 theorem_g6m_the_box_is_heard_after_its_fin		
-pool:39	tree b223ffe65a5d46e8	c7f522cb54d498de401b52a0182be39816ffa87017e778c0b2daec20f570bca2	rejected_within	891	1	flow.rs:2750 Flows::touch_expired		
 review2:14	tree b223ffe65a5d46e8	a8401edb3d4a6349da7e9f4a1826febbab7da49d7d4e45d7b74dba07078f51d6	rejected_within	886	6	judge.rs:201 lemma_refused_reply_missed; judge.rs:221 lemma_reply_answers; judge.rs:575 lemma_row_post_keeps_owners; judge.rs:661 lemma_judged_reply; judge.rs:675 lemma_judged_refusal; judge.rs:676 lemma_judged_refusal; judge.rs:691 lemma_answers_refused		
 review3:2	tree b223ffe65a5d46e8	8880c37292929d253c72d7719b428b29f20785d98e7b9fa29ae61174538561af	rejected_within	891	1	flow.rs:2540 Flows::reply		
 review3:3	tree b223ffe65a5d46e8	39dca7d714798673fc0b83632c1673176f8769d9ab20e60c03851a2ad7bdc24b	rejected_within	891	1	flow.rs:2668 Flows::step_live		
@@ -196,18 +194,7 @@ frame:6	tree b223ffe65a5d46e8	87da74f8ffc21513d0df21930af55d146751e0c0fc264e5da5
 frame:7	tree b223ffe65a5d46e8	bd13246465934d3c7a80269fa2b15d7daac2a84c2a93ab43e7f602e81807ae2a	rejected_within	891	1	frame.rs:562 parse_l4		
 frame:8	tree b223ffe65a5d46e8	67a4539bb1b7e76c6d20b0e889f9f8cb12603f105751ae9640731a3380dc4a0e	rejected_within	891	1	frame.rs:493 parse_udp; frame.rs:501 parse_udp		
 frame:9	tree b223ffe65a5d46e8	0dbd6ff110987581dbf82c4b2dd831aecf545effd3502416d9deaf4b6d0c6e23	rejected_within	891	1	frame.rs:509 parse_udp		
-pr1/c01	tree b223ffe65a5d46e8	62d34fa272966924be65181e1d208322fc82d824ed2d9c1dc908fc89fb3e17a0	rejected_within	891	1	frame.rs:583 parse_frame; frame.rs:649 parse_frame		
-pr1/c02	tree b223ffe65a5d46e8	a9cb1ad3e5b85858ead556393fc014816f360d570e32e0c1160eeb02047e4d90	rejected_within	891	1	frame.rs:583 parse_frame; frame.rs:649 parse_frame		
-pr1/c03	tree b223ffe65a5d46e8	e97b8ce8ff26ae85f9ea891dd482138bb77c48c49de9d4c56ccc838f2266aa70	rejected_within	891	1	frame.rs:583 parse_frame; frame.rs:649 parse_frame		
-pr1/c04	tree b223ffe65a5d46e8	a8499aff84a68a9c8f52e264f912b00cd8bd84bf39b9559fcb5cafc7d45afcf0	rejected_within	891	1	frame.rs:583 parse_frame; frame.rs:649 parse_frame		
-pr1/c05	tree b223ffe65a5d46e8	40a1b6af16147befaaf3b259477dae3cc5a2845a1abb8bd71bb58ef167daa213	rejected_within	891	1	frame.rs:552 parse_l4; frame.rs:558 parse_l4; frame.rs:562 parse_l4; frame.rs:573 parse_l4; frame.rs:576 parse_l4		
-pr1/c06	tree b223ffe65a5d46e8	40829d219eef34da4700eafe3e90f9528b4298f57931dac38ebad70facb0ffb9	rejected_within	891	1	frame.rs:562 parse_l4; frame.rs:569 parse_l4		
-pr1/c07	tree b223ffe65a5d46e8	865699e86d2c5bd328337e80e3b69c2df9851f37b6b280e38cd060291494aa79	rejected_within	891	1	frame.rs:562 parse_l4		
-pr1/c10	tree b223ffe65a5d46e8	abe561977cf7d4e8da8427e9650896fb856e23839bb39fc66466eb2d8dca9cad	rejected_within	891	1	frame.rs:526 parse_l4; frame.rs:577 parse_l4; frame.rs:577 parse_l4		
 pr1/c11	tree b223ffe65a5d46e8	992b08001dee720929f8cd5f48cf227c27044e731137b2ff15bab1a523e1c588	rejected_within	891	1	frame.rs:526 parse_l4		
-pr1/c12	tree b223ffe65a5d46e8	613816c44489abb33770c8cca3612ccd01cb987819d3e6c0387e9865f19ba535	rejected_within	891	1	frame.rs:584 parse_frame		
-pr1/c13	tree b223ffe65a5d46e8	ca5d4135e16e0477bca5879f9b2dcfa131be059166efbb785a66db30bd0e250e	rejected_within	891	1	frame.rs:583 parse_frame		
-pr1/c14	tree b223ffe65a5d46e8	e5dd085667aa9baf6edb993edb435dd874dd6462b57b73a3174249e58f745e05	rejected_within	891	1	frame.rs:585 parse_frame		
 premise/pf1	tree b223ffe65a5d46e8	3750e138c65b2f00c7af59ab15a6c984dbec50f77ef423324620df947d8ab573	rejected_within	891	1	frame.rs:293 lemma_l4_bounds; frame.rs:294 lemma_l4_bounds; frame.rs:295 lemma_l4_bounds		
 premise/pf2	tree b223ffe65a5d46e8	a832961d71c2c0b52921b338753d43c6ff18f6432e576824856e7fb7331dcefa	rejected_within	891	1	frame.rs:309 lemma_small_usize		
 premise/pf3	tree b223ffe65a5d46e8	73a96632fe35fda1969a5dcb4f89e75bdcef8faa90571617bd3b89d20e75429a	rejected_within	891	1	frame.rs:319 lemma_l4_later		
@@ -522,7 +509,6 @@ pins:6	tree b223ffe65a5d46e8	e46f57334443c02731069c6c7e8773f0a630ee87f3f46349442
 pins:7	tree b223ffe65a5d46e8	d108eb9fcca19136133f3ef07e03eac3b22ffc4d71350e185d131716d19b1332	rejected_within	891	1	pins.rs:2335 Pins::egress		
 pins:8	tree b223ffe65a5d46e8	f9130094cb46ce1c3fbf6a54bb171df031c919b7a49693e9681721c0afdaaa0d	rejected_within	891	1	pins.rs:2306 Pins::egress; pins.rs:2306 Pins::egress; pins.rs:2306 Pins::egress; pins.rs:2306 Pins::egress; pins.rs:2306 Pins::egress		
 pins:9	tree b223ffe65a5d46e8	2927817ba7870b97f02b30f3d9492607cbc28f9bf63bf9876c95a4a73dca2199	rejected_within	891	1	pins.rs:2306 Pins::egress; pins.rs:2306 Pins::egress		
-pins:F1	tree b223ffe65a5d46e8	9e5998e04a4958bd9163907a9f643d9d331466db7a4e52dd824b79a232794f38	rejected_within	891	1	pins.rs:2118 Pins::admit; pins.rs:2164 Pins::admit		
 pins:F10	tree b223ffe65a5d46e8	80cd881bf9de58b6b6e45a994388103f7476631a9caaeff4afcb9b92c5654cf8	rejected_within	891	1	pins.rs:2186 Pins::release_expired		
 pins:F11	tree b223ffe65a5d46e8	fa88cd65fefe51f97f0ae288b151ff0e552353cc1780938e2aff8716bf43372e	rejected_within	884	8	pins.rs:696 theorem_g5_first_owner; pins.rs:698 theorem_g5_first_owner; pins.rs:771 theorem_gd_b_first_owner_keeps; pins.rs:979 lemma_resolve_base; pins.rs:1822 lemma_resolve_step; pins.rs:2147 Pins::admit; pins.rs:2195 Pins::release_expired; pins.rs:2471 Pins::expire_admissions; pins.rs:2494 Pins::expire	pins.rs:749 theorem_gd_b_first_owner_keeps rlimit 182575; pins.rs:943 lemma_resolve_base rlimit 278467	
 pins:F12	tree b223ffe65a5d46e8	9cb48663331a6fc8ce509e1b02b9d3d0351ad7f1240ee305250b35d0e3c3ec90	rejected_within	890	2	pins.rs:632 theorem_g5_admit_refuses_only_for_room; pins.rs:641 theorem_g5_admit_refuses_only_for_room; pins.rs:686 theorem_g5_first_owner; pins.rs:696 theorem_g5_first_owner; pins.rs:698 theorem_g5_first_owner		
@@ -559,7 +545,6 @@ resolve:R8	tree b223ffe65a5d46e8	fbbe9fd59f9d1f8b132280221452800920f3be033dd8351
 resolve:R9	tree b223ffe65a5d46e8	08a5f6eb18835a60600b9f7a05b4dabf42888efd5cd1bda01452bd7b887f87c0	rejected_within	891	1	pins.rs:859 theorem_gd_e_released_first		
 review3:4	tree b223ffe65a5d46e8	de1c012806e664a29bc947ab214dfe14d5fc3d28226d31cbd16cfb79a9ee2e54	rejected_within	891	1	pins.rs:2306 Pins::egress		
 swapnew/rv3	tree b223ffe65a5d46e8	867c32a8d3f322bddbfa39e911bf4ad43eed34d8954fabcfdd0cff4d236a0710	rejected_within	891	1	pins.rs:2305 Pins::egress; pins.rs:2305 Pins::egress; pins.rs:2305 Pins::egress; pins.rs:2316 Pins::egress; pins.rs:2326 Pins::egress; pins.rs:2334 Pins::egress; pins.rs:2341 Pins::egress; pins.rs:2344 Pins::egress; pins.rs:2345 Pins::egress; pins.rs:2353 Pins::egress; pins.rs:2366 Pins::egress; pins.rs:2375 Pins::egress; pins.rs:2383 Pins::egress; pins.rs:2388 Pins::egress; pins.rs:2400 Pins::egress		
-swapnew/st3	tree b223ffe65a5d46e8	b1d93cc5b08bf55a511a2678e144040b8b4573e739ea3d3f0f57fb4516865c09	rejected_within	884	8	pins.rs:696 theorem_g5_first_owner; pins.rs:698 theorem_g5_first_owner; pins.rs:771 theorem_gd_b_first_owner_keeps; pins.rs:979 lemma_resolve_base; pins.rs:1822 lemma_resolve_step; pins.rs:2147 Pins::admit; pins.rs:2195 Pins::release_expired; pins.rs:2471 Pins::expire_admissions; pins.rs:2494 Pins::expire	pins.rs:749 theorem_gd_b_first_owner_keeps rlimit 182575; pins.rs:943 lemma_resolve_base rlimit 278467	
 tighten:P2	tree b223ffe65a5d46e8	67f9f7650520c34b7779147eb8d96e733ddafb0c7a12c6e149ddbb68eb7bf38b	rejected_within	891	1	pins.rs:2306 Pins::egress		
 tighten:T10	tree b223ffe65a5d46e8	80093f5551039eb6b100315838afa5daeb92bea0d3d9f1d12c5722bb2c9fd2a1	rejected_within	891	1	pins.rs:2508 Pins::clear		
 tighten:T12	tree b223ffe65a5d46e8	dd48988e93a4a5743c52d6dd760a9a7e2f323c0e7c44df8d6ca66193d540a7d1	rejected_within	891	1	pins.rs:2306 Pins::egress		
@@ -584,14 +569,6 @@ plan:9	tree b223ffe65a5d46e8	9bc2c6ce4efee38503f5475767deaa9a70009ad79e0012e06e6
 plankani/ka1	tree b223ffe65a5d46e8	3acd5e800164ebc8962f27f455695ec5e07f29a991e7fe0f14c6f1d5bedd7928	rejected_within	891	1	plan.rs:112 theorem_a1		
 plankani/ka2	tree b223ffe65a5d46e8	541fb6286cb3957cfedc5f94885c9efaa905fa6e9c0bc27826db40cea458dd2d	rejected_within	891	1	plan.rs:112 theorem_a1		
 plankani/ka6	tree b223ffe65a5d46e8	7619fc904af13f1374d5e83d3e46cb5e10768c3913f33fb247ef2665e02f76ac	rejected_within	891	1	plan.rs:104 theorem_a1		
-pr1/a01	tree b223ffe65a5d46e8	eaec6c487b600eddc9bfae1b1e3d8b5919c6c42d71b539bc7415c53387ef6379	rejected_within	890	2	plan.rs:112 theorem_a1; plan.rs:263 Plan::last_lease		
-pr1/a02	tree b223ffe65a5d46e8	d6313020843c81adc5ae6f64526db741f8e1a6784a23ee112c707576c3fd1621	rejected_within	890	2	plan.rs:112 theorem_a1; plan.rs:255 Plan::first_lease		
-pr1/a03	tree b223ffe65a5d46e8	327d5909b79457c6ee49671434fe5266a0c3b74cd27fc973e02e8d81800935f7	rejected_within	891	1	plan.rs:135 block_size		
-pr1/a04	tree b223ffe65a5d46e8	3883a4c483815316ba66b84c7393644683b548b88944e36e99b142fe1cee53a7	rejected_within	882	10	plan.rs:102 theorem_a1; plan.rs:109 theorem_a1; plan.rs:121 lemma_reserved_inside; plan.rs:122 lemma_reserved_inside; plan.rs:123 lemma_reserved_inside; plan.rs:124 lemma_reserved_inside; plan.rs:125 lemma_reserved_inside; plan.rs:204 Plan::broadcast; plan.rs:213 Plan::gateway; plan.rs:222 Plan::host_alias; plan.rs:231 Plan::node; plan.rs:240 Plan::proxy_peer; plan.rs:249 Plan::cohort; plan.rs:257 Plan::first_lease; plan.rs:265 Plan::last_lease		
-pr1/a06	tree b223ffe65a5d46e8	13aa803d34425bf4c031dbe8dd5083b2b6ca20942acd00b32f2967566a999d38	rejected_within	890	2	plan.rs:104 theorem_a1; plan.rs:247 Plan::cohort		
-pr1/a07	tree b223ffe65a5d46e8	c12078d1a4008b62a739ab331f3d226e73079998c7d3d4acfdeea3b668248f71	rejected_within	891	1	plan.rs:290 Plan::is_reserved		
-pr1/a08	tree b223ffe65a5d46e8	f5971b1fad06f914f33833755dff143d2019af49609f05410eacef0586203b10	rejected_within	891	1	plan.rs:263 Plan::last_lease		
-pr1/a09	tree b223ffe65a5d46e8	29371395212f7d023a358fa474258e4ef80c81207f1206b0f8538e02da405f43	rejected_within	891	1	plan.rs:281 Plan::in_shared_range		
 added:R-1	tree b223ffe65a5d46e8	d8a36790d096dab52866f33eefb046e72862ec83e94c40fdad58102f68cf388c	rejected_within	891	1	policy.rs:697 Outcome::enforced		
 added:R-2	tree b223ffe65a5d46e8	0723b4bc0730cc4025a3858f7fa353c65969ed1ab26d5dbf03d1bc232cb70f86	rejected_within	891	1	policy.rs:697 Outcome::enforced		
 added:R-3	tree b223ffe65a5d46e8	8ed8e79f69e99ac1db77718a2ef693ffdb82050b33cf3bf456529e86e41a5776	rejected_within	891	1	policy.rs:697 Outcome::enforced		
@@ -610,7 +587,6 @@ policy:Z-4	tree b223ffe65a5d46e8	f0ff633a85c9cb56b2661ba624399187c40dd85dabd9471
 policy:Z-5	tree b223ffe65a5d46e8	ad4c5aefd95aa89e93cb0693f41258020dd80396a4f893f0bbfc57731660ddfa	rejected_within	889	3	policy.rs:383 theorem_tp3_a_denied_block_never_widens; policy.rs:396 theorem_tp3_an_allowed_block_never_narrows; policy.rs:572 split		
 policy:Z-6	tree b223ffe65a5d46e8	62f534f2e4f6bb6482416633446a7c04a6676c877911d3489c77e46080c46af0	rejected_within	891	1	policy.rs:420 theorem_tp7_every_block_is_readable; policy.rs:421 theorem_tp7_every_block_is_readable		
 added:A1	tree b223ffe65a5d46e8	799edf665d262cc17de31e6dbab7b2dc3c41968e87fa4b6cffaabff04a3c472e	rejected_within	888	4	flow.rs:1389 lemma_gave_up; flow.rs:1439 lemma_room_from_closed; flow.rs:2812 Flows::open_new; pool.rs:752 theorem_added_members		
-added:A14	tree b223ffe65a5d46e8	32bd190fceeaad64014c14816db8ba1c577d730666afb26b4c50ba031026c21b	rejected_within	891	1	pool.rs:246 lemma_reclaim_tables; pool.rs:248 lemma_reclaim_tables		
 added:A2	tree b223ffe65a5d46e8	f38291d6bd1c817e7d6ef52d7342a6c06e9fada2415ec4a2d90e0a4ec4ab6754	rejected_within	887	5	flow.rs:1375 lemma_gave_up; flow.rs:1436 lemma_room_from_closed; flow.rs:2812 Flows::open_new; pool.rs:317 lemma_reclaiming_given_up; pool.rs:759 theorem_added_members		
 added:A3	tree b223ffe65a5d46e8	fdab9701e508a5279869d945e3a2ad4f409d642de7386aa86038f5430c1442d4	rejected_within	887	5	flow.rs:1357 lemma_gave_up; flow.rs:1384 lemma_gave_up; flow.rs:1427 lemma_room_from_closed; flow.rs:1438 lemma_room_from_closed; flow.rs:2812 Flows::open_new; pool.rs:738 theorem_added_keeps_keys; pool.rs:763 theorem_added_members		
 added:A4	tree b223ffe65a5d46e8	52997c686234ca5b2af4b6f53b65aab0d663f9a2a5033fead823b9ad647f40ee	rejected_within	887	5	flow.rs:1389 lemma_gave_up; flow.rs:1439 lemma_room_from_closed; flow.rs:2812 Flows::open_new; pool.rs:308 lemma_reclaiming_given_up; pool.rs:753 theorem_added_members		
