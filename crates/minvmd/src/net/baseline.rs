@@ -438,7 +438,9 @@ impl NodePlaneBaseline {
 
     /// Points the host exposures at a fixed list, replacing the current
     /// table: a cleared list is an alias with no opening. The compiled set
-    /// is untouched: the list scopes the alias alone.
+    /// is untouched: the list scopes the alias alone. For the tests: the run
+    /// path hands a live table to [`Self::with_host_exposures`].
+    #[cfg(test)]
     #[must_use]
     pub fn with_host_exposure(self, ports: Vec<HostExposure>) -> Self {
         self.with_host_exposures(HostExposures::fixed(ports))
