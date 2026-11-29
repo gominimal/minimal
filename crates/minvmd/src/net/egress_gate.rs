@@ -25523,6 +25523,461 @@ mod tests {
         );
         assert_eq!(reads, 1, "one reading of the kernel's clock for the frame");
     }
+
+    /// The address of the row [`register_open_row`] registers beside the
+    /// source under test.
+    const OPEN_ROW: [u8; 4] = [100, 64, 0, 10];
+
+    /// Registers a row at `addr` that reaches every address and names no DNS
+    /// host: a source whose frames pass whatever another source's tables
+    /// hold.
+    fn register_open_row(registry: &BoxRegistry, addr: [u8; 4]) {
+        registry.register(
+            BoxRegistration::new("open", Ipv4Addr::from(addr), Ipv4Addr::LOCALHOST)
+                .with_egress_policy(EgressPolicy {
+                    allow_protocols: None,
+                    allow_subnets: Some(vec!["0.0.0.0/0".to_string()]),
+                    allow_dns_hosts: None,
+                    deny_subnets: None,
+                }),
+        );
+    }
+
+    /// Runs `hold`, which panics while it holds one kernel table's lock, and
+    /// catches the panic: that lock is poisoned, and no other.
+    fn poison_while<T>(hold: impl FnOnce() -> T) {
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hold));
+        assert!(caught.is_err(), "the closure panicked");
+    }
+
+    /// A DNS query for `name` from `src` at `port` to the resolver.
+    fn query_from(src: Ipv4Addr, port: u16, name: &str) -> Vec<u8> {
+        dns_pins::tests::udp_payload_frame(
+            src,
+            port,
+            SUBNET.dns_server(),
+            53,
+            &dns_pins::tests::dns_query(name),
+        )
+    }
+
+    /// The resolver's answer naming `site` for `name`, toward `dst` at
+    /// `port`.
+    fn answer_toward(dst: Ipv4Addr, port: u16, name: &str, site: Ipv4Addr) -> Vec<u8> {
+        dns_pins::tests::udp_payload_frame(
+            SUBNET.dns_server(),
+            53,
+            dst,
+            port,
+            &dns_pins::tests::dns_response(name, &[site]),
+        )
+    }
+
+    /// Sends `dropped` from the guest, then `marker` from another source,
+    /// and expects the switch to read the marker first: `dropped` was not
+    /// written on, and the relay goes on.
+    async fn dropped_before(
+        h: &mut super::test_support::GateHarness,
+        dropped: &[u8],
+        marker: &[u8],
+    ) {
+        send_frame(&mut h.guest, dropped).await;
+        passes(
+            &mut h.guest,
+            &mut h.switch,
+            marker,
+            "the next frame on the switch is the other source's: the first was dropped",
+        )
+        .await;
+    }
+
+    /// Sends `dropped` from the switch, then `marker` toward another box,
+    /// and expects the guest to read the marker first: `dropped` was not
+    /// delivered, and the relay goes on.
+    async fn undelivered_before(
+        h: &mut super::test_support::GateHarness,
+        dropped: &[u8],
+        marker: &[u8],
+    ) {
+        send_frame(&mut h.switch, dropped).await;
+        delivered(&mut h.switch, &mut h.guest, marker).await;
+    }
+
+    /// Waits for the drop line of a frame from `src` that met a poisoned
+    /// lock, and checks that it is said under the internal rule.
+    async fn wait_for_poisoned_drop(log: &CaptureWriter, src: Ipv4Addr) {
+        let cause = InternalCause::Poisoned.as_str();
+        wait_for_log(log, cause).await;
+        let logged = log.contents();
+        let line = logged
+            .lines()
+            .find(|line| line.contains(cause))
+            .expect("the drop's line was written");
+        assert!(
+            line.contains("rule_matched=\"internal\"") && line.contains(&format!("source={src}")),
+            "the drop is said under the internal rule for its source: {line}"
+        );
+    }
+
+    /// A row whose kernel tables' lock was poisoned by a panic, through the
+    /// relay: its frame that passed on a DNS admission is dropped and said
+    /// under the internal rule; an answer to its question asked before is
+    /// not delivered and admits nothing; another row's frames pass both
+    /// ways, decided as before, on a relay that goes on.
+    #[tokio::test]
+    async fn a_rows_poisoned_tables_drop_its_frames_and_answers_and_another_row_passes() {
+        let registry = row_naming(&["example.com"]);
+        register_open_row(&registry, OPEN_ROW);
+        let mut h = gate_over(registry).await;
+        let site = Ipv4Addr::new(93, 184, 216, 34);
+        ask_through(&mut h, "example.com", 40000).await;
+        let answer = dns_pins::tests::dns_response("example.com", &[site]);
+        answer_through(&mut h, 40000, &answer).await;
+        let leaving = ipv4_frame(LEASE, 6, site.octets(), 443);
+        passes(
+            &mut h.guest,
+            &mut h.switch,
+            &leaving,
+            "the box's frame passes on its admission",
+        )
+        .await;
+        ask_through(&mut h, "example.com", 40001).await;
+
+        poison_while(|| {
+            h.table
+                .kernel_for_tests()
+                .with_row_pins(Ipv4Addr::from(LEASE), |_| {
+                    panic!("a panic while the row's tables' lock is held");
+                })
+        });
+
+        let other = ipv4_frame(OPEN_ROW, 6, [203, 0, 113, 7], 443);
+        dropped_before(&mut h, &leaving, &other).await;
+        wait_for_poisoned_drop(&h.log, Ipv4Addr::from(LEASE)).await;
+        let later = Ipv4Addr::new(93, 184, 216, 35);
+        let answer = answer_toward(Ipv4Addr::from(LEASE), 40001, "example.com", later);
+        let toward_other = ipv4_frame([203, 0, 113, 7], 17, OPEN_ROW, 40000);
+        undelivered_before(&mut h, &answer, &toward_other).await;
+        assert!(
+            !kernel_admits(&h, LEASE, later.octets()),
+            "the answer that was not delivered admits nothing"
+        );
+    }
+
+    /// The node's kernel tables' lock poisoned by a panic, through the
+    /// relay: the node's query that passed is dropped and said under the
+    /// internal rule; the cohort's frame that passed on its admission is
+    /// dropped, its reply records and notes being the node's; an answer to
+    /// the node's question is not delivered and admits nothing; a row's
+    /// frames pass both ways, decided as before, on a relay that goes on.
+    #[tokio::test]
+    async fn the_nodes_poisoned_tables_drop_the_nodes_and_the_cohorts_frames_and_a_row_passes() {
+        let (registry, _box_a, _policy) = two_members();
+        register_open_row(&registry, OPEN_ROW);
+        let mut h = gate_over(registry).await;
+        let node = SUBNET.daemon_ip();
+        let site = Ipv4Addr::new(203, 0, 113, 60);
+        let cohort_query = box_cohort_frame(query_from(node, 40000, "b.example.com"));
+        passes(
+            &mut h.guest,
+            &mut h.switch,
+            &cohort_query,
+            "the cohort's query passes",
+        )
+        .await;
+        let answer = answer_toward(node, 40000, "b.example.com", site);
+        delivered(&mut h.switch, &mut h.guest, &answer).await;
+        let cohort_frame = box_cohort_frame(ipv4_frame(node.octets(), 6, site.octets(), 443));
+        passes(
+            &mut h.guest,
+            &mut h.switch,
+            &cohort_frame,
+            "the cohort's frame passes on its admission",
+        )
+        .await;
+        let cache = crate::net::baseline::DAEMON_CACHE_ENDPOINT;
+        let node_query = query_from(node, 40001, cache);
+        passes(
+            &mut h.guest,
+            &mut h.switch,
+            &node_query,
+            "the node's query passes",
+        )
+        .await;
+
+        poison_while(|| {
+            h.table
+                .kernel_for_tests()
+                .with_tables_at(node.octets(), |_| {
+                    panic!("a panic while the node's tables' lock is held");
+                })
+        });
+
+        let other = ipv4_frame(OPEN_ROW, 6, [203, 0, 113, 7], 443);
+        dropped_before(&mut h, &node_query, &other).await;
+        wait_for_poisoned_drop(&h.log, node).await;
+        dropped_before(&mut h, &cohort_frame, &other).await;
+        let cache_site = Ipv4Addr::new(203, 0, 113, 10);
+        let answer = answer_toward(node, 40001, cache, cache_site);
+        let toward_other = ipv4_frame([203, 0, 113, 7], 17, OPEN_ROW, 40000);
+        undelivered_before(&mut h, &answer, &toward_other).await;
+        assert!(
+            !node_admits(&h.table, cache_site),
+            "the answer that was not delivered admits nothing"
+        );
+    }
+
+    /// The cohort's DNS table's lock poisoned by a panic, through the relay:
+    /// the cohort's frame that passed on its admission is dropped and said
+    /// under the internal rule; an answer to the cohort's question asked
+    /// before is delivered to the node's address, as with the lock sound,
+    /// and admits nothing for the cohort; the node's own query passes,
+    /// decided as before, on a relay that goes on.
+    #[tokio::test]
+    async fn the_cohorts_poisoned_dns_table_drops_its_frames_and_takes_no_answer_delivered_to_it() {
+        let (registry, _box_a, _policy) = two_members();
+        let mut h = gate_over(registry).await;
+        let node = SUBNET.daemon_ip();
+        let site = Ipv4Addr::new(203, 0, 113, 60);
+        let first_query = box_cohort_frame(query_from(node, 40000, "b.example.com"));
+        passes(
+            &mut h.guest,
+            &mut h.switch,
+            &first_query,
+            "the cohort's query passes",
+        )
+        .await;
+        let answer = answer_toward(node, 40000, "b.example.com", site);
+        delivered(&mut h.switch, &mut h.guest, &answer).await;
+        let cohort_frame = box_cohort_frame(ipv4_frame(node.octets(), 6, site.octets(), 443));
+        passes(
+            &mut h.guest,
+            &mut h.switch,
+            &cohort_frame,
+            "the cohort's frame passes on its admission",
+        )
+        .await;
+        let second_query = box_cohort_frame(query_from(node, 40001, "b.example.com"));
+        passes(
+            &mut h.guest,
+            &mut h.switch,
+            &second_query,
+            "the cohort's second query passes",
+        )
+        .await;
+        let node_query = query_from(node, 40002, crate::net::baseline::DAEMON_CACHE_ENDPOINT);
+        passes(
+            &mut h.guest,
+            &mut h.switch,
+            &node_query,
+            "the node's query passes",
+        )
+        .await;
+
+        poison_while(|| {
+            h.table.kernel_for_tests().with_cohort_pins(|_| {
+                panic!("a panic while the cohort's DNS table's lock is held");
+            })
+        });
+
+        dropped_before(&mut h, &cohort_frame, &node_query).await;
+        wait_for_poisoned_drop(&h.log, node).await;
+        let later = Ipv4Addr::new(203, 0, 113, 61);
+        let answer = answer_toward(node, 40001, "b.example.com", later);
+        delivered(&mut h.switch, &mut h.guest, &answer).await;
+        assert!(
+            !cohort_admits(&h.table, later),
+            "the delivered answer admits nothing for the cohort"
+        );
+    }
+
+    /// A row whose kernel tables' lock was poisoned by a panic records no
+    /// question, and an answer to the question it asked before is taken by
+    /// no table and admits nothing: the two calls the relay makes for a
+    /// question and an answer, made directly, since the relay drops the
+    /// frames carrying them before either call.
+    #[test]
+    fn a_rows_poisoned_tables_record_no_question_and_take_no_answer() {
+        let registry = row_naming(&["example.com"]);
+        let table = registry.table();
+        let resolver = SUBNET.dns_server();
+        let ask = |port: u16| {
+            table.kernel_question(
+                LEASE,
+                table.asked_now(LEASE),
+                false,
+                resolver.octets(),
+                "example.com",
+                0x522a,
+                port,
+                table.kernel_now(),
+            )
+        };
+        assert!(matches!(ask(40000), Ok(Some(_))), "the box asks its name");
+        poison_while(|| {
+            table
+                .kernel_for_tests()
+                .with_row_pins(Ipv4Addr::from(LEASE), |_| {
+                    panic!("a panic while the row's tables' lock is held");
+                })
+        });
+        assert!(
+            matches!(ask(40001), Err(crate::box_registry::NotRecorded::Poisoned)),
+            "the question is recorded nowhere"
+        );
+        let site = Ipv4Addr::new(93, 184, 216, 34);
+        let answered = table.kernel_answer_said(
+            std::net::SocketAddrV4::new(resolver, 53),
+            LEASE,
+            40000,
+            &dns_pins::tests::dns_response("example.com", &[site]),
+            table.kernel_now(),
+        );
+        assert!(answered.taken.is_empty(), "no table takes the answer");
+        assert!(
+            !kernel_admits_at(&table, LEASE, site),
+            "the answer's address is not admitted"
+        );
+    }
+
+    /// The node's kernel tables' lock poisoned by a panic: the node's
+    /// question is recorded nowhere, and an answer to the question it asked
+    /// before is taken by no table and admits nothing, the calls made as
+    /// the relay makes them.
+    #[test]
+    fn the_nodes_poisoned_tables_record_no_question_and_take_no_answer() {
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register_node_namespace(7654);
+        let table = registry.table();
+        table.adopt_node_baseline(&NodePlaneBaseline::built_in(SUBNET));
+        let node = SUBNET.daemon_ip().octets();
+        let resolver = SUBNET.dns_server();
+        let cache = crate::net::baseline::DAEMON_CACHE_ENDPOINT;
+        let ask = |port: u16| {
+            table.kernel_question(
+                node,
+                table.asked_now(node),
+                false,
+                resolver.octets(),
+                cache,
+                0x522a,
+                port,
+                table.kernel_now(),
+            )
+        };
+        assert!(
+            matches!(ask(40000), Ok(Some(_))),
+            "the node asks its baseline's name"
+        );
+        poison_while(|| {
+            table.kernel_for_tests().with_tables_at(node, |_| {
+                panic!("a panic while the node's tables' lock is held");
+            })
+        });
+        assert!(
+            matches!(ask(40001), Err(crate::box_registry::NotRecorded::Poisoned)),
+            "the question is recorded nowhere"
+        );
+        let site = Ipv4Addr::new(203, 0, 113, 10);
+        let answered = table.kernel_answer_said(
+            std::net::SocketAddrV4::new(resolver, 53),
+            node,
+            40000,
+            &dns_pins::tests::dns_response(cache, &[site]),
+            table.kernel_now(),
+        );
+        assert!(answered.taken.is_empty(), "no table takes the answer");
+        assert!(
+            !node_admits(&table, site),
+            "the answer's address is not admitted"
+        );
+    }
+
+    /// The cohort's DNS table's lock poisoned by a panic: the cohort's
+    /// question is recorded nowhere, the call made as the relay makes it.
+    #[test]
+    fn the_cohorts_poisoned_dns_table_records_no_question() {
+        let (registry, _box_a, _policy) = two_members();
+        let table = registry.table();
+        table.adopt_node_baseline(&NodePlaneBaseline::built_in(SUBNET));
+        let node = SUBNET.daemon_ip().octets();
+        let ask = |port: u16| {
+            table.kernel_question(
+                node,
+                table.asked_now(node),
+                true,
+                SUBNET.dns_server().octets(),
+                "b.example.com",
+                0x522a,
+                port,
+                table.kernel_now(),
+            )
+        };
+        assert!(
+            matches!(ask(40000), Ok(Some(_))),
+            "the cohort asks its member's name"
+        );
+        poison_while(|| {
+            table.kernel_for_tests().with_cohort_pins(|_| {
+                panic!("a panic while the cohort's DNS table's lock is held");
+            })
+        });
+        assert!(
+            matches!(ask(40001), Err(crate::box_registry::NotRecorded::Poisoned)),
+            "the question is recorded nowhere"
+        );
+    }
+
+    /// A configuration whose lock was poisoned by a panic records no
+    /// question, and an answer to the question asked before is taken by no
+    /// table and admits nothing, the calls made as the relay makes them.
+    #[test]
+    fn a_poisoned_configuration_records_no_question_and_takes_no_answer() {
+        let registry = row_naming(&["example.com"]);
+        let table = registry.table();
+        let resolver = SUBNET.dns_server();
+        let ask = |port: u16| {
+            table.kernel_question(
+                LEASE,
+                table.asked_now(LEASE),
+                false,
+                resolver.octets(),
+                "example.com",
+                0x522a,
+                port,
+                table.kernel_now(),
+            )
+        };
+        assert!(matches!(ask(40000), Ok(Some(_))), "the box asks its name");
+        registry.poison_kernel_for_tests();
+        assert!(
+            matches!(ask(40001), Err(crate::box_registry::NotRecorded::Poisoned)),
+            "the question is recorded nowhere"
+        );
+        let site = Ipv4Addr::new(93, 184, 216, 34);
+        let answered = table.kernel_answer_said(
+            std::net::SocketAddrV4::new(resolver, 53),
+            LEASE,
+            40000,
+            &dns_pins::tests::dns_response("example.com", &[site]),
+            table.kernel_now(),
+        );
+        assert!(answered.taken.is_empty(), "no table takes the answer");
+        assert!(
+            !kernel_admits_at(&table, LEASE, site),
+            "the answer's address is not admitted"
+        );
+    }
+
+    /// Whether the kernel's DNS table for the box at `src` admits `addr`
+    /// now, read whatever the state of its lock.
+    fn kernel_admits_at(table: &BoxTable, src: [u8; 4], addr: Ipv4Addr) -> bool {
+        let now = table.kernel_now();
+        table
+            .kernel_for_tests()
+            .with_tables_at(src, |t| t.pins.admitted_live(u32::from(addr), now))
+            .unwrap_or(false)
+    }
 }
 
 #[cfg(test)]
