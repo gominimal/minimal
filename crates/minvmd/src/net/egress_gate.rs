@@ -8499,13 +8499,7 @@ mod tests {
     ) {
         let node = Ipv4Addr::from(baseline.node_addr());
         let now = table.kernel_now();
-        let query = dns_pins::tests::udp_payload_frame(
-            node,
-            40000,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query(name),
-        );
+        let query = query_from(node, 40000, name);
         let facts = netcore::frame::parse_frame(&query);
         let (pkt, datagram) = crate::net::kernel_facts::udp_datagram(&query, &facts)
             .expect("the query is a whole datagram");
@@ -8892,25 +8886,18 @@ mod tests {
         // resolver's carve-out is still the host's own decision — and the
         // reply the switch returns reaches the box in full, read on its way
         // by the ingress leg.
-        let query = dns_pins::tests::udp_payload_frame(
-            Ipv4Addr::from(LEASE),
-            40000,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query("example.com"),
-        );
+        let query = query_from(Ipv4Addr::from(LEASE), 40000, "example.com");
         send_frame(&mut h.guest, &query).await;
         assert_eq!(
             expect_frame(&mut h.switch).await,
             query,
             "the box's own query reaches the switch, byte for byte"
         );
-        let reply = dns_pins::tests::udp_payload_frame(
-            SUBNET.dns_server(),
-            53,
+        let reply = answer_toward(
             Ipv4Addr::from(LEASE),
             40000,
-            &dns_pins::tests::dns_response("example.com", &[Ipv4Addr::new(93, 184, 216, 34)]),
+            "example.com",
+            Ipv4Addr::new(93, 184, 216, 34),
         );
         send_frame(&mut h.switch, &reply).await;
         assert_eq!(
@@ -9032,25 +9019,18 @@ mod tests {
         // The pin first, so the drops below are decided against a live one:
         // the box's own lookup, the reply it received, the line that says
         // the host-side table filled.
-        let query = dns_pins::tests::udp_payload_frame(
-            Ipv4Addr::from(LEASE),
-            40000,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query("example.com"),
-        );
+        let query = query_from(Ipv4Addr::from(LEASE), 40000, "example.com");
         send_frame(&mut h.guest, &query).await;
         assert_eq!(
             expect_frame(&mut h.switch).await,
             query,
             "the box's own query reaches the switch, byte for byte"
         );
-        let reply = dns_pins::tests::udp_payload_frame(
-            SUBNET.dns_server(),
-            53,
+        let reply = answer_toward(
             Ipv4Addr::from(LEASE),
             40000,
-            &dns_pins::tests::dns_response("example.com", &[Ipv4Addr::new(93, 184, 216, 34)]),
+            "example.com",
+            Ipv4Addr::new(93, 184, 216, 34),
         );
         send_frame(&mut h.switch, &reply).await;
         assert_eq!(
@@ -9134,13 +9114,7 @@ mod tests {
         // The box's own lookup first, so the forge is proven against a table
         // that does pin: the query reaches the switch, the reply reaches the
         // box, and the answer becomes the box's pin.
-        let query = dns_pins::tests::udp_payload_frame(
-            Ipv4Addr::from(LEASE),
-            40000,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query("example.com"),
-        );
+        let query = query_from(Ipv4Addr::from(LEASE), 40000, "example.com");
         send_frame(&mut h.guest, &query).await;
         assert_eq!(
             expect_frame(&mut h.switch).await,
@@ -9148,13 +9122,7 @@ mod tests {
             "the box's own query reaches the switch, byte for byte"
         );
         let answer = Ipv4Addr::new(93, 184, 216, 34);
-        let reply = dns_pins::tests::udp_payload_frame(
-            SUBNET.dns_server(),
-            53,
-            Ipv4Addr::from(LEASE),
-            40000,
-            &dns_pins::tests::dns_response("example.com", &[answer]),
-        );
+        let reply = answer_toward(Ipv4Addr::from(LEASE), 40000, "example.com", answer);
         send_frame(&mut h.switch, &reply).await;
         assert_eq!(
             expect_frame(&mut h.guest).await,
@@ -9171,13 +9139,7 @@ mod tests {
         // unknown source's frame — and a frame the switch never received
         // pins nothing.
         let forged_answer = Ipv4Addr::new(192, 0, 2, 50);
-        let forged = dns_pins::tests::udp_payload_frame(
-            SUBNET.dns_server(),
-            53,
-            Ipv4Addr::from(LEASE),
-            40000,
-            &dns_pins::tests::dns_response("example.com", &[forged_answer]),
-        );
+        let forged = answer_toward(Ipv4Addr::from(LEASE), 40000, "example.com", forged_answer);
         send_frame(&mut h.guest, &forged).await;
         let marker = ipv4_frame(LEASE, 6, [203, 0, 113, 7], 443);
         send_frame(&mut h.guest, &marker).await;
@@ -9246,13 +9208,7 @@ mod tests {
 
         // The box's own lookup, and the reply that answered it: one public
         // address, which becomes the box's one pin.
-        let query = dns_pins::tests::udp_payload_frame(
-            Ipv4Addr::from(LEASE),
-            40000,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query("example.com"),
-        );
+        let query = query_from(Ipv4Addr::from(LEASE), 40000, "example.com");
         send_frame(&mut h.guest, &query).await;
         assert_eq!(
             expect_frame(&mut h.switch).await,
@@ -9260,13 +9216,7 @@ mod tests {
             "the box's own query reaches the switch, byte for byte"
         );
         let answer = Ipv4Addr::new(93, 184, 216, 34);
-        let reply = dns_pins::tests::udp_payload_frame(
-            SUBNET.dns_server(),
-            53,
-            Ipv4Addr::from(LEASE),
-            40000,
-            &dns_pins::tests::dns_response("example.com", &[answer]),
-        );
+        let reply = answer_toward(Ipv4Addr::from(LEASE), 40000, "example.com", answer);
         send_frame(&mut h.switch, &reply).await;
         assert_eq!(
             expect_frame(&mut h.guest).await,
@@ -9447,20 +9397,8 @@ mod tests {
             "the box's declared frame reaches the switch"
         );
         let answer = Ipv4Addr::new(93, 184, 216, 34);
-        let lookup = dns_pins::tests::udp_payload_frame(
-            Ipv4Addr::from(LEASE),
-            40000,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query("example.com"),
-        );
-        let reply = dns_pins::tests::udp_payload_frame(
-            SUBNET.dns_server(),
-            53,
-            Ipv4Addr::from(LEASE),
-            40000,
-            &dns_pins::tests::dns_response("example.com", &[answer]),
-        );
+        let lookup = query_from(Ipv4Addr::from(LEASE), 40000, "example.com");
+        let reply = answer_toward(Ipv4Addr::from(LEASE), 40000, "example.com", answer);
         send_frame(&mut h.guest, &lookup).await;
         assert_eq!(
             expect_frame(&mut h.switch).await,
@@ -12528,13 +12466,7 @@ mod tests {
             "the guest reads the switch's own answer for a held listener"
         );
         drop(guest);
-        let mut probe = [0u8; 1];
-        match tokio::time::timeout(DEADLINE, switch.read(&mut probe)).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(n)) => panic!("{n} byte(s) of a held publish reached the switch"),
-            Ok(Err(error)) => panic!("reading the switch end failed: {error}"),
-            Err(_) => panic!("the gate left the switch side hanging"),
-        }
+        expect_switch_closed(&mut switch, "a held publish").await;
         wait_for_log(&h.log, super::LISTENER_HELD_RULE).await;
 
         // The unbind is answered: the gate binds the waiting forward itself.
@@ -12780,13 +12712,7 @@ mod tests {
             String::from_utf8_lossy(&answer)
         );
         drop(guest);
-        let mut probe = [0u8; 1];
-        match tokio::time::timeout(DEADLINE, switch.read(&mut probe)).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(n)) => panic!("{n} byte(s) of the publish reached the switch"),
-            Ok(Err(error)) => panic!("reading the switch end failed: {error}"),
-            Err(_) => panic!("the gate left the switch side hanging"),
-        }
+        expect_switch_closed(&mut switch, "the publish").await;
         wait_for_log(&h.log, "answered the publish as bound without relaying it").await;
 
         // Another forward at the same listener is not the one the gate
@@ -13178,13 +13104,7 @@ mod tests {
         for frame in &refused {
             send_frame(&mut h.guest, frame).await;
         }
-        let resolver = dns_pins::tests::udp_payload_frame(
-            Ipv4Addr::from(grant),
-            40000,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query("example.com"),
-        );
+        let resolver = query_from(Ipv4Addr::from(grant), 40000, "example.com");
         send_frame(&mut h.guest, &resolver).await;
         assert_eq!(
             expect_frame(&mut h.switch).await,
@@ -14307,13 +14227,7 @@ mod tests {
         let (mut guest, mut switch) = connect_control(&h).await;
         guest.write_all(&expose).await.expect("writing the expose");
         wait_for_log(&h.log, UNKNOWN_PUBLISH_ADDRESS_RULE).await;
-        let mut probe = [0u8; 1];
-        match tokio::time::timeout(DEADLINE, switch.read(&mut probe)).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(n)) => panic!("{n} byte(s) of a rowless publish reached the switch"),
-            Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
-            Err(_) => panic!("the gate left the switch side hanging"),
-        }
+        expect_switch_closed(&mut switch, "a rowless publish").await;
         expect_teardown(&mut guest).await;
         let logged = h.log.contents();
         assert!(
@@ -14737,13 +14651,7 @@ mod tests {
         );
 
         // Nothing of it reached the switch, and the guest's side comes down.
-        let mut probe = [0u8; 1];
-        match tokio::time::timeout(DEADLINE, h.switch.read(&mut probe)).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(n)) => panic!("{n} byte(s) of a refused zone-add reached the switch"),
-            Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
-            Err(_) => panic!("the gate left the switch side hanging"),
-        }
+        expect_switch_closed(&mut h.switch, "a refused zone-add").await;
         expect_teardown(&mut h.guest).await;
     }
 
@@ -14869,13 +14777,7 @@ mod tests {
         // Not one byte of the second request — and none of the frame behind
         // it — reached the switch: its end sees the half-close that ends the
         // exchange, and nothing before it.
-        let mut probe = [0u8; 1];
-        match tokio::time::timeout(DEADLINE, h.switch.read(&mut probe)).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(n)) => panic!("{n} byte(s) of the smuggled request reached the switch"),
-            Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
-            Err(_) => panic!("the gate left the switch side hanging"),
-        }
+        expect_switch_closed(&mut h.switch, "the smuggled request").await;
         // The request that *was* relayed is still owed its answer: answer it
         // and close the switch end, so the drain of the answer completes.
         h.switch
@@ -14889,13 +14791,7 @@ mod tests {
         // Not one byte of the second request — and none of the frame behind
         // it — reached the switch: its end sees the half-close that ends the
         // exchange, and nothing before it.
-        let mut probe = [0u8; 1];
-        match tokio::time::timeout(DEADLINE, h.switch.read(&mut probe)).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(n)) => panic!("{n} byte(s) of the smuggled request reached the switch"),
-            Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
-            Err(_) => panic!("the gate left the switch side hanging"),
-        }
+        expect_switch_closed(&mut h.switch, "the smuggled request").await;
         // And the guest's side comes down with it — after the answer to the
         // request it legitimately made, which the gate owes it, and with no
         // byte of the stream it tried to steal behind it.
@@ -14970,13 +14866,7 @@ mod tests {
         // The smuggled request was refused unread: the gate relays exactly
         // what the `Content-Length` declared and no byte past it.
         wait_for_log(&h.log, "spoken past its one request").await;
-        let mut probe = [0u8; 1];
-        match tokio::time::timeout(DEADLINE, h.switch.read(&mut probe)).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(n)) => panic!("{n} byte(s) of the pipelined request reached the switch"),
-            Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
-            Err(_) => panic!("the gate left the switch side hanging"),
-        }
+        expect_switch_closed(&mut h.switch, "the pipelined request").await;
         // The request that *was* relayed is still owed its answer: answer it
         // and close the switch end, so the drain of the answer completes.
         let answer: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
@@ -15184,12 +15074,7 @@ mod tests {
         // so gvproxy never held a request to hijack — and its end comes down
         // rather than hanging.
         let mut probe = [0u8; 1];
-        match tokio::time::timeout(DEADLINE, h.switch.read(&mut probe)).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(n)) => panic!("{n} byte(s) of a refused head reached the switch"),
-            Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
-            Err(_) => panic!("the gate left the switch side hanging"),
-        }
+        expect_switch_closed(&mut h.switch, "a refused head").await;
         // And the guest's side comes down with it, not left hanging.
         match tokio::time::timeout(DEADLINE, h.guest.read(&mut probe)).await {
             Ok(Ok(0)) => {}
@@ -15307,12 +15192,7 @@ mod tests {
                 .await
                 .expect("writing the refused head");
             let mut probe = [0u8; 1];
-            match tokio::time::timeout(DEADLINE, switch.read(&mut probe)).await {
-                Ok(Ok(0)) => {}
-                Ok(Ok(n)) => panic!("{n} byte(s) of a refused head reached the switch"),
-                Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
-                Err(_) => panic!("the gate left the switch side hanging"),
-            }
+            expect_switch_closed(&mut switch, "a refused head").await;
             match tokio::time::timeout(DEADLINE, guest.read(&mut probe)).await {
                 Ok(Ok(0)) => {}
                 Ok(Ok(n)) => panic!("the gate left {n} byte(s) for a refused guest to read"),
@@ -15366,13 +15246,7 @@ mod tests {
         assert!(refused, "the guest connection is closed, not left hanging");
         // …and tear the switch side down with it: the stand-in switch reads
         // EOF, not an endless head.
-        let mut probe = [0u8; 1];
-        match tokio::time::timeout(DEADLINE, h.switch.read(&mut probe)).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(n)) => panic!("{n} byte(s) of an endless head reached the switch"),
-            Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
-            Err(_) => panic!("the gate left the switch side hanging"),
-        }
+        expect_switch_closed(&mut h.switch, "an endless head").await;
     }
 
     /// A frame the guest claims is past the largest frame the gate relays is
@@ -17387,13 +17261,7 @@ mod tests {
         );
 
         // The box's own question, then the resolver's answer to it, spoiled.
-        let query = dns_pins::tests::udp_payload_frame(
-            Ipv4Addr::from(LEASE),
-            40000,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query("example.com"),
-        );
+        let query = query_from(Ipv4Addr::from(LEASE), 40000, "example.com");
         send_frame(&mut h.guest, &query).await;
         assert_eq!(
             expect_frame(&mut h.switch).await,
@@ -17401,13 +17269,7 @@ mod tests {
             "the box's own query reaches the switch"
         );
         let answer = Ipv4Addr::new(93, 184, 216, 34);
-        let reply = dns_pins::tests::udp_payload_frame(
-            SUBNET.dns_server(),
-            53,
-            Ipv4Addr::from(LEASE),
-            40000,
-            &dns_pins::tests::dns_response("example.com", &[answer]),
-        );
+        let reply = answer_toward(Ipv4Addr::from(LEASE), 40000, "example.com", answer);
         let mut spoiled_reply = reply.clone();
         spoil(&mut spoiled_reply);
         send_frame(&mut h.switch, &spoiled_reply).await;
@@ -18410,13 +18272,7 @@ mod tests {
                 );
             }
         })));
-        let query = dns_pins::tests::udp_payload_frame(
-            Ipv4Addr::from(LEASE),
-            40000,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query("example.com"),
-        );
+        let query = query_from(Ipv4Addr::from(LEASE), 40000, "example.com");
         send_frame(&mut h.guest, &query).await;
         assert_eq!(
             expect_frame(&mut h.switch).await,
@@ -18432,13 +18288,7 @@ mod tests {
         );
 
         let answer = Ipv4Addr::new(93, 184, 216, 34);
-        let reply = dns_pins::tests::udp_payload_frame(
-            SUBNET.dns_server(),
-            53,
-            Ipv4Addr::from(LEASE),
-            40000,
-            &dns_pins::tests::dns_response("example.com", &[answer]),
-        );
+        let reply = answer_toward(Ipv4Addr::from(LEASE), 40000, "example.com", answer);
         send_frame(&mut h.switch, &reply).await;
         assert_eq!(
             expect_frame(&mut h.guest).await,
@@ -19836,13 +19686,7 @@ mod tests {
         // query for the cache's name, the resolver carve-out — arrives.
         let early_fetch = ipv4_frame(node_addr, 6, cache_addr.octets(), 443);
         send_frame(&mut h.guest, &early_fetch).await;
-        let query = dns_pins::tests::udp_payload_frame(
-            Ipv4Addr::from(node_addr),
-            40000,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query(cache_name),
-        );
+        let query = query_from(Ipv4Addr::from(node_addr), 40000, cache_name);
         send_frame(&mut h.guest, &query).await;
         assert_eq!(
             expect_frame(&mut h.switch).await,
@@ -19860,13 +19704,7 @@ mod tests {
 
         // The resolver's reply, on its way back to the daemon, pins the
         // answer against the cache's entry.
-        let reply = dns_pins::tests::udp_payload_frame(
-            SUBNET.dns_server(),
-            53,
-            Ipv4Addr::from(node_addr),
-            40000,
-            &dns_pins::tests::dns_response(cache_name, &[cache_addr]),
-        );
+        let reply = answer_toward(Ipv4Addr::from(node_addr), 40000, cache_name, cache_addr);
         send_frame(&mut h.switch, &reply).await;
         assert_eq!(
             expect_frame(&mut h.guest).await,
@@ -19899,25 +19737,18 @@ mod tests {
         // a box launch inside the VM.
         let registry_name = crate::net::baseline::DAEMON_REGISTRY_ENDPOINT;
         let registry_addr = Ipv4Addr::new(203, 0, 113, 20);
-        let registry_query = dns_pins::tests::udp_payload_frame(
-            Ipv4Addr::from(node_addr),
-            40001,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query(registry_name),
-        );
+        let registry_query = query_from(Ipv4Addr::from(node_addr), 40001, registry_name);
         send_frame(&mut h.guest, &registry_query).await;
         assert_eq!(
             expect_frame(&mut h.switch).await,
             registry_query,
             "the daemon's own query for the registry's name reaches the switch"
         );
-        let registry_reply = dns_pins::tests::udp_payload_frame(
-            SUBNET.dns_server(),
-            53,
+        let registry_reply = answer_toward(
             Ipv4Addr::from(node_addr),
             40001,
-            &dns_pins::tests::dns_response(registry_name, &[registry_addr]),
+            registry_name,
+            registry_addr,
         );
         send_frame(&mut h.switch, &registry_reply).await;
         assert_eq!(
@@ -20175,13 +20006,7 @@ mod tests {
         // Nothing of it reached the switch — the request was decided before
         // any of it was written on, so gvproxy never held it — and its end
         // comes down rather than hanging.
-        let mut probe = [0u8; 1];
-        match tokio::time::timeout(DEADLINE, h.switch.read(&mut probe)).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(n)) => panic!("{n} byte(s) of a refused publish reached the switch"),
-            Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
-            Err(_) => panic!("the gate left the switch side hanging"),
-        }
+        expect_switch_closed(&mut h.switch, "a refused publish").await;
         // And the guest's side comes down with it: a refused caller's
         // connection ends, it is not answered.
         expect_teardown(&mut h.guest).await;
@@ -20287,13 +20112,7 @@ mod tests {
             !logged.contains(MALFORMED_PUBLISH_RULE),
             "neither the publish nor its teardown was refused as malformed, got: {logged}"
         );
-        let mut probe = [0u8; 1];
-        match tokio::time::timeout(DEADLINE, switch.read(&mut probe)).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(n)) => panic!("{n} byte(s) of a refused retraction reached the switch"),
-            Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
-            Err(_) => panic!("the gate left the switch side hanging"),
-        }
+        expect_switch_closed(&mut switch, "a refused retraction").await;
         expect_teardown(&mut guest).await;
     }
 
@@ -20732,13 +20551,7 @@ mod tests {
                 .write_all(&daemon_request("/services/dns/add", body.as_bytes()))
                 .await
                 .expect("writing the zone-add");
-            let mut probe = [0u8; 1];
-            match tokio::time::timeout(DEADLINE, switch.read(&mut probe)).await {
-                Ok(Ok(0)) => {}
-                Ok(Ok(n)) => panic!("{n} byte(s) of a zone-add in {zone:?} reached the switch"),
-                Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
-                Err(_) => panic!("the gate left the switch side hanging"),
-            }
+            expect_switch_closed(&mut switch, &format!("a zone-add in {zone:?}")).await;
             expect_teardown(&mut guest).await;
         }
         wait_for_log(&h.log, MALFORMED_PUBLISH_RULE).await;
@@ -20966,13 +20779,7 @@ mod tests {
             answer.extend_from_slice(&chunk[..n]);
         }
         drop(guest);
-        let mut probe = [0u8; 1];
-        match tokio::time::timeout(DEADLINE, switch.read(&mut probe)).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(n)) => panic!("{n} byte(s) of an unrelayed round reached the switch"),
-            Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
-            Err(_) => panic!("the gate left the switch side hanging"),
-        }
+        expect_switch_closed(&mut switch, "an unrelayed round").await;
         String::from_utf8_lossy(&answer).into_owned()
     }
 
@@ -21282,13 +21089,7 @@ mod tests {
         );
 
         // Nothing of it reached the switch, and the caller's end comes down.
-        let mut probe = [0u8; 1];
-        match tokio::time::timeout(DEADLINE, h.switch.read(&mut probe)).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(n)) => panic!("{n} byte(s) of a malformed publish reached the switch"),
-            Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
-            Err(_) => panic!("the gate left the switch side hanging"),
-        }
+        expect_switch_closed(&mut h.switch, "a malformed publish").await;
         expect_teardown(&mut h.guest).await;
     }
 
@@ -21368,13 +21169,7 @@ mod tests {
                 "a retraction is keyed at the address its publication was applied at, got: \
                  {logged}"
             );
-            let mut probe = [0u8; 1];
-            match tokio::time::timeout(DEADLINE, switch.read(&mut probe)).await {
-                Ok(Ok(0)) => {}
-                Ok(Ok(n)) => panic!("{n} byte(s) of a refused retraction reached the switch"),
-                Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
-                Err(_) => panic!("the gate left the switch side hanging"),
-            }
+            expect_switch_closed(&mut switch, "a refused retraction").await;
             expect_teardown(&mut guest).await;
 
             // A retraction for a listener no applied publish names: keyed at
@@ -21408,13 +21203,7 @@ mod tests {
                 logged.contains("nothing published at its address admits what it retracts"),
                 "the refusal says no publication is there to retract, got: {logged}"
             );
-            let mut probe = [0u8; 1];
-            match tokio::time::timeout(DEADLINE, switch.read(&mut probe)).await {
-                Ok(Ok(0)) => {}
-                Ok(Ok(n)) => panic!("{n} byte(s) of a refused retraction reached the switch"),
-                Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
-                Err(_) => panic!("the gate left the switch side hanging"),
-            }
+            expect_switch_closed(&mut switch, "a refused retraction").await;
             expect_teardown(&mut guest).await;
         }
     }
@@ -21772,15 +21561,7 @@ mod tests {
                 "the refusal says the row's runtime published nothing to withdraw, got: \
                  {logged}"
             );
-            let mut probe = [0u8; 1];
-            match tokio::time::timeout(DEADLINE, switch.read(&mut probe)).await {
-                Ok(Ok(0)) => {}
-                Ok(Ok(n)) => {
-                    panic!("{n} byte(s) of a declared port's retraction reached the switch")
-                }
-                Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
-                Err(_) => panic!("the gate left the switch side hanging"),
-            }
+            expect_switch_closed(&mut switch, "a declared port's retraction").await;
             expect_teardown(&mut guest).await;
 
             // The row keeps the port: the table still admits 8080 at the
@@ -21883,13 +21664,7 @@ mod tests {
             logged.contains("source=100.64.0.9"),
             "the refusal names the box whose row refused the record, got: {logged}"
         );
-        let mut probe = [0u8; 1];
-        match tokio::time::timeout(DEADLINE, switch.read(&mut probe)).await {
-            Ok(Ok(0)) => {}
-            Ok(Ok(n)) => panic!("{n} byte(s) of the refused publish reached the switch"),
-            Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
-            Err(_) => panic!("the gate left the switch side hanging"),
-        }
+        expect_switch_closed(&mut switch, "the refused publish").await;
         expect_teardown(&mut guest).await;
 
         // The withdrawal report removes the port, and the same publish is
@@ -22216,20 +21991,8 @@ mod tests {
         // The box's own lookup and its reply: the entry for its row holds a
         // live pin when the switch closes.
         let answer = Ipv4Addr::new(93, 184, 216, 34);
-        let lookup = dns_pins::tests::udp_payload_frame(
-            Ipv4Addr::from(LEASE),
-            40000,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query("example.com"),
-        );
-        let reply = dns_pins::tests::udp_payload_frame(
-            SUBNET.dns_server(),
-            53,
-            Ipv4Addr::from(LEASE),
-            40000,
-            &dns_pins::tests::dns_response("example.com", &[answer]),
-        );
+        let lookup = query_from(Ipv4Addr::from(LEASE), 40000, "example.com");
+        let reply = answer_toward(Ipv4Addr::from(LEASE), 40000, "example.com", answer);
         send_frame(&mut h.guest, &lookup).await;
         assert_eq!(
             expect_frame(&mut h.switch).await,
@@ -22462,13 +22225,7 @@ mod tests {
         // The sealed row's one frame: a query for a name outside the zone,
         // refused. The carrier's frame behind it is admitted, and its arrival
         // is the proof the refused query was decided first.
-        let refused = dns_pins::tests::udp_payload_frame(
-            Ipv4Addr::from(LEASE),
-            40000,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query("example.com."),
-        );
+        let refused = query_from(Ipv4Addr::from(LEASE), 40000, "example.com.");
         send_frame(&mut h.guest, &refused).await;
         let admitted = ipv4_frame(carrier, 6, [10, 1, 2, 3], 80);
         send_frame(&mut h.guest, &admitted).await;
@@ -22607,13 +22364,7 @@ mod tests {
         naming_row(&registry);
         let mut h = gate_over(registry.clone()).await;
         let lease = Ipv4Addr::from(LEASE);
-        let question = dns_pins::tests::udp_payload_frame(
-            lease,
-            40001,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query("example.org."),
-        );
+        let question = query_from(lease, 40001, "example.org.");
         send_frame(&mut h.guest, &question).await;
         read_until(&mut h.switch, &question, 1).await;
 
@@ -22626,13 +22377,7 @@ mod tests {
             40001,
             &dns_pins::tests::dns_response("example.org.", &[forged_at]),
         );
-        let answer = dns_pins::tests::udp_payload_frame(
-            SUBNET.dns_server(),
-            53,
-            lease,
-            40001,
-            &dns_pins::tests::dns_response("example.org.", &[answered_at]),
-        );
+        let answer = answer_toward(lease, 40001, "example.org.", answered_at);
         send_frame(&mut h.switch, &forged).await;
         send_frame(&mut h.switch, &answer).await;
         read_until(&mut h.guest, &answer, 2).await;
@@ -22678,13 +22423,7 @@ mod tests {
 
         // Before the answer: the fetch is refused, and the member's question
         // behind it, box-marked from the node address, reaches the switch.
-        let question = box_cohort_frame(dns_pins::tests::udp_payload_frame(
-            node,
-            40000,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query("example.org."),
-        ));
+        let question = box_cohort_frame(query_from(node, 40000, "example.org."));
         send_frame(&mut h.guest, &fetch).await;
         send_frame(&mut h.guest, &question).await;
         assert_eq!(
@@ -22695,13 +22434,7 @@ mod tests {
 
         // The resolver's answer toward the node address reaches the guest,
         // and is observed on its way.
-        let reply = dns_pins::tests::udp_payload_frame(
-            SUBNET.dns_server(),
-            53,
-            node,
-            40000,
-            &dns_pins::tests::dns_response("example.org.", &[answer]),
-        );
+        let reply = answer_toward(node, 40000, "example.org.", answer);
         send_frame(&mut h.switch, &reply).await;
         assert_eq!(
             expect_frame(&mut h.guest).await,
@@ -22729,13 +22462,7 @@ mod tests {
         let mut h = gate_over(registry).await;
         let node = SUBNET.daemon_ip();
         let unpinned = ipv4_frame(node.octets(), 6, [203, 0, 113, 10], 443);
-        let marker = dns_pins::tests::udp_payload_frame(
-            node,
-            40000,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query("example.org."),
-        );
+        let marker = query_from(node, 40000, "example.org.");
         send_frame(&mut h.guest, &unpinned).await;
         send_frame(&mut h.guest, &marker).await;
         assert_eq!(
@@ -22758,15 +22485,7 @@ mod tests {
         assert!(registry.admit_host_ip_box(member, Some(&EgressPolicy::deny_all())));
         let mut h = gate_over(registry).await;
         let node = SUBNET.daemon_ip();
-        let marked_query = |port: u16, name: &str| {
-            box_cohort_frame(dns_pins::tests::udp_payload_frame(
-                node,
-                port,
-                SUBNET.dns_server(),
-                53,
-                &dns_pins::tests::dns_query(name),
-            ))
-        };
+        let marked_query = |port: u16, name: &str| box_cohort_frame(query_from(node, port, name));
         let refused = marked_query(40000, "example.org.");
         let marker = marked_query(40001, "web.min.internal.");
         send_frame(&mut h.guest, &refused).await;
@@ -23147,13 +22866,7 @@ mod tests {
 
         // The box's own lookup: the reply that answers it is one that would
         // pin, were it delivered.
-        let query = dns_pins::tests::udp_payload_frame(
-            Ipv4Addr::from(LEASE),
-            40000,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query("example.com"),
-        );
+        let query = query_from(Ipv4Addr::from(LEASE), 40000, "example.com");
         send_frame(&mut h.guest, &query).await;
         assert_eq!(
             expect_frame(&mut h.switch).await,
@@ -23181,13 +22894,7 @@ mod tests {
         // buffer holds behind it, so the ingress leg has read past it by the
         // time the push completes.
         let answer = Ipv4Addr::new(93, 184, 216, 34);
-        let reply = dns_pins::tests::udp_payload_frame(
-            SUBNET.dns_server(),
-            53,
-            Ipv4Addr::from(LEASE),
-            40000,
-            &dns_pins::tests::dns_response("example.com", &[answer]),
-        );
+        let reply = answer_toward(Ipv4Addr::from(LEASE), 40000, "example.com", answer);
         send_frame(&mut h.switch, &reply).await;
         assert!(
             push_frames(&mut h.switch, &filler, rounds / 2).await,
@@ -23249,13 +22956,7 @@ mod tests {
         // The box's lookup, while the queue is full — then more than any
         // socket buffer holds behind it, so the egress leg has read past it
         // by the time the push completes.
-        let query = dns_pins::tests::udp_payload_frame(
-            Ipv4Addr::from(LEASE),
-            40000,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query("example.com"),
-        );
+        let query = query_from(Ipv4Addr::from(LEASE), 40000, "example.com");
         send_frame(&mut h.guest, &query).await;
         assert!(
             push_frames(&mut h.guest, &marker, rounds / 2).await,
@@ -23275,13 +22976,7 @@ mod tests {
         // stays the host's drop, and the marker behind it is what reaches
         // the switch.
         let answer = Ipv4Addr::new(93, 184, 216, 34);
-        let reply = dns_pins::tests::udp_payload_frame(
-            SUBNET.dns_server(),
-            53,
-            Ipv4Addr::from(LEASE),
-            40000,
-            &dns_pins::tests::dns_response("example.com", &[answer]),
-        );
+        let reply = answer_toward(Ipv4Addr::from(LEASE), 40000, "example.com", answer);
         send_frame(&mut h.switch, &reply).await;
         assert_eq!(
             expect_frame(&mut h.guest).await,
@@ -23728,13 +23423,7 @@ mod tests {
     /// the query reaches the switch, and the kernel's DNS table records the
     /// question on the way.
     async fn ask_through(h: &mut super::test_support::GateHarness, name: &str, port: u16) {
-        let query = dns_pins::tests::udp_payload_frame(
-            Ipv4Addr::from(LEASE),
-            port,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query(name),
-        );
+        let query = query_from(Ipv4Addr::from(LEASE), port, name);
         send_frame(&mut h.guest, &query).await;
         assert_eq!(
             expect_frame(&mut h.switch).await,
@@ -24482,13 +24171,7 @@ mod tests {
         // A whole question decided for the row there, which is registered
         // again before it is recorded: the kernel's table does not record it,
         // and the line says so naming no box.
-        let question = dns_pins::tests::udp_payload_frame(
-            Ipv4Addr::from(LEASE),
-            40001,
-            SUBNET.dns_server(),
-            53,
-            &dns_pins::tests::dns_query("example.com"),
-        );
+        let question = query_from(Ipv4Addr::from(LEASE), 40001, "example.com");
         let facts = netcore::frame::parse_frame(&question);
         let (query, datagram) = super::kernel_facts::udp_datagram(&question, &facts)
             .expect("the question is a whole datagram");
@@ -25469,12 +25152,11 @@ mod tests {
         let mut h = gate_over(registry).await;
         let before = h.table.clock_reads();
         for port in [40000, 40001, 40002] {
-            let reply = dns_pins::tests::udp_payload_frame(
-                SUBNET.dns_server(),
-                53,
+            let reply = answer_toward(
                 Ipv4Addr::from(LEASE),
                 port,
-                &dns_pins::tests::dns_response("example.org", &[Ipv4Addr::new(203, 0, 113, 9)]),
+                "example.org",
+                Ipv4Addr::new(203, 0, 113, 9),
             );
             send_frame(&mut h.switch, &reply).await;
             assert_eq!(
@@ -25548,6 +25230,18 @@ mod tests {
     fn poison_while<T>(hold: impl FnOnce() -> T) {
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hold));
         assert!(caught.is_err(), "the closure panicked");
+    }
+
+    /// Reads `switch` within [`DEADLINE`] and expects its end: the gate
+    /// closed the switch side with no byte of `what` written on.
+    async fn expect_switch_closed(switch: &mut UnixStream, what: &str) {
+        let mut probe = [0u8; 1];
+        match tokio::time::timeout(DEADLINE, switch.read(&mut probe)).await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(n)) => panic!("{n} byte(s) of {what} reached the switch"),
+            Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
+            Err(_) => panic!("the gate left the switch side hanging"),
+        }
     }
 
     /// A DNS query for `name` from `src` at `port` to the resolver.
