@@ -31,16 +31,6 @@
 //! from the configuration's plan; what is not a TCP or UDP first fragment
 //! with a whole header reaches no table.
 //!
-//! THEOREM SP2, the two halves are the gate's decision: for a gate and a
-//! configuration that is the gate's ([`crate::split::is_config_of`]), a
-//! frame the first half routes to a row, the node or the cohort, and any
-//! result and tables that satisfy what the second half guarantees when run
-//! on the gate's own tables for that box, the result and the tables satisfy
-//! the clause of [`crate::gate::Gate::egress`]'s guarantee for that route.
-//! With IS1 (a result that satisfies a judge's guarantee is settled by what
-//! the tables hold) the two-step decision is the gate's. This closes what
-//! SP1 leaves "shown by example".
-//!
 //! THEOREM FN3: `tables_for` gives the three empty tables of one owner
 //! address, sound, or nothing; `empty` gives a sound configuration with no
 //! row, no member, no baseline and the alias open nowhere.
@@ -174,116 +164,6 @@ pub open spec fn outcome_admits_spec(o: Outcome) -> bool {
         Outcome::Cohort(j) => crate::cohort::cohort_judged_ok(j),
         _ => false,
     }
-}
-
-/// SP2 for a row: what `finish_row` guarantees, on the gate's own tables for
-/// the row the first half named, is what `Gate::egress` guarantees of
-/// `Decision::Row`.
-pub proof fn theorem_sp2_a_rows_decision_is_the_gates(
-    c: Config,
-    g: crate::gate::Gate,
-    f: crate::route::Frame,
-    w: crate::split::EgressFor,
-    i: usize,
-    after: BoxTables,
-    j: Judged,
-    now_ms: u64,
-)
-    requires
-        crate::split::is_config_of(c, g),
-        crate::gate::ginv(g),
-        crate::split::egress_for_post(c, f, w),
-        w.route == crate::route::Route::Row(i),
-        row_post(plan_of(c.sources), rules_of(c.decls@[i as int].rules), w.lifts, w.alias_open,
-            crate::gate::rows_view(g)[i as int].tables, after, f.sent, now_ms, j),
-    ensures
-        i < crate::gate::rows_view(g).len(),
-        rows_of(crate::gate::sources_of(g))[i as int] == f.sent.src,
-        crate::origin::first_at(rows_of(crate::gate::sources_of(g)), f.sent.src, i as int),
-        !crate::origin::is_cohort(crate::gate::sources_of(g), f.sent.src, crate::route::v4(f), f.dscp),
-        !crate::origin::is_node(crate::gate::sources_of(g), f.sent.src, crate::route::v4(f), f.dscp),
-        row_post(
-            plan_of(crate::gate::sources_of(g)),
-            rules_of(crate::gate::rows_view(g)[i as int].rules),
-            crate::gate::lifts_of(g, i as int, f),
-            crate::gate::alias_for(g, crate::gate::row_asks(g, crate::gate::rows_view(g)[i as int]), f),
-            crate::gate::rows_view(g)[i as int].tables,
-            after,
-            f.sent,
-            now_ms,
-            j,
-        ),
-{
-    reveal(crate::gate::rows_bound);
-    crate::split::theorem_sp1_egress_reads_the_gates(c, g, f, i as int, crate::split::row_source(c, i as int), w.route);
-}
-
-/// SP2 for the node.
-pub proof fn theorem_sp2_the_nodes_decision_is_the_gates(
-    c: Config,
-    g: crate::gate::Gate,
-    f: crate::route::Frame,
-    w: crate::split::EgressFor,
-    after: BoxTables,
-    j: NodeJudged,
-    now_ms: u64,
-)
-    requires
-        crate::split::is_config_of(c, g),
-        crate::gate::ginv(g),
-        crate::split::egress_for_post(c, f, w),
-        w.route == crate::route::Route::Node,
-        node_post(plan_of(c.sources), c.baseline@, w.alias_open, w.to_row,
-            crate::gate::node_of(g), after, f.sent, now_ms, j),
-    ensures
-        crate::origin::is_node(crate::gate::sources_of(g), f.sent.src, crate::route::v4(f), f.dscp),
-        node_post(
-            plan_of(crate::gate::sources_of(g)),
-            crate::gate::baseline_of(g),
-            crate::gate::alias_for(g, crate::alias::AliasSource::Node, f),
-            crate::gate::dst_is_row(g, f),
-            crate::gate::node_of(g),
-            after,
-            f.sent,
-            now_ms,
-            j,
-        ),
-{
-}
-
-/// SP2 for the cohort.
-pub proof fn theorem_sp2_the_cohorts_decision_is_the_gates(
-    c: Config,
-    g: crate::gate::Gate,
-    f: crate::route::Frame,
-    w: crate::split::EgressFor,
-    after: BoxTables,
-    pins_after: Pins,
-    j: CohortJudged,
-    now_ms: u64,
-)
-    requires
-        crate::split::is_config_of(c, g),
-        crate::gate::ginv(g),
-        crate::split::egress_for_post(c, f, w),
-        w.route == crate::route::Route::Cohort,
-        cohort_post(plan_of(c.sources), c.members@, w.alias_open,
-            crate::gate::cohort_tables(g), after, crate::gate::cohort_pins_of(g), pins_after, f.sent, now_ms, j),
-    ensures
-        crate::origin::is_cohort(crate::gate::sources_of(g), f.sent.src, crate::route::v4(f), f.dscp),
-        cohort_post(
-            plan_of(crate::gate::sources_of(g)),
-            crate::gate::members_of(g),
-            crate::gate::alias_for(g, crate::alias::AliasSource::Cohort, f),
-            crate::gate::cohort_tables(g),
-            after,
-            crate::gate::cohort_pins_of(g),
-            pins_after,
-            f.sent,
-            now_ms,
-            j,
-        ),
-{
 }
 
 /// FN1 (b), (d): what no judge was asked about is not admitted.

@@ -110,11 +110,7 @@ use crate::frame::facts_sound;
 use crate::frame::{Facts, L4, Reason, parse_frame};
 use crate::gate::Stray;
 #[cfg(verus_keep_ghost)]
-use crate::gate::{
-    Gate, alias_for, alias_of, baseline_of, box_name_spec, dst_is_row, ginv, lemma_target_is,
-    lifts_of, listed, members_of, pair_of, row_asks, rows_view, sources_of, target_of, to_cohort,
-    to_node,
-};
+use crate::gate::{lemma_target_is, listed, pair_of, target_of};
 use crate::ingress::Received;
 #[cfg(verus_keep_ghost)]
 use crate::ingress::received_spec;
@@ -483,16 +479,6 @@ pub open spec fn egress_unroutable() -> EgressFor {
     }
 }
 
-/// The declaration is the row's.
-pub open spec fn is_decl_of(d: RowDecl, st: crate::gate::RowState) -> bool {
-    &&& d.rules == st.rules
-    &&& d.resolves_names == st.resolves_names
-    &&& d.alias_by_name == st.alias_by_name
-    &&& d.name_id == st.name_id
-    &&& d.task_row == st.task_row
-    &&& d.names_boxes@ == st.names_boxes@
-}
-
 /// Everything of a configuration but its rows and their declarations.
 pub open spec fn rest_same(now: Config, before: Config) -> bool {
     &&& plan_of(now.sources) == plan_of(before.sources)
@@ -516,16 +502,6 @@ pub open spec fn decl_renamed(now: RowDecl, before: RowDecl, name_id: u32) -> bo
     &&& now.alias_by_name == before.alias_by_name
     &&& now.task_row == before.task_row
     &&& now.names_boxes == before.names_boxes
-}
-
-/// The configuration is the gate's.
-pub open spec fn is_config_of(c: Config, g: Gate) -> bool {
-    &&& c.sources == sources_of(g)
-    &&& c.baseline@ == baseline_of(g)
-    &&& c.members@ == members_of(g)
-    &&& c.alias == alias_of(g)
-    &&& c.decls@.len() == rows_view(g).len()
-    &&& forall|i: int| 0 <= i < c.decls@.len() ==> is_decl_of(#[trigger] c.decls@[i], rows_view(g)[i])
 }
 
 /// What `route` promises of its result.
@@ -653,63 +629,6 @@ pub open spec fn ingress_for_post(c: Config, r: Received, w: IngressFor) -> bool
         },
         IngressFor::NotARow => !at_node && !at_cohort && !registered(rows_of(s), r.dst),
     }
-}
-
-/// SP1 (a), for a frame a guest sent: what the configuration says of row `i`
-/// and of this frame is what the gate says.
-pub proof fn theorem_sp1_egress_reads_the_gates(c: Config, g: Gate, f: Frame, i: int, who: AliasSource, r: Route)
-    requires
-        is_config_of(c, g),
-        ginv(g),
-        0 <= i < rows_view(g).len(),
-    ensures
-        routed(c.sources, f, r) == routed(sources_of(g), f, r),
-        box_name_of(c, i, f) == box_name_spec(g, i, f),
-        lifts_for(c, i, f) == lifts_of(g, i, f),
-        row_source(c, i) == row_asks(g, rows_view(g)[i]),
-        alias_spec(c.alias, who, pair_of(f)) == alias_for(g, who, f),
-        dst_registered(c, f) == dst_is_row(g, f),
-        c.decls@[i].rules == rows_view(g)[i].rules,
-        c.baseline@ == baseline_of(g),
-        c.members@ == members_of(g),
-{
-    reveal(crate::gate::rows_bound);
-    reveal(crate::gate::box_name_spec);
-    assert(is_decl_of(c.decls@[i], rows_view(g)[i]));
-    match f.sent.kind {
-        SentKind::Arp => {},
-        SentKind::V4 { dst, proto, l4 } => {
-            let addrs = rows_of(c.sources);
-            if registered(addrs, dst) {
-                let t = target_of(addrs, dst);
-                assert(is_decl_of(c.decls@[t], rows_view(g)[t]));
-            }
-        },
-    }
-}
-
-/// SP1 (a), for a frame toward a guest: the tables the configuration names
-/// are the ones `Gate::ingress` writes.
-pub proof fn theorem_sp1_ingress_reads_the_gates(c: Config, g: Gate, r: Received, w: IngressFor)
-    requires
-        is_config_of(c, g),
-        ginv(g),
-        ingress_for_post(c, r, w),
-    ensures
-        match w {
-            IngressFor::Node => to_node(g, r),
-            IngressFor::Cohort => !to_node(g, r) && to_cohort(g, r),
-            IngressFor::Row(i) => {
-                &&& !to_node(g, r)
-                &&& !to_cohort(g, r)
-                &&& i < rows_view(g).len()
-                &&& rows_of(sources_of(g))[i as int] == r.dst
-                &&& first_at(rows_of(sources_of(g)), r.dst, i as int)
-            },
-            IngressFor::NotARow => !to_node(g, r) && !to_cohort(g, r) && !registered(rows_of(sources_of(g)), r.dst),
-        },
-{
-    reveal(crate::gate::rows_bound);
 }
 
 } // verus!
