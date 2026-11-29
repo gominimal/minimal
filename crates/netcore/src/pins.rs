@@ -47,8 +47,6 @@
 //!       every expired address of one name, and after it a name at its quota
 //!       holds only addresses that have not expired;
 //!   (i) the admitted table never holds one address under two names.
-//!
-//! When `expire` runs is the caller's.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -499,23 +497,6 @@ pub open spec fn resolve_post(before: Pins, after: Pins, name: u32, txid: u16, p
         },
         None => asked(after) == asked(before) && admitted(after) == admitted(before),
     }
-}
-
-/// What `expire` promises of its result and of the tables before and after.
-pub open spec fn expire_post(before: Pins, after: Pins, now_ms: u64, budget: usize, r: usize) -> bool {
-    &&& same_limits(after, before)
-    &&& r <= budget
-    &&& asked(after).len() + admitted(after).len() + flows(after).len() + r
-        == asked(before).len() + admitted(before).len() + flows(before).len()
-    &&& subset_of(asked(after), asked(before))
-    &&& subset_of(admitted(after), admitted(before))
-    &&& subset_of(flows(after), flows(before))
-    &&& keeps_live(asked(after), asked(before), now_ms)
-    &&& keeps_live(admitted(after), admitted(before), now_ms)
-    &&& keeps_live(flows(after), flows(before), now_ms)
-    &&& r < budget ==> none_expired(asked(after), now_ms)
-        && none_expired(admitted(after), now_ms)
-        && none_expired(flows(after), now_ms)
 }
 
 /// What `egress` promises of its result and of the tables before and after.
@@ -2371,30 +2352,6 @@ impl Pins {
         self.flows.len()
     }
 
-    /// Removes expired entries from the three tables, at most `budget` in all,
-    /// and returns how many. An entry that has not expired is never removed.
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires
-            pinv(*old(self)),
-        ensures
-            pinv(*final(self)),
-            expire_post(*old(self), *final(self), now.ms, budget, r),
-    ))]
-    pub fn expire(&mut self, now: Instant, budget: usize) -> usize {
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            reveal(pinv);
-        }
-        let a = self.asked.expire(now, budget);
-        let b = self.admitted.expire(now, budget - a);
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            lemma_unique_subset(sview(self.admitted), sview(old(self).admitted));
-        }
-        let c = self.flows.expire(now, budget - a - b);
-        a + b + c
-    }
-
     /// Ends everything: the box stopped, or its row was replaced.
     #[cfg_attr(verus_keep_ghost, verus_spec(
         requires
@@ -2559,7 +2516,7 @@ mod tests {
         let mut p = Pins::new(OWNER, L).unwrap();
         assert_eq!(p.ask(0, 7, 5000, Instant { ms: 0 }), Asked::Recorded);
         let a = p.answer(0, 7, 5000, 0).unwrap();
-        let _ = p.expire(Instant { ms: 1_000_000 }, 16);
+        let _ = p.release_expired(0, 1_000_000);
         assert_eq!(p.admit(&a, A), Admitted::New);
         assert_eq!(
             p.egress(A, None, Instant { ms: 1_000_000 }),

@@ -132,16 +132,6 @@ pub open spec fn tcp_opening(r: Received) -> bool {
     r.proto == TCP && r.l4.flags & SYN != 0 && r.l4.flags & ACK == 0
 }
 
-/// Whether the frame is delivered.
-pub open spec fn delivers(s: Seen) -> bool {
-    match s {
-        Seen::Passed => true,
-        Seen::ProxyOpening => false,
-        Seen::Noted(_) => true,
-        Seen::Flow(x) => x != Inbound::TableFull && x != Inbound::NotThisBox,
-    }
-}
-
 /// What `observe` promises of its result and of the tables before and after.
 #[verifier::opaque]
 pub open spec fn seen_post(proxy: int, before: BoxTables, after: BoxTables, r: Received, published: bool, now_ms: u64, s: Seen) -> bool {
@@ -209,7 +199,7 @@ pub open spec fn malformed(why: Reason) -> bool {
 }
 
 /// Whether a frame the tables are not given is delivered. Of a frame for
-/// the tables it says nothing: `delivers` does, of what the tables did.
+/// the tables it says nothing.
 pub open spec fn heard_delivers(h: Heard) -> bool {
     h != Heard::ShortHeader && !(h is Malformed)
 }
@@ -399,27 +389,6 @@ pub fn observe(proxy: u32, t: &mut BoxTables, r: Received, published: bool, now:
     Seen::Flow(t.flows.inbound(c, r.l4.flags, now))
 }
 
-/// Whether a result delivers the frame.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == delivers(s),
-))]
-pub fn seen_delivers(s: Seen) -> bool {
-    match s {
-        Seen::Passed => true,
-        Seen::ProxyOpening => false,
-        Seen::Noted(_) => true,
-        Seen::Flow(x) => match x {
-            Inbound::TableFull => false,
-            Inbound::NotThisBox => false,
-            Inbound::Opened => true,
-            Inbound::Refreshed { .. } => true,
-            Inbound::Ended => true,
-            Inbound::Untracked => true,
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,7 +512,6 @@ mod tests {
             Instant { ms: 0 },
         );
         assert_eq!(opening, Seen::ProxyOpening);
-        assert!(!seen_delivers(opening));
         assert_eq!(
             observe(
                 PROXY,
@@ -580,7 +548,6 @@ mod tests {
         );
         let third = observe(PROXY, &mut t, rcv(GW, TCP, 3, SYN), true, Instant { ms: 0 });
         assert!(matches!(third, Seen::Flow(Inbound::TableFull)));
-        assert!(!seen_delivers(third));
         // An established flow keeps refreshing at the cap.
         assert_eq!(
             observe(PROXY, &mut t, rcv(GW, TCP, 1, ACK), true, Instant { ms: 1 }),

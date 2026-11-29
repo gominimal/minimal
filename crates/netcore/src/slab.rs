@@ -1670,38 +1670,6 @@ impl Slab {
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 impl Slab {
-    /// The deadline of `(row, key)`, if the table holds it.
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires
-            sinv(*self),
-        ensures
-            r.is_some() == holds(sview(*self), row, key),
-            match r {
-                Some(d) => exists|v: u32| #[trigger] has(sview(*self), Entry { row, key, deadline_ms: d, value: v }),
-                None => true,
-            },
-    ))]
-    pub fn get(&self, row: u32, key: u64) -> Option<u64> {
-        match self.find(row, key) {
-            Some(i) => {
-                let e = self.at(i);
-                #[cfg(verus_keep_ghost)]
-                proof! {
-                    assert(sview(*self)[i as int] == Entry { row, key, deadline_ms: e.deadline_ms, value: e.value });
-                    assert(has(sview(*self), Entry { row, key, deadline_ms: e.deadline_ms, value: e.value }));
-                    // The witness for the value, stated on the result as the contract states it.
-                    let r: Option<u64> = Some(e.deadline_ms);
-                    assert(match r {
-                        Some(d) => exists|v: u32| #[trigger] has(sview(*self), Entry { row, key, deadline_ms: d, value: v }),
-                        None => true,
-                    });
-                }
-                Some(e.deadline_ms)
-            }
-            None => None,
-        }
-    }
-
     /// Whether the table holds `(row, key)` in an entry that has not
     /// expired. Changes nothing.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -2996,7 +2964,7 @@ mod tests {
             t.insert_reclaiming(1, 1, Instant { ms: 60 }, 4, Instant { ms: 10 }),
             Inserted::Refreshed
         );
-        assert_eq!(t.get(1, 1), Some(60));
+        assert_eq!(t.entry(1, 1).map(|e| e.deadline_ms), Some(60));
     }
 
     #[test]
@@ -3006,8 +2974,8 @@ mod tests {
         assert_eq!(t.insert(1, 9, Instant { ms: 20 }, 2), Inserted::New);
         assert_eq!(t.insert(3, 7, Instant { ms: 30 }, 3), Inserted::New);
         assert!(t.remove(2, 7));
-        assert_eq!(t.get(2, 7), None);
-        assert_eq!(t.get(1, 9), Some(20));
+        assert_eq!(t.entry(2, 7).map(|e| e.deadline_ms), None);
+        assert_eq!(t.entry(1, 9).map(|e| e.deadline_ms), Some(20));
         assert!(t.live(1, 9, Instant { ms: 19 }));
         assert!(!t.live(1, 9, Instant { ms: 20 }));
         assert!(!t.live(2, 7, Instant { ms: 0 }));
@@ -3079,7 +3047,7 @@ mod tests {
         assert_eq!(t.release_expired(3, Instant { ms: 10 }), 0);
         assert_eq!(t.release_expired(1, Instant { ms: 10 }), 1);
         assert_eq!(t.len(), 3);
-        assert_eq!(t.get(2, key(7, 3, 80)), Some(5));
+        assert_eq!(t.entry(2, key(7, 3, 80)).map(|e| e.deadline_ms), Some(5));
         assert_eq!(t.remove_ends(7, 82), 0);
         assert_eq!(t.remove_ends(7, 80), 1);
         assert_eq!(
@@ -3202,18 +3170,24 @@ mod tests {
         assert_eq!(t.slab.len(), 2 * cap);
         assert_eq!(t.order.iter().copied().max(), Some((2 * cap - 1) as u16));
         assert_eq!(t.len(), cap);
-        assert_eq!(t.get(1, 0), None);
-        assert_eq!(t.get(2, 0), Some(20));
-        assert_eq!(t.get(2, (cap - 1) as u64), Some(20 + (cap - 1) as u64));
+        assert_eq!(t.entry(1, 0).map(|e| e.deadline_ms), None);
+        assert_eq!(t.entry(2, 0).map(|e| e.deadline_ms), Some(20));
+        assert_eq!(
+            t.entry(2, (cap - 1) as u64).map(|e| e.deadline_ms),
+            Some(20 + (cap - 1) as u64)
+        );
         assert_eq!(t.row_count(2), cap);
         // No slot is left: the next new entry rewrites the slab.
         assert!(t.remove(2, 0));
         assert_eq!(t.insert(3, 5, Instant { ms: 30 }, 1), Inserted::New);
         assert_eq!(t.slab.len(), cap);
         assert_eq!(t.len(), cap);
-        assert_eq!(t.get(3, 5), Some(30));
-        assert_eq!(t.get(2, 1), Some(21));
-        assert_eq!(t.get(2, (cap - 1) as u64), Some(20 + (cap - 1) as u64));
+        assert_eq!(t.entry(3, 5).map(|e| e.deadline_ms), Some(30));
+        assert_eq!(t.entry(2, 1).map(|e| e.deadline_ms), Some(21));
+        assert_eq!(
+            t.entry(2, (cap - 1) as u64).map(|e| e.deadline_ms),
+            Some(20 + (cap - 1) as u64)
+        );
         assert_eq!(t.row_count(2), cap - 1);
     }
 
@@ -3231,13 +3205,13 @@ mod tests {
             t.insert_reclaiming(7, 7, Instant { ms: 99 }, 0, Instant { ms: 10 }),
             Inserted::New
         );
-        assert_eq!(t.get(1, 3), None);
-        assert_eq!(t.get(1, 9), Some(5));
-        assert_eq!(t.get(2, 1), Some(5));
+        assert_eq!(t.entry(1, 3).map(|e| e.deadline_ms), None);
+        assert_eq!(t.entry(1, 9).map(|e| e.deadline_ms), Some(5));
+        assert_eq!(t.entry(2, 1).map(|e| e.deadline_ms), Some(5));
         assert_eq!(t.expire(Instant { ms: 10 }, 1), 1);
-        assert_eq!(t.get(1, 9), None);
-        assert_eq!(t.get(2, 1), Some(5));
-        assert_eq!(t.get(7, 7), Some(99));
+        assert_eq!(t.entry(1, 9).map(|e| e.deadline_ms), None);
+        assert_eq!(t.entry(2, 1).map(|e| e.deadline_ms), Some(5));
+        assert_eq!(t.entry(7, 7).map(|e| e.deadline_ms), Some(99));
     }
 }
 
@@ -3569,7 +3543,6 @@ mod proofs {
         let held = kani_lookup(s, row, key);
         assert!(t.len() == s.len());
         assert!(t.entry(row, key) == held);
-        assert!(t.get(row, key) == held.map(|e| e.deadline_ms));
         assert!(
             t.live(row, key, Instant { ms: now }) == matches!(held, Some(e) if e.deadline_ms > now)
         );

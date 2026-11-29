@@ -22,8 +22,7 @@
 //!       answers the latest connect on those ports and no earlier one: no
 //!       other operation puts a number at those ports
 //!       (`theorem_n1_connect_elsewhere_adds_nothing`,
-//!       `theorem_n1_refusal_adds_nothing`; an expiry and `clear` only
-//!       remove);
+//!       `theorem_n1_refusal_adds_nothing`; an expiry only removes);
 //!   (d) a connect is not noted for want of room only when its client's row,
 //!       or the table, is full of notes that have not expired;
 //!   (e) the table keeps G7: a hard capacity, and a quota per client address,
@@ -481,21 +480,6 @@ impl Notes {
         self.box_addr
     }
 
-    /// How many notes have not expired at `now_ms`. Changes nothing.
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires
-            ninv(*self),
-        ensures
-            r == crate::table::live_number(table(*self), now.ms),
-    ))]
-    pub fn live_count(&self, now: Instant) -> usize {
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            reveal(ninv);
-        }
-        self.pool.live_count(now)
-    }
-
     /// Whether the table holds an unexpired note for this client and port
     /// pair, whatever number it acknowledges. Changes nothing.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -643,38 +627,6 @@ impl Notes {
     ))]
     pub fn len(&self) -> usize {
         self.pool.len()
-    }
-
-    /// Removes the note for this client and pair of ports if it has expired
-    /// at `now_ms`, in place, and says whether it did. No other note changes.
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires
-            ninv(*old(self)),
-        ensures
-            ninv(*final(self)),
-            same_frame(*final(self), *old(self)),
-            r == crate::sweep::expired_held(table(*old(self)), client, note_key(client_port, box_port), now.ms),
-            crate::sweep::dropped_if_expired(
-                table(*final(self)),
-                table(*old(self)),
-                client,
-                note_key(client_port, box_port),
-                now.ms,
-            ),
-    ))]
-    pub fn drop_expired(
-        &mut self,
-        client: u32,
-        client_port: u16,
-        box_port: u16,
-        now: Instant,
-    ) -> bool {
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            reveal(ninv);
-        }
-        self.pool
-            .drop_expired(client, key(client_port, box_port), now)
     }
 }
 

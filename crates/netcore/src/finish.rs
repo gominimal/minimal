@@ -37,9 +37,7 @@
 //! reaches no table.
 //!
 //! THEOREM FN3: `tables_for` gives the three empty tables of one owner
-//! address, sound, or nothing; `empty` gives a sound configuration with no
-//! row, no member and no baseline entry, with the alias state the caller
-//! gives.
+//! address, sound, or nothing.
 //!
 //! Not here: that the tables are locked, and the configuration read, for the
 //! length of both halves. That is the caller's, and is why the two halves
@@ -50,7 +48,6 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-use crate::alias::AliasState;
 #[cfg(verus_keep_ghost)]
 use crate::cohort::cohort_post;
 use crate::cohort::{CohortJudged, judge_cohort};
@@ -67,7 +64,6 @@ use crate::judge::{owners_same, pins_same, row_post, tinv};
 use crate::node::node_post;
 use crate::node::{NodeJudged, judge_node};
 use crate::notes::Notes;
-use crate::origin::Sources;
 #[cfg(verus_keep_ghost)]
 use crate::origin::{plan_of, rows_of, sinv};
 use crate::pins::Pins;
@@ -409,33 +405,6 @@ pub fn tables_for(addr: u32, l: TableLimits) -> Option<BoxTables> {
         }
     };
     Some(BoxTables { flows, notes, pins })
-}
-
-/// A configuration with no row, no member and no baseline entry, over
-/// sources that hold no row, with the alias's state as the caller gives it:
-/// which ports the host's own listeners hold there is the caller's to say,
-/// and this function makes no state of its own for it. FN3.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    requires
-        sinv(sources),
-        rows_of(sources).len() == 0,
-    ensures
-        cinv(r),
-        r.sources == sources,
-        r.decls@.len() == 0,
-        r.baseline@.len() == 0,
-        r.members@.len() == 0,
-        r.alias == alias,
-))]
-pub fn empty(sources: Sources, alias: AliasState) -> Config {
-    Config {
-        sources,
-        decls: Vec::new(),
-        baseline: Vec::new(),
-        members: Vec::new(),
-        alias,
-    }
 }
 
 #[cfg(test)]

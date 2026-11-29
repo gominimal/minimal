@@ -62,7 +62,7 @@
 //!       record it does not hold, at its capacity: as the sweep, at most
 //!       once in its interval (SW1 (c)), and as the pass of (q), only as (r)
 //!       says; the instant of the last sweep moves with the sweep and at no
-//!       other time, and `clear` forgets it.
+//!       other time.
 //!   (n) with `evict_after` set, a sweep that was due at the capacity and
 //!       found nothing expired gives up one record that has not expired,
 //!       and the opening frame takes its room. The record is the first, by
@@ -88,7 +88,7 @@
 //!       place, and one that a side has not finished is not touched;
 //!   (r) the pass of (q) runs only while the table's mark is set. A segment
 //!       that leaves its record closed by both sides sets the mark and
-//!       nothing else does; the pass and `clear` clear it and nothing else
+//!       nothing else does; the pass clears it and nothing else
 //!       does; with the mark clear the table holds no such record. So
 //!       between two passes a conversation was closed by both sides, and an
 //!       opening that finds the mark clear reads no more than (k)'s sweep.
@@ -99,7 +99,7 @@
 //! An expired record admits nothing. It stays until a frame of its own
 //! conversation touches it (a reply, or an inbound frame that does not open,
 //! removes it; an opening frame reopens it in place), a sweep at the
-//! capacity, `end_port` or `clear`.
+//! capacity or `end_port`.
 //!
 //! Not here: whether a live record still names the peer that opened it after
 //! an address is reused. When a port's records end is the caller's to say.
@@ -3045,31 +3045,6 @@ impl Flows {
         n
     }
 
-    /// Ends every record: the box stopped, or its ingress was revoked. The
-    /// table is as one that has not swept, with its mark clear.
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        requires
-            finv(*old(self)),
-        ensures
-            finv(*final(self)),
-            same_frame(*final(self), *old(self)),
-            table(*final(self)).len() == 0,
-            throttle_of(*final(self)).last_ms.is_none(),
-            !mark_of(*final(self)),
-    ))]
-    pub fn clear(&mut self) {
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            reveal(finv);
-        }
-        self.pool.clear();
-        self.throttle = Throttle {
-            interval_ms: self.throttle.interval_ms,
-            last_ms: None,
-        };
-        self.may_hold_closed = false;
-    }
-
     /// When the table last swept at its capacity, if it has.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         ensures r == throttle_of(*self).last_ms,
@@ -3794,15 +3769,6 @@ mod tests {
         c.box_addr = BOX + 1;
         assert_eq!(f.inbound(c, SYN, Instant { ms: 0 }), Inbound::NotThisBox);
         assert_eq!(f.len(), 0);
-    }
-
-    #[test]
-    fn clear_ends_every_record() {
-        let mut f = flows();
-        let c = conv(TCP, 1, 40000, 8080);
-        assert_eq!(f.inbound(c, SYN, Instant { ms: 0 }), Inbound::Opened);
-        f.clear();
-        assert!(!f.reply(c, ACK, Instant { ms: 1 }));
     }
 
     #[test]

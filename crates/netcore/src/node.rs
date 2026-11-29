@@ -34,8 +34,7 @@
 //! (registry row NC44).
 //!
 //! THEOREM NJ3: a DNS admission lifts a frame of the node only when the arm
-//! is `Unpinned` and the frame is TCP to port 443 ([`fetch_shaped`], which
-//! [`is_fetch_shaped`] returns).
+//! is `Unpinned` and the frame is TCP to port 443 (`fetch_shaped`).
 //!
 //! THEOREM NJ2, for a frame without ports (a fragment that is not the first,
 //! or a protocol that has none): it is never a reply or a refusal, never to
@@ -355,24 +354,6 @@ pub proof fn theorem_nj2_no_port_opening_admits_a_frame_without_ports(
 }
 
 } // verus!
-
-/// Whether the frame has the shape the node's DNS admission is for. A caller
-/// that still holds the node's tables itself asks this before it lets a DNS
-/// admission lift `NodeArm::Unpinned`, and holds no port number. NJ3.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures
-        r == fetch_shaped(*sent),
-))]
-pub fn is_fetch_shaped(sent: &Sent) -> bool {
-    match sent.kind {
-        SentKind::Arp => false,
-        SentKind::V4 { proto, l4, .. } => match l4 {
-            Some(x) => proto == PROTO_TCP && x.dport == NODE_FETCH_PORT,
-            None => false,
-        },
-    }
-}
 
 /// The arm that decides a frame from the node. NV1.
 #[cfg_attr(verus_keep_ghost, verus_verify)]

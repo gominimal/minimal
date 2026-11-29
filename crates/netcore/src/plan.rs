@@ -274,31 +274,6 @@ impl Plan {
         self.network <= addr && addr <= self.broadcast()
     }
 
-    /// Whether the whole block is inside 100.64.0.0/10. `Plan::new` does not
-    /// require it.
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires wf(*self),
-        ensures r == spec_shared(*self),
-    ))]
-    pub fn in_shared_range(&self) -> bool {
-        self.network >= 0x6440_0000 && self.broadcast() <= 0x647f_ffff
-    }
-
-    /// Whether `addr` is one of the switch's own seven addresses.
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires wf(*self),
-        ensures r == spec_reserved(*self, addr as int),
-    ))]
-    pub fn is_reserved(&self, addr: u32) -> bool {
-        addr == self.network()
-            || addr == self.gateway()
-            || addr == self.cohort()
-            || addr == self.proxy_peer()
-            || addr == self.node()
-            || addr == self.host_alias()
-            || addr == self.broadcast()
-    }
-
     /// Whether `addr` may be leased to a box or a task.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires wf(*self),
@@ -334,7 +309,6 @@ mod tests {
     #[test]
     fn the_cohort_address_is_not_leasable() {
         let p = Plan::new(ip(100, 64, 0, 0), 16).unwrap();
-        assert!(p.is_reserved(p.cohort()));
         assert!(!p.is_leasable(p.cohort()));
     }
 
@@ -351,16 +325,6 @@ mod tests {
             Plan::new(ip(100, 64, 0, 0), 30),
             Err(PlanError::PrefixOutOfRange)
         );
-    }
-
-    #[test]
-    fn a_block_is_in_the_shared_range_only_if_all_of_it_is() {
-        assert!(Plan::new(0x6440_0000, 24).unwrap().in_shared_range());
-        assert!(Plan::new(0x647f_ff00, 24).unwrap().in_shared_range());
-        assert!(Plan::new(0x6440_0000, 10).unwrap().in_shared_range());
-        assert!(!Plan::new(0x6400_0000, 8).unwrap().in_shared_range());
-        assert!(!Plan::new(0x6480_0000, 24).unwrap().in_shared_range());
-        assert!(!Plan::new(0x0a00_0000, 29).unwrap().in_shared_range());
     }
 
     #[test]
@@ -416,15 +380,5 @@ mod proofs {
             assert!(first <= u64::from(a) && u64::from(a) <= last);
             assert!(a != reserved[i]);
         }
-        // `is_reserved` is membership in that array
-        let mut member = false;
-        let mut k = 0;
-        while k < 7 {
-            if reserved[k] == a {
-                member = true;
-            }
-            k += 1;
-        }
-        assert!(p.is_reserved(a) == member);
     }
 }
