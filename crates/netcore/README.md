@@ -53,7 +53,7 @@ A module uses modules of its own layer and of the layers below, and no other.
 | | `judge` | A row's whole egress decision | J1, J2 |
 | | `node`, `cohort` | The node address's and the host-address cohort's decision tables and whole decisions | NV1 to NV7, NJ1 to NJ3; CV1 to CV8, CJ1, CJ2 |
 | | `answer` | A DNS answer, from the addresses a reply carried to what the box's tables hold | TA1 to TA5 |
-| 5, composition | `gate` | Types and specifications the composition modules share | GR1, GD2 |
+| 5, composition | `gate` | Types and specifications the composition modules share | GR1, GD1, GD2 |
 | | `split` | Entry points that decide from a frame's bytes for one box, without the whole gate | SP1, EP1 to EP3, CF1 |
 | | `finish` | Entry points that take a frame's facts through one box's tables to an outcome, in both directions | FN1 to FN3 |
 | | `ingress` | What a frame toward a box does to that box's tables | IG1, IG2, IG3 |
