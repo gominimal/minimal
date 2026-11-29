@@ -643,6 +643,14 @@ def judge_fixture(scratch, crate, gate, message, run_id="selftest", run_info=Non
 
 # The error the copy of JUDGED shows, at the place the recorded run names for it.
 REJECTED = "error: postcondition not satisfied\n   --> src/alias.rs:238:5\n"
+# Verus's resource-limit lines, as its output writes them: an error for each kind of query, and a note of the same
+# words, which is not an error and is not read.
+RLIMIT_BODY = ("error: function body check: resource limit (rlimit) exceeded; consider rerunning with `--profile` for "
+               "more details\n   --> src/alias.rs:157:1\n")
+RLIMIT_LOOP = ("error: while loop: resource limit (rlimit) exceeded; consider rerunning with `--profile` for more "
+               "details\n    --> src/alias.rs:157:1\n")
+RLIMIT_NOTE = ("note: function body check: resource limit (rlimit) exceeded; consider rerunning with `--profile` for "
+               "more details\n   --> src/alias.rs:157:1\n")
 
 
 # Edits of copies of the controls, and what `controls.py --check` must say: a text its output must hold (an
@@ -689,14 +697,22 @@ CONTROLS = [
 ]
 
 # What --judge must write of one copy's verifier output: (what, message, RUN-INFO.txt or None, the digest the cut
-# names or None, a text the run file must hold, a text it must not hold, edits of the copy before the run).
+# names or None, a text the run file must hold (or several), a text it must not hold, edits of the copy before the
+# run). What --judge prints is read with the file.
 JUDGE = [
     ("an error whose message names the resource limit, and is not its message, is a place",
      "error: the rlimit attribute is not allowed here\n   --> src/alias.rs:238:5\n", None, None,
      "\talias.rs:238 alias_open\t\t", "alias_open rlimit", []),
-    ("the resource limit's own message is a cost, beside the place",
-     "error: Resource limit (rlimit) exceeded\n   --> src/alias.rs:157:1\n" + REJECTED, None, None,
+    ("a function body's resource limit is a cost, beside the place", RLIMIT_BODY + REJECTED, None, None,
      "\talias.rs:238 alias_open\talias.rs:157 theorem_ao5 rlimit None\t", None, []),
+    ("a loop's resource limit is a cost, beside the place", RLIMIT_LOOP + REJECTED, None, None,
+     "\talias.rs:238 alias_open\talias.rs:157 theorem_ao5 rlimit None\t", None, []),
+    ("the note of the same words is neither a place nor a cost", RLIMIT_NOTE + REJECTED, None, None,
+     "\talias.rs:238 alias_open\t\t", "theorem_ao5", []),
+    ("the resource limit in another wording is a place, and said", "error: Resource limit (rlimit) exceeded\n"
+     "   --> src/alias.rs:157:1\n" + REJECTED, None, None,
+     ("\talias.rs:157 theorem_ao5; alias.rs:238 alias_open\t\t",
+      "alias:1: a place whose message names the resource limit but is not its message"), "theorem_ao5 rlimit", []),
     ("places written in the order of file, line and name, not as the verifier printed them",
      REJECTED + "error: assertion failed\n   --> src/alias.rs:157:1\n", None, None,
      "\talias.rs:157 theorem_ao5; alias.rs:238 alias_open\t", None, []),
@@ -772,8 +788,10 @@ def judge_attempt(what, message, run_info, cut_digest, holds, lacks, edits, verb
         done = subprocess.run([sys.executable, "-I", "-B", os.path.join(gate, "controls.py"), "--judge"] + arguments,
                               capture_output=True, text=True, check=False)
         written = os.path.join(gate, "results", "selftest.tsv")
-        text = open(written, encoding="utf-8").read() if os.path.isfile(written) else ""
-    right = holds in text and (lacks is None or lacks not in text)
+        # what it wrote, and what it said: a place it took for no cost is said
+        text = (open(written, encoding="utf-8").read() if os.path.isfile(written) else "") + done.stdout
+    right = all(one in text for one in (holds if isinstance(holds, tuple) else (holds,))) and (
+        lacks is None or lacks not in text)
     print(f"{'ok        ' if right else 'WRONG     '} {what}: {'as named' if right else 'not as named'}")
     if verbose or not right:
         for line in (text or done.stdout + done.stderr).splitlines()[:8]:

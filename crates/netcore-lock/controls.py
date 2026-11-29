@@ -24,7 +24,8 @@ summary with a verified count above 0 and 0 errors; no summary, a compiler error
 A fail_in name may be `fn`, `Impl::fn` or `module::fn` (module = the file's stem). A place answers to a name when
 the name is its function's, its `Impl::fn` or its `module::fn`; --check refuses a live control's name that no
 function, or more than one, of the verified part of the crate answers to.
-An error whose message is exactly Verus's resource-limit message (RLIMIT) is `cost`: recorded with its function and
+An error whose first line is Verus's resource-limit message (RLIMIT: `error: <kind>: resource limit (rlimit)
+exceeded`, then optionally `; ...`) is `cost`: recorded with its function and
 the function's rlimit total in the run, it does not count against fail_in; a control whose only errors are cost is
 `not_judged`, never rejected. Any other error is a place, whatever words its message holds.
 The enclosing function of each observed place is computed from that control's own copy by scan.py.
@@ -67,8 +68,9 @@ DEFAULTS = {'kind': 'verus', 'clause': '', 'what': '', 'confirmed': 'seeded'}
 ORDER = ['id', 'module', 'kind', 'clause', 'what', 'fail_in', 'state', 'reason', 'confirmed', 'harness', 'test', 'edit']
 # The columns of a run file, in order.
 COLUMNS = ['id', 'text', 'control', 'verdict', 'verified', 'errors', 'places', 'cost', 'note']
-# Verus's message for an error that is the solver's resource limit, as the whole first line of the error.
-RLIMIT = re.compile(r'error: Resource limit \(rlimit\) exceeded(?:; .*)?')
+# Verus's message for an error that is the solver's resource limit, as the whole first line of the error: the kind
+# of query (the saved outputs hold `function body check` and `while loop`), then the limit, then Verus's advice.
+RLIMIT = re.compile(r'error: [A-Za-z]+(?: [A-Za-z]+)*: resource limit \(rlimit\) exceeded(?:; .*)?')
 # What a run file's `cost` numbers are.
 COST = ('# cost: each number is the function\'s `rlimit` in the verifier\'s per-function breakdown of this run '
         '(times-ms.smt.smt-run-module-times[].function-breakdown): its total over its queries, not the count at '

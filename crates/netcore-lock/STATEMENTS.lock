@@ -11786,8 +11786,8 @@ axioms/REGISTRY.md:| Id | What became of it |
 
 ==== the gates themselves (sha256; a change here is reviewed in the script's own diff)
   71a06d6480ec358bf2b70c023cba8dea508467986dfdc68f9e02fc01a1538a87  statements.py
-  55492fc80eea4700518aa8e58ffb4514f111bf172b3c724fd2abb55d4f736524  statements_selftest.py
+  229f72cd6757cc74c89e12bf93f3a94fa02dd0584b26144ecb3955c80e4931ab  statements_selftest.py
   7a33de323873bd6e5a52635e68cedcc8437e1ae36a704b78c5fc1df802264b7c  view.py
-  8176fa45a31c80f730201631d2fba120d3a260ab3f444eb7265f24a93a6dbceb  controls.py
+  6595bd77369141e54e080d80e632b4921be8e05d2d9c332d1c2bc44128a02ec0  controls.py
   9da03cf5b93ca2968a522a968aab640dac151b55cea1ce162fdb3e94e166539a  scan.py
   4f15198bbd142a9650d426b967539e41df7a78dbff2055d9583dbe819b00fe76  coverage-by-statement.py
