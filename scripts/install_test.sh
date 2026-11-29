@@ -4502,6 +4502,11 @@ case_state_archive_on_upgrade_from_0_7() {
     want_ok "the card names min box attach (R10.5)" \
         grep -q "> min box attach <box>  *open a shell in a box, and start it again if it stopped" "$OUT"
     want_ok "the card names min box rm (R10.5)" grep -q "> min box rm <box>  *remove a box" "$OUT"
+    _sa1_cols="$(awk '/> min box list --all /{print index($0, "list your boxes")}
+        /> min box attach <box> /{print index($0, "open a shell")}
+        /> min box rm <box> /{print index($0, "remove a box")}' "$OUT" | sort -u)"
+    check 1 "$(printf '%s\n' "$_sa1_cols" | wc -l | tr -d ' ')" \
+        "the card's box rows start their descriptions in one column (R10.5)"
     want_ok "the card says where the copy is (R10.5)" \
         grep -qF "A copy of the box state from Minimal 0.7.3 is in ~/xdg-state/minimal.0.7.3." "$OUT"
     check "$h_minimald" "$(hash_file "$HSA/bin/minimald")" "the upgrade still swaps the binaries (R5.7)"

@@ -205,8 +205,9 @@ boxes that you made on 0.8 are lost when you go back.
    0.7 release that you had. The `go.minimal.dev` command does not take
    `--version`. Replace `<0.8.x>` with the version number that
    `min --version` prints now. Replace `<0.7.x>` with the version that you
-   noted before the upgrade. The name of a copy that the installer made ends
-   with that version, such as `minimal.0.7.3`:
+   noted before the upgrade. The installer names its copy after that version,
+   such as `minimal.0.7.3`. When that name exists already, the installer adds
+   more numbers after it, such as `minimal.0.7.3.1795908300`:
 
    ```shell
    curl --proto "=https" --tlsv1.2 -fsSL https://storage.googleapis.com/minimal-one/versions/<0.8.x>/install.sh | sh -s -- --version <0.7.x>

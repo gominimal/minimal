@@ -2302,7 +2302,7 @@ say "  $mark ${b}min$rst                               ${dim}build the sandbox a
 if [ -n "$upgrade_from_0_7" ]; then
     say ""
     say "  ${dim}Your boxes from Minimal $upgrade_from_0_7 are kept.$rst"
-    say "  $mark ${b}min box list --all$rst               ${dim}list your boxes in every project$rst"
+    say "  $mark ${b}min box list --all$rst                ${dim}list your boxes in every project$rst"
     say "  $mark ${b}min box attach <box>$rst              ${dim}open a shell in a box, and start it again if it stopped$rst"
     say "  $mark ${b}min box rm <box>$rst                  ${dim}remove a box$rst"
     if [ -n "$archive_dest" ]; then
