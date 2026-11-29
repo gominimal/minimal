@@ -64,13 +64,16 @@ use crate::judge::{owned_by, owners_same, pins_same, row_post, tinv};
 use crate::node::node_post;
 use crate::node::{NodeJudged, judge_node};
 use crate::notes::Notes;
+use crate::origin::CohortSpelling;
 #[cfg(verus_keep_ghost)]
-use crate::origin::{plan_of, rows_of, sinv};
+use crate::origin::Sources;
+#[cfg(verus_keep_ghost)]
+use crate::origin::{plan_of, rows_of, sinv, spelling_of};
 use crate::pins::Pins;
 #[cfg(verus_keep_ghost)]
 use crate::pins::{owner_of, pinv};
 #[cfg(verus_keep_ghost)]
-use crate::plan::spec_proxy_peer;
+use crate::plan::{spec_cohort, spec_node, spec_proxy_peer};
 #[cfg(verus_keep_ghost)]
 use crate::policy::rules_of;
 use crate::split::{Arm, Config, First};
@@ -149,6 +152,27 @@ pub open spec fn rows_frame(c: Config, first: First, t: BoxTables, i: int) -> bo
     &&& 0 <= i < c.decls@.len()
     &&& i < rows_of(c.sources).len()
     &&& crate::flow::box_of(t.flows) == rows_of(c.sources)[i]
+}
+
+/// The address the cohort sends from: the node's under the mark, the plan's
+/// cohort address otherwise.
+pub open spec fn cohort_from(s: Sources) -> int {
+    match spelling_of(s) {
+        CohortSpelling::NodeWithMark => spec_node(plan_of(s)),
+        CohortSpelling::OwnAddress => spec_cohort(plan_of(s)),
+    }
+}
+
+/// `t` are tables whose reply records belong to the node's address.
+pub open spec fn nodes_tables(c: Config, t: BoxTables) -> bool {
+    crate::flow::box_of(t.flows) as int == spec_node(plan_of(c.sources))
+}
+
+/// `node` are tables whose reply records belong to the address the cohort
+/// sends from, and so do `pins`.
+pub open spec fn cohorts_tables(c: Config, node: BoxTables, pins: Pins) -> bool {
+    &&& crate::flow::box_of(node.flows) as int == cohort_from(c.sources)
+    &&& owner_of(pins) as int == cohort_from(c.sources)
 }
 
 } // verus!
@@ -230,7 +254,7 @@ impl Config {
     }
 
     /// Finishes the decision of a frame from the node. `t` are the node's
-    /// own tables. FN1 (a), (b).
+    /// own tables. FN1 (a), (b), (c).
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             sinv(self.sources),
@@ -240,9 +264,14 @@ impl Config {
             owners_same(*final(t), *old(t)),
             match first {
                 First::Frame { frame, facts: _, with, arm: Arm::Node(_) } => {
-                    &&& r matches Outcome::Node(j)
-                    &&& node_post(plan_of(self.sources), self.baseline@, with.alias_open, with.to_row,
-                        *old(t), *final(t), frame.sent, now.ms, j)
+                    if nodes_tables(*self, *old(t)) {
+                        &&& r matches Outcome::Node(j)
+                        &&& owned_by(*final(t), crate::flow::box_of(old(t).flows))
+                        &&& node_post(plan_of(self.sources), self.baseline@, with.alias_open, with.to_row,
+                            *old(t), *final(t), frame.sent, now.ms, j)
+                    } else {
+                        *final(t) == *old(t) && r == Outcome::Misrouted
+                    }
                 },
                 _ => *final(t) == *old(t) && r == unjudged(first),
             },
@@ -256,6 +285,9 @@ impl Config {
                 ..
             } => {
                 let plan = self.sources.plan();
+                if t.flows.box_addr() != plan.node() {
+                    return Outcome::Misrouted;
+                }
                 let j = judge_node(
                     &plan,
                     self.baseline.as_slice(),
@@ -274,7 +306,7 @@ impl Config {
     /// Finishes the decision of a frame from the cohort. `node` are the
     /// tables that hold the cohort's reply records and notes (the node's
     /// where the two share an address, the cohort's own otherwise); `pins`
-    /// are the cohort's own DNS tables. FN1 (a), (b).
+    /// are the cohort's own DNS tables. FN1 (a), (b), (c).
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires
             sinv(self.sources),
@@ -287,9 +319,14 @@ impl Config {
             owner_of(*final(pins)) == owner_of(*old(pins)),
             match first {
                 First::Frame { frame, facts: _, with, arm: Arm::Cohort(_) } => {
-                    &&& r matches Outcome::Cohort(j)
-                    &&& cohort_post(plan_of(self.sources), self.members@, with.alias_open,
-                        *old(node), *final(node), *old(pins), *final(pins), frame.sent, now.ms, j)
+                    if cohorts_tables(*self, *old(node), *old(pins)) {
+                        &&& r matches Outcome::Cohort(j)
+                        &&& owned_by(*final(node), crate::flow::box_of(old(node).flows))
+                        &&& cohort_post(plan_of(self.sources), self.members@, with.alias_open,
+                            *old(node), *final(node), *old(pins), *final(pins), frame.sent, now.ms, j)
+                    } else {
+                        *final(node) == *old(node) && *final(pins) == *old(pins) && r == Outcome::Misrouted
+                    }
                 },
                 _ => *final(node) == *old(node) && *final(pins) == *old(pins) && r == unjudged(first),
             },
@@ -309,6 +346,13 @@ impl Config {
                 ..
             } => {
                 let plan = self.sources.plan();
+                let from = match self.sources.spelling() {
+                    CohortSpelling::NodeWithMark => plan.node(),
+                    CohortSpelling::OwnAddress => plan.cohort(),
+                };
+                if node.flows.box_addr() != from || pins.owner() != from {
+                    return Outcome::Misrouted;
+                }
                 let j = judge_cohort(
                     &plan,
                     self.members.as_slice(),
@@ -409,10 +453,112 @@ pub fn tables_for(addr: u32, l: TableLimits) -> Option<BoxTables> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::origin::Sources;
 
     #[test]
     fn what_is_no_frame_is_dropped_by_every_call() {
         let first = First::ShortHeader;
         assert_eq!(dropped(first), Outcome::ShortHeader);
+    }
+
+    // 100.64.0.0/24: the node is .253.
+    const NET: u32 = 0x6440_0000;
+    const NODE: u32 = NET + 253;
+    const OUTSIDE: u32 = 0x0808_0808;
+    const APEX: &[u8] = b"\x03min\x08internal\x00";
+
+    fn config() -> Config {
+        let plan = crate::plan::Plan::new(NET, 24).unwrap();
+        let sources = Sources::new(plan, Vec::new(), true, CohortSpelling::NodeWithMark).unwrap();
+        Config {
+            sources,
+            decls: Vec::new(),
+            baseline: Vec::new(),
+            members: Vec::new(),
+            alias: crate::alias::AliasState {
+                node_ports: Vec::new(),
+                held: Vec::new(),
+                exposures: Vec::new(),
+            },
+        }
+    }
+
+    fn limits() -> TableLimits {
+        TableLimits {
+            windows: Windows {
+                tcp_idle_ms: 300_000,
+                tcp_closing_ms: 120_000,
+                tcp_closed_ms: 5_000,
+                udp_unreplied_ms: 30_000,
+                udp_replied_ms: 300_000,
+                evict_after_ms: None,
+            },
+            flows_cap: 4,
+            sweep: Span { ms: 1_000 },
+            notes_cap: 4,
+            notes_per_client: 2,
+            note_window: Span { ms: 5_000 },
+            pins: crate::pins::Limits {
+                asked_cap: 4,
+                asked_per_name: 2,
+                admitted_cap: 8,
+                admitted_per_name: 2,
+                flows_cap: 4,
+                flows_per_destination: 2,
+                query_ms: 30_000,
+                window_ms: 300_000,
+                idle_ms: 86_400_000,
+            },
+        }
+    }
+
+    /// An Ethernet frame carrying an empty UDP datagram from the node's
+    /// address to port 443 outside, with this DSCP.
+    fn from_node(dscp: u8) -> Vec<u8> {
+        let mut f = vec![0u8; 12];
+        f.extend_from_slice(&[0x08, 0x00]);
+        f.extend_from_slice(&[0x45, dscp << 2, 0, 28]);
+        f.extend_from_slice(&[0, 0, 0, 0, 64, 17, 0, 0]);
+        f.extend_from_slice(&NODE.to_be_bytes());
+        f.extend_from_slice(&OUTSIDE.to_be_bytes());
+        f.extend_from_slice(&[0x9c, 0x40, 0x01, 0xbb, 0, 8, 0, 0]);
+        f
+    }
+
+    fn arm_of(first: First) -> Arm {
+        match first {
+            First::Frame { arm, .. } => arm,
+            other => panic!("no frame: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_nodes_frame_with_tables_of_another_box_is_misrouted() {
+        let c = config();
+        let first = c.egress_first(&from_node(0), APEX);
+        assert!(matches!(arm_of(first), Arm::Node(_)));
+        let now = Instant { ms: 1_000 };
+        let mut others = tables_for(NET + 7, limits()).unwrap();
+        assert_eq!(c.finish_node(first, &mut others, now), Outcome::Misrouted);
+        let mut own = tables_for(NODE, limits()).unwrap();
+        let judged = c.finish_node(first, &mut own, now);
+        assert!(matches!(judged, Outcome::Node(_)));
+    }
+
+    #[test]
+    fn the_cohorts_frame_with_tables_of_another_box_is_misrouted() {
+        let c = config();
+        let first = c.egress_first(&from_node(crate::origin::BOX_COHORT_DSCP), APEX);
+        assert!(matches!(arm_of(first), Arm::Cohort(_)));
+        let now = Instant { ms: 1_000 };
+        let mut own = tables_for(NODE, limits()).unwrap();
+        let mut others = tables_for(NET + 7, limits()).unwrap();
+        let mut pins = Pins::new(NODE, limits().pins).unwrap();
+        let judged = c.finish_cohort(first, &mut others, &mut pins, now);
+        assert_eq!(judged, Outcome::Misrouted);
+        let judged = c.finish_cohort(first, &mut own, &mut others.pins, now);
+        assert_eq!(judged, Outcome::Misrouted);
+        let judged = c.finish_cohort(first, &mut own, &mut pins, now);
+        assert!(matches!(judged, Outcome::Cohort(_)));
     }
 }
