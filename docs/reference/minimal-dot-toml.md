@@ -45,6 +45,9 @@ exec = "railway up"
 
 ## Schema
 
+The exit codes on this page are those of `min`. `mip` exits with code 1 for
+every error in the file.
+
 ### `[upstream]` - Where software comes from {#upstream}
 
 The `[upstream]` section defines the precise source of packages & stacks. This represents the
@@ -57,10 +60,12 @@ branch = "<branch>"
 locked_commit = "<commit hash>"
 ```
 
-`locked_commit` is automatically updated when [`mip update`](./cli-mip.md) is
-run: it re-resolves `branch` to its current HEAD and rewrites the
-`locked_commit` of the upstream (and of every sideload) in `minimal.toml` in
-place; expect a diff on these fields after running it.
+[`mip update`](./cli-mip.md) updates `locked_commit`. It resolves `branch`
+to its current HEAD and rewrites `locked_commit` in `minimal.toml` in place,
+for the upstream and for each git sideload that sets a `branch`. It does not
+change a `dir` upstream or a sideload with no `branch`. Expect a diff on
+these fields after you run it. When `minimal.toml` changes while the update
+runs, `mip update` does not write the pin and tells you to run it again.
 
 #### `[[upstream.sideload]]` - Additional software sideloaded into your supply chain {#sideload}
 
@@ -92,9 +97,8 @@ The `[stack]` section configures the [stack](../concepts/stacks.md) to use for b
 See [stack specs](./stack-specs.md) for how stacks themselves are defined.
 
 `use` is an accepted alias for the canonical `name` key, and both parse.
-`[harness]`, the name of this section before v0.5.0, is no longer accepted:
-a file that still uses it fails to load, naming the rename, so rename the
-section to `[stack]`.
+A file with a `[harness]` section fails to load, and the error tells you to
+rename the section to `[stack]`.
 
 The environment variables and packages configured on a stack are inherited on all tasks in this repository.
 
@@ -193,12 +197,16 @@ on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&
 
   ```console
   $ min session start
-  error: Composition gating failed: could not resolve pending var
-  `GITHUB_TOKEN`: environment variable not found
+  error: Cannot start a session for /home/you/app: composing a session
+  environment from that directory's project configuration failed, so no
+  session was activated. ...
+
+  cause: could not resolve pending var `GITHUB_TOKEN`: environment variable
+  not found
   ```
 
   Adding `default = "..."` supplies a fallback and makes the variable
-  optional again. A loadout spells the bare form the same way but treats it
+  optional. A loadout spells the bare form the same way but treats it
   as optional — see
   [Where `{ inherit = true }` differs](#inherit-divergence).
 
@@ -278,6 +286,10 @@ tables is a shorter way to write `[boxes.<name>]` with its `type` set:
 | `[agents.<name>]` | `[boxes.<name>]` with `type = "agent"` |
 | `[services.<name>]` | `[boxes.<name>]` with `type = "service"` |
 
+Only session and task entries start a box. An entry from `[agents.<name>]`
+or `[services.<name>]`, or an entry whose type does not come from `session`
+or `task`, fails with exit code 3.
+
 An entry name is 1 to 63 lowercase letters, digits, or hyphens, and does not
 start or end with a hyphen. Each name is used once in the file, whichever
 table declares it, and `self` cannot name an entry. A file that breaks one
@@ -290,8 +302,10 @@ An entry writes its settings as flat keys, such as `timeout`, `pty_enabled`,
 
 #### `timeout` - How long a box runs {#timeout}
 
-`timeout` sets how long a box can run. Set it in `[defaults.session]`, in
-the legacy `[session]` table, or in a task's `[tasks.<name>]` table:
+`timeout` sets how long a box can run. Set it in `[defaults]`,
+`[defaults.session]`, the legacy `[session]` table or a session entry for a
+session. Set it in a task's own `[tasks.<name>]` table for a task. A task
+does not read `timeout` from `[defaults]` or `[defaults.task]`:
 
 ```toml
 [defaults.session]
@@ -352,7 +366,7 @@ env_vars = { KEY = "value" }    # oci-image only
 
 - **`type`**: The output kind, either `oci-image` or `raw-file`. Defaults to `oci-image` when omitted.
 - **`packages`**: Packages to include in the materialized output. When omitted or empty, defaults to `["base"]`.
-- **`arch`**: Target architecture for OCI images. Common values: `amd64`, `arm64`. The CLI flag [`--arch`](./cli-mip.md#materialize) overrides this; if neither is set, the host architecture is used.
+- **`arch`**: the target architecture of either output type. Common values are `amd64` and `arm64`. The CLI flag [`--arch`](./cli-mip.md#materialize) overrides it. With neither, Minimal uses the host architecture.
 - **`path`**: _(`raw-file` only)_ Path, relative to the package file tree, of the single file to extract. Required for `raw-file` outputs; supplying it on an `oci-image` output is an error.
 - **`entrypoint`**: _(`oci-image` only)_ OCI image entrypoint. May be a string (`"/app/server"`) or a list (`["/bin/sh", "-c"]`).
 - **`cmd`**: _(`oci-image` only)_ OCI image default command. Same string-or-list shape as `entrypoint`.
@@ -441,12 +455,12 @@ fetch_retries = 2      # optional: retry count for remote fetches
 minimum_version = "<version>"  # optional; alias: min_version
 ```
 
-Refuses to operate when the upstream's standard library is older than the
-declared minimum.
+Refuses to load the file when the standard library that this build of
+Minimal holds is older than `minimum_version`.
 
 ### Legacy tables {#legacy}
 
-Release 0.8 still reads three older spellings, each as its new place. Each
+Release 0.8 reads three older spellings, each as its new place. Each
 time Minimal reads one, it prints a hint that names the change to make.
 Release 0.9.0 and later refuse each of them with exit code 3 and the same
 hint.
