@@ -2871,20 +2871,16 @@ mod proofs {
     //! together they assert what the whole check asserts.
 
     use super::*;
-    use crate::table::{Entry, kani_count_row, kani_lookup};
+    use crate::table::{
+        Entry, kani_all_are_live, kani_another_is_kept, kani_count_row, kani_lookup,
+        kani_nothing_else_is_new, kani_row_is_live, kani_unchanged, kani_unexpired_are_kept,
+    };
 
     const MAX: usize = 3;
 
     /// The pairs of places of a table of `MAX` entries.
     const PAIRS: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
     const _: () = assert!(PAIRS.len() == MAX * (MAX - 1) / 2);
-
-    const NONE: Entry = Entry {
-        row: 0,
-        key: 0,
-        deadline_ms: 0,
-        value: 0,
-    };
 
     // The parts of a divided check.
     const WHOLE: u8 = 0;
@@ -3037,17 +3033,6 @@ mod proofs {
         };
     }
 
-    /// A table's contents in an array, and how many there are.
-    fn snapshot(t: &Slab) -> ([Entry; MAX], usize) {
-        let mut out = [NONE; MAX];
-        let mut i = 0;
-        while i < t.len() {
-            out[i] = t.kani_at(i);
-            i += 1;
-        }
-        (out, t.len())
-    }
-
     /// The fixed shape of a table the operation does not write: one entry.
     fn fixed() -> Slab {
         Slab::kani_shaped(1, 1, 1)
@@ -3067,7 +3052,7 @@ mod proofs {
             (kani::any(), kani::any(), kani::any());
         kani::assume(query_ms > 0 && window_ms > 0 && idle_ms > 0);
         // The invariant's clause: no address under two names.
-        let (s, n) = snapshot(&admitted);
+        let (s, n) = admitted.kani_snapshot::<MAX>();
         kani::assume(keys_are_unique(&s[..n]));
         Pins {
             asked,
@@ -3113,7 +3098,7 @@ mod proofs {
         if !(p.asked.kani_holds() && p.admitted.kani_holds() && p.flows.kani_holds()) {
             return false;
         }
-        let (s, n) = snapshot(&p.admitted);
+        let (s, n) = p.admitted.kani_snapshot::<MAX>();
         keys_are_unique(&s[..n])
     }
 
@@ -3176,73 +3161,21 @@ mod proofs {
         None
     }
 
-    fn another_is_kept(before: &[Entry], now: &[Entry], row: u32, key: u64) {
-        let w: usize = kani::any();
-        if w < before.len() && !(before[w].row == row && before[w].key == key) {
-            assert!(kani_lookup(now, before[w].row, before[w].key) == Some(before[w]));
-        }
-    }
-
-    fn nothing_else_is_new(before: &[Entry], now: &[Entry], row: u32, key: u64) {
-        let v: usize = kani::any();
-        if v < now.len() && !(now[v].row == row && now[v].key == key) {
-            assert!(kani_lookup(before, now[v].row, now[v].key) == Some(now[v]));
-        }
-    }
-
-    /// One arbitrary entry of `before` that has not expired, other than the
-    /// one for `(row, key)`, is still held.
-    fn unexpired_are_kept(before: &[Entry], now: &[Entry], row: u32, key: u64, now_ms: u64) {
-        let x: usize = kani::any();
-        if x < before.len()
-            && before[x].deadline_ms > now_ms
-            && !(before[x].row == row && before[x].key == key)
-        {
-            assert!(kani_lookup(now, before[x].row, before[x].key) == Some(before[x]));
-        }
-    }
-
-    /// The row holds nothing that has expired.
-    fn row_is_live(s: &[Entry], row: u32, now_ms: u64) {
-        let j: usize = kani::any();
-        if j < s.len() && s[j].row == row {
-            assert!(s[j].deadline_ms > now_ms);
-        }
-    }
-
-    /// The table holds nothing that has expired.
-    fn all_are_live(s: &[Entry], now_ms: u64) {
-        let j: usize = kani::any();
-        if j < s.len() {
-            assert!(s[j].deadline_ms > now_ms);
-        }
-    }
-
-    /// The contents are what they were: the same length, and the same entry
-    /// at one arbitrary place.
-    fn unchanged(before: &[Entry], now: &[Entry]) {
-        assert!(now.len() == before.len());
-        let u: usize = kani::any();
-        if u < before.len() {
-            assert!(now[u] == before[u]);
-        }
-    }
-
-    /// The table holds what `before` held, compared as `unchanged` does.
+    /// The table holds what `before` held, compared as `kani_unchanged` does.
     fn unchanged_table(t: &Slab, before: &[Entry]) {
-        let (now, n) = snapshot(t);
-        unchanged(before, &now[..n]);
+        let (now, n) = t.kani_snapshot::<MAX>();
+        kani_unchanged(before, &now[..n]);
     }
 
     /// One `ask`, asserting `part` of its check. Returns the result, whether
     /// the name was at its quota, the number of questions before, and the
     /// capacity.
     fn ask_from(mut p: Pins, part: u8) -> (Asked, bool, usize, usize) {
-        let (asked, n) = snapshot(&p.asked);
+        let (asked, n) = p.asked.kani_snapshot::<MAX>();
         let asked = &asked[..n];
-        let (admitted, n) = snapshot(&p.admitted);
+        let (admitted, n) = p.admitted.kani_snapshot::<MAX>();
         let admitted = &admitted[..n];
-        let (flows, n) = snapshot(&p.flows);
+        let (flows, n) = p.flows.kani_snapshot::<MAX>();
         let flows = &flows[..n];
         let was = limits(&p);
         let (cap, quota) = p.asked.kani_limits();
@@ -3273,10 +3206,10 @@ mod proofs {
             assert!(p.admitted.kani_holds() && p.flows.kani_holds());
         }
         if part == UNIQUE {
-            let (s, n) = snapshot(&p.admitted);
+            let (s, n) = p.admitted.kani_snapshot::<MAX>();
             unique_at(&s[..n]);
         }
-        let (asked2, n) = snapshot(&p.asked);
+        let (asked2, n) = p.asked.kani_snapshot::<MAX>();
         let asked2 = &asked2[..n];
         if part == WHOLE || part == RESULT {
             match outcome {
@@ -3309,28 +3242,28 @@ mod proofs {
                 Asked::NameAtQuota => {
                     assert!(held.is_none());
                     assert!(kani_count_row(asked, name) >= quota);
-                    row_is_live(asked, name, now);
+                    kani_row_is_live(asked, name, now);
                 }
                 Asked::Full => {
                     assert!(held.is_none());
                     assert!(asked.len() >= cap);
-                    all_are_live(asked, now);
+                    kani_all_are_live(asked, now);
                 }
             }
         }
         if part == WHOLE || part == KEPT {
             match outcome {
-                Asked::Recorded => unexpired_are_kept(asked, asked2, name, k, now),
-                Asked::Refreshed => another_is_kept(asked, asked2, name, k),
+                Asked::Recorded => kani_unexpired_are_kept(asked, asked2, name, k, now),
+                Asked::Refreshed => kani_another_is_kept(asked, asked2, name, k),
                 Asked::NameAtQuota | Asked::Full => {}
             }
         }
         if part == WHOLE || part == NOTHING_NEW {
             match outcome {
-                Asked::NameAtQuota | Asked::Full => unchanged(asked, asked2),
+                Asked::NameAtQuota | Asked::Full => kani_unchanged(asked, asked2),
                 Asked::Recorded | Asked::Refreshed => {}
             }
-            nothing_else_is_new(asked, asked2, name, k);
+            kani_nothing_else_is_new(asked, asked2, name, k);
         }
         facts
     }
@@ -3338,11 +3271,11 @@ mod proofs {
     /// One `answer`. G5 (a). Returns whether a token came back, whether the
     /// question was held, live or not, and the number of questions before.
     fn answer_from(mut p: Pins) -> (bool, bool, usize) {
-        let (asked, n) = snapshot(&p.asked);
+        let (asked, n) = p.asked.kani_snapshot::<MAX>();
         let asked = &asked[..n];
-        let (admitted, n) = snapshot(&p.admitted);
+        let (admitted, n) = p.admitted.kani_snapshot::<MAX>();
         let admitted = &admitted[..n];
-        let (flows, n) = snapshot(&p.flows);
+        let (flows, n) = p.flows.kani_snapshot::<MAX>();
         let flows = &flows[..n];
         let was = limits(&p);
         let (owner, epoch) = (p.owner, p.epoch);
@@ -3354,15 +3287,15 @@ mod proofs {
             None => false,
         };
         let token = p.answer(name, txid, port, now);
-        let (asked2, n) = snapshot(&p.asked);
+        let (asked2, n) = p.asked.kani_snapshot::<MAX>();
         let asked2 = &asked2[..n];
         assert!(sound(&p));
         assert!(limits(&p) == was);
         unchanged_table(&p.admitted, admitted);
         unchanged_table(&p.flows, flows);
         assert!(token.is_some() == live);
-        nothing_else_is_new(asked, asked2, name, k);
-        another_is_kept(asked, asked2, name, k);
+        kani_nothing_else_is_new(asked, asked2, name, k);
+        kani_another_is_kept(asked, asked2, name, k);
         let answered = match token {
             Some(a) => {
                 assert!(a.name == name && a.at_ms == now && a.owner == owner && a.epoch == epoch);
@@ -3371,7 +3304,7 @@ mod proofs {
                 true
             }
             None => {
-                unchanged(asked, asked2);
+                kani_unchanged(asked, asked2);
                 false
             }
         };
@@ -3381,11 +3314,11 @@ mod proofs {
     /// One `admit`, with any token. G5 (b), (h), (i). Returns the result,
     /// the token's name, the number of admissions before, and the capacity.
     fn admit_from(mut p: Pins) -> (Admitted, u32, usize, usize) {
-        let (asked, n) = snapshot(&p.asked);
+        let (asked, n) = p.asked.kani_snapshot::<MAX>();
         let asked = &asked[..n];
-        let (admitted, n) = snapshot(&p.admitted);
+        let (admitted, n) = p.admitted.kani_snapshot::<MAX>();
         let admitted = &admitted[..n];
-        let (flows, n) = snapshot(&p.flows);
+        let (flows, n) = p.flows.kani_snapshot::<MAX>();
         let flows = &flows[..n];
         let was = limits(&p);
         let (cap, quota) = p.admitted.kani_limits();
@@ -3401,7 +3334,7 @@ mod proofs {
         let held = holder_of(admitted, k);
         let until = a.at_ms.saturating_add(window_ms);
         let outcome = p.admit(&a, addr);
-        let (admitted2, n) = snapshot(&p.admitted);
+        let (admitted2, n) = p.admitted.kani_snapshot::<MAX>();
         let admitted2 = &admitted2[..n];
         assert!(sound(&p));
         assert!(limits(&p) == was);
@@ -3411,7 +3344,7 @@ mod proofs {
         match outcome {
             Admitted::Stale => {
                 assert!(!current);
-                unchanged(admitted, admitted2);
+                kani_unchanged(admitted, admitted2);
             }
             Admitted::New => {
                 assert!(current && held.is_none());
@@ -3425,8 +3358,8 @@ mod proofs {
                         })
                 );
                 assert!(admitted2.len() == admitted.len() + 1);
-                another_is_kept(admitted, admitted2, a.name, k);
-                nothing_else_is_new(admitted, admitted2, a.name, k);
+                kani_another_is_kept(admitted, admitted2, a.name, k);
+                kani_nothing_else_is_new(admitted, admitted2, a.name, k);
             }
             Admitted::Refreshed { holder } => {
                 assert!(current);
@@ -3446,17 +3379,17 @@ mod proofs {
                         })
                 );
                 assert!(admitted2.len() == admitted.len());
-                another_is_kept(admitted, admitted2, row, k);
-                nothing_else_is_new(admitted, admitted2, row, k);
+                kani_another_is_kept(admitted, admitted2, row, k);
+                kani_nothing_else_is_new(admitted, admitted2, row, k);
             }
             Admitted::NameAtQuota => {
                 assert!(current && held.is_none());
-                unchanged(admitted, admitted2);
+                kani_unchanged(admitted, admitted2);
                 assert!(kani_count_row(admitted, a.name) >= quota);
             }
             Admitted::Full => {
                 assert!(current && held.is_none());
-                unchanged(admitted, admitted2);
+                kani_unchanged(admitted, admitted2);
                 assert!(admitted.len() >= cap);
             }
         }
@@ -3466,23 +3399,23 @@ mod proofs {
     /// One `release_expired`. G5 (h). Returns how many went and the number
     /// of admissions before.
     fn release_from(mut p: Pins) -> (usize, usize) {
-        let (asked, n) = snapshot(&p.asked);
+        let (asked, n) = p.asked.kani_snapshot::<MAX>();
         let asked = &asked[..n];
-        let (admitted, n) = snapshot(&p.admitted);
+        let (admitted, n) = p.admitted.kani_snapshot::<MAX>();
         let admitted = &admitted[..n];
-        let (flows, n) = snapshot(&p.flows);
+        let (flows, n) = p.flows.kani_snapshot::<MAX>();
         let flows = &flows[..n];
         let was = limits(&p);
         let (name, now): (u32, u64) = (kani::any(), kani::any());
         let removed = p.release_expired(name, now);
-        let (admitted2, n) = snapshot(&p.admitted);
+        let (admitted2, n) = p.admitted.kani_snapshot::<MAX>();
         let admitted2 = &admitted2[..n];
         assert!(sound(&p));
         assert!(limits(&p) == was);
         unchanged_table(&p.asked, asked);
         unchanged_table(&p.flows, flows);
         assert!(admitted2.len() + removed == admitted.len());
-        row_is_live(admitted2, name, now);
+        kani_row_is_live(admitted2, name, now);
         // An entry of another name, or one that has not expired, is kept; and
         // nothing is new.
         let x: usize = kani::any();
@@ -3531,7 +3464,7 @@ mod proofs {
             (kani::any(), kani::any(), kani::any(), kani::any());
         kani::assume(now < u64::MAX);
         let k = ((txid as u64) << 16) | (port as u64);
-        let (before, n) = snapshot(&admitted_pool);
+        let (before, n) = admitted_pool.kani_snapshot::<MAX>();
         let before = &before[..n];
         kani::assume(keys_are_unique(before));
         let (cap, quota) = admitted_pool.kani_limits();
@@ -3613,7 +3546,7 @@ mod proofs {
             assert!(p.flows.len() == 0);
             assert!(p.asked.kani_holds() && p.flows.kani_holds());
         }
-        let (after, n) = snapshot(&p.admitted);
+        let (after, n) = p.admitted.kani_snapshot::<MAX>();
         let after = &after[..n];
         if part == UNIQUE {
             unique_at(after);
@@ -3686,11 +3619,11 @@ mod proofs {
     /// whether a record for it was held, and the numbers of flows before
     /// and after.
     fn egress_from(mut p: Pins, part: u8) -> (Egress, bool, bool, bool, usize, usize) {
-        let (asked, n) = snapshot(&p.asked);
+        let (asked, n) = p.asked.kani_snapshot::<MAX>();
         let asked = &asked[..n];
-        let (admitted, n) = snapshot(&p.admitted);
+        let (admitted, n) = p.admitted.kani_snapshot::<MAX>();
         let admitted = &admitted[..n];
-        let (flows, n) = snapshot(&p.flows);
+        let (flows, n) = p.flows.kani_snapshot::<MAX>();
         let flows = &flows[..n];
         let was = limits(&p);
         let idle_ms = p.idle_ms;
@@ -3747,10 +3680,10 @@ mod proofs {
             assert!(p.asked.kani_holds() && p.admitted.kani_holds());
         }
         if part == UNIQUE {
-            let (s, n) = snapshot(&p.admitted);
+            let (s, n) = p.admitted.kani_snapshot::<MAX>();
             unique_at(&s[..n]);
         }
-        let (flows2, n) = snapshot(&p.flows);
+        let (flows2, n) = p.flows.kani_snapshot::<MAX>();
         let flows2 = &flows2[..n];
         if part == WHOLE || part == RESULT {
             match outcome {
@@ -3800,15 +3733,17 @@ mod proofs {
         }
         if part == WHOLE || part == KEPT {
             match outcome {
-                Egress::ByFlow => another_is_kept(flows, flows2, dst, k),
-                Egress::Retained => unexpired_are_kept(flows, flows2, dst, k, now),
+                Egress::ByFlow => kani_another_is_kept(flows, flows2, dst, k),
+                Egress::Retained => kani_unexpired_are_kept(flows, flows2, dst, k, now),
                 Egress::Refused | Egress::Window => {}
             }
         }
         if part == WHOLE || part == NOTHING_NEW {
             match outcome {
-                Egress::Refused | Egress::Window => unchanged(flows, flows2),
-                Egress::ByFlow | Egress::Retained => nothing_else_is_new(flows, flows2, dst, k),
+                Egress::Refused | Egress::Window => kani_unchanged(flows, flows2),
+                Egress::ByFlow | Egress::Retained => {
+                    kani_nothing_else_is_new(flows, flows2, dst, k)
+                }
             }
         }
         facts

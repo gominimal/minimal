@@ -906,16 +906,12 @@ mod proofs {
     //! The harnesses `reached*` say which outcomes the largest shapes reach.
 
     use super::*;
-    use crate::table::{Entry, kani_count_row, kani_lookup};
+    use crate::table::{
+        Entry, kani_all_are_live, kani_another_is_kept, kani_count_row, kani_lookup,
+        kani_nothing_else_is_new, kani_row_is_live, kani_unchanged, kani_unexpired_are_kept,
+    };
 
     const MAX: usize = 3;
-
-    const NONE: Entry = Entry {
-        row: 0,
-        key: 0,
-        deadline_ms: 0,
-        value: 0,
-    };
 
     // The parts of a divided check. `WHOLE` is all of them.
     const WHOLE: u8 = 0;
@@ -927,17 +923,6 @@ mod proofs {
     const SORTED: u8 = 6;
     const QUOTA: u8 = 7;
     const FLOOR: u8 = 8;
-
-    /// The contents in an array, and how many there are.
-    fn snapshot(t: &Slab) -> ([Entry; MAX], usize) {
-        let mut out = [NONE; MAX];
-        let mut i = 0;
-        while i < t.len() {
-            out[i] = t.kani_at(i);
-            i += 1;
-        }
-        (out, t.len())
-    }
 
     /// One conjunct of the table's invariant, at one arbitrary place: what
     /// `kani_holds` says of every place.
@@ -961,62 +946,6 @@ mod proofs {
             }
         } else if i < n {
             assert!(t.kani_floor_at(i));
-        }
-    }
-
-    /// An arbitrary entry of `before`, other than the one for `(row, key)`,
-    /// is still held as it was.
-    fn another_is_kept(before: &[Entry], now: &[Entry], row: u32, key: u64) {
-        let w: usize = kani::any();
-        if w < before.len() && !(before[w].row == row && before[w].key == key) {
-            assert!(kani_lookup(now, before[w].row, before[w].key) == Some(before[w]));
-        }
-    }
-
-    /// An arbitrary entry of `now`, other than the one for `(row, key)`, was
-    /// held before as it is.
-    fn nothing_else_is_new(before: &[Entry], now: &[Entry], row: u32, key: u64) {
-        let v: usize = kani::any();
-        if v < now.len() && !(now[v].row == row && now[v].key == key) {
-            assert!(kani_lookup(before, now[v].row, now[v].key) == Some(now[v]));
-        }
-    }
-
-    /// One arbitrary entry of `before` that has not expired, other than the
-    /// one for `(row, key)`, is still held.
-    fn unexpired_are_kept(before: &[Entry], now: &[Entry], row: u32, key: u64, now_ms: u64) {
-        let x: usize = kani::any();
-        if x < before.len()
-            && before[x].deadline_ms > now_ms
-            && !(before[x].row == row && before[x].key == key)
-        {
-            assert!(kani_lookup(now, before[x].row, before[x].key) == Some(before[x]));
-        }
-    }
-
-    /// The contents are what they were: the same length, and the same entry
-    /// at one arbitrary place. Two tables are not compared whole.
-    fn unchanged(before: &[Entry], now: &[Entry]) {
-        assert!(now.len() == before.len());
-        let u: usize = kani::any();
-        if u < before.len() {
-            assert!(now[u] == before[u]);
-        }
-    }
-
-    /// The row holds nothing that has expired.
-    fn row_is_live(s: &[Entry], row: u32, now_ms: u64) {
-        let j: usize = kani::any();
-        if j < s.len() && s[j].row == row {
-            assert!(s[j].deadline_ms > now_ms);
-        }
-    }
-
-    /// The table holds nothing that has expired.
-    fn all_are_live(s: &[Entry], now_ms: u64) {
-        let j: usize = kani::any();
-        if j < s.len() {
-            assert!(s[j].deadline_ms > now_ms);
         }
     }
 
@@ -1066,7 +995,7 @@ mod proofs {
     /// number, live with another, or expired, and the number of entries
     /// before.
     fn refusal_from(mut n: Notes) -> (bool, bool, bool, bool, bool, bool, usize) {
-        let (before, len) = snapshot(&n.pool);
+        let (before, len) = n.pool.kani_snapshot::<MAX>();
         let before = &before[..len];
         let limits = n.pool.kani_limits();
         let (box_addr, window) = (n.box_addr, n.window_ms);
@@ -1084,15 +1013,15 @@ mod proofs {
         assert!(n.pool.kani_limits() == limits);
         assert!(admitted == (s.box_addr == box_addr && shape && live));
         assert!(n.pool.kani_holds());
-        let (after, len) = snapshot(&n.pool);
+        let (after, len) = n.pool.kani_snapshot::<MAX>();
         let after = &after[..len];
-        nothing_else_is_new(before, after, s.client, k);
-        another_is_kept(before, after, s.client, k);
+        kani_nothing_else_is_new(before, after, s.client, k);
+        kani_another_is_kept(before, after, s.client, k);
         if admitted {
             assert!(kani_lookup(after, s.client, k).is_none());
             assert!(after.len() + 1 == before.len());
         } else {
-            unchanged(before, after);
+            kani_unchanged(before, after);
         }
         let other = matches!(held, Some(e) if e.deadline_ms > now && e.value != s.ack);
         let expired = matches!(held, Some(e) if e.deadline_ms <= now);
@@ -1111,7 +1040,7 @@ mod proofs {
     /// (c), (d). Returns the outcome, the numbers of entries before and
     /// after, whether the client's row was at its quota, and the capacity.
     fn note_connect_from(mut n: Notes, part: u8) -> (Noted, usize, usize, bool, usize) {
-        let (before, len) = snapshot(&n.pool);
+        let (before, len) = n.pool.kani_snapshot::<MAX>();
         let before = &before[..len];
         let (cap, quota) = n.pool.kani_limits();
         let (box_addr, window) = (n.box_addr, n.window_ms);
@@ -1132,7 +1061,7 @@ mod proofs {
         if part == WHOLE {
             assert!(n.pool.kani_holds());
         }
-        let (after, len) = snapshot(&n.pool);
+        let (after, len) = n.pool.kani_snapshot::<MAX>();
         let after = &after[..len];
         if part == WHOLE || part == RESULT {
             assert!(n.box_addr == box_addr && n.window_ms == window);
@@ -1180,20 +1109,20 @@ mod proofs {
                     assert!(s.box_addr == box_addr);
                     assert!(connect && held.is_none());
                     assert!(count >= quota);
-                    row_is_live(before, s.client, now);
+                    kani_row_is_live(before, s.client, now);
                 }
                 Noted::Full => {
                     assert!(s.box_addr == box_addr);
                     assert!(connect && held.is_none());
                     assert!(before.len() >= cap);
-                    all_are_live(before, now);
+                    kani_all_are_live(before, now);
                 }
             }
         }
         if part == WHOLE || part == KEPT {
             match outcome {
-                Noted::Noted => unexpired_are_kept(before, after, s.client, k, now),
-                Noted::Renoted => another_is_kept(before, after, s.client, k),
+                Noted::Noted => kani_unexpired_are_kept(before, after, s.client, k, now),
+                Noted::Renoted => kani_another_is_kept(before, after, s.client, k),
                 Noted::NotThisBox | Noted::NotAConnect | Noted::ClientAtQuota | Noted::Full => {}
             }
         }
@@ -1201,10 +1130,10 @@ mod proofs {
             match outcome {
                 Noted::Noted | Noted::Renoted => {}
                 Noted::NotThisBox | Noted::NotAConnect | Noted::ClientAtQuota | Noted::Full => {
-                    unchanged(before, after)
+                    kani_unchanged(before, after)
                 }
             }
-            nothing_else_is_new(before, after, s.client, k);
+            kani_nothing_else_is_new(before, after, s.client, k);
         }
         facts
     }

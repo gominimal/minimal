@@ -774,3 +774,71 @@ pub(crate) fn kani_count_row(s: &[Entry], row: u32) -> usize {
     }
     n
 }
+
+/// An arbitrary entry of `before`, other than the one for `(row, key)`, is
+/// still held as it was.
+#[cfg(kani)]
+pub(crate) fn kani_another_is_kept(before: &[Entry], now: &[Entry], row: u32, key: u64) {
+    let w: usize = kani::any();
+    if w < before.len() && !(before[w].row == row && before[w].key == key) {
+        assert!(kani_lookup(now, before[w].row, before[w].key) == Some(before[w]));
+    }
+}
+
+/// An arbitrary entry of `now`, other than the one for `(row, key)`, was held
+/// before as it is.
+#[cfg(kani)]
+pub(crate) fn kani_nothing_else_is_new(before: &[Entry], now: &[Entry], row: u32, key: u64) {
+    let v: usize = kani::any();
+    if v < now.len() && !(now[v].row == row && now[v].key == key) {
+        assert!(kani_lookup(before, now[v].row, now[v].key) == Some(now[v]));
+    }
+}
+
+/// One arbitrary entry of `before` that has not expired, other than the one
+/// for `(row, key)`, is still held.
+#[cfg(kani)]
+pub(crate) fn kani_unexpired_are_kept(
+    before: &[Entry],
+    now: &[Entry],
+    row: u32,
+    key: u64,
+    now_ms: u64,
+) {
+    let x: usize = kani::any();
+    if x < before.len()
+        && before[x].deadline_ms > now_ms
+        && !(before[x].row == row && before[x].key == key)
+    {
+        assert!(kani_lookup(now, before[x].row, before[x].key) == Some(before[x]));
+    }
+}
+
+/// The contents are what they were: the same length, and the same entry at
+/// one arbitrary place. Two tables are not compared whole.
+#[cfg(kani)]
+pub(crate) fn kani_unchanged(before: &[Entry], now: &[Entry]) {
+    assert!(now.len() == before.len());
+    let u: usize = kani::any();
+    if u < before.len() {
+        assert!(now[u] == before[u]);
+    }
+}
+
+/// The row holds nothing that has expired.
+#[cfg(kani)]
+pub(crate) fn kani_row_is_live(s: &[Entry], row: u32, now_ms: u64) {
+    let j: usize = kani::any();
+    if j < s.len() && s[j].row == row {
+        assert!(s[j].deadline_ms > now_ms);
+    }
+}
+
+/// The table holds nothing that has expired.
+#[cfg(kani)]
+pub(crate) fn kani_all_are_live(s: &[Entry], now_ms: u64) {
+    let j: usize = kani::any();
+    if j < s.len() {
+        assert!(s[j].deadline_ms > now_ms);
+    }
+}

@@ -3272,6 +3272,24 @@ impl Slab {
         self.slab[self.order[i] as usize]
     }
 
+    /// The contents in an array of `N` places, and how many there are. The
+    /// table holds at most `N` entries.
+    pub(crate) fn kani_snapshot<const N: usize>(&self) -> ([Entry; N], usize) {
+        let none = Entry {
+            row: 0,
+            key: 0,
+            deadline_ms: 0,
+            value: 0,
+        };
+        let mut out = [none; N];
+        let mut i = 0;
+        while i < self.order.len() {
+            out[i] = self.kani_at(i);
+            i += 1;
+        }
+        (out, self.order.len())
+    }
+
     /// The invariant read from the fields with plain loops and no
     /// allocation: the limits; every position inside the slab; the contents
     /// strictly increasing by row and then key; no row over the quota; no
@@ -3462,25 +3480,9 @@ mod proofs {
     //! shapes and in eight parts, a harness each, at the others.
 
     use super::*;
-    use crate::table::{kani_count_row, kani_lookup};
-
-    const NONE: Entry = Entry {
-        row: 0,
-        key: 0,
-        deadline_ms: 0,
-        value: 0,
+    use crate::table::{
+        kani_another_is_kept, kani_count_row, kani_lookup, kani_nothing_else_is_new, kani_unchanged,
     };
-
-    /// The contents in an array, and how many there are.
-    fn snapshot(t: &Slab) -> ([Entry; MAX], usize) {
-        let mut out = [NONE; MAX];
-        let mut i = 0;
-        while i < t.order.len() {
-            out[i] = t.kani_at(i);
-            i += 1;
-        }
-        (out, t.order.len())
-    }
 
     /// One harness of `$check` for each shape of a table of up to `MAX`
     /// entries.
@@ -3550,39 +3552,11 @@ mod proofs {
         }
     }
 
-    /// An arbitrary entry of `before`, other than the one for `(row, key)`,
-    /// is still held as it was.
-    fn another_is_kept(before: &[Entry], now: &[Entry], row: u32, key: u64) {
-        let w: usize = kani::any();
-        if w < before.len() && !(before[w].row == row && before[w].key == key) {
-            assert!(kani_lookup(now, before[w].row, before[w].key) == Some(before[w]));
-        }
-    }
-
-    /// The contents are what they were: the same length, and the same entry
-    /// at one arbitrary place. Two tables are not compared whole.
-    fn unchanged(before: &[Entry], now: &[Entry]) {
-        assert!(now.len() == before.len());
-        let u: usize = kani::any();
-        if u < before.len() {
-            assert!(now[u] == before[u]);
-        }
-    }
-
-    /// An arbitrary entry of `now`, other than the one for `(row, key)`, was
-    /// held before as it is.
-    fn nothing_else_is_new(before: &[Entry], now: &[Entry], row: u32, key: u64) {
-        let v: usize = kani::any();
-        if v < now.len() && !(now[v].row == row && now[v].key == key) {
-            assert!(kani_lookup(before, now[v].row, now[v].key) == Some(now[v]));
-        }
-    }
-
     /// The search against a scan: the place returned has below it exactly
     /// the entries that come before `(row, key)`. Returns the place and the
     /// number of entries.
     fn lower_from(t: Slab) -> (usize, usize) {
-        let (s, len) = snapshot(&t);
+        let (s, len) = t.kani_snapshot::<MAX>();
         let s = &s[..len];
         let (row, key): (u32, u64) = (kani::any(), kani::any());
         let r = t.lower(rank_exec(row, key));
@@ -3599,7 +3573,7 @@ mod proofs {
     /// whether the key was held under any row, whether it was live under
     /// any, the row's count and the number of entries.
     fn readers_from(t: Slab) -> (bool, bool, bool, usize, usize) {
-        let (s, len) = snapshot(&t);
+        let (s, len) = t.kani_snapshot::<MAX>();
         let s = &s[..len];
         let (row, key, now): (u32, u64, u64) = (kani::any(), kani::any(), kani::any());
         let held = kani_lookup(s, row, key);
@@ -3638,7 +3612,7 @@ mod proofs {
     /// Returns the result, whether the slab had no unused slot, the number
     /// of entries before, and the capacity.
     fn insert_from(mut t: Slab) -> (Inserted, bool, usize, usize) {
-        let (before, len) = snapshot(&t);
+        let (before, len) = t.kani_snapshot::<MAX>();
         let before = &before[..len];
         let (row, key, deadline, value): (u32, u64, u64, u32) =
             (kani::any(), kani::any(), kani::any(), kani::any());
@@ -3647,7 +3621,7 @@ mod proofs {
         let slab_was_full = t.slab.len() == 2 * t.cap;
         let r = t.insert(row, key, Instant { ms: deadline }, value);
         assert!(t.kani_holds());
-        let (after, len) = snapshot(&t);
+        let (after, len) = t.kani_snapshot::<MAX>();
         let after = &after[..len];
         match r {
             Inserted::Refreshed => {
@@ -3662,33 +3636,33 @@ mod proofs {
             }
             Inserted::RowAtQuota => {
                 assert!(was.is_none() && count >= t.quota);
-                unchanged(before, after);
+                kani_unchanged(before, after);
             }
             Inserted::PoolFull => {
                 assert!(was.is_none() && count < t.quota && before.len() >= t.cap);
-                unchanged(before, after);
+                kani_unchanged(before, after);
             }
         }
-        another_is_kept(before, after, row, key);
-        nothing_else_is_new(before, after, row, key);
+        kani_another_is_kept(before, after, row, key);
+        kani_nothing_else_is_new(before, after, row, key);
         (r, slab_was_full, before.len(), t.cap)
     }
 
     /// One `remove` from a table. Returns whether an entry went and the
     /// number of entries before.
     fn remove_from(mut t: Slab) -> (bool, usize) {
-        let (before, len) = snapshot(&t);
+        let (before, len) = t.kani_snapshot::<MAX>();
         let before = &before[..len];
         let (row, key): (u32, u64) = (kani::any(), kani::any());
         let was = kani_lookup(before, row, key);
         let r = t.remove(row, key);
         assert!(t.kani_holds());
-        let (after, len) = snapshot(&t);
+        let (after, len) = t.kani_snapshot::<MAX>();
         let after = &after[..len];
         assert!(r == was.is_some());
         assert!(kani_lookup(after, row, key).is_none());
         assert!(after.len() + (r as usize) == before.len());
-        another_is_kept(before, after, row, key);
+        kani_another_is_kept(before, after, row, key);
         (r, before.len())
     }
 
@@ -3698,7 +3672,7 @@ mod proofs {
     /// before, whether the budget was above zero, and whether the first
     /// entry had not expired.
     fn expire_from(mut t: Slab) -> (usize, usize, usize, bool, bool) {
-        let (before, len) = snapshot(&t);
+        let (before, len) = t.kani_snapshot::<MAX>();
         let before = &before[..len];
         let (now, budget): (u64, usize) = (kani::any(), kani::any());
         let mut expired: usize = 0;
@@ -3711,7 +3685,7 @@ mod proofs {
         }
         let gone = t.expire(Instant { ms: now }, budget);
         assert!(t.kani_holds());
-        let (after, len) = snapshot(&t);
+        let (after, len) = t.kani_snapshot::<MAX>();
         let after = &after[..len];
         assert!(gone == if expired < budget { expired } else { budget });
         assert!(after.len() + gone == before.len());
@@ -3745,7 +3719,7 @@ mod proofs {
     /// One `release_expired` or one `remove_ends` from a table. Returns
     /// which it was, how many went and the number of entries before.
     fn release_or_ends_from(mut t: Slab) -> (bool, usize, usize) {
-        let (before, len) = snapshot(&t);
+        let (before, len) = t.kani_snapshot::<MAX>();
         let before = &before[..len];
         let by_row: bool = kani::any();
         let (row, now, hi, lo): (u32, u64, u64, u64) =
@@ -3769,7 +3743,7 @@ mod proofs {
             t.remove_ends(hi, lo)
         };
         assert!(t.kani_holds());
-        let (after, len) = snapshot(&t);
+        let (after, len) = t.kani_snapshot::<MAX>();
         let after = &after[..len];
         assert!(gone == matched);
         assert!(after.len() + gone == before.len());
@@ -3797,7 +3771,7 @@ mod proofs {
     /// One `remove_valued` from a table. Returns how many went and the
     /// number of entries before.
     fn valued_from(mut t: Slab) -> (usize, usize) {
-        let (before, len) = snapshot(&t);
+        let (before, len) = t.kani_snapshot::<MAX>();
         let before = &before[..len];
         let value: u32 = kani::any();
         let mut matched: usize = 0;
@@ -3810,7 +3784,7 @@ mod proofs {
         }
         let gone = t.remove_valued(value);
         assert!(t.kani_holds());
-        let (after, len) = snapshot(&t);
+        let (after, len) = t.kani_snapshot::<MAX>();
         let after = &after[..len];
         assert!(gone == matched);
         assert!(after.len() + gone == before.len());
@@ -3879,7 +3853,7 @@ mod proofs {
     /// Returns the result, whether the row was at its quota, whether any
     /// entry had expired, the number of entries before, and the capacity.
     fn insert_reclaiming_from(mut t: Slab, part: u8) -> (Inserted, bool, bool, usize, usize) {
-        let (before, len) = snapshot(&t);
+        let (before, len) = t.kani_snapshot::<MAX>();
         let before = &before[..len];
         let (row, key, deadline, value, now): (u32, u64, u64, u32, u64) = (
             kani::any(),
@@ -3916,7 +3890,7 @@ mod proofs {
         if part == WHOLE {
             assert!(t.kani_holds());
         }
-        let (after, len) = snapshot(&t);
+        let (after, len) = t.kani_snapshot::<MAX>();
         let after = &after[..len];
         if part == WHOLE || part == RESULT {
             match r {
@@ -3950,7 +3924,7 @@ mod proofs {
         }
         if part == WHOLE || part == KEPT {
             match r {
-                Inserted::Refreshed => another_is_kept(before, after, row, key),
+                Inserted::Refreshed => kani_another_is_kept(before, after, row, key),
                 Inserted::New => {
                     // An entry that has not expired is never given up.
                     let w: usize = kani::any();
@@ -3965,10 +3939,10 @@ mod proofs {
         }
         if part == WHOLE || part == NOTHING_NEW {
             match r {
-                Inserted::RowAtQuota | Inserted::PoolFull => unchanged(before, after),
+                Inserted::RowAtQuota | Inserted::PoolFull => kani_unchanged(before, after),
                 Inserted::Refreshed | Inserted::New => {}
             }
-            nothing_else_is_new(before, after, row, key);
+            kani_nothing_else_is_new(before, after, row, key);
         }
         facts
     }
@@ -3978,7 +3952,7 @@ mod proofs {
     /// had expired, and the numbers of entries before and after.
     fn insert_sweeping_from(mut t: Slab, part: u8) -> (Swept, bool, usize, usize) {
         kani::assume(t.quota == t.cap);
-        let (before, len) = snapshot(&t);
+        let (before, len) = t.kani_snapshot::<MAX>();
         let before = &before[..len];
         let (row, key, deadline, value, now): (u32, u64, u64, u32, u64) = (
             kani::any(),
@@ -4027,7 +4001,7 @@ mod proofs {
         if part == WHOLE {
             assert!(t.kani_holds());
         }
-        let (after, len) = snapshot(&t);
+        let (after, len) = t.kani_snapshot::<MAX>();
         let after = &after[..len];
         if part == WHOLE || part == RESULT {
             assert!(after_th.interval_ms == th.interval_ms);
@@ -4048,7 +4022,7 @@ mod proofs {
         }
         if part == WHOLE || part == KEPT {
             if before.len() < t.cap {
-                another_is_kept(before, after, row, key);
+                kani_another_is_kept(before, after, row, key);
             } else if may_sweep && any_expired {
                 let w: usize = kani::any();
                 if w < before.len() {
@@ -4063,9 +4037,9 @@ mod proofs {
         }
         if part == WHOLE || part == NOTHING_NEW {
             if before.len() >= t.cap && (!may_sweep || !any_expired) {
-                unchanged(before, after);
+                kani_unchanged(before, after);
             }
-            nothing_else_is_new(before, after, row, key);
+            kani_nothing_else_is_new(before, after, row, key);
         }
         facts
     }

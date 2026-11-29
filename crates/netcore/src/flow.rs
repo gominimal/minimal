@@ -3870,16 +3870,11 @@ mod proofs {
     //! The harnesses `reached*` say which outcomes the largest shapes reach.
 
     use super::*;
-    use crate::table::{Entry, kani_lookup};
+    use crate::table::{
+        Entry, kani_another_is_kept, kani_lookup, kani_nothing_else_is_new, kani_unchanged,
+    };
 
     const MAX: usize = 3;
-
-    const NONE: Entry = Entry {
-        row: 0,
-        key: 0,
-        deadline_ms: 0,
-        value: 0,
-    };
 
     // The parts of a divided check. `WHOLE` is all of them.
     const WHOLE: u8 = 0;
@@ -4029,17 +4024,6 @@ mod proofs {
         }
     }
 
-    /// The contents in an array, and how many there are.
-    fn snapshot(t: &Slab) -> ([Entry; MAX], usize) {
-        let mut out = [NONE; MAX];
-        let mut i = 0;
-        while i < t.len() {
-            out[i] = t.kani_at(i);
-            i += 1;
-        }
-        (out, t.len())
-    }
-
     /// One conjunct of the table's invariant, at one arbitrary place: what
     /// `kani_holds` says of every place.
     fn holds_at(t: &Slab, part: u8) {
@@ -4073,34 +4057,6 @@ mod proofs {
         }
     }
 
-    /// An arbitrary entry of `before`, other than the one for `(row, key)`,
-    /// is still held as it was.
-    fn another_is_kept(before: &[Entry], now: &[Entry], row: u32, key: u64) {
-        let w: usize = kani::any();
-        if w < before.len() && !(before[w].row == row && before[w].key == key) {
-            assert!(kani_lookup(now, before[w].row, before[w].key) == Some(before[w]));
-        }
-    }
-
-    /// An arbitrary entry of `now`, other than the one for `(row, key)`, was
-    /// held before as it is.
-    fn nothing_else_is_new(before: &[Entry], now: &[Entry], row: u32, key: u64) {
-        let v: usize = kani::any();
-        if v < now.len() && !(now[v].row == row && now[v].key == key) {
-            assert!(kani_lookup(before, now[v].row, now[v].key) == Some(now[v]));
-        }
-    }
-
-    /// The contents are what they were: the same length, and the same entry
-    /// at one arbitrary place. Two tables are not compared whole.
-    fn unchanged(before: &[Entry], now: &[Entry]) {
-        assert!(now.len() == before.len());
-        let u: usize = kani::any();
-        if u < before.len() {
-            assert!(now[u] == before[u]);
-        }
-    }
-
     /// `now` is `before` without its entry for `(row, key)`, every other
     /// entry in its place: one arbitrary position is compared.
     fn removed_in_place(before: &[Entry], now: &[Entry], row: u32, key: u64) {
@@ -4123,7 +4079,7 @@ mod proofs {
     /// whether the record was live, and whether the table is one record
     /// shorter.
     fn reply_from(mut f: Flows) -> (bool, u8, bool, Option<u32>, bool, bool, bool) {
-        let (before, len) = snapshot(&f.pool);
+        let (before, len) = f.pool.kani_snapshot::<MAX>();
         let before = &before[..len];
         let (box_addr, w) = (f.box_addr, f.windows);
         let (limits, th, mark) = (f.pool.kani_limits(), f.throttle, f.may_hold_closed);
@@ -4144,16 +4100,16 @@ mod proofs {
         assert!(f.pool.kani_holds());
         assert!(f.box_addr == box_addr);
         assert!(f.windows == w && f.throttle == th && f.pool.kani_limits() == limits);
-        let (after, len) = snapshot(&f.pool);
+        let (after, len) = f.pool.kani_snapshot::<MAX>();
         let after = &after[..len];
-        nothing_else_is_new(before, after, c.client, k);
-        another_is_kept(before, after, c.client, k);
+        kani_nothing_else_is_new(before, after, c.client, k);
+        kani_another_is_kept(before, after, c.client, k);
         if !admitted && touches {
             // Held and not live: expired, and removed in place.
             removed_in_place(before, after, c.client, k);
             assert!(f.may_hold_closed == mark);
         } else if !admitted {
-            unchanged(before, after);
+            kani_unchanged(before, after);
             assert!(f.may_hold_closed == mark);
         } else {
             let (was, kept) = match held {
@@ -4202,7 +4158,7 @@ mod proofs {
     /// numbers of records before and after, whether the first record had
     /// expired, whether the frame was TCP, and whether it was TCP or UDP.
     fn inbound_from(mut f: Flows, part: u8) -> (Inbound, bool, usize, usize, bool, bool, bool) {
-        let (before, len) = snapshot(&f.pool);
+        let (before, len) = f.pool.kani_snapshot::<MAX>();
         let before = &before[..len];
         let (cap, _) = f.pool.kani_limits();
         let (box_addr, w, th, mark) = (f.box_addr, f.windows, f.throttle, f.may_hold_closed);
@@ -4287,7 +4243,7 @@ mod proofs {
             every_value_is_a_flag(&f.pool);
             the_mark_holds(&f);
         }
-        let (after, len) = snapshot(&f.pool);
+        let (after, len) = f.pool.kani_snapshot::<MAX>();
         let after = &after[..len];
         if part == WHOLE || part == RESULT {
             assert!(f.box_addr == box_addr);
@@ -4411,25 +4367,25 @@ mod proofs {
                     }
                 }
                 Inbound::Refreshed { .. } | Inbound::Ended => {
-                    another_is_kept(before, after, c.client, k)
+                    kani_another_is_kept(before, after, c.client, k)
                 }
                 Inbound::NotThisBox | Inbound::Untracked | Inbound::TableFull => {}
             }
         }
         if part == WHOLE || part == NOTHING_NEW {
             match outcome {
-                Inbound::NotThisBox | Inbound::TableFull => unchanged(before, after),
+                Inbound::NotThisBox | Inbound::TableFull => kani_unchanged(before, after),
                 Inbound::Untracked => {
                     if flow_proto && held.is_some() {
                         // Held and not live: expired, and removed in place.
                         removed_in_place(before, after, c.client, k);
                     } else {
-                        unchanged(before, after);
+                        kani_unchanged(before, after);
                     }
                 }
                 Inbound::Opened | Inbound::Refreshed { .. } | Inbound::Ended => {}
             }
-            nothing_else_is_new(before, after, c.client, k);
+            kani_nothing_else_is_new(before, after, c.client, k);
         }
         facts
     }
@@ -4440,7 +4396,7 @@ mod proofs {
     /// Returns the outcome, how many records were closed by both sides
     /// before, how many records there are after, and the mark before.
     fn at_capacity_from(mut f: Flows, throttled: bool, part: u8) -> (Inbound, usize, usize, bool) {
-        let (before, len) = snapshot(&f.pool);
+        let (before, len) = f.pool.kani_snapshot::<MAX>();
         let before = &before[..len];
         let (cap, _) = f.pool.kani_limits();
         let (box_addr, w, th, mark) = (f.box_addr, f.windows, f.throttle, f.may_hold_closed);
@@ -4481,7 +4437,7 @@ mod proofs {
             holds_at(&f.pool, part);
             return facts;
         }
-        let (after, len) = snapshot(&f.pool);
+        let (after, len) = f.pool.kani_snapshot::<MAX>();
         let after = &after[..len];
         if part == RESULT {
             assert!(f.box_addr == box_addr);
@@ -4522,9 +4478,9 @@ mod proofs {
         }
         if part == NOTHING_NEW {
             if outcome == Inbound::TableFull {
-                unchanged(before, after);
+                kani_unchanged(before, after);
             }
-            nothing_else_is_new(before, after, c.client, k);
+            kani_nothing_else_is_new(before, after, c.client, k);
         }
         facts
     }
@@ -4566,7 +4522,7 @@ mod proofs {
             evict_after_ms: Some(floor),
         };
         let w = f.windows;
-        let (before, len) = snapshot(&f.pool);
+        let (before, len) = f.pool.kani_snapshot::<MAX>();
         let before = &before[..len];
         let now: u64 = kani::any();
         kani::assume(now <= 1 << 16);
