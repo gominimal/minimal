@@ -676,23 +676,6 @@ impl Notes {
         self.pool
             .drop_expired(client, key(client_port, box_port), now)
     }
-
-    /// Ends every note: the box stopped, or its row was replaced.
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        requires
-            ninv(*old(self)),
-        ensures
-            ninv(*final(self)),
-            same_frame(*final(self), *old(self)),
-            table(*final(self)).len() == 0,
-    ))]
-    pub fn clear(&mut self) {
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            reveal(ninv);
-        }
-        self.pool.clear();
-    }
 }
 
 #[cfg(test)]

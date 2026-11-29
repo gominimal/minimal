@@ -45,19 +45,19 @@ use vstd::prelude::*;
 use crate::alias::AliasState;
 #[cfg(verus_keep_ghost)]
 use crate::cohort::cohort_post;
-use crate::cohort::{CohortJudged, cohort_judged_admits, judge_cohort};
+use crate::cohort::{CohortJudged, judge_cohort};
 use crate::flow::{Flows, Windows};
 use crate::frame::Reason;
 use crate::gate::Stray;
 #[cfg(verus_keep_ghost)]
 use crate::ingress::seen_post;
 use crate::ingress::{Heard, Seen, observe};
-use crate::judge::{BoxTables, Judged, judge_row, judged_admits};
+use crate::judge::{BoxTables, Judged, judge_row};
 #[cfg(verus_keep_ghost)]
 use crate::judge::{owners_same, pins_same, row_post, tinv};
 #[cfg(verus_keep_ghost)]
 use crate::node::node_post;
-use crate::node::{NodeJudged, judge_node, node_judged_admits};
+use crate::node::{NodeJudged, judge_node};
 use crate::notes::Notes;
 use crate::origin::Sources;
 #[cfg(verus_keep_ghost)]
@@ -148,14 +148,6 @@ pub open spec fn rows_frame(c: Config, first: First, t: BoxTables, i: int) -> bo
     &&& crate::flow::box_of(t.flows) == rows_of(c.sources)[i]
 }
 
-pub open spec fn nodes_frame(first: First) -> bool {
-    first matches First::Frame { frame: _, facts: _, with: _, arm: Arm::Node(_) }
-}
-
-pub open spec fn cohorts_frame(first: First) -> bool {
-    first matches First::Frame { frame: _, facts: _, with: _, arm: Arm::Cohort(_) }
-}
-
 /// FN1 (d): the outcome admits the frame.
 pub open spec fn outcome_admits_spec(o: Outcome) -> bool {
     match o {
@@ -174,25 +166,6 @@ pub proof fn theorem_fn1_a_drop_admits_nothing(first: First)
 }
 
 } // verus!
-
-/// Whether the outcome admits the frame. FN1 (d).
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == outcome_admits_spec(o),
-))]
-pub fn outcome_admits(o: Outcome) -> bool {
-    match o {
-        Outcome::Row(_, j) => judged_admits(j),
-        Outcome::Node(j) => node_judged_admits(j),
-        Outcome::Cohort(j) => cohort_judged_admits(j),
-        Outcome::NotAFrame(_) => false,
-        Outcome::ShortHeader => false,
-        Outcome::Refused(_) => false,
-        Outcome::RowDns(_) => false,
-        Outcome::CohortDns => false,
-        Outcome::Misrouted => false,
-    }
-}
 
 /// What the first half comes to when no judge is asked.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -478,12 +451,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn what_is_no_frame_is_dropped_by_every_call_and_admits_nothing() {
+    fn what_is_no_frame_is_dropped_by_every_call() {
         let first = First::ShortHeader;
         assert_eq!(dropped(first), Outcome::ShortHeader);
-        assert!(!outcome_admits(dropped(first)));
-        assert!(!outcome_admits(Outcome::Misrouted));
-        assert!(!outcome_admits(Outcome::RowDns(0)));
-        assert!(!outcome_admits(Outcome::CohortDns));
     }
 }

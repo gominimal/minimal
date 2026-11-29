@@ -939,28 +939,6 @@ pub fn sent_dst(s: &Sent) -> u32 {
     }
 }
 
-/// Whether a result admits the frame.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == judged_ok(j),
-))]
-pub fn judged_admits(j: Judged) -> bool {
-    match j {
-        Judged::ReplyFlow => true,
-        Judged::Refusal => true,
-        Judged::Row(arm) => crate::row::arm_admits(arm),
-        Judged::Pinned(e) => match e {
-            Egress::Refused => false,
-            Egress::ByFlow => true,
-            Egress::Retained => true,
-            Egress::Window => true,
-        },
-        Judged::AliasByName => true,
-        Judged::BoxName => true,
-        Judged::BoxNameRefused => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1305,15 +1283,5 @@ mod tests {
             judge_row(&p, &r, QUIET, false, &mut t, icmp, Instant { ms: 1 }),
             Judged::Row(RowArm::UndeclaredSubnet)
         );
-    }
-
-    #[test]
-    fn only_the_refused_box_name_and_the_dropping_arms_drop() {
-        assert!(judged_admits(Judged::ReplyFlow) && judged_admits(Judged::Refusal));
-        assert!(judged_admits(Judged::Pinned(Egress::Window)));
-        assert!(judged_admits(Judged::AliasByName) && judged_admits(Judged::BoxName));
-        assert!(!judged_admits(Judged::BoxNameRefused));
-        assert!(!judged_admits(Judged::Row(RowArm::UndeclaredSubnet)));
-        assert!(judged_admits(Judged::Row(RowArm::Rules)));
     }
 }

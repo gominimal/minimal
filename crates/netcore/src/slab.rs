@@ -170,17 +170,6 @@ pub open spec fn sinv(t: Slab) -> bool {
     within_caps(sview(t), scap(t), squota(t)) && rep(t)
 }
 
-/// Reading the view: position `i` of the contents is the slab's entry at
-/// `order[i]`.
-pub proof fn lemma_mapped_at(slab: Seq<Entry>, order: Seq<u16>, i: int)
-    requires
-        0 <= i < order.len(),
-    ensures
-        mapped(slab, order).len() == order.len(),
-        mapped(slab, order)[i] == slab[order[i] as int],
-{
-}
-
 /// [`lemma_count_insert`] at the end: putting an entry in after the last is
 /// pushing it.
 proof fn lemma_count_insert_at_end(s: Seq<Entry>, e: Entry, row: u32)

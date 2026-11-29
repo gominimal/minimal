@@ -474,29 +474,6 @@ pub fn decide_row(plan: &Plan, rules: &RowRules, alias_open: bool, d: Dest) -> R
     RowArm::Rules
 }
 
-/// Whether an arm admits the frame.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == admits(arm),
-))]
-pub fn arm_admits(arm: RowArm) -> bool {
-    match arm {
-        RowArm::Arp => true,
-        RowArm::LaneAdmit => true,
-        RowArm::Resolver => true,
-        RowArm::Rules => true,
-        RowArm::ControlSurface => false,
-        RowArm::InfraFixed => false,
-        RowArm::AliasClosed => false,
-        RowArm::InfraPlane => false,
-        RowArm::InfraPrivate => false,
-        RowArm::LaneRefuse => false,
-        RowArm::UndeclaredProtocol => false,
-        RowArm::DeniedSubnet => false,
-        RowArm::UndeclaredSubnet => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -737,12 +714,5 @@ mod tests {
             },
             0x0102_0306
         ));
-    }
-
-    #[test]
-    fn only_four_arms_admit() {
-        assert!(arm_admits(RowArm::Arp) && arm_admits(RowArm::LaneAdmit));
-        assert!(arm_admits(RowArm::Resolver) && arm_admits(RowArm::Rules));
-        assert!(!arm_admits(RowArm::UndeclaredSubnet) && !arm_admits(RowArm::ControlSurface));
     }
 }

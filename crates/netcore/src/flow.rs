@@ -99,7 +99,7 @@
 //! An expired record admits nothing. It stays until a frame of its own
 //! conversation touches it (a reply, or an inbound frame that does not open,
 //! removes it; an opening frame reopens it in place), a sweep at the
-//! capacity, `end_port`, `clear` or `expire`.
+//! capacity, `end_port` or `clear`.
 //!
 //! Not here: whether a live record still names the peer that opened it after
 //! an address is reused. When a port's records end is the caller's to say.
@@ -363,11 +363,6 @@ pub open spec fn inbound_window(w: Windows, proto: u8, replied: bool) -> u64 {
     } else {
         w.udp_unreplied_ms
     }
-}
-
-/// A record's value: 1 once the box has replied on it, 0 before.
-pub open spec fn flag_of(replied: bool) -> u32 {
-    if replied { 1u32 } else { 0u32 }
 }
 
 /// The key belongs to a UDP conversation.
@@ -3021,38 +3016,6 @@ impl Flows {
         }
     }
 
-    /// Removes expired records, at most `budget`, and returns how many. A
-    /// record that has not expired is never removed.
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires
-            finv(*old(self)),
-        ensures
-            finv(*final(self)),
-            same_frame(*final(self), *old(self)),
-            stamp_same(*final(self), *old(self)),
-            mark_of(*final(self)) == mark_of(*old(self)),
-            r <= budget,
-            table(*final(self)).len() + r == table(*old(self)).len(),
-            subset_of(table(*final(self)), table(*old(self))),
-            keeps_live(table(*final(self)), table(*old(self)), now.ms),
-            r < budget ==> none_expired(table(*final(self)), now.ms),
-    ))]
-    pub fn expire(&mut self, now: Instant, budget: usize) -> usize {
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            reveal(finv);
-        }
-        let n = self.pool.expire(now, budget);
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            lemma_flags_subset(sview(self.pool), sview(old(self).pool));
-            if !self.may_hold_closed {
-                lemma_valued_subset(sview(self.pool), sview(old(self).pool), BOTH_FIN);
-            }
-        }
-        n
-    }
-
     /// Ends the records of one protocol and box port, of every client and
     /// expired or not, and returns how many. G6 (j).
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -3425,7 +3388,6 @@ mod tests {
         assert_eq!(f.inbound(c, 0, Instant { ms: 0 }), Inbound::Opened);
         assert!(!f.reply(c, 0, Instant { ms: 30_000 }));
         assert_eq!(f.len(), 0);
-        assert_eq!(f.expire(Instant { ms: 30_000 }, 8), 0);
         assert_eq!(f.last_sweep(), None);
     }
 

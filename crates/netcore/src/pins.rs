@@ -68,9 +68,8 @@ use crate::table::{Entry, Inserted};
 use crate::table::{
     added, bounded_by, bounded_by_key, changed_only_to, count, has, held_key, held_until, holds,
     keeps_live, keeps_other_rows, keeps_others, kept_by_key, lemma_refresh_bounded,
-    lemma_refresh_not_shortened, lemma_unique_push, lemma_unique_refreshed, lemma_unique_subset,
-    live_key, none_expired, not_shortened, only_adds, refreshed_from, row_live, subset_of,
-    unique_keys,
+    lemma_refresh_not_shortened, lemma_unique_refreshed, lemma_unique_subset, live_key,
+    none_expired, not_shortened, only_adds, refreshed_from, row_live, subset_of, unique_keys,
 };
 use crate::time::Instant;
 
@@ -500,19 +499,6 @@ pub open spec fn resolve_post(before: Pins, after: Pins, name: u32, txid: u16, p
         },
         None => asked(after) == asked(before) && admitted(after) == admitted(before),
     }
-}
-
-/// What `expire_questions` promises: the question table loses expired
-/// entries and the other two tables are as they were.
-pub open spec fn expire_questions_post(before: Pins, after: Pins, now_ms: u64, budget: usize, r: usize) -> bool {
-    &&& same_limits(after, before)
-    &&& admitted(after) == admitted(before)
-    &&& flows(after) == flows(before)
-    &&& r <= budget
-    &&& asked(after).len() + r == asked(before).len()
-    &&& subset_of(asked(after), asked(before))
-    &&& keeps_live(asked(after), asked(before), now_ms)
-    &&& r < budget ==> none_expired(asked(after), now_ms)
 }
 
 /// What `expire` promises of its result and of the tables before and after.
@@ -1967,23 +1953,6 @@ impl Pins {
         self.asked.live(name, key(0, txid, port), now)
     }
 
-    /// How many questions and how many admissions have not expired at
-    /// `now_ms`. Changes nothing.
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires
-            pinv(*self),
-        ensures
-            r.0 == crate::table::live_number(asked(*self), now.ms),
-            r.1 == crate::table::live_number(admitted(*self), now.ms),
-    ))]
-    pub fn live_counts(&self, now: Instant) -> (usize, usize) {
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            reveal(pinv);
-        }
-        (self.asked.live_count(now), self.admitted.live_count(now))
-    }
-
     /// Whether some name holds this address in an unexpired admission.
     /// Changes nothing.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -2278,24 +2247,6 @@ impl Pins {
         Some(c)
     }
 
-    /// Removes expired questions, at most `budget`, and returns how many.
-    /// Admissions and flows are not touched: an expired admission stays
-    /// until its own name answers again.
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires
-            pinv(*old(self)),
-        ensures
-            pinv(*final(self)),
-            expire_questions_post(*old(self), *final(self), now.ms, budget, r),
-    ))]
-    pub fn expire_questions(&mut self, now: Instant, budget: usize) -> usize {
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            reveal(pinv);
-        }
-        self.asked.expire(now, budget)
-    }
-
     /// Decides one frame the box sent to `dst`, a destination its rules do not
     /// name. G5 (c), (d), (e), (f).
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
@@ -2418,36 +2369,6 @@ impl Pins {
     ))]
     pub fn flow_count(&self) -> usize {
         self.flows.len()
-    }
-
-    /// Removes expired admissions, at most `budget`, and returns how many.
-    /// An admission that has not expired is never removed, and the other two
-    /// tables are as they were.
-    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        requires
-            pinv(*old(self)),
-        ensures
-            pinv(*final(self)),
-            same_limits(*final(self), *old(self)),
-            asked(*final(self)) == asked(*old(self)),
-            flows(*final(self)) == flows(*old(self)),
-            r <= budget,
-            admitted(*final(self)).len() + r == admitted(*old(self)).len(),
-            subset_of(admitted(*final(self)), admitted(*old(self))),
-            keeps_live(admitted(*final(self)), admitted(*old(self)), now.ms),
-            r < budget ==> none_expired(admitted(*final(self)), now.ms),
-    ))]
-    pub fn expire_admissions(&mut self, now: Instant, budget: usize) -> usize {
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            reveal(pinv);
-        }
-        let n = self.admitted.expire(now, budget);
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            lemma_unique_subset(sview(self.admitted), sview(old(self).admitted));
-        }
-        n
     }
 
     /// Removes expired entries from the three tables, at most `budget` in all,
@@ -2809,28 +2730,6 @@ mod tests {
             .unwrap();
         assert_eq!((c.admitted, c.refused), (1, 0));
         assert_eq!(p.resolve(1, 3, 5000, &[20], Instant { ms: 301_000 }), None);
-    }
-
-    #[test]
-    fn expiring_questions_leaves_admissions() {
-        let mut p = Pins::new(OWNER, L).unwrap();
-        assert_eq!(p.ask(0, 1, 5000, Instant { ms: 0 }), Asked::Recorded);
-        assert!(p.resolve(0, 1, 5000, &[10], Instant { ms: 0 }).is_some());
-        assert_eq!(p.ask(0, 2, 5000, Instant { ms: 0 }), Asked::Recorded);
-        assert_eq!(p.expire_questions(Instant { ms: 1_000_000 }, 8), 1);
-        // The admission is long expired and still held: another name revives it.
-        assert_eq!(
-            p.ask(1, 3, 5000, Instant { ms: 1_000_000 }),
-            Asked::Recorded
-        );
-        let c = p
-            .resolve(1, 3, 5000, &[10], Instant { ms: 1_000_000 })
-            .unwrap();
-        assert_eq!((c.admitted, c.refused), (1, 0));
-        assert_eq!(
-            p.egress(10, None, Instant { ms: 1_000_001 }),
-            Egress::Window
-        );
     }
 
     #[test]

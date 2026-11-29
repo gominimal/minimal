@@ -537,38 +537,6 @@ pub fn judge_node(
     NodeJudged::Node(arm)
 }
 
-/// Whether a result admits the frame.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == node_judged_ok(j),
-))]
-pub fn node_judged_admits(j: NodeJudged) -> bool {
-    match j {
-        NodeJudged::ReplyFlow => true,
-        NodeJudged::Refusal => true,
-        NodeJudged::Node(arm) => match arm {
-            NodeArm::Arp => true,
-            NodeArm::ControlSurface => false,
-            NodeArm::ProxyRefuse => false,
-            NodeArm::InfraFixed => false,
-            NodeArm::AliasClosed => false,
-            NodeArm::InfraPlane => false,
-            NodeArm::InfraPrivate => false,
-            NodeArm::AliasOpen => true,
-            NodeArm::Sibling => true,
-            NodeArm::Resolver => true,
-            NodeArm::Baseline => true,
-            NodeArm::Unpinned => false,
-        },
-        NodeJudged::Pinned(e) => match e {
-            Egress::Refused => false,
-            Egress::ByFlow => true,
-            Egress::Retained => true,
-            Egress::Window => true,
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -675,36 +675,6 @@ pub fn judge_cohort(
     CohortJudged::Cohort(arm)
 }
 
-/// Whether a result admits the frame.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(r =>
-    ensures r == cohort_judged_ok(j),
-))]
-pub fn cohort_judged_admits(j: CohortJudged) -> bool {
-    match j {
-        CohortJudged::ReplyFlow => true,
-        CohortJudged::Refusal => true,
-        CohortJudged::Cohort(arm) => match arm {
-            CohortArm::Arp => true,
-            CohortArm::ControlSurface => false,
-            CohortArm::NoMember => false,
-            CohortArm::LaneAdmit => true,
-            CohortArm::LaneRefuse => false,
-            CohortArm::AliasClosed => false,
-            CohortArm::Member => true,
-            CohortArm::NeedsPin => false,
-            CohortArm::Infrastructure => false,
-            CohortArm::Unbounded => false,
-        },
-        CohortJudged::Pinned(e) => match e {
-            Egress::Refused => false,
-            Egress::ByFlow => true,
-            Egress::Retained => true,
-            Egress::Window => true,
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

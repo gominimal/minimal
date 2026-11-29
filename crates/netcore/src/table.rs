@@ -671,25 +671,6 @@ pub proof fn lemma_unique_refreshed(now: Seq<Entry>, before: Seq<Entry>, row: u3
     }
 }
 
-/// Adding an entry whose key no row holds keeps keys unique.
-pub proof fn lemma_unique_push(s: Seq<Entry>, e: Entry)
-    requires
-        unique_keys(s),
-        !held_key(s, e.key),
-    ensures
-        unique_keys(s.push(e)),
-{
-    let t = s.push(e);
-    assert forall|i: int, j: int| 0 <= i < j < t.len() implies t[i].key != t[j].key by {
-        if j < s.len() {
-            assert(t[i] == s[i] && t[j] == s[j]);
-        } else {
-            assert(t[i] == s[i] && t[j] == e);
-            assert(s[i].key == s[i].key);
-        }
-    }
-}
-
 /// Some row of `s` holds `key` in an entry that has not expired at `now_ms`.
 pub open spec fn live_key(s: Seq<Entry>, key: u64, now_ms: u64) -> bool {
     exists|j: int| 0 <= j < s.len() && s[j].key == key && s[j].deadline_ms > now_ms
