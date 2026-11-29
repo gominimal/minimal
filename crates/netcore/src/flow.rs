@@ -102,8 +102,7 @@
 //! capacity, `end_port`, `clear` or `expire`.
 //!
 //! Not here: whether a live record still names the peer that opened it after
-//! an address is reused. When a port's records end is the gate's to say
-//! ([`crate::gate::Gate::retract`]).
+//! an address is reused. When a port's records end is the caller's to say.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;

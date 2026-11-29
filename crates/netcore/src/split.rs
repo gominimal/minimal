@@ -3,8 +3,7 @@
 //! Layer 5 of the crate, composition: it decides nothing the layers below did not. It uses modules of its own
 //! layer and of the layers below, and no other ([`crate`] lists them).
 //!
-//! [`crate::gate::Gate`] owns every box's tables, so a caller that uses it
-//! holds one lock for every box. This module is the part of a frame's
+//! This module is the part of a frame's
 //! decision that reads the configuration and writes nothing: which box the
 //! frame belongs to, and what its judge needs besides that box's tables. A
 //! caller keeps the configuration and each box's tables under its own locks,
@@ -59,7 +58,7 @@
 //! for the cohort). So a caller that still holds a box's tables itself may
 //! admit a frame the arm drops only in those ways.
 //!
-//! The judges and [`crate::gate::Gate::egress`] do not know the zone rule:
+//! The judges do not know the zone rule:
 //! they take a frame, not its bytes, and for a frame `egress_first` gave
 //! `RowDns` or `CohortDns` they answer the resolver's arm or a member's
 //! admit. A caller acts on `RowDns` and `CohortDns` as drops and does not
@@ -611,7 +610,7 @@ pub open spec fn egress_for_post(c: Config, f: Frame, r: EgressFor) -> bool {
     }
 }
 
-/// What `ingress_for` promises: the tables `Gate::ingress` would write.
+/// What `ingress_for` promises: the tables a frame toward a guest is recorded in.
 pub open spec fn ingress_for_post(c: Config, r: Received, w: IngressFor) -> bool {
     let s = c.sources;
     let at_node = in_force_of(s) && r.dst as int == spec_node(plan_of(s));

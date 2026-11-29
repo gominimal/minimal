@@ -33,9 +33,8 @@
 //! dropped and nothing is recorded ([`Heard::ShortHeader`]); every other
 //! frame is delivered and nothing is recorded.
 //!
-//! Whether the port is published is an input here: [`crate::gate::Gate::ingress`]
-//! reads it from its ledger of forwards. Reading DNS replies on the way
-//! in stays in the shell and feeds [`crate::pins`].
+//! Whether the port is published is an input here: the caller says. Reading
+//! DNS replies on the way in stays in the shell and feeds [`crate::pins`].
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;

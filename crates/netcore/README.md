@@ -7,7 +7,6 @@ The decision kernel of the host-side network gate. Pure functions over owned dat
 | Word | Meaning here |
 |---|---|
 | shell | the calling code: sockets, locks, the clock, events. Never verified; kept thin |
-| `Gate` | this crate's type holding every box's rules and tables. Not the host program |
 | box | one sandboxed workload with an address on the switch's subnet |
 | row | a registered box: its address, its rules, its tables |
 | node | the in-VM daemon, at its own address on the subnet. It declares no rules; what it may reach is the baseline |
@@ -55,7 +54,7 @@ A module uses modules of its own layer and of the layers below, and no other.
 | | `judge` | A row's whole egress decision | J1, J2 |
 | | `node`, `cohort` | The node address's and the host-address cohort's decision tables and whole decisions | NV1 to NV7, NJ1 to NJ3; CV1 to CV8, CJ1, CJ2 |
 | | `answer` | A DNS answer, from the addresses a reply carried to what the box's tables hold | TA1 to TA5 |
-| 5, composition | `gate` | The decision for a frame over one state, with registration, DNS, publishing and retraction | GE1, GI1, GR1, GC1, GD0 to GD2, GB1, GP1, GM1, BN1 |
+| 5, composition | `gate` | Types and specifications the composition modules share | GR1, GD2 |
 | | `split` | Entry points that decide from a frame's bytes for one box, without the whole gate | SP1, EP1 to EP3, CF1 |
 | | `finish` | Entry points that take a frame's facts through one box's tables to an outcome, in both directions | FN1 to FN3 |
 | | `ingress` | What a frame toward a box does to that box's tables | IG1, IG2, IG3 |

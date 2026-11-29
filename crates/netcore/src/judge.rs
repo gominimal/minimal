@@ -117,7 +117,7 @@ pub enum BoxNameRule {
     Refused,
 }
 
-/// The inputs to the three lifts. [`crate::gate::Gate::egress`] computes them.
+/// The inputs to the three lifts. [`crate::split::Config::egress_for`] computes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub struct Lifts {
