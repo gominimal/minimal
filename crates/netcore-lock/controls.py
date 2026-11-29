@@ -22,9 +22,16 @@ a control whose only errors are cost is `not_judged`, never rejected.
 The enclosing function of each observed place is computed from that control's own copy by scan.py.
 """
 import sys
+
+if not (sys.flags.isolated and sys.dont_write_bytecode):
+    # As in statements.py: nothing beside this script or in the environment may answer an import.
+    import posix
+
+    posix.execv(sys.executable, [sys.executable, "-I", "-B"] + sys.argv)
+
 if sys.version_info < (3, 11):
     sys.exit('controls.py needs Python 3.11 or later.')
-import hashlib, json, os, re, shutil, tomllib
+import hashlib, importlib.util, json, os, re, shutil, tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILE = HERE + '/controls.toml'
@@ -153,10 +160,17 @@ def cut(out, crate, only=None):
     print('--cut: %d copies in %s' % (len(rows), out))
 
 
+def beside(name):
+    """The module `name`.py beside this script, loaded by its path: the search path is not changed, so no other
+    file beside this script can answer a later import."""
+    spec = importlib.util.spec_from_file_location(name, os.path.join(HERE, name + '.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def where_fn():
-    sys.path.insert(0, HERE)
-    import scan
-    return scan.where
+    return beside('scan').where
 
 
 def judge(rundir, cutdir, crate, run_id, rejudge=None, rlimit=None, seed=None):
@@ -403,4 +417,5 @@ def main(a):
     print(__doc__)
 
 
-main(sys.argv[1:])
+if __name__ == '__main__':
+    main(sys.argv[1:])

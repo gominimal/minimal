@@ -10,7 +10,7 @@ The gates that keep `crates/netcore`'s claims fixed. A proof checker says a proo
 | `VIEW.lock` | The second lock, as written from that account |
 | `statements_selftest.py` | Attacks both locks must catch, honest edits they must pass, and the known gaps they let through, each run on a copy |
 | `controls.toml` | The negative controls: for each, the edit to the crate, what it breaks, where the verifier must reject it, and the run that showed it |
-| `controls.py`, `scan.py` | The controls' tool: `--check` (every live control applies to the crate exactly once), `--cut` (one changed copy per control), `--judge` (reads the verifier's output for each copy), `--confirm`, `--lists` |
+| `controls.py`, `scan.py` | The controls' tool: `--check` (every live control applies to the crate exactly once), `--cut` (one changed copy per control), `--judge` (reads the verifier's output for each copy, naming each place's function by `scan.py`), `--confirm`, `--lists` |
 | `coverage-by-statement.py` | For every statement in the lock, how many controls the runs rejected inside it |
 | `headers/`, `results/` | The paragraph at the top of each generated list, and the runs the lists cite |
 
@@ -24,11 +24,11 @@ python3 statements_selftest.py --vir CRATE.VIR # every attack, honest edit and g
 python3 controls.py --check                    # every live control applies to the crate (Python 3.11 or later)
 ```
 
-The crate defaults to `../netcore`. The CI script whose pinned count the lock holds defaults to `../../scripts/verus.sh`; `--verus-script PATH` names another. Each script restarts itself in Python's isolated mode before its first import, so no file beside it and no `PYTHONPATH` can answer an import. `scripts/verus.sh` runs the verifier with the dump and then `statements.py --check`, `view.py --check` and `controls.py --check`, and fails on any of them.
+The crate defaults to `../netcore`. The CI script whose pinned count the lock holds defaults to `../../scripts/verus.sh`; `--verus-script PATH` names another. Each script restarts itself in Python's isolated mode before its first import, so no file beside it and no `PYTHONPATH` can answer an import; `scan.py` is a module, which `controls.py` and `coverage-by-statement.py` load by its path, without adding their directory to the search path. `scripts/verus.sh` runs the verifier with the dump and then `statements.py --check`, `view.py --check`, `controls.py --check` and the self-test on the same dump, and fails on any of them.
 
 ## What is locked, and what is free
 
-Locked: the manifest; every specification function whole; every `requires`, `ensures`, `recommends` and `decreases` of a function; the statement of every lemma and theorem; every Kani harness and its helpers, whole; the unit checks a row of the theorem index cites, with their helpers; the rows of `axioms/REGISTRY.md`; the rows of every control table in `crates/netcore/verus/`; `controls.toml` whole; the theorem index in `src/lib.rs`; the count the CI script pins; and a digest of each gate script.
+Locked: the manifest; every specification function whole; every `requires`, `ensures`, `recommends` and `decreases` of a function; the statement of every lemma and theorem; every Kani harness and its helpers, whole; the unit checks a row of the theorem index cites, with their helpers; the rows of `axioms/REGISTRY.md`; the rows of every control table in `crates/netcore/verus/`; `controls.toml` whole; the theorem index in `src/lib.rs`, every path it cites naming an item of the crate; the count the CI script pins; and a digest of each script here, `scan.py` and `coverage-by-statement.py` included.
 
 Free: proof bodies, `proof!` blocks, loop invariants, function bodies, comments outside `src/lib.rs`, unit tests no row cites, and prose files.
 

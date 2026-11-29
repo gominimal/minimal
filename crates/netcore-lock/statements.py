@@ -71,7 +71,7 @@ import re
 HERE = os.path.dirname(os.path.abspath(__file__))
 CRATE = os.path.join(os.path.dirname(HERE), "netcore")
 LOCK = os.path.join(HERE, "STATEMENTS.lock")
-GATES = ("statements.py", "statements_selftest.py", "view.py", "controls.py")
+GATES = ("statements.py", "statements_selftest.py", "view.py", "controls.py", "scan.py", "coverage-by-statement.py")
 # The file of record for the negative controls, beside this script: locked whole, but for blank lines.
 MANIFEST = "controls.toml"
 # The script that runs Verus on the crate in CI, and the count it pins for this crate.
@@ -185,6 +185,9 @@ STARTS_A_GHOST_ITEM = GHOST_QUALIFIERS | {"#", "pub", "fn"}
 # harness that must fail, or the replacement text a control applies.
 CONTROL_HEADER = re.compile(r"fail|harness|replacement", re.IGNORECASE)
 REGISTRY_ROW = re.compile(r"\| [A-Z]+[0-9]+ \|")
+# A name the theorem index cites: a path of the crate in a code span on a row of a table in `src/lib.rs`.
+INDEX_ROW = "//! |"
+CITED = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+)`")
 
 Token = collections.namedtuple("Token", "kind text line")
 RAW_STRING = re.compile(r'[bc]?r(#*)"')
@@ -978,6 +981,47 @@ def table_rows(relative, header=None):
     return out
 
 
+def index_names(lines):
+    """The paths the theorem index cites: each code span that is a path, on a table row of `src/lib.rs`; once each, in order."""
+    found = []
+    for line in lines:
+        if line.startswith(INDEX_ROW):
+            found.extend(path for path in CITED.findall(line) if path not in found)
+    return found
+
+
+def resolve(path, modules):
+    """The items of the text a cited path names. `m::f` is an item of `src/m.rs` outside any `impl`. `T::f` and
+    `m::T::f` are a function of an `impl T` in any file (a method is named by its type), and `m::T` must then be a
+    type of `src/m.rs`. `m::T::V`, `V` capitalised, is a variant of the type `m::T`: the type is what is read. A
+    path whose first part is not a module of the crate starts with a type."""
+    parts = path.split("::")
+    module = parts.pop(0) if parts[0] in modules else None
+
+    def free(name):
+        return [item for item in ITEMS if item["file"] == f"src/{module}.rs" and item["name"] == name and not item["owner"]]
+
+    if module and len(parts) == 1:
+        return free(parts[0])
+    if len(parts) != 2:
+        return []
+    owner, name = parts
+    if module and not any(item["kind"] == "type" for item in free(owner)):
+        return []
+    if name[:1].isupper():
+        return free(owner) if module else []
+    return [item for item in ITEMS if item["owner"] == owner and item["name"] == name]
+
+
+def cited(held):
+    """Every path the theorem index cites, with the items it names: [(path, [item, ...])]. Refuses none: see lock_text."""
+    if "src/lib.rs" not in held:
+        return []
+    root = read("src/lib.rs")
+    modules = {found.group(1) for found in (re.fullmatch(r"pub mod ([a-z_]+);", line) for line in root) if found}
+    return [(path, resolve(path, modules)) for path in index_names(root)]
+
+
 def lock_text():
     """(the text of the lock, the counts of what it holds)."""
     out, counts = [], collections.Counter()
@@ -999,6 +1043,11 @@ def lock_text():
         out.extend(text)
         refused.extend(found)
         counts.update(found_counts)
+    # The index is locked whole, as text. Each name it cites must also be an item of the crate: a theorem
+    # renamed or removed while its row still names it is refused, not only shown as a difference.
+    for path, items in cited(held):
+        if not items:
+            refused.append(f"src/lib.rs: the theorem index cites `{path}`, which names no item of the crate")
     out.append("")
     out.append("==== axioms/REGISTRY.md (what is assumed and not proved), the rows of its tables")
     rows = table_rows("axioms/REGISTRY.md")

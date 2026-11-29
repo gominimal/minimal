@@ -78,9 +78,11 @@ expect() {
     rm -rf "$log"
 }
 
-# locks <crate> <dump>: the source against the statement lock, and the
-# verifier's own account against the second lock and against the text. A
-# crate without a lock directory has no locks to check.
+# locks <crate> <dump>: the source against the statement lock, the
+# verifier's own account against the second lock and against the text, the
+# controls against the crate and their recorded run, and the self-test, whose
+# attacks on edited copies the gates must catch. A crate without a lock
+# directory has no locks to check.
 locks() {
     dir="$root/crates/$1-lock"
     if [ ! -d "$dir" ]; then
@@ -104,6 +106,12 @@ locks() {
     if [ -f "$dir/controls.py" ] &&
         ! python3 -I -B "$dir/controls.py" --check --crate "$root/crates/$1/src"; then
         echo "verus.sh: $1 FAILED: a control in controls.toml does not apply to the crate" >&2
+        failed=1
+    fi
+    if [ -f "$dir/statements_selftest.py" ] &&
+        ! python3 -I -B "$dir/statements_selftest.py" --vir "$2" --crate "$root/crates/$1" \
+            --verus-script "$root/scripts/verus.sh"; then
+        echo "verus.sh: $1 FAILED: the self-test of the locks did not pass" >&2
         failed=1
     fi
 }

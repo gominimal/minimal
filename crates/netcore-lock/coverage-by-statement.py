@@ -17,9 +17,16 @@ lies in it, by scan.py). A spec fn has no body of its own to fail: Verus reports
 spec is used, so for spec fns the first count is near zero by construction and the second is the one to read.
 """
 import sys
+
+if not (sys.flags.isolated and sys.dont_write_bytecode):
+    # As in statements.py: nothing beside this script or in the environment may answer an import.
+    import posix
+
+    posix.execv(sys.executable, [sys.executable, "-I", "-B"] + sys.argv)
+
 if sys.version_info < (3, 11):
     sys.exit('coverage-by-statement.py needs Python 3.11 or later.')
-import collections, os, re
+import collections, importlib.util, os, re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCK = HERE + '/STATEMENTS.lock'
@@ -63,9 +70,11 @@ for l in (x for r in runs for x in open(HERE + '/results/%s.tsv' % r)):
         m = re.match(r'^(\w+\.rs):\d+ (?:\w+::)?(\w+)$', p)
         if m:
             hits[(m.group(1), m.group(2))].add(c[0])
-import ast, tomllib
-sys.path.insert(0, HERE)
-import scan
+import tomllib
+# scan.py beside this script, loaded by its path: the search path is not changed.
+spec = importlib.util.spec_from_file_location('scan', os.path.join(HERE, 'scan.py'))
+scan = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(scan)
 MARK = re.compile(r'^#\[cfg\((?:test|kani)\)\]', re.M)
 
 

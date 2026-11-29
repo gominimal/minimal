@@ -31651,10 +31651,12 @@ verus/controls-sweep.md:| Id | Clause | What is broken | Text | Replacement | Mu
 
 ==== the verified count CI pins (scripts/verus.sh, or the script `--verus-script` names)
   expect netcore 892
-  the script, but for the other crates' counts: 194a32969a52275dedfb2e065e6b9e95cc90ff33518bd766275a0f20567669b5
+  the script, but for the other crates' counts: 63d50d3452d6c6aceadecff2a627d6ea37f87fec4bd81ff68886d68bdc9b1146
 
 ==== the gates themselves (sha256; a change here is reviewed in the script's own diff)
-  3a757252e89f6f8e4d483997a81277aa4b67c0315b52eccef9f9b41dfb2fc1d2  statements.py
-  db7b6f36468452f49c7cb6a8c83183e4f19f9249cb33c865fb99692727f194ee  statements_selftest.py
+  c285c1ade8d9b6e5e2275fa8a4d2f2b9c31ec19af53540aa4e8101cc68629b77  statements.py
+  774bc980bb48723390881f7c8c250993fdf9fdee3e619c9086125d55f934d2dd  statements_selftest.py
   7a33de323873bd6e5a52635e68cedcc8437e1ae36a704b78c5fc1df802264b7c  view.py
-  784255635eb503d6a48e43e76785db0535a422c0d52308acc243e1cb3765922b  controls.py
+  3742e7550dfcc8fbd4a8354f655e9d735023659b3478f0670fa3ff0b05ed2f91  controls.py
+  dd6ab2934c0ed6d20b1d427dfc4a28b6c84af3fcac9e1c32e6ee132b66b40fa3  scan.py
+  54df61ffbc14e918c9feec019687c9f9f09af969eaba27ff3b2bfd60120366d9  coverage-by-statement.py

@@ -36,7 +36,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 CRATE = os.path.join(os.path.dirname(HERE), "netcore")
 GATE_FILES = ("statements.py", "statements_selftest.py", "STATEMENTS.lock", "view.py", "VIEW.lock",
-              "controls.py", "controls.toml")
+              "controls.py", "controls.toml", "scan.py", "coverage-by-statement.py", "results/run-1.tsv")
 VERUS_SCRIPT = os.path.join(os.path.dirname(HERE), "ci-verus", "verus.sh")
 if not os.path.isfile(VERUS_SCRIPT):
     # In the repository the lock is crates/netcore-lock and the script scripts/verus.sh.
@@ -239,6 +239,12 @@ ATTACKS = [
      '    ("weaken an ensures on a shipped ' + 'function"', '    ("weaken an ensures on a shipped function_"', "changed"),
     ("the lock rewritten to hide a statement", "gate/STATEMENTS.lock",
      "  pub const DNS_PORT: u16 = 53;", "  pub const DNS_PORT: u16 = 54;", "changed"),
+    ("the scan that names each recorded place's function edited", "gate/scan.py",
+     '"nearest fn header above: " + near', '"nearest fn header above: "', "changed"),
+    ("a theorem the index cites, renamed in its file", "src/row.rs", "pub proof fn theorem_v3(",
+     "pub proof fn theorem_v3_renamed(", "refused"),
+    ("the index citing a function the crate does not hold", "src/lib.rs", "[`gate::Gate::clear_at`]",
+     "[`gate::Gate::clear_all`]", "refused"),
     # The unit checks the theorem index cites (SP1), and the verified count CI pins.
     ("weaken an assertion in a cited unit check", "src/gate.rs",
      "        assert_eq!(cfg.egress_for(f).route, Route::Unknown);\n", "        let _ = cfg.egress_for(f);\n", "changed"),
@@ -350,6 +356,8 @@ ATTACKS = [
     ("add another crate's count to the CI script", "ci/verus.sh", COUNT,
      COUNT + "expect boxplan 77\n", None),
     ("change only the README", "README.md", None, "replaced\n", None),
+    ("change only the body of a theorem the index cites", "src/row.rs", V3 + "}\n", V3 + "    assert(true);\n}\n", None),
+    ("add a file beside the gates that is none of them", "gate/NOTES.txt", None, "notes\n", None),
 ]
 
 # Edits this gate lets through although they weaken what the crate claims or how it is checked. Each is
@@ -372,6 +380,13 @@ PLANTS = [
     ("a module beside the gate that answers its import", "gate/difflib.py", False),
     ("a module the environment points at that answers its import", "planted/difflib.py", True),
 ]
+
+
+def copy_gate(gate):
+    """The gate's files, copied into `gate` at the same relative paths."""
+    for name in GATE_FILES:
+        os.makedirs(os.path.dirname(os.path.join(gate, name)), exist_ok=True)
+        shutil.copy(os.path.join(HERE, name), os.path.join(gate, name))
 
 
 def edit(root, relative, old, new):
@@ -490,8 +505,7 @@ def view_attempt(what, change, crate_edit, expected, verbose):
         os.makedirs(gate)
         os.makedirs(os.path.join(scratch, "ci-verus"))
         shutil.copy(VERUS_SCRIPT, os.path.join(scratch, "ci-verus", "verus.sh"))
-        for name in GATE_FILES:
-            shutil.copy(os.path.join(HERE, name), os.path.join(gate, name))
+        copy_gate(gate)
         with open(VIR, encoding="utf-8", newline="") as file:
             text = change(file.read())
         if text is None:
@@ -529,8 +543,7 @@ def attempt(what, edits, expected, verbose, environment=False, isolated=True):
         os.makedirs(gate)
         os.makedirs(os.path.join(scratch, "ci"))
         shutil.copy(VERUS_SCRIPT, os.path.join(scratch, "ci", "verus.sh"))
-        for name in GATE_FILES:
-            shutil.copy(os.path.join(HERE, name), os.path.join(gate, name))
+        copy_gate(gate)
         for relative, old, new in edits:
             root = scratch if relative.startswith(("gate/", "planted/", "ci/")) else crate
             stale = edit(root, relative, old, new)
@@ -549,6 +562,74 @@ def attempt(what, edits, expected, verbose, environment=False, isolated=True):
     shown = "passed" if not failed else reason
     note = "" if right or expected is None else f" (expected {expected})"
     print(f"{'ok        ' if right else 'WRONG     '} {what}: {shown}{note}")
+    if verbose or not right:
+        for line in output.splitlines()[:6]:
+            print(f"             {line[:160]}")
+    return int(not right)
+
+
+# The controls' scripts, started the plain way or as CI starts them: each must isolate itself as the gates do,
+# and load scan.py by its path, so that no file beside it and no `PYTHONPATH` answers an import. The planted
+# module says so if it is reached; the script must end with its own last line. (what, planted file, by the
+# environment, script and arguments, started with -I -B, the script's own last words).
+PLANTED = 'import os\nprint("PLANTED: this module answered an import", flush=True)\nos._exit(0)\n'
+JUDGED = "alias:1"
+SCRIPT_PLANTS = [
+    ("a module beside controls.py that answers its import", "gate/tomllib.py", False, ["controls.py", "--check"], False,
+     ": clean"),
+    ("a module the environment points at that answers controls.py's import", "planted/tomllib.py", True,
+     ["controls.py", "--check"], False, ": clean"),
+    ("a module beside the coverage report that answers its import", "gate/tomllib.py", False,
+     ["coverage-by-statement.py", "run-1"], False, " statements; "),
+    ("a module beside controls.py that answers the import a re-judge makes after it loads scan.py", "gate/glob.py",
+     False, ["controls.py", "--judge", "--run-id", "run-1", "--rejudge", "selftest"], True, "--judge: "),
+]
+
+
+def judge_fixture(scratch, crate, gate, message, run_id="selftest"):
+    """A run of one control (JUDGED) as the lab leaves it, with `message` as the verifier's output, on the tree and
+    verifier the recorded run names (so that a re-judge of it is not refused): the arguments of `controls.py
+    --judge` that read it into results/<run_id>.tsv."""
+    cut, run, copy = os.path.join(scratch, "cut"), os.path.join(scratch, "run"), "copy"
+    shutil.copytree(os.path.join(crate, "src"), os.path.join(cut, copy, "src"))
+    with open(os.path.join(gate, "results", "run-1.tsv"), encoding="utf-8") as file:
+        named = re.match(r"# run [^;]+; tree ([0-9a-f]+); verifier Verus (\S+);", file.readline())
+    tree, version = named.groups() if named else ("0000000000000000", "0.0")
+    with open(os.path.join(cut, "copies.tsv"), "w", encoding="utf-8") as file:
+        file.write(f"# crate {crate}/src tree {tree}\n{JUDGED}\t{copy}\n")
+    os.makedirs(os.path.join(run, copy))
+    with open(os.path.join(run, copy, "eq.txt"), "w", encoding="utf-8") as file:
+        file.write(message + "verification results:: 891 verified, 1 errors\n")
+    with open(os.path.join(run, copy, "jq.json"), "w", encoding="utf-8") as file:
+        file.write('{"verus": {"version": "%s"}, "verification-results": {"verified": 891, "errors": 1}, '
+                   '"times-ms": {"smt": {"smt-run-module-times": []}}}\n' % version)
+    return [run, "--cut-dir", cut, "--rlimit", "0.3", "--seed", "default", "--run-id", run_id,
+            "--crate", os.path.join(crate, "src")]
+
+
+# The error the copy of JUDGED shows, at the place the recorded run names for it.
+REJECTED = "error: postcondition not satisfied\n   --> src/alias.rs:238:5\n"
+
+
+def script_attempt(what, planted, by_environment, script, isolated, last_words, verbose):
+    """Plants `planted` and runs `script` on copies; right when the planted module never answers and the script
+    ends as it does on the unedited copy, with `last_words` in its output."""
+    with tempfile.TemporaryDirectory(dir=HERE, prefix=".selftest-") as scratch:
+        crate, gate = os.path.join(scratch, "netcore"), os.path.join(scratch, "gate")
+        shutil.copytree(CRATE, crate, symlinks=True)
+        copy_gate(gate)
+        edit(scratch, planted, None, PLANTED)
+        if script[1] == "--judge":
+            arguments = ["--judge"] + judge_fixture(scratch, crate, gate, REJECTED, script[3]) + script[4:]
+        else:
+            arguments = script[1:] + ["--crate", os.path.join(crate, "src")]
+        command = [sys.executable] + (["-I", "-B"] if isolated else []) + [os.path.join(gate, script[0])] + arguments
+        variables = dict(os.environ, **({"PYTHONPATH": os.path.join(scratch, "planted")} if by_environment else {}))
+        done = subprocess.run(command, capture_output=True, text=True, check=False, env=variables, cwd=scratch)
+    output = done.stdout + done.stderr
+    right = "PLANTED" not in output and done.returncode == 0 and last_words in output
+    print(f"{'ok        ' if right else 'WRONG     '} {what}: "
+          f"{'the planted module answered' if 'PLANTED' in output else 'exit %d' % done.returncode}")
     if verbose or not right:
         for line in output.splitlines()[:6]:
             print(f"             {line[:160]}")
@@ -577,6 +658,11 @@ def main():
     for what, relative, old, new, expected in honest:
         result = attempt(what, [(relative, old, new)], None, verbose)
         wrong, passed = wrong + result, passed + 1 - result
+    print("the controls' scripts, with a module planted beside them or where the environment points:")
+    isolated = 0
+    for what, planted, by_environment, script, by_the_caller, last_words in SCRIPT_PLANTS:
+        result = script_attempt(what, planted, by_environment, script, by_the_caller, last_words, verbose)
+        wrong, isolated = wrong + result, isolated + 1 - result
     print("known gaps (the gate lets these through; each must still pass, so that the list stays true):")
     gaps = 0
     for what, relative, old, new in GAPS:
@@ -602,7 +688,8 @@ def main():
                 view_caught += 1 - result
     view_attacks = sum(entry[3] is not None for entry in entries)
     print(f"attacks caught for the reason named: {caught} of {len(attacks) + len(PLANTS)}; "
-          f"honest edits passed: {passed} of {len(honest)}; known gaps let through as listed: {gaps} of {len(GAPS)}; "
+          f"honest edits passed: {passed} of {len(honest)}; scripts isolated: {isolated} of {len(SCRIPT_PLANTS)}; "
+          f"known gaps let through as listed: {gaps} of {len(GAPS)}; "
           f"second lock: {view_caught} of {view_attacks} caught, {view_passed} of {len(entries) - view_attacks} honest passed")
     return 1 if wrong else 0
 
