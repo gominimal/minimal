@@ -155,15 +155,6 @@ pub open spec fn noted_live(s: Seq<Entry>, row: u32, key: u64, now_ms: u64, ack:
         && s[j].deadline_ms > now_ms && s[j].value == ack
 }
 
-/// Two notes of one client with the same key have the same ports.
-pub proof fn lemma_note_key_injective(c1: u16, b1: u16, c2: u16, b2: u16)
-    requires
-        note_key(c1, b1) == note_key(c2, b2),
-    ensures
-        c1 == c2 && b1 == b2,
-{
-}
-
 /// An unexpired entry is a live note with its own number.
 pub proof fn lemma_has_noted(s: Seq<Entry>, e: Entry, now_ms: u64)
     requires

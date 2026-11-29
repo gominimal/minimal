@@ -73,8 +73,6 @@ use crate::pins::{owner_of, pinv};
 use crate::plan::spec_proxy_peer;
 #[cfg(verus_keep_ghost)]
 use crate::policy::rules_of;
-#[cfg(verus_keep_ghost)]
-use crate::split::cinv;
 use crate::split::{Arm, Config, First};
 use crate::time::{Instant, Span};
 

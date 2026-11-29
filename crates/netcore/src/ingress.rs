@@ -241,19 +241,6 @@ pub proof fn theorem_ig3_no_frame_both_ways(why: Reason)
 {
 }
 
-/// IG1 (d): whatever a frame toward a box did, the box's DNS tables and the
-/// settings of its other two tables are as they were.
-pub proof fn lemma_seen_post_keeps_the_rest(proxy: int, before: BoxTables, after: BoxTables, r: Received, published: bool, now_ms: u64, s: Seen)
-    requires
-        seen_post(proxy, before, after, r, published, now_ms, s),
-    ensures
-        pins_same(after.pins, before.pins),
-        crate::flow::same_frame(after.flows, before.flows),
-        crate::notes::same_frame(after.notes, before.notes),
-{
-    reveal(seen_post);
-}
-
 /// No table turned the frame away as another box's.
 pub open spec fn for_this_box(s: Seen) -> bool {
     s != Seen::Flow(Inbound::NotThisBox) && s != Seen::Noted(Noted::NotThisBox)

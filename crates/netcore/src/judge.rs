@@ -562,21 +562,6 @@ pub open spec fn row_post(plan: Plan, rules: RowRules, lifts: Lifts, alias_open:
     }
 }
 
-/// Whatever the result, the tables still belong to the same box: every arm of
-/// `row_post` either leaves a table as it was or states that table's own
-/// guarantee, which includes its owner.
-pub proof fn lemma_row_post_keeps_owners(plan: Plan, rules: RowRules, lifts: Lifts, alias_open: bool, before: BoxTables, after: BoxTables, sent: Sent, now_ms: u64, r: Judged)
-    requires
-        wf(plan),
-        tinv(before),
-        tinv(after),
-        row_post(plan, rules, lifts, alias_open, before, after, sent, now_ms, r),
-    ensures
-        owners_same(after, before),
-{
-    reveal(crate::flow::reply_post);
-}
-
 /// The frame is an IPv4 datagram without ports: a fragment that is not the
 /// first, or a protocol that has none.
 pub open spec fn portless(s: Sent) -> bool {
