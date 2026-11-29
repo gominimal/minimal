@@ -1,5 +1,5 @@
 //! The whole decision for a frame from a registered row: the three tables
-//! and the stateless arms, in the order the gate tries them.
+//! and the stateless arms, in the order the judge tries them.
 //!
 //! Layer 4 of the crate, a decision. It uses modules of its own
 //! layer and of the layers below, and no other ([`crate`] lists them).
@@ -42,8 +42,8 @@
 //!
 //! Whether the alias is open, whether the row resolves names, whether it
 //! names the host, and what the box-name rule says are inputs here: they
-//! depend on host exposures and on other rows, and [`crate::gate`] computes
-//! them.
+//! depend on host exposures and on other rows, and
+//! [`crate::split::Config::egress_for`] computes them.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;

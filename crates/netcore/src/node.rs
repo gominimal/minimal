@@ -21,15 +21,17 @@
 //!   NV6  a frame to a private address other than the alias is admitted only
 //!        when the baseline's subnets cover it;
 //!   NV7  anything else is admitted only to an address `dst_is_row` marks as
-//!        a registered row's (the gate computes it from its rows:
-//!        `gate::dst_is_row`) other than the node's own, to the resolver, or
-//!        to a baseline subnet.
+//!        a registered row's (an input here:
+//!        [`crate::split::Config::egress_for`] computes it from the
+//!        configuration's rows) other than the node's own, to the resolver,
+//!        or to a baseline subnet.
 //!
 //! THEOREM NJ1: `judge_node` returns the first of: a reply on a live inbound
 //! flow, the refusal of a noted connect, the stateless arm, and, for
 //! [`NodeArm::Unpinned`] only, a DNS admission, which is tried only for TCP
 //! to port 443 and only through the DNS tables it is handed, whose owner must
-//! be the frame's source; that they are the node's own is GE1's.
+//! be the frame's source; that they are the node's own is the caller's
+//! (registry row NC44).
 //!
 //! THEOREM NJ3: a DNS admission lifts a frame of the node only when the arm
 //! is `Unpinned` and the frame is TCP to port 443 ([`fetch_shaped`], which

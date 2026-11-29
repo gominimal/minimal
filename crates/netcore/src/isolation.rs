@@ -3,9 +3,9 @@
 //! Layer 5 of the crate, composition: it decides nothing the layers below did not. It uses modules of its own
 //! layer and of the layers below, and no other ([`crate`] lists them).
 //!
-//! GE1 says `Gate::egress` hands a frame's decision the rules and tables of
-//! the frame's source and no other's, and each judge's guarantee is stated of
-//! those tables alone. This module adds that the guarantee leaves no choice:
+//! FN1 says a call of [`crate::finish`] runs its judge on the one box's
+//! tables it is handed, and each judge's guarantee is stated of those tables
+//! alone. This module adds that the guarantee leaves no choice:
 //! two runs of a judge on the same frame at the same instant, with the same
 //! rules, from tables that hold the same records, reach the same kind of
 //! result, and so both admit or both refuse. Nothing another box's tables
@@ -36,9 +36,10 @@
 //! So a box whose tables hold nothing ([`holds_nothing`]) is admitted exactly
 //! what its rules and names admit: [`theorem_is2_row_from_nothing`].
 //!
-//! What it does not say: that two gates route a frame to the same judge
-//! (RT1 says the route is a function of the frame and the configuration), or
-//! that the tables after the two runs hold the same records.
+//! What it does not say: that two configurations route a frame to the same
+//! judge (RT1 says the route is a function of the frame and the
+//! configuration), or that the tables after the two runs hold the same
+//! records.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;

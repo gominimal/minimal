@@ -15,8 +15,9 @@
 //! THEOREM IG1, for every box's tables and every frame toward it:
 //!   (a) a frame is dropped only as a proxy opening toward a published port,
 //!       as a flow refused at the reply table's capacity (G6 (e)), or as a
-//!       frame for another box given to these tables (which
-//!       [`crate::gate::Gate::ingress`] never does); a dropped frame changes
+//!       frame for another box given to these tables (which does not happen
+//!       when the reply table's and the notes' owner is the frame's
+//!       destination, `lemma_seen_post_this_box`); a dropped frame changes
 //!       no record, and at most the reply table's sweep instant;
 //!   (b) a frame from the proxy's address never opens a record and is never
 //!       noted;
@@ -30,8 +31,9 @@
 //! THEOREM IG2, for every byte string and the facts read from it: a frame
 //! reaches these tables only as a TCP or UDP first fragment with a whole
 //! header ([`Heard::Transport`]); such a fragment without a whole header is
-//! dropped and nothing is recorded ([`Heard::ShortHeader`]); every other
-//! frame is delivered and nothing is recorded.
+//! dropped and nothing is recorded ([`Heard::ShortHeader`]), and so are
+//! bytes that claim a header and do not carry it ([`Heard::Malformed`]);
+//! every other frame is delivered and nothing is recorded.
 //!
 //! Whether the port is published is an input here: the caller says. Reading
 //! DNS replies on the way in stays in the shell and feeds [`crate::pins`].
@@ -268,8 +270,8 @@ pub open spec fn for_this_box(s: Seen) -> bool {
 }
 
 /// A frame toward the address its tables belong to is not turned away as
-/// another box's. Proof text: `seen_post` is opaque, and this is the one fact
-/// the gate reads out of it.
+/// another box's. `seen_post` is opaque, and this is that one fact read out
+/// of it.
 pub proof fn lemma_seen_post_this_box(proxy: int, before: BoxTables, after: BoxTables, r: Received, published: bool, now_ms: u64, s: Seen)
     requires
         seen_post(proxy, before, after, r, published, now_ms, s),

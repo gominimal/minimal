@@ -1,4 +1,4 @@
-//! Deciding a frame without holding the whole gate.
+//! The part of a frame's decision that reads no table.
 //!
 //! Layer 5 of the crate, composition: it decides nothing the layers below did not. It uses modules of its own
 //! layer and of the layers below, and no other ([`crate`] lists them).
@@ -7,24 +7,30 @@
 //! decision that reads the configuration and writes nothing: which box the
 //! frame belongs to, and what its judge needs besides that box's tables. A
 //! caller keeps the configuration and each box's tables under its own locks,
-//! calls [`Config::egress_for`] or [`Config::ingress_for`] with the
-//! configuration shared, and then calls the judge the result names
-//! ([`crate::judge::judge_row`], [`crate::node::judge_node`],
-//! [`crate::cohort::judge_cohort`], [`crate::ingress::observe`]) with that
-//! one box's tables.
+//! calls [`Config::egress_first`] or [`Config::ingress_first`] with the
+//! configuration shared, and then hands what that returned, with that one
+//! box's tables, to the call of [`crate::finish`] for the kind it names.
+//! [`Config::egress_for`] and [`Config::ingress_for`] are the routing step
+//! of the two, for a frame's facts already read.
 //!
-//! THEOREM SP1, for every configuration, gate and frame: when the
-//! configuration is the gate's ([`is_config_of`]),
-//!   (a) `egress_for` and `ingress_for` change nothing, and name the route,
-//!       the lifts, the alias state and the row that GE1 and GI1 say
-//!       `Gate::egress` and `Gate::ingress` decide with;
-//!   (b) not stated as a theorem, and shown by example in two of the gate's
-//!       unit checks: the judge they name, run on that gate's tables for
-//!       that box, is the judge `Gate::egress` runs, and for a frame toward
-//!       a guest the one `Gate::ingress` runs when the caller passes
-//!       `observe` the `published` that the gate's ledger gives
-//!       (`Ledger::dials` at the frame's destination and port, L1;
-//!       `gate::port_published`).
+//! THEOREM SP1, for every configuration and frame:
+//!   (a) `egress_for` and `ingress_for` take the configuration shared and
+//!       change nothing;
+//!   (b) for a sound configuration (`cinv`: one declaration for each
+//!       registered row) `egress_for` returns `egress_for_post`: the route
+//!       (RT1); for a row, the lifts its declaration gives, the box-name
+//!       rule `box_name_of` and the alias state for that row (AO1); for the
+//!       node, the alias state and whether a registered row holds the
+//!       destination; for the cohort, the alias state. The box-name rule is
+//!       the one computed for that frame
+//!       (`theorem_sp1_the_rule_is_this_frames`);
+//!   (c) a configuration that is not sound routes nothing: every frame is
+//!       from an unknown source (`egress_unroutable`);
+//!   (d) `ingress_for` returns `ingress_for_post`: by the frame's
+//!       destination alone, the node's tables at the node's address while
+//!       the baseline is in force; the cohort's at the cohort's address
+//!       while the baseline is in force and the cohort sends from its own
+//!       address; otherwise the first row holding the destination, or none.
 //!
 //! [`Config::egress_first`] and [`Config::ingress_first`] take the frame's
 //! bytes and do the whole of that part in one call: read the frame, refuse
@@ -61,15 +67,18 @@
 //! The judges do not know the zone rule:
 //! they take a frame, not its bytes, and for a frame `egress_first` gave
 //! `RowDns` or `CohortDns` they answer the resolver's arm or a member's
-//! admit. A caller acts on `RowDns` and `CohortDns` as drops and does not
-//! ask a judge about that frame. Nothing here makes it.
+//! admit. The calls of [`crate::finish`] return `RowDns` and `CohortDns` as
+//! drops and ask no judge (FN1 (b)). A caller that calls a judge itself acts
+//! on them as drops and does not ask it about that frame; nothing here makes
+//! it (registry row NC42).
 //!
-//! The configuration changes only through its own operations
-//! ([`Config::register`], [`Config::retire_at`], [`Config::restate_at`],
-//! [`Config::rename_at`], [`Config::set_members`], [`Config::set_alias`],
-//! [`Config::adopt_baseline`]), so a caller keeps it in step with its
-//! registry by calling the one that matches each change, and builds no part
-//! of it by hand.
+//! The configuration's fields are public, and a caller may make one by hand.
+//! Its operations ([`Config::register`], [`Config::retire_at`],
+//! [`Config::restate_at`], [`Config::rename_at`], [`Config::set_members`],
+//! [`Config::set_alias`], [`Config::adopt_baseline`]) each keep a sound one
+//! sound. That a caller keeps it in step with its registry by calling the
+//! one that matches each change, and changes it in no other way, is the
+//! caller's (registry row NC32).
 //!
 //! THEOREM CF1, for every configuration and every operation: a sound
 //! configuration stays sound (one declaration a registered row, in row
@@ -84,13 +93,12 @@
 //! operation changes for that frame: a caller that keeps a box's tables
 //! under a lock of its own finds them by that address, not by the index.
 //!
-//! What it does not say: that the configuration is still the gate's when the
-//! judge runs (a row retired and its address registered again in between),
-//! that the tables handed to the judge are the named box's, that the
-//! `published` passed to `observe` is the ledger's (the configuration holds
-//! no ledger), or anything
-//! about two frames decided at once. Those are the caller's (registry rows
-//! NC20 to NC24).
+//! What it does not say: that the configuration the decision is finished
+//! with is the one the frame was routed with (a row retired and its address
+//! registered again in between), that the tables handed over are the named
+//! box's, that `published` is true of the caller's own record of forwards
+//! (the configuration holds none), or anything about two frames decided at
+//! once. Those are the caller's (registry rows NC20, NC21, NC44 and NC45).
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;

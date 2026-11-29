@@ -1,30 +1,32 @@
-//! Which rule the gate reports for an outcome.
+//! Which rule is reported for an outcome.
 //!
 //! Layer 5 of the crate, composition: it decides nothing the layers below did not. It uses modules of its own
 //! layer and of the layers below, and no other ([`crate`] lists them).
 //!
-//! The gate writes an event for a frame it drops, an answer address it
-//! refuses and a publish it refuses, and the event names a rule. This is the
-//! one place that says which rule belongs to which outcome of the kernel.
+//! An event for a dropped frame names a rule. This module says which rule
+//! belongs to an egress decision, to a stateless arm that nothing lifted, to
+//! a frame refused before any decision and to bytes that are no frame.
 //! Rules are numbers here; [`NAMES`] gives the name each is reported under.
 //!
-//! The map is a table for each kind of outcome: [`egress_rule`], and for a
-//! frame refused before any decision [`said_rule`] and [`heard_rule`].
+//! The map is a table for each kind of outcome: `egress_rule`, `arm_rule`,
+//! `reason_rule`, and for a frame refused before any decision `said_rule`
+//! and `heard_rule`.
 //!
 //! THEOREM RP1, for every outcome:
-//!   (a) [`egress`], [`ingress`], [`rebind`] and [`publish`] return their
-//!       tables;
-//!   (b) a rule is a number below [`RULES`], so `NAMES` has its string;
+//!   (a) [`egress`], [`arm`], [`not_a_frame`], [`said`] and [`heard`] return
+//!       their tables;
+//!   (b) a rule `egress_rule`, `reason_rule`, `said_rule` or `heard_rule`
+//!       gives is a number below [`RULES`], so `NAMES` has its string;
 //!   (c) an egress decision is reported with no rule exactly when it admits
-//!       the frame, and with a rule or as [`Reported::Internal`] when it
-//!       does not;
-//!   (d) a frame toward a box is reported with a rule exactly when it is not
-//!       delivered, apart from the two outcomes in (e);
-//!   (e) `Internal` is reported only for an outcome the gate does not build:
-//!       a pin's refusal carried as a decision, the cohort's arm for a frame
-//!       that is not IPv4, and a table handed a frame for another box;
-//!   (f) an answer address is reported with no rule exactly when it is
-//!       admitted, and a publish exactly when it is not refused;
+//!       the frame (`crate::gate::decision_admits`), and with a rule or as
+//!       [`Reported::Internal`] when it does not;
+//!   (d) a frame toward a guest that reaches no table has a rule exactly
+//!       when it is not delivered (`crate::ingress::heard_delivers`);
+//!   (e) `Internal` is reported exactly for a decision that carries a DNS
+//!       admission's refusal (`unbuilt`);
+//!   (f) a stateless arm that nothing lifted is reported as the decision it
+//!       would be, and the DNS refusal of a row or of the cohort under
+//!       [`DENY_ALL_DNS`];
 //!   (g) TCP or UDP on a first fragment without a whole header is reported
 //!       with a rule of its own, one for a frame a guest sent and one for a
 //!       frame toward a guest; toward a guest, bytes that are no frame
@@ -35,8 +37,11 @@
 //!       the reader's to name.
 //!
 //! What it does not say: that every rule of `NAMES` is reported from here.
-//! Twenty-six are, three of them on the frame reader's reasons (by
-//! `not_a_frame`); the other fourteen are not reported from here.
+//! Twenty are returned by the functions here, three of them on the frame
+//! reader's reasons (by `not_a_frame`); the other twenty are not. No table
+//! here gives a rule for what a frame toward a box did to its tables, for an
+//! answer's address or for a publish, and a caller that names a rule for an
+//! outcome without these functions is not covered by RP1.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -158,7 +163,7 @@ pub const SHORT_HEADER_IN: u8 = 39;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const NO_FRAME_IN: u8 = 40;
 
-/// The reported rule, or an outcome the gate does not build.
+/// The reported rule, or `Internal` for a decision that has none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub enum Reported {
@@ -264,7 +269,8 @@ pub open spec fn egress_rule(d: Decision, lease_live: bool) -> Reported {
     }
 }
 
-/// An egress decision the gate does not build.
+/// An egress decision that carries a DNS admission's refusal: it has no
+/// rule and is reported as `Internal`.
 pub open spec fn unbuilt(d: Decision) -> bool {
     match d {
         Decision::Refused(_) => false,

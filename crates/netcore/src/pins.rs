@@ -48,7 +48,7 @@
 //!       holds only addresses that have not expired;
 //!   (i) the admitted table never holds one address under two names.
 //!
-//! `expire` is scheduled by the shell.
+//! When `expire` runs is the caller's.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -704,9 +704,9 @@ pub proof fn theorem_g5_released_quota_is_live(before: Pins, mid: Pins, after: P
 }
 
 /// The six theorems named `theorem_gd_a` to `theorem_gd_f` state G5 for one
-/// answer from `resolve`'s guarantee alone; `Gate::dns_answer` (GD1, GD2)
-/// rests on them. Their letters are their own and are not the gate's GD0 to
-/// GD2.
+/// answer from `resolve`'s guarantee alone; GD1 (d) and GD2 (a) in
+/// `crate::gate` rest on the first. Their letters are their own and are not
+/// those of GD1 and GD2.
 ///
 /// G5 (b), of one answer (a): from `resolve`'s guarantee alone, an entry the admitted
 /// table did not hold before is there because this table held a live

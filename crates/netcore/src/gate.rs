@@ -7,15 +7,67 @@
 //! is the form [`crate::report`] names a rule for. [`DnsTable`] and [`Which`]
 //! are the words of the theorems below.
 //!
-//! THEOREM GR1, for every gate:
-//!   (a) `register` adds one row after the others and `retire` removes one;
-//!       neither changes any other row, the node, the cohort, the ledger or
-//!       the alias;
-//!   (b) a registered row's tables belong to its address and hold nothing,
-//!       whatever they held when they were handed in;
-//!   (c) tables that hold nothing admit nothing (`theorem_fresh_admits_nothing`):
-//!       no record of a row that held an address before admits a frame of
-//!       the row registered there after.
+//! The theorems here are statements about specifications. Each clause says
+//! which function's guarantee is stated with its specification, or that none
+//! is.
+//!
+//! THEOREM GR1, for every box's tables:
+//!   (a) tables that hold nothing (`fresh`) admit nothing
+//!       (`theorem_fresh_admits_nothing`): no reply, no refusal of a noted
+//!       connect and no DNS lift, by the three conditions the judges'
+//!       guarantees read (`crate::judge::reply_ok`,
+//!       `crate::judge::refusal_ok`, `crate::judge::pin_ok`).
+//!       [`crate::finish::tables_for`] returns tables that hold nothing
+//!       (FN3);
+//!   (b) tables whose DNS part is emptied (`tables_reset`) lift nothing
+//!       (`theorem_reset_admits_no_lift`), and tables whose records are
+//!       emptied (`cleared` with [`Which::Records`]) keep their DNS tables
+//!       (`lemma_cleared_records_keeps_dns`). No function's guarantee is
+//!       stated with `cleared` or `tables_reset`:
+//!       [`crate::pins::Pins::clear`] guarantees the clauses of
+//!       `dns_cleared` for one DNS table, and that a caller's emptying of a
+//!       box's tables is `cleared` is not proved.
+//!
+//! THEOREM GD1, for every set of sources, of `ask_route` (the table a DNS
+//! query from an address is recorded in) and of `answer_own` with
+//! `answer_cohort_too` (the tables a reply addressed to an address is
+//! offered to):
+//!   (a) the table a query is recorded in is offered the replies to that
+//!       query's source, whatever the mark and the baseline's phase
+//!       (`theorem_gd1_a_answer_reaches_the_asked_table`); the two tables a
+//!       reply at the node's address may be offered to are never the same
+//!       table (`theorem_gd1_a_offered_tables_differ`); under the mark
+//!       spelling a marked query from the node's address is the cohort's in
+//!       every phase (`theorem_marked_node_query_is_the_cohorts`); a
+//!       question is recorded in a row's table only for a query from that
+//!       row's address, and not for the node's address while the baseline is
+//!       in force (`theorem_row_question_is_the_rows_own`).
+//!       No function is proved to follow `ask_route`, `answer_own` or
+//!       `answer_cohort_too`: a caller chooses the table of each
+//!       [`crate::pins::Pins::ask`] and [`crate::answer::answer`] itself.
+//!       The class [`crate::origin::Sources::origin`] gives a source is not
+//!       this rule: it names the cohort only while the baseline is in force;
+//!   (b) a table given no name is as it was
+//!       (`theorem_gd1_b_unnamed_table_is_untouched`): this is the definition
+//!       of `offered` and no function's guarantee;
+//!   (d) a table given a name and addresses changes as
+//!       [`crate::pins::Pins::resolve`] promises of them, which is that
+//!       function's own guarantee, so an entry its admitted addresses did
+//!       not hold before is there because that table held a live question
+//!       for the name it was given
+//!       (`theorem_gd1_d_admitted_by_its_own_question`).
+//!
+//! THEOREM GD2, for every plan:
+//!   (a) an entry a DNS table's admitted addresses hold after
+//!       `Pins::resolve` of a list [`crate::rebind::floor`] returned, and
+//!       did not hold before, is one of the addresses given to `floor` and
+//!       passes the floor (`theorem_gd2_a_admitted_addresses_pass_the_floor`).
+//!       [`crate::answer::answer`] reaches `resolve` with the addresses of
+//!       its list that pass the rebinding check, and no theorem states (a)
+//!       of its guarantee; that a list is floored before it is handed over
+//!       is the caller's;
+//!   (b) an address that passes the floor is no address of the plan's block
+//!       (`theorem_gd2_b_the_floor_excludes_the_block`).
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -53,7 +105,8 @@ pub enum Stray {
     Unknown,
 }
 
-/// The gate's answer for one frame.
+/// The decision for one frame a guest sent: a refusal before any judge, or
+/// a judge's result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub enum Decision {
@@ -65,7 +118,7 @@ pub enum Decision {
     Cohort(CohortJudged),
 }
 
-/// One of the gate's DNS tables: the row's at an address, the node's, or the
+/// A DNS table, by whose it is: the row's at an address, the node's, or the
 /// cohort's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -99,9 +152,8 @@ pub open spec fn fresh(t: BoxTables) -> bool {
     &&& crate::pins::flows(t.pins).len() == 0
 }
 
-/// Tables with no record admit nothing: no reply, no refusal, no DNS lift.
-/// A row registered at an address another row held before starts here, so
-/// nothing the earlier row recorded admits a frame of the later one.
+/// GR1 (a): tables with no record admit nothing: no reply, no refusal, no
+/// DNS lift. [`crate::finish::tables_for`] returns such tables.
 pub proof fn theorem_fresh_admits_nothing(plan: Plan, t: BoxTables, sent: Sent, now_ms: u64)
     requires
         fresh(t),
@@ -131,7 +183,7 @@ pub open spec fn dns_cleared(now: BoxTables, before: BoxTables) -> bool {
     &&& crate::pins::epoch_of(before.pins) < u64::MAX ==> crate::pins::epoch_of(now.pins) > crate::pins::epoch_of(before.pins)
 }
 
-/// GC1: the named tables are emptied and the others are as they were.
+/// GR1 (b): the named tables are emptied and the others are as they were.
 pub open spec fn cleared(now: BoxTables, before: BoxTables, which: Which) -> bool {
     match which {
         Which::Records => records_cleared(now, before) && crate::judge::pins_same(now.pins, before.pins),
@@ -144,7 +196,7 @@ pub open spec fn cleared(now: BoxTables, before: BoxTables, which: Which) -> boo
     }
 }
 
-/// GC1: clearing the records leaves the DNS tables as they were, so an
+/// GR1 (b): clearing the records leaves the DNS tables as they were, so an
 /// admission that was live is still live.
 pub proof fn lemma_cleared_records_keeps_dns(now: BoxTables, before: BoxTables)
     requires
@@ -159,7 +211,7 @@ pub open spec fn tables_reset(now: BoxTables, before: BoxTables) -> bool {
     owners_same(now, before) && cleared(now, before, Which::Dns)
 }
 
-/// GD0 (a): tables whose DNS part was reset lift nothing.
+/// GR1 (b): tables whose DNS part was reset lift nothing.
 pub proof fn theorem_reset_admits_no_lift(now: BoxTables, before: BoxTables, sent: Sent, now_ms: u64)
     requires
         tables_reset(now, before),
@@ -168,7 +220,8 @@ pub proof fn theorem_reset_admits_no_lift(now: BoxTables, before: BoxTables, sen
 {
 }
 
-/// The table a DNS query from `src` is recorded in. Under the mark spelling
+/// The table a DNS query from `src` is recorded in, as a rule: no function
+/// is proved to follow it. Under the mark spelling
 /// a marked query from the node's address is the cohort's in every phase,
 /// and an unmarked one is the node's while its baseline is in force. Under
 /// the cohort's own address the mark is not read. Any other source is a
@@ -198,7 +251,7 @@ pub open spec fn ask_route(s: Sources, src: u32, marked: bool) -> Option<DnsTabl
     }
 }
 
-/// GD0 (b): under the mark spelling a marked query from the node's address
+/// GD1 (a): under the mark spelling a marked query from the node's address
 /// is the cohort's whatever the baseline's phase.
 pub proof fn theorem_marked_node_query_is_the_cohorts(s: Sources, src: u32)
     requires
@@ -209,9 +262,9 @@ pub proof fn theorem_marked_node_query_is_the_cohorts(s: Sources, src: u32)
 {
 }
 
-/// GD0 (b): a question is recorded in a row's table only for a query from
-/// that row's address, and never while the node or the cohort answers for
-/// that address.
+/// GD1 (a): a question is recorded in a row's table only for a query from
+/// that row's address, and not for the node's address while the baseline is
+/// in force.
 pub proof fn theorem_row_question_is_the_rows_own(s: Sources, src: u32, marked: bool, a: u32)
     requires
         ask_route(s, src, marked) == Some(DnsTable::Row(a)),

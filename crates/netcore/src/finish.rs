@@ -6,38 +6,49 @@
 //! [`crate::split::Config::egress_first`] says, from a frame's bytes, what
 //! the frame is, which box decides it and what that box's judge needs
 //! besides its tables. This module is the rest: handed that answer whole and
-//! the box's tables, it runs the judge with the rules, the lifts, the
-//! baseline or the members of the configuration itself. A caller passes no
-//! rule, no lift and no index of its own, and reads no field of the frame.
+//! the box's tables, it runs the judge with the rules, the baseline or the
+//! members of the configuration itself, and with the lifts and the alias
+//! state that answer carries. A caller that hands the answer over as it was
+//! returned passes no rule, no lift and no index of its own, and reads no
+//! field of the frame.
 //!
 //! THEOREM FN1, for a row, the node and the cohort:
 //!   (a) handed a frame whose arm is its own kind's, a call returns that
 //!       kind's judge's result, and the tables change, as the judge
-//!       guarantees for the configuration's own rules, lifts, alias state,
-//!       baseline or members ([`crate::judge::row_post`],
+//!       guarantees for the configuration's own rules, baseline or members
+//!       and for the lifts, the alias state and the row-destination flag the
+//!       frame came with ([`crate::judge::row_post`],
 //!       [`crate::node::node_post`], [`crate::cohort::cohort_post`]);
 //!   (b) handed anything else, a call changes no table and returns the drop
 //!       the first half already was (what is no frame, a short transport
 //!       header, a stray source, the DNS refusal of a row or of the cohort),
 //!       or, for a frame of another kind, `Misrouted`: never another box's
 //!       decision;
-//!   (c) a row's call handed tables whose owner is not the row's address
-//!       changes nothing and returns `Misrouted`;
-//!   (d) no call admits a frame it did not hand to a judge
-//!       ([`outcome_admits`] is false of every drop).
+//!   (c) a row's call handed a row index the configuration does not hold, or
+//!       tables whose reply table's owner is not the row's address, changes
+//!       nothing and returns `Misrouted` (`rows_frame`). It compares no
+//!       other table's owner, and the calls for the node and the cohort
+//!       compare none;
+//!   (d) no outcome a call returns without asking a judge is one that admits
+//!       (`outcome_admits_spec` is false of every drop). No function returns
+//!       `outcome_admits_spec`: a caller reads an outcome itself.
 //!
-//! THEOREM FN2: `finish_ingress` records a frame toward a box as
-//! [`crate::ingress::observe`] guarantees, with the proxy's address taken
-//! from the configuration's plan; what is not a TCP or UDP first fragment
-//! with a whole header reaches no table.
+//! THEOREM FN2: `finish_ingress` records a frame toward a box, in the tables
+//! it is handed, as [`crate::ingress::observe`] guarantees, with the proxy's
+//! address taken from the configuration's plan and `published` as the caller
+//! gives it; what is not a TCP or UDP first fragment with a whole header
+//! reaches no table.
 //!
 //! THEOREM FN3: `tables_for` gives the three empty tables of one owner
 //! address, sound, or nothing; `empty` gives a sound configuration with no
-//! row, no member, no baseline and the alias open nowhere.
+//! row, no member and no baseline entry, with the alias state the caller
+//! gives.
 //!
 //! Not here: that the tables are locked, and the configuration read, for the
 //! length of both halves. That is the caller's, and is why the two halves
-//! speak of one configuration.
+//! speak of one configuration. Nor that the tables handed over are those of
+//! the box the first half named, beyond (c), or that `published` is true:
+//! registry rows NC44 and NC45.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -107,8 +118,9 @@ pub enum Outcome {
     RowDns(usize),
     /// Drop: the same for the cohort.
     CohortDns,
-    /// Drop: the frame was handed to a call that is not its kind's, or with
-    /// tables that are not its box's. No judge was asked.
+    /// Drop: the frame was handed to a call that is not its kind's, or, in a
+    /// row's call, with a row index the configuration does not hold or a
+    /// reply table whose owner is not the row's address. No judge was asked.
     Misrouted,
     /// The row at this index, as its judge decided.
     Row(usize, Judged),

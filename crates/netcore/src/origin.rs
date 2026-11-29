@@ -245,7 +245,7 @@ impl Sources {
         self.rows.len()
     }
 
-    /// The address of the row at `i`. For the gate, which holds the bound.
+    /// The address of the row at `i`. For a caller that holds the bound.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
         requires i < rows_of(*self).len(),
         ensures r == rows_of(*self)[i as int],
