@@ -10,11 +10,12 @@ compiler. Verus runs of the copies are the lab's. Paths are relative to this fil
                                                          reads RUNDIR/<dir>/{jq.json,eq.txt}; writes results/<id>.tsv
                                                          (--rejudge keeps an existing one as <id>.before-TAG.tsv)
     controls.py --confirm RUN                            confirmed = RUN where the run's places are within fail_in
+    controls.py --format                                 controls.toml written again in the writer's layout
     controls.py --lists OUT [--run RUN[,RUN]] [--crate SRC]  one Markdown list per module, from the file and the
                                                          results (default: the runs the file names)
 
-The file: controls.toml beside this script. A control's edits are `[[control.edit]]` tables (file, text,
-replacement), applied in order; every live control has at least one, and each text occurs exactly once in the
+The file: controls.toml beside this script. A control's edits are its `edit` tables (file, text, replacement),
+applied in order; every live control has at least one, and each text occurs exactly once in the
 VERIFIED part of its file (before the first line-start `#[cfg(test)]` or `#[cfg(kani)]`) after the edits before it
 are applied. A non-live control may have edits (the text it had) or none. A verdict is `accepted` only when the run printed its
 summary with a verified count above 0 and 0 errors; no summary, a compiler error or 0 verified is `not_compiled`.
@@ -33,6 +34,11 @@ control; and every theorem the index in src/lib.rs cites (statements.py --index)
 rejection. A control's canonical text is its parsed table but `confirmed` (which names a run, so is written after
 it), with each field at its default left out, as JSON with sorted keys and no spaces; its digest is the sha256 of
 that text in UTF-8. --judge writes places and costs sorted by file, line and name.
+
+A field left out has its value in DEFAULTS, for every reader alike: a control with no `confirmed` is `seeded`.
+--confirm and --format write the file from its parsed tables (dump): the comment lines at its head, `runs`, then
+each table's fields one to a line in ORDER, none at its default, no blank line, each edit table inline on a line
+of its own; a text that does not read back as the same tables is not written.
 """
 import sys
 
@@ -54,7 +60,9 @@ KEYS = {'id', 'module', 'edit', 'clause', 'what', 'fail_in', 'state', 'reason', 
 STATES = {'live', 'accepted', 'retired', 'not_cuttable', 'compiler'}
 KINDS = {'verus', 'kani', 'unit'}
 # A field left out of a table has this value; the canonical text leaves out a field that has it.
-DEFAULTS = {'kind': 'verus', 'clause': '', 'what': ''}
+DEFAULTS = {'kind': 'verus', 'clause': '', 'what': '', 'confirmed': 'seeded'}
+# The order dump writes a table's fields in.
+ORDER = ['id', 'module', 'kind', 'clause', 'what', 'fail_in', 'state', 'reason', 'confirmed', 'harness', 'test', 'edit']
 # The columns of a run file, in order.
 COLUMNS = ['id', 'text', 'control', 'verdict', 'verified', 'errors', 'places', 'cost', 'note']
 # Verus's message for an error that is the solver's resource limit, as the whole first line of the error.
@@ -78,6 +86,48 @@ def load_doc():
 
 def load_file():
     return load_doc()['control']
+
+
+def field(c, k):
+    """A control's field, or its default when left out."""
+    return c.get(k, DEFAULTS.get(k))
+
+
+def normal(doc):
+    """The parsed file with each field at its default left out: two texts that read as the same tables are equal."""
+    return dict(doc, control=[{k: v for k, v in c.items() if not (k in DEFAULTS and v == DEFAULTS[k])}
+                              for c in doc.get('control', [])])
+
+
+def head_of(text):
+    """The comment lines at the head of the file."""
+    lines = text.split('\n')
+    return [l for l in lines[:next((i for i, l in enumerate(lines) if l.strip() and not l.startswith('#')), 0)]
+            if l.startswith('#')]
+
+
+def dump(doc, head):
+    """The file's text for the parsed `doc`, under the comment lines `head`; refused unless it reads back as `doc`."""
+    value = lambda v: json.dumps(v, ensure_ascii=False)
+    inline = lambda e: '{%s}' % ', '.join('%s = %s' % (k, value(e[k])) for k in
+                                          [k for k in ('file', 'text', 'replacement') if k in e] + sorted(
+                                              set(e) - {'file', 'text', 'replacement'}))
+    out = list(head) + ['runs = %s' % value(doc.get('runs', []))]
+    for c in doc.get('control', []):
+        out.append('[[control]]')
+        for k in ORDER + sorted(set(c) - set(ORDER)):
+            if k not in c or k in DEFAULTS and c[k] == DEFAULTS[k]:
+                continue
+            if k == 'edit' and isinstance(c[k], list) and len(c[k]) > 1:
+                out += ['edit = ['] + ['  %s,' % inline(e) for e in c[k]] + [']']
+            elif k == 'edit' and isinstance(c[k], list):
+                out.append('edit = [%s]' % ', '.join(inline(e) for e in c[k]))
+            else:
+                out.append('%s = %s' % (k, value(c[k])))
+    text = '\n'.join(out) + '\n'
+    if normal(tomllib.loads(text)) != normal(doc):
+        sys.exit('the writer does not write the tables it read; nothing written')
+    return text
 
 
 def canonical(c):
@@ -216,7 +266,7 @@ def check(crate, script=None, bind=True):
         st = c.get('state')
         if st not in STATES:
             bad.append('%s: state %r' % (cid, st))
-        kind = c.get('kind', 'verus')
+        kind = field(c, 'kind')
         if kind not in KINDS:
             bad.append('%s: kind %r' % (cid, kind))
         if kind == 'kani' and not c.get('harness'):
@@ -240,7 +290,7 @@ def check(crate, script=None, bind=True):
                 _, why = apply(c, crate)
                 if why:
                     bad.append('%s: %s' % (cid, why))
-        if 'confirmed' in c and not isinstance(c['confirmed'], str):
+        if not isinstance(field(c, 'confirmed'), str):
             bad.append('%s: confirmed is not text' % cid)
     # The runs that count: on this tree, one row for each live verus control, of its text as it is, a rejection
     # within its fail_in; and every theorem the index cites is the place of one of those rejections.
@@ -257,7 +307,7 @@ def check(crate, script=None, bind=True):
             if r.get('id') in rows:
                 bad.append('%s: a second row of %s (one is in %s)' % (run, r.get('id'), rows[r['id']][0]))
             rows[r.get('id')] = (run, r)
-    bound = {c.get('id'): c for c in cs if bind and c.get('state') == 'live' and c.get('kind', 'verus') == 'verus'}
+    bound = {c.get('id'): c for c in cs if bind and c.get('state') == 'live' and field(c, 'kind') == 'verus'}
     hit = set()
     for cid, c in bound.items():
         if cid not in rows:
@@ -295,7 +345,7 @@ def cut(out, crate, only=None):
     os.makedirs(out, exist_ok=True)
     rows = []
     for c in load_file():
-        if c['state'] != 'live' or c.get('kind', 'verus') != 'verus':
+        if c['state'] != 'live' or field(c, 'kind') != 'verus':
             continue
         if only is not None and c['id'] not in only:
             continue
@@ -423,7 +473,7 @@ def judge(rundir, cutdir, crate, run_id, rejudge=None, rlimit=None, seed=None):
         if tag != 'rejected_within':
             fails.append(cid)
         note = ''
-        if c and c.get('confirmed') == 'seeded':
+        if c and field(c, 'confirmed') == 'seeded':
             note = 'SEEDED fail_in, never run before: confirmed only after these places are read'
         lines.append((cid, control, tag, str(vr['verified']) if vr else '', str(vr['errors']) if vr else '',
                       '; '.join(place_text(p) for p in places), '; '.join(place_text(p) for p in costs), note))
@@ -469,7 +519,8 @@ def confirm(run):
     places are read first). A control not rejected within fail_in is left as it is and listed."""
     import collections
     res = {r['id']: (r['verdict'], places_of(r['places'])) for r in read_run(run)[1]}
-    cs = {c['id']: c for c in load_file()}
+    doc = load_doc()
+    cs = {c['id']: c for c in doc['control']}
     want, tally, left = {}, collections.Counter(), []
     for cid, c in cs.items():
         if c['state'] != 'live' or cid not in res:
@@ -478,7 +529,7 @@ def confirm(run):
         if v != 'rejected_within':
             left.append((cid, v))
             continue
-        old = c.get('confirmed', 'seeded')
+        old = field(c, 'confirmed')
         if old == 'seeded':
             tally['stays seeded'] += 1
             continue
@@ -488,21 +539,24 @@ def confirm(run):
             continue
         want[cid] = run
         tally['now ' + run] += 1
-    raw = open(FILE).read().split('\n')
-    out, cur = [], None
-    for line in raw:
-        if line == '[[control]]':
-            cur = None
-        m = re.match(r'^id = "(.*)"$', line)
-        if m:
-            cur = m.group(1).replace('\\"', '"').replace('\\\\', '\\')
-        if line.startswith('confirmed = ') and cur in want:
-            line = 'confirmed = "%s"' % want[cur]
-        out.append(line)
-    open(FILE, 'w').write('\n'.join(out))
+    for cid, r in want.items():
+        cs[cid]['confirmed'] = r
+    text = dump(doc, head_of(open(FILE, encoding='utf-8').read()))
+    open(FILE, 'w', encoding='utf-8').write(text)
     print('--confirm %s: %s; not within fail_in, left as they are: %d' % (run, dict(tally), len(left)))
     for cid, v in left:
         print('  %s: %s' % (cid, v))
+
+
+def format_file():
+    """Writes controls.toml again in dump's layout. Every control's canonical digest is the same before and after."""
+    text = open(FILE, encoding='utf-8').read()
+    doc = tomllib.loads(text)
+    new = dump(doc, head_of(text))
+    if [digest(c) for c in tomllib.loads(new)['control']] != [digest(c) for c in doc['control']]:
+        sys.exit('--format: a control\'s digest would change; nothing written')
+    open(FILE, 'w', encoding='utf-8').write(new)
+    print('--format: %s: %d controls, %s' % (FILE, len(doc['control']), 'unchanged' if new == text else 'written'))
 
 
 def lists(outdir, run, crate=PLACED):
@@ -545,7 +599,7 @@ def lists(outdir, run, crate=PLACED):
                 es, _ = edits(c)
                 r = res.get(c['id'])
                 L.append('| %s | %s | %s | %s | %s | %s | %s |' % (
-                    cell(c['id']), cell(c.get('clause', '')), cell(c.get('what', '')),
+                    cell(c['id']), cell(field(c, 'clause')), cell(field(c, 'what')),
                     '<br>'.join('`%s`: `%s`' % (f, cell(t)) for f, t, _ in es),
                     '<br>'.join('`%s`' % cell(x) for _, _, x in es),
                     ', '.join('`%s`' % x for x in c.get('fail_in', [])),
@@ -579,6 +633,8 @@ def main(a):
                             opt('--rlimit'), opt('--seed')) else 1)
     if '--confirm' in a:
         return confirm(opt('--confirm'))
+    if '--format' in a:
+        return format_file()
     if '--lists' in a:
         return lists(opt('--lists'), opt('--run'), crate)
     print(__doc__)

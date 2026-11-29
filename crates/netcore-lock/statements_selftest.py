@@ -680,32 +680,85 @@ CONTROLS = [
 ]
 
 # What --judge must write of one copy's verifier output: (what, message, RUN-INFO.txt or None, the digest the cut
-# names or None, a text the run file must hold, a text it must not hold).
+# names or None, a text the run file must hold, a text it must not hold, edits of the copy before the run).
 JUDGE = [
     ("an error whose message names the resource limit, and is not its message, is a place",
      "error: the rlimit attribute is not allowed here\n   --> src/alias.rs:238:5\n", None, None,
-     "\talias.rs:238 alias_open\t\t", "alias_open rlimit"),
+     "\talias.rs:238 alias_open\t\t", "alias_open rlimit", []),
     ("the resource limit's own message is a cost, beside the place",
      "error: Resource limit (rlimit) exceeded\n   --> src/alias.rs:157:1\n" + REJECTED, None, None,
-     "\talias.rs:238 alias_open\talias.rs:157 theorem_ao5 rlimit None\t", None),
+     "\talias.rs:238 alias_open\talias.rs:157 theorem_ao5 rlimit None\t", None, []),
     ("places written in the order of file, line and name, not as the verifier printed them",
      REJECTED + "error: assertion failed\n   --> src/alias.rs:157:1\n", None, None,
-     "\talias.rs:157 theorem_ao5; alias.rs:238 alias_open\t", None),
+     "\talias.rs:157 theorem_ao5; alias.rs:238 alias_open\t", None, []),
     ("the run directory's RUN-INFO.txt, copied into the header as written", REJECTED, "machine: a box\nwall: 1 s\n", None,
      "\n# run-info (RUN-INFO.txt in the run directory, as written): machine: a box\n"
-     "# run-info (RUN-INFO.txt in the run directory, as written): wall: 1 s\n", None),
+     "# run-info (RUN-INFO.txt in the run directory, as written): wall: 1 s\n", None, []),
     ("no RUN-INFO.txt, said as such", REJECTED, None, None, "\n# run-info: none: the run directory holds no RUN-INFO.txt\n",
-     None),
-    ("the row binds the control's text as the cut wrote it", REJECTED, None, "d" * 64, "\t" + "d" * 64 + "\t", None),
+     None, []),
+    ("the row binds the control's text as the cut wrote it", REJECTED, None, "d" * 64, "\t" + "d" * 64 + "\t", None, []),
+    ("a control with no `confirmed` is seeded, for --judge as for --confirm", REJECTED, None, None,
+     "\tSEEDED fail_in, never run before", None, [("gate/controls.toml", ("control", JUDGED, 'confirmed = "run-1"\n'), "")]),
+]
+
+# What --confirm RUN must leave in a copy of controls.toml: (what, edits before, {id: confirmed after}, or None for
+# "the file byte for byte as it was").
+CONFIRM = [
+    ("--confirm on the file as it stands writes it back byte for byte", [], None),
+    ("a control written in another TOML spelling is confirmed all the same", [
+        ("gate/controls.toml", ("control", JUDGED, 'confirmed = "run-1"'), 'confirmed = "run-0"'),
+        ("gate/controls.toml", ("control", JUDGED, 'fail_in = ["alias_open"]'), 'fail_in = ["alias_open", "alias_spec"]'),
+        ("gate/controls.toml", ("control", JUDGED, f'id = "{JUDGED}"\n'), f'id="{JUDGED}"\n')],
+     {JUDGED: "run-1"}),
 ]
 
 
-def judge_attempt(what, message, run_info, cut_digest, holds, lacks, verbose):
+def confirm_attempt(what, edits, after, verbose):
+    """Runs the copy of `controls.py --confirm run-1` on an edited copy of controls.toml and reads the file it leaves."""
+    with tempfile.TemporaryDirectory(dir=HERE, prefix=".selftest-") as scratch:
+        gate = os.path.join(scratch, "gate")
+        copy_gate(gate)
+        for relative, old, new in edits:
+            stale = edit(scratch, relative, old, new)
+            if stale:
+                print(f"STALE      {what}: {stale}")
+                return 1
+        manifest = os.path.join(gate, "controls.toml")
+        with open(manifest, encoding="utf-8") as file:
+            before = file.read()
+        done = subprocess.run([sys.executable, "-I", "-B", os.path.join(gate, "controls.py"), "--confirm", "run-1"],
+                              capture_output=True, text=True, check=False)
+        with open(manifest, encoding="utf-8") as file:
+            text = file.read()
+    if after is None:
+        right, shown = done.returncode == 0 and text == before, "unchanged" if text == before else "rewritten"
+    else:
+        found = {}
+        for table in re.split(r"(?m)^(?=\[\[control\]\]\n)", text):
+            named = re.search(r'(?m)^id = "(.*)"$', table)
+            confirmed = re.search(r'(?m)^confirmed = "(.*)"$', table)
+            if named:
+                found[named.group(1)] = confirmed.group(1) if confirmed else "seeded"
+        right = done.returncode == 0 and all(found.get(cid) == value for cid, value in after.items())
+        shown = ", ".join(f"{cid}: {found.get(cid)}" for cid in after)
+    print(f"{'ok        ' if right else 'WRONG     '} {what}: {shown}")
+    if verbose or not right:
+        for line in (done.stdout + done.stderr).splitlines()[:6]:
+            print(f"             {line[:160]}")
+    return int(not right)
+
+
+def judge_attempt(what, message, run_info, cut_digest, holds, lacks, edits, verbose):
     """Runs the copy of `controls.py --judge` on a run of JUDGED whose output is `message`, and reads what it wrote."""
     with tempfile.TemporaryDirectory(dir=HERE, prefix=".selftest-") as scratch:
         crate, gate = os.path.join(scratch, "netcore"), os.path.join(scratch, "gate")
         shutil.copytree(CRATE, crate, symlinks=True)
         copy_gate(gate)
+        for relative, old, new in edits:
+            stale = edit(scratch, relative, old, new)
+            if stale:
+                print(f"STALE      {what}: {stale}")
+                return 1
         arguments = judge_fixture(scratch, crate, gate, message, run_info=run_info, cut_digest=cut_digest)
         done = subprocess.run([sys.executable, "-I", "-B", os.path.join(gate, "controls.py"), "--judge"] + arguments,
                               capture_output=True, text=True, check=False)
@@ -812,6 +865,11 @@ def main():
     for entry in JUDGE:
         result = judge_attempt(*entry, verbose)
         wrong, judged = wrong + result, judged + 1 - result
+    print("what --confirm leaves in the file:")
+    confirmed = 0
+    for entry in CONFIRM:
+        result = confirm_attempt(*entry, verbose)
+        wrong, confirmed = wrong + result, confirmed + 1 - result
     print("known gaps (the gate lets these through; each must still pass, so that the list stays true):")
     gaps = 0
     for what, relative, old, new in GAPS:
@@ -840,6 +898,7 @@ def main():
           f"honest edits passed: {passed} of {len(honest)}; scripts isolated: {isolated} of {len(SCRIPT_PLANTS)}; "
           f"controls: {controls_caught} of {controls_attacks} caught, "
           f"{controls_passed} of {len(CONTROLS) - controls_attacks} honest passed; --judge: {judged} of {len(JUDGE)}; "
+          f"--confirm: {confirmed} of {len(CONFIRM)}; "
           f"known gaps let through as listed: {gaps} of {len(GAPS)}; "
           f"second lock: {view_caught} of {view_attacks} caught, {view_passed} of {len(entries) - view_attacks} honest passed")
     return 1 if wrong else 0
