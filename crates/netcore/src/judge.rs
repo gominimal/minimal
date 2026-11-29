@@ -162,8 +162,21 @@ pub enum Judged {
 #[cfg(verus_keep_ghost)]
 verus! {
 
+/// The three tables belong to one box.
+pub open spec fn one_owner(t: BoxTables) -> bool {
+    &&& crate::notes::box_of(t.notes) == crate::flow::box_of(t.flows)
+    &&& owner_of(t.pins) == crate::flow::box_of(t.flows)
+}
+
+/// The three tables belong to the box at `addr`.
+pub open spec fn owned_by(t: BoxTables, addr: u32) -> bool {
+    &&& crate::flow::box_of(t.flows) == addr
+    &&& crate::notes::box_of(t.notes) == addr
+    &&& owner_of(t.pins) == addr
+}
+
 pub open spec fn tinv(t: BoxTables) -> bool {
-    finv(t.flows) && ninv(t.notes) && pinv(t.pins)
+    finv(t.flows) && ninv(t.notes) && pinv(t.pins) && one_owner(t)
 }
 
 /// The tables still belong to the same box.

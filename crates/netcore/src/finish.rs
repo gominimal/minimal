@@ -59,7 +59,7 @@ use crate::ingress::seen_post;
 use crate::ingress::{Heard, Seen, observe};
 use crate::judge::{BoxTables, Judged, judge_row};
 #[cfg(verus_keep_ghost)]
-use crate::judge::{owners_same, pins_same, row_post, tinv};
+use crate::judge::{owned_by, owners_same, pins_same, row_post, tinv};
 #[cfg(verus_keep_ghost)]
 use crate::node::node_post;
 use crate::node::{NodeJudged, judge_node};
@@ -189,6 +189,7 @@ impl Config {
                     if rows_frame(*self, first, *old(t), i as int) {
                         &&& r matches Outcome::Row(k, j)
                         &&& k == i
+                        &&& owned_by(*final(t), rows_of(self.sources)[i as int])
                         &&& row_post(plan_of(self.sources), rules_of(self.decls@[i as int].rules),
                             with.lifts, with.alias_open, *old(t), *final(t), frame.sent, now.ms, j)
                     } else {
