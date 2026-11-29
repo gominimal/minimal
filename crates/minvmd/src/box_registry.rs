@@ -18031,95 +18031,31 @@ mod tests {
         registry.assert_kernel_in_step();
     }
 
-    /// How a change of the resident `host_ip` boxes reaches the kernel's
-    /// configuration in [`mispaired_decisions`].
-    #[derive(Debug, Clone, Copy)]
-    enum MemberWrite {
-        /// The registry's admit and retire: the members and the record's
-        /// generation in one write section.
-        Registry,
-        /// The control: the members in one write section, and the new
-        /// generation in a second one after it.
-        GenerationApart,
-    }
-
     /// The destination the changing member's rules admit and the resident
     /// one's do not.
     const REACHED: [u8; 4] = [198, 51, 100, 9];
 
-    /// Admits `member`, whose rules `reach` admit [`REACHED`], when
-    /// `present`, and retires it otherwise, by `write`: the generation of
-    /// the resident boxes' record after the change.
-    fn change_member(
-        registry: &BoxRegistry,
-        member: boxes::SessionId,
-        reach: &EgressPolicy,
-        present: bool,
-        write: MemberWrite,
-    ) -> u64 {
-        match write {
-            MemberWrite::Registry => {
-                if present {
-                    assert!(registry.admit_host_ip_box(member, Some(reach)));
-                } else {
-                    assert!(registry.retire_host_ip_box(member, HostIpBoxEnd::Stopped));
-                }
-                registry
-                    .table()
-                    .host_ip_cohort()
-                    .expect("the resident member declares a DNS host")
-                    .generation()
-            }
-            MemberWrite::GenerationApart => {
-                let before = kernel_of(registry).cohort_generation();
-                {
-                    let mut kernel = registry.kernel_config();
-                    if present {
-                        let facts = MemberFacts {
-                            policy: Some(reach),
-                            laned: false,
-                        };
-                        kernel.keep_member(member, &facts, before);
-                    } else {
-                        kernel.drop_member(member, before);
-                    }
-                }
-                std::thread::yield_now();
-                let generation = record_generation();
-                // A session no member has: the call writes the generation
-                // alone.
-                registry
-                    .kernel_config()
-                    .drop_member(boxes::SessionId::from_bytes([0xee; 16]), Some(generation));
-                generation
-            }
-        }
+    /// The world the cohort generation tests decide in: a registry with the
+    /// node namespace and the built-in baseline, a resident member that
+    /// names `b.example.com` and admits nothing, the changing member's
+    /// session and its rules `reach` (TCP to 198.51.100.0/24), and `first`,
+    /// the generation of the resident boxes' record while the changing
+    /// member is absent.
+    struct CohortWorld {
+        registry: BoxRegistry,
+        changing: boxes::SessionId,
+        reach: EgressPolicy,
+        first: u64,
     }
 
-    /// One run: a thread decides a cohort frame to [`REACHED`] in a loop
-    /// while this one admits and retires a member whose rules admit it
-    /// fifty times each, by `write`, with a member that names a DNS host
-    /// and admits nothing resident throughout. The decisions, each as the
-    /// generation it reports and whether it admitted, that pair a
-    /// generation with the verdict of members it was not written with.
-    fn mispaired_decisions(write: MemberWrite) -> Vec<(Option<u64>, bool)> {
-        use netcore::cohort::{CohortArm, CohortJudged};
-        use netcore::finish::Outcome;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Arc, Barrier};
+    /// Builds the [`CohortWorld`] each cohort generation test starts from.
+    fn cohort_world() -> CohortWorld {
         let registry = BoxRegistry::new(SUBNET);
         registry.register_node_namespace(7654);
         let names = EgressPolicy {
             allow_dns_hosts: Some(vec!["b.example.com".to_string()]),
             ..EgressPolicy::deny_all()
         };
-        let reach = EgressPolicy {
-            allow_protocols: Some(vec![IpProto::Tcp]),
-            allow_subnets: Some(vec!["198.51.100.0/24".to_string()]),
-            allow_dns_hosts: None,
-            deny_subnets: None,
-        };
-        let changing = boxes::SessionId::from_bytes([0xa1; 16]);
         let resident = boxes::SessionId::from_bytes([0xb1; 16]);
         assert!(registry.admit_host_ip_box(resident, Some(&names)));
         let table = registry.table();
@@ -18128,83 +18064,247 @@ mod tests {
             .host_ip_cohort()
             .expect("the resident member declares a DNS host")
             .generation();
-        let mut made = BTreeMap::from([(first, false)]);
+        CohortWorld {
+            registry,
+            changing: boxes::SessionId::from_bytes([0xa1; 16]),
+            reach: EgressPolicy {
+                allow_protocols: Some(vec![IpProto::Tcp]),
+                allow_subnets: Some(vec!["198.51.100.0/24".to_string()]),
+                allow_dns_hosts: None,
+                deny_subnets: None,
+            },
+            first,
+        }
+    }
+
+    /// The cohort's frame to [`REACHED`], decided once: the generation the
+    /// decision reports, and whether a member's rules admitted it.
+    fn cohort_decision(table: &BoxTable) -> (Option<u64>, bool) {
+        use netcore::cohort::{CohortArm, CohortJudged};
+        use netcore::finish::Outcome;
         let frame = crate::net::egress_gate::test_support::box_cohort_frame(ipv4_frame(
             SUBNET.daemon_ip().octets(),
             6,
             REACHED,
             443,
         ));
-        let stop = Arc::new(AtomicBool::new(false));
-        let start = Arc::new(Barrier::new(2));
-        let deciding = {
-            let (stop, start) = (Arc::clone(&stop), Arc::clone(&start));
-            std::thread::spawn(move || {
-                let mut seen = std::collections::BTreeSet::new();
-                start.wait();
-                while !stop.load(Ordering::Relaxed) {
-                    let decided = table
-                        .decide_egress(&frame, None, table.kernel_now())
-                        .expect("no lock is poisoned")
-                        .expect("a frame to no alias needs no exposure list");
-                    let admitted = matches!(
-                        decided.outcome,
-                        Some(Outcome::Cohort(CohortJudged::Cohort(CohortArm::Member)))
-                    );
-                    seen.insert((decided.asked.cohort, admitted));
+        let decided = table
+            .decide_egress(&frame, None, table.kernel_now())
+            .expect("no lock is poisoned")
+            .expect("a frame to no alias needs no exposure list");
+        let admitted = matches!(
+            decided.outcome,
+            Some(Outcome::Cohort(CohortJudged::Cohort(CohortArm::Member)))
+        );
+        (decided.asked.cohort, admitted)
+    }
+
+    /// Whether `decision` pairs a generation with a verdict other than the
+    /// one of the members `made` says that generation was written with.
+    fn mispaired(made: &BTreeMap<u64, bool>, decision: (Option<u64>, bool)) -> bool {
+        let (generation, admitted) = decision;
+        generation.and_then(|held| made.get(&held)) != Some(&admitted)
+    }
+
+    /// A thread that makes one cohort decision each time it is asked
+    /// ([`Reader::decide`]) and none otherwise: the asking thread picks the
+    /// moment, and waits for the answer, so where a decision falls does not
+    /// depend on the scheduler.
+    struct Reader {
+        ask: std::sync::mpsc::Sender<()>,
+        replies: std::sync::mpsc::Receiver<(Option<u64>, bool)>,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    impl Reader {
+        fn spawn(table: BoxTable) -> Self {
+            let (ask, requests) = std::sync::mpsc::channel::<()>();
+            let (reply, replies) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                for () in requests {
+                    if reply.send(cohort_decision(&table)).is_err() {
+                        return;
+                    }
                 }
-                seen
-            })
-        };
-        start.wait();
-        for _ in 0..50 {
-            for present in [true, false] {
-                made.insert(
-                    change_member(&registry, changing, &reach, present, write),
-                    present,
-                );
+            });
+            Self {
+                ask,
+                replies,
+                thread,
             }
         }
-        stop.store(true, Ordering::Relaxed);
-        let seen = deciding.join().expect("the deciding thread");
-        seen.into_iter()
-            .filter(|(generation, admitted)| {
-                generation.and_then(|held| made.get(&held)) != Some(admitted)
-            })
-            .collect()
+
+        /// One decision, made on the reader's thread now.
+        fn decide(&self) -> (Option<u64>, bool) {
+            self.ask.send(()).expect("the reader is running");
+            self.replies.recv().expect("the reader answers")
+        }
+
+        fn finish(self) {
+            drop(self.ask);
+            self.thread.join().expect("the reader thread");
+        }
+    }
+
+    /// Admits the changing member when `present`, and retires it otherwise,
+    /// through the registry: the members and the record's generation in its
+    /// one write section of the configuration. The generation after it.
+    fn change_by_registry(world: &CohortWorld, present: bool) -> u64 {
+        if present {
+            assert!(
+                world
+                    .registry
+                    .admit_host_ip_box(world.changing, Some(&world.reach))
+            );
+        } else {
+            assert!(
+                world
+                    .registry
+                    .retire_host_ip_box(world.changing, HostIpBoxEnd::Stopped)
+            );
+        }
+        world
+            .registry
+            .table()
+            .host_ip_cohort()
+            .expect("the resident member declares a DNS host")
+            .generation()
+    }
+
+    /// The control's change: the changing member admitted (`present`) or
+    /// dropped in one write section with the generation from before, `gap`
+    /// run with no lock held, then the new generation in a second write
+    /// section. The new generation, and what `gap` returned.
+    fn change_apart<T>(world: &CohortWorld, present: bool, gap: impl FnOnce() -> T) -> (u64, T) {
+        let before = kernel_of(&world.registry).cohort_generation();
+        {
+            let mut kernel = world.registry.kernel_config();
+            if present {
+                let facts = MemberFacts {
+                    policy: Some(&world.reach),
+                    laned: false,
+                };
+                kernel.keep_member(world.changing, &facts, before);
+            } else {
+                kernel.drop_member(world.changing, before);
+            }
+        }
+        let in_gap = gap();
+        let generation = record_generation();
+        // A session no member has: the call writes the generation alone.
+        world
+            .registry
+            .kernel_config()
+            .drop_member(boxes::SessionId::from_bytes([0xee; 16]), Some(generation));
+        (generation, in_gap)
     }
 
     /// The resident `host_ip` boxes' members and their record's generation
     /// change in one write of the kernel's configuration
-    /// ([`KernelConfig::keep_member`], [`KernelConfig::drop_member`]): over a
-    /// hundred runs of [`mispaired_decisions`] through the registry's admit
-    /// and retire, no decision pairs a generation with the verdict of
-    /// members it was not written with.
+    /// ([`KernelConfig::keep_member`], [`KernelConfig::drop_member`]): a
+    /// decision made on another thread before the first change and after
+    /// each admit and retire through the registry reports the generation of
+    /// the record after that change, with the verdict of the members it was
+    /// written with. The registry's change is one write section, so there is
+    /// no point inside it where a decision could be let in: the control below
+    /// shows the check sees a mismatch where such a point exists, and the
+    /// concurrent test after it decides during the changes too.
     #[test]
-    fn a_cohort_decision_pairs_each_generation_with_the_members_it_was_written_with() {
-        for run in 0..100 {
-            let mispaired = mispaired_decisions(MemberWrite::Registry);
-            assert!(
-                mispaired.is_empty(),
-                "run {run}: decisions pairing a generation with other members' verdict: \
-                 {mispaired:?}"
-            );
+    fn a_cohort_decision_after_each_registry_change_pairs_its_generation_with_its_members() {
+        let world = cohort_world();
+        let reader = Reader::spawn(world.registry.table());
+        assert_eq!(
+            reader.decide(),
+            (Some(world.first), false),
+            "with the changing member absent nothing admits the destination"
+        );
+        for _ in 0..5 {
+            for present in [true, false] {
+                let generation = change_by_registry(&world, present);
+                assert_eq!(
+                    reader.decide(),
+                    (Some(generation), present),
+                    "the decision after the change reports its generation and its members"
+                );
+            }
         }
+        reader.finish();
     }
 
-    /// The control of the test above, seen to fail: with the generation
-    /// written in a second write section after the members, some run of a
-    /// hundred has a decision that pairs a generation with the verdict of
-    /// members it was not written with.
+    /// The control, observed on every change: with the generation written in
+    /// a second write section after the members, a decision made between the
+    /// two sections reports the generation from before with the verdict of the
+    /// new members, and the check finds it mispaired; the decision after the
+    /// second section is paired again.
     #[test]
-    fn a_generation_written_apart_from_the_members_is_seen_with_other_members() {
-        let failing = (0..100)
-            .filter(|_| !mispaired_decisions(MemberWrite::GenerationApart).is_empty())
-            .count();
-        assert!(
-            failing > 0,
-            "no run of a hundred saw a generation paired with other members' verdict"
-        );
+    fn a_decision_between_the_members_and_a_generation_written_apart_is_mispaired() {
+        let world = cohort_world();
+        let reader = Reader::spawn(world.registry.table());
+        let mut made = BTreeMap::from([(world.first, false)]);
+        let mut before = world.first;
+        for _ in 0..5 {
+            for present in [true, false] {
+                let (generation, in_gap) = change_apart(&world, present, || reader.decide());
+                assert_eq!(
+                    in_gap,
+                    (Some(before), present),
+                    "between the sections the new members are read under the old generation"
+                );
+                assert!(mispaired(&made, in_gap), "the check finds it mispaired");
+                made.insert(generation, present);
+                let after = reader.decide();
+                assert_eq!(after, (Some(generation), present));
+                assert!(!mispaired(&made, after), "after both sections it is paired");
+                before = generation;
+            }
+        }
+        reader.finish();
+    }
+
+    /// The same through the registry with decisions made during the changes:
+    /// a thread decides in a loop while this one admits and retires the
+    /// changing member twenty times each, over three runs. Every decision,
+    /// wherever it fell, reports a generation with the verdict of the members
+    /// it was written with; the check holds for every interleaving, so its
+    /// result does not depend on the scheduler.
+    #[test]
+    fn a_cohort_decision_made_during_registry_changes_pairs_its_generation_with_its_members() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+        for run in 0..3 {
+            let world = cohort_world();
+            let mut made = BTreeMap::from([(world.first, false)]);
+            let stop = Arc::new(AtomicBool::new(false));
+            let start = Arc::new(Barrier::new(2));
+            let deciding = {
+                let (stop, start) = (Arc::clone(&stop), Arc::clone(&start));
+                let table = world.registry.table();
+                std::thread::spawn(move || {
+                    let mut seen = std::collections::BTreeSet::new();
+                    start.wait();
+                    while !stop.load(Ordering::Relaxed) {
+                        seen.insert(cohort_decision(&table));
+                    }
+                    seen
+                })
+            };
+            start.wait();
+            for _ in 0..20 {
+                for present in [true, false] {
+                    made.insert(change_by_registry(&world, present), present);
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            let seen = deciding.join().expect("the deciding thread");
+            let wrong: Vec<_> = seen
+                .into_iter()
+                .filter(|decision| mispaired(&made, *decision))
+                .collect();
+            assert!(
+                wrong.is_empty(),
+                "run {run}: decisions pairing a generation with other members' verdict: {wrong:?}"
+            );
+        }
     }
 
     /// Every address the switch-address book can hand out, for every prefix
