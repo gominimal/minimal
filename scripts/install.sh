@@ -1163,8 +1163,8 @@ fi
 # --- Target -> version -> manifest resolution ------------------------------
 
 # The target. A non-empty MINIMAL_INSTALL_TARGET_OVERRIDE (injected by
-# the download endpoint for a pinned target) wins outright; otherwise it is the
-# optional first argument, defaulting to `stable`. The default applies only when
+# the download endpoint for a pinned target) wins over an argument; otherwise
+# it is the optional first argument, defaulting to `stable`. The default applies only when
 # no argument is given (`${1-…}`, not `${1:-…}`): an explicitly-passed empty
 # string is a malformed target and must be rejected, not silently turned into
 # `stable`. Validated against the safe charset before use. The charset forbids
@@ -1174,9 +1174,12 @@ fi
 #
 # `--version` replaces the target: the version is named directly, so there is
 # no pointer to fetch. It takes the same charset and dot-segment guard as a
-# fetched version (below), and cannot be combined with a target.
+# fetched version (below). It also replaces MINIMAL_INSTALL_TARGET_OVERRIDE:
+# the endpoint injects that into every script it serves, so the user did not
+# choose it, and `go.minimal.dev/<channel> | sh -s -- --version VER` must
+# work. A target the user passes as an argument cannot be combined with it.
 if [ "$version_set" -eq 1 ]; then
-    if [ -n "${MINIMAL_INSTALL_TARGET_OVERRIDE:-}" ] || [ $# -gt 0 ]; then
+    if [ $# -gt 0 ]; then
         die "pass a target or --version, not both"
     fi
     case "$version_arg" in

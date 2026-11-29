@@ -698,6 +698,7 @@ run() {
         MINIMAL_OVERRIDE_TTY="${TTY_FILE:-$root/no-such-tty}" \
         MINIMAL_INSTALL_FORCE_STOP="${FORCE_STOP:-}" \
         MINIMAL_INSTALL_SKIP_STATE_ARCHIVE="${SKIP_ARCHIVE:-}" \
+        MINIMAL_INSTALL_TARGET_OVERRIDE="${TARGET_OVERRIDE:-}" \
         "$SH" "$installer" "$@" </dev/null >"$OUT" 2>&1
     rc=$?
     set -e
@@ -1729,6 +1730,19 @@ case_target_validation() {
     run versionboth "$HV" unstable --version v1
     check 1 "$rc" "a target plus --version exits non-zero (R2.5)"
     want_ok "the conflict is named (R2.5)" grep -q "not both" "$OUT"
+    # go.minimal.dev injects MINIMAL_INSTALL_TARGET_OVERRIDE into every script
+    # it serves. `--version` replaces it: no pointer is fetched, and the
+    # install is pinned, not on the injected channel.
+    HVC="$root/hvchan"; mkdir -p "$HVC"
+    TARGET_OVERRIDE=unstable run versionchan "$HVC" --version v1
+    check 0 "$rc" "--version under an injected channel installs (R2.5)"
+    check "$h_minimald" "$(hash_file "$HVC/bin/minimald")" "--version under an injected channel installs that version's bytes (R2.5)"
+    want_err "--version under an injected channel fetches no pointer (R2.5)" grep -q "target 'unstable'" "$OUT"
+    want_ok "--version under an injected channel records a pinned install (R2.5)" \
+        grep -qx 'channel = "pinned"' "$HVC/xdg-state/minimal/install.toml"
+    TARGET_OVERRIDE=unstable run versionchanboth "$HV" unstable --version v1
+    check 1 "$rc" "a target plus --version under an injected channel exits non-zero (R2.5)"
+    want_ok "the conflict under an injected channel is named (R2.5)" grep -q "not both" "$OUT"
     run versionmissing "$HV" --version v9
     check 1 "$rc" "--version with no staged manifest exits non-zero (R2.5)"
 }

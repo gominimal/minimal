@@ -201,16 +201,14 @@ boxes that you made on 0.8 are lost when you go back.
    again. Do not delete the 0.8 state or the copy to make space. To stay on
    0.8 instead, stop here.
 
-2. Run the installer of the 0.8 release that you have now, and give it the
-   0.7 release that you had. The `go.minimal.dev` command does not take
-   `--version`. Replace `<0.8.x>` with the version number that
-   `min --version` prints now. Replace `<0.7.x>` with the version that you
-   noted before the upgrade. The installer names its copy after that version,
-   such as `minimal.0.7.3`. When that name exists already, the installer adds
-   more numbers after it, such as `minimal.0.7.3.1795908300`:
+2. Run the installer, and give it the 0.7 release that you had. Replace
+   `<0.7.x>` with the version that you noted before the upgrade. The
+   installer names its copy after that version, such as `minimal.0.7.3`. When
+   that name exists already, the installer adds more numbers after it, such
+   as `minimal.0.7.3.1795908300`:
 
    ```shell
-   curl --proto "=https" --tlsv1.2 -fsSL https://storage.googleapis.com/minimal-one/versions/<0.8.x>/install.sh | sh -s -- --version <0.7.x>
+   curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --version <0.7.x>
    ```
 
    Over 0.8 state, the installer stops before it downloads or changes
