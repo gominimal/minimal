@@ -4,14 +4,14 @@
 //! Layer 1 of the crate, a bounded table. It uses modules of its own
 //! layer and of the layers below, and no other ([`crate`] lists them).
 //!
-//! The same table as [`crate::table::Pool`], kept another way: the entries
+//! The table [`crate::table`] describes, kept this way: the entries
 //! sit in a slab and do not move between two rewrites of it; a second array
 //! holds their positions in the slab, in order of row and then key. The table's
 //! contents, as every guarantee here speaks of them, are the entries in that
 //! order. A lookup is a binary search of the positions; an insert writes the
 //! entry at the slab's end and puts its position in place.
 //!
-//! THEOREM G7, as for `Pool`: never more than `cap` entries, never more than
+//! THEOREM G7: never more than `cap` entries, never more than
 //! `quota` for one row, never one row and key twice; an insert that would
 //! break a bound changes nothing and says which.
 //!

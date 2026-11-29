@@ -2850,7 +2850,7 @@ mod tests {
 
 #[cfg(kani)]
 mod proofs {
-    //! Bounded checks in the pool's shape: one operation from arbitrary
+    //! Bounded checks, one table shape at a time: one operation from arbitrary
     //! tables, every argument and every instant unconstrained. Each of the
     //! three tables holds up to `MAX` entries.
     //!

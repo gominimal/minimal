@@ -1,25 +1,26 @@
-//! A table with a hard capacity and a quota per row.
+//! What a table with a hard capacity and a quota per row holds: the words
+//! every table's guarantees are written in.
 //!
 //! Layer 1 of the crate, a bounded table. It uses modules of its own
 //! layer and of the layers below, and no other ([`crate`] lists them).
 //!
-//! THEOREM G7, for every sequence of operations on a [`Pool`]:
+//! A table's contents are a sequence of [`Entry`]s. This module says what it
+//! is for such a sequence to hold a row and key, how many entries a row has,
+//! what the bounds are (`within_caps`), what adding or refreshing an entry
+//! leaves, and what an insert and an expiry pass answer ([`Inserted`],
+//! [`Swept`], [`Throttle`]). The table kept in memory is
+//! [`crate::slab::Slab`].
+//!
+//! THEOREM G7, for every table whose contents satisfy `within_caps`:
 //!   (a) it never holds more than `cap` entries;
 //!   (b) it never holds more than `quota` entries for one row;
 //!   (c) it never holds two entries with the same row and key;
 //!   (d) an insert that would break (a) or (b) changes nothing and says which;
 //!   (e) its quota never exceeds its capacity;
 //!   (f) what it holds after an entry is added does not depend on where the
-//!       entry is put.
-//!
-//! The check comes before the insert. `insert` sweeps nothing to make room;
-//! `insert_reclaiming` gives up at most one expired entry, and only when a
-//! bound would otherwise refuse. Sweeping is `expire`; `drop_expired` removes
-//! one expired entry a frame touched. Removal and expiry can only lower the
-//! counts.
-//!
-//! The entries are a `Vec` scanned in order: the simplest structure the
-//! theorem can be proved of, and linear in the table's size per lookup.
+//!       entry is put (`theorem_added_members`).
+//! (a), (b), (c) and (e) are `within_caps`; [`crate::slab::Slab`] keeps it
+//! through every operation and gives (d).
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;

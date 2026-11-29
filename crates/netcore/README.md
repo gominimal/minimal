@@ -36,7 +36,7 @@ A module uses modules of its own layer and of the layers below, and no other.
 |---|---|---|---|
 | 0, leaves | `plan` | The address plan of a switch subnet: which addresses are reserved and which may be leased | A1 |
 | | `time` | Instants and spans, as types | |
-| 1, bounded tables | `pool` | A table with a hard capacity and a quota for a row, kept as a plain list: the specification every table is stated in | G7 |
+| 1, bounded tables | `table` | What a table with a hard capacity and a quota for a row holds, as a sequence of entries: the words every table's guarantees are written in | G7 |
 | | `slab` | The same table as a slab of entries under a sorted index of positions; a lookup reads at most `log2(n) + 1` entries | SB1 |
 | | `sweep` | What expiry may remove, and when a sweep is due | SW1 |
 | | `flow` | One box's table of inbound conversations and the replies it admits | G6, G6c, K1 |
