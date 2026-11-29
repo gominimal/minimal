@@ -31,12 +31,15 @@ the function's rlimit total in the run, it does not count against fail_in; a con
 The enclosing function of each observed place is computed from that control's own copy by scan.py.
 
 The runs that count are the file's top-level `runs`, each results/<run>.tsv. --check requires of them: each names
-the crate's tree as it is; every live verus control has exactly one row, on that tree, whose digest is the
-control's canonical digest as it is and whose places are a rejection within its fail_in; no row is of another
+the crate's tree as it is; every live verus control has exactly one row, on that tree, whose `evidence` is the
+control's evidence digest as it is and whose places are a rejection within its fail_in; no row is of another
 control; and every theorem the index in src/lib.rs cites (statements.py --index) is the place of some live control's
-rejection. A control's canonical text is its parsed table but `confirmed` (which names a run, so is written after
-it), with each field at its default left out, as JSON with sorted keys and no spaces; its digest is the sha256 of
-that text in UTF-8. --judge writes places and costs sorted by file, line and name.
+rejection. A control's evidence text is what determines its run and its judgement: its edits (file, text,
+replacement, in order), its fail_in and its kind, and for a kani or unit control its harness or test, as JSON with
+sorted keys and no spaces; its prose (clause, what, reason), its state and `confirmed` are not in it. Its canonical
+text, which the lock holds the digest of, is its whole parsed table but `confirmed` (which names a run, so is written
+after it), each field at its default left out, written the same way. Each digest is the sha256 of its text in UTF-8.
+--judge writes places and costs sorted by file, line and name.
 
 A field left out has its value in DEFAULTS, for every reader alike: a control with no `confirmed` is `seeded`.
 --confirm and --format write the file from its parsed tables (dump): the comment lines at its head, `runs`, then
@@ -67,7 +70,7 @@ DEFAULTS = {'kind': 'verus', 'clause': '', 'what': '', 'confirmed': 'seeded'}
 # The order dump writes a table's fields in.
 ORDER = ['id', 'module', 'kind', 'clause', 'what', 'fail_in', 'state', 'reason', 'confirmed', 'harness', 'test', 'edit']
 # The columns of a run file, in order.
-COLUMNS = ['id', 'text', 'control', 'verdict', 'verified', 'errors', 'places', 'cost', 'note']
+COLUMNS = ['id', 'text', 'evidence', 'verdict', 'verified', 'errors', 'places', 'cost', 'note']
 # Verus's message for an error that is the solver's resource limit, as the whole first line of the error: the kind
 # of query (the saved outputs hold `function body check` and `while loop`), then the limit, then Verus's advice.
 RLIMIT = re.compile(r'error: [A-Za-z]+(?: [A-Za-z]+)*: resource limit \(rlimit\) exceeded(?:; .*)?')
@@ -142,6 +145,18 @@ def canonical(c):
 
 def digest(c):
     return hashlib.sha256(canonical(c).encode('utf-8')).hexdigest()
+
+
+def evidence_text(c):
+    """What a run of the control is evidence of: its edits in order, where it must fail, its kind, and for a kani or
+    unit control its harness or test; as JSON, as canonical writes it. Its prose is not in it."""
+    kept = {'edit': c.get('edit', []), 'fail_in': c.get('fail_in', []), 'kind': field(c, 'kind')}
+    kept.update({k: c[k] for k in ('harness', 'test') if k in c and kept['kind'] != 'verus'})
+    return json.dumps(kept, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+
+
+def evidence(c):
+    return hashlib.sha256(evidence_text(c).encode('utf-8')).hexdigest()
 
 
 def read_run(run):
@@ -320,9 +335,9 @@ def check(crate, script=None, bind=True):
         run, r = rows[cid]
         if r.get('text') != 'tree %s' % tree:
             bad.append('%s: its row in %s is on %r; the crate is tree %s' % (cid, run, r.get('text'), tree))
-        if r.get('control') != digest(c):
-            bad.append('%s: its row in %s is of another text of the control (%s); it is %s' % (
-                cid, run, r.get('control'), digest(c)))
+        if r.get('evidence') != evidence(c):
+            bad.append('%s: its row in %s is of other evidence than the control (%s; edits, fail_in or kind); it is %s'
+                       % (cid, run, r.get('evidence'), evidence(c)))
         ps = places_of(r.get('places', ''))
         if r.get('verdict') != 'rejected_within' or not within(c.get('fail_in', []), ps):
             bad.append('%s: its row in %s is not a rejection within its fail_in (%s)' % (cid, run, r.get('verdict')))
@@ -360,7 +375,7 @@ def cut(out, crate, only=None):
         shutil.copytree(crate, d + '/src')
         for f, t in new.items():
             open(d + '/src/' + f, 'w').write(t)
-        rows.append((c['id'], dirname(c['id']), digest(c)))
+        rows.append((c['id'], dirname(c['id']), evidence(c)))
     with open(out + '/copies.tsv', 'w') as w:
         w.write('# crate %s tree %s\n' % (crate, tree_hash(crate)))
         for row in rows:
@@ -385,9 +400,9 @@ def judge(rundir, cutdir, crate, run_id, rejudge=None, rlimit=None, seed=None):
     where = where_fn()
     cs = {c['id']: c for c in load_file()}
     copies = [l.rstrip('\n').split('\t') for l in open(cutdir + '/copies.tsv') if not l.startswith('#')]
-    # each copy's control digest, as the cut wrote it: the text the run ran (a cut that names none: the file's now)
+    # each copy's evidence digest, as the cut wrote it: what the run ran (a cut that names none: the file's now)
     cut_digests = all(len(row) == 3 for row in copies)
-    copies = [(row[0], row[1], row[2] if cut_digests else digest(cs[row[0]]) if row[0] in cs else '') for row in copies]
+    copies = [(row[0], row[1], row[2] if cut_digests else evidence(cs[row[0]]) if row[0] in cs else '') for row in copies]
     head = open(cutdir + '/copies.tsv').readline()
     cut_tree = head.rsplit(' tree ', 1)[1].strip() if ' tree ' in head else '?'
     # a run names only what it was on: the crate's tree (copies.tsv's header, the cut: observed), the verifier's
@@ -489,7 +504,7 @@ def judge(rundir, cutdir, crate, run_id, rejudge=None, rlimit=None, seed=None):
     with open(outp, 'w') as w:
         w.write(header % run_id + '\n')
         w.write('\n'.join(run_info) + '\n')
-        w.write('# control: the sha256 of each control\'s canonical text (controls.py), %s\n' % (
+        w.write('# evidence: the sha256 of each control\'s evidence text (controls.py), %s\n' % (
             'as the cut wrote it' if cut_digests else 'from controls.toml when judged: the cut names none'))
         w.write(COST + '\n')
         w.write('\t'.join(COLUMNS) + '\n')

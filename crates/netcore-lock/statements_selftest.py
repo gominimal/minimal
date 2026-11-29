@@ -93,6 +93,9 @@ def recorded_run():
 
 
 RUN_TREE, RUN_ROWS = recorded_run()
+with open(os.path.join(HERE, "STATEMENTS.lock"), encoding="utf-8") as lock:
+    # JUDGED's line in the lock: the last word is the digest of its canonical text.
+    LOCKED_CONTROL = next((line.split()[-1] for line in lock if line.startswith("  alias:1  ")), "?")
 with open(os.path.join(HERE, "controls.toml"), encoding="utf-8") as manifest:
     # The first two `[[control]]` tables, as written: an honest edit puts them in the other order.
     FIRST_TABLES = (re.split(r"(?m)^(?=\[\[control\]\]\n)", manifest.read()) + ["", ""])[1:3]
@@ -252,7 +255,9 @@ ATTACKS = [
      ("control", "added:P-12", 'replacement = "'), 'replacement = "  ', "changed"),
     ("a control's edit text changed", "gate/controls.toml", ("control", "alias:1", 'text = "'), 'text = "    ', "changed"),
     ("a retired control deleted", "gate/controls.toml", ("control", "added:A10"), "", "changed"),
-    ("a control's digest rewritten in the lock", "gate/STATEMENTS.lock", RUN_ROWS["alias:1"]["control"], "0" * 64, "changed"),
+    ("a control's digest rewritten in the lock", "gate/STATEMENTS.lock", LOCKED_CONTROL, "0" * 64, "changed"),
+    ("a live control's description corrected: a diff in the lock, read in review", "gate/controls.toml",
+     ("control", "alias:1", 'what = "A listener of our own'), 'what = "A listener of its own', "changed"),
     ("a lemma's digest rewritten in the lock", "gate/STATEMENTS.lock", "  pub proof fn lemma_floored_len  sha256 ",
      "  pub proof fn lemma_floored_len  sha256 0", "changed"),
     ("a private function's contract weakened, which the lock holds by digest", "src/row.rs",
@@ -668,19 +673,19 @@ CONTROLS = [
      "names the tree 0123456789abcdef"),
     ("a row on another tree", [("gate/results/run-1.tsv", f"alias:1\ttree {RUN_TREE}\t", "alias:1\ttree 0123456789abcdef\t")],
      "alias:1: its row in run-1 is on 'tree 0123456789abcdef'"),
-    ("a row whose digest is not its control's", [("gate/results/run-1.tsv", RUN_ROWS["alias:1"]["control"],
-                                                  RUN_ROWS["alias:10"]["control"])],
-     "alias:1: its row in run-1 is of another text of the control"),
+    ("a row whose evidence is not its control's", [("gate/results/run-1.tsv", RUN_ROWS["alias:1"]["evidence"],
+                                                  RUN_ROWS["alias:10"]["evidence"])],
+     "alias:1: its row in run-1 is of other evidence than the control"),
     ("a live control with no row", [("gate/results/run-1.tsv", ("line", "alias:1\t"), "")],
      "alias:1: live, and no row in the runs that count"),
     ("a live control whose edit is changed after the run", [("gate/controls.toml", ("control", "alias:1", 'replacement = "'),
                                                              'replacement = "  ')],
-     "alias:1: its row in run-1 is of another text of the control"),
+     "alias:1: its row in run-1 is of other evidence than the control"),
     ("a live control whose fail_in is narrowed after the run", [("gate/controls.toml", ("control", "gate:9",
-     '["Gate::egress", "finish_row"]'), '["Gate::egress"]')], "gate:9: its row in run-1 is of another text"),
+     '["Gate::egress", "finish_row"]'), '["Gate::egress"]')], "gate:9: its row in run-1 is of other evidence"),
     ("a row whose places are outside its control's fail_in", [("gate/results/run-1.tsv", "\t".join(
-        RUN_ROWS["alias:1"][k] for k in ("control", "verdict", "verified", "errors", "places")) + "\t", "\t".join(
-        RUN_ROWS["alias:1"][k] for k in ("control", "verdict", "verified", "errors")) + "\talias.rs:238 alias_spec\t")],
+        RUN_ROWS["alias:1"][k] for k in ("evidence", "verdict", "verified", "errors", "places")) + "\t", "\t".join(
+        RUN_ROWS["alias:1"][k] for k in ("evidence", "verdict", "verified", "errors")) + "\talias.rs:238 alias_spec\t")],
      "alias:1: its row in run-1 is not a rejection within its fail_in"),
     ("a row of no live control", [("gate/results/run-1.tsv", "\nalias:1\t", "\nalias:1x\t")],
      "alias:1x: a row in run-1, and no live verus control of that id"),
@@ -692,6 +697,8 @@ CONTROLS = [
     ("one of a theorem's two controls removed, with its row", [("gate/controls.toml", ("control", "ag-cPL2-DA8"), ""),
                                                                ("gate/results/run-1.tsv", ("line", "ag-cPL2-DA8\t"), "")],
      None),
+    ("a live control's description corrected: its run still binds it", [("gate/controls.toml", ("control", "alias:1",
+     'what = "A listener of our own'), 'what = "A listener of its own')], None),
     ("a comment added to the controls", [("gate/controls.toml", 'runs = ["run-1"]\n', 'runs = ["run-1"]\n# A note.\n')],
      None),
 ]
