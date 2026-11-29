@@ -3,6 +3,7 @@
 
     python3 statements.py --check [--crate DIR] [--lock FILE]    (the gate; exit 1 on any difference)
     python3 statements.py --write [--crate DIR] [--lock FILE]    (the owner, after reading the diff)
+    python3 statements.py --index [--crate DIR]                  (what the theorem index cites, as JSON)
     --verus-script PATH    the CI script that pins the verified count (default ../../scripts/verus.sh)
 
 The crate defaults to ../netcore beside this script's directory, the lock to
@@ -204,6 +205,8 @@ CLOSES = {"(": ")", "[": "]", "{": "}"}
 
 
 ITEMS = []
+# The items the theorem index cites, once the crate is read: [(path, item)].
+INDEX = []
 
 
 class Refused(Exception):
@@ -1048,6 +1051,7 @@ def lock_text():
     for path, items in cited(held):
         if not items:
             refused.append(f"src/lib.rs: the theorem index cites `{path}`, which names no item of the crate")
+        INDEX.extend((path, item) for item in items)
     out.append("")
     out.append("==== axioms/REGISTRY.md (what is assumed and not proved), the rows of its tables")
     rows = table_rows("axioms/REGISTRY.md")
@@ -1097,6 +1101,17 @@ def lock_text():
         # Whether that line is reached is decided by the rest of the script. Other crates' counts are theirs.
         rest = "\n".join(line for line in script if not OTHER_COUNT.fullmatch(line))
         out.append(f"  the script, but for the other crates' counts: {hashlib.sha256(rest.encode()).hexdigest()}")
+    out.append("")
+    out.append("==== the recorded runs of the controls (results/ beside this script; sha256 of each file)")
+    results = os.path.join(HERE, "results")
+    if not os.path.isdir(results) or os.path.islink(results):
+        refused.append(f"{results}: the recorded runs are not there")
+    for name in sorted(os.listdir(results)) if os.path.isdir(results) else []:
+        path = os.path.join(results, name)
+        if os.path.islink(path) or not os.path.isfile(path):
+            refused.append(f"{path}: not a file")
+        else:
+            out.append(f"  {digest(path)}  results/{name}")
     if refused:
         raise Refused("\n  " + "\n  ".join(refused))
     out.append("")
@@ -1146,7 +1161,7 @@ def main():
             arguments.pop(at)
             CRATE, LOCK = (value, LOCK) if flag == "--crate" else (CRATE, value)
     mode = arguments[0] if len(arguments) == 1 else ""
-    if mode not in ("--check", "--write", "--counts", "--items"):
+    if mode not in ("--check", "--write", "--counts", "--items", "--index"):
         sys.stderr.write(__doc__)
         return 2
     try:
@@ -1160,6 +1175,11 @@ def main():
     if mode == "--items":
         import json
         json.dump(ITEMS, sys.stdout, indent=0)
+        return 0
+    if mode == "--index":
+        import json
+        json.dump([dict(path=path, file=item["file"], name=item["name"], kind=item["kind"], owner=item["owner"])
+                   for path, item in INDEX], sys.stdout, indent=0)
         return 0
     if mode == "--counts":
         for name, count in sorted(counts.items()):

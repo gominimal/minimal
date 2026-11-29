@@ -58,23 +58,24 @@ for line in open(LOCK):
             name = m.group(2)
             kind = 'spec fn' if m.group(1) == 'spec' else ('theorem' if name.startswith('theorem') else 'lemma')
             stm.append((cur, name, kind))
+import tomllib
+
+
+def beside(name):
+    """The module `name`.py beside this script, loaded by its path: the search path is not changed."""
+    spec = importlib.util.spec_from_file_location(name, os.path.join(HERE, name + '.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+scan, controls = beside('scan'), beside('controls')
 dup = collections.Counter((f, n) for f, n, k in stm)
 hits = collections.defaultdict(set)
-for l in (x for r in runs for x in open(HERE + '/results/%s.tsv' % r)):
-    if l.startswith('#') or l.startswith('id\t'):
-        continue
-    c = l.rstrip('\n').split('\t')
-    if not c[2].startswith('rejected'):
-        continue
-    for p in c[5].split('; '):
-        m = re.match(r'^(\w+\.rs):\d+ (?:\w+::)?(\w+)$', p)
-        if m:
-            hits[(m.group(1), m.group(2))].add(c[0])
-import tomllib
-# scan.py beside this script, loaded by its path: the search path is not changed.
-spec = importlib.util.spec_from_file_location('scan', os.path.join(HERE, 'scan.py'))
-scan = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(scan)
+for row in (row for r in runs for row in controls.read_run(r)[1]):
+    if row['verdict'].startswith('rejected'):
+        for f, ln, fn, imp in controls.places_of(row['places']):
+            hits[(f, fn)].add(row['id'])
 MARK = re.compile(r'^#\[cfg\((?:test|kani)\)\]', re.M)
 
 

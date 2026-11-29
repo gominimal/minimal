@@ -1,6 +1,8 @@
 # The negative controls of netcore: the file of record, one [[control]] table per control (see README.md).
 # Each control's edits are [[control.edit]] tables (file, text, replacement), applied in order.
 # `confirmed` names the run in results/ whose places were checked against fail_in (results/README.md).
+# `runs`: the run files of results/ that count; controls.py --check binds each live control to its one row there.
+runs = ["run-1"]
 
 [[control]]
 id = "added:A10"

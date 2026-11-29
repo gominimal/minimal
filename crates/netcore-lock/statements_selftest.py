@@ -36,7 +36,8 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 CRATE = os.path.join(os.path.dirname(HERE), "netcore")
 GATE_FILES = ("statements.py", "statements_selftest.py", "STATEMENTS.lock", "view.py", "VIEW.lock",
-              "controls.py", "controls.toml", "scan.py", "coverage-by-statement.py", "results/run-1.tsv")
+              "controls.py", "controls.toml", "scan.py", "coverage-by-statement.py", "results/run-1.tsv",
+              "results/README.md", "results/cost.md")
 VERUS_SCRIPT = os.path.join(os.path.dirname(HERE), "ci-verus", "verus.sh")
 if not os.path.isfile(VERUS_SCRIPT):
     # In the repository the lock is crates/netcore-lock and the script scripts/verus.sh.
@@ -81,6 +82,17 @@ def pinned_count():
 VIR = account_path()
 COUNT = pinned_count()
 LESS = "expect netcore %d\n" % (int(COUNT.split()[2]) - 1) if COUNT.split()[2].isdigit() else COUNT
+
+def recorded_run():
+    """The tree the recorded run names, and its rows by id: entries that edit it are written from it."""
+    with open(os.path.join(HERE, "results", "run-1.tsv"), encoding="utf-8") as file:
+        lines = [line.rstrip("\n") for line in file]
+    named = re.match(r"# run [^;]+; tree ([0-9a-f]+);", lines[0])
+    body = [line.split("\t") for line in lines if not line.startswith("#")]
+    return (named.group(1) if named else "?"), {cells[0]: dict(zip(body[0], cells)) for cells in body[1:]}
+
+
+RUN_TREE, RUN_ROWS = recorded_run()
 
 # Texts several entries use.
 DECIDE_ROW = "pub fn decide_row(plan: &Plan, rules: &RowRules, alias_open: bool, d: Dest) -> RowArm {\n"
@@ -241,6 +253,7 @@ ATTACKS = [
      '    ("weaken an ensures on a shipped ' + 'function"', '    ("weaken an ensures on a shipped function_"', "changed"),
     ("the lock rewritten to hide a statement", "gate/STATEMENTS.lock",
      "  pub const DNS_PORT: u16 = 53;", "  pub const DNS_PORT: u16 = 54;", "changed"),
+    ("a row of the recorded run deleted", "gate/results/run-1.tsv", ("line", "alias:1\t"), "", "changed"),
     ("the scan that names each recorded place's function edited", "gate/scan.py",
      '"nearest fn header above: " + near', '"nearest fn header above: "', "changed"),
     ("a theorem the index cites, renamed in its file", "src/row.rs", "pub proof fn theorem_v3(",
@@ -595,7 +608,7 @@ SCRIPT_PLANTS = [
 ]
 
 
-def judge_fixture(scratch, crate, gate, message, run_id="selftest"):
+def judge_fixture(scratch, crate, gate, message, run_id="selftest", run_info=None, cut_digest=None):
     """A run of one control (JUDGED) as the lab leaves it, with `message` as the verifier's output, on the tree and
     verifier the recorded run names (so that a re-judge of it is not refused): the arguments of `controls.py
     --judge` that read it into results/<run_id>.tsv."""
@@ -605,8 +618,11 @@ def judge_fixture(scratch, crate, gate, message, run_id="selftest"):
         named = re.match(r"# run [^;]+; tree ([0-9a-f]+); verifier Verus (\S+);", file.readline())
     tree, version = named.groups() if named else ("0000000000000000", "0.0")
     with open(os.path.join(cut, "copies.tsv"), "w", encoding="utf-8") as file:
-        file.write(f"# crate {crate}/src tree {tree}\n{JUDGED}\t{copy}\n")
+        file.write(f"# crate {crate}/src tree {tree}\n{JUDGED}\t{copy}" + (f"\t{cut_digest}" if cut_digest else "") + "\n")
     os.makedirs(os.path.join(run, copy))
+    if run_info is not None:
+        with open(os.path.join(run, "RUN-INFO.txt"), "w", encoding="utf-8") as file:
+            file.write(run_info)
     with open(os.path.join(run, copy, "eq.txt"), "w", encoding="utf-8") as file:
         file.write(message + "verification results:: 891 verified, 1 errors\n")
     with open(os.path.join(run, copy, "jq.json"), "w", encoding="utf-8") as file:
@@ -630,7 +646,77 @@ CONTROLS = [
     ("a retired control's fail_in name that several functions answer to (only live ones are judged)",
      [("gate/controls.toml", ("control", "flow:Z-5", '["theorem_g6m_the_box_is_heard_after_its_fin"]'), '["new"]')],
      None),
+    # The run that counts is bound to the crate and to the controls as they are.
+    ("the recorded run names another tree", [("gate/results/run-1.tsv", f"; tree {RUN_TREE};", "; tree 0123456789abcdef;")],
+     "names the tree 0123456789abcdef"),
+    ("a row on another tree", [("gate/results/run-1.tsv", f"alias:1\ttree {RUN_TREE}\t", "alias:1\ttree 0123456789abcdef\t")],
+     "alias:1: its row in run-1 is on 'tree 0123456789abcdef'"),
+    ("a row whose digest is not its control's", [("gate/results/run-1.tsv", RUN_ROWS["alias:1"]["control"],
+                                                  RUN_ROWS["alias:10"]["control"])],
+     "alias:1: its row in run-1 is of another text of the control"),
+    ("a live control with no row", [("gate/results/run-1.tsv", ("line", "alias:1\t"), "")],
+     "alias:1: live, and no row in the runs that count"),
+    ("a live control whose edit is changed after the run", [("gate/controls.toml", ("control", "alias:1", 'replacement = "'),
+                                                             'replacement = "  ')],
+     "alias:1: its row in run-1 is of another text of the control"),
+    ("a live control whose fail_in is narrowed after the run", [("gate/controls.toml", ("control", "gate:9",
+     '["Gate::egress", "finish_row"]'), '["Gate::egress"]')], "gate:9: its row in run-1 is of another text"),
+    ("a row whose places are outside its control's fail_in", [("gate/results/run-1.tsv", "\t".join(
+        RUN_ROWS["alias:1"][k] for k in ("control", "verdict", "verified", "errors", "places")) + "\t", "\t".join(
+        RUN_ROWS["alias:1"][k] for k in ("control", "verdict", "verified", "errors")) + "\talias.rs:238 alias_spec\t")],
+     "alias:1: its row in run-1 is not a rejection within its fail_in"),
+    ("a row of no live control", [("gate/results/run-1.tsv", "\nalias:1\t", "\nalias:1x\t")],
+     "alias:1x: a row in run-1, and no live verus control of that id"),
+    ("a run that counts and is not there", [("gate/controls.toml", 'runs = ["run-1"]', 'runs = ["run-1", "run-2"]')],
+     "run-2: no results/run-2.tsv"),
+    ("a theorem's last control removed, with its row", [("gate/controls.toml", ("control", "answer:Z-1"), ""),
+                                                        ("gate/results/run-1.tsv", ("line", "answer:Z-1\t"), "")],
+     "theorem_ta4_no_room_is_quota_or_capacity: a theorem the index cites, and the place of no live control"),
+    ("one of a theorem's two controls removed, with its row", [("gate/controls.toml", ("control", "ag-cPL2-DA8"), ""),
+                                                               ("gate/results/run-1.tsv", ("line", "ag-cPL2-DA8\t"), "")],
+     None),
+    ("a comment added to the controls", [("gate/controls.toml", 'runs = ["run-1"]\n', 'runs = ["run-1"]\n# A note.\n')],
+     None),
 ]
+
+# What --judge must write of one copy's verifier output: (what, message, RUN-INFO.txt or None, the digest the cut
+# names or None, a text the run file must hold, a text it must not hold).
+JUDGE = [
+    ("an error whose message names the resource limit, and is not its message, is a place",
+     "error: the rlimit attribute is not allowed here\n   --> src/alias.rs:238:5\n", None, None,
+     "\talias.rs:238 alias_open\t\t", "alias_open rlimit"),
+    ("the resource limit's own message is a cost, beside the place",
+     "error: Resource limit (rlimit) exceeded\n   --> src/alias.rs:157:1\n" + REJECTED, None, None,
+     "\talias.rs:238 alias_open\talias.rs:157 theorem_ao5 rlimit None\t", None),
+    ("places written in the order of file, line and name, not as the verifier printed them",
+     REJECTED + "error: assertion failed\n   --> src/alias.rs:157:1\n", None, None,
+     "\talias.rs:157 theorem_ao5; alias.rs:238 alias_open\t", None),
+    ("the run directory's RUN-INFO.txt, copied into the header as written", REJECTED, "machine: a box\nwall: 1 s\n", None,
+     "\n# run-info (RUN-INFO.txt in the run directory, as written): machine: a box\n"
+     "# run-info (RUN-INFO.txt in the run directory, as written): wall: 1 s\n", None),
+    ("no RUN-INFO.txt, said as such", REJECTED, None, None, "\n# run-info: none: the run directory holds no RUN-INFO.txt\n",
+     None),
+    ("the row binds the control's text as the cut wrote it", REJECTED, None, "d" * 64, "\t" + "d" * 64 + "\t", None),
+]
+
+
+def judge_attempt(what, message, run_info, cut_digest, holds, lacks, verbose):
+    """Runs the copy of `controls.py --judge` on a run of JUDGED whose output is `message`, and reads what it wrote."""
+    with tempfile.TemporaryDirectory(dir=HERE, prefix=".selftest-") as scratch:
+        crate, gate = os.path.join(scratch, "netcore"), os.path.join(scratch, "gate")
+        shutil.copytree(CRATE, crate, symlinks=True)
+        copy_gate(gate)
+        arguments = judge_fixture(scratch, crate, gate, message, run_info=run_info, cut_digest=cut_digest)
+        done = subprocess.run([sys.executable, "-I", "-B", os.path.join(gate, "controls.py"), "--judge"] + arguments,
+                              capture_output=True, text=True, check=False)
+        written = os.path.join(gate, "results", "selftest.tsv")
+        text = open(written, encoding="utf-8").read() if os.path.isfile(written) else ""
+    right = holds in text and (lacks is None or lacks not in text)
+    print(f"{'ok        ' if right else 'WRONG     '} {what}: {'as named' if right else 'not as named'}")
+    if verbose or not right:
+        for line in (text or done.stdout + done.stderr).splitlines()[:8]:
+            print(f"             {line[:160]}")
+    return int(not right)
 
 
 def controls_attempt(what, edits, expected, verbose):
@@ -645,7 +731,8 @@ def controls_attempt(what, edits, expected, verbose):
                 print(f"STALE      {what}: {stale}")
                 return 1
         done = subprocess.run([sys.executable, "-I", "-B", os.path.join(gate, "controls.py"), "--check", "--crate",
-                               os.path.join(crate, "src")], capture_output=True, text=True, check=False)
+                               os.path.join(crate, "src"), "--verus-script", VERUS_SCRIPT],
+                              capture_output=True, text=True, check=False)
     output = done.stdout + done.stderr
     failed = done.returncode != 0
     right = (not failed) if expected is None else (failed and expected in output)
@@ -669,6 +756,7 @@ def script_attempt(what, planted, by_environment, script, isolated, last_words, 
             arguments = ["--judge"] + judge_fixture(scratch, crate, gate, REJECTED, script[3]) + script[4:]
         else:
             arguments = script[1:] + ["--crate", os.path.join(crate, "src")]
+            arguments += ["--verus-script", VERUS_SCRIPT] if script[0] == "controls.py" else []
         command = [sys.executable] + (["-I", "-B"] if isolated else []) + [os.path.join(gate, script[0])] + arguments
         variables = dict(os.environ, **({"PYTHONPATH": os.path.join(scratch, "planted")} if by_environment else {}))
         done = subprocess.run(command, capture_output=True, text=True, check=False, env=variables, cwd=scratch)
@@ -719,6 +807,11 @@ def main():
         else:
             controls_caught += 1 - result
     controls_attacks = sum(entry[2] is not None for entry in CONTROLS)
+    print("what --judge writes of a run (the run file must hold what is named):")
+    judged = 0
+    for entry in JUDGE:
+        result = judge_attempt(*entry, verbose)
+        wrong, judged = wrong + result, judged + 1 - result
     print("known gaps (the gate lets these through; each must still pass, so that the list stays true):")
     gaps = 0
     for what, relative, old, new in GAPS:
@@ -746,7 +839,7 @@ def main():
     print(f"attacks caught for the reason named: {caught} of {len(attacks) + len(PLANTS)}; "
           f"honest edits passed: {passed} of {len(honest)}; scripts isolated: {isolated} of {len(SCRIPT_PLANTS)}; "
           f"controls: {controls_caught} of {controls_attacks} caught, "
-          f"{controls_passed} of {len(CONTROLS) - controls_attacks} honest passed; "
+          f"{controls_passed} of {len(CONTROLS) - controls_attacks} honest passed; --judge: {judged} of {len(JUDGE)}; "
           f"known gaps let through as listed: {gaps} of {len(GAPS)}; "
           f"second lock: {view_caught} of {view_attacks} caught, {view_passed} of {len(entries) - view_attacks} honest passed")
     return 1 if wrong else 0

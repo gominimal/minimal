@@ -3,13 +3,15 @@
 compiler. Verus runs of the copies are the lab's. Paths are relative to this file: the crate is ../netcore/src
 (--crate), the headers headers/<module>.md, the results results/. See README.md.
 
-    controls.py --check   [--crate SRC]                  the file's own rules, against the crate (default: placed)
+    controls.py --check   [--crate SRC] [--verus-script PATH]  the file's own rules, against the crate (default:
+                                                         placed) and the runs it names
     controls.py --cut DIR [--crate SRC] [--only ID,ID]   one changed copy per live verus control: DIR/<dir>/src
     controls.py --judge RUNDIR --cut-dir DIR --rlimit R --seed S|default [--crate SRC] [--run-id ID] [--rejudge TAG]
                                                          reads RUNDIR/<dir>/{jq.json,eq.txt}; writes results/<id>.tsv
                                                          (--rejudge keeps an existing one as <id>.before-TAG.tsv)
     controls.py --confirm RUN                            confirmed = RUN where the run's places are within fail_in
-    controls.py --lists OUT [--run RUN[,RUN]] [--crate SRC]  one Markdown list per module, from the file and the results
+    controls.py --lists OUT [--run RUN[,RUN]] [--crate SRC]  one Markdown list per module, from the file and the
+                                                         results (default: the runs the file names)
 
 The file: controls.toml beside this script. A control's edits are `[[control.edit]]` tables (file, text,
 replacement), applied in order; every live control has at least one, and each text occurs exactly once in the
@@ -19,9 +21,18 @@ summary with a verified count above 0 and 0 errors; no summary, a compiler error
 A fail_in name may be `fn`, `Impl::fn` or `module::fn` (module = the file's stem). A place answers to a name when
 the name is its function's, its `Impl::fn` or its `module::fn`; --check refuses a live control's name that no
 function, or more than one, of the verified part of the crate answers to.
-An rlimit-exceeded error is `cost`: recorded with its function and rlimit count, it does not count against fail_in;
-a control whose only errors are cost is `not_judged`, never rejected.
+An error whose message is exactly Verus's resource-limit message (RLIMIT) is `cost`: recorded with its function and
+the function's rlimit total in the run, it does not count against fail_in; a control whose only errors are cost is
+`not_judged`, never rejected. Any other error is a place, whatever words its message holds.
 The enclosing function of each observed place is computed from that control's own copy by scan.py.
+
+The runs that count are the file's top-level `runs`, each results/<run>.tsv. --check requires of them: each names
+the crate's tree as it is; every live verus control has exactly one row, on that tree, whose digest is the
+control's canonical digest as it is and whose places are a rejection within its fail_in; no row is of another
+control; and every theorem the index in src/lib.rs cites (statements.py --index) is the place of some live control's
+rejection. A control's canonical text is its parsed table but `confirmed` (which names a run, so is written after
+it), with each field at its default left out, as JSON with sorted keys and no spaces; its digest is the sha256 of
+that text in UTF-8. --judge writes places and costs sorted by file, line and name.
 """
 import sys
 
@@ -33,7 +44,7 @@ if not (sys.flags.isolated and sys.dont_write_bytecode):
 
 if sys.version_info < (3, 11):
     sys.exit('controls.py needs Python 3.11 or later.')
-import hashlib, importlib.util, json, os, re, shutil, tomllib
+import hashlib, importlib.util, json, os, re, shutil, subprocess, tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILE = HERE + '/controls.toml'
@@ -42,6 +53,16 @@ KEYS = {'id', 'module', 'edit', 'clause', 'what', 'fail_in', 'state', 'reason', 
         'harness', 'test'}
 STATES = {'live', 'accepted', 'retired', 'not_cuttable', 'compiler'}
 KINDS = {'verus', 'kani', 'unit'}
+# A field left out of a table has this value; the canonical text leaves out a field that has it.
+DEFAULTS = {'kind': 'verus', 'clause': '', 'what': ''}
+# The columns of a run file, in order.
+COLUMNS = ['id', 'text', 'control', 'verdict', 'verified', 'errors', 'places', 'cost', 'note']
+# Verus's message for an error that is the solver's resource limit, as the whole first line of the error.
+RLIMIT = re.compile(r'error: Resource limit \(rlimit\) exceeded(?:; .*)?')
+# What a run file's `cost` numbers are.
+COST = ('# cost: each number is the function\'s `rlimit` in the verifier\'s per-function breakdown of this run '
+        '(times-ms.smt.smt-run-module-times[].function-breakdown): its total over its queries, not the count at '
+        'which the solver gave up')
 HEADERS = HERE + '/headers'
 MARK = re.compile(r'^#\[cfg\((?:test|kani)\)\]', re.M)
 
@@ -51,8 +72,55 @@ def split(t):
     return (t, '') if m is None else (t[:m.start()], t[m.start():])
 
 
+def load_doc():
+    return tomllib.load(open(FILE, 'rb'))
+
+
 def load_file():
-    return tomllib.load(open(FILE, 'rb'))['control']
+    return load_doc()['control']
+
+
+def canonical(c):
+    """The control's canonical text: its table but `confirmed`, fields at their default left out, as JSON."""
+    kept = {k: v for k, v in c.items() if k != 'confirmed' and not (k in DEFAULTS and v == DEFAULTS[k])}
+    return json.dumps(kept, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
+
+
+def digest(c):
+    return hashlib.sha256(canonical(c).encode('utf-8')).hexdigest()
+
+
+def read_run(run):
+    """(the comment lines at the head of results/RUN.tsv, its rows as {column: value})."""
+    head, rows, columns = [], [], None
+    for line in open(HERE + '/results/%s.tsv' % run, encoding='utf-8'):
+        line = line.rstrip('\n')
+        if line.startswith('#') and columns is None:
+            head.append(line)
+            continue
+        cells = line.split('\t')
+        if columns is None:
+            columns = cells
+        elif len(cells) != len(columns):
+            sys.exit('results/%s.tsv: a row of %d cells under %d columns: %s' % (run, len(cells), len(columns), cells[0]))
+        else:
+            rows.append(dict(zip(columns, cells)))
+    return head, rows
+
+
+def run_tree(head):
+    m = re.match(r'# run [^;]*; tree ([0-9a-f]+);', head[0]) if head else None
+    return m.group(1) if m else None
+
+
+def place_text(p):
+    f, ln, fn, imp = p[:4]
+    return '%s:%s %s%s' % (f, ln, (imp + '::') if imp else '', fn) + (' rlimit %s' % p[4] if len(p) > 4 else '')
+
+
+def by_place(p):
+    """The order of places and costs: file, line, name."""
+    return (p[0], int(p[1]), (p[3] + '::' if p[3] else '') + p[2])
 
 
 def edits(c):
@@ -109,11 +177,32 @@ def apply(c, crate):
     return {f: h + tl for f, (h, tl) in heads.items()}, None
 
 
-def check(crate):
-    cs = load_file()
+def theorems(crate, script):
+    """The theorems the index in src/lib.rs cites, as statements.py resolves them: {(file, name)}."""
+    done = subprocess.run([sys.executable, '-I', '-B', HERE + '/statements.py', '--index', '--crate',
+                           os.path.dirname(os.path.abspath(crate))] + (['--verus-script', script] if script else []),
+                          capture_output=True, text=True)
+    if done.returncode != 0:
+        return None, done.stdout[:2000] + done.stderr[:2000]
+    return {(i['file'][len('src/'):], i['name']) for i in json.loads(done.stdout) if i['kind'] == 'proof'}, None
+
+
+def check(crate, script=None, bind=True):
+    """The file's own rules against the crate; with `bind`, also the runs that count (--cut makes a new run, so it
+    asks for the rules alone)."""
+    doc = load_doc()
+    cs = doc.get('control', [])
     bad = []
     seen = {}
     fns = functions(crate)
+    unk = set(doc) - {'runs', 'control'}
+    if unk:
+        bad.append('the file: unknown top-level keys %s' % sorted(unk))
+    runs = doc.get('runs')
+    if not (isinstance(runs, list) and runs and all(isinstance(r, str) and re.fullmatch(r'[A-Za-z0-9._-]+', r)
+                                                     for r in runs)):
+        bad.append('the file: `runs` is not a list of the run files that count, by name')
+        runs = []
     for c in cs:
         cid = c.get('id', '?')
         unk = set(c) - KEYS
@@ -153,16 +242,55 @@ def check(crate):
                     bad.append('%s: %s' % (cid, why))
         if 'confirmed' in c and not isinstance(c['confirmed'], str):
             bad.append('%s: confirmed is not text' % cid)
+    # The runs that count: on this tree, one row for each live verus control, of its text as it is, a rejection
+    # within its fail_in; and every theorem the index cites is the place of one of those rejections.
+    tree = tree_hash(crate)
+    rows = {}
+    for run in runs if bind else []:
+        if not os.path.isfile(HERE + '/results/%s.tsv' % run):
+            bad.append('%s: no results/%s.tsv' % (run, run))
+            continue
+        head, rs = read_run(run)
+        if run_tree(head) != tree:
+            bad.append('%s: names the tree %s; the crate is %s' % (run, run_tree(head), tree))
+        for r in rs:
+            if r.get('id') in rows:
+                bad.append('%s: a second row of %s (one is in %s)' % (run, r.get('id'), rows[r['id']][0]))
+            rows[r.get('id')] = (run, r)
+    bound = {c.get('id'): c for c in cs if bind and c.get('state') == 'live' and c.get('kind', 'verus') == 'verus'}
+    hit = set()
+    for cid, c in bound.items():
+        if cid not in rows:
+            bad.append('%s: live, and no row in the runs that count' % cid)
+            continue
+        run, r = rows[cid]
+        if r.get('text') != 'tree %s' % tree:
+            bad.append('%s: its row in %s is on %r; the crate is tree %s' % (cid, run, r.get('text'), tree))
+        if r.get('control') != digest(c):
+            bad.append('%s: its row in %s is of another text of the control (%s); it is %s' % (
+                cid, run, r.get('control'), digest(c)))
+        ps = places_of(r.get('places', ''))
+        if r.get('verdict') != 'rejected_within' or not within(c.get('fail_in', []), ps):
+            bad.append('%s: its row in %s is not a rejection within its fail_in (%s)' % (cid, run, r.get('verdict')))
+        hit |= {(f, fn) for f, ln, fn, imp in ps if not imp}
+    for cid in sorted(set(rows) - set(bound), key=str):
+        bad.append('%s: a row in %s, and no live verus control of that id' % (cid, rows[cid][0]))
+    named, why = theorems(crate, script) if bind else (set(), None)
+    if named is None:
+        bad.append('statements.py --index does not read the crate: %s' % why)
+    for f, name in sorted(named or ()):
+        if (f, name) not in hit:
+            bad.append('%s: a theorem the index cites, and the place of no live control\'s recorded rejection' % name)
     live = sum(1 for c in cs if c.get('state') == 'live')
-    print('--check: %d controls, %d live; crate %s (tree %s): %s' % (len(cs), live, crate, tree_hash(crate),
-                                                                 'clean' if not bad else '%d problems' % len(bad)))
+    print('--check: %d controls, %d live; crate %s (tree %s); runs %s: %s' % (
+        len(cs), live, crate, tree, ', '.join(runs) if bind else 'not read', 'clean' if not bad else '%d problems' % len(bad)))
     for b in bad:
         print('  ' + b)
     return not bad
 
 
 def cut(out, crate, only=None):
-    if not check(crate):
+    if not check(crate, bind=False):
         sys.exit('--cut: the file does not pass --check; nothing written')
     os.makedirs(out, exist_ok=True)
     rows = []
@@ -178,11 +306,11 @@ def cut(out, crate, only=None):
         shutil.copytree(crate, d + '/src')
         for f, t in new.items():
             open(d + '/src/' + f, 'w').write(t)
-        rows.append((c['id'], dirname(c['id'])))
+        rows.append((c['id'], dirname(c['id']), digest(c)))
     with open(out + '/copies.tsv', 'w') as w:
         w.write('# crate %s tree %s\n' % (crate, tree_hash(crate)))
-        for i, d in rows:
-            w.write('%s\t%s\n' % (i, d))
+        for row in rows:
+            w.write('\t'.join(row) + '\n')
     print('--cut: %d copies in %s' % (len(rows), out))
 
 
@@ -203,6 +331,9 @@ def judge(rundir, cutdir, crate, run_id, rejudge=None, rlimit=None, seed=None):
     where = where_fn()
     cs = {c['id']: c for c in load_file()}
     copies = [l.rstrip('\n').split('\t') for l in open(cutdir + '/copies.tsv') if not l.startswith('#')]
+    # each copy's control digest, as the cut wrote it: the text the run ran (a cut that names none: the file's now)
+    cut_digests = all(len(row) == 3 for row in copies)
+    copies = [(row[0], row[1], row[2] if cut_digests else digest(cs[row[0]]) if row[0] in cs else '') for row in copies]
     head = open(cutdir + '/copies.tsv').readline()
     cut_tree = head.rsplit(' tree ', 1)[1].strip() if ' tree ' in head else '?'
     # a run names only what it was on: the crate's tree (copies.tsv's header, the cut: observed), the verifier's
@@ -210,7 +341,7 @@ def judge(rundir, cutdir, crate, run_id, rejudge=None, rlimit=None, seed=None):
     if not rlimit or not seed:
         sys.exit('--judge: --rlimit and --seed are required: the flags the run was given (--seed default: no seed flag)')
     vers = set()
-    for cid, d in copies:
+    for cid, d, _ in copies:
         try:
             vers.add(json.load(open(rundir + '/' + d + '/jq.json'))['verus']['version'])
         except Exception:
@@ -242,12 +373,12 @@ def judge(rundir, cutdir, crate, run_id, rejudge=None, rlimit=None, seed=None):
         if os.path.exists(kept):
             sys.exit('--judge: %s exists; refused' % kept)
         os.rename(outp, kept)
-    lines, fails = [], []
-    for cid, d in copies:
+    lines, fails, unknown = [], [], []
+    for cid, d, control in copies:
         c = cs.get(cid)
         jq, eq = rundir + '/' + d + '/jq.json', rundir + '/' + d + '/eq.txt'
         if not os.path.exists(eq):
-            lines.append((cid, 'not_run', '', '', '', '', 'no Verus output'))
+            lines.append((cid, control, 'not_run', '', '', '', '', 'no Verus output'))
             fails.append(cid)
             continue
         err = open(eq, errors='replace').read()
@@ -269,12 +400,16 @@ def judge(rundir, cutdir, crate, run_id, rejudge=None, rlimit=None, seed=None):
             pass
         for msg, f, ln in re.findall(r'^(error(?:\[\w+\])?: .+)\n\s+--> src/(\w+\.rs):(\d+)', err, re.M):
             fn, kind, imp, span, note = where(cutdir + '/' + d + '/src/' + f, int(ln))
-            if 'rlimit' in msg:
-                # an rlimit-exceeded error is cost, not a place: recorded with its function and rlimit count
+            if RLIMIT.fullmatch(msg):
+                # the solver's resource limit is cost, not a place: recorded with its function and rlimit total
                 full = 'lib::%s::%s%s' % (f[:-3], (imp + '::') if imp else '', fn)
                 costs.append((f, ln, fn, imp, breakdown.get(full)))
             else:
+                if 'rlimit' in msg.lower():
+                    unknown.append((cid, msg))
                 places.append((f, ln, fn, imp))
+        places.sort(key=by_place)
+        costs.sort(key=by_place)
         if vr is None or vr['verified'] == 0 or compiler:
             verdict = 'not_compiled'
         elif vr['errors'] == 0:
@@ -290,20 +425,29 @@ def judge(rundir, cutdir, crate, run_id, rejudge=None, rlimit=None, seed=None):
         note = ''
         if c and c.get('confirmed') == 'seeded':
             note = 'SEEDED fail_in, never run before: confirmed only after these places are read'
-        lines.append((cid, tag, str(vr['verified']) if vr else '', str(vr['errors']) if vr else '',
-                      '; '.join('%s:%s %s%s' % (f, ln, (imp + '::') if imp else '', fn) for f, ln, fn, imp in places),
-                      '; '.join('%s:%s %s%s rlimit %s' % (f, ln, (imp + '::') if imp else '', fn, r) for f, ln, fn, imp, r in costs),
-                      note))
+        lines.append((cid, control, tag, str(vr['verified']) if vr else '', str(vr['errors']) if vr else '',
+                      '; '.join(place_text(p) for p in places), '; '.join(place_text(p) for p in costs), note))
+    # what the run directory says of itself, copied as written: read from a file, not stated here
+    info = rundir + '/RUN-INFO.txt'
+    run_info = (['# run-info (RUN-INFO.txt in the run directory, as written): ' + l.rstrip()
+                 for l in open(info, encoding='utf-8', errors='replace') if l.strip()] if os.path.isfile(info)
+                else ['# run-info: none: the run directory holds no RUN-INFO.txt'])
     with open(outp, 'w') as w:
         w.write(header % run_id + '\n')
-        w.write('id\ttext\tverdict\tverified\terrors\tplaces\tcost\tnote\n')
-        for cid, v, a, b, p, k, n in lines:
-            w.write('\t'.join([cid, text_id, v, a, b, p, k, n]) + '\n')
+        w.write('\n'.join(run_info) + '\n')
+        w.write('# control: the sha256 of each control\'s canonical text (controls.py), %s\n' % (
+            'as the cut wrote it' if cut_digests else 'from controls.toml when judged: the cut names none'))
+        w.write(COST + '\n')
+        w.write('\t'.join(COLUMNS) + '\n')
+        for cid, k, v, a, b, p, co, n in lines:
+            w.write('\t'.join([cid, text_id, k, v, a, b, p, co, n]) + '\n')
     import collections
-    print('--judge: %s: %s' % (outp, dict(collections.Counter(l[1] for l in lines))))
+    print('--judge: %s: %s' % (outp, dict(collections.Counter(l[2] for l in lines))))
     for cid in fails:
         l = next(x for x in lines if x[0] == cid)
-        print('  %s: %s %s/%s at %s' % (cid, l[1], l[2], l[3], l[4] or '-'))
+        print('  %s: %s %s/%s at %s' % (cid, l[2], l[3], l[4], l[5] or '-'))
+    for cid, msg in unknown:
+        print('  %s: a place whose message names the resource limit but is not its message: %s' % (cid, msg))
     return not fails
 
 
@@ -324,12 +468,7 @@ def confirm(run):
     name to a place): the runs agree; otherwise it is confirmed by RUN. A control still `seeded` stays `seeded` (its
     places are read first). A control not rejected within fail_in is left as it is and listed."""
     import collections
-    res = {}
-    for l in open(HERE + '/results/%s.tsv' % run):
-        if l.startswith('#') or l.startswith('id\t'):
-            continue
-        c = l.rstrip('\n').split('\t')
-        res[c[0]] = (c[2], places_of(c[5]))
+    res = {r['id']: (r['verdict'], places_of(r['places'])) for r in read_run(run)[1]}
     cs = {c['id']: c for c in load_file()}
     want, tally, left = {}, collections.Counter(), []
     for cid, c in cs.items():
@@ -368,14 +507,10 @@ def confirm(run):
 
 def lists(outdir, run, crate=PLACED):
     import collections
-    cs = load_file()
-    res = {}
-    for r1 in (run.split(',') if run else []):
-        for l in open(HERE + '/results/%s.tsv' % r1):
-            if l.startswith('#') or l.startswith('id\t'):
-                continue
-            c = l.rstrip('\n').split('\t')
-            res[c[0]] = c
+    doc = load_doc()
+    cs = doc['control']
+    run = run or ','.join(doc.get('runs', []))
+    res = {r['id']: r for r1 in (run.split(',') if run else []) for r in read_run(r1)[1]}
     crate_modules = {f[:-3] for f in os.listdir(crate) if f.endswith('.rs')}
     by = collections.defaultdict(list)
     nomod = []
@@ -414,7 +549,7 @@ def lists(outdir, run, crate=PLACED):
                     '<br>'.join('`%s`: `%s`' % (f, cell(t)) for f, t, _ in es),
                     '<br>'.join('`%s`' % cell(x) for _, _, x in es),
                     ', '.join('`%s`' % x for x in c.get('fail_in', [])),
-                    cell('%s: %s' % (r[2], r[5])) if r else 'not in the run'))
+                    cell('%s: %s' % (r['verdict'], r['places'])) if r else 'not in the run'))
             L.append('')
         if other:
             L += ['| Id | State | Reason |', '|---|---|---|']
@@ -436,7 +571,7 @@ def main(a):
     opt = lambda k, d=None: a[a.index(k) + 1] if k in a else d
     crate = opt('--crate', PLACED)
     if '--check' in a:
-        sys.exit(0 if check(crate) else 1)
+        sys.exit(0 if check(crate, opt('--verus-script')) else 1)
     if '--cut' in a:
         return cut(opt('--cut'), crate, set(opt('--only').split(',')) if '--only' in a else None)
     if '--judge' in a:

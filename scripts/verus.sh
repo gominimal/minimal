@@ -104,8 +104,9 @@ locks() {
         failed=1
     fi
     if [ -f "$dir/controls.py" ] &&
-        ! python3 -I -B "$dir/controls.py" --check --crate "$root/crates/$1/src"; then
-        echo "verus.sh: $1 FAILED: a control in controls.toml does not apply to the crate" >&2
+        ! python3 -I -B "$dir/controls.py" --check --crate "$root/crates/$1/src" \
+            --verus-script "$root/scripts/verus.sh"; then
+        echo "verus.sh: $1 FAILED: the controls do not apply to the crate, or not as their run records" >&2
         failed=1
     fi
     if [ -f "$dir/statements_selftest.py" ] &&
