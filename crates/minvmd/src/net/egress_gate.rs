@@ -8525,7 +8525,7 @@ mod tests {
         let facts = netcore::frame::parse_frame(&reply);
         let (pkt, datagram) = crate::net::kernel_facts::udp_datagram(&reply, &facts)
             .expect("the reply is a whole datagram");
-        let _answered = table.kernel_answer(
+        let _answered = table.kernel_answer_said(
             pkt.src,
             pkt.dst.ip().octets(),
             pkt.dst.port(),
@@ -18101,7 +18101,7 @@ mod tests {
             40000,
             now,
         );
-        let _answered = table.kernel_answer(
+        let _answered = table.kernel_answer_said(
             std::net::SocketAddrV4::new(SUBNET.dns_server(), 53),
             LEASE,
             40000,
@@ -24776,7 +24776,7 @@ mod tests {
             "the cohort asks the second box's name"
         );
         let answer = dns_pins::tests::dns_response("b.example.com", &[site]);
-        let _answered = table.kernel_answer(
+        let _answered = table.kernel_answer_said(
             std::net::SocketAddrV4::new(resolver, 53),
             node,
             40000,
@@ -24994,7 +24994,7 @@ mod tests {
         };
         let answer = |port: u16, site: Ipv4Addr| {
             let datagram = dns_pins::tests::dns_response("b.example.com", &[site]);
-            let _answered = table.kernel_answer(
+            let _answered = table.kernel_answer_said(
                 std::net::SocketAddrV4::new(resolver, 53),
                 node,
                 port,
@@ -25048,7 +25048,7 @@ mod tests {
         let name = crate::net::baseline::DAEMON_REGISTRY_ENDPOINT;
         let answer = |dst: [u8; 4], port: u16, addrs: &[Ipv4Addr]| {
             let datagram = dns_pins::tests::dns_response(name, addrs);
-            let _answered = table.kernel_answer(
+            let _answered = table.kernel_answer_said(
                 std::net::SocketAddrV4::new(resolver, 53),
                 dst,
                 port,

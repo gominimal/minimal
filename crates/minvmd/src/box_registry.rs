@@ -10014,23 +10014,6 @@ impl BoxTable {
         }
     }
 
-    /// Offers a DNS answer delivered toward `dst` to the kernel's DNS
-    /// tables. Decides nothing, and records nothing past a poisoned lock
-    /// ([`recordable`]).
-    #[cfg(test)]
-    pub(crate) fn kernel_answer(
-        &self,
-        from: std::net::SocketAddrV4,
-        dst: [u8; 4],
-        port: u16,
-        datagram: &[u8],
-        now: netcore::time::Instant,
-    ) -> Vec<netcore::answer::Answer> {
-        recordable(self.kernel.read())
-            .map(|kernel| kernel.record_answer(from, dst, port, datagram, now))
-            .unwrap_or_default()
-    }
-
     /// Offers a DNS answer delivered toward `dst` to the kernel's DNS tables,
     /// with what the lines about it read
     /// ([`crate::net::kernel_config::Answered`]): the gate says the DNS lines
