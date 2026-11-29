@@ -825,6 +825,23 @@ pub(crate) fn kani_unchanged(before: &[Entry], now: &[Entry]) {
     }
 }
 
+/// `now` is `before` without its entry for `(row, key)`, every other entry in
+/// its place: one arbitrary position is compared.
+#[cfg(kani)]
+pub(crate) fn kani_removed_in_place(before: &[Entry], now: &[Entry], row: u32, key: u64) {
+    let mut i = 0;
+    while i < before.len() && !(before[i].row == row && before[i].key == key) {
+        i += 1;
+    }
+    assert!(i < before.len());
+    assert!(now.len() + 1 == before.len());
+    let j: usize = kani::any();
+    if j < now.len() {
+        let j0 = if j < i { j } else { j + 1 };
+        assert!(now[j] == before[j0]);
+    }
+}
+
 /// The row holds nothing that has expired.
 #[cfg(kani)]
 pub(crate) fn kani_row_is_live(s: &[Entry], row: u32, now_ms: u64) {

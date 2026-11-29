@@ -3871,7 +3871,8 @@ mod proofs {
 
     use super::*;
     use crate::table::{
-        Entry, kani_another_is_kept, kani_lookup, kani_nothing_else_is_new, kani_unchanged,
+        Entry, kani_another_is_kept, kani_lookup, kani_nothing_else_is_new, kani_removed_in_place,
+        kani_unchanged,
     };
 
     const MAX: usize = 3;
@@ -4057,22 +4058,6 @@ mod proofs {
         }
     }
 
-    /// `now` is `before` without its entry for `(row, key)`, every other
-    /// entry in its place: one arbitrary position is compared.
-    fn removed_in_place(before: &[Entry], now: &[Entry], row: u32, key: u64) {
-        let mut i = 0;
-        while i < before.len() && !(before[i].row == row && before[i].key == key) {
-            i += 1;
-        }
-        assert!(i < before.len());
-        assert!(now.len() + 1 == before.len());
-        let j: usize = kani::any();
-        if j < now.len() {
-            let j0 = if j < i { j } else { j + 1 };
-            assert!(now[j] == before[j0]);
-        }
-    }
-
     /// One `reply` from a table. G6 (a), (b), (c), (f). Returns whether it
     /// was admitted, the protocol, whether the flags close, the value of the
     /// record held for the conversation, whether the frame names the box,
@@ -4106,7 +4091,7 @@ mod proofs {
         kani_another_is_kept(before, after, c.client, k);
         if !admitted && touches {
             // Held and not live: expired, and removed in place.
-            removed_in_place(before, after, c.client, k);
+            kani_removed_in_place(before, after, c.client, k);
             assert!(f.may_hold_closed == mark);
         } else if !admitted {
             kani_unchanged(before, after);
@@ -4378,7 +4363,7 @@ mod proofs {
                 Inbound::Untracked => {
                     if flow_proto && held.is_some() {
                         // Held and not live: expired, and removed in place.
-                        removed_in_place(before, after, c.client, k);
+                        kani_removed_in_place(before, after, c.client, k);
                     } else {
                         kani_unchanged(before, after);
                     }

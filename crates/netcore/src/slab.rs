@@ -3481,7 +3481,8 @@ mod proofs {
 
     use super::*;
     use crate::table::{
-        kani_another_is_kept, kani_count_row, kani_lookup, kani_nothing_else_is_new, kani_unchanged,
+        kani_another_is_kept, kani_count_row, kani_lookup, kani_nothing_else_is_new,
+        kani_removed_in_place, kani_unchanged,
     };
 
     /// One harness of `$check` for each shape of a table of up to `MAX`
@@ -3714,6 +3715,30 @@ mod proofs {
         }
         let first_live = before.len() > 0 && before[0].deadline_ms > now;
         (gone, expired, before.len(), budget > 0, first_live)
+    }
+
+    /// One `drop_expired` from a table, with any row, key and instant: the
+    /// entry for the row and key goes exactly when it has expired, from its
+    /// place, and nothing else changes. Returns whether an entry went,
+    /// whether the row and key were held, and the number of entries before.
+    fn drop_expired_from(mut t: Slab) -> (bool, bool, usize) {
+        let (before, len) = t.kani_snapshot::<MAX>();
+        let before = &before[..len];
+        let limits = t.kani_limits();
+        let (row, key, now): (u32, u64, u64) = (kani::any(), kani::any(), kani::any());
+        let was = kani_lookup(before, row, key);
+        let r = t.drop_expired(row, key, Instant { ms: now });
+        assert!(t.kani_holds());
+        assert!(t.kani_limits() == limits);
+        let (after, len) = t.kani_snapshot::<MAX>();
+        let after = &after[..len];
+        assert!(r == matches!(was, Some(e) if e.deadline_ms <= now));
+        if r {
+            kani_removed_in_place(before, after, row, key);
+        } else {
+            kani_unchanged(before, after);
+        }
+        (r, was.is_some(), before.len())
     }
 
     /// One `release_expired` or one `remove_ends` from a table. Returns
@@ -4146,6 +4171,22 @@ mod proofs {
             kani::cover!(gone == MAX);
             kani::cover!(gone == 1 && expired == MAX);
             kani::cover!(gone == 1 && n == MAX && first_live);
+        }
+    }
+
+    #[cfg(feature = "kani-full")]
+    mod drop_expired_step {
+        use super::*;
+
+        every_shape!(drop_expired_from);
+
+        #[kani::proof]
+        #[kani::unwind(8)]
+        fn reached() {
+            let (r, held, n) = drop_expired_from(Slab::kani_shaped(MAX, 2 * MAX, MAX));
+            kani::cover!(r && n == MAX);
+            kani::cover!(!r && held);
+            kani::cover!(!r && !held && n == MAX);
         }
     }
 
