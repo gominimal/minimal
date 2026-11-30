@@ -116,6 +116,8 @@ pub enum Error {
         key: String,
         table: Option<String>,
         file: String,
+        /// Whether `file` is the project's `minimal.toml`.
+        in_project_file: bool,
     },
     /// An `env_vars` table sets a variable whose name is not POSIX-shaped
     /// (BOX-207). Carries the name, the table (`None` for the top level of
@@ -124,6 +126,8 @@ pub enum Error {
         name: String,
         table: Option<String>,
         file: String,
+        /// Whether `file` is the project's `minimal.toml`.
+        in_project_file: bool,
     },
     /// A `[[file_exports]]` path is absolute, has a `..` component, or
     /// names the project root itself (BOX-189). Carries the path and the
@@ -252,10 +256,13 @@ impl Error {
             Error::LoadoutSetsLoadoutMode { .. }
             | Error::NamedLoadoutOnSealedBox { .. }
             | Error::LoadoutVarConflict { .. } => false,
-            Error::RetiredVarKey { file, .. } | Error::InvalidVarName { file, .. } => {
-                file == crate::MFILE_NAME
+            Error::RetiredVarKey {
+                in_project_file, ..
             }
-            Error::InvalidSpecKey {
+            | Error::InvalidVarName {
+                in_project_file, ..
+            }
+            | Error::InvalidSpecKey {
                 in_project_file, ..
             } => *in_project_file,
             _ => true,
@@ -506,7 +513,9 @@ impl fmt::Display for Error {
                 // The first layer starts a sentence. `second` is mid-sentence.
                 sentence_start(first)
             ),
-            Error::RetiredVarKey { key, table, file } => match table {
+            Error::RetiredVarKey {
+                key, table, file, ..
+            } => match table {
                 Some(table) => write!(
                     f,
                     "{table} in {file} sets `{key}`. This key is no longer read. \
@@ -518,7 +527,9 @@ impl fmt::Display for Error {
                      read. Move its variables to an `[env_vars]` table in that file."
                 ),
             },
-            Error::InvalidVarName { name, table, file } => {
+            Error::InvalidVarName {
+                name, table, file, ..
+            } => {
                 match table {
                     Some(table) => write!(f, "{table} in {file} sets ")?,
                     None => write!(f, "{file} sets ")?,

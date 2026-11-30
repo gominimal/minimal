@@ -1278,6 +1278,7 @@ fn check_layer_vars(
             key: (*key).to_owned(),
             table,
             file,
+            in_project_file: in_project_file(Some(origin)),
         });
     }
     if let Some((name, _)) = layer_vars(layer).find(|(name, _)| !is_posix_var_name(name)) {
@@ -1294,6 +1295,7 @@ fn check_layer_vars(
             name: name.to_owned(),
             table,
             file,
+            in_project_file: in_project_file(Some(origin)),
         });
     }
     Ok(())
@@ -1755,11 +1757,21 @@ fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
                 None => match crate::spec::check_section(key, value) {
                     Ok(()) => continue,
                     Err(bad) => {
+                        // The `network` table merges by its own keys, so a
+                        // bad subkey is named by the layer that set that
+                        // subkey, not by the last layer of the table.
+                        let at = bad
+                            .key
+                            .strip_prefix("network.")
+                            .filter(|_| key.as_str() == "network")
+                            .and_then(|rest| rest.split('.').next())
+                            .and_then(|sub| expansion.report.network.get(sub))
+                            .or_else(|| origin.and_then(ValueOrigin::first));
                         return Err(Error::InvalidSpecKey {
                             key: bad.key,
-                            layer: layer_words(entry, origin.and_then(ValueOrigin::first)),
+                            layer: layer_words(entry, at),
                             problem: bad.problem,
-                            in_project_file: in_project_file(origin.and_then(ValueOrigin::first)),
+                            in_project_file: in_project_file(at),
                         });
                     }
                 },
@@ -1836,7 +1848,6 @@ fn bad_value_origin<'a>(
     origin.and_then(ValueOrigin::first)
 }
 
-/// A layer as the error message names it.
 /// Whether the layer that [`layer_words`] names for `origin` is a table of
 /// the project's `minimal.toml`. A selected loadout, a command-line flag
 /// and a built-in box type are not, so a refusal of their keys does not
@@ -1854,6 +1865,7 @@ fn in_project_file(origin: Option<&Origin>) -> bool {
     }
 }
 
+/// A layer as the error message names it.
 fn layer_words(entry: &BoxEntry, origin: Option<&Origin>) -> String {
     let Some(origin) = origin else {
         return format!(
@@ -2369,6 +2381,25 @@ mod tests {
         pty_enabled = true
         network = { mode = "own_ip", egress = { allow_dns_hosts = ["b.example", "a.example"] } }
     "#;
+
+    // #3894 review: the `network` table merges by its keys, so a bad
+    // subkey that `minimal.toml` sets is named by its own layer, with the
+    // project-file lead, even when a command-line flag sets another subkey.
+    #[test]
+    fn bad_network_subkey_is_named_by_the_layer_that_set_it() {
+        let file = "[sessions.dev]\nnetwork = { bogus = 1 }\n";
+        let layers = Layers {
+            overrides: table("network = { mode = \"none\" }"),
+            ..Layers::default()
+        };
+        let err = expand_in(file, "dev", layers).expect_err("a bad network key");
+        assert!(
+            matches!(&err, Error::InvalidSpecKey { key, layer, .. }
+                if key == "network.bogus" && layer.contains("minimal.toml")),
+            "{err:?}"
+        );
+        assert!(err.is_in_project_file(), "{err:?}");
+    }
 
     fn example_layers() -> Layers {
         Layers {

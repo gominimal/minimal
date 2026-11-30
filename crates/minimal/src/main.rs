@@ -2048,11 +2048,13 @@ mod tests {
             key: key.to_owned(),
             table: table.map(str::to_owned),
             file: file.to_owned(),
+            in_project_file: false,
         };
         let var_name = |table: Option<&str>, file: &str| mfile::Error::InvalidVarName {
             name: "my.var".to_owned(),
             table: table.map(str::to_owned),
             file: file.to_owned(),
+            in_project_file: false,
         };
         type Make = Box<dyn Fn() -> mfile::Error>;
         let cases: Vec<(&str, Make)> = vec![
@@ -2129,6 +2131,37 @@ mod tests {
                 assert!(!printed.contains("does not load"), "{what}: {printed}");
             }
         }
+    }
+
+    /// A retired variable key refuses with the project-file lead when
+    /// `minimal.toml` sets it, and without it when a loadout file does.
+    #[test]
+    fn retired_var_key_says_the_project_file_does_not_load_only_for_minimal_toml() {
+        let printed = |file: &str, in_project_file| {
+            let error = mfile::Error::RetiredVarKey {
+                key: "vars".to_owned(),
+                table: None,
+                file: file.to_owned(),
+                in_project_file,
+            };
+            let e = anyhow::Error::new(minimal::ProjectFileInvalid { error });
+            let mut stderr = Vec::new();
+            answer_failure(&e, false, false, None, &mut stderr);
+            String::from_utf8(stderr).unwrap()
+        };
+        let project = printed("minimal.toml", true);
+        assert!(
+            project.contains("Cannot start the box: the project's minimal.toml does not load: "),
+            "{project}"
+        );
+        let loadout = printed("the loadout file /tmp/l.toml", false);
+        assert!(
+            loadout.contains(
+                "Cannot start the box: the loadout file /tmp/l.toml sets `vars` at its top level."
+            ),
+            "{loadout}"
+        );
+        assert!(!loadout.contains("does not load"), "{loadout}");
     }
 
     /// `min box spec` of a project whose `minimal.toml` does not load says
