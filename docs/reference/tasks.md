@@ -58,9 +58,11 @@ bash = "echo \"hello\" > hello.txt"
 ```
 
 A third action, `echo`, prints a fixed string, such as a pointer or a
-reminder. `min task run` and `min run` inside a session print it without a
-sandbox or packages. `mip run` runs it as `/bin/echo` in a sandbox. An `echo`
-task that a stack provides runs in a sandbox in every case.
+reminder. `min task run`, `min run` inside a session and `mip run` run it as
+`/bin/echo`. The command runs in a sandbox with the task's packages, as any
+other task does. Only `min run` inside a `mip run` sandbox prints the string
+without a sandbox or packages. It does this only for a task that
+`minimal.toml` declares, not for a task that a stack provides.
 
 ```toml
 [tasks.docs]
@@ -230,14 +232,16 @@ declare the variable with the value `{ inherit = true }`:
 env_vars.TOKEN = { inherit = true }
 ```
 
-The parent process is the shell you run `min task run` in: the value is read
-on the client, at the moment you invoke the task, and carried to the session —
-the same way `[defaults.session.env_vars]` resolves at activation. So exporting the variable
-in your shell is enough, and the daemon's own environment is never consulted.
+The parent process is the shell that you run `min task run` in. `min task
+run` reads the value on your machine when you invoke the task. It carries the
+value to the task's box. `[defaults.session.env_vars]` resolves at activation
+in the same way. So you only have to export the variable in your shell. The
+daemon's own environment never gives a value.
 
-A variable declared `inherit` but not set in that shell is an error, reported
-before the task's session is created — unless your policy ignores the name, in
-which case it is dropped rather than looked up ([below](#policy)):
+A variable declared `inherit` but not set in that shell is an error.
+`min task run` reports it before it creates the task's box. If your policy
+ignores the name, the run drops the variable and does not look it up
+([below](#policy)):
 
 ```console
 $ min task run deploy
@@ -276,11 +280,10 @@ inherited or literal — is checked against the `[vars]` section of your
 order: `deny`, then `ignore`, then `allow`. A name must match `allow` so that
 a project that you did not read cannot name a variable and get its value.
 
-An `echo` task is the one exception, and it is not a hole: its output comes
-straight from the declaration without an environment being built, so its
-`env_vars` are read by nobody. Nothing is looked up, so there is nothing to
-gate — an `echo` task never prompts, and never fails over a variable it has
-no use for.
+An `echo` task skips this gate on your machine. `min task run` reads none
+of its `env_vars` from your shell, so it never prompts for one. The task
+still runs as `/bin/echo` in its box. There, an `inherit` variable that the
+box does not set refuses the run.
 
 ```toml
 # user_policy.toml
@@ -483,5 +486,6 @@ On a VM-backed host, which includes every macOS host, `min task run` refuses
 task addresses that the VM host keeps for the session's box.
 
 `none` gives the task no network. Every connection to a destination outside
-the task fails. When a task needs the network, give its session a mode that
-has one.
+the task fails. When a task needs the network, set a mode that has one in
+the task's `network.mode`, or pass one to `min task run --network`. A task
+that `min run` starts inside a session takes the session's mode.
