@@ -1966,7 +1966,7 @@ mod tests {
         assert_eq!(argv[7], "-Dpassword=<redacted:len=3>");
         assert_eq!(argv[8], "db.password=<redacted:len=3>");
         assert_eq!(argv[9], "--env=API_TOKEN=<redacted:len=3>");
-        assert_eq!(argv[10], "--password=<redacted:len=21>");
+        assert_eq!(argv[10], "--password=<redacted:len=8>");
     }
 
     /// A URL is not an assignment, whatever word stands before an `=`: its

@@ -271,8 +271,8 @@ pub fn scrub_secrets(input: &str) -> Cow<'_, str> {
         // Copy the safe prefix up to the match.
         output.push_str(&rest[..pos.start]);
         // Emit the redacted placeholder.
-        let original_len = pos.end - pos.start;
-        output.push_str(&format!("<redacted:len={original_len}>"));
+        let len = original_len(matched);
+        output.push_str(&format!("<redacted:len={len}>"));
         rest = &rest[pos.end..];
     }
 
@@ -728,7 +728,7 @@ impl ArgvScrubber {
 /// scrubbing twice equals scrubbing once.
 fn scrub_argv_element(after_sensitive_flag: bool, arg: &str) -> Cow<'_, str> {
     if after_sensitive_flag && !is_long_flag(arg) && !is_redaction_placeholder(arg) {
-        return Cow::Owned(format!("<redacted:len={}>", arg.len()));
+        return Cow::Owned(format!("<redacted:len={}>", original_len(arg)));
     }
     match scrub_sensitive_assignment(arg).or_else(|| scrub_sensitive_header(arg)) {
         Some(clean) => Cow::Owned(clean),
@@ -790,7 +790,7 @@ fn scrub_sensitive_assignment(arg: &str) -> Option<String> {
         // is masked. No shorter name ending at an `=` is sensitive, so this
         // finds no key-value pair in it and the value mask stays the only one.
         let name = scrub_secrets(name);
-        return Some(format!("{name}=<redacted:len={}>", value.len()));
+        return Some(format!("{name}=<redacted:len={}>", original_len(value)));
     }
     None
 }
@@ -829,7 +829,40 @@ fn scrub_header(header: &str) -> Option<String> {
         return None;
     }
     let name = scrub_secrets(name);
-    Some(format!("{name}:{gap}<redacted:len={}>", value.len()))
+    Some(format!(
+        "{name}:{gap}<redacted:len={}>",
+        original_len(value)
+    ))
+}
+
+/// The length a mask over `text` records: its byte length, with each
+/// redaction placeholder inside it counted as the length that placeholder
+/// records. A value masked in two steps, part of it first and then the whole
+/// (a log line scrubbed as a line and then element by element), records the
+/// length it had.
+fn original_len(text: &str) -> usize {
+    const OPEN: &str = "<redacted:len=";
+    let mut len = 0;
+    let mut rest = text;
+    while let Some(at) = rest.find(OPEN) {
+        len += at;
+        let after = &rest[at + OPEN.len()..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        match (
+            after[digits..].starts_with('>'),
+            after[..digits].parse::<usize>(),
+        ) {
+            (true, Ok(recorded)) => {
+                len += recorded;
+                rest = &after[digits + 1..];
+            }
+            _ => {
+                len += OPEN.len();
+                rest = after;
+            }
+        }
+    }
+    len + rest.len()
 }
 
 /// The OTLP exporter header variables, plain and `MINIMAL_`-prefixed, base
@@ -1913,11 +1946,26 @@ mod tests {
             ("--db-password=\"a b\"", "--db-password=<redacted:len=5>"),
             (
                 "--password=<redacted:len=3> b",
-                "--password=<redacted:len=18>",
+                "--password=<redacted:len=5>",
             ),
         ] {
             assert_eq!(scrub_argv_element(false, arg), masked, "{arg}");
         }
+    }
+
+    /// An element the line rule masked in part and the element rule then
+    /// masks whole records the length the value had, as one step records it.
+    /// Text that only looks like a placeholder counts as its own bytes.
+    #[test]
+    fn a_value_masked_in_two_steps_records_its_own_length() {
+        for arg in ["-password=two words", "X-Api-Key: a b c", "--token=x y"] {
+            let one_step = scrub_argv_element(false, arg);
+            let line = scrub_secrets(arg);
+            assert_eq!(scrub_argv_element(false, &line), one_step, "{arg}");
+        }
+        assert_eq!(original_len("a<redacted:len=10>b"), 12);
+        assert_eq!(original_len("<redacted:len=>"), 15);
+        assert_eq!(original_len("<redacted:len=x>"), 16);
     }
 
     /// The name a masked assignment keeps is scrubbed as any other text: a

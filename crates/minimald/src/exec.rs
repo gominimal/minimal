@@ -786,45 +786,54 @@ fn exec_span(
 /// The command of an exec request as the daemon log records it, with its
 /// secrets masked.
 ///
-/// The three forms that carry an argv are scrubbed element by element with
-/// [`scrub_argv`]: the words of `min://argv [...]`, the `argv` of
-/// `min://exec {...}`, and the task's args of `min://task/run`. A value is
-/// masked whole however many words it holds, and the value after a
-/// sensitive flag is masked as its own element. The request is logged in
-/// the encoding the client sends, so a log reader sees the same shape with
-/// the masked elements in place, and a request with nothing to mask is
-/// logged as it came. Any other command, and a request whose payload does
-/// not parse, is scrubbed as one line with [`scrub_secrets`].
+/// The whole line is scrubbed first with [`scrub_secrets`], so nothing that
+/// rule masks reaches the log: the task name and the cwd of a task run, a
+/// bare `min://task/run <payload>`, a shell command and a payload that does
+/// not parse among them. The three forms that carry an argv are then
+/// scrubbed again element by element with [`scrub_argv`]: the words of
+/// `min://argv [...]`, the `argv` of `min://exec {...}`, and the task's args
+/// of `min://task/run`. A value is masked whole however many words it holds,
+/// and the value after a sensitive flag is masked as its own element. The
+/// request is logged in the encoding the client sends, and the encoded line
+/// goes through [`scrub_secrets`] once more, so every branch ends in the line
+/// rule. A request with nothing to mask is logged as it came.
+///
+/// A placeholder the line rule left inside an element counts as the length
+/// it records when the element rule masks that element whole, so the
+/// recorded length is the original value's.
 fn logged_command(command: &str) -> Cow<'_, str> {
+    let line = scrub_secrets(command);
+    match scrubbed_request(&line) {
+        Some(encoded) => Cow::Owned(scrub_secrets(&encoded).into_owned()),
+        None => line,
+    }
+}
+
+/// `line`, an exec request already scrubbed as a line, re-encoded with its
+/// argv scrubbed by [`scrub_argv`]; `None` when it is no form that carries an
+/// argv, does not parse, or the argv scrub masks nothing more.
+fn scrubbed_request(line: &str) -> Option<String> {
     use minimald_rpc::exec::{ExecRequest, ExecSpec};
-    match ExecRequest::parse(command) {
-        Ok(ExecRequest::Argv(words)) => match scrubbed_argv(&words) {
-            Some(words) => Cow::Owned(ExecRequest::Argv(words).encode()),
-            None => Cow::Borrowed(command),
-        },
-        Ok(ExecRequest::Exec(spec)) => match scrubbed_argv(&spec.argv) {
-            Some(argv) => Cow::Owned(ExecRequest::Exec(ExecSpec { argv, ..spec }).encode()),
-            None => Cow::Borrowed(command),
-        },
-        Ok(ExecRequest::TaskRun {
+    let request = match ExecRequest::parse(line).ok()? {
+        ExecRequest::Argv(words) => ExecRequest::Argv(scrubbed_argv(&words)?),
+        ExecRequest::Exec(spec) => ExecRequest::Exec(ExecSpec {
+            argv: scrubbed_argv(&spec.argv)?,
+            ..spec
+        }),
+        ExecRequest::TaskRun {
             task,
             owns_box,
             args,
             cwd,
-        }) => match scrubbed_argv(&args) {
-            Some(args) => Cow::Owned(
-                ExecRequest::TaskRun {
-                    task,
-                    owns_box,
-                    args,
-                    cwd,
-                }
-                .encode(),
-            ),
-            None => Cow::Borrowed(command),
+        } => ExecRequest::TaskRun {
+            task,
+            owns_box,
+            args: scrubbed_argv(&args)?,
+            cwd,
         },
-        _ => scrub_secrets(command),
-    }
+        _ => return None,
+    };
+    Some(request.encode())
 }
 
 /// `argv` scrubbed by [`scrub_argv`], or `None` when it masks nothing.
@@ -989,7 +998,8 @@ mod box_traceparent_tests {
 #[cfg(test)]
 mod logged_command_tests {
     use super::logged_command;
-    use minimald_rpc::exec::ExecRequest;
+    use diagnostics::redact::scrub_secrets;
+    use minimald_rpc::exec::{ExecMode, ExecRequest, ExecSpec};
 
     /// The `min://argv` encoding of `words`, as a client sends it.
     fn argv(words: &[&str]) -> String {
@@ -1070,6 +1080,129 @@ mod logged_command_tests {
             logged_command("min://argv not-json --token abc123"),
             "min://argv not-json --token <redacted:len=6>"
         );
+    }
+
+    /// The bare task-run form carries its whole payload as the task name,
+    /// with no args: the line rule masks the value after a sensitive flag
+    /// in it.
+    #[test]
+    fn a_secret_in_a_bare_task_run_is_masked() {
+        assert_eq!(
+            logged_command("min://task/run deploy --token abc123"),
+            "min://task/run deploy --token <redacted:len=6>"
+        );
+    }
+
+    /// A framed task run loses a secret in its task name and in its cwd,
+    /// whether or not its args hold one.
+    #[test]
+    fn a_secret_in_a_task_name_or_a_cwd_is_masked() {
+        let task_run = |task: &str, args: &[&str], cwd: &str| {
+            ExecRequest::TaskRun {
+                task: task.to_owned(),
+                owns_box: false,
+                args: args.iter().map(|a| (*a).to_owned()).collect(),
+                cwd: cwd.to_owned(),
+            }
+            .encode()
+        };
+        assert_eq!(
+            logged_command(&task_run("deploy --token abc123", &["x"], "")),
+            r#"min://task/run ["deploy --token <redacted:len=6>",["x"]]"#
+        );
+        assert_eq!(
+            logged_command(&task_run("deploy --token abc123", &["-token", "v"], "")),
+            r#"min://task/run ["deploy --token <redacted:len=6>",["-token","<redacted:len=1>"]]"#
+        );
+        assert_eq!(
+            logged_command(&task_run("deploy", &[], "sub/password=abc123")),
+            r#"min://task/run ["deploy",[],"sub/password=<redacted:len=6>"]"#
+        );
+    }
+
+    /// A value the line rule masks across two elements (a quoted value a
+    /// client split at its space) stays masked, and the element rule then
+    /// masks what is left of it, recording the value's own length.
+    #[test]
+    fn a_value_the_line_rule_masks_across_elements_stays_masked() {
+        let logged = logged_command(&argv(&["tool", "PASSWORD=\"two", "words\""]));
+        assert!(!logged.contains("two"), "{logged}");
+        assert!(!logged.contains("words"), "{logged}");
+        assert_eq!(
+            logged,
+            r#"min://argv ["tool","PASSWORD=<redacted:len=13>"]"#
+        );
+    }
+
+    /// The made-up secret the property below plants in commands.
+    const MARKER: &str = "fakeSecret0";
+
+    /// Argv elements in the shapes a secret takes, `{m}` standing for
+    /// [`MARKER`].
+    const ELEMENTS: &[&str] = &[
+        "tool",
+        "--token",
+        "-token",
+        "{m}",
+        "a {m}",
+        "--password={m}",
+        "-password=two {m}",
+        "PASSWORD={m} run",
+        "PASSWORD=\"two",
+        "{m}\"",
+        "X-Api-Key: {m}",
+        "--header=Cookie: a=b; {m}",
+        "curl -H 'X-Api-Key: a {m}' https://example.test/",
+        "curl -d 'password=a {m}' https://example.test/",
+        "https://u:{m}@example.test/",
+        "--jobs=4",
+        "a b",
+    ];
+
+    /// Task names and cwds for the property below, `{m}` standing for
+    /// [`MARKER`].
+    const TASKS: &[&str] = &["deploy", "deploy --token {m}", "API_TOKEN={m}"];
+    const CWDS: &[&str] = &["", "sub", "sub/password={m}"];
+
+    proptest::proptest! {
+        /// Whatever form a command takes and whatever its elements hold, a
+        /// secret the line rule masks in the command is masked in the line
+        /// the daemon logs: the element rule adds to the line rule and never
+        /// stands in for it.
+        #[test]
+        fn the_log_never_keeps_what_the_line_rule_masks(
+            picks in proptest::collection::vec(proptest::sample::select(ELEMENTS), 1..6),
+            form in 0..6usize,
+            task in proptest::sample::select(TASKS),
+            cwd in proptest::sample::select(CWDS),
+        ) {
+            let plant = |s: &str| s.replace("{m}", MARKER);
+            let words: Vec<String> = picks.iter().map(|w| w.replace("{m}", MARKER)).collect();
+            let command = match form {
+                0 => ExecRequest::Argv(words).encode(),
+                1 => ExecRequest::Exec(ExecSpec {
+                    argv: words,
+                    mode: ExecMode::Detached,
+                    timeout_secs: None,
+                })
+                .encode(),
+                2 => ExecRequest::TaskRun {
+                    task: plant(task),
+                    owns_box: false,
+                    args: words,
+                    cwd: plant(cwd),
+                }
+                .encode(),
+                3 => format!("min://task/run {} {}", plant(task), words.join(" ")),
+                4 => format!("min://shell {}", words.join(" ")),
+                _ => words.join(" "),
+            };
+            let logged = logged_command(&command);
+            proptest::prop_assert!(
+                scrub_secrets(&command).contains(MARKER) || !logged.contains(MARKER),
+                "{command} logged as {logged}"
+            );
+        }
     }
 
     /// A header under a credential name inside a shell command loses its
