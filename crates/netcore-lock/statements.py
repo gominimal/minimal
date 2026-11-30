@@ -92,21 +92,13 @@ if not os.path.isfile(VERUS_SCRIPT) and os.path.isfile(os.path.join(os.path.dirn
     VERUS_SCRIPT = os.path.join(os.path.dirname(HERE), "ci-verus", "verus.sh")
 COUNT_LINE = re.compile(r"expect netcore [0-9]+")
 OTHER_COUNT = re.compile(r"expect (?!netcore )[a-z][a-z0-9_-]* [0-9]+")
-# The unit checks a row of the theorem index in `src/lib.rs` cites, by file, name and row. Each is locked
-# whole; the rest of its test module is free. SP1's row says "and by example in the gate's unit checks":
-# the first carries the comment "SP1 by example", the second checks SP1's last clause (a configuration
-# without one declaration for each registered row routes nothing).
-CITED_TESTS = {
-    "src/gate.rs": [("plan_then_judge_decides_as_the_whole_gate_does", "SP1"),
-                    ("a_configuration_short_of_a_declaration_routes_nothing", "SP1")],
-}
+# The unit checks a row of the theorem index in `src/lib.rs` cites, by file, name and row: {file: [(name,
+# row)]}. Each is locked whole; the rest of its test module is free. No row cites one.
+CITED_TESTS = {}
 # The helpers of the test module the cited unit checks call, directly or through another helper, and the
 # constants they read; each locked whole. Read from the call graph; the gate checks that nothing locked uses
 # an item of the module that is not locked.
-CITED_HELPERS = {
-    "src/gate.rs": [(name, ["the SP1 checks"]) for name in
-                    ("NET", "NODE", "PUBLIC", "tables", "row", "gate", "gate_with", "gate_spelled", "tcp", "config")],
-}
+CITED_HELPERS = {}
 TEST_ATTRIBUTE = "#[test]"
 
 # Every file under the crate, and how the lock holds it. A file that matches no line is refused.
@@ -150,8 +142,8 @@ DEAD_CODE_SRC = '#[cfg_attr(not(test), expect(dead_code, reason = "used once the
 ROOT_SRC = [
     '#![expect(clippy::indexing_slicing, reason = "Verus proves every index in the verified functions in bounds: no panic path")]',
     '#![expect(clippy::manual_map, clippy::len_without_is_empty, clippy::collapsible_if, reason = "the kernel keeps the explicit matches, comparisons and arithmetic its proofs are written against")]',
-    '#![expect(clippy::too_many_arguments, reason = "the gate\'s constructor and its DNS entry points take each part and each list by name; a struct of arguments would be one more type to specify")]',
-    '#![expect(clippy::ptr_arg, reason = "`reset_rows` is specified over the vector the gate owns; a slice would need a second view in its contract")]',
+    '#![expect(clippy::too_many_arguments, reason = "`answer::answer` takes each part and each list by name; a struct of arguments would be one more type to specify")]',
+    '#![expect(clippy::ptr_arg, reason = "`dnsa::in_chain` is specified over the vector its caller owns; a slice would need a second view in its contract")]',
     "#![forbid(unsafe_code)]",
     "#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]",
     "#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]",

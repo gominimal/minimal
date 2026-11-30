@@ -5312,7 +5312,7 @@ what = "`egress` no longer reveals the table's invariant"
 fail_in = ["Pins::egress"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pins.rs", text = "    pub fn egress(&mut self, dst: u32, t: Option<Transport>, now: Instant) -> Egress {\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            reveal(pinv);\n        }\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            reveal(crate::pool::extended);\n        }\n        let x = match t {\n", replacement = "    pub fn egress(&mut self, dst: u32, t: Option<Transport>, now: Instant) -> Egress {\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            reveal(crate::pool::extended);\n        }\n        let x = match t {\n"}]
+edit = [{file = "pins.rs", text = "    pub fn egress(&mut self, dst: u32, t: Option<Transport>, now: Instant) -> Egress {\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            reveal(pinv);\n        }\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            reveal(crate::table::extended);\n        }\n        let x = match t {\n", replacement = "    pub fn egress(&mut self, dst: u32, t: Option<Transport>, now: Instant) -> Egress {\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            reveal(crate::table::extended);\n        }\n        let x = match t {\n"}]
 [[control]]
 id = "tighten:P2"
 module = "pins"
@@ -5761,7 +5761,7 @@ what = "statement only: an added entry need not be there"
 fail_in = ["lemma_gave_up", "lemma_room_from_closed", "open_new", "theorem_added_members"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "    &&& has(after, e)\n", replacement = ""}]
+edit = [{file = "table.rs", text = "    &&& has(after, e)\n", replacement = ""}]
 [[control]]
 id = "added:A2"
 module = "pool"
@@ -5769,7 +5769,7 @@ what = "statement only: adding may lose an entry"
 fail_in = ["lemma_gave_up", "lemma_reclaiming_given_up", "lemma_room_from_closed", "open_new", "theorem_added_members"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "    &&& forall|k: int| 0 <= k < before.len() ==> has(after, #[trigger] before[k])\n", replacement = ""}]
+edit = [{file = "table.rs", text = "    &&& forall|k: int| 0 <= k < before.len() ==> has(after, #[trigger] before[k])\n", replacement = ""}]
 [[control]]
 id = "added:A3"
 module = "pool"
@@ -5777,7 +5777,7 @@ what = "statement only: adding may add anything"
 fail_in = ["lemma_gave_up", "lemma_room_from_closed", "open_new", "theorem_added_keeps_keys", "theorem_added_members"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "    &&& only_adds(after, before, e)\n", replacement = ""}]
+edit = [{file = "table.rs", text = "    &&& only_adds(after, before, e)\n", replacement = ""}]
 [[control]]
 id = "added:A4"
 module = "pool"
@@ -5785,7 +5785,7 @@ what = "statement only: the length is not said"
 fail_in = ["lemma_gave_up", "lemma_reclaiming_given_up", "lemma_room_from_closed", "open_new", "theorem_added_members"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "    &&& after.len() == before.len() + 1\n", replacement = ""}]
+edit = [{file = "table.rs", text = "    &&& after.len() == before.len() + 1\n", replacement = ""}]
 [[control]]
 id = "added:A5"
 module = "pool"
@@ -5793,7 +5793,7 @@ what = "statement only: the counts are not said"
 fail_in = ["theorem_added_members"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "    &&& forall|r: u32| #[trigger] count(after, r) == count(before, r) + if r == e.row { 1nat } else { 0nat }\n", replacement = ""}]
+edit = [{file = "table.rs", text = "    &&& forall|r: u32| #[trigger] count(after, r) == count(before, r) + if r == e.row { 1nat } else { 0nat }\n", replacement = ""}]
 [[control]]
 id = "added:A6"
 module = "pool"
@@ -5801,7 +5801,7 @@ what = "statement only: the key may have been held"
 fail_in = ["theorem_added_members"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "    &&& !holds(before, e.row, e.key)\n", replacement = ""}]
+edit = [{file = "table.rs", text = "    &&& !holds(before, e.row, e.key)\n", replacement = ""}]
 [[control]]
 id = "added:A7"
 module = "pool"
@@ -5809,7 +5809,7 @@ what = "statement only: `push_new` does not promise `added`"
 fail_in = ["Pool::insert", "Pool::insert_reclaiming", "Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            added(view(*final(self)), view(*old(self)), entry),\n", replacement = ""}]
+edit = [{file = "table.rs", text = "            added(view(*final(self)), view(*old(self)), entry),\n", replacement = ""}]
 [[control]]
 id = "added:A8"
 module = "pool"
@@ -5818,7 +5818,7 @@ fail_in = ["Pool::push_new"]
 state = "live"
 reason = "its own function's error is real; the rlimit error in Pool::expire is cost, not place"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "        self.entries.push(entry);\n", replacement = "        self.entries.push(Entry { value: entry.value ^ 1, ..entry });\n"}]
+edit = [{file = "table.rs", text = "        self.entries.push(entry);\n", replacement = "        self.entries.push(Entry { value: entry.value ^ 1, ..entry });\n"}]
 [[control]]
 id = "added:A9"
 module = "pool"
@@ -5826,7 +5826,7 @@ what = "statement only: adding may break distinct keys"
 fail_in = ["theorem_added_keeps_keys"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "    &&& distinct_keys(before) ==> distinct_keys(after)\n", replacement = ""}]
+edit = [{file = "table.rs", text = "    &&& distinct_keys(before) ==> distinct_keys(after)\n", replacement = ""}]
 [[control]]
 id = "flow:12"
 module = "pool"
@@ -5835,7 +5835,7 @@ what = "The one place a held entry is rewritten writes the wrong position"
 fail_in = ["Pool::set_at"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "        self.entries[i] = entry;\n", replacement = "        self.entries[0] = entry;\n"}]
+edit = [{file = "table.rs", text = "        self.entries[i] = entry;\n", replacement = "        self.entries[0] = entry;\n"}]
 [[control]]
 id = "landingf/rc1"
 module = "pool"
@@ -5843,7 +5843,7 @@ what = "releasing expired entries no longer has to stay within the table's caps"
 fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "    within_caps(g, cap, quota) && subset_of(g, first) && keeps_live(g, first, now_ms) && keeps_other_rows(g, first, row)\n", replacement = "    subset_of(g, first) && keeps_live(g, first, now_ms) && keeps_other_rows(g, first, row)\n"}]
+edit = [{file = "table.rs", text = "    within_caps(g, cap, quota) && subset_of(g, first) && keeps_live(g, first, now_ms) && keeps_other_rows(g, first, row)\n", replacement = "    subset_of(g, first) && keeps_live(g, first, now_ms) && keeps_other_rows(g, first, row)\n"}]
 [[control]]
 id = "landingf/rc2"
 module = "pool"
@@ -5851,7 +5851,7 @@ what = "releasing expired entries no longer has to remove only"
 fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "    within_caps(g, cap, quota) && subset_of(g, first) && keeps_live(g, first, now_ms) && keeps_other_rows(g, first, row)\n", replacement = "    within_caps(g, cap, quota) && keeps_live(g, first, now_ms) && keeps_other_rows(g, first, row)\n"}]
+edit = [{file = "table.rs", text = "    within_caps(g, cap, quota) && subset_of(g, first) && keeps_live(g, first, now_ms) && keeps_other_rows(g, first, row)\n", replacement = "    within_caps(g, cap, quota) && keeps_live(g, first, now_ms) && keeps_other_rows(g, first, row)\n"}]
 [[control]]
 id = "landingf/rc3"
 module = "pool"
@@ -5859,7 +5859,7 @@ what = "releasing expired entries no longer has to keep the live ones"
 fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "    within_caps(g, cap, quota) && subset_of(g, first) && keeps_live(g, first, now_ms) && keeps_other_rows(g, first, row)\n", replacement = "    within_caps(g, cap, quota) && subset_of(g, first) && keeps_other_rows(g, first, row)\n"}]
+edit = [{file = "table.rs", text = "    within_caps(g, cap, quota) && subset_of(g, first) && keeps_live(g, first, now_ms) && keeps_other_rows(g, first, row)\n", replacement = "    within_caps(g, cap, quota) && subset_of(g, first) && keeps_other_rows(g, first, row)\n"}]
 [[control]]
 id = "landingf/rc4"
 module = "pool"
@@ -5867,7 +5867,7 @@ what = "releasing expired entries no longer has to keep other rows'"
 fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "    within_caps(g, cap, quota) && subset_of(g, first) && keeps_live(g, first, now_ms) && keeps_other_rows(g, first, row)\n", replacement = "    within_caps(g, cap, quota) && subset_of(g, first) && keeps_live(g, first, now_ms)\n"}]
+edit = [{file = "table.rs", text = "    within_caps(g, cap, quota) && subset_of(g, first) && keeps_live(g, first, now_ms) && keeps_other_rows(g, first, row)\n", replacement = "    within_caps(g, cap, quota) && subset_of(g, first) && keeps_live(g, first, now_ms)\n"}]
 [[control]]
 id = "landingf/rc5"
 module = "pool"
@@ -5875,7 +5875,7 @@ what = "the release no longer reveals what it carries, in its loop"
 fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                    reveal(release_carries);\n", replacement = ""}]
+edit = [{file = "table.rs", text = "                    reveal(release_carries);\n", replacement = ""}]
 [[control]]
 id = "landingf/rc6"
 module = "pool"
@@ -5883,13 +5883,13 @@ what = "the release no longer reveals what it carries, at its end"
 fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "        proof! {\n            reveal(release_carries);\n            assert(self.entries@ =~= g);\n", replacement = "        proof! {\n            assert(self.entries@ =~= g);\n"}]
+edit = [{file = "table.rs", text = "        proof! {\n            reveal(release_carries);\n            assert(self.entries@ =~= g);\n", replacement = "        proof! {\n            assert(self.entries@ =~= g);\n"}]
 [[control]]
 id = "onepass/o1"
 module = "pool"
 state = "retired"
 reason = "replaced by onepass:P1, onepass:P2, onepass:P3 and onepass:P6, which cut the same defect in Pool::expire"
-edit = [{file = "pool.rs", text = "                if w != i {\n                    self.entries[w] = e;\n                }\n", replacement = ""}]
+edit = [{file = "table.rs", text = "                if w != i {\n                    self.entries[w] = e;\n                }\n", replacement = ""}]
 [[control]]
 id = "onepass/o13r"
 module = "pool"
@@ -5897,37 +5897,37 @@ what = "the count returned is wrong, either function"
 fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                    lemma_remove_keeps_other_rows(g, first, w as int, row);\n                    g = next;\n                }\n                removed += 1;\n                i += 1;\n            } else {\n                if w != i {\n", replacement = "                    lemma_remove_keeps_other_rows(g, first, w as int, row);\n                    g = next;\n                }\n                i += 1;\n            } else {\n                if w != i {\n"}]
+edit = [{file = "table.rs", text = "                    lemma_remove_keeps_other_rows(g, first, w as int, row);\n                    g = next;\n                }\n                removed += 1;\n                i += 1;\n            } else {\n                if w != i {\n", replacement = "                    lemma_remove_keeps_other_rows(g, first, w as int, row);\n                    g = next;\n                }\n                i += 1;\n            } else {\n                if w != i {\n"}]
 [[control]]
 id = "onepass/o2"
 module = "pool"
 state = "retired"
 reason = "replaced by onepass:P1, onepass:P2, onepass:P3 and onepass:P6, which cut the same defect in Pool::expire"
-edit = [{file = "pool.rs", text = "        while self.entries.len() > w {\n            let _ = self.entries.pop();\n        }\n", replacement = "\n"}]
+edit = [{file = "table.rs", text = "        while self.entries.len() > w {\n            let _ = self.entries.pop();\n        }\n", replacement = "\n"}]
 [[control]]
 id = "onepass/o3"
 module = "pool"
 state = "retired"
 reason = "replaced by onepass:P1, onepass:P2, onepass:P3 and onepass:P6, which cut the same defect in Pool::expire"
-edit = [{file = "pool.rs", text = "        while self.entries.len() > w {\n", replacement = "        while self.entries.len() + 1 > w && self.entries.len() > 0 {\n"}]
+edit = [{file = "table.rs", text = "        while self.entries.len() > w {\n", replacement = "        while self.entries.len() + 1 > w && self.entries.len() > 0 {\n"}]
 [[control]]
 id = "onepass/o4"
 module = "pool"
 state = "not_cuttable"
 reason = "never run, and its text no longer occurs in pool.rs; nearest line now: pool.rs:1792 `if removed < budget && e.deadline_ms <= now.ms {`"
-edit = [{file = "pool.rs", text = "            if removed < budget && e.deadline_ms <= now_ms {\n", replacement = "            if removed < budget && (e.deadline_ms <= now_ms || removed == 0) {\n"}]
+edit = [{file = "table.rs", text = "            if removed < budget && e.deadline_ms <= now_ms {\n", replacement = "            if removed < budget && (e.deadline_ms <= now_ms || removed == 0) {\n"}]
 [[control]]
 id = "onepass/o5"
 module = "pool"
 state = "not_cuttable"
 reason = "never run, and its text no longer occurs in pool.rs; nearest line now: pool.rs:1792 `if removed < budget && e.deadline_ms <= now.ms {`"
-edit = [{file = "pool.rs", text = "            if removed < budget && e.deadline_ms <= now_ms {\n", replacement = "            if e.deadline_ms <= now_ms {\n"}]
+edit = [{file = "table.rs", text = "            if removed < budget && e.deadline_ms <= now_ms {\n", replacement = "            if e.deadline_ms <= now_ms {\n"}]
 [[control]]
 id = "onepass/o6"
 module = "pool"
 state = "retired"
 reason = "replaced by onepass:P1, onepass:P2, onepass:P3 and onepass:P6, which cut the same defect in Pool::expire"
-edit = [{file = "pool.rs", text = "                }\n                removed += 1;\n                i += 1;\n", replacement = "                }\n                i += 1;\n"}]
+edit = [{file = "table.rs", text = "                }\n                removed += 1;\n                i += 1;\n", replacement = "                }\n                i += 1;\n"}]
 [[control]]
 id = "onepass:P1"
 module = "pool"
@@ -5935,7 +5935,7 @@ what = "An entry that stays is not written down"
 fail_in = ["Pool::expire"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                    g = next;\n                }\n                removed += 1;\n                i += 1;\n            } else {\n                if w != i {\n                    self.entries[w] = e;\n                }\n                w += 1;\n                i += 1;\n            }\n        }\n        // Drop the places past the last entry kept.\n", replacement = "                    g = next;\n                }\n                removed += 1;\n                i += 1;\n            } else {\n                w += 1;\n                i += 1;\n            }\n        }\n        // Drop the places past the last entry kept.\n"}]
+edit = [{file = "table.rs", text = "                    g = next;\n                }\n                removed += 1;\n                i += 1;\n            } else {\n                if w != i {\n                    self.entries[w] = e;\n                }\n                w += 1;\n                i += 1;\n            }\n        }\n        // Drop the places past the last entry kept.\n", replacement = "                    g = next;\n                }\n                removed += 1;\n                i += 1;\n            } else {\n                w += 1;\n                i += 1;\n            }\n        }\n        // Drop the places past the last entry kept.\n"}]
 [[control]]
 id = "onepass:P10"
 module = "pool"
@@ -5943,7 +5943,7 @@ what = "`remove_ends`: a kept entry is not written down"
 fail_in = ["Pool::remove_ends"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                    lemma_remove_keeps_unmatched(g, first, w as int, hi, lo);\n                    g = next;\n                }\n                removed += 1;\n                i += 1;\n            } else {\n                if w != i {\n                    self.entries[w] = e;\n                }\n                w += 1;\n                i += 1;\n            }\n        }\n        #[cfg_attr(verus_keep_ghost, verus_spec(\n            invariant\n", replacement = "                    lemma_remove_keeps_unmatched(g, first, w as int, hi, lo);\n                    g = next;\n                }\n                removed += 1;\n                i += 1;\n            } else {\n                w += 1;\n                i += 1;\n            }\n        }\n        #[cfg_attr(verus_keep_ghost, verus_spec(\n            invariant\n"}]
+edit = [{file = "table.rs", text = "                    lemma_remove_keeps_unmatched(g, first, w as int, hi, lo);\n                    g = next;\n                }\n                removed += 1;\n                i += 1;\n            } else {\n                if w != i {\n                    self.entries[w] = e;\n                }\n                w += 1;\n                i += 1;\n            }\n        }\n        #[cfg_attr(verus_keep_ghost, verus_spec(\n            invariant\n", replacement = "                    lemma_remove_keeps_unmatched(g, first, w as int, hi, lo);\n                    g = next;\n                }\n                removed += 1;\n                i += 1;\n            } else {\n                w += 1;\n                i += 1;\n            }\n        }\n        #[cfg_attr(verus_keep_ghost, verus_spec(\n            invariant\n"}]
 [[control]]
 id = "onepass:P11"
 module = "pool"
@@ -5951,7 +5951,7 @@ what = "`remove_ends` matches on the high field alone"
 fail_in = ["Pool::remove_ends"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            if e.key / 4294967296 == hi && e.key % 65536 == lo {\n", replacement = "            if e.key / 4294967296 == hi {\n"}]
+edit = [{file = "table.rs", text = "            if e.key / 4294967296 == hi && e.key % 65536 == lo {\n", replacement = "            if e.key / 4294967296 == hi {\n"}]
 [[control]]
 id = "onepass:P12"
 module = "pool"
@@ -5959,7 +5959,7 @@ what = "`remove_ends` stops after one"
 fail_in = ["Pool::remove_ends"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            if e.key / 4294967296 == hi && e.key % 65536 == lo {\n", replacement = "            if removed == 0 && e.key / 4294967296 == hi && e.key % 65536 == lo {\n"}]
+edit = [{file = "table.rs", text = "            if e.key / 4294967296 == hi && e.key % 65536 == lo {\n", replacement = "            if removed == 0 && e.key / 4294967296 == hi && e.key % 65536 == lo {\n"}]
 [[control]]
 id = "onepass:P13"
 module = "pool"
@@ -5967,7 +5967,7 @@ what = "the count returned is wrong, either function"
 fail_in = ["Pool::remove_ends"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                    lemma_remove_keeps_unmatched(g, first, w as int, hi, lo);\n                    g = next;\n                }\n                removed += 1;\n                i += 1;\n            } else {\n                if w != i {\n", replacement = "                    lemma_remove_keeps_unmatched(g, first, w as int, hi, lo);\n                    g = next;\n                }\n                i += 1;\n            } else {\n                if w != i {\n"}]
+edit = [{file = "table.rs", text = "                    lemma_remove_keeps_unmatched(g, first, w as int, hi, lo);\n                    g = next;\n                }\n                removed += 1;\n                i += 1;\n            } else {\n                if w != i {\n", replacement = "                    lemma_remove_keeps_unmatched(g, first, w as int, hi, lo);\n                    g = next;\n                }\n                i += 1;\n            } else {\n                if w != i {\n"}]
 [[control]]
 id = "onepass:P14"
 module = "pool"
@@ -5975,7 +5975,7 @@ what = "releasing a row's expired entries releases its live ones too"
 fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            if e.row == row && e.deadline_ms <= now.ms {\n", replacement = "            if e.row == row {\n"}]
+edit = [{file = "table.rs", text = "            if e.row == row && e.deadline_ms <= now.ms {\n", replacement = "            if e.row == row {\n"}]
 [[control]]
 id = "onepass:P2"
 module = "pool"
@@ -5983,7 +5983,7 @@ what = "The tail is not dropped"
 fail_in = ["Pool::expire"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "        // Drop the places past the last entry kept.\n        #[cfg_attr(verus_keep_ghost, verus_spec(\n            invariant\n                self.cap == old(self).cap,\n                self.quota == old(self).quota,\n                g.len() == w,\n                w <= self.entries@.len(),\n                forall|j: int| 0 <= j < w ==> #[trigger] g[j] == self.entries@[j],\n            decreases self.entries@.len() - w,\n        ))]\n        while self.entries.len() > w {\n            let _ = self.entries.pop();\n        }\n        #[cfg(verus_keep_ghost)]\n", replacement = "        // Drop the places past the last entry kept.\n\n        #[cfg(verus_keep_ghost)]\n"}]
+edit = [{file = "table.rs", text = "        // Drop the places past the last entry kept.\n        #[cfg_attr(verus_keep_ghost, verus_spec(\n            invariant\n                self.cap == old(self).cap,\n                self.quota == old(self).quota,\n                g.len() == w,\n                w <= self.entries@.len(),\n                forall|j: int| 0 <= j < w ==> #[trigger] g[j] == self.entries@[j],\n            decreases self.entries@.len() - w,\n        ))]\n        while self.entries.len() > w {\n            let _ = self.entries.pop();\n        }\n        #[cfg(verus_keep_ghost)]\n", replacement = "        // Drop the places past the last entry kept.\n\n        #[cfg(verus_keep_ghost)]\n"}]
 [[control]]
 id = "onepass:P3"
 module = "pool"
@@ -5991,7 +5991,7 @@ what = "One place too many is dropped"
 fail_in = ["Pool::expire"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                g.len() == w,\n                w <= self.entries@.len(),\n                forall|j: int| 0 <= j < w ==> #[trigger] g[j] == self.entries@[j],\n            decreases self.entries@.len() - w,\n        ))]\n        while self.entries.len() > w {\n            let _ = self.entries.pop();\n        }\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            reveal(expire_carries);\n", replacement = "                g.len() == w,\n                w <= self.entries@.len(),\n                forall|j: int| 0 <= j < w ==> #[trigger] g[j] == self.entries@[j],\n            decreases self.entries@.len() - w,\n        ))]\n        while self.entries.len() + 1 > w && self.entries.len() > 0 {\n            let _ = self.entries.pop();\n        }\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            reveal(expire_carries);\n"}]
+edit = [{file = "table.rs", text = "                g.len() == w,\n                w <= self.entries@.len(),\n                forall|j: int| 0 <= j < w ==> #[trigger] g[j] == self.entries@[j],\n            decreases self.entries@.len() - w,\n        ))]\n        while self.entries.len() > w {\n            let _ = self.entries.pop();\n        }\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            reveal(expire_carries);\n", replacement = "                g.len() == w,\n                w <= self.entries@.len(),\n                forall|j: int| 0 <= j < w ==> #[trigger] g[j] == self.entries@[j],\n            decreases self.entries@.len() - w,\n        ))]\n        while self.entries.len() + 1 > w && self.entries.len() > 0 {\n            let _ = self.entries.pop();\n        }\n        #[cfg(verus_keep_ghost)]\n        proof! {\n            reveal(expire_carries);\n"}]
 [[control]]
 id = "onepass:P4"
 module = "pool"
@@ -5999,7 +5999,7 @@ what = "A live entry is skipped"
 fail_in = ["Pool::expire"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            if removed < budget && e.deadline_ms <= now.ms {\n", replacement = "            if removed < budget && (e.deadline_ms <= now.ms || removed == 0) {\n"}]
+edit = [{file = "table.rs", text = "            if removed < budget && e.deadline_ms <= now.ms {\n", replacement = "            if removed < budget && (e.deadline_ms <= now.ms || removed == 0) {\n"}]
 [[control]]
 id = "onepass:P5"
 module = "pool"
@@ -6007,7 +6007,7 @@ what = "The budget is ignored"
 fail_in = ["Pool::expire"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            if removed < budget && e.deadline_ms <= now.ms {\n", replacement = "            if e.deadline_ms <= now.ms {\n"}]
+edit = [{file = "table.rs", text = "            if removed < budget && e.deadline_ms <= now.ms {\n", replacement = "            if e.deadline_ms <= now.ms {\n"}]
 [[control]]
 id = "onepass:P6"
 module = "pool"
@@ -6015,7 +6015,7 @@ what = "The count returned is wrong"
 fail_in = ["Pool::expire"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                    lemma_subset_member(g, first, w as int);\n                    g = next;\n                }\n                removed += 1;\n                i += 1;\n            } else {\n                if w != i {\n", replacement = "                    lemma_subset_member(g, first, w as int);\n                    g = next;\n                }\n                i += 1;\n            } else {\n                if w != i {\n"}]
+edit = [{file = "table.rs", text = "                    lemma_subset_member(g, first, w as int);\n                    g = next;\n                }\n                removed += 1;\n                i += 1;\n            } else {\n                if w != i {\n", replacement = "                    lemma_subset_member(g, first, w as int);\n                    g = next;\n                }\n                i += 1;\n            } else {\n                if w != i {\n"}]
 [[control]]
 id = "onepass:P7"
 module = "pool"
@@ -6023,7 +6023,7 @@ what = "`release_expired`: a kept entry is not written down"
 fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                    lemma_remove_keeps_other_rows(g, first, w as int, row);\n                    g = next;\n                }\n                removed += 1;\n                i += 1;\n            } else {\n                if w != i {\n                    self.entries[w] = e;\n                }\n                w += 1;\n                i += 1;\n            }\n        }\n        #[cfg_attr(verus_keep_ghost, verus_spec(\n            invariant\n", replacement = "                    lemma_remove_keeps_other_rows(g, first, w as int, row);\n                    g = next;\n                }\n                removed += 1;\n                i += 1;\n            } else {\n                w += 1;\n                i += 1;\n            }\n        }\n        #[cfg_attr(verus_keep_ghost, verus_spec(\n            invariant\n"}]
+edit = [{file = "table.rs", text = "                    lemma_remove_keeps_other_rows(g, first, w as int, row);\n                    g = next;\n                }\n                removed += 1;\n                i += 1;\n            } else {\n                if w != i {\n                    self.entries[w] = e;\n                }\n                w += 1;\n                i += 1;\n            }\n        }\n        #[cfg_attr(verus_keep_ghost, verus_spec(\n            invariant\n", replacement = "                    lemma_remove_keeps_other_rows(g, first, w as int, row);\n                    g = next;\n                }\n                removed += 1;\n                i += 1;\n            } else {\n                w += 1;\n                i += 1;\n            }\n        }\n        #[cfg_attr(verus_keep_ghost, verus_spec(\n            invariant\n"}]
 [[control]]
 id = "onepass:P8"
 module = "pool"
@@ -6031,7 +6031,7 @@ what = "`release_expired` removes another row's expired entry"
 fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            if e.row == row && e.deadline_ms <= now.ms {\n", replacement = "            if e.deadline_ms <= now.ms {\n"}]
+edit = [{file = "table.rs", text = "            if e.row == row && e.deadline_ms <= now.ms {\n", replacement = "            if e.deadline_ms <= now.ms {\n"}]
 [[control]]
 id = "onepass:P9"
 module = "pool"
@@ -6039,7 +6039,7 @@ what = "`release_expired` keeps an expired entry of the row after the first"
 fail_in = ["Pool::release_expired"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            if e.row == row && e.deadline_ms <= now.ms {\n", replacement = "            if removed == 0 && e.row == row && e.deadline_ms <= now.ms {\n"}]
+edit = [{file = "table.rs", text = "            if e.row == row && e.deadline_ms <= now.ms {\n", replacement = "            if removed == 0 && e.row == row && e.deadline_ms <= now.ms {\n"}]
 [[control]]
 id = "onepass:T1'"
 module = "pool"
@@ -6047,7 +6047,7 @@ what = "expiry removes nothing"
 fail_in = ["Pool::expire"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            if removed < budget && e.deadline_ms <= now.ms {\n", replacement = "            if false {\n"}]
+edit = [{file = "table.rs", text = "            if removed < budget && e.deadline_ms <= now.ms {\n", replacement = "            if false {\n"}]
 [[control]]
 id = "pins:12"
 module = "pool"
@@ -6056,7 +6056,7 @@ what = "The lookup accepts an expired entry"
 fail_in = ["Pool::any_live"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            if self.entries[i].key == key && self.entries[i].deadline_ms > now.ms {\n", replacement = "            if self.entries[i].key == key {\n"}]
+edit = [{file = "table.rs", text = "            if self.entries[i].key == key && self.entries[i].deadline_ms > now.ms {\n", replacement = "            if self.entries[i].key == key {\n"}]
 [[control]]
 id = "pins:F6"
 module = "pool"
@@ -6065,7 +6065,7 @@ fail_in = ["Pool::holder"]
 state = "live"
 reason = "its own function's error is real; the rlimit error in Pool::expire is cost, not place"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            if self.entries[i].key == key {\n", replacement = "            if i == 0 && self.entries[i].key == key {\n"}]
+edit = [{file = "table.rs", text = "            if self.entries[i].key == key {\n", replacement = "            if i == 0 && self.entries[i].key == key {\n"}]
 [[control]]
 id = "pins:F7"
 module = "pool"
@@ -6092,7 +6092,7 @@ what = "The quota check is removed: a row can grow without bound. This is the sh
 fail_in = ["Pool::insert"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                if self.row_count(row) >= self.quota {\n                    return Inserted::RowAtQuota;\n                }\n", replacement = ""}]
+edit = [{file = "table.rs", text = "                if self.row_count(row) >= self.quota {\n                    return Inserted::RowAtQuota;\n                }\n", replacement = ""}]
 [[control]]
 id = "pool:10"
 module = "pool"
@@ -6115,7 +6115,7 @@ what = "It reports success without removing"
 fail_in = ["Pool::remove"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            Some(i) => {\n                self.remove_at(i);\n                #[cfg(verus_keep_ghost)]\n", replacement = "            Some(i) => {\n                #[cfg(verus_keep_ghost)]\n"}]
+edit = [{file = "table.rs", text = "            Some(i) => {\n                self.remove_at(i);\n                #[cfg(verus_keep_ghost)]\n", replacement = "            Some(i) => {\n                #[cfg(verus_keep_ghost)]\n"}]
 [[control]]
 id = "pool:13"
 module = "pool"
@@ -6124,7 +6124,7 @@ what = "It removes the wrong entry"
 fail_in = ["Pool::remove_at"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "        self.entries.remove(i);\n", replacement = "        self.entries.remove(0);\n"}]
+edit = [{file = "table.rs", text = "        self.entries.remove(i);\n", replacement = "        self.entries.remove(0);\n"}]
 [[control]]
 id = "pool:2"
 module = "pool"
@@ -6134,7 +6134,7 @@ fail_in = ["Pool::insert"]
 state = "live"
 reason = "its own function's error is real; the rlimit error in Pool::expire is cost, not place"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                if self.entries.len() >= self.cap {\n                    return Inserted::PoolFull;\n                }\n", replacement = ""}]
+edit = [{file = "table.rs", text = "                if self.entries.len() >= self.cap {\n                    return Inserted::PoolFull;\n                }\n", replacement = ""}]
 [[control]]
 id = "pool:3"
 module = "pool"
@@ -6143,7 +6143,7 @@ what = "The quota check is off by one"
 fail_in = ["Pool::insert"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                if self.row_count(row) >= self.quota {\n", replacement = "                if self.row_count(row) > self.quota {\n"}]
+edit = [{file = "table.rs", text = "                if self.row_count(row) >= self.quota {\n", replacement = "                if self.row_count(row) > self.quota {\n"}]
 [[control]]
 id = "pool:35"
 module = "pool"
@@ -6152,7 +6152,7 @@ what = "On a missing key the entry is inserted"
 fail_in = ["Pool::set"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                true\n            }\n            None => false,\n        }\n    }\n", replacement = "                true\n            }\n            None => {\n                self.entries.push(entry);\n                true\n            }\n        }\n    }\n"}]
+edit = [{file = "table.rs", text = "                true\n            }\n            None => false,\n        }\n    }\n", replacement = "                true\n            }\n            None => {\n                self.entries.push(entry);\n                true\n            }\n        }\n    }\n"}]
 [[control]]
 id = "pool:36"
 module = "pool"
@@ -6161,7 +6161,7 @@ what = "The value asked for is not written"
 fail_in = ["Pool::set"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            Some(i) => {\n                self.set_at(i, entry);\n                #[cfg(verus_keep_ghost)]\n                proof! {\n                    assert(self.entries@[i as int] == entry);\n                }\n                true\n", replacement = "            Some(i) => {\n                self.set_at(i, Entry { row, key, deadline_ms: deadline.ms, value: 0 });\n                true\n"}]
+edit = [{file = "table.rs", text = "            Some(i) => {\n                self.set_at(i, entry);\n                #[cfg(verus_keep_ghost)]\n                proof! {\n                    assert(self.entries@[i as int] == entry);\n                }\n                true\n", replacement = "            Some(i) => {\n                self.set_at(i, Entry { row, key, deadline_ms: deadline.ms, value: 0 });\n                true\n"}]
 [[control]]
 id = "pool:37"
 module = "pool"
@@ -6170,7 +6170,7 @@ what = "An insert on a held key keeps the old value"
 fail_in = ["Pool::insert"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            Some(i) => {\n                self.set_at(i, entry);\n                #[cfg(verus_keep_ghost)]\n                proof! {\n                    assert(self.entries@[i as int] == entry);\n                }\n                Inserted::Refreshed\n", replacement = "            Some(i) => {\n                let old = self.entries[i].value;\n                self.set_at(i, Entry { row, key, deadline_ms: deadline.ms, value: old });\n                Inserted::Refreshed\n"}]
+edit = [{file = "table.rs", text = "            Some(i) => {\n                self.set_at(i, entry);\n                #[cfg(verus_keep_ghost)]\n                proof! {\n                    assert(self.entries@[i as int] == entry);\n                }\n                Inserted::Refreshed\n", replacement = "            Some(i) => {\n                let old = self.entries[i].value;\n                self.set_at(i, Entry { row, key, deadline_ms: deadline.ms, value: old });\n                Inserted::Refreshed\n"}]
 [[control]]
 id = "pool:4"
 module = "pool"
@@ -6179,7 +6179,7 @@ what = "The lookup is skipped, so a held key is added again"
 fail_in = ["Pool::insert"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "    pub fn insert(&mut self, row: u32, key: u64, deadline: Instant, value: u32) -> Inserted {\n        let entry = Entry {\n            row,\n            key,\n            deadline_ms: deadline.ms,\n            value,\n        };\n        match self.find(row, key) {\n            Some(i) => {\n                self.set_at(i, entry);\n                #[cfg(verus_keep_ghost)]\n                proof! {\n                    assert(self.entries@[i as int] == entry);\n                }\n                Inserted::Refreshed\n", replacement = "    pub fn insert(&mut self, row: u32, key: u64, deadline: Instant, value: u32) -> Inserted {\n        let entry = Entry {\n            row,\n            key,\n            deadline_ms: deadline.ms,\n            value,\n        };\n        match None::<usize> {\n            Some(i) => {\n                self.set_at(i, entry);\n                #[cfg(verus_keep_ghost)]\n                proof! {\n                    assert(self.entries@[i as int] == entry);\n                }\n                Inserted::Refreshed\n"}]
+edit = [{file = "table.rs", text = "    pub fn insert(&mut self, row: u32, key: u64, deadline: Instant, value: u32) -> Inserted {\n        let entry = Entry {\n            row,\n            key,\n            deadline_ms: deadline.ms,\n            value,\n        };\n        match self.find(row, key) {\n            Some(i) => {\n                self.set_at(i, entry);\n                #[cfg(verus_keep_ghost)]\n                proof! {\n                    assert(self.entries@[i as int] == entry);\n                }\n                Inserted::Refreshed\n", replacement = "    pub fn insert(&mut self, row: u32, key: u64, deadline: Instant, value: u32) -> Inserted {\n        let entry = Entry {\n            row,\n            key,\n            deadline_ms: deadline.ms,\n            value,\n        };\n        match None::<usize> {\n            Some(i) => {\n                self.set_at(i, entry);\n                #[cfg(verus_keep_ghost)]\n                proof! {\n                    assert(self.entries@[i as int] == entry);\n                }\n                Inserted::Refreshed\n"}]
 [[control]]
 id = "pool:5"
 module = "pool"
@@ -6188,7 +6188,7 @@ what = "A refusal still inserts"
 fail_in = ["Pool::insert"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                if self.row_count(row) >= self.quota {\n                    return Inserted::RowAtQuota;\n", replacement = "                if self.row_count(row) >= self.quota {\n                    self.entries.push(entry);\n                    return Inserted::RowAtQuota;\n"}]
+edit = [{file = "table.rs", text = "                if self.row_count(row) >= self.quota {\n                    return Inserted::RowAtQuota;\n", replacement = "                if self.row_count(row) >= self.quota {\n                    self.entries.push(entry);\n                    return Inserted::RowAtQuota;\n"}]
 [[control]]
 id = "pool:6"
 module = "pool"
@@ -6197,7 +6197,7 @@ what = "The count skips the last entry"
 fail_in = ["Pool::row_count"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                n as nat == count(self.entries@.take(i as int), row),\n            decreases self.entries.len() - i,\n        ))]\n        while i < self.entries.len() {\n            #[cfg(verus_keep_ghost)]\n            proof! {\n                lemma_count_take(self.entries@, i as int, row);\n", replacement = "                n as nat == count(self.entries@.take(i as int), row),\n            decreases self.entries.len() - i,\n        ))]\n        while i + 1 < self.entries.len() {\n            #[cfg(verus_keep_ghost)]\n            proof! {\n                lemma_count_take(self.entries@, i as int, row);\n"}]
+edit = [{file = "table.rs", text = "                n as nat == count(self.entries@.take(i as int), row),\n            decreases self.entries.len() - i,\n        ))]\n        while i < self.entries.len() {\n            #[cfg(verus_keep_ghost)]\n            proof! {\n                lemma_count_take(self.entries@, i as int, row);\n", replacement = "                n as nat == count(self.entries@.take(i as int), row),\n            decreases self.entries.len() - i,\n        ))]\n        while i + 1 < self.entries.len() {\n            #[cfg(verus_keep_ghost)]\n            proof! {\n                lemma_count_take(self.entries@, i as int, row);\n"}]
 [[control]]
 id = "pool:7"
 module = "pool"
@@ -6206,7 +6206,7 @@ what = "The lookup compares the key only"
 fail_in = ["Pool::find"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            if self.entries[i].row == row && self.entries[i].key == key {\n", replacement = "            if self.entries[i].key == key {\n"}]
+edit = [{file = "table.rs", text = "            if self.entries[i].row == row && self.entries[i].key == key {\n", replacement = "            if self.entries[i].key == key {\n"}]
 [[control]]
 id = "pool:8"
 module = "pool"
@@ -6215,7 +6215,7 @@ what = "A quota above the capacity is accepted"
 fail_in = ["Pool::new"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "        }\n        if quota > cap {\n            return None;\n", replacement = ""}]
+edit = [{file = "table.rs", text = "        }\n        if quota > cap {\n            return None;\n", replacement = ""}]
 [[control]]
 id = "pool:9"
 module = "pool"
@@ -6230,7 +6230,7 @@ what = "the refreshed lemma no longer requires the entry updated in place"
 fail_in = ["lemma_reclaiming_refreshed"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "        view(after) == view(before).update(i, Entry { row, key, deadline_ms, value }),\n", replacement = ""}]
+edit = [{file = "table.rs", text = "        view(after) == view(before).update(i, Entry { row, key, deadline_ms, value }),\n", replacement = ""}]
 [[control]]
 id = "premise/pp4"
 module = "pool"
@@ -6238,7 +6238,7 @@ what = "the new-entry lemma no longer requires the entry added"
 fail_in = ["lemma_reclaiming_new"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "        added(view(after), mid, Entry { row, key, deadline_ms, value }),\n", replacement = ""}]
+edit = [{file = "table.rs", text = "        added(view(after), mid, Entry { row, key, deadline_ms, value }),\n", replacement = ""}]
 [[control]]
 id = "premise/pr1"
 module = "pool"
@@ -6246,7 +6246,7 @@ what = "the room lemma no longer requires the removal of one entry"
 fail_in = ["lemma_reclaiming_room"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "        view(mid) == view(before).remove(j),\n", replacement = ""}]
+edit = [{file = "table.rs", text = "        view(mid) == view(before).remove(j),\n", replacement = ""}]
 [[control]]
 id = "premise/pr2"
 module = "pool"
@@ -6254,7 +6254,7 @@ what = "the room lemma no longer requires the entry given up to be the row's own
 fail_in = ["lemma_reclaiming_room"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "        count(view(before), row) >= spec_quota(before) ==> view(before)[j].row == row,\n", replacement = ""}]
+edit = [{file = "table.rs", text = "        count(view(before), row) >= spec_quota(before) ==> view(before)[j].row == row,\n", replacement = ""}]
 [[control]]
 id = "sweep:E1"
 module = "pool"
@@ -6274,7 +6274,7 @@ what = "statement only: an expiry may remove with nothing expired"
 fail_in = ["Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            r > 0 ==> !none_expired(view(*old(self)), now.ms),\n", replacement = "            \n"}]
+edit = [{file = "table.rs", text = "            r > 0 ==> !none_expired(view(*old(self)), now.ms),\n", replacement = "            \n"}]
 [[control]]
 id = "sweep:W2"
 module = "pool"
@@ -6282,7 +6282,7 @@ what = "`drop_expired` removes a live entry"
 fail_in = ["Pool::drop_expired"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                if self.entries[i].deadline_ms <= now.ms {\n", replacement = "                if self.entries[i].deadline_ms <= now.ms || true {\n"}]
+edit = [{file = "table.rs", text = "                if self.entries[i].deadline_ms <= now.ms {\n", replacement = "                if self.entries[i].deadline_ms <= now.ms || true {\n"}]
 [[control]]
 id = "sweep:W3"
 module = "pool"
@@ -6290,7 +6290,7 @@ what = "An entry at its deadline is kept"
 fail_in = ["Pool::drop_expired"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                if self.entries[i].deadline_ms <= now.ms {\n", replacement = "                if self.entries[i].deadline_ms < now.ms {\n"}]
+edit = [{file = "table.rs", text = "                if self.entries[i].deadline_ms <= now.ms {\n", replacement = "                if self.entries[i].deadline_ms < now.ms {\n"}]
 [[control]]
 id = "sweep:W4"
 module = "pool"
@@ -6298,7 +6298,7 @@ what = "Another entry is removed"
 fail_in = ["Pool::drop_expired"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                    self.remove_at(i);\n", replacement = "                    self.remove_at(0);\n"}]
+edit = [{file = "table.rs", text = "                    self.remove_at(i);\n", replacement = "                    self.remove_at(0);\n"}]
 [[control]]
 id = "sweep:W5"
 module = "pool"
@@ -6306,7 +6306,7 @@ what = "A drop is reported as none"
 fail_in = ["Pool::drop_expired"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                    true\n", replacement = "                    false\n"}]
+edit = [{file = "table.rs", text = "                    true\n", replacement = "                    false\n"}]
 [[control]]
 id = "sweep:W8"
 module = "pool"
@@ -6315,7 +6315,7 @@ fail_in = ["Slab::drop_expired", "lemma_dropped_keeps", "theorem_drop_exact"]
 state = "live"
 confirmed = "run-1"
 edit = [
-  {file = "pool.rs", text = "                if self.entries[i].deadline_ms <= now.ms {\n", replacement = "                if self.entries[i].deadline_ms <= now.ms || true {\n"},
+  {file = "table.rs", text = "                if self.entries[i].deadline_ms <= now.ms {\n", replacement = "                if self.entries[i].deadline_ms <= now.ms || true {\n"},
   {file = "sweep.rs", text = "    0 <= i < s.len() && s[i].row == row && s[i].key == key && s[i].deadline_ms <= now_ms\n", replacement = "    0 <= i < s.len() && s[i].row == row && s[i].key == key \n"},
 ]
 [[control]]
@@ -6325,7 +6325,7 @@ what = "statement only: an expiry that removes nothing may change the table"
 fail_in = ["Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            r == 0 ==> view(*final(self)) == view(*old(self)),\n", replacement = ""}]
+edit = [{file = "table.rs", text = "            r == 0 ==> view(*final(self)) == view(*old(self)),\n", replacement = ""}]
 [[control]]
 id = "sweep:X1"
 module = "pool"
@@ -6333,7 +6333,7 @@ what = "The throttle is ignored"
 fail_in = ["Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "        if !th.due(now) {\n            return (Swept::Throttled, th);\n        }\n", replacement = "        \n"}]
+edit = [{file = "table.rs", text = "        if !th.due(now) {\n            return (Swept::Throttled, th);\n        }\n", replacement = "        \n"}]
 [[control]]
 id = "sweep:X10"
 module = "pool"
@@ -6342,7 +6342,7 @@ fail_in = ["theorem_due_rule"]
 state = "live"
 confirmed = "run-1"
 edit = [
-  {file = "pool.rs", text = "                    self.interval_ms == 0\n", replacement = "                    true\n"},
+  {file = "table.rs", text = "                    self.interval_ms == 0\n", replacement = "                    true\n"},
   {file = "sweep.rs", text = "        Some(t) => if now_ms >= t { now_ms - t >= th.interval_ms } else { th.interval_ms == 0 },\n", replacement = "        Some(t) => if now_ms >= t { now_ms - t >= th.interval_ms } else { true },\n"},
 ]
 [[control]]
@@ -6352,7 +6352,7 @@ what = "A sweep that frees nothing is not stamped"
 fail_in = ["Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            return (Swept::Full, stamped);\n", replacement = "            return (Swept::Full, th);\n"}]
+edit = [{file = "table.rs", text = "            return (Swept::Full, stamped);\n", replacement = "            return (Swept::Full, th);\n"}]
 [[control]]
 id = "sweep:X3"
 module = "pool"
@@ -6360,7 +6360,7 @@ what = "A throttled insert is stamped"
 fail_in = ["Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            return (Swept::Throttled, th);\n", replacement = "            return (Swept::Throttled, Throttle { interval_ms: th.interval_ms, last_ms: Some(now.ms) });\n"}]
+edit = [{file = "table.rs", text = "            return (Swept::Throttled, th);\n", replacement = "            return (Swept::Throttled, Throttle { interval_ms: th.interval_ms, last_ms: Some(now.ms) });\n"}]
 [[control]]
 id = "sweep:X4"
 module = "pool"
@@ -6368,7 +6368,7 @@ what = "The sweep stops after one entry"
 fail_in = ["Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "        let removed = self.expire(now, n);\n", replacement = "        let removed = self.expire(now, 1);\n"}]
+edit = [{file = "table.rs", text = "        let removed = self.expire(now, n);\n", replacement = "        let removed = self.expire(now, 1);\n"}]
 [[control]]
 id = "sweep:X5"
 module = "pool"
@@ -6376,7 +6376,7 @@ what = "The interval is changed by a sweep"
 fail_in = ["Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            interval_ms: th.interval_ms,\n", replacement = "            interval_ms: 0,\n"}]
+edit = [{file = "table.rs", text = "            interval_ms: th.interval_ms,\n", replacement = "            interval_ms: 0,\n"}]
 [[control]]
 id = "sweep:X6"
 module = "pool"
@@ -6384,7 +6384,7 @@ what = "An insert that swept one entry is reported as refused"
 fail_in = ["Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "        if removed == 0 {\n", replacement = "        if removed <= 1 {\n"}]
+edit = [{file = "table.rs", text = "        if removed == 0 {\n", replacement = "        if removed <= 1 {\n"}]
 [[control]]
 id = "sweep:X7"
 module = "pool"
@@ -6392,7 +6392,7 @@ what = "Below the capacity it sweeps too"
 fail_in = ["Pool::insert_sweeping"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "        if self.entries.len() < self.cap {\n            #[cfg(verus_keep_ghost)]\n", replacement = "        if self.entries.len() < self.cap {\n            let _ = self.expire(now, 1);\n            #[cfg(verus_keep_ghost)]\n"}]
+edit = [{file = "table.rs", text = "        if self.entries.len() < self.cap {\n            #[cfg(verus_keep_ghost)]\n", replacement = "        if self.entries.len() < self.cap {\n            let _ = self.expire(now, 1);\n            #[cfg(verus_keep_ghost)]\n"}]
 [[control]]
 id = "sweep:X8"
 module = "pool"
@@ -6401,7 +6401,7 @@ fail_in = ["Throttle::due"]
 state = "live"
 reason = "its own function's error is real; the rlimit error in Pool::expire is cost, not place"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                    now.ms - t >= self.interval_ms\n", replacement = "                    now.ms - t > self.interval_ms\n"}]
+edit = [{file = "table.rs", text = "                    now.ms - t >= self.interval_ms\n", replacement = "                    now.ms - t > self.interval_ms\n"}]
 [[control]]
 id = "sweep:X9"
 module = "pool"
@@ -6409,7 +6409,7 @@ what = "Time behind the last sweep makes one due"
 fail_in = ["Throttle::due"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                    self.interval_ms == 0\n", replacement = "                    true\n"}]
+edit = [{file = "table.rs", text = "                    self.interval_ms == 0\n", replacement = "                    true\n"}]
 [[control]]
 id = "tighten:M1"
 module = "pool"
@@ -6418,7 +6418,7 @@ what = "The lemma no longer requires it"
 fail_in = ["lemma_reclaim_tables"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "        gone != -1 ==> 0 <= gone < first.len() && first[gone].deadline_ms <= now_ms && mid == first.remove(gone),\n", replacement = "        gone != -1 ==> 0 <= gone < first.len() && mid == first.remove(gone),\n"}]
+edit = [{file = "table.rs", text = "        gone != -1 ==> 0 <= gone < first.len() && first[gone].deadline_ms <= now_ms && mid == first.remove(gone),\n", replacement = "        gone != -1 ==> 0 <= gone < first.len() && mid == first.remove(gone),\n"}]
 [[control]]
 id = "tighten:M2"
 module = "pool"
@@ -6427,7 +6427,7 @@ what = "The ghost index is never set after a removal in the quota arm"
 fail_in = ["Pool::insert_reclaiming"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                        // One entry of this row went, so the row is below its quota and the table below its capacity.\n                        gone = j as int;\n                        lemma_reclaiming_room(*old(self), *self, row, key, gone);\n", replacement = "                        // One entry of this row went, so the row is below its quota and the table below its capacity.\n                        lemma_reclaiming_room(*old(self), *self, row, key, gone);\n"}]
+edit = [{file = "table.rs", text = "                        // One entry of this row went, so the row is below its quota and the table below its capacity.\n                        gone = j as int;\n                        lemma_reclaiming_room(*old(self), *self, row, key, gone);\n", replacement = "                        // One entry of this row went, so the row is below its quota and the table below its capacity.\n                        lemma_reclaiming_room(*old(self), *self, row, key, gone);\n"}]
 [[control]]
 id = "tighten:P1"
 module = "pool"
@@ -6436,7 +6436,7 @@ what = "`insert_reclaiming` adds a key the table already holds"
 fail_in = ["Pool::insert_reclaiming"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "        if let Some(i) = self.find(row, key) {\n            self.set_at(i, entry);\n            #[cfg(verus_keep_ghost)]\n            proof! {\n                lemma_reclaiming_refreshed(*old(self), *self, row, key, deadline.ms, value, i as int);\n            }\n            return Inserted::Refreshed;\n        }\n", replacement = ""}]
+edit = [{file = "table.rs", text = "        if let Some(i) = self.find(row, key) {\n            self.set_at(i, entry);\n            #[cfg(verus_keep_ghost)]\n            proof! {\n                lemma_reclaiming_refreshed(*old(self), *self, row, key, deadline.ms, value, i as int);\n            }\n            return Inserted::Refreshed;\n        }\n", replacement = ""}]
 [[control]]
 id = "tighten:R1"
 module = "pool"
@@ -6445,7 +6445,7 @@ what = "Making room by removing an entry that has not expired"
 fail_in = ["Pool::find_expired"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            if self.entries[i].deadline_ms <= now_ms {\n", replacement = "            if self.entries[i].deadline_ms >= now_ms {\n"}]
+edit = [{file = "table.rs", text = "            if self.entries[i].deadline_ms <= now_ms {\n", replacement = "            if self.entries[i].deadline_ms >= now_ms {\n"}]
 [[control]]
 id = "tighten:R2"
 module = "pool"
@@ -6454,7 +6454,7 @@ what = "Refusing a row that holds an expired entry"
 fail_in = ["Pool::insert_reclaiming"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            match self.find_expired_in_row(row, now.ms) {\n                Some(j) => {\n                    self.remove_at(j);\n                    #[cfg(verus_keep_ghost)]\n                    proof! {\n                        // One entry of this row went, so the row is below its quota and the table below its capacity.\n                        gone = j as int;\n                        lemma_reclaiming_room(*old(self), *self, row, key, gone);\n                    }\n                }\n                None => return Inserted::RowAtQuota,\n            }\n", replacement = "            return Inserted::RowAtQuota;\n"}]
+edit = [{file = "table.rs", text = "            match self.find_expired_in_row(row, now.ms) {\n                Some(j) => {\n                    self.remove_at(j);\n                    #[cfg(verus_keep_ghost)]\n                    proof! {\n                        // One entry of this row went, so the row is below its quota and the table below its capacity.\n                        gone = j as int;\n                        lemma_reclaiming_room(*old(self), *self, row, key, gone);\n                    }\n                }\n                None => return Inserted::RowAtQuota,\n            }\n", replacement = "            return Inserted::RowAtQuota;\n"}]
 [[control]]
 id = "tighten:R3"
 module = "pool"
@@ -6463,7 +6463,7 @@ what = "Refusing at capacity while an expired entry is held"
 fail_in = ["Pool::insert_reclaiming"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            match self.find_expired(now.ms) {\n                Some(j) => {\n                    self.remove_at(j);\n                    #[cfg(verus_keep_ghost)]\n                    proof! {\n                        gone = j as int;\n                        lemma_reclaiming_room(*old(self), *self, row, key, gone);\n                    }\n                }\n                None => return Inserted::PoolFull,\n            }\n", replacement = "            return Inserted::PoolFull;\n"}]
+edit = [{file = "table.rs", text = "            match self.find_expired(now.ms) {\n                Some(j) => {\n                    self.remove_at(j);\n                    #[cfg(verus_keep_ghost)]\n                    proof! {\n                        gone = j as int;\n                        lemma_reclaiming_room(*old(self), *self, row, key, gone);\n                    }\n                }\n                None => return Inserted::PoolFull,\n            }\n", replacement = "            return Inserted::PoolFull;\n"}]
 [[control]]
 id = "tighten:R4"
 module = "pool"
@@ -6472,7 +6472,7 @@ what = "Making room in a full row by removing another row's entry"
 fail_in = ["Pool::insert_reclaiming"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            match self.find_expired_in_row(row, now.ms) {\n", replacement = "            match self.find_expired(now.ms) {\n"}]
+edit = [{file = "table.rs", text = "            match self.find_expired_in_row(row, now.ms) {\n", replacement = "            match self.find_expired(now.ms) {\n"}]
 [[control]]
 id = "tighten:R5"
 module = "pool"
@@ -6481,7 +6481,7 @@ what = "The lookup ignores the row"
 fail_in = ["Pool::find_expired_in_row"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            if self.entries[i].row == row && self.entries[i].deadline_ms <= now_ms {\n", replacement = "            if self.entries[i].deadline_ms <= now_ms {\n"}]
+edit = [{file = "table.rs", text = "            if self.entries[i].row == row && self.entries[i].deadline_ms <= now_ms {\n", replacement = "            if self.entries[i].deadline_ms <= now_ms {\n"}]
 [[control]]
 id = "tighten:S1"
 module = "pool"
@@ -6490,7 +6490,7 @@ what = "The search moves the wrong bound"
 fail_in = ["lower_bound"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                lo = mid + 1;\n", replacement = "                lo = mid;\n"}]
+edit = [{file = "table.rs", text = "                lo = mid + 1;\n", replacement = "                lo = mid;\n"}]
 [[control]]
 id = "tighten:S2"
 module = "pool"
@@ -6499,25 +6499,25 @@ what = "The comparison is not strict"
 fail_in = ["lower_bound"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            if rank_exec(e.row, e.key) < target {\n", replacement = "            if rank_exec(e.row, e.key) <= target {\n"}]
+edit = [{file = "table.rs", text = "            if rank_exec(e.row, e.key) < target {\n", replacement = "            if rank_exec(e.row, e.key) <= target {\n"}]
 [[control]]
 id = "tighten:S3"
 module = "pool"
 clause = "`rank_exec`"
 what = "The rank overlaps row and key"
-fail_in = ["pool::rank_exec"]
+fail_in = ["table::rank_exec"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "    (row as u128) * 18446744073709551616 + (key as u128)\n", replacement = "    (row as u128) * 4294967296 + (key as u128)\n"}]
+edit = [{file = "table.rs", text = "    (row as u128) * 18446744073709551616 + (key as u128)\n", replacement = "    (row as u128) * 4294967296 + (key as u128)\n"}]
 [[control]]
 id = "tighten:S4"
 module = "pool"
 clause = "`lemma_rank_eq`"
 what = "(statement control) the same change made in `rank_of`"
-fail_in = ["lemma_rank_eq", "lemma_rank_row", "lemma_rank_rows_ordered", "pool::rank_exec", "slab::rank_exec"]
+fail_in = ["lemma_rank_eq", "lemma_rank_row", "lemma_rank_rows_ordered", "table::rank_exec", "slab::rank_exec"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "    row as int * 18446744073709551616 + key as int\n", replacement = "    row as int * 4294967296 + key as int\n"}]
+edit = [{file = "table.rs", text = "    row as int * 18446744073709551616 + key as int\n", replacement = "    row as int * 4294967296 + key as int\n"}]
 [[control]]
 id = "tighten:S4b"
 module = "pool"
@@ -6526,8 +6526,8 @@ fail_in = ["lemma_rank_eq", "lemma_rank_row", "lemma_rank_rows_ordered", "slab::
 state = "live"
 confirmed = "run-1"
 edit = [
-  {file = "pool.rs", text = "    row as int * 18446744073709551616 + key as int\n", replacement = "    row as int * 4294967296 + key as int\n"},
-  {file = "pool.rs", text = "    (row as u128) * 18446744073709551616 + (key as u128)\n", replacement = "    (row as u128) * 4294967296 + (key as u128)\n"},
+  {file = "table.rs", text = "    row as int * 18446744073709551616 + key as int\n", replacement = "    row as int * 4294967296 + key as int\n"},
+  {file = "table.rs", text = "    (row as u128) * 18446744073709551616 + (key as u128)\n", replacement = "    (row as u128) * 4294967296 + (key as u128)\n"},
 ]
 [[control]]
 id = "tighten:T2"
@@ -6537,7 +6537,7 @@ what = "Removing one entry also drops another row's entry"
 fail_in = ["Pool::remove"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            Some(i) => {\n                self.remove_at(i);\n                #[cfg(verus_keep_ghost)]\n", replacement = "            Some(i) => {\n                self.entries = Vec::new();\n                #[cfg(verus_keep_ghost)]\n"}]
+edit = [{file = "table.rs", text = "            Some(i) => {\n                self.remove_at(i);\n                #[cfg(verus_keep_ghost)]\n", replacement = "            Some(i) => {\n                self.entries = Vec::new();\n                #[cfg(verus_keep_ghost)]\n"}]
 [[control]]
 id = "tighten:T3"
 module = "pool"
@@ -6546,7 +6546,7 @@ what = "A lookup that returns a deadline the table does not hold"
 fail_in = ["Pool::get"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                let d = self.entries[i].deadline_ms;\n", replacement = "                let d = u64::MAX;\n"}]
+edit = [{file = "table.rs", text = "                let d = self.entries[i].deadline_ms;\n", replacement = "                let d = u64::MAX;\n"}]
 [[control]]
 id = "tighten:T4"
 module = "pool"
@@ -6555,7 +6555,7 @@ what = "A refresh through `insert` that leaves the deadline unchanged"
 fail_in = ["Pool::insert"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            Some(i) => {\n                self.set_at(i, entry);\n                #[cfg(verus_keep_ghost)]\n                proof! {\n                    assert(self.entries@[i as int] == entry);\n                }\n                Inserted::Refreshed\n", replacement = "            Some(i) => {\n                Inserted::Refreshed\n"}]
+edit = [{file = "table.rs", text = "            Some(i) => {\n                self.set_at(i, entry);\n                #[cfg(verus_keep_ghost)]\n                proof! {\n                    assert(self.entries@[i as int] == entry);\n                }\n                Inserted::Refreshed\n", replacement = "            Some(i) => {\n                Inserted::Refreshed\n"}]
 [[control]]
 id = "views:LC1"
 module = "pool"
@@ -6563,7 +6563,7 @@ what = "An entry at its deadline is counted"
 fail_in = ["Pool::live_count"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "            if self.entries[i].deadline_ms > now.ms {\n", replacement = "            if self.entries[i].deadline_ms >= now.ms {\n"}]
+edit = [{file = "table.rs", text = "            if self.entries[i].deadline_ms > now.ms {\n", replacement = "            if self.entries[i].deadline_ms >= now.ms {\n"}]
 [[control]]
 id = "views:V1"
 module = "pool"
@@ -6571,7 +6571,7 @@ what = "An entry at its deadline counts as live"
 fail_in = ["Pool::live"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                self.entries[i].deadline_ms > now.ms\n", replacement = "                self.entries[i].deadline_ms >= now.ms\n"}]
+edit = [{file = "table.rs", text = "                self.entries[i].deadline_ms > now.ms\n", replacement = "                self.entries[i].deadline_ms >= now.ms\n"}]
 [[control]]
 id = "views:V2"
 module = "pool"
@@ -6579,7 +6579,7 @@ what = "A held key is live whatever its deadline"
 fail_in = ["Pool::live"]
 state = "live"
 confirmed = "run-1"
-edit = [{file = "pool.rs", text = "                self.entries[i].deadline_ms > now.ms\n", replacement = "                true\n"}]
+edit = [{file = "table.rs", text = "                self.entries[i].deadline_ms > now.ms\n", replacement = "                true\n"}]
 [[control]]
 id = "floor:L10"
 module = "rebind"

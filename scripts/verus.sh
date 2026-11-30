@@ -126,6 +126,6 @@ locks() {
     fi
 }
 
-expect netcore 892
+expect netcore 712
 
 exit "$failed"
