@@ -531,14 +531,14 @@ pub(crate) enum ExposeError {
     #[error("the switch answered the expose with HTTP {status}: {body:?}")]
     Refused { status: u16, body: String },
     /// No byte of the request was written: its body did not serialize, the
-    /// connect failed, or the bound passed before the connect completed.
-    /// The switch bound nothing for it.
+    /// connect failed, the first write took no byte, or the bound passed
+    /// before a byte was written. The switch bound nothing for it.
     #[error("the expose was not sent: {0}")]
     Unsent(io::Error),
-    /// The request's write began, and no status was read: the write or the
-    /// read failed, or the bound passed. A write that failed part-way counts
-    /// here. The switch may have bound the listener before the answer was
-    /// lost.
+    /// A byte of the request was written, and no status was read: a later
+    /// write or the read failed, or the bound passed. A write that failed
+    /// part-way counts here. The switch may have bound the listener before
+    /// the answer was lost.
     #[error("the expose went unanswered: {0}")]
     Unanswered(io::Error),
     /// The forward names a protocol the switch has no spelling for: nothing
@@ -556,10 +556,10 @@ pub(crate) enum ExposeError {
 /// # Errors
 ///
 /// [`ExposeError::Unsent`] for a body that does not serialize, a connect
-/// error, and a timeout past `bound` before the connect completed;
-/// [`ExposeError::Unanswered`] for the write or read error and a timeout
-/// past `bound` once the write began; [`ExposeError::Refused`] for any
-/// other status outside 2xx.
+/// error, a write error before any byte was written, and a timeout past
+/// `bound` before a byte was written; [`ExposeError::Unanswered`] for a
+/// write or read error and a timeout past `bound` once a byte was
+/// written; [`ExposeError::Refused`] for any other status outside 2xx.
 pub(crate) async fn expose(
     switch_sock: &Path,
     local: &str,
@@ -595,12 +595,13 @@ pub(crate) async fn expose(
     }
 }
 
-/// A forwarder exchange that came to no answer: the error, and whether the
-/// request's write had begun when it failed.
+/// A forwarder exchange that came to no answer: the error, and whether a
+/// byte of the request had been written when it failed.
 struct NoAnswer {
     error: io::Error,
-    /// `true` from the moment the write begins, so a write that fails
-    /// part-way counts as written.
+    /// `true` from the first write that takes a byte, so a write that fails
+    /// part-way counts as written and one that fails before any byte does
+    /// not.
     written: bool,
 }
 
@@ -622,8 +623,17 @@ async fn post_forwarder(
     let mut written = false;
     let answered = tokio::time::timeout(bound, async {
         let mut switch = UnixStream::connect(switch_sock).await?;
-        written = true;
-        switch.write_all(&request).await?;
+        // Not write_all: its error loses how much was written, and a write
+        // that took no byte bound nothing.
+        let mut sent = 0;
+        while sent < request.len() {
+            let took = switch.write(&request[sent..]).await?;
+            if took == 0 {
+                return Err(io::Error::from(io::ErrorKind::WriteZero));
+            }
+            sent += took;
+            written = true;
+        }
         read_answer(&mut switch).await
     })
     .await;
