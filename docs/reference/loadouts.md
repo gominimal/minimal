@@ -13,9 +13,12 @@ session needs; a loadout carries what *you* want on top (your editor,
 terminal multiplexer, shell config, and dotfiles) so each development
 environment comes up matching your muscle memory.
 
-Loadouts apply to sessions (`min session start`); they are not used by task
-sandboxes, which have their own `packages`/`env_vars`/`patches` schema
-described in [Tasks](./tasks.md).
+The `loadout_mode` of a box decides whether it takes loadouts. Sessions are
+`open` by default and apply your loadouts, while tasks are `sealed` by default
+and apply none. A task entry that sets `loadout_mode = "open"` applies your
+default loadouts, and `--no-loadouts` turns them off for that run. `min`
+refuses `--loadout` on a sealed box. A task declares its own
+`packages`, `env_vars` and `patches`, as [Tasks](./tasks.md) describes.
 
 ## Where loadouts live
 
@@ -26,9 +29,8 @@ Loadouts live under `<config>/minimal/loadouts/`, in either of two layouts:
 <config>/minimal/loadouts/<name>/loadout.toml  # a loadout you keep in git
 ```
 
-`<config>` is the platform user config directory: `$XDG_CONFIG_HOME` on Linux
-(or `$HOME/.config` when unset); macOS also uses `$HOME/.config` for
-consistency with Minimal's state and cache dirs. The global
+`<config>` is `$XDG_CONFIG_HOME` when `XDG_CONFIG_HOME` is an absolute path,
+and `$HOME/.config` otherwise. The rule is the same on Linux and macOS. The global
 [`--config-dir`](./cli-min.md#global-flags) flag overrides the base, and
 `min dirs` prints the resolved loadouts directory.
 
@@ -605,10 +607,13 @@ second only when `default_loadouts` is non-empty.
 
 - Loadouts named in `default_loadouts` are marked with a leading `*`.
 - The [built-in `default` loadout](#built-in-default-loadout) is listed as a
-  `default (built-in)` row unless a user `default.toml` shadows it.
-- Malformed entries are listed with their parse error so they can be fixed
-  in place; a `default_loadouts` entry with no matching file produces a
-  warning.
+  `default (built-in)` row unless a user `default` loadout, in either layout,
+  shadows it.
+- A loadout that fails to load stays out of the table. Its error names the
+  file and prints on stderr, and the command exits non-zero. A name defined in
+  both layouts counts as a failure too.
+- A `default_loadouts` entry with no matching file prints a warning on
+  stderr.
 - `--dir <DIR>` overrides the loadouts directory.
 
 ## Composition, conflicts, and policy
