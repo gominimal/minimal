@@ -2906,10 +2906,6 @@ mod tests {
             err.to_string(),
             "the control connection closed before any answer came back"
         );
-        assert!(
-            !err.to_string().contains("malformed"),
-            "no longer read as a malformed status line: {err}"
-        );
     }
 
     // ---- NET-123's forwarder-conducted range probe -----------------------
