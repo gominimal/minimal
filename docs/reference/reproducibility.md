@@ -27,8 +27,8 @@ access only when the package or one of its dependencies declares `needs.dns` or
 build fetches must have a pin, or the build is not reproducible. Minimal checks each
 `Source` entry against the `sha256` in the spec, so those entries have a pin already.
 A build can also resolve inputs for itself over the network, such as Go modules or cargo
-crates. Each of these needs a `needs` declaration, and each one is an
-unpinned build input unless a committed lockfile pins it.
+crates. Such a build declares `needs.dns` or `needs.internet`. Each input it
+resolves is an unpinned build input unless a committed lockfile pins it.
 
 Among the fixed environment the sandbox sets for every build are two variables that most
 build systems honour:
