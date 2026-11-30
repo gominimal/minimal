@@ -254,7 +254,8 @@ impl NetGuard for OwnIpGuard {
 /// daemon allocated for this box's registration and handed back (T66), or
 /// one this daemon drew itself — the one debug line per attach names the
 /// address and that distinction, so a log tail can tell an attach that
-/// honored its handed address from one that did not.
+/// honored its handed address from one that did not. A task launch at a
+/// handed address registers no `*.min.internal` name.
 // Left positional: a single call site that has just planned the launch, so a
 // struct would be single-use ceremony.
 #[expect(
@@ -2823,11 +2824,9 @@ mod tests {
     }
 
     /// NET-138: a task run at an address the VM host handed registers no
-    /// `*.min.internal` name. The host files the address as a task row that
-    /// holds no name, and its gate refuses the zone record by closing the
-    /// request unanswered, which the daemon read as an empty status line. A
-    /// task the daemon drew its own address for, as a native daemon does,
-    /// still registers.
+    /// `*.min.internal` name. The host files the address as a task row with
+    /// no name, so the task sends no registration. A task the daemon drew its
+    /// own address for, as a native daemon does, registers.
     #[tokio::test]
     async fn a_task_at_a_handed_address_registers_no_name() {
         let dir = tempfile::TempDir::new().unwrap();

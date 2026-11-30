@@ -2938,7 +2938,7 @@ async fn pump_signals_client_loss_when_channel_sender_drops() {
 
 /// A client that closed its channel left on purpose, and the command
 /// ending with it is the contract: info. A connection that ended with no
-/// close, and an input bound that ran out, stay warnings.
+/// close, and an input bound that ran out, are warnings.
 #[test]
 fn a_closed_channel_ends_the_exec_at_info_and_a_lost_one_warns() {
     use super::{ExecEnd, HeldBound};
