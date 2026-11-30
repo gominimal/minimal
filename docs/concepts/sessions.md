@@ -91,8 +91,6 @@ Useful start options:
 
 - `--name <NAME>` gives the session a stable, human-friendly name you can use
   in place of its id.
-- `--new` creates another session from the same entry, even when a running
-  session holds the entry's name.
 - `--detach` creates the session and returns without attaching. Off a terminal,
   the command requires `--detach`.
 - `--loadout <NAME>` applies a named loadout (repeatable); `--no-loadouts`
@@ -117,10 +115,19 @@ background, and `min session attach` rejoins it later. Changes you make inside s
 the session's workspace; bring them back to the host by pushing them out with
 `git push min://<session>`.
 
-Starting an entry whose name a running session already holds does not reuse
-that session: `min session start` refuses, and creates nothing. Attach to the
-existing session when you mean to rejoin it. Pass `--new` or `--name <NAME>`
-when you want a second session from the same entry. Once two sessions share a
+A start never reuses a session that already exists. Without a name you
+choose, the start gives the session a name. If a session already has that name,
+the new session takes it with a number at the end. You choose the name with
+`--name <NAME>` or with the entry's `[box] name` in `minimal.toml`. If a box on
+the host already has that name, in any state, `min session start` refuses and
+creates nothing. When you can read the box that has the name, the refusal names
+it, its state, and the command that goes back into it. It also names
+`min box rm`, which removes that box and frees the name. Attach
+to the existing session when you mean to rejoin it, or pass another
+`--name <NAME>` for a second session from the same entry. A `--detach` start of
+a session that takes a number prints one line on stderr. The line names the
+name that the session took. The line always names `min box prune`, which
+removes stopped boxes. Once two sessions share a
 project directory, a bare `min session attach` there cannot choose between
 them. When more than one session can match, the command lists them and exits
 with code 2.
