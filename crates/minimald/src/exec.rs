@@ -1125,7 +1125,8 @@ mod logged_command_tests {
     /// masks what is left of it, recording the value's own length.
     #[test]
     fn a_value_the_line_rule_masks_across_elements_stays_masked() {
-        let logged = logged_command(&argv(&["tool", "PASSWORD=\"two", "words\""]));
+        let args = argv(&["tool", "PASSWORD=\"two", "words\""]);
+        let logged = logged_command(&args);
         assert!(!logged.contains("two"), "{logged}");
         assert!(!logged.contains("words"), "{logged}");
         assert_eq!(
@@ -1214,11 +1215,12 @@ mod logged_command_tests {
             logged_command("min://shell curl -H 'X-Api-Key: abc123' https://example.test/"),
             "min://shell curl -H 'X-Api-Key: <redacted:len=6>' https://example.test/"
         );
-        let logged = logged_command(&argv(&[
+        let args = argv(&[
             "sh",
             "-c",
             "curl -H 'X-Api-Key: abc123' https://example.test/",
-        ]));
+        ]);
+        let logged = logged_command(&args);
         assert!(!logged.contains("abc123"), "{logged}");
         assert!(logged.contains("X-Api-Key: <redacted:len=6>"), "{logged}");
     }
