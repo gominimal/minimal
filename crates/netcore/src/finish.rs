@@ -46,6 +46,10 @@
 //! THEOREM FN3: `tables_for` gives the three empty tables of one owner
 //! address, sound, or nothing.
 //!
+//! THEOREM FN4: `admits` says whether an outcome passes the frame: exactly
+//! when a judge was asked and its result admits (`outcome_ok`). No drop of
+//! the first half, and no `Misrouted`, passes.
+//!
 //! Not here: that the tables are locked, and the configuration read, for the
 //! length of both halves. That is the caller's, and is why the two halves
 //! speak of one configuration. Nor that the tables handed over are those of
@@ -55,9 +59,9 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+use crate::cohort::{CohortArm, CohortJudged, judge_cohort};
 #[cfg(verus_keep_ghost)]
-use crate::cohort::cohort_post;
-use crate::cohort::{CohortJudged, judge_cohort};
+use crate::cohort::{cohort_judged_ok, cohort_post};
 use crate::flow::{Flows, Windows};
 use crate::frame::Reason;
 use crate::gate::Stray;
@@ -66,23 +70,24 @@ use crate::ingress::seen_post;
 use crate::ingress::{Heard, Seen, observe};
 use crate::judge::{BoxTables, Judged, judge_row};
 #[cfg(verus_keep_ghost)]
-use crate::judge::{owned_by, owners_same, pins_same, row_post, tinv};
+use crate::judge::{judged_ok, owned_by, owners_same, pins_same, row_post, tinv};
+use crate::node::{NodeArm, NodeJudged, judge_node};
 #[cfg(verus_keep_ghost)]
-use crate::node::node_post;
-use crate::node::{NodeJudged, judge_node};
+use crate::node::{node_judged_ok, node_post};
 use crate::notes::Notes;
 use crate::origin::CohortSpelling;
 #[cfg(verus_keep_ghost)]
 use crate::origin::Sources;
 #[cfg(verus_keep_ghost)]
 use crate::origin::{plan_of, rows_of, sinv, spelling_of};
-use crate::pins::Pins;
+use crate::pins::{Egress, Pins};
 #[cfg(verus_keep_ghost)]
 use crate::pins::{owner_of, pinv};
 #[cfg(verus_keep_ghost)]
 use crate::plan::{spec_cohort, spec_node, spec_proxy_peer};
 #[cfg(verus_keep_ghost)]
 use crate::policy::rules_of;
+use crate::row::RowArm;
 use crate::split::{Arm, Config, First};
 use crate::time::{Instant, Span};
 
@@ -181,6 +186,21 @@ pub open spec fn nodes_tables(c: Config, t: BoxTables) -> bool {
 pub open spec fn cohorts_tables(c: Config, node: BoxTables, pins: Pins) -> bool {
     &&& crate::flow::box_of(node.flows) as int == cohort_from(c.sources)
     &&& owner_of(pins) as int == cohort_from(c.sources)
+}
+
+/// The outcome passes the frame: a judge was asked, and its result admits.
+pub open spec fn outcome_ok(o: Outcome) -> bool {
+    match o {
+        Outcome::NotAFrame(_) => false,
+        Outcome::ShortHeader => false,
+        Outcome::Refused(_) => false,
+        Outcome::RowDns(_) => false,
+        Outcome::CohortDns => false,
+        Outcome::Misrouted => false,
+        Outcome::Row(_, j) => judged_ok(j),
+        Outcome::Node(j) => node_judged_ok(j),
+        Outcome::Cohort(j) => cohort_judged_ok(j),
+    }
 }
 
 } // verus!
@@ -456,6 +476,97 @@ pub fn tables_for(addr: u32, l: TableLimits) -> Option<BoxTables> {
         }
     };
     Some(BoxTables { flows, notes, pins })
+}
+
+/// Whether an outcome passes the frame. FN4.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r == outcome_ok(o),
+))]
+pub fn admits(o: Outcome) -> bool {
+    match o {
+        Outcome::NotAFrame(_) => false,
+        Outcome::ShortHeader => false,
+        Outcome::Refused(_) => false,
+        Outcome::RowDns(_) => false,
+        Outcome::CohortDns => false,
+        Outcome::Misrouted => false,
+        Outcome::Row(_, j) => match j {
+            Judged::ReplyFlow => true,
+            Judged::Refusal => true,
+            Judged::AliasByName => true,
+            Judged::BoxName => true,
+            Judged::BoxNameRefused => false,
+            Judged::Pinned(e) => match e {
+                Egress::ByFlow => true,
+                Egress::Retained => true,
+                Egress::Window => true,
+                Egress::Refused => false,
+            },
+            Judged::Row(arm) => match arm {
+                RowArm::Arp => true,
+                RowArm::LaneAdmit => true,
+                RowArm::Resolver => true,
+                RowArm::Rules => true,
+                RowArm::ControlSurface => false,
+                RowArm::InfraFixed => false,
+                RowArm::InfraPlane => false,
+                RowArm::InfraPrivate => false,
+                RowArm::AliasClosed => false,
+                RowArm::LaneRefuse => false,
+                RowArm::UndeclaredProtocol => false,
+                RowArm::DeniedSubnet => false,
+                RowArm::UndeclaredSubnet => false,
+            },
+        },
+        Outcome::Node(j) => match j {
+            NodeJudged::ReplyFlow => true,
+            NodeJudged::Refusal => true,
+            NodeJudged::Pinned(e) => match e {
+                Egress::ByFlow => true,
+                Egress::Retained => true,
+                Egress::Window => true,
+                Egress::Refused => false,
+            },
+            NodeJudged::Node(arm) => match arm {
+                NodeArm::Arp => true,
+                NodeArm::AliasOpen => true,
+                NodeArm::Sibling => true,
+                NodeArm::Resolver => true,
+                NodeArm::Baseline => true,
+                NodeArm::ControlSurface => false,
+                NodeArm::ProxyRefuse => false,
+                NodeArm::InfraFixed => false,
+                NodeArm::InfraPlane => false,
+                NodeArm::InfraPrivate => false,
+                NodeArm::AliasClosed => false,
+                NodeArm::Unpinned => false,
+            },
+        },
+        Outcome::Cohort(j) => match j {
+            CohortJudged::ReplyFlow => true,
+            CohortJudged::Refusal => true,
+            CohortJudged::Pinned(e) => match e {
+                Egress::ByFlow => true,
+                Egress::Retained => true,
+                Egress::Window => true,
+                Egress::Refused => false,
+            },
+            CohortJudged::Cohort(arm) => match arm {
+                CohortArm::Arp => true,
+                CohortArm::Member => true,
+                CohortArm::LaneAdmit => true,
+                CohortArm::ControlSurface => false,
+                CohortArm::NoMember => false,
+                CohortArm::LaneRefuse => false,
+                CohortArm::AliasClosed => false,
+                CohortArm::Infrastructure => false,
+                CohortArm::Unbounded => false,
+                CohortArm::NeedsPin => false,
+            },
+        },
+    }
 }
 
 #[cfg(test)]

@@ -29,7 +29,9 @@
 
 set -eu
 
-VERUS_VERSION="${VERUS_VERSION:-0.2026.11.02.8bf68ee}"
+# Not read from the environment: the workflow installs the release it names,
+# and a pin that differs from this one fails here.
+VERUS_VERSION="0.2026.11.02.8bf68ee"
 # The default resource limit is 10. The lane runs at 0.3: the proofs are kept
 # passing there, and each change is also checked at 0.2 with six solver seeds
 # before it lands, so a proof that has drifted fails here long before it
@@ -126,6 +128,6 @@ locks() {
     fi
 }
 
-expect netcore 712
+expect netcore 713
 
 exit "$failed"

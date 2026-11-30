@@ -55,7 +55,7 @@ A module uses modules of its own layer and of the layers below, and no other.
 | | `answer` | A DNS answer, from the addresses a reply carried to what the box's tables hold | TA1 to TA5 |
 | 5, composition | `gate` | Types the composition modules share, and statements about specifications: what empty tables admit, a rule for which DNS table a question and an answer belong to, the floor | GR1, GD1, GD2 |
 | | `split` | Entry points for the part of a decision that reads no table, from a frame's bytes, and the operations of the configuration they read | SP1, EP1 to EP3, CF1 |
-| | `finish` | Entry points that take a frame's facts through one box's tables to an outcome, in both directions | FN1 to FN3 |
+| | `finish` | Entry points that take a frame's facts through one box's tables to an outcome, in both directions, and whether an outcome passes | FN1 to FN4 |
 | | `ingress` | What a frame toward a box does to that box's tables | IG1, IG2, IG3 |
 | | `isolation` | A decision is settled by what the deciding box's tables hold; every admit has a reason | IS1, IS2 |
 | | `report` | The table of rules for an egress decision, a stateless arm, a short transport header and what is no frame | RP1 |
@@ -81,7 +81,7 @@ A theorem here says "if the caller and the world are as assumed". `axioms/REGIST
 - That the rules given to the configuration are the compiled rules of the manifest (NC7), and that box names are what they stand for (NC4).
 - That the configuration a frame was routed with is the one its decision is finished with (NC20), that each call is handed the tables of the box it names and a true `published` (NC44, NC45), and that the configuration is changed only through its own operations (NC32).
 - That a DNS answer's addresses are put through the floor before `answer::answer` (NC40), and which DNS table a question and an answer go to (NC16, NC17).
-- What the caller's calls come to together. A theorem here is about one call. The caller composes the calls itself, across threads and across registry changes, and nothing proves that composition (NC21, NC24). What the caller does with an outcome, admit or drop and the rule it reports, is its own (RP1).
+- What the caller's calls come to together. A theorem here is about one call. The caller composes the calls itself, across threads and across registry changes, and nothing proves that composition (NC21, NC24). Whether an outcome passes the frame the caller asks of `finish::admits` (FN4); the kind of admit and the rule it reports are its own (RP1).
 
 No public function takes a row index or trusts a list length: a row is named by its address, and a DNS answer of more than 65,535 addresses changes no table. Results do carry a row's index, and NC10 says how long a caller may keep one.
 
