@@ -290,7 +290,8 @@ code 2. Use the command on the right in its place.
 | `min stop` | `min host stop <host>`. `min host list` prints the host names |
 
 `min` reads the provider name `local-minimald` as `local`. After such a
-command ends, `min` prints a hint that names `local`. Use `--provider local`.
+command ends, `min` prints a hint that names `local`. Release 0.9 removes
+`local-minimald`, so use `--provider local`.
 
 ## See also
 
