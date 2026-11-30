@@ -218,8 +218,8 @@ on it. Then the workflow does these things, in this order:
 2. It moves `stable` to `X.Y.Z`. Users of the install script get the new
    version from this point.
 3. It tells the docs site to rebuild from the release commit.
-4. It publishes the draft GitHub Release, which creates the `vX.Y.Z` tag and
-   marks the release Latest.
+4. It creates the annotated `vX.Y.Z` tag on the release commit, then publishes
+   the draft GitHub Release onto it and marks the release Latest.
 5. It reports the version to `gominimal/release-ops`, which appends it to
    `releases` in `rotation.yaml`.
 
@@ -933,8 +933,10 @@ To start the next version with a candidate, change the PR to `X.Y.Z-rc1` before
 you merge it.
 
 **Release publish.** A `stable` promotion that is not a dry run then runs
-the `publish` job. It publishes the draft `vX.Y.Z`. Publication creates the
-tag on the release commit. It does not start a build. The job fails if the
+the `publish` job. It creates `vX.Y.Z` as an annotated tag on the release
+commit, so plain `git describe` finds it, then publishes the draft onto that
+tag. If the tag already exists on the release commit, it keeps it. It does not
+start a build. The job fails if the
 release does not exist. If the release is already public, the job changes
 nothing, but it fails if the `vX.Y.Z` tag is missing or is not on the
 release commit. For a nightly commit hash, it prints a notice and does
