@@ -153,6 +153,7 @@ use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -171,8 +172,9 @@ use netcore::gate::Stray;
 use netcore::ingress::Seen;
 use netcore::judge::SentKind;
 use netcore::node::NodeArm;
+use netcore::notes::Noted;
 use netcore::row::RowArm;
-use netcore::split::{Arm, First, IngressFor};
+use netcore::split::{Arm, First};
 use switch::{DEFAULT_MTU, RESERVED_LOCAL_RANGE};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -182,7 +184,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::bep_attach::{BoxId, BoxIdText};
 use crate::box_registry::{AskedFor, BoxRecord, BoxTable, KernelPorts, NotRecorded, RowWithdrawal};
-use crate::net::kernel_config::{Answered, AtCap, Recorded, Whose};
+use crate::net::kernel_config::{Answered, AtCap, Recorded, Toward, Whose};
 
 use super::baseline::{self, NodeBaselinePhase, NodePlaneBaseline};
 use super::dns_pins;
@@ -4808,20 +4810,15 @@ async fn relay_switch_frames_to_guest(
         // names none rather than a made-up address. A refusal below (the
         // proxy's opening packet, a flow at the box's cap) drops the permit
         // unused, which hands its room back. The kernel reads the frame
-        // once, here, for both the line and the observations below: a TCP or
-        // UDP first fragment without a whole header is dropped and recorded
-        // nowhere, and a frame whose destination has no tables is delivered
-        // and recorded nowhere.
-        let (facts, l4, observed) = match toward_guest(&frame[..n], &table) {
+        // once, here, for the line: a TCP or UDP first fragment without a
+        // whole header is dropped and recorded nowhere. Whose tables the
+        // frame is for is read when it is recorded, below.
+        let (facts, l4) = match toward_guest(&frame[..n], &table) {
             TowardGuest::Drop { dst, rule, cause } => {
                 limiter.warn_toward_guest(dst, Who::of(&table, dst), rule, cause);
                 continue;
             }
-            TowardGuest::Deliver {
-                facts,
-                l4,
-                observed,
-            } => (facts, l4, observed),
+            TowardGuest::Deliver { facts, l4 } => (facts, l4),
         };
         let permit = match guest.try_reserve() {
             Ok(permit) => permit,
@@ -4878,8 +4875,8 @@ async fn relay_switch_frames_to_guest(
         // A frame meeting the configuration's lock or its box's tables'
         // poisoned, or one for a row that has no tables, is recorded nowhere
         // and dropped under the internal rule, with the cause.
-        let recorded = match table.kernel_ingress(&frame[..n], published, now_k) {
-            Ok(recorded) => recorded,
+        let toward = match table.kernel_ingress(&frame[..n], published, now_k) {
+            Ok(toward) => toward,
             Err(unrecorded) => {
                 let dst = match &facts {
                     Facts::V4(v) => Some(v.dst.to_be_bytes()),
@@ -4893,25 +4890,9 @@ async fn relay_switch_frames_to_guest(
                 continue;
             }
         };
-        let heard = l4.filter(|_| observed);
-        let record = heard
-            .as_ref()
-            .and_then(|pkt| table.by_source(pkt.dst.ip().octets()));
-        // A line names the box only while the row the registry holds at the
-        // destination is the one whose tables the kernel recorded the frame
-        // in; a drop is said whether or not a row is held there.
-        if let Some(said) = &recorded {
-            let at = heard.as_ref().map(|pkt| {
-                let named = record.as_deref().filter(|record| {
-                    said.generation
-                        .is_none_or(|generation| generation == record.generation())
-                });
-                (pkt, named)
-            });
-            if !deliver_toward_guest(said, at, &limiter) {
-                continue;
-            }
-        }
+        let Some((heard, record)) = settle_toward_guest(&toward, l4, &table, &limiter) else {
+            continue;
+        };
         // A TCP frame delivered at a published port is also noted in the
         // forwarded-flow table: the connection it belongs to rides one of
         // the box's forwards, and the box's end resets it
@@ -4924,7 +4905,9 @@ async fn relay_switch_frames_to_guest(
         }
         // A DNS answer toward a box with tables, from the kernel's reading of
         // the datagram.
-        if observed && let Some((pkt, datagram)) = kernel_facts::udp_datagram(&frame[..n], &facts) {
+        if toward.observed
+            && let Some((pkt, datagram)) = kernel_facts::udp_datagram(&frame[..n], &facts)
+        {
             // The kernel's DNS tables take the answer, read by the kernel's
             // own reader, and the DNS lines are said from what they made of
             // it. Nothing they say changes the frame.
@@ -5925,8 +5908,7 @@ fn alias_exposures(
 /// DNS admission as its kind's lift does (a row's, the node's baseline, a
 /// `host_ip` box); a stateless arm under the rule the kernel reports for it.
 /// Whether the frame passes is the kernel's to say (`finish::admits`): where
-/// [`outcome_line`] differs from it the frame is dropped and said as a
-/// misrouted one is.
+/// [`outcome_line`] differs from it the frame is dropped ([`agreed`]).
 fn outcome_verdict(
     outcome: netcore::finish::Outcome,
     src: [u8; 4],
@@ -5934,16 +5916,66 @@ fn outcome_verdict(
     members: usize,
     table: &BoxTable,
 ) -> Result<GateAdmit, GateDrop> {
-    let verdict = outcome_line(outcome, src, frame, members, table);
-    if verdict.is_ok() == netcore::finish::admits(outcome) {
-        verdict
-    } else {
-        Err(GateDrop::Internal {
-            src: Some(src),
-            dst: frame.dst,
-            cause: InternalCause::Misrouted,
-        })
+    let line = outcome_line(outcome, src, frame, members, table);
+    agreed(
+        line,
+        netcore::finish::admits(outcome),
+        outcome,
+        src,
+        frame.dst,
+    )
+}
+
+/// How many frames the gate dropped because its own match and the network
+/// kernel differed on whether the frame passes.
+static DISAGREED: AtomicU64 = AtomicU64::new(0);
+
+/// Says as an error, and counts, that the gate's own match gave `what`
+/// another fate than the kernel's function, which says `passes`.
+fn say_disagreed(what: &dyn std::fmt::Debug, passes: bool) {
+    let count = DISAGREED.fetch_add(1, Ordering::Relaxed) + 1;
+    tracing::error!(
+        outcome = ?what,
+        kernel_passes = passes,
+        disagreed = count,
+        "the gate's own match and the network kernel differ on whether a frame passes; \
+         the frame is dropped"
+    );
+}
+
+/// `line` when it passes the frame exactly when the kernel does (`passes`,
+/// from `finish::admits`). Otherwise the gate's match is at fault, not the
+/// kernel's step: the frame is dropped under [`INTERNAL_RULE`] with
+/// [`InternalCause::Disagreed`], said as an error and counted.
+fn agreed(
+    line: Result<GateAdmit, GateDrop>,
+    passes: bool,
+    outcome: netcore::finish::Outcome,
+    src: [u8; 4],
+    dst: Option<[u8; 4]>,
+) -> Result<GateAdmit, GateDrop> {
+    if line.is_ok() == passes {
+        return line;
     }
+    say_disagreed(&outcome, passes);
+    Err(GateDrop::Internal {
+        src: Some(src),
+        dst,
+        cause: InternalCause::Disagreed,
+    })
+}
+
+/// `line`, the relay's own answer to whether a frame toward a guest is
+/// delivered, when the kernel gives the same for what the frame did to its
+/// box's tables (`ingress::delivers`). Otherwise the frame is dropped, said
+/// as an error and counted.
+fn delivery_agreed(line: bool, seen: Seen) -> bool {
+    let delivers = netcore::ingress::delivers(seen);
+    if line == delivers {
+        return line;
+    }
+    say_disagreed(&seen, delivers);
+    false
 }
 
 /// An outcome's admit by its kind, or its drop with what the line names.
@@ -6095,12 +6127,10 @@ enum TowardGuest {
         rule: &'static str,
         cause: Option<InternalCause>,
     },
-    /// Delivered. `observed` says whether the frame's destination has
-    /// tables the daemon keeps, found by its address.
+    /// Delivered, unless the tables it is recorded in say otherwise.
     Deliver {
         facts: Facts,
         l4: Option<dns_pins::L4Packet>,
-        observed: bool,
     },
 }
 
@@ -6286,6 +6316,14 @@ fn say_answer(
             "passing a DNS reply the kernel's reader does not read through unpinned on the host"
         );
     }
+    if said.cut {
+        tracing::debug!(
+            switch_addr = %Ipv4Addr::from(dst),
+            namespace = namespace.as_deref().map(tracing::field::display),
+            "a DNS reply holds more addresses or aliases than the kernel's reader keeps; \
+             the rest are not admitted on the host"
+        );
+    }
     for taken in &said.taken {
         let (source, record) = match taken.whose {
             Whose::Row(at) => (at, row_at(at)),
@@ -6402,8 +6440,19 @@ fn say_answer(
 /// take, which the kernel's choice of tables by the frame's destination
 /// never gives and which is said as an error. Delivered: everything else; a
 /// record it opened is said at debug, and the box's first record and the
-/// table's first fill once each.
+/// table's first fill once each. Whether the frame is delivered is the
+/// kernel's to say (`ingress::delivers`): where the match here differs from
+/// it the frame is dropped ([`delivery_agreed`]).
 fn deliver_toward_guest(
+    said: &Recorded,
+    at: Option<(&dns_pins::L4Packet, Option<&BoxRecord>)>,
+    limiter: &DropLimiter,
+) -> bool {
+    delivery_agreed(deliver_line(said, at, limiter), said.seen)
+}
+
+/// [`deliver_toward_guest`]'s lines, and the relay's own answer.
+fn deliver_line(
     said: &Recorded,
     at: Option<(&dns_pins::L4Packet, Option<&BoxRecord>)>,
     limiter: &DropLimiter,
@@ -6433,7 +6482,7 @@ fn deliver_toward_guest(
             }
             false
         }
-        Seen::Flow(Inbound::NotThisBox) => {
+        Seen::Flow(Inbound::NotThisBox) | Seen::Noted(Noted::NotThisBox) => {
             tracing::error!(
                 destination = ?at.map(|(pkt, _)| *pkt.dst.ip()),
                 "the network kernel's tables for the frame's destination belong to another box; \
@@ -6473,9 +6522,48 @@ fn deliver_toward_guest(
             true
         }
         Seen::Passed
-        | Seen::Noted(_)
+        | Seen::Noted(
+            Noted::Noted | Noted::Renoted | Noted::NotAConnect | Noted::ClientAtQuota | Noted::Full,
+        )
         | Seen::Flow(Inbound::Refreshed { .. } | Inbound::Ended | Inbound::Untracked) => true,
     }
+}
+
+/// What the relay reads of a frame toward a guest it delivers: the frame's
+/// addressing and the row the registry holds at its destination, each `None`
+/// unless the destination has tables.
+type Delivered = (Option<dns_pins::L4Packet>, Option<Arc<BoxRecord>>);
+
+/// Says what the kernel's tables made of a frame toward a guest (`toward`,
+/// from [`BoxTable::kernel_ingress`]) and settles whether the relay delivers
+/// it: `None` is a drop. Whether the destination has tables is read from
+/// `toward`, the reading the frame was recorded under, and from nothing
+/// earlier. A line names the box only while the row the registry holds at
+/// the destination is the one whose tables the kernel recorded the frame in;
+/// a drop is said whether or not a row is held there.
+fn settle_toward_guest(
+    toward: &Toward,
+    l4: Option<dns_pins::L4Packet>,
+    table: &BoxTable,
+    limiter: &DropLimiter,
+) -> Option<Delivered> {
+    let heard = l4.filter(|_| toward.observed);
+    let record = heard
+        .as_ref()
+        .and_then(|pkt| table.by_source(pkt.dst.ip().octets()));
+    if let Some(said) = &toward.recorded {
+        let at = heard.as_ref().map(|pkt| {
+            let named = record.as_deref().filter(|record| {
+                said.generation
+                    .is_none_or(|generation| generation == record.generation())
+            });
+            (pkt, named)
+        });
+        if !deliver_toward_guest(said, at, limiter) {
+            return None;
+        }
+    }
+    Some((heard, record))
 }
 
 /// The gate's decision for one frame toward a guest (`bytes`): the kernel
@@ -6490,7 +6578,7 @@ fn deliver_toward_guest(
 /// of the box it is for. A frame that meets the configuration's lock
 /// poisoned is dropped under [`INTERNAL_RULE`] and recorded nowhere.
 fn toward_guest(bytes: &[u8], table: &BoxTable) -> TowardGuest {
-    let Ok((heard, whose, facts)) = table.ingress_first(bytes) else {
+    let Ok((heard, _, facts)) = table.ingress_first(bytes) else {
         let dst = match netcore::frame::parse_frame(bytes) {
             Facts::V4(v) => Some(v.dst.to_be_bytes()),
             Facts::Arp { .. } | Facts::Other(_) => None,
@@ -6514,7 +6602,6 @@ fn toward_guest(bytes: &[u8], table: &BoxTable) -> TowardGuest {
     }
     TowardGuest::Deliver {
         l4: kernel_facts::l4_packet(&facts),
-        observed: !matches!(whose, IngressFor::NotARow),
         facts,
     }
 }
@@ -6755,9 +6842,13 @@ enum InternalCause {
     /// held; nothing is decided under it.
     Poisoned,
     /// The finish step was handed a frame of another kind, or tables that
-    /// are not its box's: no judge was asked. A broken invariant, not a
-    /// case: no test takes it.
+    /// are not its box's, or a row's frame met no tables: no judge was
+    /// asked. A broken invariant, not a case.
     Misrouted,
+    /// The gate's own match of an outcome and the kernel's function differ
+    /// on whether the frame passes ([`agreed`]): the match is at fault. A
+    /// broken invariant, not a case.
+    Disagreed,
 }
 
 impl InternalCause {
@@ -6768,6 +6859,9 @@ impl InternalCause {
             Self::RowChanged => "the records the frame was decided for changed after each answer",
             Self::Poisoned => "a lock the frame is decided under was poisoned by a panic",
             Self::Misrouted => MISROUTED_CAUSE,
+            Self::Disagreed => {
+                "the gate's own match and the network kernel differ on whether the frame passes"
+            }
         }
     }
 }
@@ -16913,17 +17007,124 @@ mod tests {
 
     /// Every outcome the kernel can return gets an admit exactly when the
     /// kernel says it passes, so the guard in `outcome_verdict` drops none
-    /// of them.
+    /// of them; and a drop's rule is the one the kernel's report tables give
+    /// the outcome. `listed` does not compile when an outcome is added that
+    /// the lists below do not hold.
     #[test]
     fn every_outcome_is_admitted_exactly_when_the_kernel_says_it_passes() {
         use netcore::cohort::{CohortArm, CohortJudged};
         use netcore::finish::Outcome;
         use netcore::frame::Reason;
-        use netcore::gate::Stray;
+        use netcore::gate::{Decision, Stray};
         use netcore::judge::Judged;
         use netcore::node::{NodeArm, NodeJudged};
         use netcore::pins::Egress;
+        use netcore::report::{self, Reported};
         use netcore::row::RowArm;
+        fn listed(outcome: Outcome) {
+            match outcome {
+                Outcome::ShortHeader
+                | Outcome::CohortDns
+                | Outcome::Misrouted
+                | Outcome::RowDns(_)
+                | Outcome::Refused(Stray::ControlSurface | Stray::Unregistered | Stray::Unknown)
+                | Outcome::NotAFrame(
+                    Reason::Short
+                    | Reason::Ipv6
+                    | Reason::Vlan
+                    | Reason::OtherEtherType
+                    | Reason::ArpShape
+                    | Reason::BadVersion
+                    | Reason::BadHeaderLength
+                    | Reason::BadTotalLength,
+                )
+                | Outcome::Row(
+                    _,
+                    Judged::ReplyFlow
+                    | Judged::Refusal
+                    | Judged::AliasByName
+                    | Judged::BoxName
+                    | Judged::BoxNameRefused
+                    | Judged::Pinned(
+                        Egress::ByFlow | Egress::Retained | Egress::Window | Egress::Refused,
+                    )
+                    | Judged::Row(
+                        RowArm::Arp
+                        | RowArm::Resolver
+                        | RowArm::Rules
+                        | RowArm::LaneAdmit
+                        | RowArm::ControlSurface
+                        | RowArm::InfraFixed
+                        | RowArm::InfraPlane
+                        | RowArm::InfraPrivate
+                        | RowArm::AliasClosed
+                        | RowArm::LaneRefuse
+                        | RowArm::UndeclaredProtocol
+                        | RowArm::DeniedSubnet
+                        | RowArm::UndeclaredSubnet,
+                    ),
+                )
+                | Outcome::Node(
+                    NodeJudged::ReplyFlow
+                    | NodeJudged::Refusal
+                    | NodeJudged::Pinned(
+                        Egress::ByFlow | Egress::Retained | Egress::Window | Egress::Refused,
+                    )
+                    | NodeJudged::Node(
+                        NodeArm::Arp
+                        | NodeArm::AliasOpen
+                        | NodeArm::Sibling
+                        | NodeArm::Resolver
+                        | NodeArm::Baseline
+                        | NodeArm::ControlSurface
+                        | NodeArm::ProxyRefuse
+                        | NodeArm::InfraFixed
+                        | NodeArm::InfraPlane
+                        | NodeArm::InfraPrivate
+                        | NodeArm::AliasClosed
+                        | NodeArm::Unpinned,
+                    ),
+                )
+                | Outcome::Cohort(
+                    CohortJudged::ReplyFlow
+                    | CohortJudged::Refusal
+                    | CohortJudged::Pinned(
+                        Egress::ByFlow | Egress::Retained | Egress::Window | Egress::Refused,
+                    )
+                    | CohortJudged::Cohort(
+                        CohortArm::Arp
+                        | CohortArm::Member
+                        | CohortArm::LaneAdmit
+                        | CohortArm::ControlSurface
+                        | CohortArm::NoMember
+                        | CohortArm::LaneRefuse
+                        | CohortArm::AliasClosed
+                        | CohortArm::Infrastructure
+                        | CohortArm::Unbounded
+                        | CohortArm::NeedsPin,
+                    ),
+                ) => {}
+            }
+        }
+        // The rule the kernel's report tables give an outcome: `None` for an
+        // admit.
+        let kernel_rule = |outcome: Outcome| {
+            let reported = match outcome {
+                Outcome::NotAFrame(why) => Reported::Rule(report::not_a_frame(why)),
+                Outcome::ShortHeader => Reported::Rule(report::SHORT_HEADER_OUT),
+                Outcome::RowDns(_) | Outcome::CohortDns => Reported::Rule(report::DENY_ALL_DNS),
+                Outcome::Misrouted => Reported::Internal,
+                Outcome::Refused(stray) => report::egress(Decision::Refused(stray), false),
+                Outcome::Row(index, judged) => report::egress(Decision::Row(index, judged), false),
+                Outcome::Node(judged) => report::egress(Decision::Node(judged), false),
+                Outcome::Cohort(judged) => report::egress(Decision::Cohort(judged), false),
+            };
+            match reported {
+                Reported::Rule(report::NONE) => None,
+                Reported::Rule(rule) => Some(super::rule_name(rule)),
+                Reported::Internal => Some(super::INTERNAL_RULE),
+            }
+        };
         let lifts = [
             Egress::ByFlow,
             Egress::Retained,
@@ -17033,6 +17234,7 @@ mod tests {
             ),
         );
         for outcome in outcomes {
+            listed(outcome);
             let line = super::outcome_line(outcome, LEASE, &frame, 1, &table);
             assert_eq!(
                 line.is_ok(),
@@ -17040,9 +17242,139 @@ mod tests {
                 "{outcome:?} is given {line:?}"
             );
             assert_eq!(
+                line.as_ref().err().map(GateDrop::rule),
+                kernel_rule(outcome),
+                "{outcome:?} is given {line:?}"
+            );
+            assert_eq!(
                 super::outcome_verdict(outcome, LEASE, &frame, 1, &table),
                 line,
                 "{outcome:?}"
+            );
+        }
+    }
+
+    /// The two guards: a frame the gate's own match passes and the kernel
+    /// does not, or the other way round, is dropped, in both directions,
+    /// with a cause of its own, said as an error and counted. Where the two
+    /// agree the match's answer stands.
+    #[test]
+    fn a_fate_the_kernel_does_not_share_is_a_drop_with_a_cause_of_its_own() {
+        use netcore::finish::Outcome;
+        use netcore::ingress::Seen;
+        use std::sync::atomic::Ordering;
+        let (log, _guard) = capture_log();
+        let before = super::DISAGREED.load(Ordering::Relaxed);
+        let dst = Some([203, 0, 113, 7]);
+        let disagreed = Err(GateDrop::Internal {
+            src: Some(LEASE),
+            dst,
+            cause: InternalCause::Disagreed,
+        });
+        let refused = Err(GateDrop::UnknownSource { src: LEASE });
+        assert_eq!(
+            super::agreed(Ok(GateAdmit::Row), false, Outcome::Misrouted, LEASE, dst),
+            disagreed
+        );
+        assert_eq!(
+            super::agreed(refused, true, Outcome::Misrouted, LEASE, dst),
+            disagreed
+        );
+        assert_eq!(
+            super::agreed(Ok(GateAdmit::Row), true, Outcome::Misrouted, LEASE, dst),
+            Ok(GateAdmit::Row)
+        );
+        assert_eq!(
+            super::agreed(refused, false, Outcome::Misrouted, LEASE, dst),
+            refused
+        );
+        assert!(!super::delivery_agreed(true, Seen::ProxyOpening));
+        assert!(!super::delivery_agreed(false, Seen::Passed));
+        assert!(super::delivery_agreed(true, Seen::Passed));
+        assert!(!super::delivery_agreed(false, Seen::ProxyOpening));
+        assert!(
+            super::DISAGREED.load(Ordering::Relaxed) >= before + 4,
+            "each disagreement is counted"
+        );
+        assert_eq!(
+            log.contents()
+                .matches("the gate's own match and the network kernel differ")
+                .count(),
+            4,
+            "{}",
+            log.contents()
+        );
+    }
+
+    /// Every result the kernel's tables can give a frame toward a guest is
+    /// delivered exactly when the kernel says so, so the guard in
+    /// `deliver_toward_guest` drops none of them. `listed` does not compile
+    /// when a result is added that the list below does not hold.
+    #[test]
+    fn every_result_toward_a_guest_is_delivered_exactly_when_the_kernel_says() {
+        use netcore::flow::Inbound;
+        use netcore::ingress::Seen;
+        use netcore::notes::Noted;
+        fn listed(seen: Seen) {
+            match seen {
+                Seen::Passed
+                | Seen::ProxyOpening
+                | Seen::Noted(
+                    Noted::Noted
+                    | Noted::Renoted
+                    | Noted::NotAConnect
+                    | Noted::NotThisBox
+                    | Noted::ClientAtQuota
+                    | Noted::Full,
+                )
+                | Seen::Flow(
+                    Inbound::Opened
+                    | Inbound::Refreshed { .. }
+                    | Inbound::Ended
+                    | Inbound::Untracked
+                    | Inbound::NotThisBox
+                    | Inbound::TableFull,
+                ) => {}
+            }
+        }
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register(web_registration());
+        let table = registry.table();
+        let dial = forwarded(40000, true, boxes::core::egress::TCP_SYN);
+        let mut said = table
+            .kernel_ingress(&dial, true, table.kernel_now())
+            .expect("no lock is poisoned")
+            .recorded
+            .expect("the box's tables take the frame");
+        let pkt = parse_l4(&dial).expect("the dial is a whole segment");
+        let record = table.by_source(LEASE).expect("the box's row is held");
+        let limiter = DropLimiter::new();
+        for seen in [
+            Seen::Passed,
+            Seen::ProxyOpening,
+            Seen::Noted(Noted::Noted),
+            Seen::Noted(Noted::Renoted),
+            Seen::Noted(Noted::NotAConnect),
+            Seen::Noted(Noted::NotThisBox),
+            Seen::Noted(Noted::ClientAtQuota),
+            Seen::Noted(Noted::Full),
+            Seen::Flow(Inbound::Opened),
+            Seen::Flow(Inbound::Refreshed { replied: false }),
+            Seen::Flow(Inbound::Refreshed { replied: true }),
+            Seen::Flow(Inbound::Ended),
+            Seen::Flow(Inbound::Untracked),
+            Seen::Flow(Inbound::NotThisBox),
+            Seen::Flow(Inbound::TableFull),
+        ] {
+            listed(seen);
+            said.seen = seen;
+            let at = Some((&pkt, Some(&*record)));
+            let line = super::deliver_line(&said, at, &limiter);
+            assert_eq!(line, netcore::ingress::delivers(seen), "{seen:?}");
+            assert_eq!(
+                super::deliver_toward_guest(&said, at, &limiter),
+                line,
+                "{seen:?}"
             );
         }
     }
@@ -17212,6 +17544,23 @@ mod tests {
                 cause: Some(InternalCause::Poisoned),
             }
         ));
+        assert_eq!(
+            table
+                .kernel_ingress(&toward, false, table.kernel_now())
+                .map(|_| ()),
+            Err(crate::net::kernel_config::Unrecorded::Poisoned),
+            "a frame toward a guest is recorded nowhere"
+        );
+        let open: Arc<[_]> = Arc::from(vec![crate::net::egress_gate::test_support::NC7_EXPOSURE]);
+        let (_other, sound, _) = one_row(None);
+        assert!(
+            sound.push_exposures(&open),
+            "a configuration takes a new exposure list"
+        );
+        assert!(
+            !table.push_exposures(&open),
+            "a poisoned one is left as it is"
+        );
 
         assert!(registry.withdraw(Ipv4Addr::from(LEASE)).is_some());
         assert!(table.by_source(LEASE).is_none(), "the row is withdrawn");
@@ -23978,7 +24327,10 @@ mod tests {
 
     /// A frame refused at the reply table's cap, and the proxy's opening
     /// packet, are said when the registry holds no row at the destination
-    /// by then: the line names the address and no box.
+    /// by then: the line names the address and no box. Through what the
+    /// relay calls once the frame is recorded: the row is withdrawn between
+    /// the recording and the line. A frame whose destination had no tables
+    /// when it was recorded is delivered and nothing is said of it.
     #[test]
     fn a_refused_delivery_is_said_when_no_row_is_held_at_its_destination() {
         use netcore::flow::Inbound;
@@ -23988,12 +24340,13 @@ mod tests {
         registry.register(web_registration());
         let table = registry.table();
         let dial = forwarded(40000, true, boxes::core::egress::TCP_SYN);
-        let mut said = table
-            .kernel_for_tests()
-            .record_toward_guest_said(&dial, true, table.kernel_now())
-            .expect("no lock is poisoned")
-            .expect("the box's tables take the frame");
-        let pkt = parse_l4(&dial).expect("the dial is a whole segment");
+        let mut toward = table
+            .kernel_ingress(&dial, true, table.kernel_now())
+            .expect("no lock is poisoned");
+        assert!(toward.observed, "the destination has tables");
+        let mut said = toward.recorded.expect("the box's tables take the frame");
+        assert!(registry.withdraw(Ipv4Addr::from(LEASE)).is_some());
+        let limiter = DropLimiter::new();
         for (seen, line) in [
             (
                 Seen::Flow(Inbound::TableFull),
@@ -24005,12 +24358,30 @@ mod tests {
             ),
         ] {
             said.seen = seen;
+            toward.recorded = Some(said);
+            let pkt = parse_l4(&dial).expect("the dial is a whole segment");
             assert!(
-                !super::deliver_toward_guest(&said, Some((&pkt, None)), &DropLimiter::new()),
+                super::settle_toward_guest(&toward, Some(pkt), &table, &limiter).is_none(),
                 "the frame is dropped"
             );
             assert!(log.contents().contains(line), "{}", log.contents());
         }
+        let unheld = table
+            .kernel_ingress(&dial, true, table.kernel_now())
+            .expect("no lock is poisoned");
+        assert_eq!(
+            (unheld.observed, unheld.recorded),
+            (false, None),
+            "the destination has no tables now"
+        );
+        let pkt = parse_l4(&dial).expect("the dial is a whole segment");
+        assert!(
+            matches!(
+                super::settle_toward_guest(&unheld, Some(pkt), &table, &limiter),
+                Some((None, None))
+            ),
+            "a frame for no box is delivered"
+        );
     }
 
     /// Through the relay, with a note table of one: another client's connect
@@ -25853,7 +26224,15 @@ mod tests {
             )
         };
         assert!(matches!(ask(40000), Ok(Some(_))), "the box asks its name");
+        assert!(
+            table.kernel_asks_names(LEASE, false),
+            "its question meets a table that holds names"
+        );
         registry.poison_kernel_for_tests();
+        assert!(
+            !table.kernel_asks_names(LEASE, false),
+            "under a poisoned lock no line is said of a question"
+        );
         assert!(
             matches!(ask(40001), Err(crate::box_registry::NotRecorded::Poisoned)),
             "the question is recorded nowhere"

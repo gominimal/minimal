@@ -364,8 +364,7 @@ impl Offered<'_> {
     }
 
     /// What the lines about `answer` read, from the table `held` names by
-    /// `number`, checked by `rules`. The
-    /// addresses it refused for room are counted for the table.
+    /// `number`, checked by `rules`.
     fn taken<T>(
         &self,
         whose: Whose,
@@ -685,6 +684,17 @@ pub(crate) struct Recorded {
     pub(crate) generation: Option<u64>,
 }
 
+/// A frame toward a guest after its second reading, the one it was recorded
+/// under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Toward {
+    /// The frame's destination is a row's address, the node's or the
+    /// cohort's, by the configuration this reading read.
+    pub(crate) observed: bool,
+    /// What the frame did to its box's tables, when it reached them.
+    pub(crate) recorded: Option<Recorded>,
+}
+
 /// Whose DNS table took an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Whose {
@@ -726,6 +736,10 @@ pub(crate) struct Answered {
     /// Why the kernel's reader did not read the datagram as an answer, when
     /// it did not: no table was offered it.
     pub(crate) unread: Option<dnsa::Unread>,
+    /// The answer held more addresses, or its aliases reached more names,
+    /// than the kernel's reader keeps (`dnsa::MAX_ADDRS`,
+    /// `dnsa::MAX_CHAIN`): the rest were offered to no table.
+    pub(crate) cut: bool,
     /// What each table offered the answer did, in the order offered.
     pub(crate) taken: Vec<Taken>,
     /// The generation of the registry record whose row's tables are at the
@@ -1337,7 +1351,11 @@ impl KernelConfig {
     /// again from its kept policy by the builders a registration uses. The
     /// members, the baseline and the alias are kept. Tables are kept only
     /// for the registration they were made for, and never when their lock
-    /// was poisoned: such a row, the node or the cohort gets empty ones.
+    /// was poisoned: such a row, the node or the cohort gets empty ones. A
+    /// row the builders refuse again is said and has no row in the
+    /// configuration afterwards, while the registry still holds it: its own
+    /// frames are dropped as an unregistered source's, and a frame toward it
+    /// is delivered and recorded nowhere.
     pub(crate) fn rebuild<'a>(
         &mut self,
         rows: impl IntoIterator<Item = (Ipv4Addr, RowShape<'a>)>,
@@ -1714,25 +1732,27 @@ impl KernelConfig {
     ) -> Option<Seen> {
         self.record_toward_guest_said(bytes, published, now)
             .ok()
-            .flatten()
+            .and_then(|toward| toward.recorded)
             .map(|recorded| recorded.seen)
     }
 
     /// [`Self::record_toward_guest`], with what the lines about the frame
     /// read: whether it opened the box's first record or filled its reply
     /// table (each once for these tables), how many records it ended, and
-    /// the table's fill after it. A frame the table refuses at its cap is
-    /// counted for the box. [`Unrecorded`] when the tables' lock was
-    /// poisoned, or the frame is for a row that has no tables (counted and
-    /// said as the egress leg's misrouted frame is): nothing is recorded,
-    /// and the frame is not delivered.
+    /// the table's fill after it; and whether the frame's destination has
+    /// tables at all, by this reading. [`Unrecorded`] when the tables' lock
+    /// was poisoned, or the frame is for a row that has no tables (counted
+    /// and said as the egress leg's misrouted frame is): nothing is
+    /// recorded, and the frame is not delivered.
     pub(crate) fn record_toward_guest_said(
         &self,
         bytes: &[u8],
         published: bool,
         now: KernelInstant,
-    ) -> Result<Option<Recorded>, Unrecorded> {
+    ) -> Result<Toward, Unrecorded> {
         let (heard, whose, facts) = self.config.ingress_first(bytes);
+        let observed = !matches!(whose, IngressFor::NotARow);
+        let toward = |recorded| Toward { observed, recorded };
         let (held, generation) = match whose {
             IngressFor::Row(_) => match facts {
                 Facts::V4(v) => match self.row_tables.get(&v.dst) {
@@ -1748,10 +1768,10 @@ impl KernelConfig {
                         return Err(Unrecorded::Misrouted);
                     }
                 },
-                Facts::Arp { .. } | Facts::Other(_) => return Ok(None),
+                Facts::Arp { .. } | Facts::Other(_) => return Ok(toward(None)),
             },
             IngressFor::Node => (&self.node_tables, None),
-            IngressFor::Cohort | IngressFor::NotARow => return Ok(None),
+            IngressFor::Cohort | IngressFor::NotARow => return Ok(toward(None)),
         };
         let mut tables = unpoisoned(held.tables.lock())?;
         let before = tables.flows.len();
@@ -1759,12 +1779,12 @@ impl KernelConfig {
             .config
             .finish_ingress(heard, &mut tables, published, now)
         else {
-            return Ok(None);
+            return Ok(toward(None));
         };
-        Ok(Some(Recorded {
+        Ok(toward(Some(Recorded {
             generation,
             ..said_of(held, &tables.flows, seen, before)
-        }))
+        })))
     }
 
     /// [`Self::record_toward_guest_said`] on the tables of the row at
@@ -1974,10 +1994,8 @@ impl KernelConfig {
     }
 
     /// [`Self::record_answer`], with what the lines about the answer read
-    /// ([`Answered`]). The addresses an answer offered a table and refused
-    /// for room are counted for the table. A table whose lock was poisoned
-    /// is offered nothing, and at the node's address neither is when one is
-    /// ([`recordable`]).
+    /// ([`Answered`]). A table whose lock was poisoned is offered nothing,
+    /// and at the node's address neither is when one is ([`recordable`]).
     pub(crate) fn record_answer_said(
         &self,
         from: SocketAddrV4,
@@ -1989,6 +2007,7 @@ impl KernelConfig {
         let mut said = Answered {
             tables: false,
             unread: None,
+            cut: false,
             taken: Vec::new(),
             row_generation: self.generation_at(dst),
             cohort_generation: self.cohort_generation(),
@@ -2015,11 +2034,31 @@ impl KernelConfig {
         }
         let given = match dnsa::answer_addresses(datagram) {
             dnsa::Answer::Read(given) => given,
+            // A reply with a response code other than "no error" still
+            // answers its question. The kernel's reader reads it again with
+            // the code cleared, for the question alone: the question is
+            // consumed, so it does not hold its slot until it expires, and
+            // no address is offered.
+            dnsa::Answer::Unread(dnsa::Unread::Failed) => {
+                said.unread = Some(dnsa::Unread::Failed);
+                let mut cleared = datagram.to_vec();
+                if let Some(flags) = cleared.get_mut(3) {
+                    *flags &= 0xf0;
+                }
+                match dnsa::answer_addresses(&cleared) {
+                    dnsa::Answer::Read(mut given) => {
+                        given.addrs.clear();
+                        given
+                    }
+                    dnsa::Answer::Unread(_) => return said,
+                }
+            }
             dnsa::Answer::Unread(why) => {
                 said.unread = Some(why);
                 return said;
             }
         };
+        said.cut = given.more || given.chain_cut;
         // The floor first, applied here: `answer::answer` does not floor, so
         // this call is what keeps an address of the plane or of the plan's own
         // block out of a box's DNS table, wherever the plan lies. For a plan
@@ -3593,12 +3632,12 @@ mod tests {
             said.taken.is_empty() && said.unread.is_none(),
             "an answer past the size bound is offered to no table"
         );
-        let mut failed = answer.clone();
-        failed[3] |= 2;
-        let said = config.record_answer_said(from, row.octets(), 40000, &failed, at);
+        let mut unasked = answer.clone();
+        unasked[2] &= 0x7f;
+        let said = config.record_answer_said(from, row.octets(), 40000, &unasked, at);
         assert_eq!(
             said.unread,
-            Some(dnsa::Unread::Failed),
+            Some(dnsa::Unread::NotAResponse),
             "an answer the reader does not read says why"
         );
         assert!(said.taken.is_empty(), "and is offered to no table");
@@ -4913,6 +4952,70 @@ mod tests {
         (config, row)
     }
 
+    /// A reply with a response code other than "no error" consumes the
+    /// question it answers and admits nothing: the answer that follows it
+    /// meets no question. A failed reply to a question nobody asked changes
+    /// nothing.
+    #[test]
+    fn a_failed_reply_frees_its_question_and_admits_nothing() {
+        let (config, row) = one_naming_row(&["example.org"]);
+        let from = SocketAddrV4::new(subnet().dns_server(), 53);
+        let now = netcore::time::Instant { ms: 1 };
+        let answer = crate::net::dns_pins::tests::dns_response(
+            "example.org.",
+            &[Ipv4Addr::new(203, 0, 113, 30)],
+        );
+        let mut failed = answer.clone();
+        failed[3] |= 3;
+        let said = config.record_answer_said(from, row.octets(), 40000, &failed, now);
+        assert_eq!(said.unread, Some(dnsa::Unread::Failed));
+        assert!(
+            matches!(
+                said.taken.as_slice(),
+                [Taken {
+                    answer: Answer::NoQuestion,
+                    ..
+                }]
+            ),
+            "no question was asked"
+        );
+        assert!(
+            config
+                .record_question(
+                    row.octets(),
+                    false,
+                    subnet().dns_server().octets(),
+                    "example.org",
+                    0x522a,
+                    40000,
+                    now,
+                )
+                .is_some(),
+            "the question is asked"
+        );
+        let said = config.record_answer_said(from, row.octets(), 40000, &failed, now);
+        assert_eq!(said.unread, Some(dnsa::Unread::Failed));
+        assert!(
+            matches!(
+                said.taken.as_slice(),
+                [Taken {
+                    answer: Answer::Fates(fates, _),
+                    ..
+                }] if fates.is_empty()
+            ),
+            "the failed reply consumes its question and offers no address"
+        );
+        assert!(
+            matches!(
+                config
+                    .record_answer(from, row.octets(), 40000, &answer, now)
+                    .as_slice(),
+                [Answer::NoQuestion]
+            ),
+            "the question is gone"
+        );
+    }
+
     /// A frame toward a row the configuration holds and has no tables for is
     /// not delivered. No call leaves a row so: the test takes the tables
     /// away by hand.
@@ -4930,7 +5033,10 @@ mod tests {
         let now = netcore::time::Instant { ms: 1 };
         assert!(matches!(
             config.record_toward_guest_said(&connect, false, now),
-            Ok(Some(_))
+            Ok(Toward {
+                observed: true,
+                recorded: Some(_)
+            })
         ));
         config.row_tables.remove(&u32::from(row));
         assert_eq!(

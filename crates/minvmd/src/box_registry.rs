@@ -9949,8 +9949,9 @@ impl BoxTable {
     }
 
     /// [`Self::kernel_toward_guest`], with what the lines about the frame
-    /// read ([`crate::net::kernel_config::Recorded`]): what the relay acts
-    /// on, as the kernel's tables decide delivery toward a guest.
+    /// read and whether its destination has tables
+    /// ([`crate::net::kernel_config::Toward`]): what the relay acts on, as
+    /// the kernel's tables decide delivery toward a guest.
     /// [`Unrecorded`] when the configuration's lock or the box's tables' was
     /// poisoned, or the frame is for a row that has no tables: nothing is
     /// recorded, and the frame is not delivered.
@@ -9959,7 +9960,7 @@ impl BoxTable {
         bytes: &[u8],
         published: bool,
         now: netcore::time::Instant,
-    ) -> Result<Option<crate::net::kernel_config::Recorded>, Unrecorded> {
+    ) -> Result<crate::net::kernel_config::Toward, Unrecorded> {
         unpoisoned(self.kernel.read())?.record_toward_guest_said(bytes, published, now)
     }
 
@@ -10036,6 +10037,7 @@ impl BoxTable {
             return crate::net::kernel_config::Answered {
                 tables: false,
                 unread: None,
+                cut: false,
                 taken: Vec::new(),
                 row_generation: None,
                 cohort_generation: None,
