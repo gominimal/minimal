@@ -648,8 +648,9 @@ impl crate::box_registry::MirrorBinder for SwitchMirrorBinder {
 }
 
 /// A forwarder exchange with the switch that came to no answer: the error,
-/// and whether the request was written. `written` is `true` from the moment
-/// the connect completes, so a write that fails part-way counts as written.
+/// and whether a byte of the request was written. `written` is `true` from
+/// the first write that takes a byte, so a write that fails part-way counts
+/// as written and one that fails before any byte does not.
 #[derive(Debug)]
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 struct SwitchNoAnswer {
@@ -676,18 +677,19 @@ fn post_switch_forwarder(
             });
         }
     };
-    switch_exchange(&mut switch, verb, body).map_err(|error| SwitchNoAnswer {
-        error,
-        written: true,
-    })
+    let mut written = false;
+    switch_exchange(&mut switch, verb, body, &mut written)
+        .map_err(|error| SwitchNoAnswer { error, written })
 }
 
 /// The exchange of [`post_switch_forwarder`] on a connected `switch`.
+/// `written` is set once a write takes a byte of the request.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 fn switch_exchange(
     switch: &mut std::os::unix::net::UnixStream,
     verb: &str,
     body: &str,
+    written: &mut bool,
 ) -> std::io::Result<(u16, String)> {
     use std::io::{Read as _, Write as _};
     switch.set_read_timeout(Some(MIRROR_SWITCH_TIMEOUT))?;
@@ -697,7 +699,17 @@ fn switch_exchange(
          Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    switch.write_all(request.as_bytes())?;
+    // Not write_all: its error loses how much was written, and a write that
+    // took no byte bound nothing.
+    let mut unsent = request.as_bytes();
+    while !unsent.is_empty() {
+        let took = switch.write(unsent)?;
+        if took == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+        }
+        unsent = unsent.get(took..).unwrap_or_default();
+        *written = true;
+    }
     let mut answer = Vec::with_capacity(256);
     let mut chunk = [0u8; 1024];
     loop {
