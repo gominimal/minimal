@@ -64,8 +64,10 @@ locked_commit = "<commit hash>"
 to its current HEAD and rewrites `locked_commit` in `minimal.toml` in place,
 for the upstream and for each git sideload that sets a `branch`. It does not
 change a `dir` upstream or a sideload with no `branch`. Expect a diff on
-these fields after you run it. When `minimal.toml` changes while the update
-runs, `mip update` does not write the pin and tells you to run it again.
+these fields after you run it. A pin can lose its link while the update
+runs: the `repo`, the `branch` or the old `locked_commit` changes. Then
+`mip update` does not write that pin and tells you to run it again. An edit
+to another field does not stop the write.
 
 #### `[[upstream.sideload]]` - Additional software sideloaded into your supply chain {#sideload}
 
@@ -286,7 +288,7 @@ tables is a shorter way to write `[boxes.<name>]` with its `type` set:
 | `[agents.<name>]` | `[boxes.<name>]` with `type = "agent"` |
 | `[services.<name>]` | `[boxes.<name>]` with `type = "service"` |
 
-Only session and task entries start a box. An entry from `[agents.<name>]`
+This release starts a box only from a session or task entry. An entry from `[agents.<name>]`
 or `[services.<name>]`, or an entry whose type does not come from `session`
 or `task`, fails with exit code 3.
 
@@ -304,8 +306,9 @@ An entry writes its settings as flat keys, such as `timeout`, `pty_enabled`,
 
 `timeout` sets how long a box can run. Set it in `[defaults]`,
 `[defaults.session]`, the legacy `[session]` table or a session entry for a
-session. Set it in a task's own `[tasks.<name>]` table for a task. A task
-does not read `timeout` from `[defaults]` or `[defaults.task]`:
+session. Set it in a task's own `[tasks.<name>]` table for a task. In this
+release, a task does not read `timeout` from `[defaults]` or
+`[defaults.task]` ([#3885](https://github.com/gominimal/minimal/issues/3885)):
 
 ```toml
 [defaults.session]
