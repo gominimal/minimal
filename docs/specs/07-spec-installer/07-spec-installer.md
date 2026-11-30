@@ -134,12 +134,16 @@ components manifest, into a temp file. A fetch failure exits with an error.
 version the installer does not support, it exits with an actionable error rather
 than misparsing.
 
-**R2.5**, `--version VER` (or `--version=VER`) names the version directly and
-replaces R2.1 and R2.2: the script fetches no pointer and goes straight to the
-manifest (R2.3). The value is validated like a target, `^[A-Za-z0-9._-]+$`
-with `.` and `..` rejected, before any fetch. A missing value or one starting
-with `-` (in either form), or a target passed alongside it (positional or `MINIMAL_INSTALL_TARGET_OVERRIDE`), exits
-with an error. This installs a staged version that no channel points at.
+**R2.5**, `--version VER` (or `--version=VER`) names the version directly. It
+replaces R2.1 and R2.2. The script does not fetch a pointer, and goes straight
+to the manifest (R2.3). Before any fetch, the script checks the value as it
+checks a target: `^[A-Za-z0-9._-]+$`, with `.` and `..` refused. The script
+exits with an error for a missing value, or for one that starts with `-` in
+either form. It also exits with an error for a positional target together with
+`--version`. `--version` replaces `MINIMAL_INSTALL_TARGET_OVERRIDE`, because the
+download endpoint injects that into every script it serves. So
+`go.minimal.dev/<channel> | sh -s -- --version VER` installs `VER`. This
+installs a staged version that no channel points at.
 
 **R2.6**, Minimal 0.7 cannot read the box state that Minimal 0.8 or later
 writes. When the resolved version is before 0.8 and the state on disk is from
@@ -158,7 +162,13 @@ prints the `mv` command that moves the state directory aside, to a path that
 does not exist yet. When an R5.7 copy of 0.7 state is beside the state
 directory, the refusal also names the newest copy by modification time and
 prints the command that puts it back in place. When there are more copies,
-one line says how many and where. The installer installs a version before
+one line says how many and where. When the state directory is a symlink, the
+refusal says that it is a link and names its target. The printed `mv` moves
+the target, not the link, and the restore line puts the copy back at the
+target, so the link stays and points at the restored 0.7 state. The refusal
+looks for a copy beside the target first. When none is there, it looks beside
+the link, where an installer before this rule saved it, and the restore line
+copies that copy to the target with `cp -Rp`. The installer installs a version before
 0.8 over 0.7 state, and over a state that the user put back. A version that
 is not `X.Y` (a nightly named by its commit hash) is placed from the
 `min version` output of the `min` its manifest ships, after the manifest
@@ -188,6 +198,11 @@ is not refused.
   copies, the refusal names the newest one and says where the other is. A
   hash-named version whose `min` reports 0.7.3 is refused before any
   component is replaced. A hash-named version that cannot be placed installs.
+  With a symlinked state directory, the refusal names the link and its
+  target, and the printed `mv` moves the target. After an upgrade from 0.7.3
+  to 0.8.0, the printed restore moves the copy beside the target back, and the
+  link points at the restored state. A copy beside the link is copied back to
+  the target with `cp -Rp`, and the link stays.
 
 ### Unit 3 - Manifest format and field extraction
 
@@ -433,8 +448,10 @@ both hash columns in place of digests.
 to `<state directory>.<0.7 version>` beside it. A version that R2.6 cannot
 place counts as 0.8 or later here. When that path exists, the copy gets a
 `.<time>` suffix and the existing one is left alone. A symlinked state
-directory is resolved first: the copy is a real directory that holds the
-contents, and `du` measures the resolved directory. An `install.toml` whose `key`
+directory is resolved once, to its target: the copy is a real directory
+beside the target, at `<target>.<0.7 version>`, and holds the contents. The
+link is left as it is. `du` measures the target, and `df -Pk` reads the
+free space beside the target. An `install.toml` whose `key`
 names 0.8 or later skips the question to `min`. The copy happens once, after
 the R5.5 pre-swap stop and before the first executable swap, so the daemon
 writes nothing during the copy. The installer first tries a copy-on-write
@@ -531,7 +548,8 @@ what R2.6 puts back for a return to 0.7.
   `--skip-state-archive` and `MINIMAL_INSTALL_SKIP_STATE_ARCHIVE` upgrade
   without the copy. A hash-named version whose `min` reports 0.8.0, and one
   that cannot be placed, get the copy. A symlinked state directory gets a
-  real directory with the target's files. An earlier copy at the same path
+  real directory with the target's files, beside the target, and the link
+  is unchanged. An earlier copy at the same path
   is left untouched, and the new copy gets a suffix.
 - **Test** (R5.7, `case_state_archive_refuses_short_space`): with a `cp` that
   refuses a clone and a `df` that reports 1 KB free, the upgrade exits
@@ -850,7 +868,8 @@ none in uninstall mode.
 **R10.5**, **The card after an upgrade from 0.7.** When R5.7 finds a 0.7
 `min` on disk, the closing card shall also name `min box list --all`,
 `min box attach <box>` and `min box rm <box>`, one row each, with what each
-does. When R5.7 made a copy, the card also says where the copy is. The rows
+does, after a line that says Minimal keeps the boxes from that 0.7 release. When
+R5.7 made a copy, the card also says where the copy is. The rows
 print with `--skip-state-archive` too. An install that is not an upgrade from
 0.7 prints none of them.
 
