@@ -443,6 +443,44 @@ pub(crate) fn placed_injection_command(
     Ok(command)
 }
 
+/// How long the reap after a master read's `EIO` runs before the host logs
+/// that it is still waiting. That `EIO` is logged at debug and the reap line
+/// after it says how the session ended, but a process that closes every slave
+/// fd and keeps running gives the same `EIO`, and its reap does not return.
+/// This line is then the stuck host's only record above debug.
+const REAP_AFTER_EIO_NOTICE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Runs `reap` on the calling thread and, from a watcher thread, calls
+/// `on_slow` once if `reap` has not returned after `notice`. Nothing else
+/// changes: `reap` runs to its end however long it takes. Returns after the
+/// watcher has ended, so `on_slow` has run by then or never will. If the
+/// watcher cannot be spawned, `reap` runs with no notice. `on_slow` runs in
+/// the caller's span and with its subscriber.
+fn reap_with_slow_notice<T>(
+    notice: std::time::Duration,
+    on_slow: impl FnOnce() + Send + 'static,
+    reap: impl FnOnce() -> T,
+) -> T {
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let span = tracing::Span::current();
+    let watcher = std::thread::Builder::new()
+        .name("reap-notice".into())
+        .spawn(move || {
+            if done_rx.recv_timeout(notice) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                tracing::dispatcher::with_default(&dispatch, || span.in_scope(on_slow));
+            }
+        });
+    let out = reap();
+    drop(done_tx);
+    if let Ok(watcher) = watcher
+        && watcher.join().is_err()
+    {
+        tracing::debug!("the reap notice's watcher panicked");
+    }
+    out
+}
+
 /// How long the daemon waits for an injected shim to join its classifier
 /// leaf before it checks the `host_ip` cohort again anyway (BEP-018).
 #[cfg_attr(test, allow(dead_code))]
@@ -1623,7 +1661,33 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     });
                 }
 
-                let code = self.process.wait();
+                // A master read's `EIO` is logged at debug, but a process
+                // that closed every slave fd and kept running gives
+                // the same `EIO`, and `wait` then blocks; say so at warn
+                // once it has blocked for `REAP_AFTER_EIO_NOTICE`.
+                let terminal_closed = pending_op
+                    .zip(pending.as_ref())
+                    .is_some_and(|(op, e)| pty_err_log_level(op, e) == tracing::Level::DEBUG);
+                let code = if terminal_closed {
+                    let session_id = self.session_id;
+                    let session = self.session_name.clone();
+                    let process = &mut self.process;
+                    reap_with_slow_notice(
+                        REAP_AFTER_EIO_NOTICE,
+                        move || {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                session = %session,
+                                waited_secs = REAP_AFTER_EIO_NOTICE.as_secs(),
+                                "session terminal closed but its process is not reaped yet; \
+                                 still waiting",
+                            );
+                        },
+                        || process.wait(),
+                    )
+                } else {
+                    self.process.wait()
+                };
                 let exit = self.process.exit_reason();
                 // The pty/step arm that got here already logged the errno; this
                 // records what reaping the process then yielded.

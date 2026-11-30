@@ -1203,6 +1203,38 @@ fn eio_on_a_master_read_is_not_a_warning() {
     assert_eq!(pty_err_log_level(PtyOp::Read, &eintr), tracing::Level::WARN);
 }
 
+/// A master read's `EIO` is logged at debug, and the reap after it has no
+/// bound. A reap still blocked at its notice is reported once, and a reap
+/// that returns first is not reported. Neither changes what the reap returns.
+#[test]
+fn a_reap_still_blocked_at_its_notice_is_reported_once() {
+    let (fired_tx, fired_rx) = std::sync::mpsc::channel::<()>();
+    let reaped = reap_with_slow_notice(
+        Duration::from_millis(20),
+        move || fired_tx.send(()).expect("the reap is still waiting"),
+        // Blocks until the notice fires, as a process that keeps running
+        // with its terminal closed blocks `wait`.
+        || fired_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+    );
+    assert!(reaped, "the notice fired while the reap was blocked");
+
+    let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&fired);
+    let code = reap_with_slow_notice(
+        Duration::from_secs(30),
+        move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        },
+        || 7,
+    );
+    assert_eq!(code, 7);
+    assert_eq!(
+        fired.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a reap that returned before its notice is not reported",
+    );
+}
+
 /// The reap after a pty error nobody asked for is info only for the
 /// ordinary end: a master read's `EIO` and an exit the process made itself,
 /// zero or not. A signal, another errno, the same `EIO` from a write or a
