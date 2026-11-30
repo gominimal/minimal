@@ -61,9 +61,13 @@ min session start                # creates and enters a session in one step
 
 ## Profiles
 
-Move each `profile` key:
+Move each `profile` key to every place that used the profile. A session entry
+does not give packages or variables to a task.
 
-- `profile.env_vars` → `defaults.session.env_vars`
-- `profile.packages` → `defaults.session.packages`
+- For sessions: `profile.env_vars` → `defaults.session.env_vars`, and
+  `profile.packages` → `defaults.session.packages`.
+- For tasks: `profile.env_vars` → `defaults.task.env_vars`, and
+  `profile.packages` → `defaults.task.packages`. One task can also set
+  its own `env_vars` and `packages` under `[tasks.<name>]`.
 
 See [the session configuration reference](../reference/minimal-dot-toml.md#session) for how to define a session.
