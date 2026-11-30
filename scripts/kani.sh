@@ -319,6 +319,63 @@ expect() { # crate expected_count [cargo kani arguments]
         exit 1
     }
 }
+# netcore's harnesses are named in scripts/kani-netcore-harnesses.txt, one to
+# a line: its set (default: the CI lane; heavy: one to a job; full: only with
+# --features kani-full), whether it carries a cover (cover or -), and its
+# name. The lane fails unless Kani's own list of the crate (`cargo kani list`)
+# names exactly the harnesses the file names, for the default build and for
+# the kani-full build; so a harness that stops compiling in, or a new one, is
+# a difference here, not a silently shorter or longer run.
+HARNESSES="$ws/scripts/kani-netcore-harnesses.txt"
+listed() { # set... : the names of the file's harnesses in these sets, sorted
+    awk -v sets=" $* " '!/^#/ && NF == 3 && index(sets, " " $1 " ") { print $3 }' "$HARNESSES" | LC_ALL=C sort
+}
+covered() { # set... : how many of the file's harnesses in these sets carry a cover
+    awk -v sets=" $* " '!/^#/ && NF == 3 && index(sets, " " $1 " ") && $2 == "cover" { n++ } END { print n + 0 }' "$HARNESSES"
+}
+kani_names() { # [cargo kani arguments]: the harnesses Kani lists for netcore, sorted
+    # Kani 0.68's `list` takes no -p of its own (and a -p before it takes the
+    # word `list` as a package), so it runs in the crate's directory, where
+    # it writes kani-list.json.
+    rm -f "$ws/crates/netcore/kani-list.json"
+    (cd "$ws/crates/netcore" && cargo kani "$@" list --format json >/dev/null)
+    python3 -I -c '
+import json, sys
+doc = json.load(open(sys.argv[1]))
+names = [n for key in ("standard-harnesses", "contract-harnesses") for f in doc.get(key, {}).values() for n in f]
+if not names: sys.exit("kani list named no harness")
+print("\n".join(names))' "$ws/crates/netcore/kani-list.json" | LC_ALL=C sort
+}
+check_list() { # label, want-file, [cargo kani arguments]
+    label="$1"
+    want="$2"
+    shift 2
+    kani_names "$@" >"$ws/kani-have.txt"
+    if ! cmp -s "$want" "$ws/kani-have.txt"; then
+        echo "FATAL: netcore's $label harnesses differ from scripts/kani-netcore-harnesses.txt (< the file, > Kani):" >&2
+        diff "$want" "$ws/kani-have.txt" | sed -n '1,40p' >&2 || true
+        exit 1
+    fi
+}
+# A harness whose assumptions no input meets passes having checked nothing.
+# Each shape harness ends with `kani::cover!(true)`, so Kani prints "a of b
+# cover properties satisfied" for it: the lane fails unless every such line
+# has a = b and as many lines appear as the file marks `cover` in this run.
+covers() { # log, expected count
+    awk -v want="$2" '
+        / cover properties satisfied/ {
+            for (i = 1; i < NF; i++) if ($i == "of") { a = $(i - 1); b = $(i + 1) }
+            lines++
+            if (a != b) { bad++; print "  not every cover satisfied: " $0 }
+        }
+        END {
+            if (lines != want) { print "  " lines + 0 " cover summaries, expected " want; bad++ }
+            exit bad > 0
+        }' "$1" >&2 || {
+        echo "FATAL: a netcore harness may be vacuous: its cover properties are not all satisfied (above)" >&2
+        exit 1
+    }
+}
 case "$lane" in
     "")
         expect boxes 12
@@ -327,6 +384,19 @@ case "$lane" in
         expect minvmd 5
         expect bep 12
         ;;
-    netcore) expect netcore 104 --jobs 4 ;;
-    netcore-heavy) expect netcore 1 --features kani-full --exact --harness "$harness" ;;
+    netcore)
+        listed default >"$ws/kani-want-default.txt"
+        check_list default "$ws/kani-want-default.txt"
+        expect netcore "$(listed default | wc -l | tr -d ' ')" --jobs 4
+        covers "$ws/kani-netcore.log" "$(covered default)"
+        ;;
+    netcore-heavy)
+        # The full list is checked here, not in the default lane: listing it
+        # compiles every kani-full harness module, which this lane's build
+        # does anyway and the default lane's does not.
+        listed default heavy full >"$ws/kani-want-all.txt"
+        check_list kani-full "$ws/kani-want-all.txt" --features kani-full
+        expect netcore 1 --features kani-full --exact --harness "$harness"
+        covers "$ws/kani-netcore.log" "$(awk -v h="$harness" '!/^#/ && NF == 3 && $3 == h { print ($2 == "cover") }' "$HARNESSES")"
+        ;;
 esac

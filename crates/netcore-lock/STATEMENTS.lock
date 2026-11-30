@@ -943,6 +943,7 @@ Kani code: mod proofs
       kani fn kani_too_short_is_unread  sha256 86749130ac157c4a1287834b68ba1426c2df3f87eaa9bae751e590271991f600
       kani fn written  sha256 afde0a6baa67e2bd9b8f20c2f961d55aa742118bb1c54537171c20f37dd0b93e
       kani fn kani_a_written_answer_gives_its_address  sha256 d1060fd3e0baf6382b00fe97e6f8dbaafe55ba3dd0b8308378942c644e186339
+      kani fn kani_a_failed_answer_is_unread  sha256 c61f1b8cd75378ca128de62dfeddea1e5934cd62376fb81a793b115eb440bbad
       kani fn kani_no_counted_record_reads_nothing_more  sha256 56fd77fe1259816fc2f80a21a9e43ec0a3768a2be811792ea187371fd50d1ca8
   }
 
@@ -2078,6 +2079,7 @@ Kani code: mod proofs
               #[kani::unwind(8)]
               fn $name() {
                   let _ = $check(flows_shaped($cap, $m, $n));
+                  kani::cover!(true);
               }
           };
       }
@@ -2087,6 +2089,7 @@ Kani code: mod proofs
               #[kani::unwind(8)]
               fn $name() {
                   let _ = $check(flows_shaped($cap, $m, $n), $part);
+                  kani::cover!(true);
               }
           };
       }
@@ -2128,6 +2131,7 @@ Kani code: mod proofs
               #[kani::unwind(8)]
               fn $name() {
                   let _ = inbound_from(flows_unmarked($cap, $m, $n), $part);
+                  kani::cover!(true);
               }
           };
       }
@@ -2153,6 +2157,7 @@ Kani code: mod proofs
               #[kani::unwind(8)]
               fn $name() {
                   let _ = at_capacity_from(flows_shaped($cap, $m, $cap), $throttled, $part);
+                  kani::cover!(true);
               }
           };
       }
@@ -2515,7 +2520,8 @@ Kani code: mod proofs
       }
       kani fn reference  sha256 81c8c39a07b17b70a706a42abfc57ad7b62e24c26a51ff293dc5bf86068bf0e9
       kani fn reference_dport  sha256 05abbfa285dcbbcfdf1e3b08e2e86970157fcc23205ab753d274ec22b99842a3
-      kani fn kani_parse_frame_matches_the_reference  sha256 4131a0de418309d51d908b4abbd3f9d2f8f2e9366d8c17c2c1ea40ae5ecd962b
+      kani fn reference_arp  sha256 360606bad4d6f5f816ec7d10066651aafb369de3e70e22b6f33cd0b15cae899f
+      kani fn kani_parse_frame_matches_the_reference  sha256 232b0d99559551fa5a2fc2b5876141e44216eb3d3dc454c6c10b645cc48a58bf
   }
 
 
@@ -3481,7 +3487,7 @@ whole, comments included:
   //! | Id  | Statement | Where | Tool |
   //! |-----|-----------|-------|------|
   //! | P1  | `parse_frame` returns for every byte string | [`frame::parse_frame`] | Verus (no panic path), Kani |
-  //! | P2  | Every fact `parse_frame` reports is a fact of the IPv4 datagram or ARP packet a receiver acts on: version 4, a header of 20 bytes or more, a total length that covers the header and fits the frame; a port only for TCP or UDP, only on a first fragment, only from a whole header inside the total length; a UDP length that runs past the total length leaves the ports readable only when more fragments follow, and the payload reported is then what this fragment carries | `frame::facts_sound` | Verus, Kani |
+  //! | P2  | Every fact `parse_frame` reports is a fact of the IPv4 datagram or ARP packet a receiver acts on: version 4, a header of 20 bytes or more, a total length that covers the header and fits the frame; a port only for TCP or UDP, only on a first fragment, only from a whole header inside the total length; a UDP length that runs past the total length leaves the ports readable only when more fragments follow, and the payload reported is then what this fragment carries | `frame::facts_sound` | Verus; Kani against a second reading written apart from the code, for every frame of at most 134 bytes: whether IPv4 facts are reported, the protocol and the destination port |
   //! | P2c | A frame that carries such a datagram is never reported as [`frame::Facts::Other`] | [`frame::parse_frame`] | Verus, Kani |
   //! | A1  | For every block `Plan::new` accepts: the seven reserved addresses are pairwise distinct and inside the block, the lease run is not empty, and every leasable address is inside the block and not reserved | `plan::theorem_a1` | Verus, Kani |
   //! | G7  | A table never holds more than `cap` entries, more than `quota` for one row, or two entries with one row and key, and its quota never exceeds its capacity; an insert that would break a bound changes nothing and says which; what it holds after an entry is added does not depend on where the entry is put (`table::theorem_added_members`). The record tables are [`slab::Slab`]s (SB1) | [`slab::Slab::insert`], `slab::sinv`; `table::within_caps` | Verus; Kani: `Slab`, per shape (SB1) |
@@ -3515,13 +3521,13 @@ whole, comments included:
   //! | RB1 | The check on a DNS answer's address equals its table: never a denied subnet, never link-local, loopback, this-host, multicast or reserved space, never one of the switch's own listed addresses; for a name outside the box zone never an address in 100.64.0.0/10, so, for a plan inside that range, none of the plan's block; for a box-zone name only an address in that range; a private address only when the allowed subnets cover it | [`rebind::rebind`], `rebind::theorem_rb1_refused_ranges`, `rebind::theorem_rb1_ordinary_name_reaches_no_box`, `rebind::theorem_rb1_zone_name_stays_in_the_plane` | Verus, Kani |
   //! | FL1 | The floor refuses the ranges no name may name, the whole of 100.64.0.0/10 and every address of the plan's own block, and reads no rule list; whatever RB1 admits for a name outside the box zone, on a plan inside 100.64.0.0/10, passes it; `floor` keeps exactly the addresses of a list that pass, in order, and leaves a list that already passes as it is | [`rebind::floor`], `rebind::floor_ok`, `rebind::theorem_floored_identity`, `rebind::theorem_floor_is_below_the_check` | Verus |
   //! | V9  | A row that declares no protocol and has no lane is admitted nothing by its table but an ARP packet and a UDP datagram to the resolver at port 53; no lift reaches it, since a lift is tried only for an undeclared subnet and such a row's other frames are refused before that | `row::theorem_v9_no_protocol_admits_only_the_resolver` | Verus |
-  //! | DQ1, DQ2 | `zone_query` returns for every payload and every apex, and is true exactly when the payload is a standard DNS query (QR clear, opcode 0) with at least one question, every counted question a name of plain labels of 1 to 63 bytes ending in the root inside the payload, at most 255 bytes, with no compression pointer, followed by a type, which is not read, and class IN, whose last labels are the apex's bytes exactly from a label boundary with at least one label before them. Nothing after the questions is read | [`dnsq::zone_query`], `dnsq::spec_zone_query` | Verus; Kani against a second reading written apart from the code, one harness for each shape of payload |
+  //! | DQ1, DQ2 | `zone_query` returns for every payload and every apex, and is true exactly when the payload is a standard DNS query (QR clear, opcode 0) with at least one question, every counted question a name of plain labels of 1 to 63 bytes ending in the root inside the payload, at most 255 bytes, with no compression pointer, followed by a type, which is not read, and class IN, whose last labels are the apex's bytes exactly from a label boundary with at least one label before them. Nothing after the questions is read | [`dnsq::zone_query`], `dnsq::spec_zone_query` | Verus; Kani against a second reading written apart from the code, one harness for each shape of payload, for one apex of one label and payloads of at most 30 bytes |
   //! | DQ4, DQ5 | In a payload `zone_query` admits, every counted question's name ends in the apex byte for byte below at least one label, and its class is IN, whatever its type; and one question that fails refuses the payload whatever stands before or after it | `dnsq::theorem_dq4_every_question_is_for_a_zone_name`, `dnsq::theorem_dq5_one_bad_question_refuses` | Verus |
   //! | DA1 to DA4 | `answer_addresses` returns for every payload and equals its specification: a response to a standard query with response code "no error" and one question of class IN, whose answer section is walked once in order with a set of names that starts as the asked name; an address record (type A, class IN, four bytes of data) owned by a name in the set gives its address, an alias record (type CNAME, class IN, data exactly one name) owned by a name in the set adds its target, and every other record is read past. Every address given is such a record's data and every name reached is such a record's target (`dnsa::theorem_da3_addresses_come_from_the_chain`). A name is plain labels with pointers followed only strictly backward, compared as wire bytes with ASCII letters lowered. At most 32 addresses and 8 reached names; more of either is said and not given. Nothing after the answer section is read | [`dnsa::answer_addresses`], `dnsa::spec_answer` | Verus; Kani for a piece of a name, the lowering, the words, the equality of names and the whole reader on written payloads; a name, a record and the opening against a second reading written apart from the code by an exhaustive comparison in the unit checks (every payload of three and four bytes, the edge byte classes at five and six: `dnsa`'s `every_name_of_*`, `every_record_over_edge_bytes_agrees` and `every_opening_*` checks) |
   //! | TP1 to TP5, TP7 | What a box declared becomes what is enforced through one constructor: with no allow section, an empty one, or denied blocks alone, no destination is reached; a destination is reached exactly when an allowed IPv4 block contains it and no denied one does; adding a denied block never widens that and adding an allowed block never narrows it; every IPv4 block declared with a prefix of at most 32 is enforced and every other entry declared (an IPv6 block, a longer prefix, an entry that could not be read) is named in the outcome by section and position, never dropped silently, so that every block of an enforced policy has a prefix of at most 32 (`policy::theorem_tp7_every_block_is_readable`); the outcome is marked unenforced exactly when the box is at the host's address and the host cannot decide for each such box, and the policy leaves an outcome only through `Outcome::enforced`, whole, or through `Unenforced::accept` | [`policy::effective`], `policy::effective_post`, `policy::theorem_tp1_no_allow_section_reaches_nothing`, `policy::theorem_tp2_deny_grants_nothing`, `policy::theorem_tp2_reach_is_declared`, `policy::theorem_tp3_a_denied_block_never_widens`, `policy::theorem_tp3_an_allowed_block_never_narrows`, `policy::theorem_tp4_every_v4_block_is_enforced` | Verus |
   //! | TP6 | The rules the decision tables read are made from an enforced policy and allow a destination and a protocol exactly when it does | [`policy::Effective::rules`], `policy::rules_are` | Verus |
   //! | K1  | `flow::key` is injective | `flow::lemma_key_injective` | Verus, Kani |
-  //! | SW1 | A touch removes the one expired entry for its row and key, in place, and nothing else (`flow` calls the slab's); an expiry pass removes only expired entries and at most its budget, and when it removes fewer than its budget none is left; one that removes nothing changes nothing, and one that removes something found an expired entry; a sweep is due when none has run, when the interval is zero, or when at least the interval has passed since the last, and with time behind the last sweep and a positive interval it is not due; an insert that sweeps leaves exactly the entries that had not expired and the new one | [`slab::Slab::drop_expired`], [`slab::Slab::expire`], [`slab::Slab::insert_sweeping`]; `sweep::theorem_drop_exact`, `sweep::theorem_due_rule`, `sweep::theorem_sweep_exact` | Verus; Kani: `Slab`'s `drop_expired`, `expire` and `insert_sweeping` per shape under `kani-full` |
+  //! | SW1 | A touch removes the one expired entry for its row and key, in place, and nothing else (`flow` calls the slab's); an expiry pass removes only expired entries and at most its budget, and when it removes fewer than its budget none is left; one that removes nothing changes nothing, and one that removes something found an expired entry; a sweep is due when none has run, when the interval is zero, or when at least the interval has passed since the last, and with time behind the last sweep and a positive interval it is not due; an insert that sweeps leaves exactly the entries that had not expired and the new one | [`slab::Slab::drop_expired`], [`slab::Slab::expire`], [`slab::Slab::insert_sweeping`]; `sweep::theorem_drop_exact`, `sweep::theorem_due_rule`, `sweep::theorem_sweep_exact` | Verus; Kani: `Slab`'s `drop_expired`, `expire` and `insert_sweeping` per shape under `kani-full`, `insert_sweeping` for a table whose quota is its capacity and a row and key it does not hold |
   //! | RP1 | `report::egress`, `report::arm`, `report::said`, `report::heard` and `report::not_a_frame` each return their table. Of the tables: a rule one of them gives for an egress decision, a short header or what is no frame is a number that has a name; an egress decision (`gate::Decision`) has `Internal` in place of a rule exactly when it carries a DNS admission's refusal; a stateless arm that nothing lifted has the rule of the decision it would be, and the DNS refusal of a row or of the cohort a rule of its own; TCP or UDP on a first fragment without a whole header (RT2, IG2) has a rule of its own for each direction; toward a guest, a frame that reaches no table has a rule exactly when it is not delivered, and bytes that are no frame (IG2, IG3) have a rule of their own, a different number from the rule the reader's reason has leaving a guest; those two tables give nothing else. No table here gives a rule for what a frame toward a box did to its tables, for an answer's address or for a publish. The daemon calls `heard` and `not_a_frame`; it names the rule of every other egress outcome by a match of its own, which a test of the daemon compares with `arm` and `not_a_frame` for a row's frames (`nc7_a_rows_frame_is_decided_by_the_kernel_as_by_the_relay`) and which nothing proves equal to these tables | [`report::egress`], [`report::arm`], [`report::said`], [`report::heard`], [`report::not_a_frame`], `report::theorem_rp1_egress`, `report::theorem_rp1_no_frame_has_a_rule`, `report::theorem_rp1_short_headers` | Verus |
   //! | FN1 | A caller that holds one box's tables finishes a decision by handing over what `egress_first` returned, whole: a call for a row, the node or the cohort runs that kind's judge with the configuration's own rules, baseline or members and with the lifts, the alias state and the row-destination flag that answer carries, and its result and the tables are as that judge guarantees; handed anything else it changes no table and returns the drop the first half already was, or `Misrouted` for a frame of another kind. A call asks its judge only with tables whose owner is the address it decides for, and otherwise changes nothing and returns `Misrouted`: a row's call when the configuration holds the row index and the reply table's owner is that row's address; the node's when the reply table's owner is the node's address; the cohort's when the reply table's owner and the DNS tables' owner are the address the cohort sends from (the node's under the mark spelling, the plan's cohort address otherwise). A box's three tables have one owner (`judge::one_owner`, part of `judge::tinv`, which each call requires and keeps), so the tables a judge was asked with are all owned by that address | [`split::Config::finish_row`], [`split::Config::finish_node`], [`split::Config::finish_cohort`], `finish::unjudged`, `finish::rows_frame`, `finish::nodes_tables`, `finish::cohorts_tables`, `finish::cohort_from`, `judge::owned_by` | Verus |
   //! | FN2, FN3 | A frame toward a box is recorded as IG1 says in the tables the call is handed, with the proxy's address read from the configuration's plan and `published` as the caller gives it; handed anything but `ingress::Heard::Transport` the call changes no table, and what `ingress_first` returns as `ingress::Heard::Transport` is a first fragment with a whole TCP or UDP header (IG2, EP1; that the call is handed what `ingress_first` returned is NC43); the three tables of one box are made by one call, empty, sound and with that box's address as the owner of each, or not at all | [`split::Config::finish_ingress`], [`finish::tables_for`] | Verus |
@@ -4124,6 +4130,7 @@ Kani code: mod proofs
               #[kani::unwind(8)]
               fn $name() {
                   let _ = $check(notes_shaped($cap, $m, $n));
+                  kani::cover!(true);
               }
           };
       }
@@ -4133,6 +4140,7 @@ Kani code: mod proofs
               #[kani::unwind(8)]
               fn $name() {
                   let _ = $check(notes_shaped($cap, $m, $n), $part);
+                  kani::cover!(true);
               }
           };
       }
@@ -5212,6 +5220,7 @@ Kani code: mod proofs
               #[kani::unwind(8)]
               fn $name() {
                   let _ = $check($make($cap, $m, $n));
+                  kani::cover!(true);
               }
           };
       }
@@ -5221,6 +5230,7 @@ Kani code: mod proofs
               #[kani::unwind(8)]
               fn $name() {
                   let _ = $check($make($cap, $m, $n), $part);
+                  kani::cover!(true);
               }
           };
       }
@@ -5500,7 +5510,7 @@ Kani code: mod proofs
   #[cfg(kani)]
   mod proofs {
       use super::*;
-      kani fn kani_plan_a1  sha256 f4a0d9e324faccb0f1d127c78b0867215c4dba09b00103e4ccc68e6a3e8ef4b9
+      kani fn kani_plan_a1  sha256 d6cdb89099c62d128152bbaf2245368d0f63bac8bf3cbe2e0f698cd663575244
   }
 
 
@@ -7005,6 +7015,7 @@ Kani code: mod proofs
               #[kani::unwind(8)]
               fn $name() {
                   let _ = $check(Slab::kani_shaped($cap, $m, $n));
+                  kani::cover!(true);
               }
           };
       }
@@ -7085,6 +7096,7 @@ Kani code: mod proofs
               #[kani::unwind(8)]
               fn $name() {
                   let _ = $check(Slab::kani_shaped($cap, $m, $n), $part);
+                  kani::cover!(true);
               }
           };
       }
@@ -8353,11 +8365,12 @@ axioms/REGISTRY.md:| Id | What became of it |
   cohort:Z-3  live  fail_in ["theorem_cv3","theorem_cv3_named","decide_cohort","theorem_cj2_no_port_opening_admits_a_frame_without_ports"]  confirmed run-1  498b4abb674a6e08ae800ec9c68d8c46594b81205c27d6c7a8409f74e04dc09c
   cohort:Z-4  live  fail_in ["theorem_cv7","decide_cohort"]  confirmed run-1  1b4a9c86447af5361a3b2fe8dcaf40da3d0db5a8bdcff981c73d2343645d0397
   dnsq:Z-1  live  fail_in ["theorem_dq5_one_bad_question_refuses","theorem_dq4_every_question_is_for_a_zone_name"]  confirmed run-1  d7370407b6dce8584582174f1c898ac3bd3e7fdc98fa716df7730edd1d150f13
-  finish:1  live  fail_in ["Config::finish_node"]  confirmed run-2  8707b57f69144fc5b4de47d570d025a7302fe8c73a3283afec5804c9e87499c4
-  finish:2  live  fail_in ["Config::finish_cohort"]  confirmed run-2  92cd00cc2de8c754bb345dd30c8ce82807cd46824cd3e6bdc53eb6048a32d283
-  finish:3  live  fail_in ["Config::finish_cohort"]  confirmed run-2  275a179b1fee4c24b624f1d22c5b61ded39b06f80bebbcfbad7bb155e70c8a04
+  finish:1  live  fail_in ["Config::finish_node"]  confirmed run-4  ba86d613a905970215471de4ef18285b8af5f2e811ede3e08a42a62381e664e5
+  finish:2  live  fail_in ["Config::finish_cohort"]  confirmed run-4  43cf4a9374b4412891011522480008e834d595024449178359209f2207ca24c2
+  finish:3  live  fail_in ["Config::finish_cohort"]  confirmed run-4  cff46a6b97c3a7bf4862e551f717002aab47cc137f4aaac5aac6e11139e2802d
   finish:4  live  fail_in ["finish::admits"]  confirmed run-3  1bf640bc9c3539bf6648669c341050725a734657a1d797937a98119770afcc78
   finish:5  live  fail_in ["finish::admits"]  confirmed run-3  bc6af197a4854949fa833b27fc161625611b7d36dceca89534a1d18ada49173c
+  finish:6  live  fail_in ["Config::finish_row"]  confirmed run-4  4e7f47d9012bf7bfd22b033a73a28dd5c535b687454ddce0c1faac5c9726c0c2
   finish:Z-1  live  fail_in ["dropped"]  confirmed run-1  137eac8910c63df5c37e7210a9eecebc75eca8110aa87047f7da7ec1fd6f3603
   floor:L1  retired  fail_in ["dns_answer"]  confirmed run-1  d786cfdeaee95cf9ca7cdf644140c19ebd69560cae3c624be4eed1b59ee58f7f
   floor:L10  live  fail_in ["floor","theorem_floored_members"]  confirmed run-1  97eeefc268b07648c2a0c577ee3fa3230602d1cdcb65777b4e249bb756d6d989
@@ -9190,17 +9203,17 @@ axioms/REGISTRY.md:| Id | What became of it |
   the script, but for the other crates' counts: e04132153098af24b6b842f3d247fca6c97bc58becbce2226958768042e77c73
 
 ==== the recorded runs of the controls (results/ beside this script; sha256 of each file)
-  18d337ebaca5f3b865df6c35727505b6b62a4703495ff4760df8fff15acb392f  results/README.md
-  80139fc89d80544bbb817dddcd898adbf0b247f264697487bff10e9d659c5518  results/cost.md
+  a7831ae5fd72f100f3530fe4c4ecab087015f2608494983acbd40b4fd7880adf  results/README.md
+  26a50716a440a84d05ddf1f615f1295ef73649772da4fcc7ceb934e383c78911  results/cost.md
   1a9946bd2398adba104a8a081b6c58e1045db28bde69a8ddfa2783a679001ae5  results/run-1.tsv
   994c538071a8578d7da97b14d3d5013c5fbbe378a2c2a258649ef4c29614c400  results/run-2.tsv
   48b27dc35bf3b91d935432312459c4108703a9cf760b90538d4fc4ae6d5d33cf  results/run-3.tsv
-  c6f1d06435264bf7a57724aa364b0817b45d28206e180d2a6ddc6acc7dfbf443  results/run-4.tsv
+  351d831a2ebad740cc08246986dcb15067cb193046e7cc3a4c006029510b7bc5  results/run-4.tsv
 
 ==== the gates themselves (sha256; a change here is reviewed in the script's own diff)
   517d6f0e87f872660d9abecedb1d46e567967e39bb570479c226653d502bf347  statements.py
-  13a9987c960495c736299bb859d02b6aa3c59a49fb8ced90e131428be3454482  statements_selftest.py
+  11a1db9062cf342fc3547d4acacc1539b82e558b596f484d2162907ee70df4e7  statements_selftest.py
   742ea1defee94aabb531786826a9434ef0f3e065e954be1f9265315983ce5393  view.py
-  2bce37f5c53b6dd2ac3c1d343031ce15d44c81baa35de09a7667930d3cb22af5  controls.py
+  83f10272a80c31209ec5fe9ad261ff443017719700c76a13b35aa6aef341a69e  controls.py
   9da03cf5b93ca2968a522a968aab640dac151b55cea1ce162fdb3e94e166539a  scan.py
   4f15198bbd142a9650d426b967539e41df7a78dbff2055d9583dbe819b00fe76  coverage-by-statement.py

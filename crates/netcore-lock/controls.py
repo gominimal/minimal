@@ -182,6 +182,27 @@ def run_tree(head):
     return m.group(1) if m else None
 
 
+def run_verifier(head):
+    """(the Verus version, the --rlimit) a run's header names, or (None, None)."""
+    m = re.match(r'# run [^;]*; tree [0-9a-f]+; verifier Verus (\S+); flags[^:]*: --rlimit ([0-9.]+),', head[0]) \
+        if head else None
+    return (m.group(1), m.group(2)) if m else (None, None)
+
+
+def lane_pins(script):
+    """(the Verus version, the --rlimit) the lane runs at, as scripts/verus.sh pins them, or (None, why)."""
+    path = script or os.path.normpath(os.path.join(HERE, '..', '..', 'scripts', 'verus.sh'))
+    try:
+        text = open(path, encoding='utf-8').read()
+    except OSError as e:
+        return None, 'cannot read %s: %s' % (path, e)
+    version = re.search(r'^VERUS_VERSION="([^"]+)"$', text, re.M)
+    rlimit = re.search(r'^VERUS_RLIMIT="\$\{VERUS_RLIMIT:-([0-9.]+)\}"$', text, re.M)
+    if not (version and rlimit):
+        return None, '%s pins no VERUS_VERSION or no lane VERUS_RLIMIT this script reads' % path
+    return (version.group(1), rlimit.group(1)), None
+
+
 def place_text(p):
     f, ln, fn, imp = p[:4]
     return '%s:%s %s%s' % (f, ln, (imp + '::') if imp else '', fn) + (' rlimit %s' % p[4] if len(p) > 4 else '')
@@ -314,6 +335,7 @@ def check(crate, script=None, bind=True):
     # The runs that count: on this tree, one row for each live verus control, of its text as it is, a rejection
     # within its fail_in; and every theorem the index cites is the place of one of those rejections.
     tree = tree_hash(crate)
+    pins, pins_why = lane_pins(script) if bind else (None, None)
     rows = {}
     for run in runs if bind else []:
         if not os.path.isfile(HERE + '/results/%s.tsv' % run):
@@ -322,6 +344,12 @@ def check(crate, script=None, bind=True):
         head, rs = read_run(run)
         if run_tree(head) != tree:
             bad.append('%s: names the tree %s; the crate is %s' % (run, run_tree(head), tree))
+        # A run made with another Verus, or at a looser limit than the lane's, does not stand for the lane.
+        if pins is None:
+            bad.append('%s: the lane\'s pins: %s' % (run, pins_why))
+        elif run_verifier(head) != pins:
+            bad.append('%s: names Verus %s at --rlimit %s; the lane pins Verus %s at --rlimit %s'
+                       % ((run,) + run_verifier(head) + pins))
         for r in rs:
             if r.get('id') in rows:
                 bad.append('%s: a second row of %s (one is in %s)' % (run, r.get('id'), rows[r['id']][0]))

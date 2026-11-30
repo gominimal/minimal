@@ -84,6 +84,7 @@ jobs:
                         # minvmd's harnesses build against the network kernel.
                         - "crates/netcore/**"
                         - ".github/workflows/ci-kani.yml"
+                        - ".github/actions/setup-kani/**"
                         - "justfile"
                         - "Cargo.toml"
                         - "Cargo.lock"
@@ -93,6 +94,8 @@ jobs:
                       netcore:
                         - "crates/netcore/**"
                         - ".github/workflows/ci-kani.yml"
+                        - ".github/actions/setup-kani/**"
+                        - "scripts/kani-netcore-harnesses.txt"
                         - "Cargo.toml"
                         - "Cargo.lock"
                         - "scripts/kani.sh"
@@ -109,24 +112,12 @@ jobs:
             - uses: ./.github/actions/setup-rust
               with:
                   shared-key: kani
-            - name: Cache Kani install
-              id: kani-cache
-              uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-              with:
-                  path: |
-                      ~/.cargo/bin/cargo-kani
-                      ~/.cargo/bin/kani
-                      ~/.kani
-                  key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}
-            - name: Install Kani
-              if: steps.kani-cache.outputs.cache-hit != 'true'
-              run: |
-                  cargo install --locked kani-verifier --version "$KANI_VERSION"
-                  cargo kani setup
+            - uses: ./.github/actions/setup-kani
             - name: Run proofs
               run: ./scripts/kani.sh
 
-    # The network kernel's default set: 104 harnesses, four at a time
+    # The network kernel's default set, as scripts/kani-netcore-harnesses.txt
+    # names it (104 harnesses), four at a time
     # (scripts/kani.sh). Beside the job above, not after it.
     kani-netcore:
         needs: [changes]
@@ -140,20 +131,7 @@ jobs:
             - uses: ./.github/actions/setup-rust
               with:
                   shared-key: kani
-            - name: Cache Kani install
-              id: kani-cache
-              uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-              with:
-                  path: |
-                      ~/.cargo/bin/cargo-kani
-                      ~/.cargo/bin/kani
-                      ~/.kani
-                  key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}
-            - name: Install Kani
-              if: steps.kani-cache.outputs.cache-hit != 'true'
-              run: |
-                  cargo install --locked kani-verifier --version "$KANI_VERSION"
-                  cargo kani setup
+            - uses: ./.github/actions/setup-kani
             - name: Run proofs
               run: ./scripts/kani.sh netcore
 
@@ -178,20 +156,7 @@ jobs:
             - uses: ./.github/actions/setup-rust
               with:
                   shared-key: kani
-            - name: Cache Kani install
-              id: kani-cache
-              uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-              with:
-                  path: |
-                      ~/.cargo/bin/cargo-kani
-                      ~/.cargo/bin/kani
-                      ~/.kani
-                  key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}
-            - name: Install Kani
-              if: steps.kani-cache.outputs.cache-hit != 'true'
-              run: |
-                  cargo install --locked kani-verifier --version "$KANI_VERSION"
-                  cargo kani setup
+            - uses: ./.github/actions/setup-kani
             - name: Run proofs
               run: ./scripts/kani.sh netcore-heavy "$HARNESS"
               env:

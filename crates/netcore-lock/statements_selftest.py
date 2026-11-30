@@ -725,6 +725,11 @@ CONTROLS = [
     # The run that counts is bound to the crate and to the controls as they are.
     ("the recorded run names another tree", [("gate/" + RUN_FILE, f"; tree {RUN_TREE};", "; tree 0123456789abcdef;")],
      "names the tree 0123456789abcdef"),
+    # ... and to the lane: the Verus and the solver limit verus.sh pins.
+    ("the recorded run was made at a looser solver limit", [("gate/" + RUN_FILE, ": --rlimit 0.3,", ": --rlimit 0.5,")],
+     "at --rlimit 0.5; the lane pins"),
+    ("the recorded run was made with another Verus", [("gate/" + RUN_FILE, "; verifier Verus ", "; verifier Verus 0.1.")],
+     "; the lane pins Verus"),
     ("a row on another tree", [("gate/" + RUN_FILE, f"alias:1\ttree {RUN_TREE}\t", "alias:1\ttree 0123456789abcdef\t")],
      f"alias:1: its row in {RUN} is on 'tree 0123456789abcdef'"),
     ("a row whose evidence is not its control's", [("gate/" + RUN_FILE, RUN_ROWS["alias:1"]["evidence"],
