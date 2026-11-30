@@ -10,14 +10,14 @@ Sandboxing is essential to make sure all builds and tasks are insulated from the
 ## Package builds
 
 Minimal packages encapsulate all tooling and software, so it's essential they are compiled in a hermetically-sealed environment that gives the rest of the ecosystem a strong
-foundation. As such, package builds take place in a cleanroom sandbox that shares nothing with the host machine, aside from network access when a dependency calls for it.
+foundation. Package builds take place in a cleanroom sandbox that shares nothing with the host machine. The one exception is network access, which a build gets when the package or one of its dependencies declares `needs.dns` or `needs.internet`.
 
 Specifically, the cleanroom sandbox wires:
 
  - Files representing the build inputs and runtime dependencies of the package
  - Working directories `/build`, `/tmp`, and an empty `/state`.
  - The source of the package being built
- - Network connectivity (when called-for by a dependency)
+ - Network connectivity, when the package or a dependency declares [`needs.dns` or `needs.internet`](../reference/build-specs.md#build-boxes)
 
 At the completion of the build, artifacts are gathered based on the outputs specified in the packages' build spec, and
 are cached for later consumption when needed by a task or another package build.
@@ -41,8 +41,9 @@ When a task is invoked, its configuration is used to setup and launch a task san
 ## The session sandbox
 
 A [session](./sessions.md) is hosted in a sandbox of its own: the one you drop
-into when you attach a shell. Its contents are the union of the project's
-`[session]` packages, the packages the repository's `[stack]` declares, and
-whatever your applied [loadouts](./loadouts.md) contribute. The session
+into when you attach a shell. It holds the packages of the project's
+[`[defaults.session]`](../reference/minimal-dot-toml.md#session) and session
+entry, and the packages that the repository's `[stack]` declares. It also
+holds what your applied [loadouts](./loadouts.md) contribute. The session
 sandbox's working directory is the session's workspace, seeded with a copy of
 your project files at activation.
