@@ -64,9 +64,9 @@ installed component against the current release and re-downloads only the ones
 that changed, swapping them into place atomically.
 
 Note: an upgrade that replaces a Minimal program stops the Minimal daemon,
-which ends any active sessions. The next `min` command starts the daemon
-again. When sessions are running, the installer lists them and
-asks on your terminal before ending them. If you answer no, nothing changes.
+which ends any active sessions. The next `min` command that needs the daemon
+starts it again. When sessions are running, the installer lists them and asks
+on your terminal before ending them. If you answer no, nothing changes.
 A scripted upgrade can skip the question. Set `MINIMAL_INSTALL_FORCE_STOP=1`,
 or give the installer the flag:
 
@@ -90,8 +90,7 @@ What changes in 0.8:
 - `min session activate`, `destroy`, `exec`, `rename`, `policy`, `hooks` and
   `run`, bare `min stop` and `min task run --path` are gone. Use
   `min session start`, the `min box` verbs, `min host stop <HOST>` and
-  `-C <DIR>`. Run
-  `min box --help` to see the verbs.
+  `-C <DIR>`. Run `min box --help` to see the verbs.
 - A box without a name that you chose takes `<project>` for the default entry,
   or `<project>-<entry>` for another entry. When a box already has that name,
   the new box takes the name with `-<n>` added.
@@ -222,13 +221,13 @@ boxes that you made on 0.8 are lost when you go back.
 
    Over 0.8 state, the installer stops before it downloads or changes
    anything. It prints how to stop the 0.8 hosts: `min host list`, then
-   `min host stop <host>` for each host that is not stopped. Then one line renames the 0.8 state aside, and renames the newest
-   copy beside it into its place. When more than one copy is there, the
+   `min host stop <host>` for each host that is not stopped. Then one line
+   renames the 0.8 state aside, and renames the newest copy beside it into its
+   place. When more than one copy is there, the
    installer says how many others there are.
 
 3. Run the stop commands that the installer printed, with each host name in
-   place of `<host>`. Then check which copy
-   its last line names. That line renames the 0.8 state aside, and renames the
+   place of `<host>`. Then check which copy its last line names. That line renames the 0.8 state aside, and renames the
    newest copy into its place. It can name another copy than the one you
    mean, such as an installer copy in place of `$state.0.7.hand`. Then put
    your copy's path in its place. Then run the line. Do not run the shorter `mv`
