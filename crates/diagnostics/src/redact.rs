@@ -469,9 +469,13 @@ fn find_sensitive_key_value(input: &str) -> Option<CredentialMatch> {
         if input[..eq_idx].ends_with("<redacted:len") {
             return None;
         }
+        // The key starts after the whole whitespace character, which can be
+        // more than one byte (U+00A0, U+3000).
         let key_start = input[..eq_idx]
-            .rfind(char::is_whitespace)
-            .map_or(0, |p| p + 1);
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| c.is_whitespace())
+            .map_or(0, |(i, c)| i + c.len_utf8());
         if !is_sensitive_key(&input[key_start..eq_idx]) {
             return None;
         }
@@ -1300,6 +1304,39 @@ mod tests {
         let out = scrub_secrets("Proxy-Authorization: Basic dXNlcjpwYXNz");
         assert!(!out.contains("dXNlcjpwYXNz"));
         assert!(out.contains("Proxy-Authorization: Basic <redacted:len=12>"));
+    }
+
+    /// A key after a multi-byte space is read from the next character: the
+    /// scrub returns and masks the value. Every Unicode whitespace character
+    /// is tried before a key, before a header name and inside a quoted
+    /// value, together with multi-byte text around it.
+    #[test]
+    fn scrub_reads_a_key_after_a_multi_byte_space() {
+        assert_eq!(
+            scrub_secrets("a\u{a0}token=x"),
+            "a\u{a0}token=<redacted:len=1>"
+        );
+        assert_eq!(
+            scrub_secrets("a\u{3000}password=fake0"),
+            "a\u{3000}password=<redacted:len=5>"
+        );
+        let spaces = (0..=u32::from(char::MAX))
+            .filter_map(char::from_u32)
+            .filter(|c| c.is_whitespace());
+        for space in spaces {
+            for input in [
+                format!("é{space}token=x"),
+                format!("{space}token=x"),
+                format!("é{space}X-Api-Key: x"),
+                format!("-d 'é{space}password=x{space}y'"),
+                format!("--token{space}x"),
+                format!("ü{space}{space}secret=x"),
+            ] {
+                let once = scrub_secrets(&input);
+                assert!(!once.ends_with("=x"), "{input:?} gave {once:?}");
+                assert_eq!(scrub_secrets(&once), once, "{input:?}");
+            }
+        }
     }
 
     #[test]
