@@ -67,7 +67,9 @@ change a `dir` upstream or a sideload with no `branch`. Expect a diff on
 these fields after you run it. A pin can lose its link while the update
 runs: the `repo`, the `branch` or the old `locked_commit` changes. Then
 `mip update` does not write that pin and tells you to run it again. An edit
-to another field does not stop the write.
+to another field does not stop the write. When the branch HEAD is the
+`locked_commit` already, `mip update` has nothing to write for that pin. It
+does not print a message about it.
 
 #### `[[upstream.sideload]]` - Additional software sideloaded into your supply chain {#sideload}
 
