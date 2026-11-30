@@ -1019,6 +1019,28 @@ from an earlier release has a bare `minzoned` program in the same directory
 and a script for the local range. The next `min finalize-install` replaces
 both with the bundle.
 
+After an upgrade, the box-name service on this host can be the one that an
+earlier release installed. When it speaks an older protocol than this
+release's daemon, it refuses the daemon. A box that already exists stays
+reachable through the hostname proxy, and its host line ends with
+`; finish setup: min finalize-install`. A new box in a VM does not start,
+because the service gives it no address. The start fails with this reason:
+
+```text
+Minimal's DNS service on this machine is from an older release and does not work with this version of Minimal, so this box cannot be given an address; run `min finalize-install` to replace the service, then start the box again
+```
+
+A box on a native Linux host does not take its address from the service, so a
+new box starts there. The hostname proxy opens the box, and DNS answers its
+name only after `min finalize-install` replaces the service. On a host that
+has the classifier, a host-address box with deny-all egress cannot start,
+because its name lookups fail.
+
+`min finalize-install --show` lists the names item as missing and gives the
+reason, `the installed DNS service speaks protocol <installed>, not this daemon's <daemon>`.
+The next `min finalize-install` replaces the service with this release's
+copy.
+
 `min finalize-install` prints the summary of what is missing. It writes the
 script to a temporary file that only you can read (mode `0600`) and runs it
 with `sudo sh`, so `sudo` asks for your password once. It then removes the
