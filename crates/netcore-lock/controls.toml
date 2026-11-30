@@ -4,7 +4,7 @@
 # A field left out has its default (controls.py DEFAULTS): clause and what empty, kind verus, confirmed seeded.
 # controls.py --format writes this file in this layout; --confirm writes it the same way.
 # `runs`: the run files of results/ that count; controls.py --check binds each live control to its one row there.
-runs = ["run-1"]
+runs = ["run-2"]
 [[control]]
 id = "added:A10"
 module = "added"
@@ -247,7 +247,7 @@ what = "a new admission is no longer known to be for an address that passed the 
 fail_in = ["theorem_ta5_a_new_admission_passed_the_check", "lemma_passing_from"]
 state = "live"
 reason = "TA5 gets passes(addrs[i]) only from lemma_passing_from; without it the choose and the final disjunct fail. The lemma's own recursive step also chooses with passes, so its body likely fails too; TA5 is its only caller."
-confirmed = "run-1"
+confirmed = "run-2"
 edit = [{file = "answer.rs", text = "        exists|i: int| 0 <= i < addrs.len() && #[trigger] addrs[i] == passing(addrs, box_zone, rules, own)[k]\n            && passes(addrs[i], box_zone, rules, own),", replacement = "        exists|i: int| 0 <= i < addrs.len() && #[trigger] addrs[i] == passing(addrs, box_zone, rules, own)[k],"}]
 [[control]]
 id = "added:M-10"
@@ -457,6 +457,7 @@ module = "cohort"
 what = "the same in `judge_node`, `judge_cohort`"
 fail_in = ["judge_cohort"]
 state = "live"
+confirmed = "run-2"
 edit = [{file = "cohort.rs", text = "                );\n            }\n            if proto == TCP {\n", replacement = "                );\n            }let _ = node.flows.end_port(proto, x.sport);\n            if proto == TCP {\n"}]
 [[control]]
 id = "gate:C15"
@@ -484,6 +485,7 @@ clause = "CJ1"
 what = "The same for the cohort (first cut with `Flows::clear`, accepted before)"
 fail_in = ["judge_cohort"]
 state = "live"
+confirmed = "run-2"
 edit = [{file = "cohort.rs", text = "                }\n                return CohortJudged::ReplyFlow;\n", replacement = "                }\n                let _ = node.flows.end_port(proto, x.sport);\n                return CohortJudged::ReplyFlow;\n"}]
 [[control]]
 id = "split:Z-5"
@@ -694,6 +696,7 @@ clause = "FN1(c)"
 what = "`finish_node` no longer tests the reply table's owner"
 fail_in = ["Config::finish_node"]
 state = "live"
+confirmed = "run-2"
 edit = [{file = "finish.rs", text = "                if t.flows.box_addr() != plan.node() {\n                    return Outcome::Misrouted;\n                }\n", replacement = ""}]
 [[control]]
 id = "finish:2"
@@ -702,6 +705,7 @@ clause = "FN1(c)"
 what = "`finish_cohort` no longer tests the reply table's owner"
 fail_in = ["Config::finish_cohort"]
 state = "live"
+confirmed = "run-2"
 edit = [{file = "finish.rs", text = "                if node.flows.box_addr() != from || pins.owner() != from {\n", replacement = "                if pins.owner() != from {\n"}]
 [[control]]
 id = "finish:3"
@@ -710,6 +714,7 @@ clause = "FN1(c)"
 what = "`finish_cohort` no longer tests the DNS tables' owner"
 fail_in = ["Config::finish_cohort"]
 state = "live"
+confirmed = "run-2"
 edit = [{file = "finish.rs", text = "                if node.flows.box_addr() != from || pins.owner() != from {\n", replacement = "                if node.flows.box_addr() != from {\n"}]
 [[control]]
 id = "finish:Z-1"
@@ -1305,6 +1310,7 @@ clause = "G6(j)"
 what = "Ending a port moves the instant of the last sweep"
 fail_in = ["Flows::end_port"]
 state = "live"
+confirmed = "run-2"
 edit = [{file = "flow.rs", text = "        let n = self.pool.remove_ends(proto as u64, port as u64);\n", replacement = "        let n = self.pool.remove_ends(proto as u64, port as u64);\n        self.throttle = Throttle { interval_ms: self.throttle.interval_ms, last_ms: None };\n"}]
 [[control]]
 id = "flow:L-10"
@@ -3473,6 +3479,7 @@ clause = "IG1(d)"
 what = "Recording a flow also notes a connect (first cut with `Notes::clear`)"
 fail_in = ["observe"]
 state = "live"
+confirmed = "run-2"
 edit = [{file = "ingress.rs", text = "    };\n    Seen::Flow(t.flows.inbound(c, r.l4.flags, now))\n", replacement = "    };\n    let _ = t.notes.note_connect(Segment { client: r.src, client_port: r.l4.sport, box_addr: r.dst, box_port: r.l4.dport, flags: SYN, seq: 0, ack: 0, payload_len: 0 }, now);\n    Seen::Flow(t.flows.inbound(c, r.l4.flags, now))\n"}]
 [[control]]
 id = "ingress:8"
@@ -3581,6 +3588,7 @@ clause = "IG1(d)"
 what = "Recording a flow also empties the box's DNS tables"
 fail_in = ["observe"]
 state = "live"
+confirmed = "run-2"
 edit = [{file = "ingress.rs", text = "    };\n    Seen::Flow(t.flows.inbound(c, r.l4.flags, now))\n", replacement = "    };\n    t.pins.clear();\n    Seen::Flow(t.flows.inbound(c, r.l4.flags, now))\n"}]
 [[control]]
 id = "isolation:Z-4"
@@ -3646,6 +3654,7 @@ module = "judge"
 what = "After a reply the table did not admit, the judge also ends the port's records; the judges' refused arms say \"unchanged\", or lose the lemma call"
 fail_in = ["judge_row"]
 state = "live"
+confirmed = "run-2"
 edit = [{file = "judge.rs", text = "                lemma_refused_reply_missed(*plan, old(t).flows, t.flows, sent, now.ms);\n            }\n            if proto == TCP {\n", replacement = "                lemma_refused_reply_missed(*plan, old(t).flows, t.flows, sent, now.ms);\n            }let _ = t.flows.end_port(proto, x.sport);\n            if proto == TCP {\n"}]
 [[control]]
 id = "flow:J5"
@@ -3747,6 +3756,7 @@ clause = "J1(c)"
 what = "A frame the rules decide also notes a connect (first cut with `Notes::clear`)"
 fail_in = ["judge_row"]
 state = "live"
+confirmed = "run-2"
 edit = [{file = "judge.rs", text = "    let arm = decide_row(plan, rules, alias_open, Dest::V4 { dst, proto, port });\n    #[cfg(verus_keep_ghost)]\n", replacement = "    let arm = decide_row(plan, rules, alias_open, Dest::V4 { dst, proto, port });\n    let _ = t.notes.note_connect(Segment { client: dst, client_port: port, box_addr: sent.src, box_port: 0, flags: crate::flow::SYN, seq: 0, ack: 0, payload_len: 0 }, now);\n    #[cfg(verus_keep_ghost)]\n"}]
 [[control]]
 id = "judge:12"
@@ -3763,6 +3773,7 @@ module = "judge"
 what = "the tables' invariant no longer says the three tables have one owner"
 fail_in = ["Config::finish_row", "Config::finish_node", "Config::finish_cohort"]
 state = "live"
+confirmed = "run-2"
 edit = [{file = "judge.rs", text = "    finv(t.flows) && ninv(t.notes) && pinv(t.pins) && one_owner(t)\n", replacement = "    finv(t.flows) && ninv(t.notes) && pinv(t.pins)\n"}]
 [[control]]
 id = "judge:2"
@@ -4059,6 +4070,7 @@ clause = "J1(c)"
 what = "An admitted reply also ends every record of its port (first cut with `Flows::clear`, accepted before)"
 fail_in = ["judge_row"]
 state = "live"
+confirmed = "run-2"
 edit = [{file = "judge.rs", text = "                }\n                return Judged::ReplyFlow;\n", replacement = "                }\n                let _ = t.flows.end_port(proto, x.sport);\n                return Judged::ReplyFlow;\n"}]
 [[control]]
 id = "review2:4"
@@ -4076,6 +4088,7 @@ clause = "J1(c)"
 what = "An admitted refusal also notes a connect on its ports (first cut with `Notes::clear`, accepted before)"
 fail_in = ["judge_row"]
 state = "live"
+confirmed = "run-2"
 edit = [{file = "judge.rs", text = "                    }\n                    return Judged::Refusal;\n", replacement = "                    }\n                    let _ = t.notes.note_connect(Segment { client: dst, client_port: x.dport, box_addr: sent.src, box_port: x.sport, flags: crate::flow::SYN, seq: x.seq, ack: x.ack, payload_len: 0 }, now);\n                    return Judged::Refusal;\n"}]
 [[control]]
 id = "split:Z-3"
@@ -4281,6 +4294,7 @@ module = "node"
 what = "the same in `judge_node`, `judge_cohort`"
 fail_in = ["judge_node"]
 state = "live"
+confirmed = "run-2"
 edit = [{file = "node.rs", text = "                );\n            }\n            if proto == TCP {\n", replacement = "                );\n            }let _ = t.flows.end_port(proto, x.sport);\n            if proto == TCP {\n"}]
 [[control]]
 id = "gate:N14"
@@ -4457,6 +4471,7 @@ clause = "NJ1"
 what = "The same for the node (first cut with `Flows::clear`, accepted before)"
 fail_in = ["judge_node"]
 state = "live"
+confirmed = "run-2"
 edit = [{file = "node.rs", text = "                }\n                return NodeJudged::ReplyFlow;\n", replacement = "                }\n                let _ = t.flows.end_port(proto, x.sport);\n                return NodeJudged::ReplyFlow;\n"}]
 [[control]]
 id = "split:Z-4"
@@ -7099,6 +7114,7 @@ clause = "RP1(e), table and code"
 what = "A refused box name is reported as internal, with no rule"
 fail_in = ["theorem_rp1_egress"]
 state = "live"
+confirmed = "run-2"
 edit = [
   {file = "report.rs", text = "            Judged::Pinned(e) => pinned_rule(e),\n            Judged::BoxNameRefused => Reported::Rule(BOX_NAME),\n", replacement = "            Judged::Pinned(e) => pinned_rule(e),\n            Judged::BoxNameRefused => Reported::Internal,\n"},
   {file = "report.rs", text = "            Judged::Pinned(e) => pinned(e),\n            Judged::BoxNameRefused => Reported::Rule(BOX_NAME),\n", replacement = "            Judged::Pinned(e) => pinned(e),\n            Judged::BoxNameRefused => Reported::Internal,\n"},
@@ -7467,6 +7483,7 @@ module = "slab"
 what = "the room lemma no longer requires the entry given up to be the row's own at its quota"
 fail_in = ["lemma_reclaim_room"]
 state = "live"
+confirmed = "run-2"
 edit = [{file = "slab.rs", text = "        count(sview(before), e.row) >= squota(before) ==> sview(before)[j].row == e.row,\n", replacement = ""}]
 [[control]]
 id = "slab:SC1"
