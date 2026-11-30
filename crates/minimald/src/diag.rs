@@ -914,9 +914,10 @@ fn redact_event_lines(bytes: &[u8]) -> (Vec<u8>, bool) {
 /// string after it starts a new one.
 ///
 /// The flag and assignment rules read a name as
-/// [`diagnostics::redact::is_sensitive_key`] does, by the parts it holds. A flag such as `--keyring` or `--author` is therefore
-/// masked too, with its value: the bundle loses that argument and keeps no
-/// secret, the same choice the key redaction makes for a record's members.
+/// [`diagnostics::redact::is_sensitive_key`] does, by the parts it holds. A
+/// flag such as `--keyring` or `--author` is therefore masked too, with its
+/// value: the bundle loses that argument and keeps no secret, the same
+/// choice the key redaction makes for a record's members.
 fn scrub_event_strings(value: &mut serde_json_lenient::Value) -> bool {
     use serde_json_lenient::Value;
     use std::borrow::Cow;
