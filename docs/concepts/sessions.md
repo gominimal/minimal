@@ -58,7 +58,7 @@ A second daemon, `minvmd`, can boot a lightweight Linux microVM and run
 the same way. How `min` reaches a host is its provider: `local` runs
 `minimald` natively, and `local-minvmd` runs it inside the microVM. macOS
 always uses `local-minvmd`. On Linux, `min` uses `local-minvmd` when it can
-open `/dev/kvm`, and `local` otherwise. The `--provider` flag, the
+open `/dev/kvm`, and `local` otherwise. On Linux, the `--provider` flag, the
 `MIN_PROVIDER` variable or the `provider` key of the user config chooses one.
 Either way, `minimald` creates and hosts the session, and `min` talks to it.
 
@@ -118,9 +118,9 @@ changed, a third choice saves them to an archive before the delete. An attach to
 that stopped starts it again.
 
 Changes you make inside stay in the session's workspace. To bring commits back
-to the host, fetch them from the session on the host with
-`git fetch min://<session>`. A `git push min://<session>` sends host commits
-into the session.
+to your machine, run `git fetch min://<session>` or `git pull min://<session>`
+in your checkout. A `git push min://<session>` from your checkout sends your
+commits into the session.
 
 A start never reuses a session that already exists. Without a name you
 choose, the start gives the session a name. If a session already has that name,
@@ -193,7 +193,9 @@ $ min ls
 ```
 
 `min ls` prints a table of sessions, with columns that include the id, name,
-address, status, egress, title and last activity. `--raw` prints bare ids one per line for
+address, status, egress, title and last activity. When the host reports a shared
+resource pool, a `RESOURCE POOL:` line above the table shows its CPU cores and
+memory. `--raw` prints bare ids one per line for
 scripting, and `--json` prints the full list as JSON.
 
 Rename a session:
