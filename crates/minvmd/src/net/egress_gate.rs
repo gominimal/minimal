@@ -2872,7 +2872,9 @@ struct ControlDecision {
 /// of the claim was written and went unanswered, and how many of the box's
 /// own publishes of the claimed forward were relayed and not refused. A
 /// later expose that was not sent leaves the evidence as it is. It goes with
-/// the record or when the claim is taken back out ([`Self::release_claim`]).
+/// the record. A claim taken back out ([`Self::release_claim`]) clears the
+/// unanswered expose and leaves the count of relayed publishes: one of them
+/// may still be in flight, and each relay takes back only its own note.
 /// A record whose row is withdrawn while the claim's expose is in flight
 /// stays until that expose is handled, as the claim's evidence only
 /// ([`Self::drop_waiting_at`]).
@@ -3307,8 +3309,17 @@ impl PublishedForwards {
 
     /// The switch refused the expose of a claimed waiting forward: the
     /// attribution the claim noted is taken back out, and the forward keeps
-    /// waiting unless its row was withdrawn meanwhile, with no write
-    /// evidence noted. Returns whether the attribution was there to drop.
+    /// waiting unless its row was withdrawn meanwhile. Returns whether the
+    /// attribution was there to drop.
+    ///
+    /// The refusal says the switch holds no forward at the listener now, so
+    /// the note of an earlier unanswered expose goes. The count of the box's
+    /// relayed publishes stays: a publish counted there can still be in
+    /// flight, and the switch can bind it after this refusal. The retry's
+    /// expose is then answered as already bound, and that answer must settle
+    /// the claim, or the forward stays bound and attributed to nobody. Each
+    /// relay takes back its own note when it bound nothing
+    /// ([`Self::note_unrelayed`]), so the count is never reset here.
     fn release_claim(&self, forward: &WaitingForward) -> bool {
         let mut applied = self.lock();
         self.lock_claiming()
@@ -3320,7 +3331,6 @@ impl PublishedForwards {
         for held in waiting.iter_mut() {
             if held.listener == forward.listener && held.addr == forward.addr {
                 held.expose_unanswered = false;
-                held.publishes_relayed = 0;
             }
         }
         drop(waiting);
@@ -13080,6 +13090,97 @@ mod tests {
             server.abort();
             assert_eq!(bound, settled, "{relayed} relayed, {taken_back} taken back");
             assert_eq!(forwards.address_of(SHARED), settled.then_some(WAITER));
+        }
+    }
+
+    /// The box's own publish of the claimed forward is counted on the claim
+    /// and written, and the switch refuses the claim's expose with another
+    /// answer than already bound: a host port busy for a moment. The refusal
+    /// takes the claim's attribution back and leaves the publish's note,
+    /// since the switch can still bind that publish. It does, and the retry's
+    /// expose is answered as already bound: that answer settles the claim
+    /// with its attribution in place, and the row's withdrawal unbinds the
+    /// forward. With a second publish counted for the retry, the first one's
+    /// late refusal takes back only its own note, and the second one's note
+    /// still settles the retry.
+    #[tokio::test]
+    async fn a_refused_expose_keeps_the_note_of_a_publish_still_in_flight() {
+        static ANSWERS: [(&str, &str); 3] = [
+            (
+                "500 Internal Server Error",
+                "listen tcp 127.0.0.1:8080: bind: address already in use\n",
+            ),
+            (
+                "500 Internal Server Error",
+                "proxy already running for tcp on 127.0.0.1:8080\n",
+            ),
+            ("200 OK", ""),
+        ];
+        for second_publish in [false, true] {
+            let dir = tempfile::TempDir::new().expect("a tempdir");
+            let sock = dir.path().join("switch.sock");
+            let (server, mut asked) = forwarder_answering(&sock, &ANSWERS);
+            let (_registry, forwards, _withdrawal) = withdrawn_with_one_forward();
+            assert_eq!(
+                publish_shared(&forwards, WAITER, 18081, box_id(2)),
+                Ok(super::Admitted::Waiting)
+            );
+            let (_, first) = forwards.hand_over_at(SHARED, LEASE);
+            let claim = first
+                .expect("the ledger has room")
+                .expect("the waiting forward is claimed");
+
+            // The box's publish of the claimed forward is relayed and written.
+            assert_eq!(
+                publish_shared(&forwards, WAITER, 18081, box_id(2)),
+                Ok(super::Admitted::HeldClaimed)
+            );
+            // The switch refuses the gate's own expose.
+            assert!(!super::apply_waiting(&sock, &forwards, &ReplyTables::new(), claim).await);
+            assert_eq!(
+                forwards.address_of(SHARED),
+                None,
+                "a refused claim's attribution goes"
+            );
+
+            // The retry claims the forward again.
+            let retry = forwards
+                .claim_waiting(SHARED)
+                .expect("the ledger has room")
+                .expect("the waiting forward is claimed again");
+            if second_publish {
+                assert_eq!(
+                    publish_shared(&forwards, WAITER, 18081, box_id(2)),
+                    Ok(super::Admitted::HeldClaimed)
+                );
+                // The first publish's refusal arrives late.
+                forwards.note_unrelayed(SHARED, WAITER);
+            }
+            // Otherwise the first publish was bound, which its relay notes
+            // nowhere. The switch answers the retry's expose as already bound.
+            let bound = super::apply_waiting(&sock, &forwards, &ReplyTables::new(), retry).await;
+            assert!(bound, "second publish {second_publish}");
+            assert_eq!(
+                forwards.address_of(SHARED),
+                Some(WAITER),
+                "second publish {second_publish}: the forward the switch holds stays attributed"
+            );
+            assert!(!forwards.claim_in_flight(SHARED));
+            assert!(forwards.lock_waiting().is_empty());
+
+            // The waiting box's withdrawal unbinds it.
+            forwards.drop_waiting_at(WAITER);
+            let owed = super::unbind_pass(&sock, &forwards, &ReplyTables::new(), WAITER, 1).await;
+            server.abort();
+            assert!(owed.is_empty());
+            assert_eq!(forwards.address_of(SHARED), None);
+            let requests = asked_so_far(&mut asked);
+            assert_eq!(
+                requests.len(),
+                3,
+                "second publish {second_publish}: {requests:?}"
+            );
+            assert!(requests[2].ends_with(UNEXPOSE_SHARED), "{requests:?}");
         }
     }
 
