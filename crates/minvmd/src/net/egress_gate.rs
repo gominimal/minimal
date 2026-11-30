@@ -18242,6 +18242,28 @@ mod tests {
         registry.assert_kernel_in_step();
     }
 
+    /// Only a frame that wears the host_ip boxes' mark and comes from the
+    /// node's address is read as theirs: the same frame unmarked, and a
+    /// marked frame from another address, are not.
+    #[test]
+    fn only_a_marked_frame_from_the_node_address_is_the_host_ip_boxes() {
+        let registry = Arc::new(BoxRegistry::new(SUBNET));
+        let table = registry.table();
+        let node = SUBNET.daemon_ip().octets();
+        let other = [203, 0, 113, 9];
+        let facts = netcore::frame::parse_frame(&ipv4_frame(node, 6, [203, 0, 113, 7], 443));
+        let mark = boxes::core::egress::BOX_COHORT_DSCP;
+        assert!(super::marked_from_node(&facts, mark, node, &table));
+        assert!(
+            !super::marked_from_node(&facts, 0, node, &table),
+            "an unmarked frame from the node's address is the node's"
+        );
+        assert!(
+            !super::marked_from_node(&facts, mark, other, &table),
+            "a marked frame from another address is not theirs"
+        );
+    }
+
     /// On the relay, what is recorded for a frame after its verdict is
     /// recorded for the row the frame was decided for. Here the row at the
     /// box's address is registered again between the verdict on the box's

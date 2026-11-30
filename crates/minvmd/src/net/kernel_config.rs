@@ -3250,6 +3250,95 @@ mod tests {
         assert!(!config.cohort_pins.tables.is_poisoned());
     }
 
+    /// A rebuild keeps the host_ip boxes' DNS table while their names are
+    /// numbered as the table numbers them: a question asked before is still
+    /// asked after. A table numbered for other names, a state made here by
+    /// hand, is not carried: the rebuilt one numbers the members' names and
+    /// holds no question.
+    #[test]
+    fn a_rebuild_keeps_the_host_ip_boxes_dns_table_only_under_the_same_names() {
+        let mut config = KernelConfig::new(subnet()).unwrap();
+        let naming = EgressPolicy {
+            allow_subnets: Some(Vec::new()),
+            allow_dns_hosts: Some(strings(&["shared.example"])),
+            allow_protocols: None,
+            deny_subnets: None,
+        };
+        config.keep_member(
+            SessionId::from_bytes([0x72; 16]),
+            &MemberFacts {
+                policy: Some(&naming),
+                laned: false,
+            },
+            Some(1),
+        );
+        config.adopt_baseline(true, std::iter::empty(), Vec::new(), &[]);
+        let node = Ipv4Addr::from(config.config.sources.plan().node()).octets();
+        let resolver = subnet().dns_server().octets();
+        let then = netcore::time::Instant { ms: 1 };
+        let later = netcore::time::Instant { ms: 2 };
+        let asked = |config: &KernelConfig| {
+            let number = config
+                .cohort_pins
+                .number_of("shared.example")
+                .expect("the member declares the name");
+            config
+                .cohort_pins
+                .tables
+                .lock()
+                .unwrap()
+                .asked_live(number, 0x0a01, 40001, later)
+        };
+        let rebuild = |config: &mut KernelConfig| {
+            config.rebuild(
+                std::iter::empty::<(Ipv4Addr, RowShape<'static>)>(),
+                Diverged::missing("test", at(9)),
+            );
+        };
+        assert!(
+            config
+                .record_question(node, true, resolver, "shared.example", 0x0a01, 40001, then)
+                .is_some(),
+            "the marked question is asked"
+        );
+        rebuild(&mut config);
+        assert!(
+            asked(&config),
+            "the question is still asked after a rebuild under the same names"
+        );
+
+        config.cohort_pins.names = strings(&["other.example", "shared.example"]);
+        rebuild(&mut config);
+        assert_eq!(config.cohort_pins.names, strings(&["shared.example"]));
+        assert!(
+            !asked(&config),
+            "a table numbered for other names is not carried"
+        );
+    }
+
+    /// An endpoint spelled as a block with a prefix past 32 is left out of
+    /// the kernel's baseline, and the blocks beside it are kept.
+    #[test]
+    fn a_baseline_block_with_a_prefix_past_32_is_left_out() {
+        let mut config = KernelConfig::new(subnet()).unwrap();
+        config.adopt_baseline(
+            true,
+            ["198.51.100.0/40", "203.0.113.0/24"],
+            Vec::new(),
+            &[],
+        );
+        let blocks: Vec<(u32, u8)> = config
+            .config
+            .baseline
+            .iter()
+            .map(|cidr| (cidr.addr, cidr.prefix))
+            .collect();
+        assert_eq!(
+            blocks,
+            [(u32::from(Ipv4Addr::new(203, 0, 113, 0)), 24)]
+        );
+    }
+
     /// A rebuild that meets the node's tables poisoned gives the node empty
     /// tables with its names and their wire forms: the question asked before
     /// is gone, a question for the name is asked again, its answer is taken
