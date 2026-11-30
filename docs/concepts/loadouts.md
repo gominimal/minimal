@@ -132,8 +132,9 @@ patches = [
 ]
 ```
 
-`min` skips a source that does not exist on your host, and the skip goes to
-the log. Activation does not fail, so you can opportunistically patch a dotfile tree
+`min` skips a source path that does not exist on your host, and the skip goes
+to the log. A glob that matches no file adds nothing, and nothing goes to the
+log. Activation does not fail in either case, so you can opportunistically patch a dotfile tree
 that may not be present on every machine.
 
 For files that exist only to serve one loadout, keep them beside it instead
