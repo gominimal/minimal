@@ -112,15 +112,18 @@ to the daemons on your machine once telemetry is on.
 When your sessions run in a microVM, the guest daemon gets its telemetry
 settings on its kernel command line. They are `MINIMAL_TELEMETRY=1`, the
 spool and per-signal off switches, your `MINIMAL_OTEL_FILTER`, the forward
-address and `TRACEPARENT`. It does not get your endpoint or headers. Its records travel to `minvmd` on your machine over a
-VM channel (vsock port 7353). `minvmd` sends them to your collector with
+address and `TRACEPARENT`. It does not get your endpoint or headers. Its
+records travel to `minvmd` on your machine over a VM channel (vsock port
+7353). `minvmd` sends them to your collector with
 the same settings and headers as its own records. The guest needs no
 network for this, and a box inside the VM cannot open that channel.
 
 `minvmd` also keeps a copy of the guest's records in a spool of its own for
-each VM, `<spool>/guest/<vm>/`. `minvmd` marks each record there with
-`minimal.forwarded_by=minvmd` and `minimal.vm=<vm>`. `min bug` collects that
-directory beside the host's spool. The guest daemon keeps its own spool on
+each VM, `<spool>/guest/<vm>/`. `minvmd` marks each guest record with
+`minimal.forwarded_by=minvmd` and `minimal.vm=<vm>` before it spools or
+forwards the record. Both the spool copy and the records in your collector
+carry these attributes. Use `minimal.vm` to tell VMs apart in the
+collector. `min bug` collects that directory beside the host's spool. The guest daemon keeps its own spool on
 the VM's state volume as well.
 
 A VM's records may use up to 64 KiB a second of that path, after a 4 MiB
@@ -211,8 +214,9 @@ a request from a box names the box and session as the daemon knows them,
 not as the box says.
 
 The guest's kernel command line holds the telemetry settings listed in
-[Sessions in a microVM](#sessions-in-a-microvm), `TRACEPARENT` among them. Every process in the VM, boxes included, can read the kernel
-command line. Endpoints, headers and resource attributes never go there.
+[Sessions in a microVM](#sessions-in-a-microvm), `TRACEPARENT` among
+them. Every process in the VM, boxes included, can read the kernel command
+line. Endpoints, headers and resource attributes never go there.
 
 ### Diagnostic bundles
 
@@ -270,7 +274,7 @@ same for every install:
 | field | value |
 |---|---|
 | channel | `stable`, `unstable`, `nightly`; `pinned` for an install made with `--version`; `source` for a binary that no install record describes (a development build, or a copy of `min` other than the one the installer put in place). Only a channel install is ever notified |
-| key | The channel pointer that the installer wrote to `<state>/minimal/install.toml` for this build. A build without one sends the commit hash in `min version`, or the version itself when it does not hold a hash |
+| key | The channel pointer for this build. The installer writes it to `<state>/minimal/install.toml`, and a package writes it to `<prefix>/share/minimal/install.toml`. A build without either file sends the commit hash in `min version`, or the version itself when it does not hold a hash |
 | os, arch | `linux`/`macos`, `x86_64`/`aarch64` |
 | install | `installer`, the package that installed `<prefix>/share/minimal/install.toml`, or `source` for a build that no install record describes |
 | id | a random UUID minted on the first run, stored in `<state>/minimal/update-check.json`; delete the file to rotate it |
@@ -385,16 +389,23 @@ telemetry on: traces -> http://localhost:4318, logs -> http://localhost:4318, sp
   `~/.local/state/minimal/providers/local-minvmd0/boot.log` for the default
   VM.
 
-No line at all means telemetry is off for that process, or both signals are
-`none` and the spool is off. Check `MINIMAL_TELEMETRY`, `DO_NOT_TRACK`,
-`OTEL_SDK_DISABLED` and the `*_EXPORTER` variables, and for a daemon, the
-environment of the command that started it.
+No line at all means telemetry is off for that process, or no signal has
+an endpoint and no signal spools. A signal set to `none` does not spool.
+With `MINIMAL_OTEL_SPOOL=0` and no endpoint, the process does not log the
+line either. Check `MINIMAL_TELEMETRY`, `DO_NOT_TRACK`, `OTEL_SDK_DISABLED`,
+`MINIMAL_OTEL_SPOOL`, the `*_EXPORTER` variables and the `*_ENDPOINT`
+variables. For a daemon, also check the environment of the command that
+started it.
 
 **"is not an absolute http:// or https:// URL".** The endpoint variable that
-the warning names is not a full URL, so that signal is not exported. A base
-endpoint with a query or a fragment does not export either, because the
-signal path cannot go on its end. Set the variable to a URL such as
-`http://localhost:4318`.
+the warning names is not a full URL, so that signal is not exported. Set
+the variable to a URL such as `http://localhost:4318`.
+
+**`has a query or fragment, so the signal path cannot be appended to
+it`.** The base endpoint that the warning names ends in a query or a
+fragment, so minimal cannot add `/v1/traces` or `/v1/logs` to it. That
+signal is not exported. Remove the query or fragment, or set the
+per-signal endpoint variable to the full URL.
 
 **"names an exporter this build does not have".** An `*_EXPORTER` variable
 holds a value other than `otlp` or `none`. minimal exports that signal over
