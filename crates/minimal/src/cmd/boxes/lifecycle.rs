@@ -272,11 +272,19 @@ pub(crate) async fn shut_down_host_daemon(
         }
         return Ok(());
     }
+    // Stopped is written by the VM host daemon under its lifecycle lock,
+    // before it exits. Waiting for the process to go too means a
+    // `minvmd status` right after this stop finds the lock free.
     let stopped = || async {
         let dir = vm_dir.clone();
-        tokio::task::spawn_blocking(move || wait_for_vm_stopped_at(&dir, HOST_STOP_RELEASE_WAIT))
-            .await
-            .unwrap_or(false)
+        tokio::task::spawn_blocking(move || {
+            wait_for_vm_stopped_at(&dir, HOST_STOP_RELEASE_WAIT)
+                && minvmd::state::StateDir::new(dir).is_ok_and(|state_dir| {
+                    wait_for_alive_lock_released(&state_dir, HOST_STOP_RELEASE_WAIT).is_ok()
+                })
+        })
+        .await
+        .unwrap_or(false)
     };
     match resp {
         Ok(ShutdownResponse::ShuttingDown) => {
@@ -663,10 +671,8 @@ pub(crate) struct RemovedBox {
 }
 
 /// Resolves the address `target` over `hosts` and reaps that box on the
-/// host that keeps it, as [`rm_listed_box`] does. Without `force`, a
-/// running box is refused first, and then the box's changed files go
-/// through [`rm_gate`] with `prompt`. Returns that host and the box it
-/// reaped.
+/// host that keeps it, as [`rm_listed_box`] does, after [`rm_preflight`]
+/// with `prompt`. Returns that host and the box it reaped.
 pub(crate) async fn rm_box_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
     target: &str,
@@ -675,30 +681,42 @@ pub(crate) async fn rm_box_on_hosts(
 ) -> Result<(crate::cmd::list::LocalHost, RemovedBox), anyhow::Error> {
     let ResolvedBox { host, box_id } = resolve_box_on_hosts(hosts, target, "box rm").await?;
     let mut client = gated_box_host_client(&host).await?;
-    if !force {
-        // The running refusal comes before the question: a running box is
-        // never asked about.
-        crate::output::record_box_id(&box_id.to_string());
-        let running = list_box_records(&mut client, None)
-            .await?
-            .iter()
-            .any(|entry| entry.box_id == box_id && entry.state == "running");
-        if running {
-            return Err(BoxRunningRefusal::new(target).into());
-        }
-        // Until gominimal/inbox#1295, the daemon answers `Unavailable` for a
-        // box with no live host. So `box_delta` gets `Unavailable` here and
-        // `at_risk` is `Unknowable`.
-        let at_risk = assess_at_risk(box_delta(&mut client, box_id).await);
-        tracing::debug!(
-            r#box = target,
-            ?at_risk,
-            "min box rm checked the box's files"
-        );
-        rm_gate(target, force, &at_risk, prompt)?;
-    }
+    rm_preflight(&mut client, box_id, target, force, prompt).await?;
     let removed = rm_listed_box(&mut client, box_id, target, force).await?;
     Ok((host, removed))
+}
+
+/// The gate every rm path runs before [`rm_listed_box`], so `min box rm`,
+/// `min session rm` and `min task rm` refuse the same boxes. Without
+/// `force`, a running box is refused first, and then the box's changed
+/// files go through [`rm_gate`] with `prompt`. Under `force` it does
+/// nothing.
+pub(crate) async fn rm_preflight(
+    client: &mut client::Client,
+    box_id: boxes::SessionId,
+    target: &str,
+    force: bool,
+    prompt: &mut RmPrompt<'_>,
+) -> Result<(), anyhow::Error> {
+    if force {
+        return Ok(());
+    }
+    // The running refusal comes before the question: a running box is
+    // never asked about.
+    crate::output::record_box_id(&box_id.to_string());
+    let running = list_box_records(client, None)
+        .await?
+        .iter()
+        .any(|entry| entry.box_id == box_id && entry.state == "running");
+    if running {
+        return Err(BoxRunningRefusal::new(target).into());
+    }
+    // Until gominimal/inbox#1295, the daemon answers `Unavailable` for a
+    // box with no live host. So `box_delta` gets `Unavailable` here and
+    // `at_risk` is `Unknowable`.
+    let at_risk = assess_at_risk(box_delta(client, box_id).await);
+    tracing::debug!(r#box = target, ?at_risk, "rm checked the box's files");
+    rm_gate(target, force, &at_risk, prompt)
 }
 
 /// Reaps the box `id`, which the address `target` resolved to, as BOX-019
@@ -765,36 +783,39 @@ pub(crate) async fn rm_listed_box(
     })
 }
 
-/// The daemon's refusal of a rename (BOX-010): a running box on the host
-/// holds the name, the name is reserved, or the name is not a valid box
-/// name. The text is the daemon's, and
-/// names the holder. `min box rename` ends with exit 2 on it (BCLI-058).
+/// The daemon's refusal of a rename (BOX-007, BOX-010): the name breaks
+/// a naming rule, or another box on the host has it, in any state. The
+/// text is the daemon's. It names the holder only when the person may read
+/// that box. `min box rename` ends with [`Self::exit_code`]: 3 for a naming
+/// rule, 2 for a taken name (BCLI-058).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoxRenameRefusal {
     pub(crate) message: String,
+    pub(crate) exit_code: u8,
 }
 
 impl BoxRenameRefusal {
+    /// The exit code `min box rename` ends with when another box has the
+    /// name.
+    pub const EXIT_CODE: u8 = minimald_rpc::HeldNameRefusal::EXIT_CODE;
+
+    /// The exit code `min box rename` ends with when the name breaks a
+    /// naming rule (BOX-007).
+    pub const NAME_RULE_EXIT_CODE: u8 = minimald_rpc::NAME_RULE_EXIT_CODE;
+
     /// The exit code `min box rename` ends with on this refusal.
-    pub const EXIT_CODE: u8 = 2;
-
-    /// The lead of the daemon's text when a running box holds the name, as
-    /// `boxes::box_name::RenameRefusal::HeldByRunning` spells it.
-    const HELD_LEAD: &'static str = "The running session `";
-
-    /// The lead of the daemon's text when the name is not a valid box name,
-    /// as `boxes::store`'s name check spells it.
-    const INVALID_LEAD: &'static str = "invalid box name: ";
+    #[must_use]
+    pub fn exit_code(&self) -> u8 {
+        self.exit_code
+    }
 
     /// The refusal a `RenameSession` error carries, or `None` when the
-    /// error is any other failure.
+    /// error is any other failure. The reply's text carries its exit code
+    /// ([`minimald_rpc::rename_refusal_exit_code`]).
     pub(crate) fn from_error(error: &str) -> Option<Self> {
-        let reserved = boxes::box_name::RenameRefusal::Reserved.to_string();
-        let held = error.starts_with(Self::HELD_LEAD) && error.contains(" holds the name `");
-        // BCLI-058: a name the store refuses is a usage error too.
-        let invalid = error.starts_with(Self::INVALID_LEAD);
-        (held || invalid || error == reserved).then(|| Self {
+        minimald_rpc::rename_refusal_exit_code(error).map(|exit_code| Self {
             message: error.to_owned(),
+            exit_code,
         })
     }
 }
@@ -892,7 +913,9 @@ pub async fn cmd_box_restart(
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
     let mut out = std::io::stdout().lock();
-    restart_box_on_hosts(hosts, &mut out, &args.target).await?;
+    let restarted = restart_box_on_hosts(hosts, &mut out, &args.target).await?;
+    // NET-169: a box with no row for its builds gets one here.
+    register_missing_build_row(&restarted.host, restarted.box_id).await;
     Ok(())
 }
 
@@ -1660,8 +1683,9 @@ mod tests {
     }
 
     // BCLI-058: `min box rename` renames the box as BOX-010 defines. A name
-    // a running box holds is refused with exit 2, and the refusal names the
-    // holder. The reserved name `self` is refused too.
+    // another box holds is refused with exit 2. These boxes record no
+    // creator, so the caller may not read the holder, and the refusal names
+    // only the name (BOX-163). The reserved name `self` is refused too.
     #[tokio::test]
     async fn box_rename_renames_as_box_010() {
         let log = minimald::test_harness::captured_log();
@@ -1685,6 +1709,7 @@ mod tests {
         );
 
         // The running box `front` holds the name, so `api` cannot take it.
+        // Its record names no creator, so the refusal hides it.
         let api = listed_id(&mut client, "api").await;
         let mut out = Vec::new();
         let err = rename_listed_box(&mut client, &mut out, api, "api", Some("api"), "front")
@@ -1693,10 +1718,11 @@ mod tests {
         let refusal = err
             .downcast_ref::<BoxRenameRefusal>()
             .unwrap_or_else(|| panic!("the refusal is typed: {err:#}"));
-        assert_eq!(BoxRenameRefusal::EXIT_CODE, 2);
-        let text = refusal.to_string();
-        assert!(text.contains(&web.to_string()), "names the holder: {text}");
-        assert!(text.contains("`front`"), "names the holder: {text}");
+        assert_eq!(refusal.exit_code(), 2);
+        assert_eq!(
+            refusal.to_string(),
+            "The name `front` is taken. Choose another name."
+        );
         assert!(out.is_empty());
         assert_eq!(listed_id(&mut client, "api").await, api);
 
@@ -1711,13 +1737,47 @@ mod tests {
         )
         .await
         .expect_err("`self` is refused");
-        assert!(err.downcast_ref::<BoxRenameRefusal>().is_some(), "{err:#}");
+        let refusal = err
+            .downcast_ref::<BoxRenameRefusal>()
+            .unwrap_or_else(|| panic!("the refusal is typed: {err:#}"));
+        assert_eq!(refusal.exit_code(), 3, "{err:#}");
 
         // Any other daemon error is not the refusal.
         assert_eq!(
             BoxRenameRefusal::from_error("session is already named `api`"),
             None
         );
+    }
+
+    // BCLI-058, BOX-007: `min box rename` to a name that breaks a naming
+    // rule ends with exit 3, and the box keeps its name. The daemon refuses
+    // it before it reads any other box.
+    #[tokio::test]
+    async fn box_rename_bad_name_exits_3() {
+        let (_server, _dir, _project, mut client) = daemon_with_boxes(&["web"]).await;
+        let web = listed_id(&mut client, "web").await;
+        for bad in [
+            "self",
+            "LOCALHOST",
+            "a b",
+            "-web",
+            "0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b",
+        ] {
+            let mut out = Vec::new();
+            let err = rename_listed_box(&mut client, &mut out, web, "web", Some("web"), bad)
+                .await
+                .expect_err(bad);
+            let refusal = err
+                .downcast_ref::<BoxRenameRefusal>()
+                .unwrap_or_else(|| panic!("{bad}: the refusal is typed: {err:#}"));
+            assert_eq!(refusal.exit_code(), 3, "{bad}: {err:#}");
+            assert_eq!(refusal.exit_code(), BoxRenameRefusal::NAME_RULE_EXIT_CODE);
+            let text = refusal.to_string();
+            assert!(text.starts_with("Cannot name a box `"), "{text}");
+            assert!(text.ends_with(" Choose another name."), "{text}");
+            assert!(out.is_empty());
+        }
+        assert_eq!(listed_id(&mut client, "web").await, web);
     }
 
     // BCLI-061: `min box prune` asks for BOX-021's prune, with the
