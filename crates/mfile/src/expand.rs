@@ -1838,19 +1838,19 @@ fn bad_value_origin<'a>(
 
 /// A layer as the error message names it.
 /// Whether the layer that [`layer_words`] names for `origin` is a table of
-/// the project's `minimal.toml`. A selected loadout and a built-in box type
-/// are not, so a refusal of their keys does not say that the project's
-/// file does not load ([`Error::is_in_project_file`]).
+/// the project's `minimal.toml`. A selected loadout, a command-line flag
+/// and a built-in box type are not, so a refusal of their keys does not
+/// say that the project's file does not load ([`Error::is_in_project_file`]).
 fn in_project_file(origin: Option<&Origin>) -> bool {
     let Some(origin) = origin else {
         return true;
     };
     match origin.layer {
-        Layer::Loadouts => false,
+        Layer::Upstream | Layer::Defaults | Layer::DefaultsType | Layer::Entry => true,
+        Layer::Loadouts | Layer::Overrides => false,
         Layer::TypeDefaults => {
             !BUILTIN_BOX_TYPES.contains(&origin.box_type.as_deref().unwrap_or_default())
         }
-        _ => true,
     }
 }
 
@@ -4438,6 +4438,7 @@ mod tests {
                 matches!(err, Error::RetiredVarKey { .. }),
                 "{what}: {err:?}"
             );
+            assert!(err.is_in_project_file(), "{what}: {err:?}");
             assert_eq!(err.exit_code(), Some(3), "{what}");
             assert_eq!(err.to_string(), msg, "{what}");
         }
@@ -4465,6 +4466,7 @@ mod tests {
             ..Layers::default()
         };
         let err = expand_in(open, "dev", layers.clone()).expect_err("the loadout sets vars");
+        assert!(!err.is_in_project_file(), "{err:?}");
         assert_eq!(err.exit_code(), Some(3));
         assert_eq!(
             err.to_string(),
@@ -4510,6 +4512,7 @@ mod tests {
                 matches!(err, Error::InvalidVarName { .. }),
                 "{name}: {err:?}"
             );
+            assert!(err.is_in_project_file(), "{name}: {err:?}");
             assert_eq!(err.exit_code(), Some(3), "{name}");
             let variable = if name.is_empty() {
                 "a variable with an empty name".to_owned()

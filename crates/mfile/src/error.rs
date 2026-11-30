@@ -243,8 +243,9 @@ impl Error {
     /// Whether the error is in the project's `minimal.toml`. A refusal
     /// that a loadout or a `--loadout` flag causes is not: its message
     /// names the loadout or the flag, so a caller does not add that the
-    /// project's file does not load. Nor is a refusal in a built-in box
-    /// type.
+    /// project's file does not load. Nor is a variable or spec-key refusal
+    /// whose layer is a built-in box type or a command-line flag. Every
+    /// other error is in the project's file.
     #[must_use]
     pub fn is_in_project_file(&self) -> bool {
         match self {

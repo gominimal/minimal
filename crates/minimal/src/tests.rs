@@ -17963,6 +17963,17 @@ fn conflicting_loadout_var_refused_before_create() {
          them, or add `EDITOR` to the `ignore` list under `[vars]` in \
          user_policy.toml to drop every value of `EDITOR`."
     );
+    // #3852: the start's refusal leads with what it refused, not with the
+    // project's minimal.toml, which loads.
+    let printed = error
+        .downcast_ref::<crate::ProjectFileInvalid>()
+        .expect("a project file refusal")
+        .to_string();
+    assert!(
+        printed.starts_with("Cannot start the box: The variable `EDITOR`"),
+        "{printed}"
+    );
+    assert!(!printed.contains("does not load"), "{printed}");
 
     // The same value, or an ignored name, is no conflict.
     selected.ignore = Some(boxes::core::policy::VarNameGlobs::try_new(["EDITOR"]).expect("a glob"));
