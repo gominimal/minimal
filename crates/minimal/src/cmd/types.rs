@@ -313,6 +313,9 @@ impl std::fmt::Display for BoxTypesInvalid {
         // printer's `{:#}` shows it once.
         let doing = self.doing;
         match &self.cause {
+            BoxTypesCause::Load(error) if !error.is_in_project_file() => {
+                write!(f, "Cannot {doing}: {error}")
+            }
             BoxTypesCause::Load(error) => write!(
                 f,
                 "Cannot {doing}: the project's {} does not load: {error}",

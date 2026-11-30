@@ -236,6 +236,24 @@ impl Error {
             _ => None,
         }
     }
+
+    /// Whether the error is in the project's `minimal.toml`. A refusal
+    /// that a loadout or a `--loadout` flag causes is not: its message
+    /// names the loadout or the flag, so a caller does not add that the
+    /// project's file does not load. Nor is a refusal in a built-in box
+    /// type.
+    #[must_use]
+    pub fn is_in_project_file(&self) -> bool {
+        match self {
+            Error::LoadoutSetsLoadoutMode { .. }
+            | Error::NamedLoadoutOnSealedBox { .. }
+            | Error::LoadoutVarConflict { .. } => false,
+            Error::RetiredVarKey { file, .. } | Error::InvalidVarName { file, .. } => {
+                file == crate::MFILE_NAME
+            }
+            _ => true,
+        }
+    }
 }
 
 impl fmt::Display for Error {
