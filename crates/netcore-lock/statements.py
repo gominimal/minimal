@@ -34,8 +34,6 @@ What is locked:
   * every item under `#[cfg(kani)]`: the lines outside its functions whole,
     and the sha256 of each function with the attributes above it (a harness
     has no proof body, so this is all of it);
-  * the unit checks a row of the theorem index cites (CITED_TESTS), each
-    function whole; the rest of the test module is free;
   * the line `expect netcore <count>` of the CI script that runs Verus, and
     that script but for other crates' counts, by hash;
   * the rows of `axioms/REGISTRY.md`;
@@ -49,7 +47,9 @@ digest whose digest changed.
 
 Free: proof bodies, `proof!`, `proof_decl!` and `proof_with!` blocks, loop
 invariants, the bodies of functions with a contract, comments (but in
-`src/lib.rs`), unit tests, and the documents listed as free.
+`src/lib.rs`), unit tests, and the documents listed as free. No unit check
+is locked: an index row that cites one by a path into a test module is
+refused.
 
 The source is read twice, by lines and as tokens, and the two readings must
 agree. What is not on a list is refused: an attribute, a macro, an item, a
@@ -92,14 +92,6 @@ if not os.path.isfile(VERUS_SCRIPT) and os.path.isfile(os.path.join(os.path.dirn
     VERUS_SCRIPT = os.path.join(os.path.dirname(HERE), "ci-verus", "verus.sh")
 COUNT_LINE = re.compile(r"expect netcore [0-9]+")
 OTHER_COUNT = re.compile(r"expect (?!netcore )[a-z][a-z0-9_-]* [0-9]+")
-# The unit checks a row of the theorem index in `src/lib.rs` cites, by file, name and row: {file: [(name,
-# row)]}. Each is locked whole; the rest of its test module is free. No row cites one.
-CITED_TESTS = {}
-# The helpers of the test module the cited unit checks call, directly or through another helper, and the
-# constants they read; each locked whole. Read from the call graph; the gate checks that nothing locked uses
-# an item of the module that is not locked.
-CITED_HELPERS = {}
-TEST_ATTRIBUTE = "#[test]"
 
 # Every file under the crate, and how the lock holds it. A file that matches no line is refused.
 FILES = [
@@ -559,42 +551,6 @@ class Source:
                 raise Refused(f"{self.relative}:{line}: an item that runs past the end of its block")
             index = last + 1
 
-    def test_items(self):
-        """Every named item of the test module, by tokens: {name: (kind, first line, last line, attributes, words)}.
-        `words` are the names the item's text uses, for the closure of what the cited unit checks call."""
-        tokens, found = self.tokens, {}
-        if len(self.tests) != 1:
-            raise Refused(f"{self.relative}: cited unit checks, and not exactly one test module")
-        start, last = self.tests[0]
-        index = self.until(start, "{") + 1
-        while index < last:
-            if self.is_punct(index, ";"):
-                index += 1
-                continue
-            first, attributes = index, []
-            while self.is_punct(index, "#"):
-                close = self.attribute(index)
-                attributes.append(spelled(tokens[index:close + 1]))
-                index = close + 1
-            head = index + 1 if tokens[index].text == "pub" else index
-            word = tokens[head].text
-            if word == "const":
-                end = self.until(head, ";")
-            else:
-                end = self.until(index, ";", "{")
-                end = self.match[end] if self.is_punct(end, "{") else end
-            if word in ("fn", "const", "static", "struct", "enum", "type", "trait", "macro_rules"):
-                name = tokens[head + 1].text if word != "macro_rules" else tokens[head + 2].text
-                if name in found:
-                    self.refuse(head, f"a second item named `{name}` in a test module that holds cited unit checks")
-                words = {token.text for token in tokens[head + 2:end + 1] if token.kind == "w"}
-                found[name] = (word, tokens[first].line, tokens[end].line, attributes, words)
-                for inner in range(head, end + 1):
-                    if tokens[inner].kind == "s" and "//" in tokens[inner].text:
-                        self.refuse(inner, "a string that holds `//`, in a test module that holds cited unit checks")
-            index = end + 1
-        return found
-
     def in_kani(self, opening, last):
         """The Kani code is locked whole; its attributes must still be the ones in use, and its markers in them."""
         index = opening + 1
@@ -960,51 +916,6 @@ def source(relative, theorems=frozenset()):
     if sorted(spans["ghost"]) != sorted(tokens.ghost):
         refused.append(f"{relative}: the ghost blocks are not the same read by lines and as tokens")
     tokens.counts["contracts on functions"] = contract_count
-    cited_text = []
-    if relative in CITED_TESTS:
-        module = tokens.test_items()
-        locked = [(name, row, "test") for name, row in CITED_TESTS[relative]]
-        locked += [(name, ", ".join(rows), "helper") for name, rows in CITED_HELPERS.get(relative, [])]
-        names = {name for name, _, _ in locked}
-        for name, row, what in locked:
-            if name not in module:
-                refused.append(f"{relative}: the {'unit check' if what == 'test' else 'helper'} `{name}`, which "
-                               f"{row} rests on, is not in the test module")
-                continue
-            word, first, last, attributes, words = module[name]
-            if what == "test" and (word != "fn" or attributes != [TEST_ATTRIBUTE]):
-                refused.append(f"{relative}:{first}: the cited unit check `{name}` is not a function whose attributes are exactly `#[test]`")
-            if what == "helper" and attributes:
-                refused.append(f"{relative}:{first}: the helper `{name}` of a cited unit check carries an attribute")
-            # By lines: a function opens on `    fn name(` and closes on the next line `    }`; a constant is one line.
-            opens = [number for number, line in enumerate(lines, 1) if re.match(rf"    (pub(\([a-z]+\))? )?{word} {re.escape(name)}\b", line)
-                     and any(a <= number <= b for a, b in spans["test"])]
-            if len(opens) != 1:
-                refused.append(f"{relative}: `{name}` is not found exactly once by lines")
-                continue
-            begin, end = opens[0], opens[0]
-            while begin > 1 and lines[begin - 2].startswith("    #["):
-                begin -= 1
-            if word == "fn":
-                while lines[end - 1] != "    }":
-                    end += 1
-            if (begin, end) != (first, last):
-                refused.append(f"{relative}: `{name}` is not the same read by lines and as tokens")
-                continue
-            # What the locked text calls must itself be locked: a helper it reaches that is free could change
-            # what the locked assertions test.
-            for other in sorted((words & set(module)) - names - {name}):
-                if module[other][0] in ("fn", "const", "static", "struct", "enum", "type", "macro_rules"):
-                    refused.append(f"{relative}: `{name}`, locked, uses `{other}`, which is not locked")
-            label = f"{row} cites `{name}`" if what == "test" else f"`{name}`, which {row} call"
-            cited_text.append(f"{label}, whole but for comments:")
-            cited_text.extend("  " + line for line in code(lines[first - 1:last]))
-            tokens.counts["cited unit checks" if what == "test" else "helpers of cited unit checks"] += 1
-        for first, last in spans["test"]:
-            for number in range(first, last + 1):
-                if re.match(r"\s*(pub(\([a-z]+\))? )?use .*\bas\b", lines[number - 1]):
-                    refused.append(f"{relative}:{number}: an import that renames, in a test module that holds cited unit checks")
-        refused.extend(found for found in tokens.found if found not in refused)
     ITEMS.extend(tokens.items)
     out = ["", f"==== {relative}"]
     if relative == "src/lib.rs":
@@ -1024,9 +935,6 @@ def source(relative, theorems=frozenset()):
         out.append("the contracts on functions (a public one in full, its signature in the items above; a private one by digest):")
         out.extend("  " + line for line in contract_text)
     out.extend(kani_text(relative, spans["kani"], lines))
-    if cited_text:
-        out.append("the unit checks the theorem index cites:")
-        out.extend("  " + line for line in cited_text)
     return out, refused, tokens.counts
 
 
@@ -1144,7 +1052,10 @@ def lock_text():
     # The index is locked whole, as text. Each name it cites must also be an item of the crate: a theorem
     # renamed or removed while its row still names it is refused, not only shown as a difference.
     for path, items in cited(held):
-        if not items:
+        if "tests" in path.split("::"):
+            # The lock holds no unit check, so a theorem that rests on one would rest on unlocked text.
+            refused.append(f"src/lib.rs: the theorem index cites `{path}`, a unit check: the lock holds none")
+        elif not items:
             refused.append(f"src/lib.rs: the theorem index cites `{path}`, which names no item of the crate")
         INDEX.extend((path, item) for item in items)
     out.append("")

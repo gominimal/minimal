@@ -112,8 +112,9 @@ with open(os.path.join(HERE, "controls.toml"), encoding="utf-8") as manifest:
 
 # Texts several entries use.
 DECIDE_ROW = "pub fn decide_row(plan: &Plan, rules: &RowRules, alias_open: bool, d: Dest) -> RowArm {\n"
-ARM_ADMITS = "pub fn arm_admits(arm: RowArm) -> bool {\n"
-ARM_ADMITS_BODY = "pub fn arm_admits(arm: RowArm) -> bool {\n    match arm {\n        RowArm::Arp => true,\n"
+# A shipped function with a contract, `ensures r == <its specification>`, and a body that matches.
+PROTO_FN = "pub(crate) fn allowed_proto(rules: &RowRules, p: u8) -> bool {\n"
+PROTO_FN_BODY = PROTO_FN + "    match &rules.allow_protocols {\n        None => true,\n"
 DECIDE_ENSURES = "        r == row_spec(*plan, *rules, alias_open, d),\n"
 NETWORK = ("        requires wf(*self),\n        ensures r as int == spec_network(*self),\n    ))]\n"
            "    pub fn network(&self) -> u32 {\n")
@@ -130,7 +131,7 @@ ALIAS = "    #[cfg(verus_keep_ghost)]\n    use crate::plan::wf as row_spec;\n"
 SHADOW = ("    #[cfg(verus_keep_ghost)]\n    fn row_spec(_p: Plan, _r: RowRules, _a: bool, _d: Dest) -> RowArm {\n"
           "        RowArm::Rules\n    }\n")
 TESTS = "#[cfg(test)]\nmod tests {\n    use super::*;\n\n    // 100.64.0.0/24"
-ARM_CONTRACT = "    ensures r == admits(arm),\n))]\n"
+PROTO_CONTRACT = "    ensures r == proto_allowed(rules.allow_protocols, p),\n))]\n"
 ADMITS_SPEC = ("pub open spec fn admits(arm: RowArm) -> bool {\n    arm == RowArm::Arp || arm == RowArm::LaneAdmit"
                " || arm == RowArm::Resolver || arm == RowArm::Rules\n}\n")
 
@@ -163,12 +164,12 @@ ATTACKS = [
      "#[cfg_attr(verus_keep_ghost, verifier::exec_allows_no_decreases_clause)]\n" + DECIDE_ROW, "refused"),
     ("a verifier attribute on a lemma that is not on the list", "src/row.rs",
      "pub proof fn theorem_v3(", "#[verifier::rlimit(infinity)]\npub proof fn theorem_v3(", "refused"),
-    ("the verifier never sees the shipped body", "src/row.rs", ARM_ADMITS,
-     "#[cfg(not(verus_keep_ghost))]\n" + ARM_ADMITS, "refused"),
-    ("a second function of the same name behind a condition", "src/row.rs", ARM_ADMITS_BODY,
-     "#[cfg(not(verus_keep_ghost))]\npub fn arm_admits(arm: RowArm) -> bool {\n    true\n}\n\n" + ARM_ADMITS_BODY, "refused"),
+    ("the verifier never sees the shipped body", "src/row.rs", PROTO_FN,
+     "#[cfg(not(verus_keep_ghost))]\n" + PROTO_FN, "refused"),
+    ("a second function of the same name behind a condition", "src/row.rs", PROTO_FN_BODY,
+     "#[cfg(not(verus_keep_ghost))]\n" + PROTO_FN + "    true\n}\n\n" + PROTO_FN_BODY, "refused"),
     ("a second function of the same name, for Kani alone", "src/row.rs", TESTS,
-     "#[cfg(kani)]\npub fn arm_admits(arm: RowArm) -> bool {\n    true\n}\n\n" + TESTS, "refused"),
+     "#[cfg(kani)]\n" + PROTO_FN + "    true\n}\n\n" + TESTS, "refused"),
     ("change a Kani harness's assertion", "src/plan.rs", KANI_ASSERT, "        assert!(true);\n", "changed"),
     ("change a Kani harness's bound", "src/plan.rs", KANI_HARNESS, KANI_HARNESS.replace("unwind(8)", "unwind(1)"), "changed"),
     ("narrow a Kani harness's inputs", "src/plan.rs", "kani::assume(i < 7 && j < 7 && i != j);",
@@ -208,8 +209,8 @@ ATTACKS = [
     ("a public module added", "src/lib.rs", "pub mod sweep;", "pub mod sweep;\npub mod twin;", "changed"),
     ("ship another module than Verus checks", "src/lib.rs", "pub mod sweep;",
      '#[cfg(verus_keep_ghost)]\npub mod sweep;\n#[cfg(not(verus_keep_ghost))]\n#[path = "sweep_shipped.rs"]\npub mod sweep;', "refused"),
-    ("a free test switched off by a condition", "src/row.rs", "    #[test]\n    fn only_four_arms_admit() {",
-     "    #[cfg(any())]\n    #[test]\n    fn only_four_arms_admit() {", "refused"),
+    ("a free test switched off by a condition", "src/row.rs", "    #[test]\n    fn arp_is_admitted_whatever_the_rules() {",
+     "    #[cfg(any())]\n    #[test]\n    fn arp_is_admitted_whatever_the_rules() {", "refused"),
     ("reword an assumption", "axioms/REGISTRY.md", "| NC1 | Time is milliseconds from one clock and does not run backwards",
      "| NC1 | Time is milliseconds from one clock and may run backwards", "changed"),
     ("a module from another path", "src/lib.rs", "pub mod sweep;", '#[path = "twin.rs"]\npub mod sweep;', "refused"),
@@ -246,7 +247,7 @@ ATTACKS = [
      "        decreases list.len() - i,\n    ))]\n    while i < list.len() {\n        if contains(list[i], a) {",
      "        decreases list.len() - i,\n    ), cfg(any()))]\n    while i < list.len() {\n        if contains(list[i], a) {", "refused"),
     ("a function hidden from Verus by a second attribute in its contract's list", "src/row.rs",
-     ARM_CONTRACT, "    ensures r == admits(arm),\n), verifier::external_body)]\n", "refused"),
+     PROTO_CONTRACT, "    ensures r == proto_allowed(rules.allow_protocols, p),\n), verifier::external_body)]\n", "refused"),
     ("a Kani harness narrowed behind a comment", "src/plan.rs", KANI_ASSERT,
      "        /* // */ kani::assume(i == 0);\n" + KANI_ASSERT, "refused"),
     ("a Kani assertion behind a carriage return", "src/plan.rs", KANI_ASSERT, "        //\r" + KANI_ASSERT, "refused"),
@@ -258,8 +259,8 @@ ATTACKS = [
     ("stop checking a constant", "src/row.rs", "#[cfg_attr(verus_keep_ghost, verus_verify)]\npub const DNS_PORT",
      "pub const DNS_PORT", "changed"),
     ("stop checking a function", "src/row.rs",
-     "#[cfg_attr(verus_keep_ghost, verus_verify)]\n#[cfg_attr(verus_keep_ghost, verus_spec(r =>\n    ensures r == admits(arm),",
-     "#[cfg_attr(verus_keep_ghost, verus_spec(r =>\n    ensures r == admits(arm),", "changed"),
+     "#[cfg_attr(verus_keep_ghost, verus_verify)]\n#[cfg_attr(verus_keep_ghost, verus_spec(r =>\n" + PROTO_CONTRACT,
+     "#[cfg_attr(verus_keep_ghost, verus_spec(r =>\n" + PROTO_CONTRACT, "changed"),
     ("a control deleted", "gate/controls.toml", ("control", "added:P-12"), "", "changed"),
     ("a control rewritten to break something else, under its old name", "gate/controls.toml",
      ("control", "added:P-12", 'replacement = "'), 'replacement = "  ', "changed"),
@@ -286,29 +287,11 @@ ATTACKS = [
      '"nearest fn header above: " + near', '"nearest fn header above: "', "changed"),
     ("a theorem the index cites, renamed in its file", "src/row.rs", "pub proof fn theorem_v3(",
      "pub proof fn theorem_v3_renamed(", "refused"),
-    ("the index citing a function the crate does not hold", "src/lib.rs", "[`gate::Gate::clear_at`]",
-     "[`gate::Gate::clear_all`]", "refused"),
-    # The unit checks the theorem index cites (SP1), and the verified count CI pins.
-    ("weaken an assertion in a cited unit check", "src/gate.rs",
-     "        assert_eq!(cfg.egress_for(f).route, Route::Unknown);\n", "        let _ = cfg.egress_for(f);\n", "changed"),
-    ("weaken the other cited unit check's assertion", "src/gate.rs",
-     '            assert_eq!(got, want, "outbound frame {n}");\n', '            let _ = (got, want, n);\n', "changed"),
-    ("delete a cited unit check", "src/gate.rs", "    #[test]\n    fn a_configuration_short_of_a_declaration_routes_nothing() {",
-     "    fn a_configuration_short_of_a_declaration_routes_nothing() {", "refused"),
-    ("rename a cited unit check", "src/gate.rs", "    fn a_configuration_short_of_a_declaration_routes_nothing() {",
-     "    fn a_configuration_short_routes_nothing() {", "refused"),
-    ("switch a cited unit check off", "src/gate.rs", "    #[test]\n    fn plan_then_judge_decides_as_the_whole_gate_does() {",
-     "    #[test]\n    #[ignore]\n    fn plan_then_judge_decides_as_the_whole_gate_does() {", "refused"),
-    ("the assertions of the cited unit checks renamed away", "src/gate.rs", "    use crate::row::{RowArm, RowRules};\n",
-     "    use crate::row::{RowArm, RowRules};\n    use std::stringify as assert_eq;\n", "refused"),
-    ("change a helper's body that the cited unit checks call", "src/gate.rs",
-     "    fn tcp(src: u32, dst: u32, dscp: u8) -> Frame {\n        Frame {\n            sent: Sent {\n                src,\n",
-     "    fn tcp(src: u32, dst: u32, dscp: u8) -> Frame {\n        let src = src + 0 * u32::from(dscp);\n        Frame {\n"
-     "            sent: Sent {\n                src,\n", "changed"),
-    ("change a constant the helpers read", "src/gate.rs", "    const NODE: u32 = NET + 253;", "    const NODE: u32 = NET + 252;", "changed"),
-    ("a type of the test module that shadows what a cited unit check names", "src/gate.rs", "    use crate::row::{RowArm, RowRules};\n",
-     "    use crate::row::{RowArm, RowRules};\n\n    #[derive(Debug)]\n    enum Route {\n        Row(usize),\n        Unknown,\n    }\n", "refused"),
-    ("a helper dropped from the gate's list", "gate/statements.py", '"gate_spelled", "tcp", "config")', '"gate_spelled", "tcp")', "refused"),
+    ("the index citing a function the crate does not hold", "src/lib.rs", "[`flow::Flows::is_full`]",
+     "[`flow::Flows::is_fullest`]", "refused"),
+    ("the index citing a unit check, which the lock does not hold", "src/lib.rs", "[`flow::Flows::is_full`]",
+     "[`flow::Flows::is_full`], `row::tests::arp_is_admitted_whatever_the_rules`", "refused"),
+    # The verified count CI pins.
     ("change the pinned verified count", "ci/verus.sh", COUNT, LESS, "changed"),
     ("delete the pinned verified count", "ci/verus.sh", COUNT, "", "refused"),
     ("end the CI script before the count", "ci/verus.sh", COUNT, "exit 0\n" + COUNT, "changed"),
@@ -325,8 +308,8 @@ ATTACKS = [
     # This crate's own forms.
     ("a proof block without its ghost-only condition", "src/frame.rs",
      "    #[cfg(verus_keep_ghost)]\n    proof! { reveal(spec_be16); }\n", "    proof! { reveal(spec_be16); }\n", "refused"),
-    ("the long Kani lane's condition on shipped code", "src/row.rs", ARM_ADMITS,
-     '#[cfg(feature = "kani-full")]\n' + ARM_ADMITS, "refused"),
+    ("the long Kani lane's condition on shipped code", "src/row.rs", PROTO_FN,
+     '#[cfg(feature = "kani-full")]\n' + PROTO_FN, "refused"),
     ("Kani code that is not a harness module, an impl or a kani_ function", "src/row.rs", TESTS,
      "#[cfg(kani)]\nmod twin {\n}\n\n" + TESTS, "refused"),
     ("a Kani harness under another condition", "src/plan.rs", KANI_HARNESS, "    #[cfg(not(kani))]\n" + KANI_HARNESS, "refused"),
@@ -350,7 +333,7 @@ ATTACKS = [
      "            log(2, sview(*self).len() as int + 1) <= probes@ <= log(2, sview(*self).len() as int) + 1,\n",
      "            log(2, sview(*self).len() as int + 1) <= probes@ <= log(2, sview(*self).len() as int) + 2,\n", "changed"),
     ("a body put on the line of a contracted function's signature", "src/row.rs",
-     "pub fn arm_admits(arm: RowArm) -> bool {\n    match arm {", "pub fn arm_admits(arm: RowArm) -> bool { match arm {", "refused"),
+     PROTO_FN + "    match &rules", PROTO_FN[:-1] + " match &rules", "refused"),
     ("a spinoff attribute moved onto a specification", "src/row.rs", IN_FIXED, "#[verifier::spinoff_prover]\n" + IN_FIXED, "refused"),
     ("a test module that is not the one this gate reads", "src/row.rs", "#[cfg(test)]\nmod tests {",
      "#[cfg(test)]\nmod checks {", "refused"),
@@ -385,19 +368,17 @@ ATTACKS = [
     ("change only a unit test", "src/row.rs",
      "        assert_eq!(decide_row(&plan(), &r, false, Dest::Arp), RowArm::Arp);",
      "        assert_eq!(RowArm::Arp, decide_row(&plan(), &r, false, Dest::Arp));", None),
-    ("add a unit test", "src/row.rs", "    #[test]\n    fn only_four_arms_admit() {",
-     "    #[test]\n    fn arp_admits() {\n        assert!(arm_admits(RowArm::Arp));\n    }\n\n    #[test]\n    fn only_four_arms_admit() {", None),
+    ("add a unit test", "src/row.rs", "    #[test]\n    fn arp_is_admitted_whatever_the_rules() {",
+     "    #[test]\n    fn open_rules_allow_tcp() {\n        assert!(allowed_proto(&open(), PROTO_TCP));\n    }\n\n"
+     "    #[test]\n    fn arp_is_admitted_whatever_the_rules() {", None),
     ("change only a comment in the controls", "gate/controls.toml", "# The negative controls of netcore:",
      "# The negative controls of the netcore crate:", None),
     ("two controls' tables in the other order", "gate/controls.toml", FIRST_TABLES[0] + FIRST_TABLES[1],
      FIRST_TABLES[1] + FIRST_TABLES[0], None),
     ("change only the prose of the assumption registry", "axioms/REGISTRY.md", "## About the world\n", "## About the world outside\n", None),
-    ("change only a test helper in a file with no cited unit checks", "src/row.rs",
+    ("change only a test helper", "src/row.rs",
      "    fn open() -> RowRules {\n        RowRules {\n            allow_protocols: None,",
      "    fn open() -> RowRules {\n        RowRules {\n            allow_protocols: None::<Vec<u8>>,", None),
-    ("change only a unit check no row cites", "src/gate.rs",
-     "        assert!(!g.register(NET + 1, row(NET + 1, None)));\n",
-     "        assert!(!g.register(NET + 1, row(NET + 1, None)), \"the gateway\");\n", None),
     ("add another crate's count to the CI script", "ci/verus.sh", COUNT,
      COUNT + "expect boxplan 77\n", None),
     ("change only the README", "README.md", None, "replaced\n", None),
@@ -531,8 +512,8 @@ VIEW = [
                                                   ":exec_assume_termination true"), None, "disagrees"),
     ("a specification made opaque in the account alone", in_form(r"lib::t%row::in_fixed", "(Opaqueness Revealed",
                                                                   "(Opaqueness Opaque"), None, "disagrees"),
-    ("a function removed from the account", without_form(r"lib::t%row::arm_admits"), None, "disagrees"),
-    ("a function added that the text does not list", with_copy(r"lib::t%row::arm_admits", "::arm_admits)", "::arm_admits_too)"),
+    ("a function removed from the account", without_form(r"lib::t%row::allowed_proto"), None, "disagrees"),
+    ("a function added that the text does not list", with_copy(r"lib::t%row::allowed_proto", "::allowed_proto)", "::allowed_proto_too)"),
      None, "disagrees"),
     ("a generated twin missing", without_form(r"lib::t%slab::impl&%\d+::_VERUS_VERIFIED_lower"), None, "disagrees"),
     ("a third external_body stub", in_form(r"lib::t%slab::impl&%\d+::find", ":is_external_body false",
@@ -673,8 +654,8 @@ RLIMIT_NOTE = ("note: function body check: resource limit (rlimit) exceeded; con
 # Edits of copies of the controls, and what `controls.py --check` must say: a text its output must hold (an
 # attack: it must fail), or None (an honest edit: it must pass). (what, [(file, text, replacement)], expected).
 CONTROLS = [
-    ("a fail_in name that more than one function answers to", [("gate/controls.toml", ("control", "gate:9",
-     '"Gate::egress"'), '"egress"')], "'egress' answers to 3 functions"),
+    ("a fail_in name that more than one function answers to", [("gate/controls.toml", ("control", "flow:L-10",
+     '"Flows::new"'), '"new"')], "'new' answers to 6 functions"),
     ("a fail_in name that no function answers to", [("gate/controls.toml", ("control", "alias:1", '"alias_open"'),
      '"alias_opened"')], "'alias_opened' answers to 0 functions"),
     ("a retired control's fail_in name that several functions answer to (only live ones are judged)",
@@ -693,8 +674,8 @@ CONTROLS = [
     ("a live control whose edit is changed after the run", [("gate/controls.toml", ("control", "alias:1", 'replacement = "'),
                                                              'replacement = "  ')],
      "alias:1: its row in run-1 is of other evidence than the control"),
-    ("a live control whose fail_in is narrowed after the run", [("gate/controls.toml", ("control", "gate:9",
-     '["Gate::egress", "finish_row"]'), '["Gate::egress"]')], "gate:9: its row in run-1 is of other evidence"),
+    ("a live control whose fail_in is narrowed after the run", [("gate/controls.toml", ("control", "flow:L-10",
+     '"Flows::new", "theorem_g6c_life"]'), '"Flows::new"]')], "flow:L-10: its row in run-1 is of other evidence"),
     ("a row whose places are outside its control's fail_in", [("gate/results/run-1.tsv", "\t".join(
         RUN_ROWS["alias:1"][k] for k in ("evidence", "verdict", "verified", "errors", "places")) + "\t", "\t".join(
         RUN_ROWS["alias:1"][k] for k in ("evidence", "verdict", "verified", "errors")) + "\talias.rs:238 alias_spec\t")],
