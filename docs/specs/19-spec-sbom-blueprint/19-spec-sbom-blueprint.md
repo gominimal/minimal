@@ -5,7 +5,7 @@ owner: bryan-minimal
 epic: gominimal/inbox#582
 arch: https://github.com/gominimal/arch/blob/15b603e6afb8dd2ebf6fc15f2ec1cac1fb57a0ec/architecture.md
 arch_sha: "15b603e6afb8dd2ebf6fc15f2ec1cac1fb57a0ec"
-updated: 2026-11-11
+updated: 2026-11-30
 ---
 
 # SBOM — box SBOM + CycloneDX Blueprint
@@ -22,10 +22,12 @@ reviewable before granting it. `min box list --using <pkg>` (architecture,
 Command tree) needs a box's component set to answer from, and the box CLI
 spec (BCLI) defers that flag to this spec's epic.
 
-A **box** is any entry the Box Spec expands: a session, task, agent or
-service (BOX-046 reads the typed tables as `[boxes.<name>]`). Every box has
-an expanded spec the daemon stores (BOX-068). That spec, never the entry or
-the running box, is what this spec's documents describe.
+A **box** is a box created from an expanded entry: today an entry of the
+`session` or `task` Box Type, or of a project type rooted at one of them,
+the only entries BOX-063 expands. Agent and service boxes come with the
+Agent Box epic gominimal/inbox#678. Every box has an expanded spec the
+daemon stores (BOX-068). That spec, never the entry or the running box, is
+what this spec's documents describe.
 
 **Success:** a box yields schema-valid supply-chain documents whose
 component digests chain to the signed catalog closure or carry a declared
@@ -73,12 +75,14 @@ references, `[env_vars]` and `[loadouts.vars]` with their `inherit` flags,
 `[execution]`, `[io]`, `lifetime`, `[nesting]` and `[otel]`. A package
 build for the box runs in a build box of its own, whose egress the host
 side grants from a table the client filed; that reach is the build box's,
-not an axis of the box's posture, and the Blueprint does not state it. Each axis has
-one of three **labels**. An axis is **enforced** when the daemon or host
-refuses what it does not allow. It is **declared** when the spec accepts and
-records it with enforcement unowned or in flight (BOX-076 warns once at
-creation). It is **in flight** when its own spec is open (NET, BRES, BVOL,
-BEP). The Blueprint states that label per axis (SBOM-006).
+not an axis of the box's posture, and the Blueprint does not state it. Each
+axis has one of three **labels**. An axis is **enforced** when Minimal
+refuses what it does not allow, in the daemon or, on the host, in the `min`
+client (`[[file_exports]]`, which BOX-185 to BOX-204 contain and copy). It
+is **declared** when the spec accepts and records it with enforcement
+unowned or in flight (BOX-076 warns once at creation for each such section).
+It is **in flight** when its own spec is open (NET, BRES, BVOL, BEP). The
+Blueprint states that label per axis (SBOM-006).
 
 **First slice:** publish emits a per-package document for one catalog
 package under SBOM-013's names, beside its artifact. A fixture box then
@@ -136,15 +140,11 @@ developer running agent boxes, build-infra operator, and auditor.
     failure, and fails the same way on every emission.
     tier:   T0
     verify: cargo nextest run -p sbom sbom_determinism_independent_of_cache_state
-  - WHILE the pin records no bundle for a per-package document, the closure
-    pins the tarball and not the document's bytes, so the composition is a
-    function of the pin and of the document bytes it read. Two emissions
-    under one pin differ only where the cache's writer replaced a document
-    under the same subject, and THE SYSTEM SHALL record the statement digest
-    of the bytes it read on the component (SBOM-009), so such a difference
-    is attributable to the document and never silent. WHILE the pin records
-    the bundle, the bundle binds the bytes and the property above holds
-    unconditionally.
+  - WHILE the pin records no bundle for a per-package document, THE SYSTEM
+    SHALL record on the component the statement digest of the document
+    bytes it read (SBOM-009), so that two emissions under one pin differ
+    only in the components whose read digests differ and in the
+    content-derived serial and namespace.
     tier:   T1
     verify: cargo nextest run -p sbom sbom_replaced_document_changes_only_its_component_and_digest
     property: bytes(a) ≠ bytes(b) ⇒ R ≠ ∅ ∧ diff(a, b) ⊆ ⋃{component(d) : d ∈ R} ∪ {serial, namespace} (the content-derived identifiers SBOM-001 derives, which follow any component change), where R = {d : ¬pin_records_bundle(d) ∧ read_digest_a(d) ≠ read_digest_b(d)} and a document absent on one emission reads as digest ∅
@@ -186,17 +186,7 @@ developer running agent boxes, build-infra operator, and auditor.
   - IF a package has no closure entry and no recorded registry other than
     `[upstream]`, or its entry is of a state this spec does not read, THEN
     THE SYSTEM SHALL fail the emission with exit code 6 naming the package
-    (AT2), never emitting the component with a digest or a gap. The pin does
-    not account for the package, and an entry the closure format does not
-    define is a broken pin. The design's Box Spec records one upstream
-    registry and no registry per loadout package (the architecture's
-    "Packages, Containers and supply chain" and "Box Spec" sections), so
-    today `outside-pin` cannot occur, and a name resolves against the one
-    upstream (the architecture's "Supply chain" threat-model section). An
-    `open` box's loadout package from another registry so takes the upstream
-    rule: with an `artifact`
-    entry of that name it has that digest, and with no entry it is this exit
-    6. Whether the design records that registry is an open question below.
+    (AT2), never emitting the component with a digest or a gap.
     tier:   T1
     verify: cargo nextest run -p sbom sbom_unaccounted_package_fails_with_exit_6
     property: for all packages k: (k ∉ closure(pin) ∧ recorded_registry(k) ∈ {none, upstream}) ∨ (k ∈ closure(pin) ∧ state(entry(closure(pin), k)) ∉ {artifact, built-locally, non-redistributable}) ⇒ ¬emitted ∧ exit = 6 ∧ error names k
@@ -286,9 +276,6 @@ developer running agent boxes, build-infra operator, and auditor.
     verify: cargo nextest run -p sbom sbom_secrets_carry_name_source_kind_and_upstreams_only
     property: for all serializers s: every secret in parse_s(emit_s(c)) carries only name, source kind and upstream authorities
   - THE SYSTEM SHALL record `[params]` by its keys alone, never a value.
-    The architecture makes `[params]` plain spec data and no place for a
-    secret, but that is a rule on the author the emitter cannot check, and
-    a value can be anything the entrypoint reads.
     tier:   T1
     verify: cargo nextest run -p sbom sbom_params_carry_keys_only
     property: for all serializers s: every params asset in parse_s(emit_s(c)) carries a key and no value
@@ -427,15 +414,22 @@ developer running agent boxes, build-infra operator, and auditor.
     tier:   T1
     verify: cargo nextest run -p sbom sbom_other_failure_exits_6
     property: (malformed(o) ∨ (absent(o) ∧ pin_records_bundle(o)) ∨ unresolved(o)) ⇒ exit(a) = 6
-  - WHEN it fails THE SYSTEM SHALL print one error to stderr naming the pin,
-    the object, the check that failed and the remediation. For an
-    unreachable or refused object the check is the host. For a subject
-    mismatch the check is both digests. For a failed bundle check it is the
-    check's name. For a string or limit failure it is the field or the
-    limit. For a missing resolution record it is the record.
+  - WHEN it fails THE SYSTEM SHALL print one error to stderr naming the
+    pin's registry repository and commit, the object, and the check that
+    failed. For an unreachable or refused object the check is the host. For
+    a subject mismatch the check is both digests. For a failed bundle check
+    it is the check's name. For a string or limit failure it is the field or
+    the limit. For a missing resolution record it is the record.
     tier:   T1
-    verify: cargo nextest run -p sbom sbom_failure_names_pin_object_check_and_remediation
-    property: ¬emitted(a) ⇒ error(a) names (pin, o, check(o), remediation)
+    verify: cargo nextest run -p sbom sbom_failure_names_pin_object_and_check
+    property: ¬emitted(a) ⇒ error(a) names (repo(pin), commit(pin), o, check(o))
+  - WHERE a command the user can run as written fixes the failure THE
+    SYSTEM SHALL name that command in the error, and for every other failure
+    SHALL state the situation and name no command. A failure that exits 6
+    names no command.
+    tier:   T1
+    verify: cargo nextest run -p sbom sbom_failure_names_a_command_only_where_one_fixes_it
+    property: names_command(error(a)) ⇒ fixes(command(error(a)), o), and exit(a) = 6 ⇒ ¬names_command(error(a))
   - WHEN an emission has more than one failure THE SYSTEM SHALL report the
     first in a fixed order, so the exit code and the error are the same on
     every emission: the resolution record first, then the pinned index,
@@ -524,28 +518,23 @@ developer running agent boxes, build-infra operator, and auditor.
     verify: cargo nextest run -p sbom per_package_document_without_a_pinned_bundle_is_marked_and_diagnosed
     property: ¬pin_records_bundle(d) ∧ fetched(d) ∧ subject_matches(d) ∧ ¬require_bundles ⇒ read(d) ∧ unverified(component(d), no-bundle), where fetched(d) is a document the cache returned (neither absent nor unfetchable in any of its three classes) and subject_matches(d) is SBOM-013's subject check
   - WHEN an emission holds at least one `unverified` component THE SYSTEM
-    SHALL print exactly one line to the emitting command's stderr, after
-    the document is written, of the form `warning: <n> component(s) of
-    <box> read without a verified per-package document, so the document is
-    marked partial: <name>@<version> (<reason>), ...`, with `<n>` the count
-    of such components, `<box>` the box's name, the components in name
-    order and `<reason>` the component's mark reason (`no-document` or
-    `no-bundle`). WHEN an emission holds no `unverified` component THE
-    SYSTEM SHALL print nothing to stderr for this reason. The line goes to
-    stderr so a payload command's stdout stays the document alone.
+    SHALL print one warning line to the emitting command's stderr, after the
+    document is written, that tells the person how many components were
+    read without a verified per-package document, the box's name, each such
+    component's name and version with its reason (no document published, or
+    a document with no bundle) in name order, and that the document is
+    therefore marked partial. WHEN an emission holds no `unverified`
+    component THE SYSTEM SHALL print no such line.
+    <!-- the exact text belongs to the implementation issue (gominimal/minimal#700) and the test that pins it -->
     tier:   T1
-    verify: cargo nextest run -p sbom per_package_interim_diagnostic_text
-    property: (∃k: unverified(k)) ⇔ stderr(a) contains exactly one such line, and that line names every unverified k with its reason in name order; (∄k: unverified(k)) ⇒ stderr(a) holds no such line
-  - A document with any `unverified` component is not evidence:
-    its build facts for those components are whatever the cache's writer
-    put under a correct subject. THE SYSTEM SHALL mark such a document at
-    the top level in every serializer (CycloneDX: a `minimal:verification`
-    property with the value `partial` on the metadata, SPDX: the same
-    annotation on the document, Blueprint: `verification = "partial"`), so
-    a consumer that needs evidence can refuse it on the mark alone. The
-    emitter's `require_bundles` option is how a reader obtains one that is
-    evidence (the CLI flag that sets it follows the command ruling, Open
-    questions).
+    verify: cargo nextest run -p sbom per_package_interim_warning_content
+    property: (∃k: unverified(k)) ⇔ stderr(a) holds exactly one such line, written after the document; that line carries |{k : unverified(k)}|, the box's name, every unverified k's name, version and reason in name order, and the partial mark; the property checks content, never the wording
+  - WHEN an emission holds at least one `unverified` component THE SYSTEM
+    SHALL mark the document at the top level in every serializer
+    (CycloneDX: a `minimal:verification` property with the value `partial`
+    on the metadata, SPDX: the same annotation on the document, Blueprint:
+    `verification = "partial"`), so a consumer that needs evidence can
+    refuse it on the mark alone.
     tier:   T1
     verify: cargo nextest run -p sbom sbom_with_unverified_components_is_marked_partial_at_the_top_level
     property: (∃k: unverified(k)) ⇔ marked_partial(parse_s(emit_s(c))) for every serializer s
@@ -601,7 +590,7 @@ developer running agent boxes, build-infra operator, and auditor.
     the box was materialized with: its name, version and Build Spec Hash as
     the graph resolved them at activation.
     tier:   T0
-    verify: cargo nextest run -p minimal box_record_keeps_a_resolution_record_per_package
+    verify: cargo nextest run -p minimald box_record_keeps_a_resolution_record_per_package
   - THE SYSTEM SHALL read both the list's `@<ver>` filter and the SBOM's
     component name and version (SBOM-009) from that record, so the two
     agree offline and a version is never fetched to answer a list.
@@ -634,9 +623,12 @@ developer running agent boxes, build-infra operator, and auditor.
   per-package document sealed under a pin rather than bound through its
   subject: build infrastructure, first step. Without it the chain runs
   bundle identity, then the tarball digest, then the closure.
-- Enforcing the declared-only posture axes (file imports and exports, GitHub
-  imports, `[otel]`, the VPN mesh): the specs that define them (NET, MRF,
-  the file-rules work). The Blueprint labels them `declared` until then.
+- Enforcing the declared-only posture axes (`[[file_imports]]`,
+  `[[github_imports]]`, `[otel]` and `[network] vpn_network_names`, the
+  sections BOX-076 warns of at creation): the owners the BOX spec's
+  Non-goals name for each. The Blueprint labels them `declared` until
+  then. `[[file_exports]]` is not among them: BOX-185 to BOX-204 own it,
+  and the Blueprint labels it `enforced` (Design reasoning).
 
 ## Design reasoning
 
@@ -722,6 +714,56 @@ Blueprint honest while much of the posture is declared and not yet
 enforced: a reader sees `[[file_imports]]` as a declared boundary until
 the spec that enforces it is merged.
 
+`[[file_exports]]` is labelled `enforced`. An export is a flow the `min`
+client performs on the host after the box ends, not a boundary the daemon
+refuses, but the boundary it draws is held: only the declared paths are
+copied (BOX-185), a path that leaves the project subtree is refused at
+expansion with exit 3 (BOX-189), a destination that escapes through a
+symlink is refused at copy (BOX-192), and each copy is recorded in the
+box's record (BOX-195). BOX-076 no longer warns of the section. `declared`
+would tell a reviewer that nothing holds the boundary, which is no longer
+true. Schema validation of the exported files stays with
+gominimal/inbox#678, and the Blueprint claims none.
+
+`[params]` is recorded by its keys alone (SBOM-008). The architecture makes
+`[params]` plain spec data and no place for a secret, but that is a rule on
+the author the emitter cannot check, and a value can be anything the
+entrypoint reads.
+
+A package the pin does not account for, or a closure entry of a state the
+closure format does not define, is a broken pin, so SBOM-004 fails the
+emission with exit 6 rather than guess (AT2). The design's Box Spec records
+one upstream registry and no registry per loadout package (the
+architecture's "Packages, Containers and supply chain" and "Box Spec"
+sections), so today `outside-pin` cannot occur, and a name resolves
+against the one upstream (the architecture's "Supply chain" threat-model
+section). An `open` box's loadout package from another registry so takes
+the upstream rule: with an `artifact` entry of that name it has that
+digest, and with no entry it is SBOM-004's exit 6. Whether the design
+records that registry is an open question below.
+
+While the pin records no bundle for a per-package document, the closure
+pins the tarball and not the document's bytes, so a composition is a
+function of the pin and of the document bytes it read. Two emissions under
+one pin can then differ where the cache's writer replaced a document under
+the same subject. The statement digest SBOM-001 records on the component
+makes such a difference attributable to the document, never silent. Once
+the pin records the bundle, the bundle binds the bytes and SBOM-001's first
+property holds unconditionally. A document with any `unverified` component
+is not evidence: its build facts for those components are whatever the
+cache's writer put under a correct subject. So SBOM-013 marks it `partial`
+at the top level, and the emitter's `require_bundles` option is how a
+reader obtains a document that is evidence (the CLI flag that sets it
+follows the command ruling, Open questions). The interim warning goes to
+stderr so a payload command's stdout stays the document alone.
+
+An emission failure names a command only where one fixes it (SBOM-012).
+A subject mismatch or a failed bundle check is AT2's case, a substituted
+object in the cache or CDN, and a malformed answer or a missing resolution
+record is no more the user's to repair, so an exit-6 error states the
+situation and stops. A generic hint there would send the user after a fix
+that does not exist.
+
 In Blueprint terms the box, the host, the client, the project subtree, each
 volume, the upstream registry and the egress proxy are zones, with the
 box's trust boundary set by `[network] mode`. Packages, secret references,
@@ -782,9 +824,10 @@ leaves its reach to the host's record.
   document as the pin records bundles (SBOM-013).
 - **Invariant:** THE SYSTEM SHALL never present a document that holds any
   unverified component as evidence.
-  enforced by: the top-level `partial` mark in every serializer, which a
-  consumer that needs evidence refuses on, and `require_bundles` for
-  evidence
+  enforced by: the top-level `partial` mark, which every serializer emits
+  whenever any component is `unverified`, and the `require_bundles`
+  option, under which an unbundled document fails the emission with exit 6
+  instead of being read; a consumer that needs evidence refuses on the mark
   covered by: SBOM-013
 - **Invariant:** THE SYSTEM SHALL never attribute a per-package document to
   a component whose closure digest it does not name as its subject.

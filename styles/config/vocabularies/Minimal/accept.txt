@@ -133,8 +133,8 @@ endian
 enum
 enums
 Env
-envp
 env_vars
+envp
 errno
 errored
 erroring
@@ -421,8 +421,8 @@ toolsets
 traceparent
 triaging
 trimodal
-trycmd
 try_fold
+trycmd
 tty
 TUI
 tunables
