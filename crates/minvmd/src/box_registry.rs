@@ -18256,8 +18256,10 @@ mod tests {
     /// a thread decides in a loop while this one admits and retires the
     /// changing member twenty times each, over three runs. Every decision,
     /// wherever it fell, reports a generation with the verdict of the members
-    /// it was written with; the check holds for every interleaving, so its
-    /// result does not depend on the scheduler.
+    /// it was written with. The check holds for every interleaving, so the
+    /// test does not fail by the scheduler; whether a run would catch a
+    /// generation written apart does depend on where its decisions fall, and
+    /// the test above is the one that shows the check catches it.
     #[test]
     fn a_cohort_decision_made_during_registry_changes_pairs_its_generation_with_its_members() {
         use std::sync::atomic::{AtomicBool, Ordering};
