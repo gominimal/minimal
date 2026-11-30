@@ -305,7 +305,15 @@ pub(crate) fn settle(
     }
     admit(&found, release, path)?;
 
+    if file.session.is_some() {
+        file.session_tables = "[session] section";
+    }
     if let Some(toml::Value::Table(mut new)) = file.defaults.extra.remove("session") {
+        file.session_tables = if file.session.is_some() {
+            "[session] and [defaults.session] sections"
+        } else {
+            "[defaults.session] section"
+        };
         if let Some(old) = file.session.take() {
             let old = toml::Table::try_from(&old)
                 .map_err(|e| Error::Format(<toml::de::Error as serde::de::Error>::custom(e)))?;
