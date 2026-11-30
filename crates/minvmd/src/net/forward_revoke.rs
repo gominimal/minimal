@@ -106,8 +106,9 @@ const NOT_BOUND_BODY: &str = "proxy not found";
 pub(crate) const ALREADY_BOUND_BODY: &str = "proxy already running";
 
 /// Whether an expose's answer says the switch already holds a forward at the
-/// listener.
-fn already_bound(status: u16, body: &str) -> bool {
+/// listener. The one reading of that answer in this crate: the egress gate's
+/// hand-over, the node mirror's binder and the reclaim publisher all use it.
+pub(crate) fn already_bound(status: u16, body: &str) -> bool {
     status == 500 && body.trim_start().starts_with(ALREADY_BOUND_BODY)
 }
 
@@ -880,7 +881,6 @@ pub(crate) async fn inject(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-
     use tracing::Instrument as _;
 
     const BOX: [u8; 4] = [100, 64, 0, 9];

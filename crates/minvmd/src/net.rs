@@ -90,6 +90,7 @@ pub(crate) mod egress_gate;
 pub use egress_gate::EgressGate;
 pub mod answerer;
 mod forward_revoke;
+pub(crate) use forward_revoke::already_bound as switch_already_bound;
 pub(crate) mod proxy_reclaim;
 mod shuttle;
 mod stale_gvproxy;
