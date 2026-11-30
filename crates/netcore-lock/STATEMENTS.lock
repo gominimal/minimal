@@ -1123,25 +1123,26 @@ Kani code: mod proofs
 ==== src/finish.rs
 items, in order:
   use vstd::prelude::*;  @ #[cfg(verus_keep_ghost)]
-  use crate::cohort::cohort_post;  @ #[cfg(verus_keep_ghost)]
-  use crate::cohort::{CohortJudged,judge_cohort};
+  use crate::cohort::{CohortArm,CohortJudged,judge_cohort};
+  use crate::cohort::{cohort_judged_ok,cohort_post};  @ #[cfg(verus_keep_ghost)]
   use crate::flow::{Flows,Windows};
   use crate::frame::Reason;
   use crate::gate::Stray;
   use crate::ingress::seen_post;  @ #[cfg(verus_keep_ghost)]
   use crate::ingress::{Heard,Seen,observe};
   use crate::judge::{BoxTables,Judged,judge_row};
-  use crate::judge::{owned_by,owners_same,pins_same,row_post,tinv};  @ #[cfg(verus_keep_ghost)]
-  use crate::node::node_post;  @ #[cfg(verus_keep_ghost)]
-  use crate::node::{NodeJudged,judge_node};
+  use crate::judge::{judged_ok,owned_by,owners_same,pins_same,row_post,tinv};  @ #[cfg(verus_keep_ghost)]
+  use crate::node::{NodeArm,NodeJudged,judge_node};
+  use crate::node::{node_judged_ok,node_post};  @ #[cfg(verus_keep_ghost)]
   use crate::notes::Notes;
   use crate::origin::CohortSpelling;
   use crate::origin::Sources;  @ #[cfg(verus_keep_ghost)]
   use crate::origin::{plan_of,rows_of,sinv,spelling_of};  @ #[cfg(verus_keep_ghost)]
-  use crate::pins::Pins;
+  use crate::pins::{Egress,Pins};
   use crate::pins::{owner_of,pinv};  @ #[cfg(verus_keep_ghost)]
   use crate::plan::{spec_cohort,spec_node,spec_proxy_peer};  @ #[cfg(verus_keep_ghost)]
   use crate::policy::rules_of;  @ #[cfg(verus_keep_ghost)]
+  use crate::row::RowArm;
   use crate::split::{Arm,Config,First};
   use crate::time::{Instant,Span};
   pub struct TableLimits {  @ #[derive(Debug,Clone,Copy,PartialEq,Eq)] #[cfg_attr(verus_keep_ghost,verus_verify)]
@@ -1173,6 +1174,7 @@ items, in order:
   impl Config  @ #[cfg_attr(verus_keep_ghost,verus_verify)]
     pub fn finish_ingress(&self,heard:Heard,t:&mut BoxTables,published:bool,now:Instant)->Option<Seen>  @ contract
   pub fn tables_for(addr:u32,l:TableLimits)->Option<BoxTables>  @ #[cfg_attr(verus_keep_ghost,verus_verify)] contract
+  pub fn admits(o:Outcome)->bool  @ #[cfg_attr(verus_keep_ghost,verus_verify)] contract
   mod tests  (free)
 
 the specifications, the statements of the theorems the index cites (`{ proof }` stands for a body), and the other lemmas' statements by digest:
@@ -1209,6 +1211,19 @@ the specifications, the statements of the theorems the index cites (`{ proof }` 
   pub open spec fn cohorts_tables(c: Config, node: BoxTables, pins: Pins) -> bool {
       &&& crate::flow::box_of(node.flows) as int == cohort_from(c.sources)
       &&& owner_of(pins) as int == cohort_from(c.sources)
+  }
+  pub open spec fn outcome_ok(o: Outcome) -> bool {
+      match o {
+          Outcome::NotAFrame(_) => false,
+          Outcome::ShortHeader => false,
+          Outcome::Refused(_) => false,
+          Outcome::RowDns(_) => false,
+          Outcome::CohortDns => false,
+          Outcome::Misrouted => false,
+          Outcome::Row(_, j) => judged_ok(j),
+          Outcome::Node(j) => node_judged_ok(j),
+          Outcome::Cohort(j) => cohort_judged_ok(j),
+      }
   }
 
 the contracts on functions (a public one in full, its signature in the items above; a private one by digest):
@@ -1312,6 +1327,10 @@ the contracts on functions (a public one in full, its signature in the items abo
   },
   None => true,
   },
+  ))]
+  fn admits  #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+  ensures
+  r == outcome_ok(o),
   ))]
 
 ==== src/flow.rs
@@ -3495,6 +3514,7 @@ whole, comments included:
   //! | RP1 | `report::egress`, `report::arm`, `report::said`, `report::heard` and `report::not_a_frame` each return their table. Of the tables: a rule one of them gives for an egress decision, a short header or what is no frame is a number that has a name; an egress decision (`gate::Decision`) has `Internal` in place of a rule exactly when it carries a DNS admission's refusal; a stateless arm that nothing lifted has the rule of the decision it would be, and the DNS refusal of a row or of the cohort a rule of its own; TCP or UDP on a first fragment without a whole header (RT2, IG2) has a rule of its own for each direction; toward a guest, a frame that reaches no table has a rule exactly when it is not delivered, and bytes that are no frame (IG2, IG3) have a rule of their own, a different number from the rule the reader's reason has leaving a guest; those two tables give nothing else. No table here gives a rule for what a frame toward a box did to its tables, for an answer's address or for a publish. The daemon calls `heard` and `not_a_frame`; it names the rule of every other egress outcome by a match of its own, which a test of the daemon compares with `arm` and `not_a_frame` for a row's frames (`nc7_a_rows_frame_is_decided_by_the_kernel_as_by_the_relay`) and which nothing proves equal to these tables | [`report::egress`], [`report::arm`], [`report::said`], [`report::heard`], [`report::not_a_frame`], `report::theorem_rp1_egress`, `report::theorem_rp1_no_frame_has_a_rule`, `report::theorem_rp1_short_headers` | Verus |
   //! | FN1 | A caller that holds one box's tables finishes a decision by handing over what `egress_first` returned, whole: a call for a row, the node or the cohort runs that kind's judge with the configuration's own rules, baseline or members and with the lifts, the alias state and the row-destination flag that answer carries, and its result and the tables are as that judge guarantees; handed anything else it changes no table and returns the drop the first half already was, or `Misrouted` for a frame of another kind. A call asks its judge only with tables whose owner is the address it decides for, and otherwise changes nothing and returns `Misrouted`: a row's call when the configuration holds the row index and the reply table's owner is that row's address; the node's when the reply table's owner is the node's address; the cohort's when the reply table's owner and the DNS tables' owner are the address the cohort sends from (the node's under the mark spelling, the plan's cohort address otherwise). A box's three tables have one owner (`judge::one_owner`, part of `judge::tinv`, which each call requires and keeps), so the tables a judge was asked with are all owned by that address | [`split::Config::finish_row`], [`split::Config::finish_node`], [`split::Config::finish_cohort`], `finish::unjudged`, `finish::rows_frame`, `finish::nodes_tables`, `finish::cohorts_tables`, `finish::cohort_from`, `judge::owned_by` | Verus |
   //! | FN2, FN3 | A frame toward a box is recorded as IG1 says in the tables the call is handed, with the proxy's address read from the configuration's plan and `published` as the caller gives it; handed anything but `ingress::Heard::Transport` the call changes no table, and what `ingress_first` returns as `ingress::Heard::Transport` is a first fragment with a whole TCP or UDP header (IG2, EP1; that the call is handed what `ingress_first` returned is NC43); the three tables of one box are made by one call, empty, sound and with that box's address as the owner of each, or not at all | [`split::Config::finish_ingress`], [`finish::tables_for`] | Verus |
+  //! | FN4 | `finish::admits` says whether an outcome passes the frame: exactly when a judge was asked and its result admits (`outcome_ok`, over `judged_ok`, `node_judged_ok` and `cohort_judged_ok`, the predicates IS1 is stated in). | [`finish::admits`] | Verus |
   //! | IS1 | A decision is settled by what the deciding box's tables hold: two results that each satisfy a judge's guarantee for the same frame, instant and rules, from tables that hold the same records, are of the same kind and admit alike, for a row, the node and the cohort; two such results are equal unless both are DNS admissions, of which one goes by a live flow exactly when the other does, and which may differ in whether a flow was recorded | `isolation::theorem_is1_row`, `isolation::theorem_is1_node`, `isolation::theorem_is1_cohort` | Verus |
   //! | IS2 | Every admit has its reason: a result that satisfies a judge's guarantee and admits the frame is admitted by the stateless table, or as a reply on a live record of that box's own reply table, or as the refusal of a connect its own notes hold, or, where the stateless table said "undeclared subnet" (for the node, its unpinned arm; for the cohort, its needs-a-pin arm), by that box's own DNS tables, the host alias by name or a box name; so a row whose tables hold nothing is admitted what its rules admit and beyond them only the alias by name or a box name | `isolation::theorem_is2_row`, `isolation::theorem_is2_node`, `isolation::theorem_is2_cohort`, `isolation::theorem_is2_row_from_nothing` | Verus |
   //!
@@ -3512,7 +3532,8 @@ whole, comments included:
   //! things the daemon composes by hand: it applies `rebind::floor` to an
   //! answer's addresses before `answer::answer` (NC40), it chooses the DNS
   //! table a question and an answer go to (NC16, NC17), and it maps an outcome
-  //! to admit or drop and to the rule it reports (RP1).
+  //! to the kind of admit and to the rule it reports (RP1); whether an outcome
+  //! passes it asks of `finish::admits` (FN4).
   //!
   //! `gate::ask_route`, `gate::answer_own` and `gate::answer_cohort_too` state
   //! which table a question and an answer belong to in both phases of the
@@ -8134,7 +8155,7 @@ axioms/REGISTRY.md:| Id | The kernel relies on | Rests on it | Check | State |
   | NC9 | When a row is retired the caller retracts every forward that dials its address, before a row is registered there again | FN2 and NC45 as claims about the next box: `tables_for` makes its tables empty (FN3), but a forward left in the caller's ledger counts as published for the new row | Tests of the retire path, for the caller's own ledger: `a_withdrawn_address_is_held_until_its_forwards_are_unbound`, `a_withdrawn_rows_addresses_stay_unregistrable_until_its_revocation_ends`, `a_failed_unbind_is_retried_and_holds_the_address_until_it_succeeds` | tested |
   | NC10 | A caller that holds a row's index drops it when any earlier row is retired | Every use of a row index after the call that returned it | A row index is read only under the configuration's read lock that returned it, and the caller's tables are keyed by address | by construction |
   | NC11 | Rows are registered only at addresses the plan could lease, or the node's, and at most one row for an address | SP1's box-name rule and the node's reach to registered rows (NV7), which read "is a row" as "is a box" | `a_registration_the_kernel_cannot_hold_changes_nothing`, `a_refused_row_changes_nothing_and_holds_no_name`, `every_address_the_book_hands_out_is_one_the_kernel_holds`. `Config::register` refuses any other address itself; the tests show the caller then registers nothing | tested |
-  | NC13 | The plan is inside 100.64.0.0/10 | `theorem_cv6_shared`: for any other plan CV6 keeps its exception for the proxy's address | The daemon builds its one plan from a constant block, 100.64.0.0/16 | by construction |
+  | NC13 | The plan is inside 100.64.0.0/10 | `theorem_cv6_shared`: for any other plan CV6 keeps its exception for the proxy's address | The daemon builds its one plan from the box registry's subnet, which the product makes as the default block, 100.64.0.0/16, or a /24 inside it | by construction |
   | NC14 | The caller empties the node's DNS tables when the baseline's phase or content changes, and keeps them when it does not. `Config::adopt_baseline` changes no table (CF1) | G5 as a claim about the node's names across a change of baseline: an admission made under the earlier baseline stays until the caller empties the table, and emptying at every call would lose live admissions | `an_unchanged_baseline_keeps_the_nodes_dns_table`: the same baseline adopted again keeps an admission, and a changed list of names, a changed phase and a removed block each empty the table. The daemon holds the node's tables itself | tested |
   | NC15 | `answer::answer` is called only for a reply the ingress decision delivered, and after it | TA1 to TA5 as claims about frames: `answer` is not shown the reply's frame, so it cannot tell a delivered one from a refused one | Tests at the call site. After the queue: `a_reply_dropped_at_the_queue_pins_nothing`. After the ingress decision: `a_reply_the_ingress_leg_drops_offers_nothing` | tested |
   | NC16 | `Pins::ask` is called only for a frame the egress decision admitted and the switch's queue took, addressed to the plan's resolver at UDP 53 | G5 as a claim about the questions a box sent: a question recorded for a frame that never left opens a table to an answer nothing asked for. Which table a question is recorded in is the caller's choice: no function is proved to follow `gate::ask_route` (GD1). The daemon records it in the table of the class `Sources::origin` gives the question's source and mark; under the mark spelling that is the table `ask_route` names while the node's baseline is in force, and while it is not the two differ for a marked question from the node's address | Tests at the call site. The address: `a_question_to_another_hosts_port_53_is_not_asked_in_the_kernels_table`. After the queue: `a_query_dropped_at_the_queue_is_not_observed`. A refused query: `a_refused_query_neither_attributes_nor_carries_its_source`. The daemon records the question with `Pins::ask`. The phase and the spelling: the baseline's phase is a constant of the daemon's build, in force (`baseline_enumeration_always_carries_registry_and_cache`), a baseline of the other phase is made only in the daemon's tests, and the gate adopts its baseline before it accepts a connection; the daemon makes its sources at one place, with the mark spelling (`a_new_configuration_holds_no_row_no_exposure_and_the_baseline_is_not_in_force`) | tested |
@@ -8177,7 +8198,7 @@ axioms/REGISTRY.md:| Id | What became of it |
   | NM5 | Was about a comparison this crate does not ship |
 
 ==== controls.toml (the runs that count; each control by id: its state, where it must fail, the run that confirmed it, and the sha256 of its canonical text, as `controls.py --digests` gives them)
-  runs ["run-2"]
+  runs ["run-3"]
   7b/fc3  retired  fail_in []  confirmed seeded  f878d98a7008656f372e5f8955464c3fe07ea157e72dfab5b0dc5347e4eea0ed
   7b/gs2  retired  fail_in []  confirmed seeded  efd0dd91f66a45217fb8aac18007d744e07ddff411ac2ca38f6997c1f6b1bea4
   7b3/f1  retired  fail_in []  confirmed seeded  d5fd6183ce4bb00668b4bc26b29aef8dc9d91549c1579d9a2ab19757731dee76
@@ -8297,7 +8318,7 @@ axioms/REGISTRY.md:| Id | What became of it |
   alias:8  live  fail_in ["theorem_ao3","theorem_ao5"]  confirmed run-1  51e877de1a74af04462f4913ea63de688d81606a879f7610f575898cc1fe61ae
   alias:9  live  fail_in ["theorem_ao4","theorem_ao5"]  confirmed run-1  d6bc859388a572323594ef0d0bdcdeb072ae79fe7b1faa8a079e88c529560d33
   answer:Z-1  live  fail_in ["theorem_ta4_no_room_is_quota_or_capacity"]  confirmed run-1  793a6f9e4a563b12f42120eed410b8139fce81b3fb7a62a1c2ee565e40c32ba9
-  answer:Z-2  live  fail_in ["theorem_ta5_a_new_admission_passed_the_check","lemma_passing_from"]  confirmed run-2  1dca67719a6ec943f79bb0b83b139aeedfd17a80ca5cb61a0f49f83e9cd88d8b
+  answer:Z-2  live  fail_in ["theorem_ta5_a_new_admission_passed_the_check","lemma_passing_from"]  confirmed run-3  1dca67719a6ec943f79bb0b83b139aeedfd17a80ca5cb61a0f49f83e9cd88d8b
   cohort:1  live  fail_in ["decide_cohort"]  confirmed run-1  44813ce4999ace467d7ef1aa393887d9fa20a77c78b05c2e09dd118816bc1b6b
   cohort:10  live  fail_in ["theorem_cv3_named"]  confirmed run-1  c4ff5910f8f7bccd89da7bc01ffe6330d052ffcd0b862453d84ef34fb01867a3
   cohort:11  live  fail_in ["theorem_cj2_no_port_opening_admits_a_frame_without_ports","theorem_cv4"]  confirmed run-1  e3cc3df99705c8996565997255f9e97d7530951d68ceb8bd466e7ecc4418a0d2
@@ -8320,6 +8341,8 @@ axioms/REGISTRY.md:| Id | What became of it |
   finish:1  live  fail_in ["Config::finish_node"]  confirmed run-2  8707b57f69144fc5b4de47d570d025a7302fe8c73a3283afec5804c9e87499c4
   finish:2  live  fail_in ["Config::finish_cohort"]  confirmed run-2  92cd00cc2de8c754bb345dd30c8ce82807cd46824cd3e6bdc53eb6048a32d283
   finish:3  live  fail_in ["Config::finish_cohort"]  confirmed run-2  275a179b1fee4c24b624f1d22c5b61ded39b06f80bebbcfbad7bb155e70c8a04
+  finish:4  live  fail_in ["finish::admits"]  confirmed run-3  1bf640bc9c3539bf6648669c341050725a734657a1d797937a98119770afcc78
+  finish:5  live  fail_in ["finish::admits"]  confirmed run-3  bc6af197a4854949fa833b27fc161625611b7d36dceca89534a1d18ada49173c
   finish:Z-1  live  fail_in ["dropped"]  confirmed run-1  17129f199070e4baf6c4843ee26cee159378b990b07a5023bf87d0bc81f29632
   floor:L1  retired  fail_in ["dns_answer"]  confirmed run-1  d786cfdeaee95cf9ca7cdf644140c19ebd69560cae3c624be4eed1b59ee58f7f
   floor:L10  live  fail_in ["floor","theorem_floored_members"]  confirmed run-1  97eeefc268b07648c2a0c577ee3fa3230602d1cdcb65777b4e249bb756d6d989
@@ -9145,14 +9168,15 @@ axioms/REGISTRY.md:| Id | What became of it |
   views:V9  retired  fail_in ["Gate::set_members"]  confirmed run-1  070e7b5d31d79818aee971663ce27784cb6ca5b6107245725a30d1a5dfaf1aa0
 
 ==== the verified count CI pins (scripts/verus.sh, or the script `--verus-script` names)
-  expect netcore 712
-  the script, but for the other crates' counts: b240559d54f6d39d0919136368de1c4906dd93febc7a3fff95e3d976e7bb87d5
+  expect netcore 713
+  the script, but for the other crates' counts: bdd0e853f71ea0930f8ff6d04d06412d8cff7045115ce650c4ddec63ff2e5825
 
 ==== the recorded runs of the controls (results/ beside this script; sha256 of each file)
-  e9b5c88bd113cedeccffd6307ce0c8fa23e68f554527bdc94b002f26666a164c  results/README.md
-  d25a6ba25214b9bd8a36073e43a000ab16fa3fd151f7224d5261ac2a0a2d5658  results/cost.md
+  dbf7e494e11e849722c4bf9abc3d5beba51eb5aaaac4bb3e7b9d57acc7cf7f58  results/README.md
+  6807a7a01c2155a80924335bcf723fcf1de11388f349ee0c1e0e226b4053c512  results/cost.md
   1a9946bd2398adba104a8a081b6c58e1045db28bde69a8ddfa2783a679001ae5  results/run-1.tsv
   994c538071a8578d7da97b14d3d5013c5fbbe378a2c2a258649ef4c29614c400  results/run-2.tsv
+  48b27dc35bf3b91d935432312459c4108703a9cf760b90538d4fc4ae6d5d33cf  results/run-3.tsv
 
 ==== the gates themselves (sha256; a change here is reviewed in the script's own diff)
   0fa0c8e1e1e799ddba76f971dbb4bcc7e4ea40a59ee023b4b9a3c54e03757cd7  statements.py
