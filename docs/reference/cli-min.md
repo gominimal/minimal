@@ -827,12 +827,14 @@ A task entry refuses `--ingress` and `--loadout` with exit code 2, as
 host stores it. It takes `-o` and no override flag. An override flag with a
 box gives exit code 2.
 
-The host does not yet store the packages that loadouts add, or any
-`env_vars`, in the spec of a box. The box still gets those packages and
-variables. `min box spec <ENTRY>` shows them when you pass it the same
-`--loadout` or `--no-loadouts` flags that you gave `min box start`.
-[#3257](https://github.com/gominimal/minimal/issues/3257) tracks storing them
-in the spec.
+The spec of a box holds the packages that its loadouts add, and the
+`env_vars` and `patches` of every layer, the loadouts included. So
+`min box spec <BOX>` shows what `min box spec <ENTRY>` shows when you pass it
+the same `--loadout` or `--no-loadouts` flags that you gave `min box start`.
+A box that an earlier release created has a spec without them. The host
+still builds the box from what `min` sends with the spec, not from these keys.
+[#3257](https://github.com/gominimal/minimal/issues/3257) tracks building it
+from the stored spec.
 
 The TOML form starts with the box's name and its origin, as the box's record
 holds them. The origin says whether a person wrote the name or the host
