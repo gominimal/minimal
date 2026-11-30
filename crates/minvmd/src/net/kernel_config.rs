@@ -3537,6 +3537,87 @@ mod tests {
         );
     }
 
+    /// The cohort's DNS answer is checked against the cohort's rules, the
+    /// allowed subnets of its members that name a DNS host: a private
+    /// address a member allows is held for the cohort, and the same answer is
+    /// refused as infrastructure when no member allows it, though the node's
+    /// baseline does. A cohort's frame to a private address is decided by the
+    /// members' rules alone (a member that covers it admits it; otherwise it
+    /// is infrastructure), so the cohort's DNS table is read directly.
+    #[test]
+    fn the_cohorts_answer_is_checked_against_the_cohorts_rules() {
+        let private = Ipv4Addr::new(10, 1, 2, 3);
+        let answered_under = |allow: &[&str], baseline_blocks: &[&str]| {
+            let mut config = KernelConfig::new(subnet()).unwrap();
+            let naming = EgressPolicy {
+                allow_subnets: Some(strings(allow)),
+                allow_dns_hosts: Some(strings(&["example.org"])),
+                allow_protocols: None,
+                deny_subnets: None,
+            };
+            config.keep_member(
+                SessionId::from_bytes([0x73; 16]),
+                &MemberFacts {
+                    policy: Some(&naming),
+                    laned: false,
+                },
+                Some(1),
+            );
+            config.adopt_baseline(true, baseline_blocks.iter().copied(), Vec::new(), &[]);
+            let node = Ipv4Addr::from(config.config.sources.plan().node()).octets();
+            let resolver = subnet().dns_server();
+            let asked = config.record_question(
+                node,
+                true,
+                resolver.octets(),
+                "example.org",
+                0x522a,
+                40001,
+                netcore::time::Instant { ms: 1 },
+            );
+            assert!(asked.is_some(), "the cohort asks its member's name");
+            let datagram = crate::net::dns_pins::tests::dns_response("example.org.", &[private]);
+            let answered = config.record_answer(
+                SocketAddrV4::new(resolver, 53),
+                node,
+                40001,
+                &datagram,
+                netcore::time::Instant { ms: 2 },
+            );
+            let pinned = config
+                .cohort_pins
+                .tables
+                .lock()
+                .unwrap()
+                .admitted_live(u32::from(private), netcore::time::Instant { ms: 3 });
+            (answered, pinned)
+        };
+
+        let (answered, pinned) = answered_under(&["10.1.0.0/16"], &[]);
+        assert!(
+            matches!(
+                answered.as_slice(),
+                [Answer::Fates(fates, _)] if matches!(fates.as_slice(), [answer::Fate::Held { .. }])
+            ),
+            "a private address the cohort's rules allow is held for the cohort"
+        );
+        assert!(pinned, "the cohort's DNS table admits it");
+
+        let (answered, pinned) = answered_under(&[], &["10.1.0.0/16"]);
+        assert!(
+            matches!(
+                answered.as_slice(),
+                [Answer::Fates(fates, _)]
+                    if matches!(
+                        fates.as_slice(),
+                        [answer::Fate::Refused(rebind::Rebind::Infrastructure)]
+                    )
+            ),
+            "a private address no member allows is refused, though the node's baseline allows it"
+        );
+        assert!(!pinned, "the cohort's DNS table does not admit it");
+    }
+
     /// A question from the node's address is recorded only in the DNS table
     /// its mark names, while the baseline is in force: a name the baseline
     /// and a cohort member both declare, asked under the mark, is recorded
