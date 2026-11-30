@@ -144,6 +144,30 @@ variables to `env_vars`. A name in `env_vars` holds only ASCII letters,
 digits and `_`, and does not start with a digit. Any other name fails with
 exit code 3 in the same way.
 
+The `network` table is the other exception, and it merges by key. A place
+that sets a key under `network`, such as `mode`, `egress`, `ingress` or
+`bep`, replaces the value of that key. Each key that it does not set keeps
+the value of a less specific place. Inside a key nothing merges, so an
+entry's `egress` replaces the `egress` of `[defaults]`. The flat keys
+`egress_allow_dns`, `egress_allow_subnets` and `egress_deny_subnets` count
+as `egress` here. A place that sets any of them replaces all of `egress`.
+
+A place that sets `mode = "none"` clears the `egress` and `ingress` that it
+inherits, because a box with no network cannot use them. An `egress` with
+`mode = "none"` fails with exit code 3, whether one place sets both or the
+`egress` comes after an inherited `mode = "none"`. To add `egress` below an
+inherited `mode = "none"`, set a `mode` in the same place. The start flag
+`--network none` also clears the `egress` and `ingress` of every place.
+
+```toml
+[defaults.network]
+mode = "none"
+
+[sessions.web.network]
+mode = "host_ip"   # without this mode, the egress below fails with exit code 3
+egress = { allow_dns_hosts = ["registry.npmjs.org"] }
+```
+
 ```toml
 [defaults.task]
 state_key = "<state key>"  # optional
