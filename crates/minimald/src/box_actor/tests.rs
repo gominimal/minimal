@@ -6154,6 +6154,29 @@ async fn restart(server: TestServer, client: TestClient) -> TestServer {
     TestServer::new_in(server.into_state_dir()).await
 }
 
+/// [`restart`], with the record of `id` renamed to `name` on disk while
+/// the daemon is down. A create or a rename never gives a box the name
+/// another box keeps (BOX-007), but a store written before that rule can
+/// hold two boxes of one name, and the restart reads the name from the
+/// record.
+async fn restart_renaming(
+    server: TestServer,
+    client: TestClient,
+    id: SessionId,
+    name: &str,
+) -> TestServer {
+    server
+        .state
+        .sessions_manager()
+        .await
+        .shutdown(true)
+        .await
+        .expect("a forced shutdown has nothing left to refuse it");
+    drop(client);
+    rewrite_record(&server, id, |record| record.name = Some(name.to_string())).await;
+    TestServer::new_in(server.into_state_dir()).await
+}
+
 /// A restarted daemon does not route the names of the boxes it found
 /// `running`: its start set each one `stopped` (BOX-154), and the resume at
 /// start brings none back. An attach resumes a box (BOX-025), and its name
@@ -6458,9 +6481,11 @@ async fn a_restored_session_that_fails_to_resume_does_not_stop_the_others() {
     );
 }
 
-/// Two restored sessions whose box names fold to one hostname (two unnamed
-/// sessions whose project directories' basenames differ only in case). The
-/// restart sets both `stopped` (BOX-154). The first attach resumes its box
+/// Two restored sessions whose box names fold to one hostname: the first
+/// takes the name derived from its project, `foldapp`, and the second is
+/// `FoldApp`, as a store written before BOX-007 can hold it. The restart
+/// sets both
+/// `stopped` (BOX-154). The first attach resumes its box
 /// and routes the name. The second attach is refused with exit status 2
 /// (BOX-025), so the name does not move.
 #[cfg(target_os = "linux")]
@@ -6470,12 +6495,20 @@ async fn a_restored_hostname_collision_is_refused_on_resume() {
     use minimald_rpc::{CreateSession, Errorable, FinalizeSession, FinalizeSessionRequest};
 
     let capture = crate::test_harness::captured_log();
-    let server = TestServer::new().await;
+    let mut server = TestServer::new().await;
     let mut client = server.connect().await;
     let mut ids = Vec::new();
-    for project in ["/x/FoldApp", "/y/foldapp"] {
+    for (project, name) in [("/x/FoldApp", None), ("/y/foldapp", Some("fold-b"))] {
+        // The store refuses a name a running box holds, so the first box
+        // stops in a restart before the second takes the same name.
+        if !ids.is_empty() {
+            server = restart(server, client).await;
+            client = server.connect().await;
+            let manager = server.state.sessions_manager().await;
+            assert_eq!(manager.resume_active_sessions().await.unwrap(), 0);
+        }
         let mut request = crate::test_harness::create_session_req("unused", project);
-        request.config.name = None;
+        request.config.name = name.map(str::to_string);
         let id = client.call::<CreateSession>(&request).await.unwrap().id;
         crate::test_harness::unwrap_ready(
             client
@@ -6499,7 +6532,7 @@ async fn a_restored_hostname_collision_is_refused_on_resume() {
         ids.push(id);
     }
 
-    let server = restart(server, client).await;
+    let server = restart_renaming(server, client, ids[1], "FoldApp").await;
     let mut client = server.connect().await;
     let manager = server.state.sessions_manager().await;
     assert_eq!(
@@ -6513,7 +6546,7 @@ async fn a_restored_hostname_collision_is_refused_on_resume() {
         .expect("the first attach resumes its box");
     assert_eq!(
         route_owner(&server, "foldapp.min.internal").await,
-        Some("FoldApp".to_owned()),
+        Some("foldapp".to_owned()),
         "the name routes for the resumed box"
     );
     assert_resume_refused(
@@ -6521,13 +6554,13 @@ async fn a_restored_hostname_collision_is_refused_on_resume() {
         &mut client,
         ids[1],
         RecordState::Stopped(StopEnding::AtDaemonStart),
-        &["The running session `FoldApp` holds the name `foldapp`"],
+        &["The running session `foldapp` holds the name `FoldApp`"],
         2,
     )
     .await;
     assert_eq!(
         route_owner(&server, "foldapp.min.internal").await,
-        Some("FoldApp".to_owned()),
+        Some("foldapp".to_owned()),
         "the refused resume does not move the name"
     );
     let logged = capture.contents();
@@ -6535,14 +6568,15 @@ async fn a_restored_hostname_collision_is_refused_on_resume() {
         logged
             .lines()
             .any(|line| line.contains("resume: a running box holds the name")
-                && line.contains("holder=FoldApp")),
+                && line.contains("holder=foldapp")),
         "the refusal is logged naming the holder, got: {logged}"
     );
 }
 /// Two restored sessions that share one registry name outright: two unnamed
-/// sessions whose project directories share a basename, the pair the
-/// store's name-uniqueness check never sees. The restart sets both
-/// `stopped` (BOX-154). The first attach resumes its box and routes the
+/// sessions named `twins`: the first derives it from its project
+/// directory, and the second has it as a store written before BOX-007 can
+/// hold it. A requested name never takes a kept box's name. The restart
+/// sets both `stopped` (BOX-154). The first attach resumes its box and routes the
 /// name. The second attach is refused with exit status 2 (BOX-025), so the
 /// name does not move.
 #[cfg(target_os = "linux")]
@@ -6552,12 +6586,22 @@ async fn a_restored_session_sharing_another_sessions_registry_name_is_refused_on
     use minimald_rpc::{CreateSession, Errorable, FinalizeSession, FinalizeSessionRequest};
 
     let capture = crate::test_harness::captured_log();
-    let server = TestServer::new().await;
+    let mut server = TestServer::new().await;
     let mut client = server.connect().await;
     let mut ids = Vec::new();
-    for project in ["/a/twins", "/b/twins"] {
+    // Neither a derived nor a requested name reuses a kept box's name, so
+    // the second takes `twins` on disk while the daemon is down.
+    for (project, name) in [("/a/twins", None), ("/b/twins", Some("twins-b"))] {
+        // The store refuses a name a running box holds, so the first box
+        // stops in a restart before the second takes the same name.
+        if !ids.is_empty() {
+            server = restart(server, client).await;
+            client = server.connect().await;
+            let manager = server.state.sessions_manager().await;
+            assert_eq!(manager.resume_active_sessions().await.unwrap(), 0);
+        }
         let mut request = crate::test_harness::create_session_req("unused", project);
-        request.config.name = None;
+        request.config.name = name.map(str::to_string);
         let id = client.call::<CreateSession>(&request).await.unwrap().id;
         crate::test_harness::unwrap_ready(
             client
@@ -6581,7 +6625,7 @@ async fn a_restored_session_sharing_another_sessions_registry_name_is_refused_on
         ids.push(id);
     }
 
-    let server = restart(server, client).await;
+    let server = restart_renaming(server, client, ids[1], "twins").await;
     let mut client = server.connect().await;
     let manager = server.state.sessions_manager().await;
     assert_eq!(
@@ -14661,6 +14705,9 @@ fn build_record(mode: boxes::NetworkMode, egress: Option<boxes::EgressPolicy>) -
         parent: None,
         project_root: None,
         attrs: Default::default(),
+        project_name: None,
+        entry: None,
+        name_origin: boxes::NameOrigin::Written,
     }
 }
 /// Spawns a stand-in box: `/bin/sh` sets `trap`, then loops on `sleep`.
@@ -16538,8 +16585,30 @@ async fn resume_refuses_when_name_held_by_running_box() {
     let stopped =
         create_session_with_spec(&mut client, Some("proj"), "/a/x", Some(resume_spec(true))).await;
     let ending = stop_through_daemon(&server, stopped).await;
-    // An unnamed box answers to its project directory's name.
-    let holder = create_session_with_spec(&mut client, None, "/b/proj", None).await;
+    // A requested name never takes the name of a stopped box (BOX-007).
+    let refused = client
+        .call::<minimald_rpc::CreateSession>(&crate::test_harness::create_session_req(
+            "proj", "/b/proj",
+        ))
+        .await;
+    match refused {
+        minimald_rpc::CreateSessionReply::Err { error, .. } => {
+            let refusal = minimald_rpc::HeldNameRefusal::from_error(&error)
+                .unwrap_or_else(|| panic!("a held-name refusal: {error}"));
+            assert_eq!(refusal.name, "proj");
+            assert_eq!(minimald_rpc::HeldNameRefusal::EXIT_CODE, 2);
+        }
+        minimald_rpc::CreateSessionReply::Ok(created) => {
+            panic!("a stopped box's name is taken: {created:?}")
+        }
+    }
+    // A store written before that rule can hold a running `proj` beside
+    // the stopped one.
+    let holder = create_session_with_spec(&mut client, Some("proj-b"), "/b/proj", None).await;
+    rewrite_record(&server, holder, |record| {
+        record.name = Some("proj".to_string());
+    })
+    .await;
     assert_eq!(
         read_record(&server, holder).await.state().unwrap(),
         RecordState::Running
@@ -16574,14 +16643,17 @@ async fn resume_concurrent_same_name_runs_exactly_one() {
     let server = TestServer::new().await;
     let mut client = server.connect().await;
     let mut boxes_ = Vec::new();
-    // Unnamed boxes answer to their project directory's name, a pair the
-    // store's name-uniqueness check never sees.
-    for project in ["/a/pair", "/b/pair"] {
+    // The first box derives `pair` from its project directory. Neither a
+    // derived nor a requested name reuses a kept box's name (BOX-007), so
+    // the second takes `pair` on disk while the daemon is down, as a store
+    // written before that rule can hold it.
+    for (project, name) in [("/a/pair", None), ("/b/pair", Some("pair-b"))] {
         let id =
-            create_session_with_spec(&mut client, None, project, Some(resume_spec(true))).await;
+            create_session_with_spec(&mut client, name, project, Some(resume_spec(true))).await;
         let ending = stop_through_daemon(&server, id).await;
         boxes_.push((id, ending));
     }
+    let server = restart_renaming(server, client, boxes_[1].0, "pair").await;
     let mut first = server.connect().await;
     let mut second = server.connect().await;
     let (a, b) = tokio::join!(
@@ -16612,6 +16684,78 @@ async fn resume_concurrent_same_name_runs_exactly_one() {
             .all(|e| e.kind != boxes::events::BoxEventType::Resumed),
         "a refused resume writes no resumed event"
     );
+}
+
+/// BOX-007, BOX-163: a store written before the name rule can hold two
+/// boxes of one name. A daemon that opens it acts on each box by id: each
+/// resumes and stops, each is removed, and a rename to a free name goes
+/// through. A third box cannot take the name, as the rule refuses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgraded_store_with_two_boxes_of_one_name_acts_by_id() {
+    use minimald_rpc::{
+        CreateSession, CreateSessionReply, Errorable, HeldNameRefusal, RenameSession,
+        RenameSessionRequest, RenameSessionResponse,
+    };
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let mut ids = Vec::new();
+    for (name, project) in [("pair", "/a/pair"), ("pair-b", "/b/pair")] {
+        let id =
+            create_session_with_spec(&mut client, Some(name), project, Some(resume_spec(true)))
+                .await;
+        stop_through_daemon(&server, id).await;
+        ids.push(id);
+    }
+    let (first, second) = (ids[0], ids[1]);
+    let server = restart_renaming(server, client, second, "pair").await;
+    let mut client = server.connect().await;
+    for id in [first, second] {
+        assert_eq!(read_record(&server, id).await.name.as_deref(), Some("pair"));
+    }
+
+    // (a) Each box resumes and stops by id, one at a time.
+    for id in [first, second] {
+        attach_and_echo(&mut client, id)
+            .await
+            .unwrap_or_else(|out| panic!("{id} resumes by id: {out:?}"));
+        stop_through_daemon(&server, id).await;
+    }
+
+    // (c) A third box cannot take the name either box has.
+    let req = crate::test_harness::create_session_req("pair", "/c/pair");
+    match client.call::<CreateSession>(&req).await {
+        CreateSessionReply::Err { error, .. } => {
+            let refusal = HeldNameRefusal::from_error(&error)
+                .unwrap_or_else(|| panic!("a held-name refusal: {error}"));
+            assert_eq!(refusal.name, "pair");
+            assert_eq!(HeldNameRefusal::EXIT_CODE, 2);
+        }
+        CreateSessionReply::Ok(created) => panic!("a held name is taken: {created:?}"),
+    }
+
+    // (d) The box whose name came from the rewritten record goes first,
+    // while the other still has the name.
+    destroy_session(&mut client, second).await;
+    let manager = server.state.sessions_manager().await;
+    let gone = manager.get_record(crate::box_manager::BoxKeyPredicate::Id(second));
+    assert!(gone.await.unwrap().is_none(), "the second box is removed");
+
+    // (b) The other box renames to a free name, and is then removed.
+    let resp = client
+        .call::<RenameSession>(&RenameSessionRequest {
+            id: first,
+            new_name: "pair-a".to_string(),
+        })
+        .await;
+    assert_eq!(resp, Errorable::Ok(RenameSessionResponse));
+    assert_eq!(
+        read_record(&server, first).await.name.as_deref(),
+        Some("pair-a")
+    );
+    destroy_session(&mut client, first).await;
+    let gone = manager.get_record(crate::box_manager::BoxKeyPredicate::Id(first));
+    assert!(gone.await.unwrap().is_none(), "the first box is removed");
 }
 
 /// BOX-025: a record the name check cannot read can belong to a running

@@ -109,7 +109,7 @@ embedded standard library, in
 
 | **Field name** | **Type** | **Usage** |
 |---|---|---|
-| `name` | String | Declares the name of the package.   May only contain alphanumeric characters, dashes, and underscores.  Must match the name of the containing directory. |
+| `name` | String | The name of the package. It can hold lowercase ASCII letters, digits, `-`, `.` and `_`. It must be the name of the directory that holds `build.ncl`. `mip check` reports a name that breaks either rule. |
 | `build_deps` | Array&lt;BuildDep> | A list of dependencies that are needed at build time. This may be:<br>- Other packages<br>- `Subset`s of other packages<br>- `Source` objects<br>- `Local` objects |
 | `runtime_deps` | Array&lt;RuntimeDep> | A list of dependencies that are needed both at build time, and wherever the package is needed. These may be:<br>- Other packages<br>- Subsets of other packages |
 | `cmd` | String or Array&lt;String> | The command that is invoked to build the package, either as a single string or as an array of arguments. |
@@ -120,7 +120,8 @@ embedded standard library, in
 | `needs` | Needs | Any abstract needs declared on a given package. |
 | `tests` | Map&lt;String, Test> | A list of tests that are run by [`mip check`](./cli-mip.md#check). |
 | `target` | String | The target string this package supports. Defaults to the current target. |
-| `prebuilt` | Bool | Indicates that a package is not built, but just the unpacked files from the first `Source` object in `build_deps`. |
+| `prebuilt` | Bool | The package is not built. It is the unpacked files of its `Source`. Its `build_deps` must hold exactly one entry, a `Source`. A prebuilt spec cannot set the build commands (`cmd` or `cmds`) or `replace_on_cycle`. |
+| `replace_on_cycle` | BuildSpec | An inline build spec that takes this package's place where its dependencies form a cycle. It is usually a `prebuilt` spec. Name it `<name> (prebuilt)`. `mip check` reports a cycle breaker with another name. |
 
 ## Build boxes
 
@@ -158,8 +159,7 @@ its pin inside a box gives that box nothing new: the builds it changes follow
 the box's own rules. The next box you create reads your `minimal.toml`.
 
 While a build box runs, [`min box list`](./cli-min.md) lists it under the box
-it builds for, and `min session policy` and `min box show` print what it can
-reach. That reach is the build box's. The box's own rules do not change.
+it builds for, and `min box show` prints what it can reach. That reach is the build box's. The box's own rules do not change.
 In `min box list -o json`, a build box is an entry whose `type` is `build` and
 whose `id` is `null`. Its `name` is the package, and its `parent` is the id of
 the box it builds for. `min session list` and `min task list` do not show build
