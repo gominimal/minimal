@@ -64,9 +64,9 @@ locked_commit = "<commit hash>"
 to its current HEAD and rewrites `locked_commit` in `minimal.toml` in place,
 for the upstream and for each git sideload that sets a `branch`. It does not
 change a `dir` upstream or a sideload with no `branch`. Expect a diff on
-these fields after you run it. A pin can lose its link while the update
-runs: the `repo`, the `branch` or the old `locked_commit` changes. Then
-`mip update` does not write that pin and tells you to run it again. An edit
+these fields after you run it. Something can change the `repo`, the
+`branch` or the `locked_commit` of an upstream or sideload while the update
+runs. Then `mip update` skips that pin and asks you to run it again. An edit
 to another field does not stop the write. When the branch HEAD is the
 `locked_commit` already, `mip update` has nothing to write for that pin. It
 does not print a message about it.
@@ -258,10 +258,10 @@ disagree about everything else:
 
 Two things narrow the task row. An `echo` task never builds an environment,
 so it never reads — or fails over — an `env_vars` declaration. And
-`min run <task>` from inside a session resolves `inherit` against the
-daemon's environment rather than your shell. `min task run` resolves it
-against your shell. Both are covered in
-[Tasks](./tasks.md#env_vars).
+`min run <task>` from inside a session takes each `inherit` value from the
+shell in the session that runs the command. The daemon's environment never
+gives a value. `min task run` takes it from your shell.
+[Tasks](./tasks.md#env_vars) covers both.
 
 
 
@@ -290,9 +290,13 @@ tables is a shorter way to write `[boxes.<name>]` with its `type` set:
 | `[agents.<name>]` | `[boxes.<name>]` with `type = "agent"` |
 | `[services.<name>]` | `[boxes.<name>]` with `type = "service"` |
 
-This release starts a box only from a session or task entry. An entry from `[agents.<name>]`
-or `[services.<name>]`, or an entry whose type does not come from `session`
-or `task`, fails with exit code 3.
+This release starts a box only from an entry whose type is `session` or
+`task`. `min box start` refuses any other entry with exit code 2. This
+includes an entry of a project type that extends `session` or `task`.
+`min box start` also refuses a `[boxes.<name>]` entry with `type = "task"`
+with exit code 2. Declare that task in `[tasks.<name>]` instead.
+`min session start` starts only session entries. It refuses an entry from
+`[agents.<name>]` or `[services.<name>]` with exit code 4.
 
 An entry name is 1 to 63 lowercase letters, digits, or hyphens, and does not
 start or end with a hyphen. Each name is used once in the file, whichever
@@ -371,7 +375,7 @@ env_vars = { KEY = "value" }    # oci-image only
 
 - **`type`**: The output kind, either `oci-image` or `raw-file`. Defaults to `oci-image` when omitted.
 - **`packages`**: Packages to include in the materialized output. When omitted or empty, defaults to `["base"]`.
-- **`arch`**: the target architecture of either output type. Common values are `amd64` and `arm64`. The CLI flag [`--arch`](./cli-mip.md#materialize) overrides it. With neither, Minimal uses the host architecture.
+- **`arch`**: The target architecture of either output type. Common values are `amd64` and `arm64`. The CLI flag [`--arch`](./cli-mip.md#materialize) overrides it. With neither, Minimal uses the host architecture.
 - **`path`**: _(`raw-file` only)_ Path, relative to the package file tree, of the single file to extract. Required for `raw-file` outputs; supplying it on an `oci-image` output is an error.
 - **`entrypoint`**: _(`oci-image` only)_ OCI image entrypoint. May be a string (`"/app/server"`) or a list (`["/bin/sh", "-c"]`).
 - **`cmd`**: _(`oci-image` only)_ OCI image default command. Same string-or-list shape as `entrypoint`.
