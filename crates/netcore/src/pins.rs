@@ -1843,6 +1843,87 @@ proof fn lemma_resolve_steps(b: Pins, m: Pins, name: u32, token: Answered, addrs
     }
 }
 
+/// What `egress` promises when it extends a live flow's record, from what
+/// the replacement promises.
+proof fn lemma_egress_extended(b: Pins, a: Pins, dst: u32, x: Transport, now_ms: u64, e: Entry, kept: u64)
+    requires
+        same_limits(a, b),
+        asked(a) == asked(b),
+        admitted(a) == admitted(b),
+        !transport_closes(x),
+        crate::table::distinct_keys(flows(b)),
+        has(flows(b), e),
+        e.row == dst,
+        e.key == transport_key(x),
+        e.deadline_ms > now_ms,
+        kept >= e.deadline_ms,
+        kept >= add_ms_spec(now_ms, idle_ms_of(b)),
+        kept == e.deadline_ms || kept == add_ms_spec(now_ms, idle_ms_of(b)),
+        refreshed_from(flows(a), flows(b), dst, transport_key(x)),
+        changed_only_to(flows(a), flows(b), Entry {
+            row: dst,
+            key: transport_key(x),
+            deadline_ms: kept,
+            value: e.value,
+        }),
+        has(flows(a), Entry { row: dst, key: transport_key(x), deadline_ms: kept, value: e.value }),
+    ensures
+        egress_post(b, a, dst, Some(x), now_ms, Egress::ByFlow),
+{
+    reveal(crate::table::extended);
+    let is = Entry { row: dst, key: transport_key(x), deadline_ms: kept, value: e.value };
+    lemma_has_live(flows(b), e, now_ms);
+    lemma_refresh_not_shortened(flows(a), flows(b), e, is);
+    lemma_refresh_bounded(flows(a), flows(b), e, is, add_ms_spec(now_ms, idle_ms_of(b)));
+    lemma_refreshed_no_new_keys(flows(a), flows(b), dst, transport_key(x));
+}
+
+/// What `egress` promises when it enters a record for a flow the table did
+/// not hold, from what the insert promises.
+proof fn lemma_egress_entered(b: Pins, a: Pins, dst: u32, x: Transport, now_ms: u64)
+    requires
+        same_limits(a, b),
+        asked(a) == asked(b),
+        admitted(a) == admitted(b),
+        idle_ms_of(b) > 0,
+        live_key(admitted(b), dst as u64, now_ms),
+        !transport_closes(x),
+        !holds(flows(b), dst, transport_key(x)),
+        ({
+            let e = Entry {
+                row: dst,
+                key: transport_key(x),
+                deadline_ms: add_ms_spec(now_ms, idle_ms_of(b)),
+                value: 0,
+            };
+            &&& has(flows(a), e)
+            &&& only_adds(flows(a), flows(b), e)
+            &&& keeps_live(flows(a), flows(b), now_ms)
+            &&& flows(a).len() <= flows(b).len() + 1
+            &&& flows(a).len() >= flows(b).len()
+            &&& (count(flows(b), dst) < squota(flows_pool(b))
+                && flows(b).len() < scap(flows_pool(b))) ==> added(flows(a), flows(b), e)
+            &&& count(flows(b), dst) >= squota(flows_pool(b))
+                ==> keeps_other_rows(flows(a), flows(b), dst)
+        }),
+    ensures
+        egress_post(b, a, dst, Some(x), now_ms, Egress::Retained),
+{
+    let e = Entry {
+        row: dst,
+        key: transport_key(x),
+        deadline_ms: add_ms_spec(now_ms, idle_ms_of(b)),
+        value: 0,
+    };
+    let s = flows(a);
+    let i = choose|i: int| 0 <= i < s.len() && s[i] == e;
+    assert(s[i].row == dst && s[i].key == transport_key(x));
+    lemma_not_held_not_live(flows(b), dst, transport_key(x), now_ms);
+    if now_ms < u64::MAX {
+        lemma_has_live(s, e, now_ms);
+    }
+}
+
 } // verus!
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -2242,10 +2323,6 @@ impl Pins {
         proof! {
             reveal(pinv);
         }
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            reveal(crate::table::extended);
-        }
         let x = match t {
             Some(x) => x,
             None => {
@@ -2277,9 +2354,7 @@ impl Pins {
                         let _ = self.flows.set(dst, k, Instant { ms: kept }, e.value);
                         #[cfg(verus_keep_ghost)]
                         proof! {
-                            lemma_refresh_not_shortened(sview(self.flows), sview(old(self).flows), e, Entry { row: dst, key: k, deadline_ms: kept, value: e.value });
-                            lemma_refresh_bounded(sview(self.flows), sview(old(self).flows), e, Entry { row: dst, key: k, deadline_ms: kept, value: e.value }, fresh);
-                            lemma_refreshed_no_new_keys(sview(self.flows), sview(old(self).flows), dst, k);
+                            lemma_egress_extended(*old(self), *self, dst, x, now.ms, e, kept);
                         }
                     }
                     return Egress::ByFlow;
@@ -2298,6 +2373,11 @@ impl Pins {
                 false
             }
         };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(!flow_live(flows(*old(self)), dst, t, now.ms));
+            assert(held == flow_held(flows(*old(self)), dst, t));
+        }
         // The window is asked only now: a frame on a live flow never needs it.
         if !self.admitted.any_live(dst as u64, now) {
             return Egress::Refused;
@@ -2328,13 +2408,7 @@ impl Pins {
             Inserted::New | Inserted::Refreshed => {
                 #[cfg(verus_keep_ghost)]
                 proof! {
-                    let added = Entry { row: dst, key: k, deadline_ms: fresh, value: 0 };
-                    let after = sview(self.flows);
-                    let i = choose|i: int| 0 <= i < after.len() && after[i] == added;
-                    assert(after[i].row == dst && after[i].key == k);
-                    if now.ms < u64::MAX {
-                        lemma_has_live(after, added, now.ms);
-                    }
+                    lemma_egress_entered(*old(self), *self, dst, x, now.ms);
                 }
                 Egress::Retained
             }
