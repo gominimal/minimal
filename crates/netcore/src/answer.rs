@@ -31,8 +31,9 @@
 //! the answer's that passed the check
 //! (`theorem_ta5_a_new_admission_passed_the_check`).
 //!
-//! Not here: that the addresses are those of the answer to that question,
-//! that the rules are this box's, that `own` are the switch's addresses, and
+//! Not here: that the addresses are those of the answer to that question
+//! and were put through [`crate::rebind::floor`] first (GD2), that the rules
+//! are this box's, that `own` are the switch's addresses, and
 //! that `box_zone` is true exactly for a name inside the box zone. Those are
 //! the caller's (registry).
 

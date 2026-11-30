@@ -35,8 +35,14 @@
 //!       No function is proved to follow `ask_route`, `answer_own` or
 //!       `answer_cohort_too`: a caller chooses the table of each
 //!       [`crate::pins::Pins::ask`] and [`crate::answer::answer`] itself.
-//!       The class [`crate::origin::Sources::origin`] gives a source is not
-//!       this rule: it names the cohort only while the baseline is in force;
+//!       The daemon routes a question by the class
+//!       [`crate::origin::Sources::origin`] gives its source and an answer
+//!       by its destination. Under the mark spelling, the one the daemon
+//!       builds, those are the tables this rule names while the baseline is
+//!       in force, by the definitions and by no theorem; while it is not,
+//!       `origin` names no cohort and the two differ for a marked query from
+//!       the node's address. In force is the phase every build of the
+//!       daemon uses (registry rows NC16 and NC17);
 //!   (d) a table given a name and addresses changes as
 //!       [`crate::pins::Pins::resolve`] promises of them, which is that
 //!       function's own guarantee, so an entry its admitted addresses did
@@ -52,7 +58,7 @@
 //!       [`crate::answer::answer`] reaches `resolve` with the addresses of
 //!       its list that pass the rebinding check, and no theorem states (a)
 //!       of its guarantee; that a list is floored before it is handed over
-//!       is the caller's;
+//!       is the caller's (registry row NC40);
 //!   (b) an address that passes the floor is no address of the plan's block
 //!       (`theorem_gd2_b_the_floor_excludes_the_block`).
 

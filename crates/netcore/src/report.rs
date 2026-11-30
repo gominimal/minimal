@@ -38,7 +38,11 @@
 //! reader's reasons (by `not_a_frame`); the other twenty are not. No table
 //! here gives a rule for what a frame toward a box did to its tables, for an
 //! answer's address or for a publish, and a caller that names a rule for an
-//! outcome without these functions is not covered by RP1.
+//! outcome without these functions is not covered by RP1. The daemon calls
+//! [`heard`] and [`not_a_frame`] and names the rule of every other egress
+//! outcome by a match of its own: a test of the daemon compares that match
+//! with [`arm`] and `not_a_frame` for a row's frames, and nothing proves the
+//! two equal.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;

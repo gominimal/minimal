@@ -58,7 +58,7 @@ A module uses modules of its own layer and of the layers below, and no other.
 | | `finish` | Entry points that take a frame's facts through one box's tables to an outcome, in both directions | FN1 to FN3 |
 | | `ingress` | What a frame toward a box does to that box's tables | IG1, IG2, IG3 |
 | | `isolation` | A decision is settled by what the deciding box's tables hold; every admit has a reason | IS1, IS2 |
-| | `report` | Which rule is reported for an egress decision, a stateless arm, a short transport header and what is no frame | RP1 |
+| | `report` | The table of rules for an egress decision, a stateless arm, a short transport header and what is no frame | RP1 |
 
 The ones a reviewer of the gate will care about most:
 
@@ -66,7 +66,7 @@ The ones a reviewer of the gate will care about most:
 - **G7.** A table never holds more than its capacity, more than its quota for one row, or one row and key twice. A refusal changes nothing and says why.
 - **G6, N1, G5.** A frame a box sends is admitted as a reply, as a refusal, or by a DNS admission only against an unexpired record of that same box; such an admit changes that record's table and at most the frame's own expired record in the reply table (J1).
 - **V2, NV1, CV1.** Each stateless decision equals an ordered table written in the specification. **V3 to V8** and their node and cohort counterparts are properties of those tables: link-local and loopback are never admitted; the gateway only at port 53; the proxy only on the lane; the alias only when open; a private address only when declared.
-- **RT1, EP1, FN1.** Which decision a frame gets is settled by its source address, its family and, at the node's address, the mark. `egress_first` names that decision and, for a row, the row; the call that finishes it runs that source's rules, read from the configuration, on the tables it is handed. A row's call refuses tables whose reply table belongs to another address; the node's and the cohort's calls compare no owner, and handing each call the tables of the box it names is the caller's (NC44). A frame from a source that is no row, not the node and not the cohort is refused.
+- **RT1, EP1, FN1.** Which decision a frame gets is settled by its source address, its family and, at the node's address, the mark. `egress_first` names that decision and, for a row, the row; the call that finishes it runs that source's rules, read from the configuration, on the tables it is handed. Each of the three calls refuses tables whose reply table belongs to an address other than the one it decides for (the cohort's call its DNS tables too), and a box's three tables have one owner; which tables of that address a call is handed is the caller's (NC44). A frame from a source that is no row, not the node and not the cohort is refused.
 - **EP1, FN2, IG1.** `ingress_first` names whose tables a frame toward a guest belongs to, by its destination alone. `finish_ingress` records the frame in the tables it is handed, with `published` as the caller says it; tables whose reply table and notes belong to the frame's destination do not turn it away as another box's. Handing it the named box's tables, and a true `published`, are the caller's (NC44, NC45).
 - **IS2.** Every admit has its reason: the stateless table, a live record of that box's own reply table, a noted connect, that box's own DNS tables, the alias by name, or a box name.
 
@@ -80,7 +80,8 @@ A theorem here says "if the caller and the world are as assumed". `axioms/REGIST
 - That a frame's source address belongs to its sender (NC23). The kernel routes by source alone.
 - That the rules given to the configuration are the compiled rules of the manifest (NC7), and that box names are what they stand for (NC4).
 - That the configuration a frame was routed with is the one its decision is finished with (NC20), that each call is handed the tables of the box it names and a true `published` (NC44, NC45), and that the configuration is changed only through its own operations (NC32).
-- What the caller's calls come to together. A theorem here is about one call. The caller composes the calls itself, across threads and across registry changes, and nothing proves that composition (NC21, NC24).
+- That a DNS answer's addresses are put through the floor before `answer::answer` (NC40), and which DNS table a question and an answer go to (NC16, NC17).
+- What the caller's calls come to together. A theorem here is about one call. The caller composes the calls itself, across threads and across registry changes, and nothing proves that composition (NC21, NC24). What the caller does with an outcome, admit or drop and the rule it reports, is its own (RP1).
 
 No public function takes a row index or trusts a list length: a row is named by its address, and a DNS answer of more than 65,535 addresses changes no table. Results do carry a row's index, and NC10 says how long a caller may keep one.
 

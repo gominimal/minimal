@@ -96,7 +96,8 @@
 //! What it does not say: that the configuration the decision is finished
 //! with is the one the frame was routed with (a row retired and its address
 //! registered again in between), that the tables handed over are the named
-//! box's, that `published` is true of the caller's own record of forwards
+//! box's beyond their owner's address (FN1 (c)), that `published` is true of
+//! the caller's own record of forwards
 //! (the configuration holds none), or anything about two frames decided at
 //! once. Those are the caller's (registry rows NC20, NC21, NC44 and NC45).
 

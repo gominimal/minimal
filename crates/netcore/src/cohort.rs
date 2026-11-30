@@ -34,8 +34,10 @@
 //! THEOREM CJ1: `judge_cohort` returns the first of: a reply on a live
 //! inbound flow of the node's row, the refusal of a noted connect, the
 //! stateless arm, and, for [`CohortArm::NeedsPin`] only, an admission in the
-//! DNS tables it is handed, whose owner must be the frame's source; that they
-//! are the cohort's own is the caller's (registry row NC44).
+//! DNS tables it is handed, whose owner must be the frame's source.
+//! [`crate::split::Config::finish_cohort`] asks it only with tables owned by
+//! the address the cohort sends from (FN1 (c)); which tables of that address
+//! they are is the caller's (registry row NC44).
 //!
 //! THEOREM CJ2, for a frame without ports (a fragment that is not the first,
 //! or a protocol that has none): it is never a reply or a refusal and never

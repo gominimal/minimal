@@ -24,17 +24,24 @@
 //!       header, a stray source, the DNS refusal of a row or of the cohort),
 //!       or, for a frame of another kind, `Misrouted`: never another box's
 //!       decision;
-//!   (c) a row's call handed a row index the configuration does not hold, or
-//!       tables whose reply table's owner is not the row's address, changes
-//!       nothing and returns `Misrouted` (`rows_frame`). It compares no
-//!       other table's owner, and the calls for the node and the cohort
-//!       compare none.
+//!   (c) a call asks its judge only with tables whose owner is the address
+//!       it decides for, and otherwise changes nothing and returns
+//!       `Misrouted`: a row's call when the configuration holds the row
+//!       index and the reply table's owner is the row's address
+//!       (`rows_frame`); the node's when the reply table's owner is the
+//!       node's address (`nodes_tables`); the cohort's when the reply
+//!       table's owner and the DNS tables' owner are the address the cohort
+//!       sends from (`cohorts_tables`, `cohort_from`). A box's three tables
+//!       have one owner (`crate::judge::one_owner`, part of the invariant
+//!       each call requires and keeps), so the tables a judge was asked with
+//!       are all owned by that address.
 //!
 //! THEOREM FN2: `finish_ingress` records a frame toward a box, in the tables
 //! it is handed, as [`crate::ingress::observe`] guarantees, with the proxy's
 //! address taken from the configuration's plan and `published` as the caller
-//! gives it; what is not a TCP or UDP first fragment with a whole header
-//! reaches no table.
+//! gives it; handed anything but [`crate::ingress::Heard::Transport`] it
+//! changes no table, and what `ingress_first` returns as `Transport` is a
+//! first fragment with a whole TCP or UDP header (IG2).
 //!
 //! THEOREM FN3: `tables_for` gives the three empty tables of one owner
 //! address, sound, or nothing.
@@ -42,8 +49,8 @@
 //! Not here: that the tables are locked, and the configuration read, for the
 //! length of both halves. That is the caller's, and is why the two halves
 //! speak of one configuration. Nor that the tables handed over are those of
-//! the box the first half named, beyond (c), or that `published` is true:
-//! registry rows NC44 and NC45.
+//! the box the first half named, beyond the owner's address (c), or that
+//! `published` is true: registry rows NC44 and NC45.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -112,9 +119,10 @@ pub enum Outcome {
     RowDns(usize),
     /// Drop: the same for the cohort.
     CohortDns,
-    /// Drop: the frame was handed to a call that is not its kind's, or, in a
-    /// row's call, with a row index the configuration does not hold or a
-    /// reply table whose owner is not the row's address. No judge was asked.
+    /// Drop: the frame was handed to a call that is not its kind's, or with
+    /// tables whose owner is not the address the call decides for, or, in a
+    /// row's call, with a row index the configuration does not hold. No
+    /// judge was asked.
     Misrouted,
     /// The row at this index, as its judge decided.
     Row(usize, Judged),

@@ -30,8 +30,9 @@
 //! flow, the refusal of a noted connect, the stateless arm, and, for
 //! [`NodeArm::Unpinned`] only, a DNS admission, which is tried only for TCP
 //! to port 443 and only through the DNS tables it is handed, whose owner must
-//! be the frame's source; that they are the node's own is the caller's
-//! (registry row NC44).
+//! be the frame's source. [`crate::split::Config::finish_node`] asks it only
+//! with tables owned by the node's address (FN1 (c)); which tables of that
+//! address they are is the caller's (registry row NC44).
 //!
 //! THEOREM NJ3: a DNS admission lifts a frame of the node only when the arm
 //! is `Unpinned` and the frame is TCP to port 443 (`fetch_shaped`).
