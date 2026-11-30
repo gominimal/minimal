@@ -10,14 +10,14 @@ Sandboxing is essential to make sure all builds and tasks are insulated from the
 ## Package builds
 
 Minimal packages encapsulate all tooling and software, so it's essential they are compiled in a hermetically-sealed environment that gives the rest of the ecosystem a strong
-foundation. Package builds take place in a cleanroom sandbox that shares nothing with the host machine. The one exception is network access, which a build gets when the package or one of its dependencies declares `needs.dns` or `needs.internet`.
+foundation. Package builds take place in a cleanroom sandbox that shares nothing with the host machine. The one exception is network access, which a build gets when the package or one of its dependencies declares `needs.dns` or `needs.internet`. A package written in the project, or patched or changed inside a box, follows the network rules of that box. When the box does not admit network access, it refuses a build that needs it.
 
 Specifically, the cleanroom sandbox wires:
 
  - Files representing the build inputs and runtime dependencies of the package
  - Working directories `/build`, `/tmp`, and an empty `/state`.
  - The source of the package being built
- - Network connectivity, when the package or a dependency declares [`needs.dns` or `needs.internet`](../reference/build-specs.md#build-boxes)
+ - Network connectivity, when the package or a dependency declares [`needs.dns` or `needs.internet`](../reference/build-specs.md#build-boxes). The rules of the box also apply to a package written in the project
 
 At the completion of the build, artifacts are gathered based on the outputs specified in the packages' build spec, and
 are cached for later consumption when needed by a task or another package build.
