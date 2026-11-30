@@ -54,6 +54,30 @@ if [ "$have" != "$VERUS_VERSION" ]; then
     echo "verus.sh: found Verus '$have', want exactly '$VERUS_VERSION'" >&2
     exit 1
 fi
+# A version string says what a build calls itself. On x86-64 Linux, where the
+# lane runs, every file of the release is also held to its digest: verus,
+# rust_verify, the libraries, vstd and the z3 it ships, so a patched or rebuilt
+# copy that keeps the name fails here. The digests are of the files in
+# verus-$VERUS_VERSION-x86-linux.zip, whose own digest ci-verus.yml checks.
+VERUS_FILES_SHA256='c2a647bc0376f9de2d1598c387ab75ffc26c9862e0d19ba295a3954fce47d5dd  cargo-verus
+d56f6390294f8fc8555b9925e987901ab97640df099f8acbd1f3827eb7e87ab5  libverus_builtin_macros.so
+ee983b2ec154ab2f3f6647d338a30b883666e84e51eabc8cb70289344e0b6eea  libverus_builtin.rlib
+bc4564c0d3e0bbfce61b32e4da55abbefd2087317ebb54701d05da16744189e2  libverus_state_machines_macros.so
+944ce074363c908c78065c2d30071c07199de5201433e3e08735d7de18f677de  libvstd.rlib
+30d4325219c3d84b8d7512087a9068939687f740409d2bcf25cdc3174adb19c6  rust_verify
+bb4c4ccde2d4e8f3828f9a64ad0834908c0416e3fe54292faff2f8bbf7669705  version.json
+1208c995c8e5244577693eba311d34bc2050c4acf984e10c4c7baf2003abff14  verus
+d1cb177bedae2c0b7a4f1a296682fce0d159390e276fcfb0fb8b96235760cb9b  vstd.vir
+e583c4186a45e72411fa2cb2048401eed03f0f8e5f24694676a8f6271a50b765  z3'
+if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ]; then
+    verus_dir="$(dirname "$(readlink -f "$(command -v verus)")")"
+    if ! (cd "$verus_dir" && printf '%s\n' "$VERUS_FILES_SHA256" | sha256sum --check --quiet --strict); then
+        echo "verus.sh: the Verus files in $verus_dir are not those of the pinned release $VERUS_VERSION" >&2
+        exit 1
+    fi
+else
+    echo "verus.sh: not x86-64 Linux: the version is checked, the release's file digests are not" >&2
+fi
 
 # expect <crate> <verified>
 expect() {

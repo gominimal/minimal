@@ -63,7 +63,8 @@
 # GitHub-hosted CI (run 37364930742, "CI (Kani proofs)", 2026-10-05,
 # ubuntu-24.04) all 27 harnesses passed, minvmd in about 66 s.
 # netcore (2026-11-27, Kani 0.68.0, a 4-CPU machine, a 14 GB scope
-# with swap off): the default set, 112/112 at --jobs 4, in 933 s at a
+# with swap off): the default set, 112/112 at --jobs 4 (the set had 112
+# harnesses then; it has 104 since the kernel's removals), in 933 s at a
 # 9.1 GB peak; each heavy harness alone in 1130 s, 472 s and 379 s at
 # 8.1, 8.6 and 8.8 GB. With a heavy one among four at once the scope
 # reached 14 GB and was stopped.
