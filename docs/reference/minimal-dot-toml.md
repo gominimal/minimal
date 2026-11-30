@@ -158,6 +158,8 @@ inherits, because a box with no network cannot use them. An `egress` with
 `egress` comes after an inherited `mode = "none"`. To add `egress` below an
 inherited `mode = "none"`, set a `mode` in the same place. The start flag
 `--network none` also clears the `egress` and `ingress` of every place.
+`min` refuses an egress flag, such as `--allow-dns-hosts` or
+`--deny-all-egress`, on the same command as `--network none`.
 
 ```toml
 [defaults.network]
