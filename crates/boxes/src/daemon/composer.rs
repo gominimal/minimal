@@ -169,9 +169,11 @@ impl SessionComposer {
         // an item a package shares with a project or loadout still
         // composes in via that other source's own entry.
         contribution.drop_package_supplied_patches_and_user_data_vars();
-        // BOX-068: the project's part of the box comes from the expanded
-        // entry the client sent, when it sent one. Its items join the
-        // daemon's before the gate, so they face the same verdicts.
+        // BOX-068: the project's part of the box comes from the entry on
+        // the contribution, when it has one: the expanded entry the client
+        // sent, with the lists of the box's stored spec written in by the
+        // daemon. Its items join the daemon's before the gate, so they
+        // face the same verdicts.
         if let Some(entry) = client.entry.take() {
             compose_entry(&mut contribution, *entry, &*env)?;
         }

@@ -29,8 +29,12 @@ use std::sync::Arc;
 use boxes::{
     SessionId,
     core::compose::ComposeOptions,
+    core::primitives::{Patches, StrictVarName, VarValue},
     daemon::composer::{ComposeOutcome, SessionComposer},
-    wire::request::{WireBoxEntry, WireContribution},
+    wire::{
+        primitives::{WireProvenancedHook, WireSource},
+        request::{WireBoxEntry, WireContribution},
+    },
 };
 use graph::{EnvFsMapping, EnvMappingClass, EnvMappingKind};
 use paths::DaemonAbsPath;
@@ -352,8 +356,10 @@ pub(crate) fn build_composables(
     // walk, once moved into the effective Session block so those
     // packages actually land in the sandbox.
     //
-    // When the client sent the box's expanded entry (BOX-068), the entry
-    // is the only source of the project's `[session]` items. The client
+    // When the contribution carries the box's entry (BOX-068), the entry
+    // is the only source of the project's `[session]` items. It is the
+    // client's expanded entry, with the stored spec's lists written in
+    // ([`compose_from_stored_spec`]), or one made from the stored spec. The client
     // already expanded a legacy `[session]` table into a session entry,
     // and a task entry must not inherit it. So `[session]` is not read
     // here, and the entry's own packages join the closure walk below.
@@ -555,6 +561,13 @@ pub(crate) fn run_compose(
             pin: crate::env::UpstreamPin::of(ctx.minimal_file()),
         }),
     };
+    // The stored spec is read before the composables are built, so the
+    // packages it names join the closure walk, and an entry made from it
+    // stops the daemon reading `[session]`, as a sent entry does.
+    let mut contribution = contribution;
+    if let Some(spec) = stored_spec_beside(project_path)? {
+        compose_from_stored_spec(&mut contribution, declared_path, &spec, hooks_enabled);
+    }
     let (project_composable, package_composables) = build_composables(
         project_path,
         declared_path,
@@ -562,44 +575,49 @@ pub(crate) fn run_compose(
         &contribution,
         hooks_enabled,
     )?;
-    let mut contribution = contribution;
-    if hooks_enabled && let Some(spec) = stored_spec_beside(project_path)? {
-        compose_hooks_from_stored_spec(&mut contribution, declared_path, &spec);
-    }
     let outcome = run_composer(contribution, project_composable, package_composables)?;
     Ok((outcome, graph_names))
 }
 
-/// The hooks of the spec stored beside a box's workspace, with the entry
-/// and the Box Type that the spec names (BOX-068, BOX-179).
-pub(crate) struct StoredHooks {
+/// The lists of the spec stored beside a box's workspace that the compose
+/// reads, with the entry and the Box Type that the spec names (BOX-068).
+/// Each list is `None` when the spec has no such key.
+pub(crate) struct StoredSpec {
     /// The spec's `entry`.
     entry: String,
     /// The spec's `box.type`.
     box_type: String,
-    /// The spec's `lifecycle_hooks`, each with its `declared_by`.
-    hooks: Vec<mfile::spec::SpecHook>,
+    /// The spec's `install.packages`, the selected loadouts' included.
+    packages: Option<Vec<String>>,
+    /// The spec's `env_vars`, the selected loadouts' included.
+    env_vars: Option<std::collections::BTreeMap<StrictVarName, VarValue>>,
+    /// The spec's `patches`, the selected loadouts' included.
+    patches: Option<Patches>,
+    /// The spec's `lifecycle_hooks`, each with its `declared_by` (BOX-179).
+    hooks: Option<Vec<mfile::spec::SpecHook>>,
 }
 
-/// The hooks of the spec stored beside the box's workspace, `project_path`:
-/// the [`boxes::store::SPEC_FILE`] in the workspace's parent, the box's own
+/// The spec stored beside the box's workspace, `project_path`: the
+/// [`boxes::store::SPEC_FILE`] in the workspace's parent, the box's own
 /// directory (BOX-068). `None` when the box stores no spec, or a spec with
-/// no `lifecycle_hooks` key.
+/// none of the keys the compose reads.
 ///
-/// It reads only the keys the compose uses: `v`, `entry`, `box.type` and
-/// `lifecycle_hooks`. A stored spec also carries keys that other readers of
-/// the daemon read one at a time, such as `io.exec_enabled`,
-/// `[[file_exports]]` and `network.vpn_network_names`. A whole-spec parse
-/// refuses those keys, so it is not used here.
+/// It reads only the keys the compose uses: `v`, `entry`, `box.type`,
+/// `install.packages`, `env_vars`, `patches` and `lifecycle_hooks`. A
+/// stored spec also carries keys that other readers of the daemon read one
+/// at a time, such as `io.exec_enabled`, `[[file_exports]]` and
+/// `network.vpn_network_names`. A whole-spec parse refuses those keys, so it
+/// is not used here.
 ///
 /// # Errors
 ///
 /// A stored spec that exists but cannot be read fails the compose, so the
-/// box never runs hooks from a source other than its stored spec. A stored
+/// box never composes from a source other than its stored spec. A stored
 /// spec that is not JSON fails the compose with `InvalidInput`. So does a
-/// hook list in a spec that is not a v0 Box Spec, that names no `entry` or
-/// `box.type`, or that has a hook with no valid `declared_by`.
-fn stored_spec_beside(project_path: &DaemonAbsPath) -> Result<Option<StoredHooks>, std::io::Error> {
+/// spec with a key the compose reads that is not a v0 Box Spec, that names
+/// no `entry` or `box.type`, or whose key does not read, such as a hook
+/// with no valid `declared_by`.
+fn stored_spec_beside(project_path: &DaemonAbsPath) -> Result<Option<StoredSpec>, std::io::Error> {
     let Some(dir) = project_path.as_utf8_path().parent() else {
         return Ok(None);
     };
@@ -615,71 +633,155 @@ fn stored_spec_beside(project_path: &DaemonAbsPath) -> Result<Option<StoredHooks
             ));
         }
     };
-    stored_hooks(&bytes).inspect_err(|e| {
+    stored_spec(&bytes).inspect_err(|e| {
         tracing::error!(spec_path = %path, error = %e, "the stored box spec is refused");
     })
 }
 
-/// The hooks of the stored spec `bytes`, as [`stored_spec_beside`] reads
-/// them.
-fn stored_hooks(bytes: &[u8]) -> Result<Option<StoredHooks>, std::io::Error> {
+/// The stored spec `bytes`, as [`stored_spec_beside`] reads them.
+fn stored_spec(bytes: &[u8]) -> Result<Option<StoredSpec>, std::io::Error> {
+    use serde_json_lenient::Value;
     let refused = |why: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, why);
-    let spec: serde_json_lenient::Value = serde_json_lenient::from_slice(bytes)
+    let spec: Value = serde_json_lenient::from_slice(bytes)
         .map_err(|e| refused(format!("the stored box spec is not JSON: {e}")))?;
-    let Some(hooks) = spec.get("lifecycle_hooks") else {
+    let packages = spec.get("install").and_then(|i| i.get("packages"));
+    let env_vars = spec.get("env_vars");
+    let patches = spec.get("patches");
+    let hooks = spec.get("lifecycle_hooks");
+    if [packages, env_vars, patches, hooks]
+        .iter()
+        .all(Option::is_none)
+    {
         return Ok(None);
-    };
-    let version = spec.get("v").and_then(serde_json_lenient::Value::as_u64);
+    }
+    let version = spec.get("v").and_then(Value::as_u64);
     if version != Some(u64::from(mfile::spec::BOX_SPEC_VERSION)) {
         return Err(refused(format!(
-            "the stored box spec has lifecycle_hooks, and its version is not {}",
+            "the stored box spec's version is not {}",
             mfile::spec::BOX_SPEC_VERSION
         )));
     }
-    let text = |value: Option<&serde_json_lenient::Value>, key: &str| {
+    let text = |value: Option<&Value>, key: &str| {
         value
-            .and_then(serde_json_lenient::Value::as_str)
+            .and_then(Value::as_str)
             .map(str::to_owned)
-            .ok_or_else(|| {
-                refused(format!(
-                    "the stored box spec has lifecycle_hooks and no {key}"
-                ))
-            })
+            .ok_or_else(|| refused(format!("the stored box spec has no {key}")))
     };
-    let entry = text(spec.get("entry"), "entry")?;
-    let box_type = text(spec.get("box").and_then(|b| b.get("type")), "box.type")?;
-    let hooks: Vec<mfile::spec::SpecHook> = serde_json_lenient::from_value(hooks.clone())
-        .map_err(|e| refused(format!("the stored box spec's lifecycle_hooks: {e}")))?;
-    Ok(Some(StoredHooks {
-        entry,
-        box_type,
-        hooks,
+    fn read<T: serde::de::DeserializeOwned>(
+        value: Option<&Value>,
+        key: &str,
+    ) -> Result<Option<T>, std::io::Error> {
+        value
+            .map(|v| {
+                serde_json_lenient::from_value(v.clone()).map_err(|e| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("the stored box spec's {key}: {e}"),
+                    )
+                })
+            })
+            .transpose()
+    }
+    Ok(Some(StoredSpec {
+        entry: text(spec.get("entry"), "entry")?,
+        box_type: text(spec.get("box").and_then(|b| b.get("type")), "box.type")?,
+        packages: read(packages, "install.packages")?,
+        env_vars: read(env_vars, "env_vars")?,
+        patches: read(patches, "patches")?,
+        hooks: read(hooks, "lifecycle_hooks")?,
     }))
 }
 
-/// Composes the project's lifecycle hooks from the stored spec's hooks,
-/// `stored`, not from the project's `minimal.toml` (BOX-068, BOX-179). The
-/// hooks whose `declared_by` names the project replace every project hook:
-/// the ones the daemon read from `[session]` and the ones the expanded
-/// entry sent. A loadout's hooks stay on the client's contribution, with
-/// their loadout, so the stored loadout hooks are not added a second time.
-pub(crate) fn compose_hooks_from_stored_spec(
+/// Composes the project's items from the stored spec, `stored`, not from
+/// the lists of the entry the client sent (BOX-068, gominimal/minimal#3257).
+/// It writes them into the contribution's entry, or into a new entry of
+/// the spec's `entry` and `box.type` when the client sent none.
+///
+/// The stored spec does not say which `env_vars`, `patches` and packages a
+/// loadout declared. The project's items are the stored items less the ones
+/// the client's loadout contribution carries: a variable of the same name,
+/// a patch whose `dest` holds a loadout patch file, and a package of the
+/// same name. A loadout only adds names to the spec (BOX-180), and one that
+/// sets a project variable to another value refuses the start (BOX-183), so
+/// that difference is the project's part.
+///
+/// - `install.packages` adds to the entry's packages. A task's stored spec
+///   names only its own table's packages, not the ones `[defaults]` adds.
+/// - `env_vars` and `patches` replace the entry's list of that kind. While
+///   a task create sends neither list (gominimal/minimal#3266), a list the
+///   sent entry leaves out stays out.
+/// - With hooks on, `lifecycle_hooks` gives the project's hooks, the ones
+///   whose `declared_by` names the project, and every loadout's hooks, with
+///   their loadout, in place of the contribution's loadout hooks.
+///
+/// A key the stored spec does not have leaves the entry's list as it is.
+pub(crate) fn compose_from_stored_spec(
     contribution: &mut WireContribution,
     declared_path: &paths::HostAbsPath,
-    stored: &StoredHooks,
+    stored: &StoredSpec,
+    hooks_enabled: bool,
 ) {
-    let project: Vec<_> = stored
-        .hooks
+    let is_loadout = |source: &WireSource| matches!(source, WireSource::UserLoadout { .. });
+    let loadout_vars: std::collections::BTreeSet<&str> = contribution
+        .vars
         .iter()
-        .filter(|h| h.declared_by == mfile::spec::HookDeclarer::Project)
-        .map(|h| h.hook.clone())
+        .filter(|v| is_loadout(&v.source))
+        .map(|v| v.var.name.as_str())
         .collect();
+    let loadout_patch_files: Vec<&camino::Utf8Path> = contribution
+        .patches
+        .iter()
+        .filter(|p| is_loadout(&p.source))
+        .map(|p| p.patch.destination.as_utf8_path())
+        .collect();
+    let loadout_packages: std::collections::BTreeSet<&str> = contribution
+        .requested_packages
+        .iter()
+        .filter(|p| is_loadout(&p.source))
+        .map(|p| p.name.as_str())
+        .collect();
+    let project_packages: Option<Vec<String>> = stored.packages.as_ref().map(|packages| {
+        packages
+            .iter()
+            .filter(|p| !loadout_packages.contains(p.as_str()))
+            .cloned()
+            .collect()
+    });
+    let project_vars = stored.env_vars.as_ref().map(|vars| {
+        vars.iter()
+            .filter(|(name, _)| !loadout_vars.contains(name.as_str()))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    });
+    let project_patches = stored.patches.as_ref().map(|patches| {
+        patches
+            .iter()
+            .filter(|patch| {
+                let dest = patch.dest().as_sandbox_path().as_utf8_path();
+                !loadout_patch_files
+                    .iter()
+                    .any(|file| file.starts_with(dest))
+            })
+            .cloned()
+            .collect::<Patches>()
+    });
+    let hooks = stored.hooks.as_ref().filter(|_| hooks_enabled);
+    let (project_hooks, loadout_hooks): (Vec<_>, Vec<_>) = hooks
+        .into_iter()
+        .flatten()
+        .partition(|h| h.declared_by == mfile::spec::HookDeclarer::Project);
     tracing::info!(
         entry = %stored.entry,
-        stored_hooks = stored.hooks.len(),
-        project_hooks = project.len(),
-        "compose: the project's lifecycle hooks come from the stored spec"
+        sent_entry = contribution.entry.is_some(),
+        packages = ?project_packages.as_ref().map(Vec::len),
+        env_vars = ?project_vars.as_ref().map(std::collections::BTreeMap::len),
+        patches = ?project_patches.as_ref().map(Patches::len),
+        project_hooks = hooks.map(|_| project_hooks.len()),
+        loadout_hooks = hooks.map(|_| loadout_hooks.len()),
+        "compose: the project's items come from the stored spec"
     );
+
+    let sent = contribution.entry.is_some();
     let entry = contribution.entry.get_or_insert_with(|| {
         Box::new(WireBoxEntry::new(
             &stored.entry,
@@ -687,7 +789,42 @@ pub(crate) fn compose_hooks_from_stored_spec(
             declared_path.clone().into(),
         ))
     });
-    entry.lifecycle_hooks = Some(project);
+    if let Some(stored) = project_packages {
+        let mut packages = stored;
+        for package in entry.packages.take().into_iter().flatten() {
+            if !packages.contains(&package) {
+                packages.push(package);
+            }
+        }
+        entry.packages = Some(packages);
+    }
+    if let Some(vars) = project_vars
+        && (!sent || entry.env_vars.is_some())
+    {
+        entry.env_vars = Some(vars);
+    }
+    if let Some(patches) = project_patches
+        && (!sent || entry.patches.is_some())
+    {
+        entry.patches = Some(patches);
+    }
+    if hooks.is_some() {
+        entry.lifecycle_hooks = Some(project_hooks.into_iter().map(|h| h.hook.clone()).collect());
+        contribution
+            .lifecycle_hooks
+            .retain(|h| !is_loadout(&h.source));
+        contribution
+            .lifecycle_hooks
+            .extend(loadout_hooks.into_iter().filter_map(|h| {
+                let mfile::spec::HookDeclarer::Loadout { name } = &h.declared_by else {
+                    return None;
+                };
+                Some(WireProvenancedHook {
+                    hook: h.hook.clone().into(),
+                    source: WireSource::UserLoadout { name: name.clone() },
+                })
+            }));
+    }
 }
 
 /// Assemble the [`SessionComposer`], `add()` the daemon-side
@@ -1167,5 +1304,312 @@ mod tests {
         )
         .unwrap();
         assert!(project_composable.is_some());
+    }
+
+    /// The stored spec of a box started from the project's default entry
+    /// with the loadout `rust`: the project's and the loadout's
+    /// `env_vars`, patches, packages and hooks, as a session create
+    /// stores the whole expansion (BOX-064, BOX-068, BOX-179).
+    fn stored_spec_with_loadout() -> StoredSpec {
+        let json = serde_json_lenient::json!({
+            "v": 0,
+            "entry": "default",
+            "box": {"type": "session"},
+            "install": {"packages": ["git", "ripgrep"]},
+            "env_vars": {"PROJECT": "yes", "EDITOR": "hx"},
+            "patches": [
+                {"source": "conf/app.toml", "dest": ".config/app.toml"},
+                {"source": "~/dotfiles/nvim", "dest": ".config/nvim"},
+            ],
+            "lifecycle_hooks": [
+                {
+                    "on_activate": {"type": "inline", "value": "echo project"},
+                    "declared_by": {"kind": "project"},
+                },
+                {
+                    "on_activate": {"type": "inline", "value": "echo rust"},
+                    "declared_by": {"kind": "loadout", "name": "rust"},
+                },
+            ],
+        });
+        stored_spec(&serde_json_lenient::to_vec(&json).unwrap())
+            .unwrap()
+            .expect("the spec has keys the compose reads")
+    }
+
+    /// The loadout `rust`'s part of the client's contribution, as the
+    /// client gates it: its variable, the file its patch resolves to, and
+    /// its package. Its hooks are left to the stored spec.
+    fn loadout_contribution() -> WireContribution {
+        use boxes::wire::primitives::{
+            WirePackageRef, WireResolvedPatch, WireResolvedVar, WireSessionPatch, WireSessionVar,
+        };
+        let rust = || WireSource::UserLoadout {
+            name: "rust".into(),
+        };
+        WireContribution {
+            vars: vec![WireSessionVar {
+                var: WireResolvedVar {
+                    name: "EDITOR".into(),
+                    value: "hx".into(),
+                    carries_user_data: false,
+                },
+                source: rust(),
+            }],
+            patches: vec![WireSessionPatch {
+                patch: WireResolvedPatch {
+                    host_path: paths::HostAbsPath::try_new("/home/dev/dotfiles/nvim/init.lua")
+                        .unwrap(),
+                    destination: paths::SandboxRelPath::try_new(".config/nvim/init.lua").unwrap(),
+                },
+                source: rust(),
+            }],
+            requested_packages: vec![WirePackageRef {
+                name: "ripgrep".into(),
+                source: rust(),
+            }],
+            ..WireContribution::default()
+        }
+    }
+
+    /// Composes `contribution` with no daemon composables, approves every
+    /// item the daemon sends for the gate, and returns the composition.
+    fn compose_and_approve(contribution: WireContribution) -> boxes::core::compose::Composition {
+        use boxes::wire::policy::{WireHookVerdict, WirePatchVerdict, WireVarVerdict};
+        use boxes::wire::primitives::{WireResolvedVar, WireVarSpec};
+        let ComposeOutcome::Pending { response, state } =
+            run_composer(contribution, None, Vec::new()).unwrap()
+        else {
+            panic!("the project's items face the gate");
+        };
+        let vars = response
+            .vars
+            .iter()
+            .map(|v| {
+                let WireVarSpec::Specified { value } = &v.spec else {
+                    panic!("the stored vars are literal: {v:?}");
+                };
+                WireVarVerdict::Approved {
+                    id: v.id,
+                    value: WireResolvedVar {
+                        name: v.name.clone(),
+                        value: value.clone(),
+                        carries_user_data: false,
+                    },
+                }
+            })
+            .collect();
+        let patches = response
+            .patches
+            .iter()
+            .map(|p| WirePatchVerdict::Approved {
+                id: p.id,
+                host_path: paths::HostAbsPath::try_new(format!(
+                    "/home/dev/myproject/{}",
+                    p.source_pattern
+                ))
+                .unwrap(),
+                destination: p.destination.clone(),
+            })
+            .collect();
+        let lifecycle_hooks = response
+            .lifecycle_hooks
+            .iter()
+            .map(|h| WireHookVerdict::Approved { id: h.id })
+            .collect();
+        boxes::daemon::composer::resume_from_verdict(
+            state,
+            boxes::wire::request::ContributionVerdict {
+                session_id: SessionId::nil(),
+                vars,
+                patches,
+                lifecycle_hooks,
+            },
+        )
+        .unwrap()
+    }
+
+    /// Who declared an item: `project`, or the loadout's name.
+    fn declarer(source: &boxes::core::source::Source) -> String {
+        match source {
+            boxes::core::source::Source::Project { .. } => "project".to_owned(),
+            boxes::core::source::Source::UserLoadout { name } => name.clone(),
+            other => panic!("no package declares these items: {other:?}"),
+        }
+    }
+
+    /// #3257, #3467: a box created with a stored spec and no entry from
+    /// the client composes the `env_vars`, patches, packages and hooks
+    /// its stored spec shows. Each project item is the project's and each
+    /// loadout item is its loadout's, and none composes twice.
+    #[test]
+    fn box_composes_vars_patches_and_loadout_hooks_from_stored_spec_alone() {
+        use boxes::core::source::Provenanced;
+        let declared = paths::HostAbsPath::try_new("/home/dev/myproject").unwrap();
+        let mut contribution = loadout_contribution();
+        compose_from_stored_spec(
+            &mut contribution,
+            &declared,
+            &stored_spec_with_loadout(),
+            true,
+        );
+
+        let entry = contribution
+            .entry
+            .as_deref()
+            .expect("an entry from the spec");
+        assert_eq!(
+            (entry.name.as_str(), entry.box_type.as_str()),
+            ("default", "session")
+        );
+        assert_eq!(entry.packages.as_deref(), Some(&["git".to_owned()][..]));
+
+        let composed = compose_and_approve(contribution);
+        let mut vars: Vec<(String, String, String)> = composed
+            .vars()
+            .iter()
+            .map(|v| {
+                (
+                    v.var().name().to_owned(),
+                    v.var().value().to_owned(),
+                    declarer(v.source()),
+                )
+            })
+            .collect();
+        vars.sort();
+        assert_eq!(
+            vars,
+            [
+                ("EDITOR".into(), "hx".into(), "rust".into()),
+                ("PROJECT".into(), "yes".into(), "project".into()),
+            ]
+        );
+        let mut patches: Vec<(String, String)> = composed
+            .patches()
+            .iter()
+            .map(|p| (p.patch().destination().to_string(), declarer(p.source())))
+            .collect();
+        patches.sort();
+        assert_eq!(
+            patches,
+            [
+                (".config/app.toml".into(), "project".into()),
+                (".config/nvim/init.lua".into(), "rust".into()),
+            ]
+        );
+        let mut packages: Vec<(String, String)> = composed
+            .packages()
+            .iter()
+            .map(|p| (p.package().to_owned(), declarer(p.source())))
+            .collect();
+        packages.sort();
+        assert_eq!(
+            packages,
+            [
+                ("git".into(), "project".into()),
+                ("ripgrep".into(), "rust".into()),
+            ]
+        );
+        let hooks: Vec<(String, String)> = composed
+            .lifecycle_hooks()
+            .iter()
+            .map(|h| {
+                let script = format!("{:?}", h.hook());
+                let echo = ["echo project", "echo rust"]
+                    .into_iter()
+                    .find(|e| script.contains(e))
+                    .unwrap_or_else(|| panic!("an unknown hook: {script}"));
+                (echo.to_owned(), declarer(h.source()))
+            })
+            .collect();
+        assert_eq!(
+            hooks,
+            [
+                ("echo project".into(), "project".into()),
+                ("echo rust".into(), "rust".into()),
+            ]
+        );
+
+        // With hooks off, the stored hooks compose in neither part.
+        let mut unhooked = loadout_contribution();
+        compose_from_stored_spec(&mut unhooked, &declared, &stored_spec_with_loadout(), false);
+        assert!(unhooked.lifecycle_hooks.is_empty());
+        assert!(unhooked.entry.unwrap().lifecycle_hooks.is_none());
+    }
+
+    /// #3257: when the entry the client sent disagrees with the stored
+    /// spec, the stored spec's `env_vars`, patches and hooks replace the
+    /// entry's, and its packages add to them. A loadout hook the
+    /// contribution carries gives way to the stored one, so it composes
+    /// once. A list the sent entry leaves out stays out (#3266).
+    #[test]
+    fn stored_spec_wins_over_disagreeing_entry() {
+        use boxes::core::lifecyclehook::LifecycleHook;
+        let declared = paths::HostAbsPath::try_new("/home/dev/myproject").unwrap();
+        let hook = |echo: &str| -> LifecycleHook {
+            serde_json_lenient::from_value(serde_json_lenient::json!({
+                "on_activate": {"type": "inline", "value": echo},
+            }))
+            .unwrap()
+        };
+        let mut entry = WireBoxEntry::new("default", "session", declared.clone().into());
+        entry.packages = Some(vec!["stale-pkg".into()]);
+        entry.env_vars = Some(
+            [(
+                StrictVarName::try_new("PROJECT").unwrap(),
+                VarValue::specified("stale"),
+            )]
+            .into(),
+        );
+        entry.patches = Some(Patches::empty());
+        entry.lifecycle_hooks = Some(vec![hook("echo stale")]);
+        let mut contribution = loadout_contribution();
+        contribution.entry = Some(Box::new(entry));
+        contribution.lifecycle_hooks = vec![WireProvenancedHook {
+            hook: hook("echo rust").into(),
+            source: WireSource::UserLoadout {
+                name: "rust".into(),
+            },
+        }];
+        compose_from_stored_spec(
+            &mut contribution,
+            &declared,
+            &stored_spec_with_loadout(),
+            true,
+        );
+
+        let entry = contribution.entry.as_deref().unwrap();
+        assert_eq!(
+            entry.packages.as_deref(),
+            Some(&["git".to_owned(), "stale-pkg".to_owned()][..])
+        );
+        let vars: Vec<(&str, &VarValue)> = entry
+            .env_vars
+            .iter()
+            .flatten()
+            .map(|(name, value)| (name.as_str(), value))
+            .collect();
+        assert_eq!(vars, [("PROJECT", &VarValue::specified("yes"))]);
+        let patches: Vec<&str> = entry.patches.iter().flatten().map(|p| p.source()).collect();
+        assert_eq!(patches, ["conf/app.toml"]);
+        assert_eq!(entry.lifecycle_hooks, Some(vec![hook("echo project")]));
+        assert_eq!(
+            contribution.lifecycle_hooks.len(),
+            1,
+            "{:?}",
+            contribution.lifecycle_hooks
+        );
+
+        // An entry that sends no `env_vars` or `patches`, as a task entry
+        // does, gets none from the stored spec.
+        let mut task = loadout_contribution();
+        task.entry = Some(Box::new(WireBoxEntry::new(
+            "check",
+            "task",
+            declared.clone().into(),
+        )));
+        compose_from_stored_spec(&mut task, &declared, &stored_spec_with_loadout(), true);
+        let entry = task.entry.unwrap();
+        assert!(entry.env_vars.is_none() && entry.patches.is_none());
     }
 }

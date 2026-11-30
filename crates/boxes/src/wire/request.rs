@@ -56,17 +56,19 @@ pub struct WireContribution {
     pub orientation: WireOrientation,
     /// The `minimal.toml` entry the box comes from, expanded by the client
     /// over `[defaults]`, `[defaults.<type>]` and the entry's own table
-    /// (BOX-064). The daemon composes the project's part of the box from
-    /// it (BOX-068). When an entry is present, the daemon does not read the
+    /// (BOX-064). When the create stores a spec, the daemon composes the
+    /// project's part of the box from the stored spec, and this entry is
+    /// the fallback for a list the stored spec does not have (BOX-068).
+    /// With no stored spec, the daemon composes the project's part from
+    /// this entry. When an entry is present, the daemon does not read the
     /// project's `[session]` table. `None` from a client that sends no
     /// entry, or for a project with no entry tables: the daemon then
-    /// composes from the project's `[session]` table alone.
+    /// composes from the stored spec, or else from the project's
+    /// `[session]` table alone.
     ///
-    /// Gap: the entry carries only the four composed lists (`packages`,
-    /// `env_vars`, `patches`, `lifecycle_hooks`), not the
-    /// whole expanded Box Spec. The daemon still reads the project's
-    /// `[stack]` itself. Sending and storing the full expanded spec, as
-    /// BOX-068 asks, is tracked in gominimal/minimal#3257.
+    /// Gap: the daemon still reads the project's `[stack]` itself, and
+    /// this entry is still sent. Dropping both is tracked in
+    /// gominimal/minimal#3257 and gominimal/minimal#3467.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<Box<WireBoxEntry>>,
 }
@@ -76,8 +78,9 @@ pub struct WireContribution {
 ///
 /// This is not the expanded Box Spec. It carries only four lists
 /// (`packages`, `env_vars`, `patches`, `lifecycle_hooks`), and
-/// the daemon still reads the project's `[stack]` itself. Sending and
-/// storing the full expanded spec (BOX-068) is tracked in
+/// the daemon still reads the project's `[stack]` itself. When the create
+/// stores a spec, the daemon writes the stored spec's lists into this
+/// entry before it composes. Removing the entry is tracked in
 /// gominimal/minimal#3257.
 ///
 /// Each list is `None` when the client sends no such list. An absent list
