@@ -115,6 +115,13 @@ FORBIDDEN = [
 ]
 # `macro_rules!` is in use in the Kani code, which is locked whole; nowhere else.
 FORBIDDEN_BUT_IN_KANI = {r"\bmacro_rules\s*!"}
+# The forms above that pair a word with punctuation, read again as tokens outside the test and Kani code, so
+# that white space or a line end between the parts changes nothing. `kani::assume` is a harness's own.
+FORBIDDEN_TOKENS = [
+    ("assume", "("), ("admit", "(", ")"), ("builtin", "::"), ("verus", "::"), ("unimplemented", "!"), ("todo", "!"),
+    ("cfg", "!"), ("include", "!"), ("include_str", "!"), ("include_bytes", "!"), ("env", "!"), ("option_env", "!"),
+    ("macro_rules", "!"), ("#", "[", "path"), ("#", "!", "[", "path"),
+]
 # The paths into the Verus library in use. Any other is refused.
 VSTD = re.compile(r"use vstd::prelude::\*;|use vstd::arithmetic::logarithm::log;|"
                   r"vstd::arithmetic::logarithm::lemma_log_(?:is_ordered|nonnegative)\(.*")
@@ -333,8 +340,18 @@ class Source:
                 self.refuse(index, "a string that holds `//`, which the reading by lines takes for a comment")
             if any(first <= index <= last for first, last in self.unread):
                 continue
+            if self.forbidden_at(index):
+                self.refuse(index, "a refused form, read as tokens")
             if token.kind == "w" and token.text in MARKERS and index not in self.known:
                 self.refuse(index, f"`{token.text}` outside the attributes this gate knows")
+
+    def forbidden_at(self, index):
+        """Whether the tokens from `index` spell one of FORBIDDEN_TOKENS, whatever white space lies between them."""
+        texts = [token.text for token in self.tokens[index:index + 4]]
+        if texts[:1] == ["assume"] and [token.text for token in self.tokens[max(index - 2, 0):index]] == ["kani", "::"]:
+            return False
+        return any(tuple(texts[:len(form)]) == form and self.tokens[index].kind == ("p" if form[0] == "#" else "w")
+                   for form in FORBIDDEN_TOKENS)
 
     def refuse(self, index, why):
         line = self.tokens[index].line
