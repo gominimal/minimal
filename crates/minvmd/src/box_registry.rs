@@ -72,7 +72,8 @@ use switch::SwitchSubnet;
 use crate::bep_attach::BoxId;
 use crate::net::host_exposures::HostExposure;
 use crate::net::kernel_config::{
-    Diverged, KernelConfig, MemberFacts, Poisoned, RowFacts, RowShape, recordable, unpoisoned,
+    Diverged, KernelConfig, MemberFacts, Poisoned, RowFacts, RowShape, Unrecorded, recordable,
+    unpoisoned,
 };
 use netcore::frame::Facts;
 use netcore::ingress::Heard;
@@ -5124,7 +5125,10 @@ impl BoxRegistry {
             .map(|row| rows.contains_key(&row.switch_addr.octets()))
             .collect();
         let refused = {
-            let kernel = self.kernel_config();
+            let kernel = self
+                .kernel
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::iter::once(&record)
                 .chain(&task_rows)
                 .zip(&held)
@@ -9947,14 +9951,15 @@ impl BoxTable {
     /// [`Self::kernel_toward_guest`], with what the lines about the frame
     /// read ([`crate::net::kernel_config::Recorded`]): what the relay acts
     /// on, as the kernel's tables decide delivery toward a guest.
-    /// [`Poisoned`] when the configuration's lock or the box's tables' was
-    /// poisoned: nothing is recorded, and the frame is not delivered.
+    /// [`Unrecorded`] when the configuration's lock or the box's tables' was
+    /// poisoned, or the frame is for a row that has no tables: nothing is
+    /// recorded, and the frame is not delivered.
     pub(crate) fn kernel_ingress(
         &self,
         bytes: &[u8],
         published: bool,
         now: netcore::time::Instant,
-    ) -> Result<Option<crate::net::kernel_config::Recorded>, Poisoned> {
+    ) -> Result<Option<crate::net::kernel_config::Recorded>, Unrecorded> {
         unpoisoned(self.kernel.read())?.record_toward_guest_said(bytes, published, now)
     }
 
@@ -10030,6 +10035,7 @@ impl BoxTable {
         let Some(kernel) = recordable(self.kernel.read()) else {
             return crate::net::kernel_config::Answered {
                 tables: false,
+                unread: None,
                 taken: Vec::new(),
                 row_generation: None,
                 cohort_generation: None,

@@ -73,6 +73,22 @@ use crate::net::kernel_names::{NO_NAME, NameIds, listed_zone_names, names_host, 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Poisoned;
 
+/// Why a frame toward a guest is recorded nowhere and not delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unrecorded {
+    /// The configuration's lock or the box's tables' was poisoned.
+    Poisoned,
+    /// The kernel's reading sends the frame to a row that has no tables. A
+    /// broken invariant: a row's tables exist while it holds its address.
+    Misrouted,
+}
+
+impl From<Poisoned> for Unrecorded {
+    fn from(Poisoned: Poisoned) -> Self {
+        Self::Poisoned
+    }
+}
+
 /// The guard `taken` holds, or [`Poisoned`] when its lock was poisoned: the
 /// one way the frame path takes the configuration's lock and a box's
 /// tables' locks. A poisoned lock is never decided on, and the frame it
@@ -707,6 +723,9 @@ pub(crate) struct Answered {
     /// A table at the answer's destination holds names an answer is matched
     /// against, read or not.
     pub(crate) tables: bool,
+    /// Why the kernel's reader did not read the datagram as an answer, when
+    /// it did not: no table was offered it.
+    pub(crate) unread: Option<dnsa::Unread>,
     /// What each table offered the answer did, in the order offered.
     pub(crate) taken: Vec<Taken>,
     /// The generation of the registry record whose row's tables are at the
@@ -1336,6 +1355,8 @@ impl KernelConfig {
         let mut fresh = match Self::new(self.subnet) {
             Ok(fresh) => fresh,
             Err(error) => {
+                // Not a case: `new` reads the subnet alone, and built the
+                // configuration this one replaces.
                 tracing::error!(
                     %error,
                     "the network kernel's configuration could not be built again; the one that \
@@ -1701,20 +1722,31 @@ impl KernelConfig {
     /// read: whether it opened the box's first record or filled its reply
     /// table (each once for these tables), how many records it ended, and
     /// the table's fill after it. A frame the table refuses at its cap is
-    /// counted for the box. [`Poisoned`] when the tables' lock was poisoned:
-    /// nothing is recorded, and the frame is not delivered.
+    /// counted for the box. [`Unrecorded`] when the tables' lock was
+    /// poisoned, or the frame is for a row that has no tables (counted and
+    /// said as the egress leg's misrouted frame is): nothing is recorded,
+    /// and the frame is not delivered.
     pub(crate) fn record_toward_guest_said(
         &self,
         bytes: &[u8],
         published: bool,
         now: KernelInstant,
-    ) -> Result<Option<Recorded>, Poisoned> {
+    ) -> Result<Option<Recorded>, Unrecorded> {
         let (heard, whose, facts) = self.config.ingress_first(bytes);
         let (held, generation) = match whose {
             IngressFor::Row(_) => match facts {
                 Facts::V4(v) => match self.row_tables.get(&v.dst) {
                     Some(held) => (held, self.row_generations.get(&v.dst).copied()),
-                    None => return Ok(None),
+                    None => {
+                        let count = self.misrouted.fetch_add(1, Ordering::Relaxed) + 1;
+                        tracing::error!(
+                            destination = %Ipv4Addr::from(v.dst),
+                            misrouted = count,
+                            "the network kernel routes a frame toward a row that has no \
+                             tables; the frame is dropped"
+                        );
+                        return Err(Unrecorded::Misrouted);
+                    }
                 },
                 Facts::Arp { .. } | Facts::Other(_) => return Ok(None),
             },
@@ -1956,6 +1988,7 @@ impl KernelConfig {
     ) -> Answered {
         let mut said = Answered {
             tables: false,
+            unread: None,
             taken: Vec::new(),
             row_generation: self.generation_at(dst),
             cohort_generation: self.cohort_generation(),
@@ -1976,8 +2009,16 @@ impl KernelConfig {
                 .get(&at)
                 .is_some_and(|held| !held.names.is_empty())
         };
-        let dnsa::Answer::Read(given) = dnsa::answer_addresses(datagram) else {
+        // A datagram past the bound is offered to no table.
+        if datagram.len() > dns_pins::MAX_DATAGRAM {
             return said;
+        }
+        let given = match dnsa::answer_addresses(datagram) {
+            dnsa::Answer::Read(given) => given,
+            dnsa::Answer::Unread(why) => {
+                said.unread = Some(why);
+                return said;
+            }
         };
         // The floor first, applied here: `answer::answer` does not floor, so
         // this call is what keeps an address of the plane or of the plan's own
@@ -2088,12 +2129,11 @@ impl KernelConfig {
     /// place for the one call and put back on every path, the guard below
     /// making it impossible to leave the node holding the cohort's table.
     ///
-    /// Precondition, asserted in debug builds: both tables are owned by the
-    /// address the cohort sends from, which under the mark spelling is the
-    /// node's, so the kernel's table invariant holds for the swapped value.
-    /// Under the cohort's own address the owners differ and the swap would
-    /// be wrong: that spelling is refused with an error line, and nothing is
-    /// swapped.
+    /// Both tables are owned by the address the cohort sends from, which
+    /// under the mark spelling is the node's, so the kernel's table invariant
+    /// holds for the swapped value. Under the cohort's own address the owners
+    /// differ and the swap would be wrong: that spelling, and tables whose
+    /// owners differ, are refused with an error line, and nothing is swapped.
     #[expect(
         clippy::too_many_arguments,
         reason = "the two tables, the name, the switch's own addresses, the question's id and \
@@ -2128,11 +2168,13 @@ impl KernelConfig {
             );
             return None;
         }
-        debug_assert_eq!(
-            node.pins.owner(),
-            cohort.owner(),
-            "the cohort's DNS table and the node's are owned by the same address"
-        );
+        if node.pins.owner() != cohort.owner() {
+            tracing::error!(
+                "the cohort's DNS answer is not recorded: its DNS table and the node's are \
+                 owned by different addresses"
+            );
+            return None;
+        }
         std::mem::swap(&mut node.pins, cohort);
         let swapped = Swapped { node, cohort };
         Some(answer::answer(
@@ -3543,8 +3585,25 @@ mod tests {
             offer(&config, SocketAddrV4::new(resolver, 5353)).is_empty(),
             "a datagram from the resolver's address at another port is not offered"
         );
+        let from = SocketAddrV4::new(resolver, 53);
+        let mut oversized = answer.clone();
+        oversized.resize(crate::net::dns_pins::MAX_DATAGRAM + 1, 0);
+        let said = config.record_answer_said(from, row.octets(), 40000, &oversized, at);
+        assert!(
+            said.taken.is_empty() && said.unread.is_none(),
+            "an answer past the size bound is offered to no table"
+        );
+        let mut failed = answer.clone();
+        failed[3] |= 2;
+        let said = config.record_answer_said(from, row.octets(), 40000, &failed, at);
         assert_eq!(
-            offer(&config, SocketAddrV4::new(resolver, 53)).len(),
+            said.unread,
+            Some(dnsa::Unread::Failed),
+            "an answer the reader does not read says why"
+        );
+        assert!(said.taken.is_empty(), "and is offered to no table");
+        assert_eq!(
+            offer(&config, from).len(),
             1,
             "the resolver's answer is offered"
         );
@@ -4852,6 +4911,35 @@ mod tests {
             )
             .unwrap();
         (config, row)
+    }
+
+    /// A frame toward a row the configuration holds and has no tables for is
+    /// not delivered. No call leaves a row so: the test takes the tables
+    /// away by hand.
+    #[test]
+    fn a_frame_toward_a_row_without_tables_is_not_recorded_and_not_delivered() {
+        use boxes::core::egress::TCP_SYN;
+        let (mut config, row) = one_naming_row(&[]);
+        let connect = crate::net::dns_pins::tests::tcp_frame(
+            Ipv4Addr::new(100, 64, 7, 20),
+            40000,
+            row,
+            9000,
+            TCP_SYN,
+        );
+        let now = netcore::time::Instant { ms: 1 };
+        assert!(matches!(
+            config.record_toward_guest_said(&connect, false, now),
+            Ok(Some(_))
+        ));
+        config.row_tables.remove(&u32::from(row));
+        assert_eq!(
+            config
+                .record_toward_guest_said(&connect, false, now)
+                .map(|_| ()),
+            Err(Unrecorded::Misrouted)
+        );
+        assert_eq!(config.misrouted(), 1);
     }
 
     /// The part of a note's expiry that needs time, at the holder's explicit

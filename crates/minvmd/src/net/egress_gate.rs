@@ -189,7 +189,7 @@ use super::dns_pins;
 use super::drop_limiter::{DropLimiter, WarnDecision};
 use super::forward_revoke::{self, ForwardedFlows};
 use super::host_exposures;
-use super::kernel_config::{Decided, Poisoned};
+use super::kernel_config::{Decided, Poisoned, Unrecorded};
 use super::kernel_facts;
 
 /// The HTTP request that upgrades a control-socket connection into a raw
@@ -1456,17 +1456,11 @@ async fn relay_frames(
         switch_writer.abort_handle(),
         guest_writer.abort_handle(),
     ]);
-    // Every admitted frame's source, deduplicated: the attribution this relay
-    // files at its end. Filled by the egress leg's loop below but owned here,
-    // so it outlives whichever leg loses the race and is filed on every exit.
-    // Bounded by the table, not by the guest — only a row the registry holds
-    // admits a frame now, the node's own address excepted out in the loop, so
-    // the vector is bounded by the rows, never by what a guest could push
-    // through it.
-    let mut attributed: Vec<[u8; 4]> = Vec::new();
-    // The rows those sources were attributed to, by box id: what the relay
-    // reports at its end, so the registry detaches the boxes this
-    // connection carried and no newer box handed one of their addresses.
+    // The rows the admitted frames' sources were attributed to, by box id:
+    // what the relay reports at its end, so the registry detaches the boxes
+    // this connection carried and no newer box handed one of their
+    // addresses. Filled by the egress leg's loop below but owned here, so it
+    // outlives whichever leg loses the race and is filed on every exit.
     let mut carried = crate::box_registry::RelayCarry::default();
     let end = {
         let egress = relay_frames_to_switch(
@@ -1476,7 +1470,6 @@ async fn relay_frames(
             &baseline,
             &limiter,
             &forwards,
-            &mut attributed,
             &mut carried,
         );
         tokio::pin!(egress);
@@ -4883,34 +4876,37 @@ async fn relay_switch_frames_to_guest(
             .as_ref()
             .is_some_and(|pkt| forwards.inside_published(pkt.dst.ip().octets(), pkt.dst.port()));
         // A frame meeting the configuration's lock or its box's tables'
-        // poisoned is recorded nowhere and dropped under the internal rule,
-        // with the cause.
-        let Ok(recorded) = table.kernel_ingress(&frame[..n], published, now_k) else {
-            let dst = match &facts {
-                Facts::V4(v) => Some(v.dst.to_be_bytes()),
-                Facts::Arp { .. } | Facts::Other(_) => None,
-            };
-            limiter.warn_toward_guest(
-                dst,
-                Who::of(&table, dst),
-                INTERNAL_RULE,
-                Some(InternalCause::Poisoned),
-            );
-            continue;
+        // poisoned, or one for a row that has no tables, is recorded nowhere
+        // and dropped under the internal rule, with the cause.
+        let recorded = match table.kernel_ingress(&frame[..n], published, now_k) {
+            Ok(recorded) => recorded,
+            Err(unrecorded) => {
+                let dst = match &facts {
+                    Facts::V4(v) => Some(v.dst.to_be_bytes()),
+                    Facts::Arp { .. } | Facts::Other(_) => None,
+                };
+                let cause = match unrecorded {
+                    Unrecorded::Poisoned => InternalCause::Poisoned,
+                    Unrecorded::Misrouted => InternalCause::Misrouted,
+                };
+                limiter.warn_toward_guest(dst, Who::of(&table, dst), INTERNAL_RULE, Some(cause));
+                continue;
+            }
         };
-        let delivered = l4.filter(|_| observed).and_then(|pkt| {
-            let record = table.by_source(pkt.dst.ip().octets())?;
-            Some((pkt, record))
-        });
+        let heard = l4.filter(|_| observed);
+        let record = heard
+            .as_ref()
+            .and_then(|pkt| table.by_source(pkt.dst.ip().octets()));
         // A line names the box only while the row the registry holds at the
         // destination is the one whose tables the kernel recorded the frame
-        // in.
+        // in; a drop is said whether or not a row is held there.
         if let Some(said) = &recorded {
-            let at = delivered.as_ref().map(|(pkt, record)| {
-                let same = said
-                    .generation
-                    .is_none_or(|generation| generation == record.generation());
-                (pkt, same.then_some(record.as_ref()))
+            let at = heard.as_ref().map(|pkt| {
+                let named = record.as_deref().filter(|record| {
+                    said.generation
+                        .is_none_or(|generation| generation == record.generation())
+                });
+                (pkt, named)
             });
             if !deliver_toward_guest(said, at, &limiter) {
                 continue;
@@ -4920,7 +4916,7 @@ async fn relay_switch_frames_to_guest(
         // forwarded-flow table: the connection it belongs to rides one of
         // the box's forwards, and the box's end resets it
         // ([`revoke_box_forwards`]).
-        if let Some((pkt, record)) = &delivered
+        if let (Some(pkt), Some(record)) = (&heard, &record)
             && forwards.inside_published(record.switch_addr().octets(), pkt.dst.port())
             && let Some(segment) = kernel_facts::tcp_segment(&facts)
         {
@@ -4965,12 +4961,6 @@ async fn relay_switch_frames_to_guest(
     clippy::indexing_slicing,
     reason = "every `frame[..n]` is bounded by the `n > frame.len()` rejection above"
 )]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the two socket halves, the table, the baseline, the limiter, the publish \
-              ledger and the attribution are each a distinct input to every frame the loop \
-              decides; grouping them would name the bundle without naming the members"
-)]
 async fn relay_frames_to_switch(
     guest: &mut Prefixed<OwnedReadHalf>,
     switch: &mpsc::Sender<Vec<u8>>,
@@ -4978,7 +4968,6 @@ async fn relay_frames_to_switch(
     baseline: &NodePlaneBaseline,
     limiter: &DropLimiter,
     forwards: &PublishedForwards,
-    attributed: &mut Vec<[u8; 4]>,
     carried: &mut crate::box_registry::RelayCarry,
 ) -> io::Result<()> {
     let mut len_buf = [0u8; 2];
@@ -5191,9 +5180,6 @@ async fn relay_frames_to_switch(
             // Only the row the frame was decided for is marked.
             if let Some(row) = &decided.decided_for.row {
                 table.carry(src, row.generation(), carried);
-            }
-            if !attributed.contains(&src) {
-                attributed.push(src);
             }
         }
         // The box's DNS datagram, from the kernel's reading: only for a UDP
@@ -5938,7 +5924,30 @@ fn alias_exposures(
 /// a refusal, a box name or the alias by name admits as a row's frame; a
 /// DNS admission as its kind's lift does (a row's, the node's baseline, a
 /// `host_ip` box); a stateless arm under the rule the kernel reports for it.
+/// Whether the frame passes is the kernel's to say (`finish::admits`): where
+/// [`outcome_line`] differs from it the frame is dropped and said as a
+/// misrouted one is.
 fn outcome_verdict(
+    outcome: netcore::finish::Outcome,
+    src: [u8; 4],
+    frame: &GuestFrame,
+    members: usize,
+    table: &BoxTable,
+) -> Result<GateAdmit, GateDrop> {
+    let verdict = outcome_line(outcome, src, frame, members, table);
+    if verdict.is_ok() == netcore::finish::admits(outcome) {
+        verdict
+    } else {
+        Err(GateDrop::Internal {
+            src: Some(src),
+            dst: frame.dst,
+            cause: InternalCause::Misrouted,
+        })
+    }
+}
+
+/// An outcome's admit by its kind, or its drop with what the line names.
+fn outcome_line(
     outcome: netcore::finish::Outcome,
     src: [u8; 4],
     frame: &GuestFrame,
@@ -6269,12 +6278,12 @@ fn say_answer(
             n = datagram.len(),
             "ignoring an oversized DNS reply at the host-side admission table"
         );
-    } else if let Err(error) = hickory_proto::op::Message::from_vec(datagram) {
+    } else if let Some(why) = said.unread {
         tracing::debug!(
             switch_addr = %Ipv4Addr::from(dst),
             namespace = namespace.as_deref().map(tracing::field::display),
-            %error,
-            "passing an unparseable DNS reply through unpinned on the host"
+            ?why,
+            "passing a DNS reply the kernel's reader does not read through unpinned on the host"
         );
     }
     for taken in &said.taken {
@@ -6385,9 +6394,9 @@ fn say_answer(
 
 /// Whether the relay delivers a frame toward a guest the kernel's tables
 /// made `said` of, saying what they made of it. `at` is the frame's
-/// addressing, when the registry holds a row at its destination, and the box
-/// it is for when that row is the one whose tables the frame was recorded in:
-/// the lines name them, and name no box otherwise. Dropped: the box egress
+/// addressing, and the box it is for when the registry holds a row at its
+/// destination and that row is the one whose tables the frame was recorded
+/// in: the lines name them, and name no box otherwise. Dropped: the box egress
 /// proxy's opening packet toward a published port (NET-134), a new flow at
 /// the box's reply-table cap, and a frame the tables chosen for it do not
 /// take, which the kernel's choice of tables by the frame's destination
@@ -16902,6 +16911,142 @@ mod tests {
         super::guest_frame(bytes, table, baseline, table.kernel_now())
     }
 
+    /// Every outcome the kernel can return gets an admit exactly when the
+    /// kernel says it passes, so the guard in `outcome_verdict` drops none
+    /// of them.
+    #[test]
+    fn every_outcome_is_admitted_exactly_when_the_kernel_says_it_passes() {
+        use netcore::cohort::{CohortArm, CohortJudged};
+        use netcore::finish::Outcome;
+        use netcore::frame::Reason;
+        use netcore::gate::Stray;
+        use netcore::judge::Judged;
+        use netcore::node::{NodeArm, NodeJudged};
+        use netcore::pins::Egress;
+        use netcore::row::RowArm;
+        let lifts = [
+            Egress::ByFlow,
+            Egress::Retained,
+            Egress::Window,
+            Egress::Refused,
+        ];
+        let mut outcomes = vec![
+            Outcome::ShortHeader,
+            Outcome::Refused(Stray::ControlSurface),
+            Outcome::Refused(Stray::Unregistered),
+            Outcome::Refused(Stray::Unknown),
+            Outcome::RowDns(0),
+            Outcome::CohortDns,
+            Outcome::Misrouted,
+        ];
+        outcomes.extend(
+            [
+                Reason::Short,
+                Reason::Ipv6,
+                Reason::Vlan,
+                Reason::OtherEtherType,
+                Reason::ArpShape,
+                Reason::BadVersion,
+                Reason::BadHeaderLength,
+                Reason::BadTotalLength,
+            ]
+            .map(Outcome::NotAFrame),
+        );
+        let row = [
+            Judged::ReplyFlow,
+            Judged::Refusal,
+            Judged::AliasByName,
+            Judged::BoxName,
+            Judged::BoxNameRefused,
+        ];
+        let row_arms = [
+            RowArm::Arp,
+            RowArm::Resolver,
+            RowArm::Rules,
+            RowArm::LaneAdmit,
+            RowArm::ControlSurface,
+            RowArm::InfraFixed,
+            RowArm::InfraPlane,
+            RowArm::InfraPrivate,
+            RowArm::AliasClosed,
+            RowArm::LaneRefuse,
+            RowArm::UndeclaredProtocol,
+            RowArm::DeniedSubnet,
+            RowArm::UndeclaredSubnet,
+        ];
+        outcomes.extend(
+            row.into_iter()
+                .chain(row_arms.map(Judged::Row))
+                .chain(lifts.map(Judged::Pinned))
+                .map(|judged| Outcome::Row(0, judged)),
+        );
+        let node_arms = [
+            NodeArm::Arp,
+            NodeArm::AliasOpen,
+            NodeArm::Sibling,
+            NodeArm::Resolver,
+            NodeArm::Baseline,
+            NodeArm::ControlSurface,
+            NodeArm::ProxyRefuse,
+            NodeArm::InfraFixed,
+            NodeArm::InfraPlane,
+            NodeArm::InfraPrivate,
+            NodeArm::AliasClosed,
+            NodeArm::Unpinned,
+        ];
+        outcomes.extend(
+            [NodeJudged::ReplyFlow, NodeJudged::Refusal]
+                .into_iter()
+                .chain(node_arms.map(NodeJudged::Node))
+                .chain(lifts.map(NodeJudged::Pinned))
+                .map(Outcome::Node),
+        );
+        let cohort_arms = [
+            CohortArm::Arp,
+            CohortArm::Member,
+            CohortArm::LaneAdmit,
+            CohortArm::ControlSurface,
+            CohortArm::NoMember,
+            CohortArm::LaneRefuse,
+            CohortArm::AliasClosed,
+            CohortArm::Infrastructure,
+            CohortArm::Unbounded,
+            CohortArm::NeedsPin,
+        ];
+        outcomes.extend(
+            [CohortJudged::ReplyFlow, CohortJudged::Refusal]
+                .into_iter()
+                .chain(cohort_arms.map(CohortJudged::Cohort))
+                .chain(lifts.map(CohortJudged::Pinned))
+                .map(Outcome::Cohort),
+        );
+        let (_registry, table, baseline) = one_row(None);
+        let frame = guest(
+            &table,
+            &baseline,
+            &whole_frame(
+                LEASE,
+                [203, 0, 113, 7],
+                17,
+                &[0x9c, 0x40, 0, 53, 0, 8, 0, 0],
+                0,
+            ),
+        );
+        for outcome in outcomes {
+            let line = super::outcome_line(outcome, LEASE, &frame, 1, &table);
+            assert_eq!(
+                line.is_ok(),
+                netcore::finish::admits(outcome),
+                "{outcome:?} is given {line:?}"
+            );
+            assert_eq!(
+                super::outcome_verdict(outcome, LEASE, &frame, 1, &table),
+                line,
+                "{outcome:?}"
+            );
+        }
+    }
+
     /// TCP or UDP from a guest on a first fragment without
     /// a whole transport header is dropped before any decision, under the
     /// truncated-transport rule.
@@ -23829,6 +23974,43 @@ mod tests {
             "the drop is said as an error: {}",
             log.contents()
         );
+    }
+
+    /// A frame refused at the reply table's cap, and the proxy's opening
+    /// packet, are said when the registry holds no row at the destination
+    /// by then: the line names the address and no box.
+    #[test]
+    fn a_refused_delivery_is_said_when_no_row_is_held_at_its_destination() {
+        use netcore::flow::Inbound;
+        use netcore::ingress::Seen;
+        let (log, _guard) = capture_log();
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register(web_registration());
+        let table = registry.table();
+        let dial = forwarded(40000, true, boxes::core::egress::TCP_SYN);
+        let mut said = table
+            .kernel_for_tests()
+            .record_toward_guest_said(&dial, true, table.kernel_now())
+            .expect("no lock is poisoned")
+            .expect("the box's tables take the frame");
+        let pkt = parse_l4(&dial).expect("the dial is a whole segment");
+        for (seen, line) in [
+            (
+                Seen::Flow(Inbound::TableFull),
+                "refused an inbound flow at the box's reply-flow cap",
+            ),
+            (
+                Seen::ProxyOpening,
+                "dropped an opening TCP packet from the box egress proxy's address",
+            ),
+        ] {
+            said.seen = seen;
+            assert!(
+                !super::deliver_toward_guest(&said, Some((&pkt, None)), &DropLimiter::new()),
+                "the frame is dropped"
+            );
+            assert!(log.contents().contains(line), "{}", log.contents());
+        }
     }
 
     /// Through the relay, with a note table of one: another client's connect
