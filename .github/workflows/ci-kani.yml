@@ -126,7 +126,7 @@ jobs:
             - name: Run proofs
               run: ./scripts/kani.sh
 
-    # The network kernel's default set: 112 harnesses, four at a time
+    # The network kernel's default set: 104 harnesses, four at a time
     # (scripts/kani.sh). Beside the job above, not after it.
     kani-netcore:
         needs: [changes]

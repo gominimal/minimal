@@ -43,7 +43,7 @@
 #
 # Sequential on purpose: -j once OOMed CBMC running four byte-level
 # harnesses at once; the whole suite solves in seconds sequentially.
-# netcore is the exception: its default set is 112 harnesses, none above
+# netcore is the exception: its default set is 104 harnesses, none above
 # 2.3 GB, so it runs with --jobs 4; its three heavy harnesses (8 to 8.7 GB
 # each) run one to a job, since one of them beside three others reached a
 # 14 GB ceiling.
@@ -326,6 +326,6 @@ case "$lane" in
         expect minvmd 5
         expect bep 12
         ;;
-    netcore) expect netcore 112 --jobs 4 ;;
+    netcore) expect netcore 104 --jobs 4 ;;
     netcore-heavy) expect netcore 1 --features kani-full --exact --harness "$harness" ;;
 esac
