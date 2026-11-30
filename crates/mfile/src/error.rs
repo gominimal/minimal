@@ -43,6 +43,9 @@ pub enum Error {
         key: String,
         layer: String,
         problem: SpecKeyProblem,
+        /// Whether `layer` is a table of the project's `minimal.toml`:
+        /// `false` for a selected loadout or a built-in box type.
+        in_project_file: bool,
     },
     /// The file carries a legacy table, and this release is past the one
     /// release that read it (BOX-050). Carries the file, when it is known,
@@ -251,6 +254,9 @@ impl Error {
             Error::RetiredVarKey { file, .. } | Error::InvalidVarName { file, .. } => {
                 file == crate::MFILE_NAME
             }
+            Error::InvalidSpecKey {
+                in_project_file, ..
+            } => *in_project_file,
             _ => true,
         }
     }
@@ -356,6 +362,7 @@ impl fmt::Display for Error {
                 key,
                 layer,
                 problem,
+                ..
             } => match problem {
                 SpecKeyProblem::Unknown => write!(
                     f,

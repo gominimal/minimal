@@ -17908,6 +17908,31 @@ lifecycle_hooks = [{ on_activate = { type = "inline", value = "echo project" } }
     assert!(unhooked.spec_hooks().unwrap().is_empty());
 }
 
+// #3852: a spec-key refusal whose layer is a selected loadout names the
+// loadout, without the project-file lead. `loadout_layer` passes only the
+// typed keys of a loadout to the expansion today, so this guards the error
+// rather than a path a loadout reaches now.
+#[test]
+fn loadout_spec_key_refusal_is_not_in_the_project_file() {
+    let refusal = |in_project_file| mfile::Error::InvalidSpecKey {
+        key: "packagess".to_owned(),
+        layer: "the loadout `typo`".to_owned(),
+        problem: mfile::SpecKeyProblem::Unknown,
+        in_project_file,
+    };
+    assert!(!refusal(false).is_in_project_file());
+    assert!(refusal(true).is_in_project_file());
+    let printed = crate::ProjectFileInvalid {
+        error: refusal(false),
+    }
+    .to_string();
+    assert_eq!(
+        printed,
+        "Cannot start the box: the loadout `typo` sets `packagess`, which is not a box \
+         setting. Remove the key or correct its name."
+    );
+}
+
 // BOX-183: a selected loadout that sets a project variable to another
 // value refuses the start with exit 3 when the client expands the entry.
 // The start expands it before it sends the create request, so no record

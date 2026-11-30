@@ -1155,6 +1155,7 @@ fn check_entry_timeout(layer: &str, extra: &HashMap<String, toml::Value>) -> Res
         Err(found) => Err(Error::InvalidSpecKey {
             key: "timeout".to_owned(),
             layer: layer.to_owned(),
+            in_project_file: true,
             problem: SpecKeyProblem::WrongShape {
                 expected: duration::TIMEOUT_TAKES,
                 found,

@@ -705,6 +705,7 @@ fn refuse_store_authorities(
                     key: format!("secrets.{name}.{key}"),
                     layer: layer_words(entry, Some(origin)),
                     problem: SpecKeyProblem::Unknown,
+                    in_project_file: in_project_file(Some(origin)),
                 });
             }
         }
@@ -987,6 +988,7 @@ fn loadout_mode(
         None => Err(Error::InvalidSpecKey {
             key: key.to_owned(),
             layer,
+            in_project_file: in_project_file(Some(origin)),
             problem: SpecKeyProblem::UnknownValue {
                 found: found.to_owned(),
                 accepted: LoadoutMode::ACCEPTED,
@@ -1104,6 +1106,7 @@ fn check_project_declarers(
                 key: DECLARED_BY.to_owned(),
                 layer: layer_words(entry, Some(origin)),
                 problem: SpecKeyProblem::DeclarerSet { hook },
+                in_project_file: in_project_file(Some(origin)),
             });
         }
     }
@@ -1756,6 +1759,7 @@ fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
                             key: bad.key,
                             layer: layer_words(entry, origin.and_then(ValueOrigin::first)),
                             problem: bad.problem,
+                            in_project_file: in_project_file(origin.and_then(ValueOrigin::first)),
                         });
                     }
                 },
@@ -1770,6 +1774,7 @@ fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
             key: key.clone(),
             layer: layer_words(entry, origin),
             problem,
+            in_project_file: in_project_file(origin),
         });
     }
     Ok(())
@@ -1811,6 +1816,7 @@ fn check_upstream(
             key,
             layer: layer_words(entry, origin),
             problem,
+            in_project_file: in_project_file(origin),
         });
     }
     Ok(())
@@ -1831,6 +1837,23 @@ fn bad_value_origin<'a>(
 }
 
 /// A layer as the error message names it.
+/// Whether the layer that [`layer_words`] names for `origin` is a table of
+/// the project's `minimal.toml`. A selected loadout and a built-in box type
+/// are not, so a refusal of their keys does not say that the project's
+/// file does not load ([`Error::is_in_project_file`]).
+fn in_project_file(origin: Option<&Origin>) -> bool {
+    let Some(origin) = origin else {
+        return true;
+    };
+    match origin.layer {
+        Layer::Loadouts => false,
+        Layer::TypeDefaults => {
+            !BUILTIN_BOX_TYPES.contains(&origin.box_type.as_deref().unwrap_or_default())
+        }
+        _ => true,
+    }
+}
+
 fn layer_words(entry: &BoxEntry, origin: Option<&Origin>) -> String {
     let Some(origin) = origin else {
         return format!(

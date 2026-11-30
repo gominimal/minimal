@@ -2339,6 +2339,7 @@ fn file_port_mappings(ingress: &toml::Value) -> anyhow::Result<Vec<boxes::PortMa
         error: mfile::Error::InvalidSpecKey {
             key: "network.ingress".to_owned(),
             layer: mfile::MFILE_NAME.to_owned(),
+            in_project_file: true,
             problem: mfile::SpecKeyProblem::WrongShape {
                 expected: "a list of port mappings, such as `{ port = 8080 }` or \
                            `{ external_port = 8080, internal_port = 80, proto = \"tcp\" }`",
@@ -2885,6 +2886,7 @@ fn network_key_invalid(
         error: mfile::Error::InvalidSpecKey {
             key,
             layer: mfile::MFILE_NAME.to_owned(),
+            in_project_file: true,
             problem: mfile::SpecKeyProblem::WrongShape { expected, found },
         },
     }
