@@ -66,8 +66,9 @@ does not give packages or variables to a task.
 
 - For sessions: `profile.env_vars` → `defaults.session.env_vars`, and
   `profile.packages` → `defaults.session.packages`.
-- For tasks: `profile.env_vars` → `defaults.task.env_vars`, and
-  `profile.packages` → `defaults.task.packages`. One task can also set
-  its own `env_vars` and `packages` under `[tasks.<name>]`.
+- For tasks: `profile.packages` → `defaults.task.packages`, and
+  `profile.env_vars` → `env_vars` under each `[tasks.<name>]`. A task box
+  does not get `env_vars` from `[defaults]` or `[defaults.task]`
+  ([#3266](https://github.com/gominimal/minimal/issues/3266)).
 
 See [the session configuration reference](../reference/minimal-dot-toml.md#session) for how to define a session.
