@@ -17908,6 +17908,31 @@ lifecycle_hooks = [{ on_activate = { type = "inline", value = "echo project" } }
     assert!(unhooked.spec_hooks().unwrap().is_empty());
 }
 
+// #3852: a spec-key refusal whose layer is a selected loadout names the
+// loadout, without the project-file lead. `loadout_layer` passes only the
+// typed keys of a loadout to the expansion today, so this guards the error
+// rather than a path a loadout reaches now.
+#[test]
+fn loadout_spec_key_refusal_is_not_in_the_project_file() {
+    let refusal = |in_project_file| mfile::Error::InvalidSpecKey {
+        key: "packagess".to_owned(),
+        layer: "the loadout `typo`".to_owned(),
+        problem: mfile::SpecKeyProblem::Unknown,
+        in_project_file,
+    };
+    assert!(!refusal(false).is_in_project_file());
+    assert!(refusal(true).is_in_project_file());
+    let printed = crate::ProjectFileInvalid {
+        error: refusal(false),
+    }
+    .to_string();
+    assert_eq!(
+        printed,
+        "Cannot start the box: the loadout `typo` sets `packagess`, which is not a box \
+         setting. Remove the key or correct its name."
+    );
+}
+
 // BOX-064, BOX-068 (#3257): the spec a session create stores is the whole
 // expansion, the selected loadouts included. Its packages and `env_vars`
 // are the ones `min box spec <entry>` shows for the same loadouts, and a
@@ -18001,6 +18026,17 @@ fn conflicting_loadout_var_refused_before_create() {
          them, or add `EDITOR` to the `ignore` list under `[vars]` in \
          user_policy.toml to drop every value of `EDITOR`."
     );
+    // #3852: the start's refusal leads with what it refused, not with the
+    // project's minimal.toml, which loads.
+    let printed = error
+        .downcast_ref::<crate::ProjectFileInvalid>()
+        .expect("a project file refusal")
+        .to_string();
+    assert!(
+        printed.starts_with("Cannot start the box: The variable `EDITOR`"),
+        "{printed}"
+    );
+    assert!(!printed.contains("does not load"), "{printed}");
 
     // The same value, or an ignored name, is no conflict.
     selected.ignore = Some(boxes::core::policy::VarNameGlobs::try_new(["EDITOR"]).expect("a glob"));

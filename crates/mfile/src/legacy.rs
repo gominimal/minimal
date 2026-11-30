@@ -236,6 +236,7 @@ pub fn canonicalize(doc: &mut toml::Table, release: &str) -> Result<Vec<LegacyTa
             key: (*key).to_owned(),
             table: Some("`[session]`".to_owned()),
             file: crate::MFILE_NAME.to_owned(),
+            in_project_file: true,
         });
     }
 

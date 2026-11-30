@@ -244,9 +244,9 @@ impl std::fmt::Display for ProjectFileInvalid {
         // The cause is in this text and `source()` returns none, so `{}`
         // and the printer's `{:#}` each show it once. The mfile error's own
         // cause (the io error of `Error::IO`) is in its Display already.
-        // A loadout file is not the project's file, so its refusal does not
-        // say that the project's file does not load.
-        if let mfile::Error::LoadoutSetsLoadoutMode { .. } = self.error {
+        // A refusal that a loadout causes names the loadout, so it does
+        // not say that the project's file does not load.
+        if !self.error.is_in_project_file() {
             return write!(f, "Cannot start the box: {}", self.error);
         }
         write!(
@@ -2339,6 +2339,7 @@ fn file_port_mappings(ingress: &toml::Value) -> anyhow::Result<Vec<boxes::PortMa
         error: mfile::Error::InvalidSpecKey {
             key: "network.ingress".to_owned(),
             layer: mfile::MFILE_NAME.to_owned(),
+            in_project_file: true,
             problem: mfile::SpecKeyProblem::WrongShape {
                 expected: "a list of port mappings, such as `{ port = 8080 }` or \
                            `{ external_port = 8080, internal_port = 80, proto = \"tcp\" }`",
@@ -2885,6 +2886,7 @@ fn network_key_invalid(
         error: mfile::Error::InvalidSpecKey {
             key,
             layer: mfile::MFILE_NAME.to_owned(),
+            in_project_file: true,
             problem: mfile::SpecKeyProblem::WrongShape { expected, found },
         },
     }
