@@ -4,9 +4,9 @@ title: "spec-hash epoch 1: an injective, machine-checked BuildSpec encoding"
 status: draft
 owner: bryan-minimal
 epic: gominimal/inbox#583
-arch: https://github.com/gominimal/arch/blob/15b603e6afb8dd2ebf6fc15f2ec1cac1fb57a0ec/architecture.md#d31--the-build-spec-hash-keyspace-contract-and-epochs
-arch_sha: "15b603e6afb8dd2ebf6fc15f2ec1cac1fb57a0ec"
-updated: 2026-11-24
+arch: https://github.com/gominimal/arch/blob/90e3c006ebf048c27e4894216f7a889bd63cde21/architecture.md#d31--the-build-spec-hash-keyspace-contract-and-epochs
+arch_sha: "90e3c006ebf048c27e4894216f7a889bd63cde21"
+updated: 2026-11-30
 ---
 
 # EPOCH — spec-hash epoch 1: an injective, machine-checked BuildSpec encoding
@@ -35,20 +35,20 @@ and cites D3.1 by its stable identifier.
 
 This document uses these terms. A spec's **canonical form** is the spec
 field list of the epoch-1 encoding below. The list holds the fields the
-epoch-0 encoder covers and no others. In that form the dependency edges form
-a set and every number takes its normal form (EPOCH-002, EPOCH-006). A
-spec's `tests` are outside its canonical form (EPOCH-010). An **edge** of a
-spec is identified by the epoch-1 key of the dependency it names and by the
-dependency's kind. An edge that names a subset also has the set of output
-names it selects. Inside a cycle no member has a key before the others, so
-there an edge names its target by the target's member digest instead
-(EPOCH-026). A spec's edges enter its encoding as a set ordered by
-those bytes, so neither the order a recipe lists them in nor a repeated
-listing is part of the canonical form. A **container's canonical form** is
-the container field list below. Its members enter it as the set of their
-keys. A **subset's canonical form** is the subset field list below: its
-components as a set ordered by their bytes, each with its output names as
-a set. Specs, subsets or containers with
+epoch-0 encoder covers, less the `url` of a source that has a `sha256`,
+and no others. In that form the dependency edges form a set and every number
+takes its normal form (EPOCH-002, EPOCH-006). A spec's `tests` are outside
+its canonical form (EPOCH-010). An **edge** of a spec is identified by the
+epoch-1 key of the dependency it names and by the dependency's kind. An edge
+that names a subset also has the set of output names it selects. Inside a
+cycle no member has a key before the others, so there an edge names its
+target by the target's member digest instead (EPOCH-026). A spec's edges
+enter its encoding as a set ordered by those bytes, so neither the order a
+recipe lists them in nor a repeated listing is part of the canonical form. A
+**container's canonical form** is the container field list below. Its
+members enter it as the set of their keys. A **subset's canonical form** is
+the subset field list below: its components as a set ordered by their bytes,
+each with its output names as a set. Specs, subsets or containers with
 different canonical forms are **canonically distinct**. A **bounded spec**
 has at most 3 elements in any list, set or map, its edges included. It has
 at most 8 bytes in any string, and each edge key is an arbitrary 32-byte
@@ -61,7 +61,7 @@ keys, and an edge inside a cycle as its target's member digest.
 So a harness ranges over the key bytes, never runs the hash symbolically,
 and has no dependency depth to bound. Harnesses that are exhaustive over
 bounded specs, subsets, containers or cycle records state nothing beyond
-that domain.
+that domain. The same holds for harnesses over bounded members.
 
 A **cycle** is a set of specs in which each spec depends on each other one,
 directly or through other specs, by build-input and runtime-dependency
@@ -81,11 +81,20 @@ by its bytes, and cycle records with different canonical forms are
 canonically distinct. A **bounded cycle record** has up to 3 entries, each
 an arbitrary 32-byte member digest with up to 3 inside edges, and each edge
 has up to 3 output names of at most 8 bytes and an arbitrary 32-byte
-target digest. A member that has build steps has two builds. Its **first
+target digest. A **bounded member** is a bounded spec whose edges are
+the edges that leave its cycle: the preimage of a member digest over the
+bounded domain. A member that has build steps has two builds. Its **first
 build** is used only to make the builds of its cycle, and its **final
-build** is the built package its key finds (gominimal/arch#183, build §7).
+build** is the built package its key finds ([build §7][arch-b7]).
 A spec's **`replace_on_cycle` spec** is the spec its replace-on-cycle
-edge names, inline or by reference.
+edge names, inline or by reference. A replace-on-cycle edge enters an
+encoding as every edge does: by its target's key, or by its target's
+member digest where the target is a member of the same cycle. Its target
+is never such a member. An inline `replace_on_cycle` spec names only
+other `replace_on_cycle` specs (EPOCH-035), and a reference in that
+position must meet the same constraint: the closure of its target does
+not reach the cycle. So a replace-on-cycle edge always enters by its
+target's key, which exists before the cycle is keyed.
 The **epoch-1 context** is the Blake3 `derive_key` context string
 `minimal.dev spec-hash epoch 1`.
 
@@ -98,11 +107,14 @@ encoding**.
   - `prebuilt`, a flag.
   - `cmds`, a list of commands, each a list of argument strings.
   - `build_args`, a map from name to value.
-  - The build inputs that are not edges, in the order the spec lists them.
-    A web source is its `url` and `sha256`. A local source is its
-    `filename` and `file_hash`. Each source also has its `extract` flag and
-    an optional `strip_prefix`. A local input is its `filename` and
-    `file_hash`.
+  - The build inputs that are not edges. A web source is its `sha256`,
+    and its `url` only when it has no `sha256`; today every web source
+    has one. A local source is its `filename` and `file_hash`. Each
+    source also has its `extract` flag and an optional `strip_prefix`. A
+    local input is its `filename` and `file_hash`. The sources enter as
+    one list, in the order the spec lists them, and the local inputs as a
+    second list, in theirs. So the order does not depend on whether a
+    spec's form lists the two kinds together or apart.
   - `outputs`, a map from output name to output. An output is its kind
     (library, data or binary), its glob, and the flag of that kind
     (`allow_data`, `allow_executable` or `allow_missing_interpreter`).
@@ -116,7 +128,8 @@ encoding**.
 - **Outside a spec's canonical form:** `tests` (EPOCH-010), the attributes
   defined on the spec (`attrs`) and its origin (`from`). The diagnostic
   fields are also outside: `url_pos`, `sha256_pos`, `full_path` and the
-  positions of strings. Epoch 0 leaves all of these out too.
+  positions of strings. Epoch 0 leaves all of these out too. The `url` of
+  a web source that has a `sha256` is outside as well; epoch 0 hashes it.
 - **Subset fields.** A subset is a set of components. Each component
   holds the epoch-1 key of a spec and the set of output names the subset
   takes from that spec.
@@ -138,22 +151,23 @@ encoding**.
   later epoch's change (Non-goals). The encoder orders a container's maps
   by key and sorts its sets, as epoch 0 does.
 - **Layout.** The encoding is a byte-tagged TLV. Each field is a one-byte
-  tag and then its payload; the first tag names the kind encoded, a spec, a
-  subset or a container (EPOCH-022). Every string has a `u32` little-endian length
-  prefix. Every list, set or map has a `u32` little-endian count prefix.
-  A length or count the prefix cannot hold is refused, never truncated
-  (EPOCH-001's sub-bullet), so the prefix is the whole of a value's
-  framing. Keys take their 32 bytes, and flags take one byte. An optional value
-  takes a present tag or an absent tag. The encoding emits every field the
-  seal assigns, so an absence among them is always a tag (witness class 5).
-  The one exception is a field added after the seal under a reserved tag
-  (EPOCH-021): it is emitted only when set, after every sealed field, in
-  ascending tag order, as a tag and its framed payload. Injectivity holds
-  because the sealed fields have a fixed, fully framed layout that ends at a
-  position the decoder knows, and each reserved tag appears at most once
-  after it, so a closure that sets the field and one that does not differ in
-  the bytes that follow the sealed fields. The encoder sorts a set by the
-  bytes of its elements and drops repeats.
+  tag and then its payload; the first tag names the kind encoded: a spec, a
+  subset, a container (EPOCH-022), a member digest, a cycle record, a member
+  key or a first-build key (EPOCH-030). Every string has a `u32`
+  little-endian length prefix. Every list, set or map has a `u32`
+  little-endian count prefix. A length or count the prefix cannot hold is
+  refused, never truncated (EPOCH-001's sub-bullet), so the prefix is the
+  whole of a value's framing. Keys take their 32 bytes, and flags take one
+  byte. An optional value takes a present tag or an absent tag. The encoding
+  emits every field the seal assigns, so an absence among them is always a
+  tag (witness class 5). The one exception is a field added after the seal
+  under a reserved tag (EPOCH-021): it is emitted only when set, after every
+  sealed field, in ascending tag order, as a tag and its framed payload.
+  Injectivity holds because the sealed fields have a fixed, fully framed
+  layout that ends at a position the decoder knows, and each reserved tag
+  appears at most once after it, so a closure that sets the field and one
+  that does not differ in the bytes that follow the sealed fields. The
+  encoder sorts a set by the bytes of its elements and drops repeats.
 - **What the codec module fixes.** The tag byte values, the field order and
   the byte layout of a number are those of the epoch-1 codec module in
   `crates/graph`. No tag is in the reserve 0xF0 to 0xFF (EPOCH-007). The
@@ -188,8 +202,9 @@ the epoch-0 encoder. Seven are a pair of distinct specs with one key; two
 
 **Success:** two distinct canonical specs share a cache key only through a
 Blake3 collision. A machine checks the injectivity of the encoding under
-the key over bounded specs (EPOCH-001). A dependency reorder no longer
-rotates keys.
+the key over bounded specs (EPOCH-001), and on a cycle over bounded
+members (EPOCH-037) and bounded cycle records (EPOCH-027). A dependency
+reorder no longer rotates keys.
 
 **First slice:** the pure encode/decode codec with its machine-checked
 round-trip and the witness refutations, plus the pinned epoch-1 digests.
@@ -420,16 +435,7 @@ build-infra operator. Release manager.
 
 - **EPOCH-014** WHEN the system computes a container key THE SYSTEM SHALL
   enter each member package by the key that the same graph computes for
-  that member under the container's epoch. On the producing side a
-  container's epoch is the one it is configured to seal at: the same value
-  that selects the spec and subset encoders, epoch 1 once the flip has
-  moved it (EPOCH-015 derives the key under the epoch-1 context). A
-  consumer that computes a container key to look one up takes the epoch
-  that the index of its registry pin declares (EPOCH-012), never the
-  producing side's setting, and enters the member keys under that epoch
-  too. A key carries no epoch in its bytes, so the hasher never reads a
-  member key from an index record; every member key it enters is of the
-  container's epoch by construction.
+  that member under the container's epoch.
   tier:     T1
   verify:   cargo nextest run -p graph epoch1_container_members_by_key
   property: for all containers c, members m of c: the member bytes of
@@ -493,8 +499,10 @@ build-infra operator. Release manager.
   two kinds' encodings are the same byte string and no key of one kind is
   a key of another under the one epoch-1 context. Epoch 0 leads with
   `build spec`, `subset` and `container`; epoch 1 keeps one leading tag per
-  kind, and the three injectivity requirements (EPOCH-001, EPOCH-013,
-  EPOCH-023) then compose across kinds.
+  kind. EPOCH-030 gives the four kinds of a cycle tags of their own, so
+  seven kinds lead with pairwise distinct tags, and the injectivity
+  requirements (EPOCH-001, EPOCH-013, EPOCH-023, EPOCH-027, EPOCH-037)
+  then compose across all seven.
   tier:     T1
   verify:   cargo nextest run -p graph epoch1_kinds_lead_with_distinct_tags
   property: for all specs s, subsets u, containers c: lead(encode(s)),
@@ -521,11 +529,12 @@ build-infra operator. Release manager.
   harness:  kani_epoch1_subset_roundtrip_bounded, exhaustive over bounded
     subsets, unwind 33
 
-- **EPOCH-025** WHEN the system keys a graph THE SYSTEM SHALL first make
-  specs that mean the same one node, so equivalent closures give one
-  preimage and one meaning has one key.
-  tier:     T0
-  verify:   cargo nextest run -p graph epoch1_equal_meaning_is_one_node
+- **EPOCH-025** WHEN the system keys a graph THE SYSTEM SHALL give specs
+  that mean the same one key.
+  tier:     T1
+  verify:   cargo nextest run -p graph epoch1_equal_meaning_gives_one_key
+  property: for all graphs g, specs a and b of g that mean the same: key(a)
+    == key(b), a member of a cycle and a copy of it off the cycle included
 
 - **EPOCH-026** WHEN the system keys a member of a cycle THE SYSTEM SHALL
   key the cycle as one unit. The member digest is derived under the epoch-1
@@ -541,9 +550,9 @@ build-infra operator. Release manager.
     blake3_derive_key(epoch-1 context, encode_digest(m)), key(m) ==
     blake3_derive_key(epoch-1 context, encode_member(blake3_derive_key(
     epoch-1 context, encode(record(C))), digest(m))), and len(key(m)) == 32
-  - IF two members of one cycle have the same member digest after the
-    merge (EPOCH-025) THEN THE SYSTEM SHALL refuse the graph with an error
-    that names both members and where each is declared.
+  - IF two members of one cycle that do not mean the same (EPOCH-025) have
+    the same member digest THEN THE SYSTEM SHALL refuse the graph with an
+    error that names both members and where each is declared.
     tier:   T0
     verify: cargo nextest run -p graph epoch1_cycle_tie_is_refused
 
@@ -595,35 +604,50 @@ build-infra operator. Release manager.
   closure of the build box and for a member that depends on itself.
   tier:     T0
   verify:   cargo nextest run -p graph epoch1_first_build_takes_replace_on_cycle_specs
-  - WHERE a member has no build steps THE SYSTEM SHALL build it once and
-    use that build as both its first build and its final build.
+  - WHERE a member has no build steps THE SYSTEM SHALL build it once, store
+    and index that build under the member's key, and give it wherever a
+    first build or a final build of the cycle takes that member's first
+    build. That one build is both the member's first build and its final
+    build.
     tier:   T0
     verify: cargo nextest run -p graph epoch1_member_without_build_steps_builds_once
+  - WHEN the system makes the build box of a first build THE SYSTEM SHALL
+    bring each `replace_on_cycle` spec in it with the closure of that
+    spec's own `runtime_deps` lists, and not with the lists of the package
+    that owns it.
+    tier:   T0
+    verify: cargo nextest run -p graph epoch1_replace_on_cycle_spec_brings_its_own_deps
 
 - **EPOCH-032** WHEN the system makes the final build of a member THE
   SYSTEM SHALL give it the first build of each dependency on a member of
   the same cycle, itself included, and never a final build of a member of
-  that cycle.
+  that cycle except the one build of a member with no build steps, which is
+  also that member's first build (EPOCH-031).
   tier:     T0
   verify:   cargo nextest run -p graph epoch1_final_build_takes_first_builds
 
 - **EPOCH-033** WHEN the system stores or finds the first build of a member
-  THE SYSTEM SHALL use the member's first-build key, derived under the
-  epoch-1 context from the member's key alone, 32 bytes wide, and distinct
-  from the member's key.
+  that has build steps THE SYSTEM SHALL use the member's first-build key,
+  derived under the epoch-1 context from the member's key alone, 32 bytes
+  wide, and distinct from the member's key. The one build of a member with
+  no build steps is stored and found under the member's key (EPOCH-031).
   tier:     T1
   verify:   cargo nextest run -p graph epoch1_first_build_key_derivation
-  property: for all members m: first_key(m) == blake3_derive_key(epoch-1
-    context, encode_first(key(m))), len(first_key(m)) == 32, and
-    encode_first(key(m)) leads with the first-build tag (EPOCH-030), so
-    first_key(m) != key(m) except through a Blake3 collision
+  property: for all members m with build steps: first_key(m) ==
+    blake3_derive_key(epoch-1 context, encode_first(key(m))),
+    len(first_key(m)) == 32, and encode_first(key(m)) leads with the
+    first-build tag (EPOCH-030), so first_key(m) != key(m) except through a
+    Blake3 collision
 
 - **EPOCH-034** THE SYSTEM SHALL put a first build in no box but the build
-  box of a member of its own cycle.
+  box of a member of its own cycle, except the one build of a member with
+  no build steps, which is also that member's final build (EPOCH-031).
   tier:     T0
   verify:   cargo nextest run -p graph epoch1_first_build_held_only_by_its_cycle
   - THE SYSTEM SHALL seal no Registry Cache Index record for a first
     build, so no catalog lists it and no lookup by a spec key finds it.
+    The one build of a member with no build steps is the exception: it is
+    indexed under the member's key (EPOCH-031).
     tier:   T0
     verify: cargo nextest run -p rcache a_first_build_is_never_indexed
 
@@ -646,6 +670,40 @@ build-infra operator. Release manager.
   lacks it and the package that names it.
   tier:     T0
   verify:   cargo nextest run -p graph epoch1_missing_replace_on_cycle_output_is_refused
+
+- **EPOCH-037** THE SYSTEM SHALL encode the member-digest preimages of
+  members whose canonical fields or edges that leave the cycle differ to
+  distinct byte strings.
+  tier:     T2
+  verify:   cargo nextest run -p graph epoch1_member_digest_injectivity_bounded
+  property: for all canonical members a, b: (fields(a), leaving(a)) !=
+    (fields(b), leaving(b)) implies encode_digest(a) != encode_digest(b)
+  harness:  kani_epoch1_member_digest_injectivity_bounded, exhaustive over
+    bounded members (3 elements per list, set or map, 8 bytes per string,
+    each edge key an arbitrary 32-byte value), unwind 33 (the 32-byte
+    edge-key loop, as EPOCH-001's)
+  - THE SYSTEM SHALL encode distinct pairs of a cycle key and a member
+    digest to distinct member-key encodings, and distinct member keys to
+    distinct first-build encodings. Each is its leading tag (EPOCH-030)
+    and then 32-byte values in a fixed order, with nothing else.
+    tier:     T1
+    verify:   cargo nextest run -p graph epoch1_member_and_first_build_encodings_injective
+    property: for all 32-byte values c, c', d, d': (c, d) != (c', d')
+      implies encode_member(c, d) != encode_member(c', d'), and d != d'
+      implies encode_first(d) != encode_first(d')
+
+- **EPOCH-038** IF a loop of dependencies, a closed path of build-input and
+  runtime-dependency edges, has a package with build steps and no package
+  with a `replace_on_cycle` spec THEN THE SYSTEM SHALL refuse the graph at
+  load with an error that names the packages of the loop, since no order
+  of first builds exists for it.
+  tier:     T0
+  verify:   cargo nextest run -p graph epoch1_cycle_with_no_order_is_refused
+  - IF a loop of inline `replace_on_cycle` specs has a spec with build
+    steps THEN THE SYSTEM SHALL refuse the graph at load with an error that
+    names the specs of the loop and the package that owns each.
+    tier:   T0
+    verify: cargo nextest run -p graph epoch1_inline_loop_with_build_steps_is_refused
 
 ## Non-goals
 
@@ -675,11 +733,11 @@ build-infra operator. Release manager.
 - The provenance of a first build, its mark in the `resolvedDependencies`
   of a final build, and the release gate's acceptance of a first build by
   its provenance with no Package VSA: gominimal/build-servers, under
-  gominimal/arch#183 (decisions D-29). This spec fixes the key those
+  [decisions D-29][arch-d29]. This spec fixes the key those
   records name a first build by (EPOCH-033).
 - Counting which members of the package graph's cycle build with the
   `replace_on_cycle` specs alone, and changing the packages that do not:
-  gominimal/pkgs, under gominimal/arch#183 (OQ-54). EPOCH-031 is the rule
+  gominimal/pkgs, under [decisions OQ-54][arch-oq]. EPOCH-031 is the rule
   that count measures against.
 
 ## Design reasoning
@@ -704,10 +762,24 @@ mean.
 
 An edge is the dependency's key and kind, and a spec's edges enter as a
 set ordered by those bytes (EPOCH-002). That is what lets a bottom-up fold
-prove the well-definedness half of the biconditional. A dependency's key is
-fixed before any spec that names it is encoded, and two listings of the
-same dependency are one edge. The epoch-0 encoder numbered dependencies in
-discovery order, which is a property of a traversal and not of the spec.
+prove the well-definedness half of the biconditional. Off a cycle, a
+dependency's key is fixed before any spec that names it is encoded, and
+two listings of the same dependency are one edge. On a cycle an edge
+inside it names its target by member digest instead (EPOCH-026). The epoch-0
+encoder numbered dependencies in discovery order, which is a property of a
+traversal and not of the spec.
+
+A source's `url` is outside the canonical form when the source has a
+`sha256` ([build §7][arch-b7]). The digest fixes the bytes, and the URL
+says where to get them. With the URL in the hash, a change of URL, such
+as the move of `gs://` URLs to `https`, rebuilds the package and every
+package above it with no change to an input. The sources and the local
+inputs enter as two lists, each in the order the spec declares. Today a
+spec lists both kinds in `build_deps`, and the architecture's spec form
+lists them apart; a rewrite from one form to the other changes no key
+only if the encoding's order does not depend on the form
+([build §9][arch-b9], row 3). Inside each list the declared order stays, as
+it does for the spec's other lists.
 
 The flip is a one-time cold rebuild. Dual publishing turns one breaking
 change into three, so the design has no dual-hash machinery. The decision
@@ -717,8 +789,8 @@ in the formal-verification path.
 D3.1 has four commitments, and each maps to requirements:
 
 - injective over the closure's meaning: EPOCH-001, EPOCH-002, EPOCH-004,
-  EPOCH-013, EPOCH-023, on a cycle EPOCH-025, EPOCH-027 and EPOCH-029,
-  and, across kinds, EPOCH-022 and EPOCH-030
+  EPOCH-013, EPOCH-023, on a cycle EPOCH-025, EPOCH-027, EPOCH-029 and
+  EPOCH-037, and, across kinds, EPOCH-022 and EPOCH-030
 - epochs by domain-separated context at a fixed 32 bytes, declared by the
   index and followed by consumers: EPOCH-005, EPOCH-009, EPOCH-012,
   EPOCH-014, EPOCH-015, EPOCH-019, EPOCH-026 and EPOCH-033
@@ -792,9 +864,16 @@ cover the container round-trip and the unknown-tag rejection in container
 position. The container encoder chooses its encoder at its own call site.
 The flip must move that site together with the spec and subset sites, or
 containers stay on epoch 0 with the container witness pinned. A container
-is a declaration over packages. Its members enter by key. A container key
-is well-defined only when every member key is of the container's epoch.
-The hasher computes each member key from the graph, under the same encoder
+is a declaration over packages. Its members enter by key. On the
+producing side a container's epoch is the one it is configured to seal
+at: the same value that selects the spec and subset encoders, epoch 1 once
+the flip has moved it (EPOCH-015). A consumer that computes a container
+key to look one up takes the epoch that the index of its registry pin
+declares (EPOCH-012), never the producing side's setting, and enters the
+member keys under that epoch too. A container key is well-defined only
+when every member key is of the container's epoch. A key carries no epoch
+in its bytes, so the hasher never reads a member key from an index record.
+It computes each member key from the graph, under the same encoder
 choice that keys the container (EPOCH-014), so that holds by construction
 and needs no check. A member with no record under the container's epoch
 in an index is a cache miss, and the member rebuilds, as any miss does.
@@ -818,11 +897,11 @@ An edge enters a spec's encoding as its target's key, and on a cycle no
 member has a key before the others. Epoch 0 numbered specs in the order a
 walk found them, which put the root of the walk into the hash. The
 architecture keeps cycles in the hash ("The hash covers the closure of
-specs as today, cycles included", gominimal/arch#183, build §7) and asks
-this spec for "the encoding of a cycle as one unit" with no root in it
-(decisions D-29). EPOCH-026 splits what a member is from how the members
-connect. The member digest holds the member's own fields and the edges
-that leave the cycle, whose keys exist already because the system keys
+specs as today, cycles included", [build §7][arch-b7]) and asks this spec
+for "the encoding of a cycle as one unit" with no root in it
+([decisions D-29][arch-d29]). EPOCH-026 splits what a member is from how the
+members connect. The member digest holds the member's own fields and the
+edges that leave the cycle, whose keys exist already because the system keys
 the graph from the bottom up. The cycle record holds every member's
 digest and its edges inside the cycle, which name their targets by
 digest. A member's key binds the cycle key to its own digest. Nothing in
@@ -831,15 +910,23 @@ another spec gives the same bytes (EPOCH-029). A change to one member
 changes the key of every member and of every spec above the cycle, as
 epoch 0 does. The cycle record is a set of entries, as a container is a
 set of members, so its injectivity and round-trip harnesses take the
-container's form (EPOCH-027, EPOCH-028). Each of the new encodings leads
+container's form (EPOCH-027, EPOCH-028). A member's key rests on three
+encodings: the member digest's, the cycle record's and the member key's.
+A member digest's preimage is a spec's fields with only the edges that
+leave the cycle, so EPOCH-037 holds its injectivity over bounded members
+in EPOCH-001's form. EPOCH-027 holds the cycle record's. The member-key
+and first-build encodings are a tag and 32-byte values in a fixed order,
+so a property test holds them (EPOCH-037). Each of the new encodings leads
 with a tag of its own (EPOCH-030), so no encoding of a member digest or a
 cycle record is the encoding of a spec, and the injectivity requirements compose
-across all seven kinds as they do across three under EPOCH-022.
+across all seven kinds (EPOCH-022).
 
-The merge comes first (EPOCH-025) because D3.1 asks for one preimage per
-meaning. Without it, a copy of a member that sits outside the cycle gets a
-second key, and a closure that holds both would trip the architecture's
-refusal of two builds of one package (D-29) falsely. After the merge, two
+The system meets EPOCH-025 by merging specs that mean the same into one
+node before it keys the graph. The merge comes first because D3.1 asks
+for one preimage per meaning. Without it, a copy of a member that sits
+outside the cycle gets a second key, and a closure that holds both would
+trip the architecture's refusal of two builds of one package (D-29)
+falsely. After the merge, two
 members with one digest differ only in their edges inside the cycle, and
 those edges name targets by digest, so the encoding has nothing to order
 the two by. The name is a canonical field, so such a pair is two specs of
@@ -848,10 +935,10 @@ anyway. The refusal names where each is declared because the two names
 are equal.
 
 A member is built twice so that the inputs of each build are a function of
-the specs (D-29). The owner ruled on what stands in during a first build:
-"each package of the cycle that has a `replace_on_cycle` spec is that spec,
-and a package with none comes as its first build" (comment on
-gominimal/arch#183, 2026-11-19). A final build takes the first builds and
+the specs. [Decisions D-29][arch-d29] gives what stands in during a first
+build: "The first build takes, for each package of the cycle, the
+`replace_on_cycle` spec of that package; a package with none comes as its
+first build." A final build takes the first builds and
 never a final build of its cycle (EPOCH-032). So the root of a walk, the
 order of the builds and the content of a store never change what a build
 takes, and a store can keep one built package per key. The rejected
@@ -860,16 +947,22 @@ what today's planner does. Under it an edge that one package adds can
 change the inputs of other members' first builds. The chosen rule costs
 something instead: each member must build with its cycle's
 `replace_on_cycle` specs alone, and nobody has counted yet how many do
-(OQ-54 of gominimal/arch#183).
+([decisions OQ-54][arch-oq]).
 
 A first build is a second build of the member's spec with other inputs, so
 it cannot be stored under the member's key. Its key is derived from the
 member's key under a leading tag of its own (EPOCH-033), so it changes
-exactly when the member's key does and equals no catalog key. The owner
-ruled that "a first build has a key that is derived from the hash, the
-catalog does not list it, and only a build box of its cycle holds it"
-(2026-11-19), and EPOCH-034 holds both halves on this side. No client box
-installs a first build, so it needs no index record.
+exactly when the member's key does and equals no catalog key. Decisions
+D-29 says "A first build is found by a key that is derived from the Build
+Spec Hash of its package. The catalog does not list it, and only a build
+box of a package of the same cycle holds it", and EPOCH-034 holds both
+halves on this side. No client box installs a first build, so it needs no
+index record. A member with no build steps is the exception. It "has one
+build, which serves as the two" ([build §7][arch-b7]), so that build is the
+final build a client installs, and it is stored and indexed under the
+member's key (EPOCH-031). It is also what first builds of the cycle take
+for that member where it has no `replace_on_cycle` spec, so EPOCH-032,
+EPOCH-033 and EPOCH-034 each name it as their exception.
 
 An inline `replace_on_cycle` spec is used only in a first build, and there
 every package of the cycle that has a `replace_on_cycle` spec is that spec.
@@ -878,13 +971,36 @@ So in an inline spec a dependency on a package means that package's
 such spec. An inline spec's key then covers what it is built with, and the
 inline specs are keyed among themselves: they change only when an inline
 spec changes, never with a recipe of the cycle. A `replace_on_cycle` spec
-"has each output that a package of its cycle names" (owner ruling,
-2026-11-19). In a first build a name like `{ pkg = "gcc", outputs =
+"has each output that a package of its cycle names" ([decisions
+D-29][arch-d29]). In a first build a name like `{ pkg = "gcc", outputs =
 ["libgcc"] }` selects that output of the `replace_on_cycle` spec, so
-EPOCH-036 is the loader's ordinary refusal of an output that does not
-exist, applied where the name lands. The spec needs no other output of its
+EPOCH-036 is the loader's ordinary refusal of an output that does not exist,
+applied where the name lands. The spec needs no other output of its
 package, and its output kinds need not agree with the package's, because
 it is a spec of its own.
+
+A `replace_on_cycle` spec brings its own dependencies into the build box
+of a first build: the closure of its own `runtime_deps` lists, and not
+the lists of the package that owns it (EPOCH-031, [build §7][arch-b7]). The
+object of an inline spec comes from an earlier release, so what its files
+need is a fact about that object and not about the package of today. The
+lists of such a spec must then be complete, and the check of a dependency
+list finds one that is too short.
+
+A loop of dependencies with a package that has build steps and no package
+with a `replace_on_cycle` spec has no order of first builds: each first
+build in it waits on another. The loader refuses such a loop and names
+its packages (EPOCH-038, [build §7][arch-b7]). A loop of inline specs in
+which a spec has build steps is refused for the same reason. Each inline
+spec of the Minimal Public Registry is `prebuilt`, so no such loop exists
+there.
+
+A replace-on-cycle edge enters by its target's key (Context). Its target
+is never a member of the cycle that names it: an inline spec names only
+`replace_on_cycle` specs (EPOCH-035), and a reference must name a spec
+whose closure does not reach the cycle. That constraint keeps the edge out
+of the cycle record. The target's key exists before the cycle is keyed,
+as an inline spec's does, so the edge needs no member digest.
 
 The release-attestation scheme of gominimal/arch#157 signs only at epoch 1
 or later. So no signature covers a key with epoch 0's known collisions.
@@ -904,7 +1020,7 @@ reuses them.
   enforced by: prefix-free TLV encoding, with machine-checked bounded
   injectivity and witness refutations
   covered by: EPOCH-001, EPOCH-004, EPOCH-011, EPOCH-013, EPOCH-017,
-    EPOCH-022, EPOCH-023, EPOCH-027, EPOCH-030
+    EPOCH-022, EPOCH-023, EPOCH-026, EPOCH-027, EPOCH-030, EPOCH-037
 - **Invariant:** THE SYSTEM SHALL never let the root of a walk, the order
   of the builds or the content of a store change what a build of a cycle
   member takes.
@@ -989,35 +1105,26 @@ reuses them.
   `replace_on_cycle` can name. The architecture leaves it to this spec:
   "No MPR spec has a reference as its `replace_on_cycle` (§9, row 11), and
   the epoch-1 spec says which packages such a reference can name"
-  (gominimal/arch#183, build §7). The owner's list for this spec includes
-  "what a reference as `replace_on_cycle` can name" (comment of
-  2026-11-19, item 7). Neither source gives the rule, and EPOCH-035 covers
-  the inline form only. This closes before the loader accepts a reference
-  in that position.]
-- [NEEDS CLARIFICATION (MEDIUM): which runtime dependencies a
-  `replace_on_cycle` spec brings into a first-build box. Build §7 says
-  "The rule applies at each depth of the closure of the build box", and
-  EPOCH-031 carries that sentence. The question "in a first-build box, does
-  a spec'd dependency bring its spec's `runtime_deps` or the real
-  package's?" is asked on gominimal/arch#183 (the OQ-54 comment) and not
-  yet answered.]
-- [NEEDS CLARIFICATION (MEDIUM): whether this spec carries the loader's
-  refusal of a cycle that has no order of first builds. Build §7 has it:
-  "If a loop of dependencies has a package with build steps and no package
-  with a `replace_on_cycle` spec, no order of first builds exists. The
-  loader refuses it and names the packages of the loop." The owner's list
-  for this spec names "the two refusals of the loader", which EPOCH-035 and
-  EPOCH-036 carry, and does not name this one.]
-- [NEEDS CLARIFICATION (LOW): how a first build finds a member with no
-  build steps. Build §7 says "A package with no build steps has one build,
-  which serves as the two" (EPOCH-031). Whether that build is stored under
-  its first-build key as well as its spec key, or a first build looks it up
-  by its spec key, is not stated.]
-- [NEEDS CLARIFICATION (LOW): whether the member-digest encoding has a
-  bounded harness of its own. It holds the spec field list with only the
-  edges that leave the cycle, under its own leading tag (EPOCH-030).
-  EPOCH-001's harness runs over the spec encoding only.]
+  ([build §7][arch-b7]). It gives no rule, and EPOCH-035 covers the inline
+  form only. Whatever rule closes this question keeps to one constraint:
+  the closure of the reference's target does not reach the cycle, so the
+  edge enters by the target's key (Context). This closes before the loader
+  accepts a reference in that position.]
 - [NEEDS CLARIFICATION (LOW): which spec carries the architecture's second
   defence: "the release gate and `min` refuse a closure that holds two
-  builds of one package" (decisions D-29). It is not on the owner's list
-  for this spec.]
+  builds of one package" ([decisions D-29][arch-d29]). The architecture does
+  not assign it to this spec.]
+- [NEEDS CLARIFICATION (HIGH): whether the order of sources and local
+  inputs can change a build. The canonical form keeps sources as one list
+  and local inputs as a second, each in declared order, so the new form's
+  separate `sources` and `files` fields change no key
+  ([build §9][arch-b9], row 3). If the build stages a source and a local
+  input to one path and the later one wins, two specs that interleave them
+  differently build differently and share a key. Staging either refuses
+  such a pair, or the form keeps their interleaving. This closes before
+  the EPOCH-008 pins are produced.]
+
+[arch-b7]: https://github.com/gominimal/arch/blob/90e3c006ebf048c27e4894216f7a889bd63cde21/specs/registry/build-specs.md#7-the-build-spec-hash
+[arch-b9]: https://github.com/gominimal/arch/blob/90e3c006ebf048c27e4894216f7a889bd63cde21/specs/registry/build-specs.md#9-differences-from-the-contracts-of-today
+[arch-d29]: https://github.com/gominimal/arch/blob/90e3c006ebf048c27e4894216f7a889bd63cde21/specs/registry/decisions.md#d-29-a-package-has-one-build-spec-hash-whichever-root-the-walk-starts-from
+[arch-oq]: https://github.com/gominimal/arch/blob/90e3c006ebf048c27e4894216f7a889bd63cde21/specs/registry/decisions.md#5-open-questions
