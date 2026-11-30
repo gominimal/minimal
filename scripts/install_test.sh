@@ -4935,6 +4935,31 @@ case_refuses_0_7_over_0_8_state() {
     : >"$HRI/minver.download"
     run rd9 "$HRI" --version 9b763dd5
     check 0 "$rc" "rd9: a version that cannot be placed is not refused (R2.6)"
+
+    # #3876: a nightly installed by its commit hash writes the hash as the
+    # install.toml key. With the VM provider the box index is inside the
+    # VM's volume, so the host has none. The `min` that install placed says
+    # 0.8, so 0.7.3 over that state is refused before any download.
+    HRL="$root/rd13"; mkdir -p "$HRL"
+    printf '0.8.0-dev.748.gf0ccb306\n' >"$HRL/minver.client"
+    run rd13_seed "$HRL" --version 9b763dd5
+    check 0 "$rc" "rd13: a hash-named 0.8 install exits 0"
+    check 'key = "9b763dd5"' "$(grep '^key = ' "$HRL/xdg-state/minimal/install.toml")" \
+        "rd13: the install records the hash as its key"
+    want_err "rd13: the state has no box index" test -e "$HRL/xdg-state/minimal/sessions/index.json"
+    write_min_stub "$HRL/bin/min"
+    h_before="$(hash_file "$HRL/bin/min")"
+    reset_dl
+    run rd13 "$HRL" --version 0.7.3
+    check 1 "$rc" "rd13: 0.7.3 over a hash-named 0.8 install is refused (R2.6)"
+    check 0 "$(downloads)" "rd13: the refusal downloads nothing (R2.6)"
+    check "install: refused to install Minimal 0.7.3 over the box state in ~/xdg-state/minimal." \
+        "$(grep '^install: refused' "$OUT")" "rd13: the refusal says what was refused (R2.6)"
+    check "$h_before" "$(hash_file "$HRL/bin/min")" "rd13: the refusal replaces nothing (R2.6)"
+    # A hash-named install whose `min` reports 0.7 is 0.7 state.
+    printf '0.7.3\n' >"$HRL/minver.client"
+    run rd13_seven "$HRL" --version 0.7.3
+    check 0 "$rc" "rd13: 0.7.3 over a hash-named 0.7 install installs (R2.6)"
 }
 
 # --- Case dispatch -----------------------------------------------------------
