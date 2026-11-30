@@ -457,8 +457,7 @@ module = "cohort"
 what = "the same in `judge_node`, `judge_cohort`"
 fail_in = ["judge_cohort"]
 state = "live"
-confirmed = "run-1"
-edit = [{file = "cohort.rs", text = "                );\n            }\n            if proto == TCP {\n", replacement = "                );\n            }let _ = node.flows.expire(now, 1);\n            if proto == TCP {\n"}]
+edit = [{file = "cohort.rs", text = "                );\n            }\n            if proto == TCP {\n", replacement = "                );\n            }let _ = node.flows.end_port(proto, x.sport);\n            if proto == TCP {\n"}]
 [[control]]
 id = "gate:C15"
 module = "cohort"
@@ -482,11 +481,10 @@ edit = [{file = "cohort.rs", text = "            &&& cohort_pin_lift(pins_before
 id = "review2:3"
 module = "cohort"
 clause = "CJ1"
-what = "The same for the cohort. Accepted before"
+what = "The same for the cohort (first cut with `Flows::clear`, accepted before)"
 fail_in = ["judge_cohort"]
 state = "live"
-confirmed = "run-1"
-edit = [{file = "cohort.rs", text = "                }\n                return CohortJudged::ReplyFlow;\n", replacement = "                }\n                node.flows.clear();\n                return CohortJudged::ReplyFlow;\n"}]
+edit = [{file = "cohort.rs", text = "                }\n                return CohortJudged::ReplyFlow;\n", replacement = "                }\n                let _ = node.flows.end_port(proto, x.sport);\n                return CohortJudged::ReplyFlow;\n"}]
 [[control]]
 id = "split:Z-5"
 module = "cohort"
@@ -1296,9 +1294,18 @@ id = "flow:GS2"
 module = "flow"
 what = "`stamp_same` removed from `Flows::end_port`'s contract"
 fail_in = ["Flows::end_port"]
-state = "live"
+state = "retired"
+reason = "retired: nothing verified reads the clause since `gate::end_tables_port` is gone; it is a guarantee to the caller; flow:GS3 cuts the code"
 confirmed = "run-1"
 edit = [{file = "flow.rs", text = "            finv(*final(self)),\n            same_frame(*final(self), *old(self)),\n            stamp_same(*final(self), *old(self)),\n            mark_of(*final(self)) == mark_of(*old(self)),\n            table(*final(self)).len() + r == table(*old(self)).len(),\n", replacement = "            finv(*final(self)),\n            same_frame(*final(self), *old(self)),\n            mark_of(*final(self)) == mark_of(*old(self)),\n            table(*final(self)).len() + r == table(*old(self)).len(),\n"}]
+[[control]]
+id = "flow:GS3"
+module = "flow"
+clause = "G6(j)"
+what = "Ending a port moves the instant of the last sweep"
+fail_in = ["Flows::end_port"]
+state = "live"
+edit = [{file = "flow.rs", text = "        let n = self.pool.remove_ends(proto as u64, port as u64);\n", replacement = "        let n = self.pool.remove_ends(proto as u64, port as u64);\n        self.throttle = Throttle { interval_ms: self.throttle.interval_ms, last_ms: None };\n"}]
 [[control]]
 id = "flow:L-10"
 module = "flow"
@@ -2248,7 +2255,8 @@ id = "gate-dns:A10"
 module = "gate"
 what = "statement only: a table given no name may change"
 fail_in = ["theorem_gd1_d_admitted_by_its_own_question"]
-state = "live"
+state = "retired"
+reason = "retired: nothing verified reads the arm since `gate::theorem_gd1_b_unnamed_table_is_untouched` is gone; every use of `offered` gives a name"
 confirmed = "run-1"
 edit = [{file = "gate.rs", text = "        None => r.is_none() && now == before,\n", replacement = "        None => r.is_none(),\n"}]
 [[control]]
@@ -3462,11 +3470,10 @@ edit = [
 id = "ingress:7"
 module = "ingress"
 clause = "IG1(d)"
-what = "Recording a flow also clears the notes"
+what = "Recording a flow also notes a connect (first cut with `Notes::clear`)"
 fail_in = ["observe"]
 state = "live"
-confirmed = "run-1"
-edit = [{file = "ingress.rs", text = "    };\n    Seen::Flow(t.flows.inbound(c, r.l4.flags, now))\n", replacement = "    };\n    t.notes.clear();\n    Seen::Flow(t.flows.inbound(c, r.l4.flags, now))\n"}]
+edit = [{file = "ingress.rs", text = "    };\n    Seen::Flow(t.flows.inbound(c, r.l4.flags, now))\n", replacement = "    };\n    let _ = t.notes.note_connect(Segment { client: r.src, client_port: r.l4.sport, box_addr: r.dst, box_port: r.l4.dport, flags: SYN, seq: 0, ack: 0, payload_len: 0 }, now);\n    Seen::Flow(t.flows.inbound(c, r.l4.flags, now))\n"}]
 [[control]]
 id = "ingress:8"
 module = "ingress"
@@ -3544,7 +3551,8 @@ module = "ingress"
 clause = "GI1(d), statement only"
 what = "The way in no longer says a row's DNS tables are unchanged"
 fail_in = ["Config::finish_ingress"]
-state = "live"
+state = "retired"
+reason = "retired: nothing verified reads the clause since `ingress::lemma_seen_post_keeps_the_rest` is gone; it is a guarantee to the caller, and `observe` and `finish_ingress` state it outside `seen_post` too; review3:8 cuts the code"
 confirmed = "run-1"
 edit = [{file = "ingress.rs", text = "            &&& crate::flow::same_frame(after.flows, before.flows)\n            &&& pins_same(after.pins, before.pins)\n        },\n", replacement = "            &&& crate::flow::same_frame(after.flows, before.flows)\n        },\n"}]
 [[control]]
@@ -3562,9 +3570,18 @@ module = "ingress"
 clause = "`ingress.rs`"
 what = "The `Noted` arm no longer says the notes' settings are unchanged"
 fail_in = ["lemma_seen_post_this_box"]
-state = "live"
+state = "retired"
+reason = "retired: nothing verified reads the clause since `ingress::lemma_seen_post_keeps_the_rest` is gone; it is a guarantee to the caller"
 confirmed = "run-1"
 edit = [{file = "ingress.rs", text = "            &&& crate::notes::same_frame(after.notes, before.notes)\n", replacement = ""}]
+[[control]]
+id = "review3:8"
+module = "ingress"
+clause = "IG1(d)"
+what = "Recording a flow also empties the box's DNS tables"
+fail_in = ["observe"]
+state = "live"
+edit = [{file = "ingress.rs", text = "    };\n    Seen::Flow(t.flows.inbound(c, r.l4.flags, now))\n", replacement = "    };\n    t.pins.clear();\n    Seen::Flow(t.flows.inbound(c, r.l4.flags, now))\n"}]
 [[control]]
 id = "isolation:Z-4"
 module = "isolation"
@@ -3626,11 +3643,10 @@ edit = [{file = "judge.rs", text = "    &&& crate::flow::stamp_same(after, befor
 [[control]]
 id = "flow:J1"
 module = "judge"
-what = "the judges' refused arms say \"unchanged\", or lose the lemma call"
+what = "After a reply the table did not admit, the judge also ends the port's records; the judges' refused arms say \"unchanged\", or lose the lemma call"
 fail_in = ["judge_row"]
 state = "live"
-confirmed = "run-1"
-edit = [{file = "judge.rs", text = "                lemma_refused_reply_missed(*plan, old(t).flows, t.flows, sent, now.ms);\n            }\n            if proto == TCP {\n", replacement = "                lemma_refused_reply_missed(*plan, old(t).flows, t.flows, sent, now.ms);\n            }let _ = t.flows.expire(now, 1);\n            if proto == TCP {\n"}]
+edit = [{file = "judge.rs", text = "                lemma_refused_reply_missed(*plan, old(t).flows, t.flows, sent, now.ms);\n            }\n            if proto == TCP {\n", replacement = "                lemma_refused_reply_missed(*plan, old(t).flows, t.flows, sent, now.ms);\n            }let _ = t.flows.end_port(proto, x.sport);\n            if proto == TCP {\n"}]
 [[control]]
 id = "flow:J5"
 module = "judge"
@@ -3652,8 +3668,8 @@ id = "gate:9"
 module = "judge"
 what = "specification: `owners_same` removed from `judge_row`'s ensures"
 fail_in = ["finish_row"]
-state = "live"
-reason = "finish_row's owners_same guarantee is carried from judge_row's, and finish.rs is a caller added since the control's first run"
+state = "accepted"
+reason = "`tinv` holds `one_owner` and every arm of `row_post` keeps the reply table's box, so `judge_row`'s other two guarantees give `finish_row` the clause"
 confirmed = "run-1"
 edit = [{file = "judge.rs", text = "        owners_same(*final(t), *old(t)),\n", replacement = ""}]
 [[control]]
@@ -3728,11 +3744,10 @@ edit = [
 id = "judge:11"
 module = "judge"
 clause = "J1(c)"
-what = "A frame the rules decide also clears the notes"
+what = "A frame the rules decide also notes a connect (first cut with `Notes::clear`)"
 fail_in = ["judge_row"]
 state = "live"
-confirmed = "run-1"
-edit = [{file = "judge.rs", text = "    let arm = decide_row(plan, rules, alias_open, Dest::V4 { dst, proto, port });\n    #[cfg(verus_keep_ghost)]\n", replacement = "    let arm = decide_row(plan, rules, alias_open, Dest::V4 { dst, proto, port });\n    t.notes.clear();\n    #[cfg(verus_keep_ghost)]\n"}]
+edit = [{file = "judge.rs", text = "    let arm = decide_row(plan, rules, alias_open, Dest::V4 { dst, proto, port });\n    #[cfg(verus_keep_ghost)]\n", replacement = "    let arm = decide_row(plan, rules, alias_open, Dest::V4 { dst, proto, port });\n    let _ = t.notes.note_connect(Segment { client: dst, client_port: port, box_addr: sent.src, box_port: 0, flags: crate::flow::SYN, seq: 0, ack: 0, payload_len: 0 }, now);\n    #[cfg(verus_keep_ghost)]\n"}]
 [[control]]
 id = "judge:12"
 module = "judge"
@@ -4041,11 +4056,10 @@ edit = [{file = "judge.rs", text = "    &&& noted_live(crate::notes::table(notes
 id = "review2:1"
 module = "judge"
 clause = "J1(c)"
-what = "An admitted reply also clears the reply table. Accepted before"
+what = "An admitted reply also ends every record of its port (first cut with `Flows::clear`, accepted before)"
 fail_in = ["judge_row"]
 state = "live"
-confirmed = "run-1"
-edit = [{file = "judge.rs", text = "                }\n                return Judged::ReplyFlow;\n", replacement = "                }\n                t.flows.clear();\n                return Judged::ReplyFlow;\n"}]
+edit = [{file = "judge.rs", text = "                }\n                return Judged::ReplyFlow;\n", replacement = "                }\n                let _ = t.flows.end_port(proto, x.sport);\n                return Judged::ReplyFlow;\n"}]
 [[control]]
 id = "review2:4"
 module = "judge"
@@ -4059,11 +4073,10 @@ edit = [{file = "judge.rs", text = "            _ => return Judged::Pinned(e),\n
 id = "review2:5"
 module = "judge"
 clause = "J1(c)"
-what = "An admitted refusal also forgets every note. Accepted before"
+what = "An admitted refusal also notes a connect on its ports (first cut with `Notes::clear`, accepted before)"
 fail_in = ["judge_row"]
 state = "live"
-confirmed = "run-1"
-edit = [{file = "judge.rs", text = "                    }\n                    return Judged::Refusal;\n", replacement = "                    }\n                    t.notes.clear();\n                    return Judged::Refusal;\n"}]
+edit = [{file = "judge.rs", text = "                    }\n                    return Judged::Refusal;\n", replacement = "                    }\n                    let _ = t.notes.note_connect(Segment { client: dst, client_port: x.dport, box_addr: sent.src, box_port: x.sport, flags: crate::flow::SYN, seq: x.seq, ack: x.ack, payload_len: 0 }, now);\n                    return Judged::Refusal;\n"}]
 [[control]]
 id = "split:Z-3"
 module = "judge"
@@ -4268,8 +4281,7 @@ module = "node"
 what = "the same in `judge_node`, `judge_cohort`"
 fail_in = ["judge_node"]
 state = "live"
-confirmed = "run-1"
-edit = [{file = "node.rs", text = "                );\n            }\n            if proto == TCP {\n", replacement = "                );\n            }let _ = t.flows.expire(now, 1);\n            if proto == TCP {\n"}]
+edit = [{file = "node.rs", text = "                );\n            }\n            if proto == TCP {\n", replacement = "                );\n            }let _ = t.flows.end_port(proto, x.sport);\n            if proto == TCP {\n"}]
 [[control]]
 id = "gate:N14"
 module = "node"
@@ -4442,11 +4454,10 @@ edit = [{file = "node.rs", text = "            &&& node_pin_lift(before, sent, n
 id = "review2:2"
 module = "node"
 clause = "NJ1"
-what = "The same for the node. Accepted before"
+what = "The same for the node (first cut with `Flows::clear`, accepted before)"
 fail_in = ["judge_node"]
 state = "live"
-confirmed = "run-1"
-edit = [{file = "node.rs", text = "                }\n                return NodeJudged::ReplyFlow;\n", replacement = "                }\n                t.flows.clear();\n                return NodeJudged::ReplyFlow;\n"}]
+edit = [{file = "node.rs", text = "                }\n                return NodeJudged::ReplyFlow;\n", replacement = "                }\n                let _ = t.flows.end_port(proto, x.sport);\n                return NodeJudged::ReplyFlow;\n"}]
 [[control]]
 id = "split:Z-4"
 module = "node"
@@ -4527,7 +4538,8 @@ id = "notes:11'b"
 module = "notes"
 what = "the note key's two ports overlap, in the specification and the code"
 fail_in = ["Notes::has_live"]
-state = "live"
+state = "retired"
+reason = "retired: specification and code cut alike, so the cut tested nothing by itself; nothing verified reads that the key keeps the two ports apart since `notes::lemma_note_key_injective` is gone; notes:11' cuts the code alone"
 confirmed = "run-1"
 edit = [
   {file = "notes.rs", text = "    (client_port as u64 * 0x1_0000 + box_port as u64) as u64\n", replacement = "    (client_port as u64 * 0x100 + box_port as u64) as u64\n"},
@@ -5361,9 +5373,9 @@ edit = [{file = "pins.rs", text = "    // Addresses are taken in order: after on
 id = "resolve:R11"
 module = "pins"
 what = "statement only: a new entry may be under any name"
-fail_in = ["lemma_resolve_unpack", "theorem_gd_a_admitted_only_by_its_question"]
+fail_in = ["lemma_resolve_unpack", "theorem_gd_a_admitted_only_by_its_question", "theorem_ta5_a_new_admission_passed_the_check"]
 state = "live"
-reason = "narrowed: the place was cost (rlimit)"
+reason = "`answer::theorem_ta5_a_new_admission_passed_the_check` reads the clause through `resolved_tables`; its place was cost (rlimit) in run-1"
 confirmed = "run-1"
 edit = [{file = "pins.rs", text = "        || (a[j].row == name && listed(addrs, a[j].key) && a[j].deadline_ms == limit && a[j].value == 0)\n", replacement = "        || (listed(addrs, a[j].key) && a[j].deadline_ms == limit && a[j].value == 0)\n"}]
 [[control]]
@@ -5378,9 +5390,9 @@ edit = [{file = "pins.rs", text = "    &&& forall|k: int| 0 <= k < b.len() && re
 id = "resolve:R13"
 module = "pins"
 what = "statement only: a refused address need not be for want of room"
-fail_in = ["lemma_resolve_unpack", "theorem_gd_c_room_admits_all"]
+fail_in = ["lemma_resolve_unpack", "theorem_gd_c_room_admits_all", "theorem_ta4_no_room_is_quota_or_capacity"]
 state = "live"
-reason = "narrowed: the place was cost (rlimit)"
+reason = "`answer::theorem_ta4_no_room_is_quota_or_capacity` reads the clause through `resolved_tables`; its place was cost (rlimit) in run-1"
 confirmed = "run-1"
 edit = [{file = "pins.rs", text = "        || (!held_key(a, addrs[i] as u64)\n            && (count(a, name) >= squota(admitted_pool(before)) || a.len() >= scap(admitted_pool(before))))\n", replacement = "        || (!held_key(a, addrs[i] as u64))\n"}]
 [[control]]
@@ -7081,6 +7093,17 @@ reason = "NONE < reason_rule(Ipv6) is false. IG3 still holds (Ipv6 is not malfor
 confirmed = "run-1"
 edit = [{file = "report.rs", text = "pub open spec fn reason_rule(why: Reason) -> u8 {\n    match why {\n        Reason::Ipv6 => IPV6,", replacement = "pub open spec fn reason_rule(why: Reason) -> u8 {\n    match why {\n        Reason::Ipv6 => NONE,"}]
 [[control]]
+id = "report:1"
+module = "report"
+clause = "RP1(e), table and code"
+what = "A refused box name is reported as internal, with no rule"
+fail_in = ["theorem_rp1_egress"]
+state = "live"
+edit = [
+  {file = "report.rs", text = "            Judged::Pinned(e) => pinned_rule(e),\n            Judged::BoxNameRefused => Reported::Rule(BOX_NAME),\n", replacement = "            Judged::Pinned(e) => pinned_rule(e),\n            Judged::BoxNameRefused => Reported::Internal,\n"},
+  {file = "report.rs", text = "            Judged::Pinned(e) => pinned(e),\n            Judged::BoxNameRefused => Reported::Rule(BOX_NAME),\n", replacement = "            Judged::Pinned(e) => pinned(e),\n            Judged::BoxNameRefused => Reported::Internal,\n"},
+]
+[[control]]
 id = "gate:R7"
 module = "route"
 clause = "RT1(a)"
@@ -8138,7 +8161,8 @@ id = "split:C10"
 module = "split"
 what = "statement and code: the target's task flag is not read"
 fail_in = ["Config::box_name"]
-state = "live"
+state = "retired"
+reason = "retired: specification and code cut alike, so the cut tested nothing by itself once `split::theorem_sp1_egress_reads_the_gates` was gone; split:C6 cuts the code alone"
 confirmed = "run-1"
 edit = [
   {file = "split.rs", text = "            } else if c.decls@[target_of(addrs, dst)].task_row {\n                BoxNameRule::Refused\n", replacement = ""},
@@ -8167,7 +8191,8 @@ id = "split:C13"
 module = "split"
 what = "statement and code: the node's address goes to a row"
 fail_in = ["Config::ingress_for"]
-state = "live"
+state = "retired"
+reason = "retired: specification and code cut alike, so the cut tested nothing by itself once `split::theorem_sp1_ingress_reads_the_gates` was gone; split:C8 cuts the code alone"
 confirmed = "run-1"
 edit = [
   {file = "split.rs", text = "    let at_node = in_force_of(s) && r.dst as int == spec_node(plan_of(s));\n", replacement = "    let at_node = false;\n"},
