@@ -4512,6 +4512,7 @@ mod proofs {
             #[kani::unwind(8)]
             fn $name() {
                 let _ = $check(flows_shaped($cap, $m, $n));
+                kani::cover!(true);
             }
         };
     }
@@ -4523,6 +4524,7 @@ mod proofs {
             #[kani::unwind(8)]
             fn $name() {
                 let _ = $check(flows_shaped($cap, $m, $n), $part);
+                kani::cover!(true);
             }
         };
     }
@@ -4572,6 +4574,7 @@ mod proofs {
             #[kani::unwind(8)]
             fn $name() {
                 let _ = inbound_from(flows_unmarked($cap, $m, $n), $part);
+                kani::cover!(true);
             }
         };
     }
@@ -4601,6 +4604,7 @@ mod proofs {
             #[kani::unwind(8)]
             fn $name() {
                 let _ = at_capacity_from(flows_shaped($cap, $m, $cap), $throttled, $part);
+                kani::cover!(true);
             }
         };
     }

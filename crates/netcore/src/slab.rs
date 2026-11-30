@@ -3502,6 +3502,7 @@ mod proofs {
             #[kani::unwind(8)]
             fn $name() {
                 let _ = $check(Slab::kani_shaped($cap, $m, $n));
+                kani::cover!(true);
             }
         };
     }
@@ -4192,6 +4193,7 @@ mod proofs {
             #[kani::unwind(8)]
             fn $name() {
                 let _ = $check(Slab::kani_shaped($cap, $m, $n), $part);
+                kani::cover!(true);
             }
         };
     }
