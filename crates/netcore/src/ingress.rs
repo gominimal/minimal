@@ -28,6 +28,10 @@
 //!       changed here;
 //!   (e) the tables still belong to the same box.
 //!
+//! THEOREM IG4: [`delivers`] says whether a frame toward a box is delivered,
+//! and is true for every result of [`observe`] but those three
+//! (`seen_delivers`).
+//!
 //! THEOREM IG2, for every byte string and the facts read from it: a frame
 //! reaches these tables only as a TCP or UDP first fragment with a whole
 //! header ([`Heard::Transport`]); such a fragment without a whole header is
@@ -260,6 +264,15 @@ pub proof fn lemma_seen_post_this_box(proxy: int, before: BoxTables, after: BoxT
     reveal(seen_post);
 }
 
+/// The frame toward a box is delivered: every result but the proxy's opening
+/// packet, a flow refused for room, and a frame its tables turned away as
+/// another box's (IG1 (a)).
+pub open spec fn seen_delivers(s: Seen) -> bool {
+    &&& for_this_box(s)
+    &&& s != Seen::ProxyOpening
+    &&& s != Seen::Flow(Inbound::TableFull)
+}
+
 } // verus!
 
 /// The frame facts as a [`Heard`]: a [`Received`] for a TCP or UDP first
@@ -374,6 +387,36 @@ pub fn observe(proxy: u32, t: &mut BoxTables, r: Received, published: bool, now:
         box_port: r.l4.dport,
     };
     Seen::Flow(t.flows.inbound(c, r.l4.flags, now))
+}
+
+/// Whether a frame toward a box is delivered, by what it did to that box's
+/// tables. IG4.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    ensures
+        r == seen_delivers(s),
+))]
+pub fn delivers(s: Seen) -> bool {
+    match s {
+        Seen::Passed => true,
+        Seen::ProxyOpening => false,
+        Seen::Noted(n) => match n {
+            Noted::Noted => true,
+            Noted::Renoted => true,
+            Noted::NotAConnect => true,
+            Noted::NotThisBox => false,
+            Noted::ClientAtQuota => true,
+            Noted::Full => true,
+        },
+        Seen::Flow(x) => match x {
+            Inbound::Opened => true,
+            Inbound::Refreshed { .. } => true,
+            Inbound::Ended => true,
+            Inbound::Untracked => true,
+            Inbound::NotThisBox => false,
+            Inbound::TableFull => false,
+        },
+    }
 }
 
 #[cfg(test)]

@@ -17,9 +17,10 @@
 //!
 //! THEOREM SB1: [`Slab::lower`] reads at most `log2(n) + 1` entries of a
 //! table of `n` and at least `log2(n + 1)`, and [`Slab::place`] at most one
-//! more. The count is a result of each only the verifier sees, raised by
-//! hand beside each read, and it is part of their guarantee as far as that
-//! goes: nothing ties the count to the reads the code makes. For the largest table the
+//! more. The count is a number their searches return
+//! (`Slab::lower_counted`, `Slab::place_counted`), raised by hand beside
+//! each read, and it is part of those two's guarantee as far as that goes:
+//! nothing ties the count to the reads the code makes. For the largest table the
 //! constructor allows that is at most 15 reads by `lower`, and for one of
 //! 4,096 entries at most 13. The public functions do not carry the count;
 //! each says in its comment how many searches it makes.
@@ -1096,26 +1097,38 @@ impl Slab {
 
     /// The first position whose entry ranks at or above `target`: every
     /// entry before it ranks below, every entry from it on at or above.
-    /// SB1: it reads at most `log2(n) + 1` entries and at least
-    /// `log2(n + 1)`: `probes`, which only the verifier sees, is how many.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        with
-            -> probes: Ghost<int>
         requires
             sinv(*self),
         ensures
             r <= sview(*self).len(),
             forall|i: int| 0 <= i < r ==> rank(#[trigger] sview(*self)[i]) < target,
             forall|i: int| r <= i < sview(*self).len() ==> rank(#[trigger] sview(*self)[i]) >= target,
-            log(2, sview(*self).len() as int + 1) <= probes@ <= log(2, sview(*self).len() as int) + 1,
     ))]
     fn lower(&self, target: u128) -> usize {
+        let (at, _) = self.lower_counted(target);
+        at
+    }
+
+    /// [`Slab::lower`]'s search, and how many entries it read. SB1: at most
+    /// `log2(n) + 1` and at least `log2(n + 1)`.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            sinv(*self),
+        ensures
+            r.0 <= sview(*self).len(),
+            forall|i: int| 0 <= i < r.0 ==> rank(#[trigger] sview(*self)[i]) < target,
+            forall|i: int| r.0 <= i < sview(*self).len() ==> rank(#[trigger] sview(*self)[i]) >= target,
+            log(2, sview(*self).len() as int + 1) <= r.1 <= log(2, sview(*self).len() as int) + 1,
+            r.1 <= sview(*self).len(),
+    ))]
+    fn lower_counted(&self, target: u128) -> (usize, usize) {
         let mut lo: usize = 0;
         let mut hi: usize = self.order.len();
+        let mut count: usize = 0;
         #[cfg(verus_keep_ghost)]
         proof_decl! {
             let ghost n: int = self.order@.len() as int;
-            let ghost mut count: int = 0;
         }
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -1131,6 +1144,7 @@ impl Slab {
                 0 <= count <= log(2, n) + 1,
                 lo < hi ==> count + log(2, (hi - lo) as int) <= log(2, n),
                 count + log(2, (hi - lo + 1) as int) >= log(2, n + 1),
+                count + (hi - lo) <= n,
             decreases hi - lo,
         ))]
         while lo < hi {
@@ -1139,26 +1153,23 @@ impl Slab {
             proof_decl! {
                 let ghost lo0: int = lo as int;
                 let ghost hi0: int = hi as int;
-                let ghost p0: int = count;
+                let ghost p0: int = count as int;
             }
             let mid = lo + (hi - lo) / 2;
             let e = self.at(mid);
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                // One read of one entry.
-                count = count + 1;
-            }
+            // One read of one entry.
+            count += 1;
             if rank_exec(e.row, e.key) < target {
                 lo = mid + 1;
                 #[cfg(verus_keep_ghost)]
                 proof! {
-                    lemma_lower_go_up(sview(*self), n, lo0, hi0, mid as int, target as int, p0, lo as int, hi as int, count);
+                    lemma_lower_go_up(sview(*self), n, lo0, hi0, mid as int, target as int, p0, lo as int, hi as int, count as int);
                 }
             } else {
                 hi = mid;
                 #[cfg(verus_keep_ghost)]
                 proof! {
-                    lemma_lower_go_down(sview(*self), n, lo0, hi0, mid as int, target as int, p0, lo as int, hi as int, count);
+                    lemma_lower_go_down(sview(*self), n, lo0, hi0, mid as int, target as int, p0, lo as int, hi as int, count as int);
                 }
             }
         }
@@ -1166,24 +1177,17 @@ impl Slab {
         proof! {
             lemma_log_one();
         }
-        #[cfg(verus_keep_ghost)]
-        proof_with! {|= Ghost(count)}
-        lo
+        (lo, count)
     }
 
     /// Where the entry for `(row, key)` is in the contents, and whether the
     /// table holds one: its place when it does, and otherwise the place a
     /// new one would take, with everything before ranking below it and
-    /// everything from there on above. One search and at most one read
-    /// more: `reads`, which only the verifier sees, is how many entries.
+    /// everything from there on above.
     #[cfg_attr(verus_keep_ghost, verus_spec(r =>
-        with
-            -> reads: Ghost<int>
         requires
             sinv(*self),
         ensures
-            log(2, sview(*self).len() as int + 1) <= reads@ <= log(2, sview(*self).len() as int) + 2,
-            r.0 < sview(*self).len() ==> reads@ >= log(2, sview(*self).len() as int + 1) + 1,
             r.0 <= sview(*self).len(),
             r.1 ==> r.0 < sview(*self).len() && sview(*self)[r.0 as int].row == row
                 && sview(*self)[r.0 as int].key == key,
@@ -1195,22 +1199,37 @@ impl Slab {
             ),
     ))]
     fn place(&self, row: u32, key: u64) -> (usize, bool) {
+        let (at, held, _) = self.place_counted(row, key);
+        (at, held)
+    }
+
+    /// [`Slab::place`]'s search, and how many entries it read: one search
+    /// and at most one read more. SB1.
+    #[cfg_attr(verus_keep_ghost, verus_spec(r =>
+        requires
+            sinv(*self),
+        ensures
+            log(2, sview(*self).len() as int + 1) <= r.2 <= log(2, sview(*self).len() as int) + 2,
+            r.0 < sview(*self).len() ==> r.2 >= log(2, sview(*self).len() as int + 1) + 1,
+            r.0 <= sview(*self).len(),
+            r.1 ==> r.0 < sview(*self).len() && sview(*self)[r.0 as int].row == row
+                && sview(*self)[r.0 as int].key == key,
+            !r.1 ==> !holds(sview(*self), row, key),
+            forall|k: int| 0 <= k < r.0 ==> rank(#[trigger] sview(*self)[k]) < rank_of(row, key),
+            !r.1 ==> forall|k: int| r.0 <= k < sview(*self).len() ==> rank(#[trigger] sview(*self)[k]) > rank_of(
+                row,
+                key,
+            ),
+    ))]
+    fn place_counted(&self, row: u32, key: u64) -> (usize, bool, usize) {
         let target = rank_exec(row, key);
-        #[cfg(verus_keep_ghost)]
-        proof_with! {=> Ghost(searched)}
-        let i = self.lower(target);
-        #[cfg(verus_keep_ghost)]
-        proof_decl! {
-            let ghost mut count: int = searched;
-        }
+        let (i, searched) = self.lower_counted(target);
+        let mut count = searched;
         let mut held = false;
         if i < self.order.len() {
             let e = self.at(i);
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                // One read of one entry.
-                count = count + 1;
-            }
+            // One read of one entry.
+            count += 1;
             // Both fields are compared, with no branch between them.
             held = (e.row == row) & (e.key == key);
         }
@@ -1233,9 +1252,7 @@ impl Slab {
                 }
             }
         }
-        #[cfg(verus_keep_ghost)]
-        proof_with! {|= Ghost(count)}
-        (i, held)
+        (i, held, count)
     }
 
     /// Where the entry for `(row, key)` is in the contents, if the table
@@ -1251,8 +1268,6 @@ impl Slab {
             },
     ))]
     fn find(&self, row: u32, key: u64) -> Option<usize> {
-        #[cfg(verus_keep_ghost)]
-        proof_with! {=> Ghost(_reads)}
         let (i, held) = self.place(row, key);
         if held { Some(i) } else { None }
     }
@@ -1282,12 +1297,8 @@ impl Slab {
             r == count(sview(*self), row),
     ))]
     pub fn row_count(&self, row: u32) -> usize {
-        #[cfg(verus_keep_ghost)]
-        proof_with! {=> Ghost(_reads)}
         let a = self.lower(rank_exec(row, 0));
         let b = if row < u32::MAX {
-            #[cfg(verus_keep_ghost)]
-            proof_with! {=> Ghost(_reads)}
             self.lower(rank_exec(row + 1, 0))
         } else {
             self.order.len()
@@ -1363,8 +1374,6 @@ impl Slab {
             deadline_ms: deadline.ms,
             value,
         };
-        #[cfg(verus_keep_ghost)]
-        proof_with! {=> Ghost(_reads)}
         let (i, held) = self.place(row, key);
         if held {
             self.set_at(i, entry);
@@ -1485,8 +1494,6 @@ impl Slab {
             sslots(*old(self)) >= 2 * scap(*old(self)) ==> sslots(*final(self)) == sview(*final(self)).len(),
     ))]
     fn push_new(&mut self, entry: Entry) {
-        #[cfg(verus_keep_ghost)]
-        proof_with! {=> Ghost(_reads)}
         let (i, _) = self.place(entry.row, entry.key);
         self.push_new_at(entry, i);
     }
@@ -1530,8 +1537,6 @@ impl Slab {
             deadline_ms: deadline.ms,
             value,
         };
-        #[cfg(verus_keep_ghost)]
-        proof_with! {=> Ghost(_reads)}
         let (i, held) = self.place(row, key);
         if held {
             self.set_at(i, entry);
@@ -1897,8 +1902,6 @@ impl Slab {
             },
     ))]
     fn find_expired_in_row(&self, row: u32, now_ms: u64) -> Option<usize> {
-        #[cfg(verus_keep_ghost)]
-        proof_with! {=> Ghost(_reads)}
         let mut i = self.lower(rank_exec(row, 0));
         #[cfg(verus_keep_ghost)]
         proof_decl! {
@@ -2007,8 +2010,6 @@ impl Slab {
             deadline_ms: deadline.ms,
             value,
         };
-        #[cfg(verus_keep_ghost)]
-        proof_with! {=> Ghost(_reads)}
         let (i, held) = self.place(row, key);
         if held {
             self.set_at(i, entry);

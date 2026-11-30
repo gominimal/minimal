@@ -56,7 +56,7 @@ A module uses modules of its own layer and of the layers below, and no other.
 | 5, composition | `gate` | Types the composition modules share, and statements about specifications: what empty tables admit, a rule for which DNS table a question and an answer belong to, the floor | GR1, GD1, GD2 |
 | | `split` | Entry points for the part of a decision that reads no table, from a frame's bytes, and the operations of the configuration they read | SP1, EP1 to EP3, CF1 |
 | | `finish` | Entry points that take a frame's facts through one box's tables to an outcome, in both directions, and whether an outcome passes | FN1 to FN4 |
-| | `ingress` | What a frame toward a box does to that box's tables | IG1, IG2, IG3 |
+| | `ingress` | What a frame toward a box does to that box's tables, and whether it is delivered | IG1 to IG4 |
 | | `isolation` | A decision is settled by what the deciding box's tables hold; every admit has a reason | IS1, IS2 |
 | | `report` | The table of rules for an egress decision, a stateless arm, a short transport header and what is no frame | RP1 |
 
@@ -81,13 +81,20 @@ A theorem here says "if the caller and the world are as assumed". `axioms/REGIST
 - That the rules given to the configuration are the compiled rules of the manifest (NC7), and that box names are what they stand for (NC4).
 - That the configuration a frame was routed with is the one its decision is finished with (NC20), that each call is handed the tables of the box it names and a true `published` (NC44, NC45), and that the configuration is changed only through its own operations (NC32).
 - That a DNS answer's addresses are put through the floor before `answer::answer` (NC40), and which DNS table a question and an answer go to (NC16, NC17).
-- What the caller's calls come to together. A theorem here is about one call. The caller composes the calls itself, across threads and across registry changes, and nothing proves that composition (NC21, NC24). Whether an outcome passes the frame the caller asks of `finish::admits` (FN4); the kind of admit and the rule it reports are its own (RP1).
+- That a DNS answer is taken under the configuration its frame was recorded under: the caller takes it in a later section of the lock (NC20).
+- What the caller's calls come to together. A theorem here is about one call. The caller composes the calls itself, across threads and across registry changes, and nothing proves that composition (NC21, NC24). Whether an outcome passes the frame the caller asks of `finish::admits` (FN4), and whether a frame toward a box is delivered of `ingress::delivers` (IG4); the kind of admit and the rule it reports are its own (RP1).
+
+Three things the tables do that a reader may not expect:
+
+- An answer frees expired admissions for its own name only (TA1 to TA5). A DNS table that names more hosts than it holds can stay full of expired admissions until a held name is answered again, and a new name is refused room until then.
+- A zone question's name is compared with the apex byte for byte (DQ1): a query that varies the case of its letters, as a resolver that randomises case sends it, is refused.
+- An answer's first 32 addresses and first 8 alias targets are read (DA4), before the floor and the rebinding check: an answer with more has the rest left out, and `more` and `chain_cut` say so.
 
 No public function takes a row index or trusts a list length: a row is named by its address, and a DNS answer of more than 65,535 addresses changes no table. Results do carry a row's index, and NC10 says how long a caller may keep one.
 
 ## What it costs to run
 
-The theorem index says what is proved; this says what a decision costs. A lookup reads at most `log2(n) + 1` entries (SB1: the bound is proved of a count kept beside each read, in text only the verifier sees; that every read raises the count is by reading the two functions). An insert or a removal moves the positions after its place in the index (two bytes each). A slab that fills is rewritten once in as many inserts as the capacity. A guest chooses the keys, how full its tables are and when a sweep runs, so the worst case of each operation is the cost it can make every frame of its own box pay; a call reads only the tables it is handed, so whether another box waits behind it is the caller's locking. A table at its capacity reads itself whole at most once in its sweep interval, and once more for each conversation that finished since it last did.
+The theorem index says what is proved; this says what a decision costs. A lookup reads at most `log2(n) + 1` entries (SB1: the bound is proved of a count the two searches return, raised beside each read; that every read raises the count is by reading the two functions). An insert or a removal moves the positions after its place in the index (two bytes each). A slab that fills is rewritten once in as many inserts as the capacity. A guest chooses the keys, how full its tables are and when a sweep runs, so the worst case of each operation is the cost it can make every frame of its own box pay; a call reads only the tables it is handed, so whether another box waits behind it is the caller's locking. A table at its capacity reads itself whole at most once in its sweep interval, and once more for each conversation that finished since it last did.
 
 ## How the claims are checked
 

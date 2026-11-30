@@ -22,7 +22,7 @@
 //!       answers the latest connect on those ports and no earlier one: no
 //!       other operation puts a number at those ports
 //!       (`theorem_n1_connect_elsewhere_adds_nothing`,
-//!       `theorem_n1_refusal_adds_nothing`; an expiry only removes);
+//!       `theorem_n1_refusal_adds_nothing`);
 //!   (d) a connect is not noted for want of room only when its client's row,
 //!       or the table, is full of notes that have not expired;
 //!   (e) the table keeps G7: a hard capacity, and a quota per client address,
