@@ -935,7 +935,8 @@ you merge it.
 **Release publish.** A `stable` promotion that is not a dry run then runs
 the `publish` job. It creates `vX.Y.Z` as an annotated tag on the release
 commit, so plain `git describe` finds it, then publishes the draft onto that
-tag. If the tag already exists on the release commit, it keeps it. It does not
+tag. If an annotated tag already exists on the release commit, it keeps it,
+and it fails on a lightweight one. It does not
 start a build. The job fails if the
 release does not exist. If the release is already public, the job changes
 nothing, but it fails if the `vX.Y.Z` tag is missing or is not on the

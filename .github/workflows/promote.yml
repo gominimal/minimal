@@ -586,13 +586,18 @@ jobs:
                   esac
                   # Annotated, so plain `git describe` finds it. A rerun after
                   # a failed publish finds the tag already there and keeps it,
-                  # as long as it is on the target.
+                  # as long as it is annotated and on the target.
                   [[ "$target" =~ ^[0-9a-f]{40}$ ]] \
                     || { echo "::error::draft $tag targets '$target', not a commit"; exit 1; }
-                  if existing="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha 2>/dev/null)"; then
-                    [ "$existing" = "$target" ] \
+                  # git/ref/ matches the exact ref, never a prefix.
+                  if ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '"\(.object.type) \(.object.sha)"' 2>/dev/null)"; then
+                    read -r ref_type ref_sha <<<"$ref"
+                    [ "$ref_type" = tag ] \
+                      || { echo "::error::tag $tag already exists as a lightweight tag at $ref_sha; delete it and re-run so this job creates it annotated"; exit 1; }
+                    existing="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$ref_sha" --jq '"\(.object.type) \(.object.sha)"')"
+                    [ "$existing" = "commit $target" ] \
                       || { echo "::error::tag $tag already exists at $existing, but the draft targets $target"; exit 1; }
-                    echo "::notice::tag $tag already exists at $target; publishing onto it"
+                    echo "::notice::annotated tag $tag already exists at $target; publishing onto it"
                   else
                     tag_object="$(gh api -X POST "repos/$GITHUB_REPOSITORY/git/tags" \
                       -f tag="$tag" -f message="minimal $semver" -f object="$target" -f type=commit \
