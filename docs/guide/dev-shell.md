@@ -16,7 +16,7 @@ $ min session start
 
 This creates a session for the project and drops you into its interactive shell. Pass `--detach` to create the session without attaching, and `min session start <entry>` to start another session entry of the project.
 
-Activation uploads your project files into the session's workspace, so the shell starts with a copy of your project. Edits you make inside stay in the session. To bring them back to the host, commit inside the session and run `git fetch min://<session>` or `git pull min://<session>` on the host. `git push min://<session>` sends host commits into the session.
+Activation uploads your project files into the session's workspace, so the shell starts with a copy of your project. Edits you make inside stay in the session. To bring them back to the host, commit inside the session and run `git pull min://<session>` on the host. A `git fetch min://<session>` only downloads the commits, and you merge them after. `git push min://<session>` sends host commits into the session.
 
 ## What is in the session?
 

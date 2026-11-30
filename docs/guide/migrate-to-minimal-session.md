@@ -47,11 +47,11 @@ Prior to v0.5.0, `minimal.toml` had five sections: `upstream`, `harness`, `defau
 | `[harness]` | Renamed to [`[stack]`](../concepts/stacks.md). A `minimal.toml` with `[harness]` fails to parse |
 | `[defaults]` | `profile` deprecated (see [Profiles](#profiles)) |
 | `[outputs]` | Unchanged |
-| `[tasks]` | Interactive tasks (bash, shell, interactive agent sessions) move to [sessions](#sessions). Non-interactive tasks (test, build) stay tasks |
+| `[tasks]` | Tasks that set `interactive = true` move to [sessions](#sessions). Non-interactive tasks (test, build) stay tasks |
 
 ### Sessions
 
-A session is an interactive environment: a shell, bash, or an interactive agent entry point. Migrate any task using `shell`, `bash`, or an interactive agent entry point to `[defaults.session]` or to a `[sessions.<name>]` entry. [The session configuration reference](../reference/minimal-dot-toml.md#session) says how. A project can declare more than one session entry, and `min session start <entry>` starts one of them:
+A session is an interactive environment. Move each task that sets `interactive = true`, such as a shell or an interactive agent, to `[defaults.session]` or to a `[sessions.<name>]` entry. Left in `[tasks]`, such a task fails to load, with exit code 3. From a session entry, `min` takes the packages, environment variables, patches and hooks, and attaches you to a shell. It does not run a command, so start an agent from that shell, such as `claude` after `min session start`. [The session configuration reference](../reference/minimal-dot-toml.md#session) says how. A project can declare more than one session entry, and `min session start <entry>` starts one of them:
 
 ```shell
 min session start --detach       # creates a session, prints its ID
