@@ -262,7 +262,14 @@ impl Config {
                 if i >= self.decls.len() || i >= self.sources.len() {
                     return Outcome::Misrouted;
                 }
-                if t.flows.box_addr() != self.sources.address(i) {
+                // `tinv` gives the three tables one owner for a caller the
+                // verifier sees; the comparison holds a caller it does not
+                // see to it.
+                let addr = self.sources.address(i);
+                if t.flows.box_addr() != addr
+                    || t.notes.box_addr() != addr
+                    || t.pins.owner() != addr
+                {
                     return Outcome::Misrouted;
                 }
                 let plan = self.sources.plan();
@@ -313,7 +320,11 @@ impl Config {
                 ..
             } => {
                 let plan = self.sources.plan();
-                if t.flows.box_addr() != plan.node() {
+                let node = plan.node();
+                if t.flows.box_addr() != node
+                    || t.notes.box_addr() != node
+                    || t.pins.owner() != node
+                {
                     return Outcome::Misrouted;
                 }
                 let j = judge_node(
@@ -378,7 +389,10 @@ impl Config {
                     CohortSpelling::NodeWithMark => plan.node(),
                     CohortSpelling::OwnAddress => plan.cohort(),
                 };
-                if node.flows.box_addr() != from || pins.owner() != from {
+                if node.flows.box_addr() != from
+                    || node.notes.box_addr() != from
+                    || pins.owner() != from
+                {
                     return Outcome::Misrouted;
                 }
                 let j = judge_cohort(
