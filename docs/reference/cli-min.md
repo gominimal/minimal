@@ -1021,6 +1021,12 @@ because the service gives it no address. The start fails with this reason:
 Minimal's DNS service on this machine is from an older release and does not work with this version of Minimal, so this box cannot be given an address; run `min finalize-install` to replace the service, then start the box again
 ```
 
+A box on a native Linux host does not take its address from the service, so a
+new box starts there. The hostname proxy opens the box, and DNS answers its
+name only after `min finalize-install` replaces the service. On a host that
+has the classifier, a host-address box with deny-all egress cannot start,
+because its name lookups fail.
+
 `min finalize-install --show` lists the names item as missing and gives the
 reason, `the installed DNS service speaks protocol <installed>, not this daemon's <daemon>`.
 The next `min finalize-install` replaces the service with this release's
