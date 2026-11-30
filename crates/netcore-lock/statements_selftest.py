@@ -37,17 +37,19 @@ if not (sys.flags.isolated and sys.dont_write_bytecode):
 
     posix.execv(sys.executable, [sys.executable, "-I", "-B"] + sys.argv)
 
+import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CRATE = os.path.join(os.path.dirname(HERE), "netcore")
 GATE_FILES = ("statements.py", "statements_selftest.py", "STATEMENTS.lock", "view.py", "VIEW.lock",
-              "controls.py", "controls.toml", "scan.py", "coverage-by-statement.py", "results/run-1.tsv",
-              "results/README.md", "results/cost.md")
+              "controls.py", "controls.toml", "scan.py", "coverage-by-statement.py")
+# and every file of results/, whose digests the lock holds (copy_gate)
 VERUS_SCRIPT = os.path.join(os.path.dirname(HERE), "ci-verus", "verus.sh")
 if not os.path.isfile(VERUS_SCRIPT):
     # In the repository the lock is crates/netcore-lock and the script scripts/verus.sh.
@@ -93,9 +95,25 @@ VIR = account_path()
 COUNT = pinned_count()
 LESS = "expect netcore %d\n" % (int(COUNT.split()[2]) - 1) if COUNT.split()[2].isdigit() else COUNT
 
+def counting_run():
+    """The run that counts: the one name in controls.toml's `runs`. The entries that bind a control to its run
+    attack this one; a second name is refused, since they would not say which."""
+    with open(os.path.join(HERE, "controls.toml"), "rb") as file:
+        runs = tomllib.load(file).get("runs")
+    if not (isinstance(runs, list) and len(runs) == 1 and isinstance(runs[0], str)):
+        sys.exit(f"statements_selftest.py: controls.toml's `runs` is {runs!r}, not one run that counts")
+    return runs[0]
+
+
+RUN = counting_run()
+RUN_FILE = f"results/{RUN}.tsv"
+# A run name that is not in results/.
+ABSENT_RUN = RUN + "x"
+
+
 def recorded_run():
-    """The tree the recorded run names, and its rows by id: entries that edit it are written from it."""
-    with open(os.path.join(HERE, "results", "run-1.tsv"), encoding="utf-8") as file:
+    """The tree the run that counts names, and its rows by id: entries that edit it are written from it."""
+    with open(os.path.join(HERE, RUN_FILE), encoding="utf-8") as file:
         lines = [line.rstrip("\n") for line in file]
     named = re.match(r"# run [^;]+; tree ([0-9a-f]+);", lines[0])
     body = [line.split("\t") for line in lines if not line.startswith("#")]
@@ -106,6 +124,37 @@ RUN_TREE, RUN_ROWS = recorded_run()
 with open(os.path.join(HERE, "STATEMENTS.lock"), encoding="utf-8") as lock:
     # JUDGED's line in the lock: the last word is the digest of its canonical text.
     LOCKED_CONTROL = next((line.split()[-1] for line in lock if line.startswith("  alias:1  ")), "?")
+
+
+def coverage_controls():
+    """Chosen by the run that counts, for the entries on per-theorem coverage: (the control that is the one live
+    rejection recorded in some theorem the index cites, that theorem), and a control that is one of two such for a
+    theorem and whose removal leaves every cited theorem covered. The theorems are `statements.py --index`'s."""
+    done = subprocess.run([sys.executable, "-I", "-B", os.path.join(HERE, "statements.py"), "--index", "--crate", CRATE,
+                           "--verus-script", VERUS_SCRIPT], capture_output=True, text=True, check=False)
+    try:
+        cited = {(item["file"][len("src/"):], item["name"]) for item in json.loads(done.stdout) if item["kind"] == "proof"}
+    except ValueError:
+        return ("?", "?"), "?"
+    with open(os.path.join(HERE, "controls.toml"), "rb") as file:
+        live = {c.get("id") for c in tomllib.load(file)["control"] if c.get("state") == "live"}
+    by = {}
+    for cid, row in RUN_ROWS.items():
+        for place in row.get("places", "").split("; ") if cid in live else []:
+            found = re.fullmatch(r"(\w+\.rs):\d+ (\w+)", place)
+            if found and found.groups() in cited:
+                by.setdefault(found.groups(), set()).add(cid)
+    sole = min(((sorted(ids)[0], name) for (_, name), ids in by.items() if len(ids) == 1), default=("?", "?"))
+    paired = min((cid for ids in by.values() if len(ids) == 2 for cid in ids
+                  if all(ids_ - {cid} for ids_ in by.values())), default="?")
+    return sole, paired
+
+
+SOLE, PAIRED = coverage_controls()
+with open(os.path.join(HERE, "controls.toml"), "rb") as manifest:
+    # What JUDGED (alias:1, below) is confirmed by, as the file says.
+    JUDGED_CONFIRMED = next((c.get("confirmed", "seeded") for c in tomllib.load(manifest)["control"]
+                             if c.get("id") == "alias:1"), "?")
 with open(os.path.join(HERE, "controls.toml"), encoding="utf-8") as manifest:
     # The first two `[[control]]` tables, as written: an honest edit puts them in the other order.
     FIRST_TABLES = (re.split(r"(?m)^(?=\[\[control\]\]\n)", manifest.read()) + ["", ""])[1:3]
@@ -282,7 +331,7 @@ ATTACKS = [
      '    ("weaken an ensures on a shipped ' + 'function"', '    ("weaken an ensures on a shipped function_"', "changed"),
     ("the lock rewritten to hide a statement", "gate/STATEMENTS.lock",
      "  pub const DNS_PORT: u16 = 53;", "  pub const DNS_PORT: u16 = 54;", "changed"),
-    ("a row of the recorded run deleted", "gate/results/run-1.tsv", ("line", "alias:1\t"), "", "changed"),
+    ("a row of the recorded run deleted", "gate/" + RUN_FILE, ("line", "alias:1\t"), "", "changed"),
     ("the scan that names each recorded place's function edited", "gate/scan.py",
      '"nearest fn header above: " + near', '"nearest fn header above: "', "changed"),
     ("a theorem the index cites, renamed in its file", "src/row.rs", "pub proof fn theorem_v3(",
@@ -405,8 +454,10 @@ PLANTS = [
 
 
 def copy_gate(gate):
-    """The gate's files, copied into `gate` at the same relative paths."""
-    for name in GATE_FILES:
+    """The gate's files and every file of results/, copied into `gate` at the same relative paths."""
+    results = sorted(os.path.join("results", name) for name in os.listdir(os.path.join(HERE, "results"))
+                     if os.path.isfile(os.path.join(HERE, "results", name)))
+    for name in list(GATE_FILES) + results:
         os.makedirs(os.path.dirname(os.path.join(gate, name)), exist_ok=True)
         shutil.copy(os.path.join(HERE, name), os.path.join(gate, name))
 
@@ -609,9 +660,9 @@ SCRIPT_PLANTS = [
     ("a module the environment points at that answers controls.py's import", "planted/tomllib.py", True,
      ["controls.py", "--check"], False, ": clean"),
     ("a module beside the coverage report that answers its import", "gate/tomllib.py", False,
-     ["coverage-by-statement.py", "run-1"], False, " statements; "),
+     ["coverage-by-statement.py", RUN], False, " statements; "),
     ("a module beside controls.py that answers the import a re-judge makes after it loads scan.py", "gate/glob.py",
-     False, ["controls.py", "--judge", "--run-id", "run-1", "--rejudge", "selftest"], True, "--judge: "),
+     False, ["controls.py", "--judge", "--run-id", RUN, "--rejudge", "selftest"], True, "--judge: "),
 ]
 
 
@@ -621,7 +672,7 @@ def judge_fixture(scratch, crate, gate, message, run_id="selftest", run_info=Non
     --judge` that read it into results/<run_id>.tsv."""
     cut, run, copy = os.path.join(scratch, "cut"), os.path.join(scratch, "run"), "copy"
     shutil.copytree(os.path.join(crate, "src"), os.path.join(cut, copy, "src"))
-    with open(os.path.join(gate, "results", "run-1.tsv"), encoding="utf-8") as file:
+    with open(os.path.join(gate, RUN_FILE), encoding="utf-8") as file:
         named = re.match(r"# run [^;]+; tree ([0-9a-f]+); verifier Verus (\S+);", file.readline())
     tree, version = named.groups() if named else ("0000000000000000", "0.0")
     with open(os.path.join(cut, "copies.tsv"), "w", encoding="utf-8") as file:
@@ -631,9 +682,10 @@ def judge_fixture(scratch, crate, gate, message, run_id="selftest", run_info=Non
         with open(os.path.join(run, "RUN-INFO.txt"), "w", encoding="utf-8") as file:
             file.write(run_info)
     with open(os.path.join(run, copy, "eq.txt"), "w", encoding="utf-8") as file:
-        file.write(message + "verification results:: 891 verified, 1 errors\n")
+        # --judge compares the counts with nothing: any verified count above 0 serves.
+        file.write(message + "verification results:: 1 verified, 1 errors\n")
     with open(os.path.join(run, copy, "jq.json"), "w", encoding="utf-8") as file:
-        file.write('{"verus": {"version": "%s"}, "verification-results": {"verified": 891, "errors": 1}, '
+        file.write('{"verus": {"version": "%s"}, "verification-results": {"verified": 1, "errors": 1}, '
                    '"times-ms": {"smt": {"smt-run-module-times": []}}}\n' % version)
     return [run, "--cut-dir", cut, "--rlimit", "0.3", "--seed", "default", "--run-id", run_id,
             "--crate", os.path.join(crate, "src")]
@@ -662,37 +714,38 @@ CONTROLS = [
      [("gate/controls.toml", ("control", "flow:Z-5", '["theorem_g6m_the_box_is_heard_after_its_fin"]'), '["new"]')],
      None),
     # The run that counts is bound to the crate and to the controls as they are.
-    ("the recorded run names another tree", [("gate/results/run-1.tsv", f"; tree {RUN_TREE};", "; tree 0123456789abcdef;")],
+    ("the recorded run names another tree", [("gate/" + RUN_FILE, f"; tree {RUN_TREE};", "; tree 0123456789abcdef;")],
      "names the tree 0123456789abcdef"),
-    ("a row on another tree", [("gate/results/run-1.tsv", f"alias:1\ttree {RUN_TREE}\t", "alias:1\ttree 0123456789abcdef\t")],
-     "alias:1: its row in run-1 is on 'tree 0123456789abcdef'"),
-    ("a row whose evidence is not its control's", [("gate/results/run-1.tsv", RUN_ROWS["alias:1"]["evidence"],
+    ("a row on another tree", [("gate/" + RUN_FILE, f"alias:1\ttree {RUN_TREE}\t", "alias:1\ttree 0123456789abcdef\t")],
+     f"alias:1: its row in {RUN} is on 'tree 0123456789abcdef'"),
+    ("a row whose evidence is not its control's", [("gate/" + RUN_FILE, RUN_ROWS["alias:1"]["evidence"],
                                                   RUN_ROWS["alias:10"]["evidence"])],
-     "alias:1: its row in run-1 is of other evidence than the control"),
-    ("a live control with no row", [("gate/results/run-1.tsv", ("line", "alias:1\t"), "")],
+     f"alias:1: its row in {RUN} is of other evidence than the control"),
+    ("a live control with no row", [("gate/" + RUN_FILE, ("line", "alias:1\t"), "")],
      "alias:1: live, and no row in the runs that count"),
     ("a live control whose edit is changed after the run", [("gate/controls.toml", ("control", "alias:1", 'replacement = "'),
                                                              'replacement = "  ')],
-     "alias:1: its row in run-1 is of other evidence than the control"),
+     f"alias:1: its row in {RUN} is of other evidence than the control"),
     ("a live control whose fail_in is narrowed after the run", [("gate/controls.toml", ("control", "flow:L-10",
-     '"Flows::new", "theorem_g6c_life"]'), '"Flows::new"]')], "flow:L-10: its row in run-1 is of other evidence"),
-    ("a row whose places are outside its control's fail_in", [("gate/results/run-1.tsv", "\t".join(
+     '"Flows::new", "theorem_g6c_life"]'), '"Flows::new"]')], f"flow:L-10: its row in {RUN} is of other evidence"),
+    ("a row whose places are outside its control's fail_in", [("gate/" + RUN_FILE, "\t".join(
         RUN_ROWS["alias:1"][k] for k in ("evidence", "verdict", "verified", "errors", "places")) + "\t", "\t".join(
         RUN_ROWS["alias:1"][k] for k in ("evidence", "verdict", "verified", "errors")) + "\talias.rs:238 alias_spec\t")],
-     "alias:1: its row in run-1 is not a rejection within its fail_in"),
-    ("a row of no live control", [("gate/results/run-1.tsv", "\nalias:1\t", "\nalias:1x\t")],
-     "alias:1x: a row in run-1, and no live verus control of that id"),
-    ("a run that counts and is not there", [("gate/controls.toml", 'runs = ["run-1"]', 'runs = ["run-1", "run-2"]')],
-     "run-2: no results/run-2.tsv"),
-    ("a theorem's last control removed, with its row", [("gate/controls.toml", ("control", "answer:Z-1"), ""),
-                                                        ("gate/results/run-1.tsv", ("line", "answer:Z-1\t"), "")],
-     "theorem_ta4_no_room_is_quota_or_capacity: a theorem the index cites, and the place of no live control"),
-    ("one of a theorem's two controls removed, with its row", [("gate/controls.toml", ("control", "ag-cPL2-DA8"), ""),
-                                                               ("gate/results/run-1.tsv", ("line", "ag-cPL2-DA8\t"), "")],
+     f"alias:1: its row in {RUN} is not a rejection within its fail_in"),
+    ("a row of no live control", [("gate/" + RUN_FILE, "\nalias:1\t", "\nalias:1x\t")],
+     f"alias:1x: a row in {RUN}, and no live verus control of that id"),
+    ("a run that counts and is not there", [("gate/controls.toml", f'runs = ["{RUN}"]',
+                                             f'runs = ["{RUN}", "{ABSENT_RUN}"]')],
+     f"{ABSENT_RUN}: no results/{ABSENT_RUN}.tsv"),
+    ("a theorem's last control removed, with its row", [("gate/controls.toml", ("control", SOLE[0]), ""),
+                                                        ("gate/" + RUN_FILE, ("line", SOLE[0] + "\t"), "")],
+     f"{SOLE[1]}: a theorem the index cites, and the place of no live control"),
+    ("one of a theorem's two controls removed, with its row", [("gate/controls.toml", ("control", PAIRED), ""),
+                                                               ("gate/" + RUN_FILE, ("line", PAIRED + "\t"), "")],
      None),
     ("a live control's description corrected: its run still binds it", [("gate/controls.toml", ("control", "alias:1",
      'what = "A listener of our own'), 'what = "A listener of its own')], None),
-    ("a comment added to the controls", [("gate/controls.toml", 'runs = ["run-1"]\n', 'runs = ["run-1"]\n# A note.\n')],
+    ("a comment added to the controls", [("gate/controls.toml", f'runs = ["{RUN}"]\n', f'runs = ["{RUN}"]\n# A note.\n')],
      None),
 ]
 
@@ -723,7 +776,7 @@ JUDGE = [
      None, []),
     ("the row binds the control's text as the cut wrote it", REJECTED, None, "d" * 64, "\t" + "d" * 64 + "\t", None, []),
     ("a control with no `confirmed` is seeded, for --judge as for --confirm", REJECTED, None, None,
-     "\tSEEDED fail_in, never run before", None, [("gate/controls.toml", ("control", JUDGED, 'confirmed = "run-1"\n'), "")]),
+     "\tSEEDED fail_in, never run before", None, [("gate/controls.toml", ("control", JUDGED, f'confirmed = "{JUDGED_CONFIRMED}"\n'), "")]),
 ]
 
 # What --confirm RUN must leave in a copy of controls.toml: (what, edits before, {id: confirmed after}, or None for
@@ -731,15 +784,15 @@ JUDGE = [
 CONFIRM = [
     ("--confirm on the file as it stands writes it back byte for byte", [], None),
     ("a control written in another TOML spelling is confirmed all the same", [
-        ("gate/controls.toml", ("control", JUDGED, 'confirmed = "run-1"'), 'confirmed = "run-0"'),
+        ("gate/controls.toml", ("control", JUDGED, f'confirmed = "{JUDGED_CONFIRMED}"'), f'confirmed = "{ABSENT_RUN}"'),
         ("gate/controls.toml", ("control", JUDGED, 'fail_in = ["alias_open"]'), 'fail_in = ["alias_open", "alias_spec"]'),
         ("gate/controls.toml", ("control", JUDGED, f'id = "{JUDGED}"\n'), f'id="{JUDGED}"\n')],
-     {JUDGED: "run-1"}),
+     {JUDGED: RUN}),
 ]
 
 
 def confirm_attempt(what, edits, after, verbose):
-    """Runs the copy of `controls.py --confirm run-1` on an edited copy of controls.toml and reads the file it leaves."""
+    """Runs the copy of `controls.py --confirm RUN` on an edited copy of controls.toml and reads the file it leaves."""
     with tempfile.TemporaryDirectory(dir=HERE, prefix=".selftest-") as scratch:
         gate = os.path.join(scratch, "gate")
         copy_gate(gate)
@@ -751,7 +804,7 @@ def confirm_attempt(what, edits, after, verbose):
         manifest = os.path.join(gate, "controls.toml")
         with open(manifest, encoding="utf-8") as file:
             before = file.read()
-        done = subprocess.run([sys.executable, "-I", "-B", os.path.join(gate, "controls.py"), "--confirm", "run-1"],
+        done = subprocess.run([sys.executable, "-I", "-B", os.path.join(gate, "controls.py"), "--confirm", RUN],
                               capture_output=True, text=True, check=False)
         with open(manifest, encoding="utf-8") as file:
             text = file.read()
