@@ -534,15 +534,21 @@ async fn stream_workspace_patches_preserves_entry_modes() {
 /// changing the body, which is how the forged-header case is
 /// reproduced.
 async fn tar_zst_raw(entries: &[(&str, &[u8], async_tar::EntryType, Option<u64>)]) -> Vec<u8> {
-    let mut tar = async_tar::Builder::new(Vec::new());
+    // Written by hand: `async_tar::Builder` refuses a body whose length
+    // differs from the header's size.
+    let mut tar_bytes = Vec::new();
     for (path, contents, entry_type, declared_size) in entries {
         let mut header = async_tar::Header::new_gnu();
+        header.set_path(path).unwrap();
         header.set_size(declared_size.unwrap_or(contents.len() as u64));
         header.set_mode(0o644);
         header.set_entry_type(*entry_type);
-        tar.append_data(&mut header, path, *contents).await.unwrap();
+        header.set_cksum();
+        tar_bytes.extend_from_slice(header.as_bytes());
+        tar_bytes.extend_from_slice(contents);
+        tar_bytes.resize(tar_bytes.len().next_multiple_of(512), 0);
     }
-    let tar_bytes = tar.into_inner().await.unwrap();
+    tar_bytes.resize(tar_bytes.len() + 1024, 0);
     let mut encoder = async_compression::tokio::write::ZstdEncoder::new(Vec::new());
     encoder.write_all(&tar_bytes).await.unwrap();
     encoder.shutdown().await.unwrap();
