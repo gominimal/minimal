@@ -18,7 +18,8 @@ on:
 
 env:
     CARGO_TERM_COLOR: always
-    # Pin EXACTLY, and keep it equal to scripts/verus.sh's default: the
+    # Pin EXACTLY, and keep it equal to scripts/verus.sh's own pin, which the
+    # script checks the installed release against: the
     # verified count and the proofs' resource use move between releases.
     VERUS_VERSION: 0.2026.11.02.8bf68ee
 

@@ -62,7 +62,7 @@
 # 16 GB scope; no OOM event in any run. sessions sets the peak. On
 # GitHub-hosted CI (run 37364930742, "CI (Kani proofs)", 2026-10-05,
 # ubuntu-24.04) all 27 harnesses passed, minvmd in about 66 s.
-# netcore (2026-11-27, Kani 0.68.0, the lab box, 4 CPUs, a 14 GB scope
+# netcore (2026-11-27, Kani 0.68.0, a 4-CPU machine, a 14 GB scope
 # with swap off): the default set, 112/112 at --jobs 4, in 933 s at a
 # 9.1 GB peak; each heavy harness alone in 1130 s, 472 s and 379 s at
 # 8.1, 8.6 and 8.8 GB. With a heavy one among four at once the scope
