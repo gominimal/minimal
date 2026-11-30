@@ -587,8 +587,8 @@ Two caveats on that per-channel model:
 ## Listing loadouts
 
 [`min loadout list`](./cli-min.md#loadout-list-alias-ls) (alias:
-`min loadout ls`) enumerates every `*.toml` file in the loadouts
-directory, one row per file:
+`min loadout ls`) lists every loadout in the loadouts directory, in both
+layouts, one row per loadout that loads, plus the built-in `default` row:
 
 ```
   NAME                DESCRIPTION                           CONTRIBUTES
