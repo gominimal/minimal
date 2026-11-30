@@ -24,6 +24,13 @@
 # is not a measure of what the contracts say. A change that adds or removes a
 # verified function changes the count on purpose, in the same commit.
 #
+# Verus runs with --no-cheating, the mode its guide recommends: Verus itself
+# refuses assume and admit, external_body, assume_specification and
+# assume_termination, in any spelling of the source. What that mode does not
+# see (a function made external, an attribute or a contract dropped or
+# weakened) the locks catch: the account's list of checked functions and the
+# statements' text.
+#
 # Fails closed: a missing tool, another version, no summary line, any error,
 # or any other count is a failure.
 
@@ -41,6 +48,12 @@ VERUS_VERSION="0.2026.11.02.8bf68ee"
 # z3 4.16.0, the solver the packaged Verus is pointed at. Another z3 can change
 # both what passes and the margin.
 VERUS_RLIMIT="${VERUS_RLIMIT:-0.3}"
+# A tighter limit may be asked for (the seeds check runs 0.2); a looser one may
+# not, so a run cannot pass by giving the solver more room than the lane does.
+if ! awk -v r="$VERUS_RLIMIT" 'BEGIN { exit !(r + 0 > 0 && r + 0 <= 0.3) }'; then
+    echo "verus.sh: VERUS_RLIMIT=$VERUS_RLIMIT: the lane allows 0.3 or less, and more than 0" >&2
+    exit 1
+fi
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 failed=0
@@ -88,7 +101,7 @@ expect() {
     status=0
     log="$(mktemp -d)"
     (cd "$root/crates/$crate" &&
-        verus --edition=2024 --crate-type=lib --rlimit "$VERUS_RLIMIT" \
+        verus --edition=2024 --crate-type=lib --rlimit "$VERUS_RLIMIT" --no-cheating \
             --log vir --log-dir "$log" src/lib.rs) >"$out" 2>&1 || status=$?
     line="$(grep 'verification results::' "$out" | tail -n 1 || true)"
     if [ "$status" -ne 0 ] || [ "$line" != "verification results:: $want verified, 0 errors" ]; then
@@ -152,6 +165,6 @@ locks() {
     fi
 }
 
-expect netcore 714
+expect netcore 716
 
 exit "$failed"

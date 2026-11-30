@@ -105,7 +105,9 @@ FILES = [
 # Beside printable ASCII and the line feed, the characters a file may hold. Source and manifest: none.
 ALSO_IN_DOCUMENTS = "…′→″§−·"
 
-# Verus's ways to accept something unproved, and ways to hide code. None may appear on a line of code.
+# Ways to hide code from the verifier, and Verus's ways to accept something unproved. None may appear on a line of
+# code. The authority on the second kind is Verus's --no-cheating (scripts/verus.sh), which refuses them in any
+# spelling; these lines only catch them early, in review, and are not relied on.
 FORBIDDEN = [
     r"\bassume\s*\(", r"\bassume_\b", r"\badmit\s*\(\s*\)", r"\badmit_\b", r"\bassume_specification\b",
     r"\bverus_builtin\b", r"\bbuiltin\s*::", r"\bexternal_body\b", r"\bexternal\b", r"\bexternal_fn_specification\b",

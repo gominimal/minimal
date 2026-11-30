@@ -63,9 +63,7 @@ Ids are stable. An id that no longer names an assumption is listed at the end wi
 
 ## About the tools
 
-| Id | The kernel relies on | Rests on it | Check | State |
-|---|---|---|---|---|
-| NT1 | For a function whose contract returns a ghost result (two: `Slab::lower` and `Slab::place`), the body the verifier checks under its generated name is the body an ordinary build compiles under the function's own name. The attribute emits the item twice: the verified one, and a stub under the function's own name marked `external_body` with a false precondition, which no verified code can call | SB1's bound on the entries a search reads, and through `lower` and `place` every lookup and insert of the three record modules | On the pinned verifier: a caller of `place` without `proof_with!` is rejected at the call; with the two ghost results removed in a copy, the crate passes `--no-cheating` | probed on the pinned verifier. The crate as it stands does not pass `--no-cheating`, which refuses any `external_body`; these two functions are the flag's only refusals |
+None. The crate passes Verus's `--no-cheating` (`scripts/verus.sh`), so nothing in it is taken without a proof; the one row this section had, NT1, is closed (below).
 
 ## Not assumptions
 
@@ -84,6 +82,7 @@ Ids are stable. An id that no longer names an assumption is listed at the end wi
 | NC31 | Closed in the kernel: `answer::answer` has no length precondition; a list longer than 65,535 changes no table (`Answer::TooMany`) |
 | NC34 | Was about a comparison this crate does not ship |
 | NC37 | Closed by the types: decisions take `policy::Rules`, which only `Effective::rules` makes |
+| NT1 | Closed by the code: no function returns a ghost result, so the attribute writes no `external_body` stub. `Slab::lower_counted` and `Slab::place_counted` return SB1's count as an ordinary result, and the crate passes `--no-cheating`, which `scripts/verus.sh` runs with |
 | NM1 | Was about a comparison this crate does not ship |
 | NM2 | Was about a comparison this crate does not ship |
 | NM3 | Was about a comparison this crate does not ship |

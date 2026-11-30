@@ -28,11 +28,9 @@ and function with a contract that `statements.py --items` reads must be one
 function of Verus's account at the same file and line, of the same kind, and
 the reverse; what Verus checked and the text does not list must be the
 `clone` a `derive(Clone)` writes; what Verus saw and did not check must be
-what a derive writes or a constant. Only two functions may be marked
-external_body: `slab::Slab::lower` and `slab::Slab::place`, the stubs the
-attribute that gives a function a ghost result writes, each beside its
-verified body `_VERUS_VERIFIED_<name>`. Each stub must also be uncallable
-(`requires false`, no guarantee); a third, or a missing twin, fails.
+what a derive writes or a constant. No function may be marked external_body:
+Verus refuses one under `--no-cheating` (scripts/verus.sh), and this check
+refuses it in the account as well.
 
 The dump is a file, so the check is only as good as the dump: it must come
 from the source the text lock describes. Producing it needs Verus, on the
@@ -80,10 +78,6 @@ KINDS = {("Spec", "Function"): "spec", ("Proof", "Function"): "proof", ("Exec", 
 # Marks that say Verus takes a function's statement without checking its body.
 TRUST = {":is_external_body": "external_body", ":exec_assume_termination": "assumes_termination",
          ":exec_allows_no_decreases_clause": "no_decreases_allowed", ":is_unsafe": "unsafe"}
-# The functions the ghost-result attribute writes twice: a stub marked external_body under the name, and
-# the verified body under `_VERUS_VERIFIED_<name>`. Exactly these, as (file, impl type, name).
-TWINS = {("src/slab.rs", "Slab", "lower"), ("src/slab.rs", "Slab", "place")}
-TWIN = "_VERUS_VERIFIED_"
 # What each derive writes, by the name Verus reports. A checked type's `clone` is checked.
 DERIVED = {"Debug": "fmt", "PartialEq": "eq", "Eq": "assert_fields_are_eq", "Clone": "clone"}
 SPAN = re.compile(r'"(?:.*/)?(src/[a-z]+\.rs):(\d+):(\d+): (\d+):(\d+) \(#(\d+)\)"')
@@ -287,7 +281,6 @@ def disagreements(functions, unchecked, types, items):
     for item in items:
         at[(item["file"], item["line"], item["name"])].append(item)
     claimed = collections.Counter()
-    twins_seen = collections.defaultdict(set)
     for name, entry in sorted(functions.items()):
         last = name.split("::")[-1]
         file, line = entry["file"], entry["line"]
@@ -299,8 +292,7 @@ def disagreements(functions, unchecked, types, items):
             else:
                 claimed[(file, owners[0]["line"], owners[0]["name"], "clone")] += 1
             continue
-        twin = last.startswith(TWIN)
-        source_name = last[len(TWIN):] if twin else last
+        source_name = last
         there = [item for item in at.get((file, line, source_name), []) if item["kind"] != "type"]
         if len(there) != 1:
             out.append(f"Verus has {readable(name)} ({entry['kind']}) at {file}:{line}; the text lists no such item there")
@@ -308,15 +300,6 @@ def disagreements(functions, unchecked, types, items):
         item = there[0]
         if item["kind"] != entry["kind"]:
             out.append(f"{readable(name)} at {file}:{line} is {entry['kind']} to Verus and {item['kind']} to the text")
-        if (file, item.get("owner"), source_name) in TWINS and item["kind"] == "exec":
-            twins_seen[(file, item.get("owner"), source_name)].add(
-                "verified" if twin and not entry["marks"] else
-                "stub" if not twin and entry["marks"] == ["external_body", "requires_false", "no_body"]
-                and entry["ensures"] == 0 else f"other {entry['marks']}")
-            claimed[(file, line, source_name, "twin" if twin else "stub")] += 1
-            continue
-        if twin:
-            out.append(f"{readable(name)}: a generated verified body for a function that is not one of the two known twins")
         if entry["marks"] and not (entry["kind"] == "spec" and set(entry["marks"]) <= {"opaque"}):
             out.append(f"{readable(name)} at {file}:{line} is marked {','.join(entry['marks'])} by Verus")
         if entry["kind"] == "spec" and ("opaque" in entry["marks"]) != bool(item.get("opaque")):
@@ -324,14 +307,10 @@ def disagreements(functions, unchecked, types, items):
         if item["kind"] == "exec" and not item.get("contract"):
             out.append(f"{readable(name)} at {file}:{line}: checked by Verus, and held whole by the text, without a contract")
         claimed[(file, line, source_name, item["kind"])] += 1
-    for key in sorted(TWINS):
-        if twins_seen.get(key) != {"verified", "stub"}:
-            out.append(f"the generated pair for {key[1]}::{key[2]} in {key[0]} is not one verified body and one "
-                       f"external_body stub: {sorted(twins_seen.get(key, ()))}")
     for item in items:
         where = (item["file"], item["line"], item["name"])
         if item["kind"] in ("spec", "proof") or (item["kind"] == "exec" and item.get("contract")):
-            want = 2 if (item["file"], item.get("owner"), item["name"]) in TWINS else 1
+            want = 1
             got = sum(count for key, count in claimed.items() if key[:3] == where and key[3] != "clone")
             if got != want:
                 out.append(f"the text lists {item['kind']} {item['name']} at {item['file']}:{item['line']}; "
