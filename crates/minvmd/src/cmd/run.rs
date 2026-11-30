@@ -695,6 +695,30 @@ fn post_switch_forwarder(
         .map_err(|error| SwitchNoAnswer { error, written })
 }
 
+/// Writes all of `bytes` as `write_all` does, retrying an interrupted
+/// write, and sets `written` once a write takes a byte. Not `write_all`:
+/// its error loses how much was written, and a write that took no byte bound
+/// nothing.
+#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
+fn write_counting(
+    out: &mut impl std::io::Write,
+    bytes: &[u8],
+    written: &mut bool,
+) -> std::io::Result<()> {
+    let mut unsent = bytes;
+    while !unsent.is_empty() {
+        let took = match out.write(unsent) {
+            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+            Ok(took) => took,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        unsent = unsent.get(took..).unwrap_or_default();
+        *written = true;
+    }
+    Ok(())
+}
+
 /// The exchange of [`post_switch_forwarder`] on a connected `switch`.
 /// `written` is set once a write takes a byte of the request.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
@@ -704,7 +728,7 @@ fn switch_exchange(
     body: &str,
     written: &mut bool,
 ) -> std::io::Result<(u16, String)> {
-    use std::io::{Read as _, Write as _};
+    use std::io::Read as _;
     switch.set_read_timeout(Some(MIRROR_SWITCH_TIMEOUT))?;
     switch.set_write_timeout(Some(MIRROR_SWITCH_TIMEOUT))?;
     let request = format!(
@@ -712,17 +736,7 @@ fn switch_exchange(
          Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    // Not write_all: its error loses how much was written, and a write that
-    // took no byte bound nothing.
-    let mut unsent = request.as_bytes();
-    while !unsent.is_empty() {
-        let took = switch.write(unsent)?;
-        if took == 0 {
-            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
-        }
-        unsent = unsent.get(took..).unwrap_or_default();
-        *written = true;
-    }
+    write_counting(switch, request.as_bytes(), written)?;
     let mut answer = Vec::with_capacity(256);
     let mut chunk = [0u8; 1024];
     loop {
@@ -3994,6 +4008,42 @@ fn await_publish_report(
 
 #[cfg(test)]
 mod tests {
+    /// A writer that refuses its first write as interrupted, then takes at
+    /// most three bytes a call.
+    struct Hiccup {
+        interrupted: bool,
+        got: Vec<u8>,
+    }
+
+    impl std::io::Write for Hiccup {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            let took = bytes.len().min(3);
+            self.got
+                .extend_from_slice(bytes.get(..took).unwrap_or_default());
+            Ok(took)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_interrupted_write_is_retried_and_the_request_goes_whole() {
+        let mut out = Hiccup {
+            interrupted: false,
+            got: Vec::new(),
+        };
+        let mut written = false;
+        super::write_counting(&mut out, b"POST /x", &mut written)
+            .expect("an interrupted write is retried");
+        assert_eq!(out.got, b"POST /x");
+        assert!(written);
+    }
+
     // BEP-043: the daemon's start path sends a live box's revocation to the
     // proxy's control socket under the home directory.
     #[test]

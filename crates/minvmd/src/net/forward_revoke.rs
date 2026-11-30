@@ -628,10 +628,12 @@ async fn post_forwarder(
         // that took no byte bound nothing.
         let mut sent = 0;
         while sent < request.len() {
-            let took = switch.write(&request[sent..]).await?;
-            if took == 0 {
-                return Err(io::Error::from(io::ErrorKind::WriteZero));
-            }
+            let took = match switch.write(&request[sent..]).await {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                Ok(took) => took,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
             sent += took;
             written = true;
         }
