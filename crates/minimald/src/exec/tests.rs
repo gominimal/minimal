@@ -2233,7 +2233,7 @@ async fn a_slow_client_gets_all_output_and_the_status_of_a_command_that_exits_mi
 
 /// A destroy reaches a command whose output write waits on the client: the
 /// destroy is acted on inside the process's `wait`, which the parked write
-/// now polls. The destroy and the client's loss are both ready when the
+/// polls. The destroy and the client's loss are both ready when the
 /// bridge next runs; the exit the destroy causes is taken first, so the
 /// status is the command's own and the destroy notice is written. A write
 /// raced only against the loss would kill the command itself, with no

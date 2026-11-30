@@ -1286,8 +1286,8 @@ where
 /// writes does, and the process, whose exit is recorded and ends the loop
 /// once the write is done. A client that has gone without a word (a russh
 /// writer at zero window waits on a window grant that a dead session never
-/// sends) can no longer keep its command running. An input bound is not
-/// raced: it ends the exec once the write is done, as before.
+/// sends) cannot keep its command running. An input bound is not raced: it
+/// ends the exec once the write is done.
 ///
 /// On an SSH-channel write failure or client disconnect we stop and
 /// `start_kill` the child: with no one reading its output the pipe
@@ -1995,10 +1995,10 @@ where
 ///
 /// The one end a channel write is given up for. An input bound
 /// ([`ExecEnd::InputHeldOver`], [`ExecEnd::InputHeldUnstarted`]) ends the
-/// exec between writes, as it did before writes were raced: the client is
-/// still there, so a write under way finishes and the client then gets the
-/// notice that names the bound. Waits on a clone of `end`, so an end it
-/// passes over is still unseen for the `changed()` in [`bridge_one`]'s loop.
+/// exec between writes: the client is still there, so a write under way
+/// finishes and the client then gets the notice that names the bound. Waits
+/// on a clone of `end`, so an end it passes over is still unseen for the
+/// `changed()` in [`bridge_one`]'s loop.
 pub(super) async fn until_client_lost(end: &watch::Receiver<Option<ExecEnd>>) {
     let mut end = end.clone();
     let lost = end

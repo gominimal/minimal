@@ -407,9 +407,9 @@ impl Client {
         // idle-but-alive sessions.
         let config = Arc::new(russh::client::Config::default());
         // The library's session loop writes its whole send buffer before it
-        // reads again, and so may the daemon's, including a VM guest that
-        // predates this. Reading ahead while a write is blocked keeps the two
-        // from waiting on each other.
+        // reads again, and so may the daemon's, including a VM guest built
+        // before the wrapper. Reading ahead while a write is blocked keeps the
+        // two from waiting on each other.
         let stream = common::read_while_writing::ReadWhileWriting::new(stream);
         let handshake = async {
             let mut handle = russh::client::connect_stream(config, stream, MinimalClientHandler)
