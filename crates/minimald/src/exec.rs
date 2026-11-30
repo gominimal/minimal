@@ -1071,6 +1071,24 @@ mod logged_command_tests {
             "min://argv not-json --token <redacted:len=6>"
         );
     }
+
+    /// A header under a credential name inside a shell command loses its
+    /// value, in the `min://shell` form and in a shell line given as an
+    /// argv element.
+    #[test]
+    fn a_header_inside_a_shell_command_is_masked() {
+        assert_eq!(
+            logged_command("min://shell curl -H 'X-Api-Key: abc123' https://example.test/"),
+            "min://shell curl -H 'X-Api-Key: <redacted:len=6>' https://example.test/"
+        );
+        let logged = logged_command(&argv(&[
+            "sh",
+            "-c",
+            "curl -H 'X-Api-Key: abc123' https://example.test/",
+        ]));
+        assert!(!logged.contains("abc123"), "{logged}");
+        assert!(logged.contains("X-Api-Key: <redacted:len=6>"), "{logged}");
+    }
 }
 
 #[cfg(test)]
