@@ -213,8 +213,7 @@ attaches this terminal to it. `ENTRY` names a `[sessions.<name>]` entry, or a
 | Argument or flag | Description |
 |------------------|-------------|
 | `ENTRY` | The session entry to start. Optional |
-| `--name <NAME>` | Name the box. With `--new`, the box is named `<NAME>-<n>` |
-| `--new` | Create another box from the entry, named `<name>-<n>`, even when a running box holds the entry's name |
+| `--name <NAME>` | Name the box. This replaces the `[box] name` in `minimal.toml` |
 | `--detach` | Create the box, print its id and return. This terminal is not attached to the box |
 | `--network <none\|host_ip\|own_ip>` | Override of the entry's `network.mode`: the box gets this network mode. Without the flag, the box takes the entry's `network.mode`, else `host_ip`. The old hyphenated spellings `no-net`, `host-net`, and `own-ip` still work for one release, with a one-line hint naming the current spelling |
 | `--ingress <EXT:INT[/PROTO]>` | Override of the entry's `network.ingress`: each use adds one port mapping, `EXT:INT[/PROTO]` (PROTO = tcp or udp, default tcp). Requires `--network own_ip` |
@@ -270,7 +269,8 @@ The command refuses these starts before it creates a box:
 | An entry in `minimal.toml` has a type that is not built in, or a `[boxes.<name>]` entry has no `type`. The command refuses only when `ENTRY` names that entry, or when the start must count the entries to pick one | 2 |
 | No terminal, and no `--detach` | 2 |
 | `--no-loadouts` and `--loadout` together | 2 |
-| A running box holds the box's name. Pass `--new` or `--name` to create the box | 2 |
+| A box on the host already has the name from `--name` or `[box] name`, in any state. Pass another `--name` to create the box | 2 |
+| The name from `--name` or `[box] name` breaks a box-name rule. A box name is one DNS label. It must not be a reserved name (`host`, `local`, `localhost`, `minimald` or `self`, in any case), and it must not have the form of a box id | 3 |
 
 An invalid `minimal.toml` ends the command with exit code 3.
 
@@ -377,14 +377,35 @@ These are the [`box logs`](#box-logs), [`box stop`](#box-stop) and
 min task run [OPTIONS] <TASK> [ARGS]...
 ```
 
-Runs a task that the project's `minimal.toml` declares, in a box of its own
-named `<TASK>-<n>`. The command exits with the task's exit code. The task runs
-without a terminal. Its stdin, stdout and stderr are the command's. The box
-stays when the task ends: `min box show <TASK>-<n>` shows it and
-`min box rm <TASK>-<n>` removes it.
+Runs a task that the project's `minimal.toml` declares, in a box of its own.
+The command exits with the task's exit code. The task runs without a
+terminal. Its stdin, stdout and stderr are the command's. The box takes the
+name given with `--name`, else the task's `[box] name`. Without either, the
+host names the box `<project>-<TASK>`, and adds `-<n>` when a box already holds
+that name. The box stays when the task ends: `min box show <NAME>` shows it
+and `min box rm <NAME>` removes it.
+
+A name from `--name` or the task's `[box] name` is a written name. When a box
+on the host has the written name, in any state, the command refuses with exit
+code 2 and creates nothing. The refusal says that another box has the name.
+When you can read the box that has the name, the refusal names that box and
+its state. Where one fits, it names the command that goes back into that box,
+as on [`box start`](#box-start). It also names `min box rm <name>`, or
+`min box rm --force <name>` for a running box, which removes that box and
+frees the name. Every refusal names `min task run <TASK> --name <name>`, which
+starts a box from the task under another name.
+
+When the box takes a number, the command prints one line on stderr, also with
+`--detach`. The line names the name that the box took and the name that it did
+not get. When you can read the box that has that name, the line names that box
+and its state. It also names `min box attach`, `min box restart` or
+`min box logs` for that box. When the host reserves the name, or the name has
+the form of a box id, the line says so. The line always names `min box prune`,
+which removes stopped boxes.
 
 | Flag | Description |
 |------|-------------|
+| `--name <NAME>` | Name the box. This replaces the `[box] name` in minimal.toml |
 | `--detach` | Start the box, print its id and return. The task gets no input |
 | `--network <none\|host_ip\|own_ip>` | The box's network mode. Without the flag, the task's `network.mode`, else `host_ip` |
 
@@ -425,13 +446,31 @@ type, else the project's only entry.
 
 | Flag | Description |
 |------|-------------|
-| `--name <NAME>` | Name the box. With `--new`, the box is named `<NAME>-<n>` |
-| `--new` | Create another box from the entry, named `<name>-<n>`, even when a running box holds the entry's name |
+| `--name <NAME>` | Name the box. This replaces the `[box] name` in `minimal.toml` |
 | `--detach` | Create the box, print its id and return. This terminal is not attached to the box |
 
 The command takes every override flag of [`session start`](#session-start),
 with the same meaning. A task entry refuses `--ingress` and `--loadout` with
 exit code 2.
+
+When the name comes from `--name` or the entry's `[box] name`, and a box on
+the host has that name in any state, the command refuses with exit code 2 and
+creates nothing. The refusal says that the name is taken. When you can read
+the box that has the name, the refusal also names that box and its state. It
+names `min box attach <name>` for a box with a terminal, or
+`min box restart <name>` for a box that runs until stopped. It also names
+`min box rm <name>`, or `min box rm --force <name>` for a running box, which
+removes that box and frees the name. Every refusal names `--name <name>`,
+which starts a box from the entry under another name.
+
+When the name is derived and taken, the box takes the name with `-<n>` added.
+When the command does not attach this terminal, it prints one line on stderr.
+The line names the name that the box took and the name that it did not get.
+When you can read the box that has that name, the line names that box, its
+state, and `min box attach`, `min box restart` or `min box logs` for it. A
+reserved name, or a name in the form of a box id, is named as such. The line
+always names `min box prune`, which removes stopped boxes. A start that
+attaches this terminal prints no such line.
 
 ### `box run`
 
@@ -441,10 +480,31 @@ min box run [OPTIONS] <ENTRY> [ARGS]...
 
 Creates a box from an entry of the project, runs it without a terminal, and
 exits with its exit code. The command's stdin, stdout and stderr are the
-box's. Each run creates a new box, named `<ENTRY>-<n>`.
+box's. The box takes the name given with `--name`, else the entry's
+`[box] name`. Without either, the host names the box `<project>-<ENTRY>`,
+and adds `-<n>` when a box already holds that name.
+
+A name from `--name` or the entry's `[box] name` is a written name. When a box
+on the host has the written name, in any state, the command refuses with exit
+code 2 and creates nothing. The refusal says that another box has the name.
+When you can read the box that has the name, the refusal names that box and
+its state. Where one fits, it names the command that goes back into that box,
+as on [`box start`](#box-start). It also names `min box rm <name>`, or
+`min box rm --force <name>` for a running box, which removes that box and
+frees the name. Every refusal names `min box run <ENTRY> --name <name>`, which
+starts a box from the entry under another name.
+
+When the box takes a number, the command prints one line on stderr, also with
+`--detach`. The line names the name that the box took and the name that it did
+not get. When you can read the box that has that name, the line names that box
+and its state. It also names `min box attach`, `min box restart` or
+`min box logs` for that box. When the host reserves the name, or the name has
+the form of a box id, the line says so. The line always names `min box prune`,
+which removes stopped boxes.
 
 | Flag | Description |
 |------|-------------|
+| `--name <NAME>` | Name the box. This replaces the `[box] name` in minimal.toml |
 | `--detach` | Start the box, print its id and return. The box gets no input |
 | `--network <none\|host_ip\|own_ip>` | The box's network mode, as on [`task run`](#task-run) |
 
@@ -470,7 +530,7 @@ keep only the boxes that match. When you give both, a box must match both.
 |------|-------|-------------|
 | `--all` | | List the boxes of every project |
 | `--type <TYPE>` | | List only the boxes of this type, such as `session` or `task` |
-| `--parent <BOX>` | | List only the child boxes of this box: its id, the start of its id, or its name |
+| `--parent <BOX>` | | List only the child boxes of this box. Give the box's id, a prefix of the id or the name |
 | `--output json` | `-o` | Write the boxes as one JSON array, one object for each box, and nothing else |
 
 ### `box attach`
@@ -641,7 +701,11 @@ min box rename <BOX> <NEW_NAME>
 ```
 
 Gives a box a new name. The box keeps its id, its state and its files. The
-command refuses a name that a running box on the same host holds.
+command refuses a name that another box on the host has, in any state, with
+exit code 2. It refuses a name that breaks a box-name rule with exit code 3.
+A box name is one DNS label. It must not be a reserved name (`host`, `local`,
+`localhost`, `minimald` or `self`, in any case), and it must not have the form
+of a box id.
 
 ### `box show`
 
@@ -731,14 +795,30 @@ use another project, give `--repo-dir <DIR>` (short `-C`).
 `min box spec <ENTRY>` shows the spec that `min box start <ENTRY>` sends to
 the host, before any box exists. A comment or a `sources` field names the
 layer that set each value. A secret shows only as its reference, never as its
-value. The output also names the loadouts that `min box start` applies. When
-the entry declares a broker secret, the Box Egress Proxy rows follow.
+value. When the entry declares a broker secret, the Box Egress Proxy rows
+follow.
+
+The output names the loadouts that `min box start` applies, and the spec
+includes their values. A package, a variable or a lifecycle hook from a
+loadout names that loadout as its layer, such as `loadout dev`. Each
+variable of `env_vars` shows once, with the value that the box gets, and
+names the layer that set that value. With no `--loadout` and no
+`default_loadouts`, the `default` loadout applies: your `default` loadout
+file, or the built-in `default` loadout when there is no such file. An entry
+with `loadout_mode = "sealed"` applies no loadout.
+
+A variable whose name looks like a secret's, such as `GITHUB_TOKEN`, gets a
+warning on stderr. The warning names the layer that set the variable, and
+the loadout file for a variable from a loadout. Put a secret value in a
+`[secrets]` entry to keep it out of the spec.
 
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--output <toml\|json\|yaml>` | `-o` | The format of the spec. The default is `toml` |
 | `--network`, `--ingress`, `--allow-subnets`, `--allow-dns-hosts`, `--allow-protocols`, `--deny-subnets`, `--deny-all-egress` | | Overrides of the entry's `[network]` keys, as on [`session start`](#session-start) |
 | `--loadout <NAME>` | | Apply the named loadout, as on [`session start`](#session-start). Repeatable |
+| `--no-loadouts` | | Apply no loadouts, and not the config file's `default_loadouts` either. Cannot be combined with `--loadout` |
+| `--no-hooks` | | Show the spec with no lifecycle hook, from the loadouts or from `minimal.toml`, as a box started with `--no-hooks` stores it |
 
 A task entry refuses `--ingress` and `--loadout` with exit code 2, as
 `min box start` does.
@@ -746,6 +826,20 @@ A task entry refuses `--ingress` and `--loadout` with exit code 2, as
 `min box spec <BOX>` shows the spec that the box was created with, as its
 host stores it. It takes `-o` and no override flag. An override flag with a
 box gives exit code 2.
+
+The host does not yet store the packages that loadouts add, or any
+`env_vars`, in the spec of a box. The box still gets those packages and
+variables. `min box spec <ENTRY>` shows them when you pass it the same
+`--loadout` or `--no-loadouts` flags that you gave `min box start`.
+[#3257](https://github.com/gominimal/minimal/issues/3257) tracks storing them
+in the spec.
+
+The TOML form starts with the box's name and its origin, as the box's record
+holds them. The origin says whether a person wrote the name or the host
+derived it from the project name and the entry. After `min box rename`, the
+form shows the new name. A `[box] name` in the stored spec is the name the
+entry asks each new box from it to take. The form labels it so, because
+it is not the name of the box.
 
 The spec of a box lists its
 [lifecycle hooks](./loadouts.md#lifecycle_hooks---scripts-at-session-transition-points),

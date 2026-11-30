@@ -129,6 +129,11 @@ pub enum Error {
         path: String,
         layer: String,
     },
+    /// `[project] name` is not a DNS label (BOX-216). Carries the value as
+    /// written. The name is never converted. Exits 3.
+    InvalidProjectName {
+        value: String,
+    },
 }
 
 /// What is wrong with a key of an expanded box spec.
@@ -195,8 +200,11 @@ impl fmt::Display for EntryHeader<'_> {
     }
 }
 
-/// `words` with its first letter in upper case, to open a sentence.
-fn sentence_start(words: &str) -> String {
+/// `words` with its first letter in upper case, to open a sentence. A
+/// label that starts with a backtick, such as "`[sessions.dev]` in
+/// minimal.toml", is unchanged. The label builders keep labels lower case
+/// because most messages use them mid-sentence.
+pub(crate) fn sentence_start(words: &str) -> String {
     let mut chars = words.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
@@ -223,7 +231,8 @@ impl Error {
             | Error::LoadoutVarConflict { .. }
             | Error::RetiredVarKey { .. }
             | Error::InvalidVarName { .. }
-            | Error::ExportOutsideProject { .. } => Some(3),
+            | Error::ExportOutsideProject { .. }
+            | Error::InvalidProjectName { .. } => Some(3),
             _ => None,
         }
     }
@@ -463,11 +472,13 @@ impl fmt::Display for Error {
                 second,
             } => write!(
                 f,
-                "The variable `{name}` has two different values. {first} sets one \
+                "The variable `{name}` has two different values. {} sets one \
                  value, and {second} sets the other. A loadout cannot change a \
                  variable that is already set. Remove `{name}` from one of them, \
                  or add `{name}` to the `ignore` list under `[vars]` in \
-                 user_policy.toml to drop every value of `{name}`."
+                 user_policy.toml to drop every value of `{name}`.",
+                // The first layer starts a sentence. `second` is mid-sentence.
+                sentence_start(first)
             ),
             Error::RetiredVarKey { key, table, file } => match table {
                 Some(table) => write!(
@@ -503,6 +514,12 @@ impl fmt::Display for Error {
                  that holds minimal.toml or names that folder itself. Give \
                  the path of a file or folder inside that folder."
             ),
+            Error::InvalidProjectName { value } => write!(
+                f,
+                "[project] name = {value:?} in minimal.toml is not a DNS label. \
+                 A DNS label holds 1 to 63 ASCII letters, digits and `-`, with \
+                 no `-` at either end. Change [project] name to a DNS label."
+            ),
         }
     }
 }
@@ -537,6 +554,7 @@ impl std::error::Error for Error {
             Error::RetiredVarKey { .. } => None,
             Error::InvalidVarName { .. } => None,
             Error::ExportOutsideProject { .. } => None,
+            Error::InvalidProjectName { .. } => None,
         }
     }
 }
