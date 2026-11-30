@@ -4,7 +4,7 @@
 # A field left out has its default (controls.py DEFAULTS): clause and what empty, kind verus, confirmed seeded.
 # controls.py --format writes this file in this layout; --confirm writes it the same way.
 # `runs`: the run files of results/ that count; controls.py --check binds each live control to its one row there.
-runs = ["run-3"]
+runs = ["run-4"]
 [[control]]
 id = "added:A10"
 module = "added"
@@ -740,7 +740,7 @@ module = "finish"
 what = "a frame of the node that no judge was asked about comes out as an admitted reply"
 fail_in = ["dropped"]
 state = "live"
-reason = "unjudged now maps a node arm to Outcome::Node(ReplyFlow), which outcome_admits_spec admits, so FN1 is false. The exec mirror dropped (ensures r == unjudged(first)) still returns Misrouted and fails too."
+reason = "unjudged now maps a node arm to Outcome::Node(ReplyFlow), which outcome_ok passes, so FN1 is false. The exec mirror dropped (ensures r == unjudged(first)) still returns Misrouted and fails too."
 confirmed = "run-1"
 edit = [{file = "finish.rs", text = "            Arm::CohortDns => Outcome::CohortDns,\n            Arm::Row(_, _) => Outcome::Misrouted,\n            Arm::Node(_) => Outcome::Misrouted,\n            Arm::Cohort(_) => Outcome::Misrouted,\n        },\n    }\n}\n\n/// The first half names", replacement = "            Arm::CohortDns => Outcome::CohortDns,\n            Arm::Row(_, _) => Outcome::Misrouted,\n            Arm::Node(_) => Outcome::Node(NodeJudged::ReplyFlow),\n            Arm::Cohort(_) => Outcome::Misrouted,\n        },\n    }\n}\n\n/// The first half names"}]
 [[control]]
@@ -3725,7 +3725,7 @@ module = "judge"
 what = "the rule a row's frame is judged with is no longer known to be the rule computed for that frame"
 fail_in = ["split::theorem_sp1_the_rule_is_this_frames"]
 state = "live"
-reason = "BN1 reads judge::lemma_box_rule_own; its ensures now only unfolds box_rule into the opaque box_rule_at, which BN1 does not reveal, so box_rule(..) == box_name_spec(..) no longer follows. The lemma still verifies; its one other caller, split's SP1 twin, fails the same way. BN1 has no requires, so shape 2 is not available."
+reason = "SP1 reads judge::lemma_box_rule_own; its ensures now only unfolds box_rule into the opaque box_rule_at, which SP1 does not reveal, so that the rule is the one computed for the frame judged no longer follows. The lemma still verifies."
 confirmed = "run-1"
 edit = [{file = "judge.rs", text = "        lifts.box_name_dst == dst_of(s),\n    ensures\n        box_rule(lifts, s) == lifts.box_name,", replacement = "        lifts.box_name_dst == dst_of(s),\n    ensures\n        box_rule(lifts, s) == box_rule_at(lifts, dst_of(s)),"}]
 [[control]]
@@ -4114,7 +4114,7 @@ module = "judge"
 what = "a row's DNS admission can lift a frame whose stateless arm was not an undeclared subnet"
 fail_in = ["theorem_ep2_a_row_is_admitted_by_its_arm_or_a_named_way", "theorem_is2_row", "theorem_is1_row", "theorem_j2_no_port_opening_admits_a_frame_without_ports"]
 state = "live"
-reason = "row_post's Pinned arm no longer says liftable, so an admitting Pinned result need not have a == UndeclaredSubnet and EP2's second conjunct fails. judge_row and the lift lemmas still verify; IS2 (a), IS1 (a) and J2's gateway clause read the same fact and likely fail too, and gate/finish SP2 carry row_post on unchanged."
+reason = "row_post's Pinned arm no longer says liftable, so an admitting Pinned result need not have a == UndeclaredSubnet and EP2's second conjunct fails. judge_row and the lift lemmas still verify; IS2 (a), IS1 (a) and J2's gateway clause read the same fact and likely fail too,."
 confirmed = "run-1"
 edit = [{file = "judge.rs", text = "            &&& liftable(plan, rules, alias_open, sent)\n            &&& pin_lift(lifts, before.pins, sent, now_ms)\n", replacement = "            &&& pin_lift(lifts, before.pins, sent, now_ms)\n"}]
 [[control]]
@@ -7099,6 +7099,33 @@ state = "live"
 confirmed = "run-1"
 edit = [{file = "report.rs", text = "pub fn heard(h: Heard) -> Option<u8> {\n    match h {\n        Heard::ShortHeader => Some(SHORT_HEADER_IN),\n        Heard::Transport(_) => None,\n        Heard::LaterFragment => None,\n        Heard::NoPorts => None,\n        Heard::NotV4 => None,\n        Heard::Malformed(_) => Some(NO_FRAME_IN),", replacement = "pub fn heard(h: Heard) -> Option<u8> {\n    match h {\n        Heard::ShortHeader => Some(SHORT_HEADER_IN),\n        Heard::Transport(_) => None,\n        Heard::LaterFragment => None,\n        Heard::NoPorts => None,\n        Heard::NotV4 => None,\n        Heard::Malformed(_) => None,"}]
 [[control]]
+id = "ingress:M8"
+module = "ingress"
+clause = "IG4"
+what = "`delivers` delivers the proxy's opening packet toward a published port"
+fail_in = ["ingress::delivers"]
+state = "live"
+confirmed = "run-4"
+edit = [{file = "ingress.rs", text = "        Seen::ProxyOpening => false,\n", replacement = "        Seen::ProxyOpening => true,\n"}]
+[[control]]
+id = "ingress:M9"
+module = "ingress"
+clause = "IG4"
+what = "`delivers` delivers a new flow the reply table refused for room"
+fail_in = ["ingress::delivers"]
+state = "live"
+confirmed = "run-4"
+edit = [{file = "ingress.rs", text = "            Inbound::TableFull => false,\n", replacement = "            Inbound::TableFull => true,\n"}]
+[[control]]
+id = "ingress:M10"
+module = "ingress"
+clause = "IG4"
+what = "`delivers` drops a connect that was noted"
+fail_in = ["ingress::delivers"]
+state = "live"
+confirmed = "run-4"
+edit = [{file = "ingress.rs", text = "            Noted::Noted => true,\n", replacement = "            Noted::Noted => false,\n"}]
+[[control]]
 id = "report:Z-1"
 module = "report"
 what = "a proxy opening dropped toward a guest is reported as delivered"
@@ -7590,8 +7617,8 @@ module = "slab"
 what = "`row_count`: delete the `row < u32::MAX` test, always searching for `row + 1`"
 fail_in = ["Slab::row_count"]
 state = "live"
-confirmed = "run-1"
-edit = [{file = "slab.rs", text = "        let b = if row < u32::MAX {\n            #[cfg(verus_keep_ghost)]\n            proof_with! {=> Ghost(_reads)}\n            self.lower(rank_exec(row + 1, 0))\n        } else {\n            self.order.len()\n        };\n", replacement = "        #[cfg(verus_keep_ghost)]\n        proof_with! {=> Ghost(_reads)}\n        let b = self.lower(rank_exec(row + 1, 0));\n"}]
+confirmed = "run-4"
+edit = [{file = "slab.rs", text = "        let b = if row < u32::MAX {\n            self.lower(rank_exec(row + 1, 0))\n        } else {\n            self.order.len()\n        };\n", replacement = "        let b = self.lower(rank_exec(row + 1, 0));\n"}]
 [[control]]
 id = "slab:SC9"
 module = "slab"
@@ -7924,66 +7951,66 @@ edit = [{file = "slab.rs", text = "        now_ms < floor,\n", replacement = "  
 [[control]]
 id = "slab:SH1"
 module = "slab"
-what = "`count = count + 1;` removed in `lower`'s loop"
-fail_in = ["Slab::lower"]
+what = "`count += 1;` removed in `lower_counted`'s loop"
+fail_in = ["Slab::lower_counted"]
 state = "live"
-confirmed = "run-1"
-edit = [{file = "slab.rs", text = "            #[cfg(verus_keep_ghost)]\n            proof! {\n                // One read of one entry.\n                count = count + 1;\n            }\n            if rank_exec(e.row, e.key) < target {\n", replacement = "            #[cfg(verus_keep_ghost)]\n            proof! {\n            }\n            if rank_exec(e.row, e.key) < target {\n"}]
+confirmed = "run-4"
+edit = [{file = "slab.rs", text = "            // One read of one entry.\n            count += 1;\n            if rank_exec(e.row, e.key) < target {\n", replacement = "            if rank_exec(e.row, e.key) < target {\n"}]
 [[control]]
 id = "slab:SH2"
 module = "slab"
-what = "`count = count + 2;` in `lower`'s loop"
-fail_in = ["Slab::lower"]
+what = "`count += 2;` in `lower_counted`'s loop"
+fail_in = ["Slab::lower_counted"]
 state = "live"
-confirmed = "run-1"
-edit = [{file = "slab.rs", text = "            proof! {\n                // One read of one entry.\n                count = count + 1;\n            }\n            if rank_exec(e.row, e.key) < target {\n", replacement = "            proof! {\n                // One read of one entry.\n                count = count + 2;\n            }\n            if rank_exec(e.row, e.key) < target {\n"}]
+confirmed = "run-4"
+edit = [{file = "slab.rs", text = "            // One read of one entry.\n            count += 1;\n            if rank_exec(e.row, e.key) < target {\n", replacement = "            // One read of one entry.\n            count += 2;\n            if rank_exec(e.row, e.key) < target {\n"}]
 [[control]]
 id = "slab:SH3"
 module = "slab"
-what = "`lower`'s upper bound tightened to `log(2, n)`"
-fail_in = ["Slab::lower"]
+what = "`lower_counted`'s upper bound tightened to `log(2, n)`"
+fail_in = ["Slab::lower_counted"]
 state = "live"
-confirmed = "run-1"
-edit = [{file = "slab.rs", text = "            log(2, sview(*self).len() as int + 1) <= probes@ <= log(2, sview(*self).len() as int) + 1,\n", replacement = "            log(2, sview(*self).len() as int + 1) <= probes@ <= log(2, sview(*self).len() as int),\n"}]
+confirmed = "run-4"
+edit = [{file = "slab.rs", text = "            log(2, sview(*self).len() as int + 1) <= r.1 <= log(2, sview(*self).len() as int) + 1,\n", replacement = "            log(2, sview(*self).len() as int + 1) <= r.1 <= log(2, sview(*self).len() as int),\n"}]
 [[control]]
 id = "slab:SH4"
 module = "slab"
-what = "`lower`'s lower bound raised to `log(2, n + 1) + 1`"
-fail_in = ["Slab::lower"]
+what = "`lower_counted`'s lower bound raised to `log(2, n + 1) + 1`"
+fail_in = ["Slab::lower_counted"]
 state = "live"
-confirmed = "run-1"
-edit = [{file = "slab.rs", text = "            log(2, sview(*self).len() as int + 1) <= probes@ <= log(2, sview(*self).len() as int) + 1,\n", replacement = "            log(2, sview(*self).len() as int + 1) + 1 <= probes@ <= log(2, sview(*self).len() as int) + 1,\n"}]
+confirmed = "run-4"
+edit = [{file = "slab.rs", text = "            log(2, sview(*self).len() as int + 1) <= r.1 <= log(2, sview(*self).len() as int) + 1,\n", replacement = "            log(2, sview(*self).len() as int + 1) + 1 <= r.1 <= log(2, sview(*self).len() as int) + 1,\n"}]
 [[control]]
 id = "slab:SH5"
 module = "slab"
-what = "`count = count + 1;` removed in `place` after the read"
-fail_in = ["place"]
+what = "`count += 1;` removed in `place_counted` after the read"
+fail_in = ["Slab::place_counted"]
 state = "live"
-confirmed = "run-1"
-edit = [{file = "slab.rs", text = "            #[cfg(verus_keep_ghost)]\n            proof! {\n                // One read of one entry.\n                count = count + 1;\n            }\n            // Both fields are compared, with no branch between them.\n", replacement = "            #[cfg(verus_keep_ghost)]\n            proof! {\n            }\n            // Both fields are compared, with no branch between them.\n"}]
+confirmed = "run-4"
+edit = [{file = "slab.rs", text = "            // One read of one entry.\n            count += 1;\n            // Both fields are compared, with no branch between them.\n", replacement = "            // Both fields are compared, with no branch between them.\n"}]
 [[control]]
 id = "slab:SH6"
 module = "slab"
-what = "`place`'s upper bound tightened to `log(2, n) + 1`"
-fail_in = ["place"]
+what = "`place_counted`'s upper bound tightened to `log(2, n) + 1`"
+fail_in = ["Slab::place_counted"]
 state = "live"
-confirmed = "run-1"
-edit = [{file = "slab.rs", text = "            log(2, sview(*self).len() as int + 1) <= reads@ <= log(2, sview(*self).len() as int) + 2,\n", replacement = "            log(2, sview(*self).len() as int + 1) <= reads@ <= log(2, sview(*self).len() as int) + 1,\n"}]
+confirmed = "run-4"
+edit = [{file = "slab.rs", text = "            log(2, sview(*self).len() as int + 1) <= r.2 <= log(2, sview(*self).len() as int) + 2,\n", replacement = "            log(2, sview(*self).len() as int + 1) <= r.2 <= log(2, sview(*self).len() as int) + 1,\n"}]
 [[control]]
 id = "slab:SH7"
 module = "slab"
-what = "in `place`, a ghost `let wrong: int = searched + 5;` and `Ghost(wrong)` given as the result (the result position takes a name, not an expression)"
-fail_in = ["place"]
+what = "`place_counted` returns five more than it read"
+fail_in = ["Slab::place_counted"]
 state = "live"
-confirmed = "run-1"
-edit = [{file = "slab.rs", text = "        #[cfg(verus_keep_ghost)]\n        proof_with! {|= Ghost(count)}\n        (i, held)\n", replacement = "        #[cfg(verus_keep_ghost)]\n        proof_decl! {\n            let ghost wrong: int = searched + 5;\n        }\n        #[cfg(verus_keep_ghost)]\n        proof_with! {|= Ghost(wrong)}\n        (i, held)\n"}]
+confirmed = "run-4"
+edit = [{file = "slab.rs", text = "        (i, held, count)\n", replacement = "        (i, held, count + 5)\n"}]
 [[control]]
 id = "slab:SL1"
 module = "slab"
 what = "The search goes the wrong way"
-fail_in = ["Slab::lower"]
+fail_in = ["Slab::lower_counted"]
 state = "live"
-confirmed = "run-1"
+confirmed = "run-4"
 edit = [{file = "slab.rs", text = "            if rank_exec(e.row, e.key) < target {\n", replacement = "            if rank_exec(e.row, e.key) > target {\n"}]
 [[control]]
 id = "slab:SL10"
@@ -8019,9 +8046,9 @@ reason = "the counting loop it cut is gone; slab:SC6 to SC8 cover `row_count`"
 id = "slab:SL14"
 module = "slab"
 what = "statement only: the positions need not be in order"
-fail_in = ["Slab::drop_expired", "Slab::expire", "Slab::find_expired_in_row", "lemma_slab_insert", "Slab::live", "Slab::lower", "place", "Slab::release_expired", "Slab::remove", "Slab::remove_at", "Slab::remove_ends", "remove_valued", "Slab::row_count", "Slab::set_at"]
+fail_in = ["Slab::drop_expired", "Slab::expire", "Slab::find_expired_in_row", "lemma_slab_insert", "Slab::live", "Slab::lower_counted", "Slab::place_counted", "Slab::release_expired", "Slab::remove", "Slab::remove_at", "Slab::remove_ends", "remove_valued", "Slab::row_count", "Slab::set_at"]
 state = "live"
-confirmed = "run-1"
+confirmed = "run-4"
 edit = [{file = "slab.rs", text = "    &&& sorted(mapped(t.slab@, t.order@))\n", replacement = ""}]
 [[control]]
 id = "slab:SL15"
@@ -8043,9 +8070,9 @@ edit = [{file = "slab.rs", text = "        n <= 4096 ==> log(2, n) + 1 <= 13,\n"
 id = "slab:SL2"
 module = "slab"
 what = "The search stops one short"
-fail_in = ["Slab::lower"]
+fail_in = ["Slab::lower_counted"]
 state = "live"
-confirmed = "run-1"
+confirmed = "run-4"
 edit = [{file = "slab.rs", text = "                lo = mid + 1;\n", replacement = "                lo = mid;\n"}]
 [[control]]
 id = "slab:SL3"
@@ -8063,9 +8090,9 @@ reason = "replaced by slab:SH2, which cuts the same defect"
 id = "slab:SL5"
 module = "slab"
 what = "`find` takes a neighbour for the entry"
-fail_in = ["place"]
+fail_in = ["Slab::place_counted"]
 state = "live"
-confirmed = "run-1"
+confirmed = "run-4"
 edit = [{file = "slab.rs", text = "            held = (e.row == row) & (e.key == key);\n", replacement = "            held = e.row == row;\n"}]
 [[control]]
 id = "slab:SL6"

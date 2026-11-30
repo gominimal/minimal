@@ -1,8 +1,8 @@
-# Cost recorded in run-3
+# Cost recorded in run-4
 
-From run-3's own Verus output (each copy's `--output-json`, `times-ms.smt.smt-run-module-times[].function-breakdown`,
-field `rlimit`), Verus at `--rlimit 0.3`, default seed. The `cost` column of run-3.tsv lists every cost entry of the
-run; these are all of them, eight copies of 609:
+From run-4's own Verus output (each copy's `--output-json`, `times-ms.smt.smt-run-module-times[].function-breakdown`,
+field `rlimit`), Verus at `--rlimit 0.3`, default seed. The `cost` column of run-4.tsv lists every cost entry of the
+run; these are all of them, eight copies of 612:
 
 - answer:Z-2: `theorem_ta5_a_new_admission_passed_the_check` (answer.rs) 900,000.
 - ag-cPL2-DA9: `theorem_da3_addresses_come_from_the_chain` (dnsa.rs) 670,306.
