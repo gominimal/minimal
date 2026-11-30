@@ -5,7 +5,7 @@
 //!
 //! [`Stray`] says why a frame was refused before any decision. [`Decision`]
 //! is the form [`crate::report`] names a rule for. [`DnsTable`] names a table
-//! in the theorems below, and [`Which`] the tables of a box to empty.
+//! in the theorems below.
 //!
 //! The theorems here are statements about specifications. Each clause says
 //! which function's guarantee is stated with its specification, or that none
@@ -115,18 +115,6 @@ pub enum DnsTable {
     Row(u32),
     Node,
     Cohort,
-}
-
-/// Which of a target's tables to empty.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-pub enum Which {
-    /// The reply records and the notes.
-    Records,
-    /// The DNS tables.
-    Dns,
-    /// All three.
-    All,
 }
 
 #[cfg(verus_keep_ghost)]
