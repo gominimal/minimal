@@ -169,7 +169,11 @@ mod tests {
             let bytes = frame(IPPROTO_TCP, 0, &tcp(flags, b"abc"));
             tcp_segment(&parse_frame(&bytes)).unwrap().advance
         };
-        assert_eq!(advance(0), 3, "a segment with neither flag advances by its payload");
+        assert_eq!(
+            advance(0),
+            3,
+            "a segment with neither flag advances by its payload"
+        );
         assert_eq!(advance(TCP_FIN), 4);
         assert_eq!(advance(TCP_SYN | TCP_FIN), 5);
     }

@@ -3321,22 +3321,14 @@ mod tests {
     #[test]
     fn a_baseline_block_with_a_prefix_past_32_is_left_out() {
         let mut config = KernelConfig::new(subnet()).unwrap();
-        config.adopt_baseline(
-            true,
-            ["198.51.100.0/40", "203.0.113.0/24"],
-            Vec::new(),
-            &[],
-        );
+        config.adopt_baseline(true, ["198.51.100.0/40", "203.0.113.0/24"], Vec::new(), &[]);
         let blocks: Vec<(u32, u8)> = config
             .config
             .baseline
             .iter()
             .map(|cidr| (cidr.addr, cidr.prefix))
             .collect();
-        assert_eq!(
-            blocks,
-            [(u32::from(Ipv4Addr::new(203, 0, 113, 0)), 24)]
-        );
+        assert_eq!(blocks, [(u32::from(Ipv4Addr::new(203, 0, 113, 0)), 24)]);
     }
 
     /// A rebuild that meets the node's tables poisoned gives the node empty
