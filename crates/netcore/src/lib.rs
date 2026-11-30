@@ -82,8 +82,9 @@
 //! about a configuration the daemon does not build.
 //!
 //! That the tables a call is handed are those of the box it decides for is
-//! compared by the calls that finish a guest's frame as far as the owner's
-//! address (FN1), and is the daemon's beyond that (NC44). The registry
+//! compared by the calls that finish a frame a guest sent as far as the
+//! owner's address (FN1); the call for a frame toward a guest compares no
+//! owner, and the rest is the daemon's (NC44). The registry
 //! (`axioms/REGISTRY.md`) lists what each call requires of its caller; each
 //! row states how it is checked: by a test, by construction, or not at all.
 //!
