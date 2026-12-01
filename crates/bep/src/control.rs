@@ -1927,7 +1927,7 @@ mod tests {
                 node_id: "node".to_owned(),
                 store: "keychain".to_owned(),
                 id: "npm-token".to_owned(),
-                upstream: vec!["registry.npmjs.org".to_owned()],
+                authorities: vec!["registry.npmjs.org".to_owned()],
                 inject: Some(handle::Inject::Header {
                     name: "Authorization".to_owned(),
                     prefix: Some("Bearer ".to_owned()),

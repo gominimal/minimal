@@ -6962,14 +6962,14 @@ fn broker_secret() -> serde_json_lenient::Value {
     serde_json_lenient::json!({ "source": "broker", "scopes": ["github:repo"] })
 }
 
-/// A store reference with the `upstream` and `inject` expansion written
+/// A store reference with the `authorities` and `inject` expansion written
 /// into it (BOX-071, BOX-141).
 fn store_secret() -> serde_json_lenient::Value {
     serde_json_lenient::json!({
         "source": "store",
         "store": "keychain",
         "id": "npm-token",
-        "upstream": ["registry.npmjs.org"],
+        "authorities": ["registry.npmjs.org"],
         "inject": { "header": "Authorization", "format": "Bearer {}" },
     })
 }
@@ -7311,7 +7311,7 @@ async fn broker_secret_unenrolled_exit5_reply_over_socket() {
 }
 
 /// BOX-141: on a host with no identity plane, a `source = "store"`
-/// reference, with its `upstream` and `inject` expansion, passes through
+/// reference, with its `authorities` and `inject` expansion, passes through
 /// to the daemon unchanged: the box is created and its stored spec holds
 /// the reference key for key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8070,9 +8070,9 @@ async fn projection_digests_stored_side_by_side() {
 async fn projection_digest_mismatch_refuses_create() {
     let log = crate::test_harness::captured_log();
     let (_state, _cache, mngr) = manager().await;
-    let other_upstream = {
+    let other_authorities = {
         let mut secret = store_secret();
-        secret["upstream"] = serde_json_lenient::json!(["npm.example.com"]);
+        secret["authorities"] = serde_json_lenient::json!(["npm.example.com"]);
         secret
     };
     let unprojected_note = {
@@ -8085,7 +8085,10 @@ async fn projection_digest_mismatch_refuses_create() {
     let specs = [
         task_spec("x72", None),
         spec_with_secrets("x72", serde_json_lenient::json!({ "npm": store_secret() })),
-        spec_with_secrets("x72", serde_json_lenient::json!({ "npm": other_upstream })),
+        spec_with_secrets(
+            "x72",
+            serde_json_lenient::json!({ "npm": other_authorities }),
+        ),
         spec_with_secrets(
             "x72",
             serde_json_lenient::json!({ "npm": unprojected_note }),

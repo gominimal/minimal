@@ -285,8 +285,8 @@ fn store_rule_table(rule: &boxes::core::bep::StoreRuleConfig) -> toml_edit::Tabl
     if let Some(store) = &rule.store {
         table.insert("store", toml_edit::value(store.as_str()));
     }
-    let upstream: toml_edit::Array = rule.upstream.iter().map(String::as_str).collect();
-    table.insert("upstream", toml_edit::value(upstream));
+    let authorities: toml_edit::Array = rule.authorities.iter().map(String::as_str).collect();
+    table.insert("authorities", toml_edit::value(authorities));
     for (key, field) in [
         ("header", &rule.header),
         ("prefix", &rule.prefix),
@@ -470,11 +470,11 @@ mod tests {
         std::fs::write(
             &path,
             "[secrets]\nacknowledge_full_breadth_unenrolled = true\n\n\
-             [secret-store-rules.claude]\nupstream = [\"api.anthropic.com\"]\n\
+             [secret-store-rules.claude]\nauthorities = [\"api.anthropic.com\"]\n\
              header = \"Authorization\"\nprefix = \"Bearer \"\n\n\
-             [secret-store-rules.gh]\nupstream = [\"api.github.com\"]\nheader = \"Authorization\"\n\n\
-             [secret-store-rules.host]\nupstream = [\"example.com\"]\nheader = \"Host\"\n\n\
-             [secret-store-rules.internal]\nupstream = [\"host.min.internal\"]\nheader = \"X-Key\"\n",
+             [secret-store-rules.gh]\nauthorities = [\"api.github.com\"]\nheader = \"Authorization\"\n\n\
+             [secret-store-rules.host]\nauthorities = [\"example.com\"]\nheader = \"Host\"\n\n\
+             [secret-store-rules.internal]\nauthorities = [\"host.min.internal\"]\nheader = \"X-Key\"\n",
         )
         .expect("write config.toml");
         let (config, rules) = read_config_parts(&path).expect("config.toml parses");
@@ -507,7 +507,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(
             &path,
-            "[secret-store-rules.claude]\nupstream = [\"api.anthropic.com\"]\n\
+            "[secret-store-rules.claude]\nauthorities = [\"api.anthropic.com\"]\n\
              header = \"Authorization\"\n",
         )
         .expect("write config.toml");
@@ -524,7 +524,7 @@ mod tests {
     fn sample_rule() -> boxes::core::bep::StoreRuleConfig {
         boxes::core::bep::StoreRuleConfig {
             store: None,
-            upstream: vec!["api.example.com".to_owned()],
+            authorities: vec!["api.example.com".to_owned()],
             header: Some("x-api-key".to_owned()),
             prefix: None,
             basic_auth: None,

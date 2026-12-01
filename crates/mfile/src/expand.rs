@@ -365,7 +365,7 @@ pub struct Layers {
     /// [`inherited_var_names`] gives.
     pub host_vars: BTreeMap<String, String>,
     /// The client's `[secret-store-rules]`, by item identifier. Expansion
-    /// writes a rule's `upstream` and `inject` into each `source =
+    /// writes a rule's `authorities` and `inject` into each `source =
     /// "store"` reference to its item (BOX-071). The client fills this
     /// from its own configuration, never from the project file.
     pub store_rules: BTreeMap<String, StoreRule>,
@@ -399,9 +399,9 @@ impl LoadoutLayer {
 /// it into a store reference.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StoreRule {
-    /// The upstream authorities the item's value is sent to, each `host`
-    /// or `host:port`. Written as the reference's `upstream` list.
-    pub upstream: Vec<String>,
+    /// The authorities the item's value is sent to, each `host` or
+    /// `host:port`. Written as the reference's `authorities` list.
+    pub authorities: Vec<String>,
     /// How the value is injected: the rule's `header`, `prefix` and
     /// `basic_auth`, as the rule sets them. Written as the reference's
     /// `inject`.
@@ -409,7 +409,7 @@ pub struct StoreRule {
 }
 
 /// Writes each store reference's authorities into the spec (BOX-071). A
-/// `[secrets]` entry with `source = "store"` takes the `upstream` and
+/// `[secrets]` entry with `source = "store"` takes the `authorities` and
 /// `inject` of the rule for its `id`. [`refuse_store_authorities`] already
 /// refused a layer that sets either, so only the client's rules set them.
 /// A reference with no rule for its item has neither.
@@ -429,12 +429,12 @@ fn write_store_authorities(spec: &mut toml::Table, rules: &BTreeMap<String, Stor
             continue;
         };
         let authorities = rule
-            .upstream
+            .authorities
             .iter()
             .cloned()
             .map(toml::Value::String)
             .collect();
-        grant.insert("upstream".to_owned(), toml::Value::Array(authorities));
+        grant.insert("authorities".to_owned(), toml::Value::Array(authorities));
         grant.insert("inject".to_owned(), toml::Value::Table(rule.inject.clone()));
     }
 }
@@ -676,8 +676,9 @@ fn check_file_exports(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Err
     Ok(())
 }
 
-/// Refuses a `source = "store"` reference that a layer gives an
-/// `upstream` or `inject` (BOX-071). Only the client's
+/// Refuses a `source = "store"` reference that a layer gives
+/// `authorities` or `inject` (BOX-071), or the retired name `upstream`,
+/// which nothing reads any more. Only the client's
 /// `[secret-store-rules]` set them. The error names the secret, the key
 /// and the first layer, in layer order, that sets it. Exits 3.
 fn refuse_store_authorities(
@@ -692,7 +693,7 @@ fn refuse_store_authorities(
         if grant.get("source").and_then(toml::Value::as_str) != Some("store") {
             continue;
         }
-        for key in ["upstream", "inject"] {
+        for key in ["authorities", "inject", "upstream"] {
             let setter = ordered.iter().find(|(_, layer)| {
                 layer
                     .get("secrets")
@@ -4858,7 +4859,7 @@ mod tests {
         BTreeMap::from([(
             "npm-token".to_owned(),
             StoreRule {
-                upstream: hosts.iter().map(|h| (*h).to_owned()).collect(),
+                authorities: hosts.iter().map(|h| (*h).to_owned()).collect(),
                 inject: table("header = \"Authorization\"\nprefix = \"Bearer \"\n"),
             },
         )])
@@ -4869,7 +4870,7 @@ mod tests {
         source = "store"
         store = "keychain"
         id = "npm-token"
-        upstream = ["project.example"]
+        authorities = ["project.example"]
 
         [sessions.dev.secrets.OTHER]
         source = "store"
@@ -4878,38 +4879,39 @@ mod tests {
         inject = { header = "X-Project" }
 
         [sessions.dev.secret-store-rules.npm-token]
-        upstream = ["project.example"]
+        authorities = ["project.example"]
     "#;
 
-    /// [`STORE_FILE`] without the `upstream` and `inject` that the project
+    /// [`STORE_FILE`] without the `authorities` and `inject` that the project
     /// cannot set.
     fn store_file_clean() -> String {
         STORE_FILE
-            .replace("        upstream = [\"project.example\"]\n\n", "\n")
+            .replace("        authorities = [\"project.example\"]\n\n", "\n")
             .replace("        inject = { header = \"X-Project\" }\n", "")
     }
 
-    // BOX-071: expansion writes each store reference's `upstream` and
-    // `inject` from the client's `[secret-store-rules]`, never from the
+    // BOX-071: expansion writes each store reference's `authorities`
+    // and `inject` from the client's `[secret-store-rules]`, never from the
     // project file, so the projection's `secret_grants` carry them.
     #[test]
-    fn store_reference_upstream_and_inject_written_into_spec() {
-        // A project that sets a store reference's `upstream` or `inject`
-        // is refused, and the error names the secret and the key.
+    fn store_reference_authorities_and_inject_written_into_spec() {
+        // A project that sets a store reference's `authorities` or
+        // `inject` is refused, and the error names the secret and the key.
         let entries = read_entries(STORE_FILE.as_bytes()).expect("entries read");
         let dev = entries.iter().find(|e| e.name == "dev").expect("dev");
         let layers = Layers {
             store_rules: npm_rule(&["registry.npmjs.org"]),
             ..Layers::default()
         };
-        let err = expand(dev, &layers).expect_err("the project sets upstream");
+        let err = expand(dev, &layers).expect_err("the project sets authorities");
         assert!(
             matches!(&err, Error::InvalidSpecKey { key, problem: SpecKeyProblem::Unknown, .. }
-                if key == "secrets.NPM.upstream"),
+                if key == "secrets.NPM.authorities"),
             "{err:?}"
         );
         assert_eq!(err.exit_code(), Some(3));
-        let only_inject = STORE_FILE.replace("        upstream = [\"project.example\"]\n\n", "\n");
+        let only_inject =
+            STORE_FILE.replace("        authorities = [\"project.example\"]\n\n", "\n");
         let entries = read_entries(only_inject.as_bytes()).expect("entries read");
         let dev = entries.iter().find(|e| e.name == "dev").expect("dev");
         let err = expand(dev, &layers).expect_err("the project sets inject");
@@ -4918,12 +4920,25 @@ mod tests {
             "{err:?}"
         );
         assert!(err.to_string().contains("`secrets.OTHER.inject`"), "{err}");
+        // The retired name `upstream` is refused too, not kept unread.
+        let retired = store_file_clean().replace(
+            "        id = \"npm-token\"\n",
+            "        id = \"npm-token\"\n        upstream = [\"project.example\"]\n",
+        );
+        let entries = read_entries(retired.as_bytes()).expect("entries read");
+        let dev = entries.iter().find(|e| e.name == "dev").expect("dev");
+        let err = expand(dev, &layers).expect_err("the project sets upstream");
+        assert!(
+            matches!(&err, Error::InvalidSpecKey { key, .. } if key == "secrets.NPM.upstream"),
+            "{err:?}"
+        );
+        assert_eq!(err.exit_code(), Some(3));
 
         let file = store_file_clean();
         let (e, digest) = expand_projected(&file, "dev", "", npm_rule(&["registry.npmjs.org"]));
         let npm = e.spec["secrets"]["NPM"].as_table().expect("the reference");
         assert_eq!(
-            npm["upstream"],
+            npm["authorities"],
             toml::Value::Array(vec![toml::Value::String("registry.npmjs.org".to_owned())]),
             "the client's rule, as a list of authorities"
         );
@@ -4935,7 +4950,7 @@ mod tests {
         let other = e.spec["secrets"]["OTHER"]
             .as_table()
             .expect("the reference");
-        assert!(other.get("upstream").is_none(), "{other:?}");
+        assert!(other.get("authorities").is_none(), "{other:?}");
         assert!(
             other.get("inject").is_none(),
             "the project never sets it: {other:?}"

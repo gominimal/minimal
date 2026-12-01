@@ -359,11 +359,11 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
                 };
                 let (bound_set, current_set) = match opened.member.kind {
                     MemberKind::Store => (
-                        read.handle.upstream.clone(),
+                        read.handle.authorities.clone(),
                         read.handle
                             .rule
                             .as_ref()
-                            .map(|rule| rule.upstream.clone())
+                            .map(|rule| rule.authorities.clone())
                             .unwrap_or_default(),
                     ),
                     // Only the module's current host-set version is known,
@@ -399,7 +399,7 @@ impl<K: HeldKey, C: Keychain> BoxRedeemer<K, C> {
                     verified: false,
                     bound: false,
                     exp: 0,
-                    upstream: Vec::new(),
+                    authorities: Vec::new(),
                     inject: None,
                     rule: None,
                 },
@@ -871,7 +871,7 @@ mod tests {
                 node_id: node.into(),
                 store: GITHUB.id.into(),
                 id: INSTANCE.into(),
-                upstream: GITHUB.hosts.iter().map(|a| a.host.to_owned()).collect(),
+                authorities: GITHUB.hosts.iter().map(|a| a.host.to_owned()).collect(),
                 inject: None::<Inject>,
                 iat: NOW - 10,
                 exp: NOW + 3600,
@@ -1045,7 +1045,7 @@ mod tests {
                 node_id: NODE.into(),
                 store: "keychain".into(),
                 id: "anthropic".into(),
-                upstream: vec!["api.github.com".into()],
+                authorities: vec!["api.github.com".into()],
                 inject: Some(Inject::Header {
                     name: "authorization".into(),
                     prefix: Some("Bearer ".into()),
@@ -1453,10 +1453,10 @@ mod tests {
                 verified: true,
                 bound: true,
                 exp: NOW + 3600,
-                upstream: current.clone(),
+                authorities: current.clone(),
                 inject: None::<Inject>,
                 rule: Some(handle::Rule {
-                    upstream: current,
+                    authorities: current,
                     inject: None,
                 }),
             },
@@ -1999,7 +1999,7 @@ mod tests {
         StoreRule {
             store: crate::store::NATIVE_STORE.into(),
             id: STORE_ID.into(),
-            upstream: vec!["api.openai.com".into()],
+            authorities: vec!["api.openai.com".into()],
             inject: bearer(),
         }
     }
@@ -2014,7 +2014,7 @@ mod tests {
                 node_id: NODE.into(),
                 store: crate::store::NATIVE_STORE.into(),
                 id: STORE_ID.into(),
-                upstream: vec!["api.openai.com".into()],
+                authorities: vec!["api.openai.com".into()],
                 inject: Some(bearer()),
                 iat: NOW - 10,
                 exp: NOW + 3600,
