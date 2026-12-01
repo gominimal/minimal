@@ -611,6 +611,9 @@ fn stack_check_futures(stacks_dir: PathBuf, ctx: CheckCtx) -> Result<Vec<CheckFu
         file_checkers = tracing::field::Empty,
         file_checkers_ms = tracing::field::Empty,
         file_checkers_cpu_ms = tracing::field::Empty,
+        offloaded = tracing::field::Empty,
+        offloaded_ms = tracing::field::Empty,
+        offloaded_cpu_ms = tracing::field::Empty,
     ),
     err
 )]
@@ -632,13 +635,14 @@ async fn check_package(
         // Run all graph-based checkers concurrently. Errors are converted
         // to String at the boundary so the results are Send. Each checker is
         // wrapped in `poll_timed`, which forwards its polls and output
-        // unchanged and measures them.
+        // unchanged and, when this span is recorded, measures them.
+        let measure = !tracing::Span::current().is_disabled();
         macro_rules! run_checker {
             ($checker:expr) => {
                 async {
                     let checker = $checker;
                     let name = poll_timing::checker_name(&checker);
-                    let (result, timing) = poll_timing::poll_timed(async {
+                    let (result, timing) = poll_timing::poll_timed(measure, async {
                         checker
                             .check(
                                 &ctx,
@@ -656,16 +660,19 @@ async fn check_package(
             };
         }
 
-        // These all run on one thread: `join!` polls them in turn, so while
-        // one checker is inside a poll, none of the others make progress (nor
-        // does any other task on this worker). A checker that does synchronous
-        // work inline (file I/O, ELF parsing, a lock it may wait on) stalls
-        // every other checker of this package for as long as that work takes;
+        // These all run on one thread: `join!` polls them in turn, and a
+        // caller that drives `run_checks`' stream from one task (as
+        // build-servers' res-server does) polls every in-flight package's
+        // checkers on that same thread. So while one checker is inside a poll,
+        // no checker of any in-flight package makes progress. A checker that
+        // does synchronous work inline (file I/O, ELF parsing, a lock it may
+        // wait on) stalls them all for as long as that work takes;
         // `block_in_place` stalls them too. Hand such work to
-        // `tokio::task::spawn_blocking`, as `MissingRuntimeDeps` and
-        // `OutputsFreeOfDetbuild` do. The `checkers` field of this span
-        // shows which checker held the thread and whether it was computing or
-        // blocked (see [`poll_timing`]).
+        // `poll_timing::spawn_blocking`, as `MissingRuntimeDeps` and
+        // `OutputsFreeOfDetbuild` do, which also times it. The `checkers`
+        // and `offloaded` fields of this span show which checker held the
+        // thread, whether it was computing or blocked, and what it handed away
+        // (see [`poll_timing`]).
 
         let (r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12) = tokio::join!(
             run_checker!(naming::SpecNameMatchesDir),
@@ -1830,53 +1837,10 @@ mod tests {
         assert!(stream.next().await.is_none(), "only package p is checked");
     }
 
-    /// The fields of every `check_package` span, by name, as text.
-    #[derive(Clone, Default)]
-    struct CheckPackageFields(Arc<Mutex<std::collections::BTreeMap<String, String>>>);
-
-    struct FieldText<'a>(&'a mut std::collections::BTreeMap<String, String>);
-
-    impl tracing::field::Visit for FieldText<'_> {
-        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            self.0.insert(field.name().to_string(), value.to_string());
-        }
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
-            self.0
-                .insert(field.name().to_string(), format!("{value:?}"));
-        }
-    }
-
-    impl<S> tracing_subscriber::Layer<S> for CheckPackageFields
-    where
-        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
-    {
-        fn on_new_span(
-            &self,
-            attrs: &tracing::span::Attributes<'_>,
-            _id: &tracing::span::Id,
-            _ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if attrs.metadata().name() == "check_package" {
-                attrs.record(&mut FieldText(&mut self.0.lock().unwrap()));
-            }
-        }
-
-        fn on_record(
-            &self,
-            id: &tracing::span::Id,
-            values: &tracing::span::Record<'_>,
-            ctx: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if ctx.span(id).is_some_and(|s| s.name() == "check_package") {
-                values.record(&mut FieldText(&mut self.0.lock().unwrap()));
-            }
-        }
-    }
-
     /// A package checked against a graph says on its `check_package` span
     /// where the time went: every file-based checker in run order, the
-    /// graph-based checker that held the thread longest, and a `checkers`
-    /// list in the documented shape. The check's results are the same sixteen
+    /// graph-based checkers' totals, and `checkers` and `offloaded` lists
+    /// in the documented shape. The check's results are the same sixteen
     /// it returns without the timing.
     #[test]
     fn check_package_records_where_its_time_went() {
@@ -1917,7 +1881,7 @@ mod tests {
             None,
         );
 
-        let fields = CheckPackageFields::default();
+        let fields = poll_timing::capture::SpanFields::named("check_package");
         let check = tracing::instrument::WithSubscriber::with_subscriber(
             async move {
                 let mut stream = run_checks(Some(dir.path().join("layer/packages")), None, ctx)
@@ -1944,7 +1908,7 @@ mod tests {
             .expect("the package was checked");
         assert_eq!(results.len(), 16, "{results:?}");
 
-        let fields = fields.0.lock().unwrap().clone();
+        let fields = fields.get();
         let field = |name: &str| -> String {
             fields
                 .get(name)
@@ -1978,25 +1942,38 @@ mod tests {
         assert!(walls.iter().sum::<u64>() <= total, "{fields:?}");
         assert!(number("file_checkers_cpu_ms") <= total + 1, "{fields:?}");
 
-        let top = field("checker_top");
-        assert!(
-            !top.is_empty() && top.chars().all(|c| c.is_ascii_alphanumeric()),
-            "checker_top names a checker type: {top}"
-        );
-        assert!(
-            number("checker_top_poll_ms") <= number("checkers_poll_ms"),
-            "{fields:?}"
-        );
-        assert!(
-            number("checker_top_cpu_ms") <= number("checkers_cpu_ms"),
-            "{fields:?}"
-        );
-        let checkers = field("checkers");
-        let graph_entry = Regex::new(r"^[A-Za-z]+=\d+/\d+/\d+$").unwrap();
-        assert!(
-            checkers.is_empty() || checkers.split(',').all(|e| graph_entry.is_match(e)),
-            "{checkers}"
-        );
+        // The fixture's build is not in the cache, so the graph-based checkers
+        // skip quickly: their totals are there, but no checker held the thread
+        // long enough to be named. That a slow checker is named, with its
+        // time, is `poll_timing`'s `a_join_of_checkers_charges_each_its_own_time`.
+        if let Some(top) = fields.get("checker_top") {
+            assert!(
+                top.chars().all(|c| c.is_ascii_alphanumeric()),
+                "checker_top names a checker type: {top}"
+            );
+            assert!(number("checker_top_poll_ms") >= 1, "{fields:?}");
+            assert!(
+                number("checker_top_poll_ms") <= number("checkers_poll_ms"),
+                "{fields:?}"
+            );
+        }
+        // The totals are recorded whatever they come to.
+        for total in [
+            "checkers_poll_ms",
+            "checkers_cpu_ms",
+            "offloaded_ms",
+            "offloaded_cpu_ms",
+        ] {
+            number(total);
+        }
+        let entry = Regex::new(r"^[A-Za-z]+=\d+/\d+$").unwrap();
+        for list in ["checkers", "offloaded"] {
+            let value = field(list);
+            assert!(
+                value.is_empty() || value.split(',').all(|e| entry.is_match(e)),
+                "{list}: {value}"
+            );
+        }
     }
 }
 
