@@ -5093,6 +5093,25 @@ case_refuses_0_7_after_uninstall() {
     run ru8 "$HUH" --version 0.7.3
     check 1 "$rc" "ru8: 0.7.3 after that uninstall is refused (R2.6)"
 
+    # 0.7 state that carries a 0.8 marker: an uninstall kept it, and an
+    # installer from before the marker check then put 0.7 on it. The upgrade
+    # to 0.8 saves a copy of that state, without the marker, so the restore
+    # that the 0.7 refusal prints is not refused again.
+    HUI="$root/ru9"; mkdir -p "$HUI"
+    stage_0_7_upgrade "$HUI" ru9
+    printf '0.8.0\n' >"$HUI/xdg-state/minimal/state-version"
+    run ru9_up "$HUI" --version 0.8.0
+    check 0 "$rc" "ru9: the upgrade to 0.8.0 exits 0"
+    want_ok "ru9: the upgrade saved a copy (R5.7)" test -d "$HUI/xdg-state/minimal.0.7.3"
+    want_err "ru9: the saved 0.7 copy has no 0.8 marker (R2.6, R5.7)" \
+        test -e "$HUI/xdg-state/minimal.0.7.3/state-version"
+    run ru9_back "$HUI" --version 0.7.3
+    check 1 "$rc" "ru9: 0.7.3 over the 0.8 state is refused (R2.6)"
+    _ru_restore="$(awk '/^      mv .*&&/ {sub(/^      /, ""); l=$0} END {print l}' "$OUT")"
+    want_ok "ru9: the printed restore runs (R2.6)" sh -c "$_ru_restore"
+    run ru9_restored "$HUI" --version 0.7.3
+    check 0 "$rc" "ru9: 0.7.3 installs over the restored copy (R2.6)"
+
     # A dry run writes nothing.
     HUF="$root/ru6"; mkdir -p "$HUF"
     run ru6_seed "$HUF" --version 0.8.0

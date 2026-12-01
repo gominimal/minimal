@@ -1587,6 +1587,10 @@ archive_box_state() {
             fi
         fi
     fi
+    # The copy is 0.7 state. A 0.8 marker in it (R2.6), which an uninstall
+    # kept before an older installer put 0.7 on this state, would refuse the
+    # restore that the 0.7 refusal prints. The copy does not keep it.
+    rm -f "$archive_dest/$state_marker"
     row "box state" saved "$(tilde "$archive_dest")"
     return 0
 }

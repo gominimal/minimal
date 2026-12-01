@@ -229,9 +229,9 @@ boxes that you made on 0.8 are lost when you go back.
    renames the 0.8 state aside, and renames the newest copy beside it into its
    place. When more than one copy is there, the
    installer says how many others there are. The installer also stops after
-   an `--uninstall` of 0.8, because the uninstall keeps a file named
-   `state-version` in the state directory. That file says that 0.8 wrote the
-   state.
+   an `--uninstall` of 0.8 when an installer from 0.8.0 on did that install
+   or that uninstall. Either one leaves a file named `state-version` in the
+   state directory, and that file says that 0.8 wrote the state.
 
 3. Run the stop commands that the installer printed, with each host name in
    place of `<host>`. Then check which copy its last line names. That line renames the 0.8 state aside, and renames the

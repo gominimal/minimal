@@ -191,7 +191,10 @@ file. When the file is missing, the uninstall reads the version from
 `install.toml`. When that key does not name 0.8 or later, it asks the `min`
 on disk. An upgrade that stopped after it replaced `min` can leave a key that
 names 0.7. The uninstall writes the file before it removes them. A dry run
-does not write it.
+does not write it. An R5.7 copy of 0.7 state does not keep the file. The
+state can carry it when an uninstall kept it and an older installer then
+put 0.7 on that state. A copy that kept it makes the installer refuse the
+restore that the refusal prints.
 
 **Proof artifacts**:
 
@@ -238,7 +241,10 @@ does not write it.
   An uninstall of a 0.8.0 install without the marker writes it from
   `install.toml`, and of a hash-named one from the `min` on disk. With a
   key that names 0.7 and a `min` that reports 0.8, it writes the marker from
-  `min`. The
+  `min`.
+  0.7.3 state that carries a 0.8 marker upgrades to 0.8.0, and the saved
+  copy has no marker. The installer then refuses 0.7.3, the printed restore
+  runs, and 0.7.3 installs. The
   installer then refuses 0.7.3. A dry run does not write the marker.
 
 ### Unit 3 - Manifest format and field extraction
