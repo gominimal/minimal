@@ -497,34 +497,101 @@ mod tests {
         assert!(t.poll >= t.cpu, "{t:?}");
     }
 
+    /// Wall and thread-CPU time inside a future's polls, measured by
+    /// [`polled_from_outside`].
+    #[derive(Debug, Clone, Copy, Default)]
+    struct Seen {
+        poll: Duration,
+        cpu: Duration,
+    }
+
+    /// Awaits `fut`, timing each of its polls from outside: when `fut` is a
+    /// `poll_timed` future, each window encloses the one `poll_timed` measures,
+    /// so the time it charges can't exceed what is seen here unless it counted
+    /// time outside its own polls. Both read the same clocks on the same thread,
+    /// and those never run backwards, so this holds however the thread is
+    /// scheduled. After the first poll that returns `Pending`, sends on each of
+    /// `release`: work that waits for that can't have run inside that poll.
+    async fn polled_from_outside<F: Future>(
+        fut: F,
+        mut release: Vec<std::sync::mpsc::Sender<()>>,
+    ) -> (F::Output, Seen) {
+        let mut fut = pin!(fut);
+        let mut seen = Seen::default();
+        let out = std::future::poll_fn(|cx| {
+            let start = Instant::now();
+            let cpu_start = thread_cpu().expect("the thread CPU clock reads");
+            let res = fut.as_mut().poll(cx);
+            seen.cpu += thread_cpu().expect("the thread CPU clock reads") - cpu_start;
+            seen.poll += start.elapsed();
+            if res.is_pending() {
+                for go in release.drain(..) {
+                    let _ = go.send(());
+                }
+            }
+            res
+        })
+        .await;
+        (out, seen)
+    }
+
+    /// `t` was charged no time spent outside its own polls.
+    fn assert_charged_within(name: &str, t: &PollTiming, seen: &Seen) {
+        assert!(
+            t.poll <= seen.poll && t.cpu <= seen.cpu,
+            "{name} was charged {t:?} but its polls took {seen:?}"
+        );
+    }
+
     /// Work handed to [`spawn_blocking`] is counted as the handing future's
     /// offloaded time, with the blocking thread's CPU, and not as time it held
     /// the polling thread.
     #[test]
     fn work_handed_to_spawn_blocking_is_offloaded_not_poll_time() {
-        let (out, t) = runtime().block_on(poll_timed(true, async {
-            let slept = spawn_blocking(|| std::thread::sleep(Duration::from_millis(60)));
-            let computed = spawn_blocking(|| compute_for(Duration::from_millis(30)));
-            slept.await.unwrap();
-            computed.await.unwrap();
-            7
-        }));
-        assert_eq!(out, 7);
+        // Each piece of work waits until the measured future's poll has
+        // returned, so it can only have run outside that poll; it reports
+        // whether it was let go rather than giving up after the timeout.
+        let (go_slept, slept_rx) = std::sync::mpsc::channel();
+        let (go_computed, computed_rx) = std::sync::mpsc::channel();
+        let let_go =
+            |rx: std::sync::mpsc::Receiver<()>| rx.recv_timeout(Duration::from_secs(10)).is_ok();
+        let ((out, t), seen) = runtime().block_on(polled_from_outside(
+            poll_timed(true, async move {
+                let slept = spawn_blocking(move || {
+                    let ran_outside = let_go(slept_rx);
+                    std::thread::sleep(Duration::from_millis(60));
+                    ran_outside
+                });
+                let computed = spawn_blocking(move || {
+                    let ran_outside = let_go(computed_rx);
+                    compute_for(Duration::from_millis(30));
+                    ran_outside
+                });
+                (slept.await.unwrap(), computed.await.unwrap())
+            }),
+            vec![go_slept, go_computed],
+        ));
+        assert_eq!(
+            out,
+            (true, true),
+            "the work ran only once the poll had returned: {t:?}"
+        );
         assert!(t.offloaded.wall >= Duration::from_millis(90), "{t:?}");
         assert!(t.offloaded.cpu >= Duration::from_millis(30), "{t:?}");
         assert!(
             t.offloaded.cpu < Duration::from_millis(60),
             "the sleep is not CPU: {t:?}"
         );
-        // Below either piece of work, so neither was charged as poll time.
-        assert!(t.poll < Duration::from_millis(25), "{t:?}");
+        // The work ran outside the future's polls, and nothing outside them
+        // was charged to it, so none of the work is in its poll or CPU time.
+        assert_charged_within("the offloader", &t, &seen);
     }
 
     /// Checkers polled together by one `join!` are each charged their own
-    /// time: the one that blocks inside its polls is `checker_top`, its
-    /// quick siblings are not charged for the time it held the thread, and the
-    /// one that hands its work away shows it under `offloaded`. What is
-    /// measured reaches the span's fields.
+    /// time: its quick siblings are not charged for the time the one that
+    /// blocks inside its polls held the thread, and the one that hands its
+    /// work away shows it under `offloaded`. What is measured reaches the
+    /// span's fields.
     #[test]
     fn a_join_of_checkers_charges_each_its_own_time() {
         let quick = || PolledNTimes {
@@ -534,32 +601,44 @@ mod tests {
         let rt = runtime();
         let (blocker, quick_a, offloader, quick_b) = rt.block_on(async {
             tokio::join!(
-                poll_timed(
-                    true,
-                    PolledNTimes {
-                        left: 2,
-                        each_poll: || std::thread::sleep(Duration::from_millis(30)),
-                    }
+                polled_from_outside(
+                    poll_timed(
+                        true,
+                        PolledNTimes {
+                            left: 2,
+                            each_poll: || {
+                                std::thread::sleep(Duration::from_millis(30));
+                                compute_for(Duration::from_millis(5));
+                            },
+                        }
+                    ),
+                    vec![]
                 ),
-                poll_timed(true, quick()),
-                poll_timed(true, async {
-                    spawn_blocking(|| std::thread::sleep(Duration::from_millis(40)))
-                        .await
-                        .unwrap()
-                }),
-                poll_timed(true, quick()),
+                polled_from_outside(poll_timed(true, quick()), vec![]),
+                polled_from_outside(
+                    poll_timed(true, async {
+                        spawn_blocking(|| std::thread::sleep(Duration::from_millis(40)))
+                            .await
+                            .unwrap()
+                    }),
+                    vec![]
+                ),
+                polled_from_outside(poll_timed(true, quick()), vec![]),
             )
         });
+        // The blocker's polls and the offloaded sleep happened outside each
+        // sibling's polls, so none of either can be in a sibling's poll or CPU
+        // time; and a checker timed from its first poll to its completion
+        // would take in the blocker's polls.
+        let seen = [blocker.1, quick_a.1, offloader.1, quick_b.1];
         let timings = [
-            ("Blocker", blocker.1),
-            ("QuickA", quick_a.1),
-            ("Offloader", offloader.1),
-            ("QuickB", quick_b.1),
+            ("Blocker", blocker.0.1),
+            ("QuickA", quick_a.0.1),
+            ("Offloader", offloader.0.1),
+            ("QuickB", quick_b.0.1),
         ];
-        // Below one of the blocker's polls, and below the offloaded sleep, so
-        // none of either was charged to a sibling.
-        for (name, t) in &timings[1..] {
-            assert!(t.poll < Duration::from_millis(25), "{name}: {timings:?}");
+        for ((name, t), seen) in timings.iter().zip(&seen) {
+            assert_charged_within(name, t, seen);
         }
 
         let fields = capture::SpanFields::named("timed_checkers");
@@ -590,16 +669,67 @@ mod tests {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(|| panic!("no number {name} in {fields:?}"))
         };
-        assert_eq!(fields["checker_top"], "Blocker", "{fields:?}");
+        // Which checker is top turns on how long each held the thread, which
+        // a sibling preempted inside a poll could stretch past the blocker's,
+        // so choosing it is tested on fixed timings in
+        // `checker_top_is_the_one_that_held_the_thread_longest`. The blocker
+        // held the thread for at least 60 ms, so whichever is top did too.
         assert!(number("checker_top_poll_ms") >= 60, "{fields:?}");
         assert!(number("checker_top_cpu_ms") < 30, "{fields:?}");
-        assert!(fields["checkers"].starts_with("Blocker="), "{fields:?}");
+        assert!(fields["checkers"].contains("Blocker="), "{fields:?}");
         assert!(number("checkers_poll_ms") >= number("checker_top_poll_ms"));
         assert!(
             fields["offloaded"].starts_with("Offloader=") && !fields["offloaded"].contains(','),
             "only the offloader handed work away: {fields:?}"
         );
         assert!(number("offloaded_ms") >= 40, "{fields:?}");
+    }
+
+    /// `checker_top` names the checker that held the thread longest, by
+    /// `poll`: not the one that used the most CPU, nor the one that handed
+    /// away the most work; and gives that checker's own numbers.
+    #[test]
+    fn checker_top_is_the_one_that_held_the_thread_longest() {
+        let t = |poll_ms: u64, cpu_ms: u64, offloaded_ms: u64| PollTiming {
+            poll: Duration::from_millis(poll_ms),
+            cpu: Duration::from_millis(cpu_ms),
+            offloaded: BlockingTiming {
+                wall: Duration::from_millis(offloaded_ms),
+                cpu: Duration::ZERO,
+            },
+        };
+        let fields = capture::SpanFields::named("top_checker");
+        let subscriber = tracing_subscriber::layer::SubscriberExt::with(
+            tracing_subscriber::registry(),
+            fields.clone(),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            let span = tracing::info_span!(
+                "top_checker",
+                checkers = tracing::field::Empty,
+                checkers_poll_ms = tracing::field::Empty,
+                checkers_cpu_ms = tracing::field::Empty,
+                checker_top = tracing::field::Empty,
+                checker_top_poll_ms = tracing::field::Empty,
+                checker_top_cpu_ms = tracing::field::Empty,
+                offloaded = tracing::field::Empty,
+                offloaded_ms = tracing::field::Empty,
+                offloaded_cpu_ms = tracing::field::Empty,
+            );
+            record_graph_checkers(
+                &span,
+                &[
+                    ("Computes", t(30, 29, 0)),
+                    ("Blocks", t(50, 1, 0)),
+                    ("Offloads", t(0, 0, 900)),
+                ],
+            );
+        });
+        let fields = fields.get();
+        assert_eq!(fields["checker_top"], "Blocks", "{fields:?}");
+        assert_eq!(fields["checker_top_poll_ms"], "50", "{fields:?}");
+        assert_eq!(fields["checker_top_cpu_ms"], "1", "{fields:?}");
     }
 
     /// [`spawn_blocking`] behaves as `tokio::task::spawn_blocking` does: a
