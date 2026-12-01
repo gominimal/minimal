@@ -2410,6 +2410,14 @@ pub enum SecretCommand {
     Rm(SecretRmArgs),
 }
 
+/// The parser of the retired `--preset`: it refuses every value, naming
+/// `--service`, so clap exits 2.
+fn refuse_preset(name: &str) -> Result<String, String> {
+    Err(format!(
+        "--preset is replaced by --service. Run the command again with --service {name}"
+    ))
+}
+
 #[derive(Debug, Args)]
 pub struct SecretSetArgs {
     /// The name that box specs use for the secret
@@ -2429,7 +2437,7 @@ pub struct SecretSetArgs {
     #[arg(
         long,
         value_name = "HOST[:PORT]",
-        conflicts_with = "preset",
+        conflicts_with = "service",
         requires = "form"
     )]
     pub authority: Vec<String>,
@@ -2442,9 +2450,14 @@ pub struct SecretSetArgs {
     /// Send the secret as this basic authentication field: user or password
     #[arg(long, value_name = "FIELD", group = "form", requires = "authority")]
     pub basic_auth: Option<String>,
-    /// Use the authorities and header of a known service: anthropic,
-    /// anthropic-api-key, cloudflare, linear or sentry
+    /// Write the secret's rule from a service of the built-in library, such
+    /// as anthropic-api-key. An unknown name lists the services
     #[arg(long, value_name = "NAME", conflicts_with_all = ["header", "prefix", "basic_auth"])]
+    pub service: Option<String>,
+    // `--service` replaced `--preset` of the 0.8 development line. The hidden
+    // flag is here so that `--preset` is a usage error that names `--service`
+    // (gominimal/arch#209), not a generic unknown argument.
+    #[arg(long, value_name = "NAME", hide = true, value_parser = refuse_preset)]
     pub preset: Option<String>,
     /// Replace a different rule for this secret without asking
     #[arg(long, short)]

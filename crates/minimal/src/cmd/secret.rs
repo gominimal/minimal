@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, bail};
 use bep::store::{HostStore, NATIVE_STORE, ProxyLookupError, SecretStore, StoreError, valid_id};
 use boxes::core::bep::{StoreAction, StoreRuleConfig, StoreRuleRefusal, StoreRules};
+use boxes::core::services::{self, ServiceSecret};
 use zeroize::Zeroizing;
 
 use crate::{GlobalArgs, SecretListArgs, SecretRmArgs, SecretSetArgs};
@@ -297,74 +298,12 @@ fn refuse_set_args(args: &SecretSetArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A built-in rule for a service that takes a fixed token (BEP-079).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Preset {
-    /// The name `--preset` takes.
-    pub name: &'static str,
-    /// The one authority.
-    pub authority: &'static str,
-    /// The header the value goes in.
-    pub header: &'static str,
-    /// The text before the value, if any.
-    pub prefix: Option<&'static str>,
-}
-
-/// The presets, by name. The spec fixes each one (BEP-079).
-pub(crate) const PRESETS: [Preset; 5] = [
-    Preset {
-        name: "anthropic",
-        authority: "api.anthropic.com",
-        header: "Authorization",
-        prefix: Some("Bearer "),
-    },
-    Preset {
-        name: "anthropic-api-key",
-        authority: "api.anthropic.com",
-        header: "x-api-key",
-        prefix: None,
-    },
-    Preset {
-        name: "cloudflare",
-        authority: "mcp.cloudflare.com",
-        header: "Authorization",
-        prefix: Some("Bearer "),
-    },
-    Preset {
-        name: "linear",
-        authority: "mcp.linear.app",
-        header: "Authorization",
-        prefix: Some("Bearer "),
-    },
-    Preset {
-        name: "sentry",
-        authority: "mcp.sentry.dev",
-        header: "Authorization",
-        prefix: Some("Sentry-Bearer "),
-    },
-];
-
 /// The rule the flags of `args` ask `set` to write, or `None` when no rule
 /// flag is given. No flag sets a consent `action` or a `store`, so the
 /// rule carries neither (BEP-079). `plan_rule` keeps those of a current rule.
 fn requested_rule(args: &SecretSetArgs) -> anyhow::Result<Option<StoreRuleConfig>> {
-    if let Some(name) = &args.preset {
-        let Some(preset) = PRESETS.iter().find(|p| p.name == name) else {
-            let known: Vec<&str> = PRESETS.iter().map(|p| p.name).collect();
-            // The task fixes this wording.
-            bail!(
-                "There is no preset named {name}. Known presets: {}.",
-                known.join(", ")
-            );
-        };
-        return Ok(Some(StoreRuleConfig {
-            store: None,
-            authorities: vec![preset.authority.to_owned()],
-            header: Some(preset.header.to_owned()),
-            prefix: preset.prefix.map(str::to_owned),
-            basic_auth: None,
-            action: None,
-        }));
+    if let Some(name) = &args.service {
+        return service_rule(name).map(Some);
     }
     if args.authority.is_empty()
         && args.header.is_none()
@@ -381,6 +320,43 @@ fn requested_rule(args: &SecretSetArgs) -> anyhow::Result<Option<StoreRuleConfig
         basic_auth: args.basic_auth.clone(),
         action: None,
     }))
+}
+
+/// The rule `--service <name>` writes: a copy of the library entry's
+/// authorities and injection form, so a later change to the library never
+/// widens where a stored value goes (gominimal/arch#209). A name the library
+/// does not hold, a service whose secret is a sign-in, and a service with
+/// no secret are refused, before the value is read.
+fn service_rule(name: &str) -> anyhow::Result<StoreRuleConfig> {
+    let Some(entry) = services::service(name) else {
+        bail!(
+            "min secret set refused --service {name}: the Service Library has no service named \
+             {name}. Its services are {}.",
+            services::service_names().join(", ")
+        );
+    };
+    match entry.secret {
+        ServiceSecret::Store {
+            authorities,
+            header,
+            prefix,
+        } => Ok(StoreRuleConfig {
+            store: None,
+            authorities: authorities.iter().map(|a| (*a).to_owned()).collect(),
+            header: Some(header.to_owned()),
+            prefix: prefix.map(str::to_owned),
+            basic_auth: None,
+            action: None,
+        }),
+        ServiceSecret::Module { .. } => bail!(
+            "min secret set refused --service {name}: the secret of {name} is your sign-in, \
+             not a stored value. Run `min auth login` to sign in."
+        ),
+        ServiceSecret::None => bail!(
+            "min secret set refused --service {name}: {name} gives hosts only and has no secret \
+             to store."
+        ),
+    }
 }
 
 /// Refuse `rule` for `id` when the configuration reader would refuse it
@@ -912,6 +888,9 @@ pub(crate) fn run_list(
         writeln!(out, "  injection:             {injection}")?;
         writeln!(out, "  consent:               {consent}")?;
         writeln!(out, "  proxy reads it freely: {access}")?;
+        if let Some(service) = service_mark(&item.id, rule) {
+            writeln!(out, "  service:               {service}")?;
+        }
     }
     if let (true, Err(e)) = (store.binds_program(), proxy) {
         writeln!(out)?;
@@ -934,6 +913,38 @@ fn injection(rule: &StoreRuleConfig) -> String {
         (None, Some(field)) => format!("basic auth {field}"),
         (None, None) => "none".to_owned(),
     }
+}
+
+/// The `service` row of `list` for the item `id` (gominimal/arch#209): the
+/// service whose name the item has, and whether `rule` lies within that
+/// entry. A rule lies within it when every authority it registers is one of
+/// the entry's and its injection form is the entry's. `None` when no
+/// stored-secret service has the item's name.
+fn service_mark(id: &str, rule: Option<&StoreRuleConfig>) -> Option<String> {
+    let entry = services::service(id)?;
+    let ServiceSecret::Store {
+        authorities,
+        header,
+        prefix,
+    } = entry.secret
+    else {
+        return None;
+    };
+    let Some(rule) = rule else {
+        return Some(format!("{id}, with no rule"));
+    };
+    let within = rule
+        .authorities
+        .iter()
+        .all(|a| authorities.contains(&a.as_str()))
+        && rule.header.as_deref() == Some(header)
+        && rule.prefix.as_deref() == prefix
+        && rule.basic_auth.is_none();
+    Some(if within {
+        format!("{id}, and its rule is within the service's")
+    } else {
+        format!("{id}, and its rule is not within the service's")
+    })
 }
 
 /// `min secret rm`.
@@ -1638,6 +1649,59 @@ mod tests {
         assert!(text.starts_with("min secret rm refused the name"), "{text}");
     }
 
+    // gominimal/arch#209: `list` marks an item whose name is a service's,
+    // and says whether its rule lies within the service's entry.
+    #[test]
+    fn secret_list_marks_service_items() {
+        let (_dir, proxy) = proxy();
+        let store = MemorySecretStore::default();
+        for id in ["anthropic-api-key", "linear", "github"] {
+            set_from_stdin(&store, &[id], &proxy, "v").0.unwrap();
+        }
+        let rules: StoreRules = toml::from_str(
+            r#"
+            [anthropic-api-key]
+            authorities = ["api.anthropic.com"]
+            header = "x-api-key"
+
+            [linear]
+            authorities = ["mcp.linear.app", "api.linear.app"]
+            header = "Authorization"
+            prefix = "Bearer "
+            "#,
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        run_list(&store, &rules, Ok(&proxy), &mut out).unwrap();
+        let rows: Vec<&str> = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("  service:"))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "  service:               anthropic-api-key, and its rule is within the service's",
+                "  service:               linear, and its rule is not within the service's",
+            ],
+            "github's secret is a sign-in, so its item gets no row"
+        );
+    }
+
+    // The library's GitHub hosts are the GitHub module's, which `boxes`
+    // cannot read itself.
+    #[test]
+    fn service_library_github_hosts_are_the_module_hosts() {
+        let module: Vec<&str> = bep::module::GITHUB.hosts.iter().map(|a| a.host).collect();
+        assert_eq!(module, boxes::core::services::GITHUB_HOSTS);
+        assert!(
+            bep::module::GITHUB
+                .hosts
+                .iter()
+                .all(|a| a.port == bep::module::HTTPS_PORT)
+        );
+    }
+
     #[test]
     fn secret_list_shows_metadata_without_values() {
         let (_dir, proxy) = proxy();
@@ -1688,6 +1752,7 @@ linear
   injection:             none
   consent:               none
   proxy reads it freely: yes, {p}
+  service:               linear, with no rule
 
 sentry
   store:                 keychain
@@ -1695,6 +1760,7 @@ sentry
   injection:             none
   consent:               none
   proxy reads it freely: no
+  service:               sentry, with no rule
 ",
             p = proxy.display()
         );
@@ -2368,7 +2434,7 @@ attributes:
         let store = MemorySecretStore::default();
         let (result, _) = set_with_rule(
             &store,
-            &["claude", "--preset", "anthropic"],
+            &["claude", "--service", "anthropic"],
             &proxy,
             ValueSource::Stdin,
             &path,
@@ -2391,8 +2457,10 @@ attributes:
         );
     }
 
+    // Each stored-secret service of the library writes a copy of its
+    // entry as the rule (gominimal/arch#209).
     #[test]
-    fn secret_set_presets_resolve_to_their_rules() {
+    fn secret_set_services_resolve_to_their_rules() {
         let (_dir, proxy) = proxy();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -2419,12 +2487,11 @@ attributes:
                 Some("Bearer "),
             ),
         ];
-        assert_eq!(PRESETS.len(), expected.len());
         for (name, authority, header, prefix) in expected {
             let id = format!("key-{name}");
             let (result, _) = set_with_rule(
                 &store,
-                &[&id, "--preset", name],
+                &[&id, "--service", name],
                 &proxy,
                 ValueSource::Stdin,
                 &path,
@@ -2437,53 +2504,86 @@ attributes:
                 "{name}"
             );
         }
-        // `--preset` takes no other rule flag.
+        // `--service` takes no other rule flag.
         for flags in [
             &["--header", "x"][..],
             &["--prefix", "x"],
             &["--basic-auth", "user"],
             &["--authority", "a.example.com"],
         ] {
-            let mut argv = vec!["min", "secret", "set", "claude", "--preset", "anthropic"];
+            let mut argv = vec!["min", "secret", "set", "claude", "--service", "anthropic"];
             argv.extend_from_slice(flags);
             assert!(crate::Cli::try_parse_from(argv).is_err(), "{flags:?}");
         }
     }
 
+    // `--service` refuses, before the value is read, a name the library
+    // does not hold (listing the ones it does) and a service whose secret
+    // is a sign-in (naming `min auth login`). `--preset` is a usage error,
+    // exit 2, that names `--service`.
     #[test]
-    fn secret_set_unknown_preset_lists_known_ones() {
+    fn secret_set_service_refusals_and_retired_preset() {
         let (_dir, proxy) = proxy();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let store = MemorySecretStore::default();
-        for source in [ValueSource::Terminal, ValueSource::Stdin] {
-            let mut out = Vec::new();
-            let err = run_set_with_rule(
-                &store,
-                &set_args(&["claude", "--preset", "openai"]),
-                &proxy,
-                source,
-                &mut no_terminal,
-                &mut PanicRead,
-                &mut out,
-                Some(RuleTarget {
-                    path: &path,
-                    confirm: &mut no_confirm,
-                    notice: &mut std::io::sink(),
-                    control: None,
-                }),
-            )
-            .expect_err("refused");
-            assert_eq!(
-                format!("{err:#}"),
-                "There is no preset named openai. Known presets: anthropic, anthropic-api-key, cloudflare, linear, sentry."
-            );
-            assert!(out.is_empty());
+        let cases = [
+            (
+                "openai",
+                format!(
+                    "min secret set refused --service openai: the Service Library has no service \
+                     named openai. Its services are {}.",
+                    services::service_names().join(", ")
+                ),
+            ),
+            (
+                "github",
+                "min secret set refused --service github: the secret of github is your sign-in, \
+                 not a stored value. Run `min auth login` to sign in."
+                    .to_owned(),
+            ),
+        ];
+        for (name, message) in &cases {
+            for source in [ValueSource::Terminal, ValueSource::Stdin] {
+                let mut out = Vec::new();
+                let err = run_set_with_rule(
+                    &store,
+                    &set_args(&["claude", "--service", name]),
+                    &proxy,
+                    source,
+                    &mut no_terminal,
+                    &mut PanicRead,
+                    &mut out,
+                    Some(RuleTarget {
+                        path: &path,
+                        confirm: &mut no_confirm,
+                        notice: &mut std::io::sink(),
+                        control: None,
+                    }),
+                )
+                .expect_err("refused");
+                assert_eq!(&format!("{err:#}"), message);
+                assert!(out.is_empty());
+            }
+            // The args check that `cmd_secret_set` runs first refuses it too.
+            assert!(refuse_set_args(&set_args(&["claude", "--service", name])).is_err());
         }
-        // The args check that `cmd_secret_set` runs first refuses it too.
-        assert!(refuse_set_args(&set_args(&["claude", "--preset", "openai"])).is_err());
         assert!(store.value("claude").is_none());
         assert!(!path.exists());
+
+        let Err(err) =
+            crate::Cli::try_parse_from(["min", "secret", "set", "claude", "--preset", "anthropic"])
+        else {
+            panic!("--preset is retired");
+        };
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            err.to_string().contains(
+                "--preset is replaced by --service. Run the command again with --service anthropic"
+            ),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2586,7 +2686,7 @@ attributes:
         let mut shown = Vec::new();
         let (result, out) = set_with_rule(
             &store,
-            &["claude", "--preset", "anthropic"],
+            &["claude", "--service", "anthropic"],
             &proxy,
             ValueSource::Terminal,
             &path,
@@ -2619,7 +2719,7 @@ attributes:
         let mut asked = 0;
         let (result, out) = set_with_rule(
             &store,
-            &["claude", "--preset", "anthropic"],
+            &["claude", "--service", "anthropic"],
             &proxy,
             ValueSource::Terminal,
             &path,
@@ -2646,7 +2746,7 @@ attributes:
         // The same rule again is not a change, so nothing is asked.
         let (result, _) = set_with_rule(
             &store,
-            &["claude", "--preset", "anthropic"],
+            &["claude", "--service", "anthropic"],
             &proxy,
             ValueSource::Terminal,
             &path,
@@ -2673,7 +2773,7 @@ attributes:
             let mut out = Vec::new();
             let err = run_set_with_rule(
                 &store,
-                &set_args(&["claude", "--preset", "anthropic"]),
+                &set_args(&["claude", "--service", "anthropic"]),
                 &proxy,
                 source,
                 &mut no_terminal,
@@ -2715,7 +2815,7 @@ attributes:
             std::fs::write(&path, EXISTING).unwrap();
             let (result, out) = set_with_rule(
                 &store,
-                &["claude", "--preset", "anthropic-api-key", flag],
+                &["claude", "--service", "anthropic-api-key", flag],
                 &proxy,
                 source,
                 &path,
@@ -2855,7 +2955,7 @@ attributes:
         std::fs::write(&path, EXISTING).unwrap();
         let (result, out) = set_with_rule(
             &UnansweredStore,
-            &["claude", "--preset", "anthropic", "--yes"],
+            &["claude", "--service", "anthropic", "--yes"],
             &proxy,
             ValueSource::Stdin,
             &path,
@@ -2900,7 +3000,7 @@ attributes:
         std::fs::write(&path, EXISTING).unwrap();
         let (result, out) = set_with_rule(
             &RefusingStore,
-            &["claude", "--preset", "anthropic", "--yes"],
+            &["claude", "--service", "anthropic", "--yes"],
             &proxy,
             ValueSource::Stdin,
             &path,
@@ -2920,7 +3020,7 @@ attributes:
         std::fs::remove_file(&path).unwrap();
         let (result, _) = set_with_rule(
             &RefusingStore,
-            &["claude", "--preset", "anthropic"],
+            &["claude", "--service", "anthropic"],
             &proxy,
             ValueSource::Stdin,
             &path,
@@ -2937,7 +3037,7 @@ attributes:
         store.set("claude", b"old", &proxy).unwrap();
         let (result, out) = set_with_rule(
             &store,
-            &["claude", "--preset", "anthropic"],
+            &["claude", "--service", "anthropic"],
             &proxy,
             ValueSource::Stdin,
             &path,

@@ -955,20 +955,27 @@ Setting secrets
   tier:     T0
   verify:   cargo nextest run -p bep replaced_secret_is_injected_on_next_request
 
-- **BEP-079** WHEN `min secret set <id>` is run with `--authority <authority>` and an injection form, `--header <name>` with an optional `--prefix <text>` or `--basic-auth <field>`, or with `--preset <name>` THE SYSTEM SHALL write the `[secret-store-rules]` rule for `<id>` with those fields and no consent `action` to the user-level client configuration, replacing any rule for `<id>` there.
+- **BEP-079** WHEN `min secret set <id>` is run with `--authority <authority>` and an injection form, `--header <name>` with an optional `--prefix <text>` or `--basic-auth <field>`, or with `--service <name>` THE SYSTEM SHALL write the `[secret-store-rules]` rule for `<id>` with those fields and no consent `action` to the user-level client configuration, replacing any rule for `<id>` there.
   tier:     T0
   verify:   cargo nextest run -p minimal secret_set_writes_user_level_store_rule
   <!-- the rule is client-owned (BEP-037), so the verb writes the one file the operator owns; consent stays a hand-set field -->
   - THE SYSTEM SHALL write store rules from `min secret set` to the user-level client configuration alone, and to no project `minimal.toml` and no organization configuration.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_writes_no_project_or_org_config
-  - THE SYSTEM SHALL resolve `--preset anthropic` to `api.anthropic.com` with header `Authorization` and prefix `Bearer `, `--preset anthropic-api-key` to `api.anthropic.com` with header `x-api-key` and no prefix, `--preset linear` to `mcp.linear.app` with header `Authorization` and prefix `Bearer `, `--preset sentry` to `mcp.sentry.dev` with header `Authorization` and prefix `Sentry-Bearer `, and `--preset cloudflare` to `mcp.cloudflare.com` with header `Authorization` and prefix `Bearer `.
+  - THE SYSTEM SHALL resolve `--service <name>` to a copy of the authorities and injection form of the Service Library's entry: `anthropic` to `api.anthropic.com` with header `Authorization` and prefix `Bearer `, `anthropic-api-key` to `api.anthropic.com` with header `x-api-key` and no prefix, `linear` to `mcp.linear.app` with header `Authorization` and prefix `Bearer `, `sentry` to `mcp.sentry.dev` with header `Authorization` and prefix `Sentry-Bearer `, and `cloudflare` to `mcp.cloudflare.com` with header `Authorization` and prefix `Bearer `.
     tier:   T0
-    verify: cargo nextest run -p minimal secret_set_presets_resolve_to_their_rules
+    verify: cargo nextest run -p minimal secret_set_services_resolve_to_their_rules
+    <!-- gominimal/arch#209 (owner ruling 2026-12-01): the library starts from the five presets of the 0.8 development line and the GitHub module, whose entry has the module's host set and the sign-in as its secret; the roster takes an owner ruling here -->
     <!-- fixed-token upstreams only; an upstream whose client signs in through OAuth with expiring tokens needs a module (Non-goals); `anthropic` fits a box that sets `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_AUTH_TOKEN`, and `anthropic-api-key` fits one that sets `ANTHROPIC_API_KEY`, which Claude Code sends in `x-api-key` (docs/spikes/2026-10-20-sealed-handle-bearer-clients.md) -->
-  - IF `--preset` does not name a built-in preset THEN THE SYSTEM SHALL refuse the command before reading the value and print the preset names it knows.
+  - IF `--service` names no entry of the Service Library, or an entry whose secret is a deep module's sign-in, THEN THE SYSTEM SHALL refuse the command before reading the value, printing the names the library holds for an unknown name and naming `min auth login` for a sign-in.
     tier:   T0
-    verify: cargo nextest run -p minimal secret_set_unknown_preset_lists_known_ones
+    verify: cargo nextest run -p minimal secret_set_service_refusals_and_retired_preset
+  - IF `min secret set` is run with `--preset` THEN THE SYSTEM SHALL refuse it as a usage error, exit 2, that names `--service`.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_set_service_refusals_and_retired_preset
+  - WHEN `min secret list` lists an item whose identifier is the name of a stored-secret service THE SYSTEM SHALL name the service and say whether the item's rule lies within the service's entry.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_list_marks_service_items
   - IF the configuration reader refuses the rule that `min secret set` writes (BEP-034) THEN THE SYSTEM SHALL refuse the command, naming what the rule names, before reading the value and before writing the item or the rule.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_refuses_deny_set_rule_before_reading_value
@@ -1235,11 +1242,13 @@ then stores a key and says where the proxy sends it. The alternative was a
 rule the operator edits by hand. We set it aside because a missing or mistyped
 rule leaves a stored key that no box can use. The verb writes only the
 user-level configuration. The organization configuration is not the
-operator's, and the proxy ignores a project rule (BEP-037). Presets cover only
-services that take a fixed token. A service that signs in through OAuth needs a
-renewal that no stored value can give. Anthropic has two presets because Claude
-Code sends an API key and a token in different headers. With one preset, one
-of the two travels in a header the proxy never fills.
+operator's, and the proxy ignores a project rule (BEP-037). `--service` copies
+an entry of the Service Library, which replaced the presets of the 0.8
+development line. A stored-secret entry covers only a service that takes a
+fixed token. A service that signs in through OAuth needs a renewal that no
+stored value can give. Anthropic has two entries because Claude Code sends an
+API key and a token in different headers. With one entry, one of the two
+travels in a header the proxy never fills.
 
 **Prior art.** The `docs/spec-credential-lane` branch's policy gate, resolver
 seam, `min session credentials` review surface and the "tasks stop mapping
