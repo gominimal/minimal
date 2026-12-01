@@ -923,7 +923,7 @@ Setting secrets
   - IF `min secret rm` removed a rule, the store refuses to remove the item and no program changed the user-level client configuration after the removal THEN THE SYSTEM SHALL put the rule back as it was.
     tier:   T0
     verify: cargo nextest run -p minimal secret_rm_puts_the_rule_back_when_the_item_stays
-  - IF `min secret rm` removed a rule, the store refuses to remove the item and another program changed the user-level client configuration after the removal THEN THE SYSTEM SHALL keep that file as it is, and say that the rule was not put back and which table to add to the file to keep it.
+  - IF `min secret rm` removed a rule, the store refuses to remove the item and another program changed the user-level client configuration after the removal THEN THE SYSTEM SHALL keep that file as it is, and say that the rule was not put back and that the user can add its table again when the file lacks it.
     tier:   T0
     verify: cargo nextest run -p minimal secret_rm_keeps_a_later_edit_when_the_item_stays
   - IF `min secret rm` removed a rule and the store holds no item for `<id>` THEN THE SYSTEM SHALL keep the rule removed and say that it removed the rule and that the store held no such item.

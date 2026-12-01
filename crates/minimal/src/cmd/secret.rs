@@ -1084,8 +1084,8 @@ pub(crate) fn run_rm_with_rule(
                 tracing::warn!(%id, error = %restore, "secret-store rule not restored");
                 format!(
                     "{failure}. min secret rm removed the rule for {id} from {path}, and did not \
-                     put it back: {restore:#}. Add [secret-store-rules.{id}] to {path} again to \
-                     keep the rule.",
+                     put it back: {restore:#}. If {path} has no [secret-store-rules.{id}] table \
+                     now, add it again to keep the rule.",
                     path = path.display()
                 )
             }
@@ -2037,7 +2037,7 @@ sentry
         assert!(message.contains("did not put it back"), "{message}");
         assert!(
             message.ends_with(&format!(
-                "Add [secret-store-rules.claude] to {} again to keep the rule.",
+                "If {} has no [secret-store-rules.claude] table now, add it again to keep the rule.",
                 path.display()
             )),
             "{message}"
