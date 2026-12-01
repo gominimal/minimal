@@ -842,19 +842,6 @@ do_uninstall() {
     say ""
     [ "$dry_run" -eq 1 ] && say "uninstall: dry run — nothing will be removed"
 
-    # The walk below deletes `min` itself, so the daemon it runs must be
-    # stopped first, while the `min` that matches it is still on disk — a
-    # daemon left running through an uninstall+reinstall keeps serving the old
-    # build, and every daemon-backed command on the fresh install then hits a
-    # version skew. Same escalation as the upgrade swap: graceful stop, consent
-    # on the terminal if sessions are live, --force after. Uninstall and the
-    # upgrade share the once-guard, so a `min` removed here stays removed.
-    if [ "$dry_run" -eq 1 ]; then
-        say "  would stop the running daemon (it is stopped on the real run)"
-    else
-        stop_running_daemon || die "aborted: the daemon is still running; nothing was removed"
-    fi
-
     # A 0.8 install from before the state version marker (R2.6) has none.
     # install.toml and `min` are still on disk here, so the state's version
     # is read from them, as state_from_0_8 does, and the marker is written
@@ -875,9 +862,31 @@ do_uninstall() {
             fi
         fi
         if [ -n "$_um_ver" ] && ver_from_0_8 "$_um_ver"; then
+            # A marker that cannot be written ends the uninstall here, before
+            # anything is stopped or removed: without it, install.toml and
+            # `min` are the only signs of 0.8 state, and the walk removes both.
             ( printf '%s\n' "$_um_ver" >"$_um_dir/$state_marker.tmp" \
-                && mv -f "$_um_dir/$state_marker.tmp" "$_um_dir/$state_marker" ) 2>/dev/null || true
+                && mv -f "$_um_dir/$state_marker.tmp" "$_um_dir/$state_marker" ) 2>/dev/null || {
+                rm -f "$_um_dir/$state_marker.tmp" 2>/dev/null || true
+                say "uninstall: could not write $(tilde "$_um_dir/$state_marker")."
+                say "That file keeps a later 0.7 install from starting on the box state that 0.8 wrote."
+                say "Free some space or fix the permissions of $(tilde "$_um_dir"), then run the uninstall again."
+                die "aborted: nothing was stopped or removed"
+            }
         fi
+    fi
+
+    # The walk below deletes `min` itself, so the daemon it runs must be
+    # stopped first, while the `min` that matches it is still on disk — a
+    # daemon left running through an uninstall+reinstall keeps serving the old
+    # build, and every daemon-backed command on the fresh install then hits a
+    # version skew. Same escalation as the upgrade swap: graceful stop, consent
+    # on the terminal if sessions are live, --force after. Uninstall and the
+    # upgrade share the once-guard, so a `min` removed here stays removed.
+    if [ "$dry_run" -eq 1 ]; then
+        say "  would stop the running daemon (it is stopped on the real run)"
+    else
+        stop_running_daemon || die "aborted: the daemon is still running; nothing was removed"
     fi
 
     # Before the walk (which deletes `min` and the shipped loader), offer to

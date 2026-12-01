@@ -5112,6 +5112,31 @@ case_refuses_0_7_after_uninstall() {
     run ru9_restored "$HUI" --version 0.7.3
     check 0 "$rc" "ru9: 0.7.3 installs over the restored copy (R2.6)"
 
+    # A marker that cannot be written ends the uninstall before anything is
+    # stopped or removed, so install.toml and min still say 0.8. The write
+    # target is a directory here, which no write can replace.
+    HUJ="$root/ru10"; mkdir -p "$HUJ"
+    run ru10_seed "$HUJ" --version 0.8.0
+    check 0 "$rc" "ru10: a 0.8.0 install exits 0"
+    rm -f "$HUJ/xdg-state/minimal/state-version"
+    mkdir -p "$HUJ/xdg-state/minimal/state-version.tmp" "$HUJ/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUJ/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    rm -f "$HUJ/stop.calls"
+    run ru10_uninstall "$HUJ" --uninstall
+    check 1 "$rc" "ru10: an unwritable marker ends the uninstall (R2.6)"
+    want_ok "ru10: it names the file it could not write (R2.6)" \
+        grep -qxF "uninstall: could not write ~/xdg-state/minimal/state-version." "$OUT"
+    want_ok "ru10: it says what to do (R2.6)" \
+        grep -qxF "Free some space or fix the permissions of ~/xdg-state/minimal, then run the uninstall again." "$OUT"
+    want_ok "ru10: min stays (R2.6)" test -e "$HUJ/bin/min"
+    want_ok "ru10: install.toml stays (R2.6)" test -f "$HUJ/xdg-state/minimal/install.toml"
+    want_err "ru10: no daemon stop ran (R2.6)" test -e "$HUJ/stop.calls"
+    rmdir "$HUJ/xdg-state/minimal/state-version.tmp"
+    run ru10_retry "$HUJ" --uninstall
+    check 0 "$rc" "ru10: the uninstall runs once the marker can be written (R2.6)"
+    check 0.8.0 "$(cat "$HUJ/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru10: the retry writes the marker (R2.6)"
+
     # A dry run writes nothing.
     HUF="$root/ru6"; mkdir -p "$HUF"
     run ru6_seed "$HUF" --version 0.8.0
