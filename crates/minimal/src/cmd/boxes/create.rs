@@ -9465,6 +9465,63 @@ mod tests {
         .expect("a host_ip box keeps its egress");
     }
 
+    /// BOX-064 and gominimal/arch#188 decide which layer's `network` key a
+    /// create takes: a derived type's defaults over its parent's,
+    /// `[defaults]` over every type's defaults, and a later
+    /// `mode = "none"` clears the egress it inherits.
+    #[test]
+    fn project_egress_type_chain_layer_order() {
+        let chain = "[box_types.base]\nextends = \"session\"\n\n\
+                     [box_types.base.defaults.network]\nmode = \"own_ip\"\n\n\
+                     [box_types.base.defaults.network.egress]\n\
+                     allow_dns_hosts = [\"base.example\"]\n\n\
+                     [box_types.dev]\nextends = \"base\"\n\n\
+                     [box_types.dev.defaults.network.egress]\n\
+                     allow_dns_hosts = [\"dev.example\"]\n\n\
+                     [boxes.x]\ntype = \"dev\"\n";
+        let hosts = |project: &ProjectEgress| {
+            project
+                .policy
+                .as_ref()
+                .and_then(|policy| policy.allow_dns_hosts.clone())
+        };
+
+        // The derived type's egress replaces its parent's. The mode, which
+        // only the parent sets, carries over.
+        let derived = project_egress_from(chain.as_bytes(), Some("x")).expect("the file loads");
+        assert_eq!(hosts(&derived), Some(vec!["dev.example".to_owned()]));
+        assert_eq!(derived.layer.as_deref(), Some("[box_types.dev.defaults]"));
+        assert_eq!(derived.mode, Some(boxes::NetworkMode::OwnIp));
+        assert_eq!(
+            derived.mode_layer.as_deref(),
+            Some("[box_types.base.defaults]")
+        );
+
+        // `[defaults]` replaces every type's egress.
+        let defaults = project_egress_from(
+            format!("[defaults.network.egress]\nallow_dns_hosts = [\"all.example\"]\n\n{chain}")
+                .as_bytes(),
+            Some("x"),
+        )
+        .expect("the file loads");
+        assert_eq!(hosts(&defaults), Some(vec!["all.example".to_owned()]));
+        assert_eq!(defaults.layer.as_deref(), Some("[defaults]"));
+        assert_eq!(
+            defaults.mode_layer.as_deref(),
+            Some("[box_types.base.defaults]")
+        );
+
+        // A later `mode = "none"` clears the egress the types give.
+        let none = project_egress_from(
+            format!("{chain}\n[boxes.x.network]\nmode = \"none\"\n").as_bytes(),
+            Some("x"),
+        )
+        .expect("the file loads");
+        assert_eq!(none.policy, None);
+        assert_eq!(none.mode, Some(boxes::NetworkMode::NoNet));
+        assert_eq!(none.mode_layer.as_deref(), Some("[boxes.x]"));
+    }
+
     /// A create reads the network its entry's full expansion has: a
     /// project Box Type's `defaults` and `[defaults.<type>]` give the box
     /// their egress, the entry replaces them, and the policy equals the
