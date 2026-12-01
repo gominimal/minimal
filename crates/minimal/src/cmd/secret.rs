@@ -1018,7 +1018,22 @@ pub(crate) fn run_rm_with_rule(
         None => None,
         Some(target) => remove_rule_for_rm(store, args, target)?,
     };
-    let removed = store.remove(id).map_err(|e| {
+    let removed = store.remove(id);
+    // Review finding 4759543025: when the store cannot say whether the item
+    // went, the rule stays removed. A rule with no item would hand its
+    // registration to the next `set` of this name, and an item with no rule
+    // is only refused at its next use.
+    if let (Err(e @ StoreError::ChangeUnsettled { .. }), Some((path, _))) = (&removed, &snapshot) {
+        tracing::warn!(%id, error = %e, "secret-store rule kept removed: the item's state is unknown");
+        let detail = e.to_string();
+        bail!(
+            "min secret rm cannot tell whether it removed {id}: {}. It removed the rule for \
+             {id} from {path}. Run `min secret list` to see whether {id} is still stored.",
+            detail.trim_end_matches('.'),
+            path = path.display()
+        );
+    }
+    let removed = removed.map_err(|e| {
         let message = if matches!(e, StoreError::ChangeUnsettled { .. }) {
             format!("min secret rm cannot tell whether it removed {id}")
         } else {
@@ -1077,10 +1092,14 @@ fn remove_rule_for_rm(
 ) -> anyhow::Result<Option<(PathBuf, crate::config::ConfigSnapshot)>> {
     let id = &args.id;
     let path = target.path;
+    // Review finding 4759543046: a file `rm` cannot read may hold the item's
+    // rule, and removing the item alone would leave that rule behind, so
+    // `rm` refuses and names the file.
     let (_, rules) = crate::config::read_config_parts(path).with_context(|| {
         format!(
-            "min secret rm removed nothing: it did not read the rules in {}",
-            path.display()
+            "min secret rm removed nothing: it did not read the rules in {path}, which can hold \
+             the rule for {id}. Fix {path}, and run the command again",
+            path = path.display()
         )
     })?;
     let Some(rule) = rules.get(id) else {
@@ -1841,7 +1860,7 @@ sentry
     /// `can_ask`, and `answer` to the question. Returns the result, stdout,
     /// the notice and the question shown, if any.
     fn rm_with_rule(
-        store: &MemorySecretStore,
+        store: &dyn SecretStore,
         args: &SecretRmArgs,
         path: &Path,
         can_ask: bool,
@@ -2943,6 +2962,37 @@ attributes:
                 detail: "Secret Service did not answer in 60 s".into(),
             }
         }
+    }
+
+    // Review finding 4759543025: when the store cannot say whether the item
+    // went, `rm` keeps the rule removed and says the item's state is
+    // unknown, so no rule outlives its item.
+    #[test]
+    fn secret_rm_unsettled_keeps_the_rule_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, RM_RULES).unwrap();
+        let (result, out, _, _) = rm_with_rule(
+            &UnansweredStore,
+            &rm_args("claude", true),
+            &path,
+            false,
+            false,
+        );
+        assert_eq!(
+            format!("{:#}", result.expect_err("unsettled")),
+            format!(
+                "min secret rm cannot tell whether it removed claude: Secret Service did not \
+                 answer in 60 s. Secret Service can still make the change, or it made a part of \
+                 it. Run the command again. It removed the rule for claude from {}. Run `min \
+                 secret list` to see whether claude is still stored.",
+                path.display()
+            )
+        );
+        assert!(out.is_empty());
+        let rules = written_rules(&path);
+        assert!(!rules.contains_key("claude"));
+        assert!(rules.contains_key("other"));
     }
 
     // A change that got no answer can still be made, so neither command
