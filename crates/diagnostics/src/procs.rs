@@ -9,8 +9,13 @@
 //! External tools are host-side extras used when present: `ps` for the table
 //! (a `/proc` scrape stands in), macOS `sample`, and one `lsof` over the set.
 
+<<<<<<< HEAD
 // `Cow` and the placeholder are only reachable from the Linux `/proc` scrape,
 // which is the one path with true argv boundaries to redact per element.
+=======
+// `Cow` and the argv mask are only reachable from the Linux `/proc` scrape,
+// which is the one path with true argv boundaries to mask per element.
+>>>>>>> 8f4c7da (fix(diagnostics): mask an argv in a bundle by default (#3919))
 #[cfg(target_os = "linux")]
 use std::borrow::Cow;
 use std::time::Duration;
@@ -18,9 +23,13 @@ use std::time::Duration;
 use crate::bundle::{BundleSink, BundleWriter, scoped};
 use crate::capture::command_stdout;
 use crate::manifest::Redaction;
-use crate::redact::is_sensitive_key;
 #[cfg(target_os = "linux")]
+<<<<<<< HEAD
 use crate::redact::redaction_placeholder;
+=======
+use crate::redact::mask_argv;
+use crate::redact::{is_sensitive_key, scrub_secrets};
+>>>>>>> 8f4c7da (fix(diagnostics): mask an argv in a bundle by default (#3919))
 
 /// Timeout for `ps`; a wedged process table must not eat the collector budget.
 const PS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -72,14 +81,22 @@ fn scrub_arg(arg: &str) -> Cow<'_, str> {
 /// would emit the tail of the value verbatim.
 ///
 /// So this is **fail-closed**: once a sensitive `key=` appears, the remainder
+<<<<<<< HEAD
 /// of the line goes with it. A truncated process line is a far smaller loss
 /// than a half-masked secret in a bundle that gets mailed out. Where the real
 /// boundaries survive — the `/proc` scrape, whose argv is NUL-separated —
 /// [`scrub_arg`] is used per element instead and nothing is over-redacted.
+=======
+/// of the line goes with it. A truncated line is a far smaller loss than a
+/// half-masked secret in a bundle that gets mailed out.
+>>>>>>> 8f4c7da (fix(diagnostics): mask an argv in a bundle by default (#3919))
 ///
-/// Public because a process argv is not the only space-joined command line a
-/// bundle carries: the kernel boot line (`/proc/cmdline`) is one too, with the
-/// same ambiguity, and it must travel under the same rule.
+/// A process row does not use it (spec 10 R5.6): where the real boundaries
+/// survive — the `/proc` scrape, whose argv is NUL-separated — the argv is
+/// masked per element by [`crate::redact::mask_argv`], and where they are
+/// lost — a `ps` row — the arguments are withheld.
+/// Public for the space-joined lines that are no process row: the kernel boot
+/// line (`/proc/cmdline`) and a kernel panic extract (spec 10 R5.8).
 pub fn scrub_flattened(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     for (i, tok) in line.split(' ').enumerate() {
@@ -137,8 +154,8 @@ pub async fn process_tree<W: BundleSink>(
 }
 
 /// `<dest>/proc.txt`: the whole process table — pid, ppid, RSS, command — with
-/// full (scrubbed) argv for marker-matched processes and `comm` alone for
-/// everyone else.
+/// the full argv, masked by [`crate::redact::mask_argv`], for marker-matched
+/// processes and `comm` alone for everyone else.
 ///
 /// [`process_tree`] answers "where is our family"; this answers "what else is
 /// running", which is the question when the wedge is a task child or a
@@ -185,7 +202,7 @@ fn proc_table_text(markers: &[&str]) -> Result<String, anyhow::Error> {
         .filter_map(|entry| {
             let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
             // NUL-separated, so the true argv boundaries are intact and each
-            // element can be scrubbed on its own.
+            // element is masked on its own (spec 10 R5.6).
             let argv: Vec<String> = std::fs::read(format!("/proc/{pid}/cmdline"))
                 .unwrap_or_default()
                 .split(|b| *b == 0)
@@ -196,10 +213,14 @@ fn proc_table_text(markers: &[&str]) -> Result<String, anyhow::Error> {
                 .first()
                 .is_some_and(|argv0| argv0_matches(argv0, markers));
             let cmd = if ours {
+<<<<<<< HEAD
                 argv.iter()
                     .map(|arg| scrub_arg(arg))
                     .collect::<Vec<_>>()
                     .join(" ")
+=======
+                mask_argv(&argv).join(" ")
+>>>>>>> 8f4c7da (fix(diagnostics): mask an argv in a bundle by default (#3919))
             } else {
                 // `comm` is the process name only, never its arguments.
                 std::fs::read_to_string(format!("/proc/{pid}/comm"))
@@ -507,6 +528,34 @@ fn index_by_inode(tables: &[(&str, String)]) -> std::collections::BTreeMap<u64, 
         .collect()
 }
 
+/// The six columns of a [`ps_table`] row before its `args`: pid, ppid, user,
+/// pcpu, rss and etime.
+const PS_COLUMNS: usize = 6;
+
+/// What a bundle records in place of the arguments of a process whose argv
+/// boundaries are lost (spec 10 R5.6).
+const ARGV_WITHHELD: &str = "<argv withheld: boundaries unknown>";
+
+/// A `ps` row as a bundle records it (spec 10 R5.6). `ps` joined the argv
+/// with spaces, so its element boundaries are lost and no element can be
+/// masked on its own: the row keeps its [`PS_COLUMNS`] columns and the
+/// command name, scrubbed as free text, and the arguments after it become
+/// [`ARGV_WITHHELD`].
+fn withheld_ps_row(line: &str) -> String {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let (columns, args) = fields.split_at(fields.len().min(PS_COLUMNS));
+    let mut row = columns.join(" ");
+    if let Some((command, rest)) = args.split_first() {
+        row.push(' ');
+        row.push_str(&scrub_secrets(command));
+        if !rest.is_empty() {
+            row.push(' ');
+            row.push_str(ARGV_WITHHELD);
+        }
+    }
+    row
+}
+
 /// Filtered `ps` output plus the matched pids; on Linux a `/proc` scrape stands
 /// in when `ps` is unavailable. The header and a total count are kept so
 /// "nothing matched" is distinguishable from "ps saw nothing".
@@ -540,7 +589,7 @@ async fn process_table(markers: &[&str]) -> Result<(String, Vec<u32>), anyhow::E
 }
 
 /// The portable `ps` keyword form (works on Linux and macOS), filtered to the
-/// marker-matched family and scrubbed token-wise.
+/// marker-matched family, each row's arguments withheld ([`withheld_ps_row`]).
 async fn ps_table(markers: &[&str]) -> Result<(String, Vec<u32>), anyhow::Error> {
     let out = command_stdout(
         "ps",
@@ -558,9 +607,9 @@ async fn ps_table(markers: &[&str]) -> Result<(String, Vec<u32>), anyhow::Error>
         };
         let args = fields.skip(5).collect::<Vec<_>>().join(" ");
         if argv0_matches(&args, markers) {
-            // `ps` already flattened argv to a space-joined string, so this
-            // line must be scrubbed fail-closed.
-            text.push_str(&scrub_flattened(line));
+            // `ps` already flattened argv to a space-joined string, so no
+            // argument can be masked on its own: they are withheld.
+            text.push_str(&withheld_ps_row(line));
             text.push('\n');
             pids.push(pid);
         }
@@ -590,8 +639,7 @@ fn proc_scrape(markers: &[&str]) -> Result<(String, Vec<u32>), anyhow::Error> {
             continue;
         };
         // `/proc/<pid>/cmdline` is NUL-separated, so the true argv boundaries
-        // are still intact here. Scrub each element on its own — a secret
-        // containing spaces is masked whole, and nothing after it is lost.
+        // are still intact here. Mask each element on its own (spec 10 R5.6).
         let argv: Vec<String> = raw
             .split(|b| *b == 0)
             .filter(|part| !part.is_empty())
@@ -601,8 +649,13 @@ fn proc_scrape(markers: &[&str]) -> Result<(String, Vec<u32>), anyhow::Error> {
             continue;
         };
         if argv0_matches(argv0, markers) {
+<<<<<<< HEAD
             let scrubbed: Vec<Cow<'_, str>> = argv.iter().map(|a| scrub_arg(a)).collect();
             let _ = writeln!(text, "{pid} {}", scrubbed.join(" "));
+=======
+            let masked: Vec<Cow<'_, str>> = mask_argv(&argv);
+            let _ = writeln!(text, "{pid} {}", masked.join(" "));
+>>>>>>> 8f4c7da (fix(diagnostics): mask an argv in a bundle by default (#3919))
             pids.push(pid);
         }
     }
@@ -696,8 +749,11 @@ mod tests {
         assert!(!argv0_matches("grep minimald /home/u/notes", MARKERS));
     }
 
+    /// The process table masks a true argv per element (spec 10 R5.6): a
+    /// value with spaces is masked whole, a flag's small value is kept.
     #[cfg(target_os = "linux")]
     #[test]
+<<<<<<< HEAD
     fn scrub_arg_masks_the_whole_value_including_spaces() {
         // True argv boundaries: the entire value is masked, spaces and all.
         assert_eq!(
@@ -711,6 +767,111 @@ mod tests {
             "non-sensitive kept"
         );
         assert_eq!(scrub_arg("--flag"), "--flag", "non key=value untouched");
+=======
+    fn mask_argv_masks_the_whole_value_including_spaces() {
+        let argv = ["min", "--password=hunter two", "--port=80", "--flag"];
+        let masked = mask_argv(&argv);
+        assert_eq!(
+            masked[1], "--password=<redacted:len=10>",
+            "a value with spaces must not be half-masked"
+        );
+        assert_eq!(masked[2], "--port=80", "a small value is kept");
+        assert_eq!(masked[3], "--flag", "a flag name is kept");
+    }
+
+    /// The process table masks an argv with the rule a bundle's events get:
+    /// a URL is a value and is masked whole, userinfo and all, and so is the
+    /// value after a flag given as its own element.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mask_argv_masks_a_url_and_a_separate_flag_value() {
+        let argv = [
+            "min",
+            "https://x-access-token:procUrlPassword0123@example.test/r.git?ref=main",
+            "--token",
+            "procFlagValue0123",
+        ];
+        let line = mask_argv(&argv).join(" ");
+        assert!(!line.contains("procUrlPassword0123"), "{line}");
+        assert!(!line.contains("procFlagValue0123"), "{line}");
+        assert!(!line.contains("example.test"), "{line}");
+        assert!(line.starts_with("min <redacted:len="), "{line}");
+        assert!(line.ends_with("--token <redacted:len=17>"), "{line}");
+>>>>>>> 8f4c7da (fix(diagnostics): mask an argv in a bundle by default (#3919))
+    }
+
+    /// A `ps` row has lost its argv boundaries (spec 10 R5.6): it keeps its
+    /// columns and the command name, and its arguments are withheld, a
+    /// secret of any shape among them.
+    #[test]
+    fn a_ps_row_withholds_its_arguments() {
+        let row = withheld_ps_row(
+            "  4242     1 user  0.0  1234 01:02 /usr/bin/minvmd deploy unknownPsSecret0 -pX",
+        );
+        assert_eq!(
+            row,
+            "4242 1 user 0.0 1234 01:02 /usr/bin/minvmd <argv withheld: boundaries unknown>"
+        );
+        assert_eq!(
+            withheld_ps_row("4242 1 user 0.0 1234 01:02 /usr/bin/minvmd"),
+            "4242 1 user 0.0 1234 01:02 /usr/bin/minvmd"
+        );
+        let token = withheld_ps_row("1 0 root 0.0 1 00:01 ghp_psCommandToken0123 x");
+        assert!(!token.contains("ghp_psCommandToken0123"), "{token}");
+    }
+
+    /// The case only the argv mask closes, through the real `/proc` reads: a
+    /// marker-named child holding an unknown-shaped secret as a value, as
+    /// `-pSECRET` and after `--` shows none of it in a `proc.txt` row or a
+    /// `process-tree.txt` row from the scrape, and keeps its flags.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_proc_row_masks_an_unknown_shaped_secret() {
+        const SECRET: &str = "unknownProcSecret0";
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = format!("diag-marker-{}", std::process::id());
+        let program = dir.path().join(&marker);
+        std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+        let short = format!("-p{SECRET}");
+        let after = format!("--{}", SECRET.to_ascii_lowercase());
+        let mut child = std::process::Command::new(&program)
+            .args([
+                "-c",
+                "sleep 30; true",
+                "deploy",
+                SECRET,
+                short.as_str(),
+                "--",
+                after.as_str(),
+            ])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let markers = [marker.as_str()];
+        // The child shows its own argv once it has exec'd.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let (table, scrape) = loop {
+            let table = proc_table_text(&markers).unwrap();
+            let (scrape, pids) = proc_scrape(&markers).unwrap();
+            if pids.contains(&pid) || std::time::Instant::now() > deadline {
+                break (table, scrape);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        for text in [&table, &scrape] {
+            let row = text
+                .lines()
+                .find(|line| line.contains(&marker))
+                .unwrap_or_else(|| panic!("no row for the child: {text}"));
+            assert!(
+                !row.to_ascii_lowercase().contains("unknownprocsecret0"),
+                "{row}"
+            );
+            assert!(row.contains(" -c "), "{row}");
+            assert!(row.contains(" -p<redacted:len=18> -- "), "{row}");
+        }
     }
 
     #[test]

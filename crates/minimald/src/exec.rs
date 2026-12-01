@@ -1960,7 +1960,148 @@ fn unsupported_command_message(reason: &str) -> String {
 /// with the daemon's. A missing or malformed value mints a fresh context:
 /// propagation is a diagnostic aid and must never fail a request. The command
 /// rides on the span, so every record the exec emits names what was asked for.
+<<<<<<< HEAD
 fn exec_span(config: &ChannelConfig, session_id: SessionId, argv: &str) -> tracing::Span {
+=======
+/// The exec span, and its context as a `TRACEPARENT` (what a box gets on
+/// opt-in, so a `min` run inside joins this trace) — `None` unless the span
+/// is actually recorded (see [`box_traceparent`]).
+fn exec_span(
+    config: &ChannelConfig,
+    session_id: SessionId,
+    argv: &str,
+) -> (tracing::Span, Option<String>) {
+    // Two callsites, not one span with a recorded field: the opted-out
+    // request's span never carries the command, not even in the file log's
+    // span fields, and the recorded one is what the exec-span tests read
+    // at creation.
+    let span = if minimald_rpc::trace::opted_out(&config.env_vars) {
+        tracing::info_span!(
+            "exec",
+            %session_id,
+            command = tracing::field::Empty,
+            exec_id = tracing::field::Empty,
+            exec_mode = tracing::field::Empty,
+            telemetry = OPT_OUT,
+            trace_id = tracing::field::Empty,
+            span_id = tracing::field::Empty,
+            parent_span_id = tracing::field::Empty,
+        )
+    } else {
+        tracing::info_span!(
+            "exec",
+            %session_id,
+            command = %logged_command(argv),
+            exec_id = tracing::field::Empty,
+            exec_mode = tracing::field::Empty,
+            telemetry = tracing::field::Empty,
+            trace_id = tracing::field::Empty,
+            span_id = tracing::field::Empty,
+            parent_span_id = tracing::field::Empty,
+        )
+    };
+    let adopted = adopt_client_trace(&span, config);
+    let tp = box_traceparent(&adopted);
+    (span, tp)
+}
+
+/// The command of an exec request as the daemon log records it, with its
+/// secrets masked.
+///
+/// The whole line is scrubbed first with [`scrub_secrets`], so nothing that
+/// rule masks reaches the log: the task name and the cwd of a task run, a
+/// bare `min://task/run <payload>`, a shell command and a payload that does
+/// not parse among them. The three forms that carry an argv are then
+/// scrubbed again element by element with [`scrub_argv`]: the words of
+/// `min://argv [...]`, the `argv` of `min://exec {...}`, and the task's args
+/// of `min://task/run`. A value is masked whole however many words it holds,
+/// and the value after a sensitive flag is masked as its own element. The
+/// request is logged in the encoding the client sends, and the encoded line
+/// goes through [`scrub_secrets`] once more, so every branch ends in the line
+/// rule. A request with nothing to mask is logged as it came.
+///
+/// A placeholder the line rule left inside an element counts as the length
+/// it records when the element rule masks that element whole, so the
+/// recorded length is the original value's.
+///
+/// This is the on-disk log's rule. A bundle masks the field again by the
+/// argv rule when it carries the log or the spool
+/// ([`diagnostics::redact::mask_exec_command`], spec 10 R5.9).
+fn logged_command(command: &str) -> Cow<'_, str> {
+    let line = scrub_secrets(command);
+    match scrubbed_request(&line) {
+        Some(encoded) => Cow::Owned(scrub_secrets(&encoded).into_owned()),
+        None => line,
+    }
+}
+
+/// `line`, an exec request already scrubbed as a line, re-encoded with its
+/// argv scrubbed by [`scrub_argv`]; `None` when it is no form that carries an
+/// argv, does not parse, or the argv scrub masks nothing more.
+fn scrubbed_request(line: &str) -> Option<String> {
+    use minimald_rpc::exec::{ExecRequest, ExecSpec};
+    let request = match ExecRequest::parse(line).ok()? {
+        ExecRequest::Argv(words) => ExecRequest::Argv(scrubbed_argv(&words)?),
+        ExecRequest::Exec(spec) => ExecRequest::Exec(ExecSpec {
+            argv: scrubbed_argv(&spec.argv)?,
+            ..spec
+        }),
+        ExecRequest::TaskRun {
+            task,
+            owns_box,
+            args,
+            cwd,
+        } => ExecRequest::TaskRun {
+            task,
+            owns_box,
+            args: scrubbed_argv(&args)?,
+            cwd,
+        },
+        _ => return None,
+    };
+    Some(request.encode())
+}
+
+/// `argv` scrubbed by [`scrub_argv`], or `None` when it masks nothing.
+fn scrubbed_argv(argv: &[String]) -> Option<Vec<String>> {
+    let scrubbed = scrub_argv(argv);
+    if scrubbed.iter().all(|word| matches!(word, Cow::Borrowed(_))) {
+        return None;
+    }
+    Some(scrubbed.into_iter().map(Cow::into_owned).collect())
+}
+
+/// The value of a request span's `telemetry` field when its client opted
+/// out: the one mark the file log keeps of such a request (the span is
+/// recorded nowhere else).
+pub(crate) const OPT_OUT: &str = "opt-out";
+
+/// A span's trace context, and whether that span is recorded by the export
+/// (its ids are the exported span's ids).
+pub(crate) struct AdoptedTrace {
+    ctx: minimald_rpc::trace::TraceContext,
+    /// False with export off, and with the export filter not admitting the
+    /// span (`MINIMAL_OTEL_FILTER=warn` against an info-level span): the ids
+    /// were minted for the file log only, and no exporter or spool ever sees
+    /// a span with them.
+    recorded: bool,
+}
+
+/// The `TRACEPARENT` a box may be given for `adopted`: only one that names a
+/// recorded span. Under `MINIMAL_OTEL_FILTER=warn`
+/// the daemon handed the box a `TRACEPARENT` whose span id was spooled and
+/// exported nowhere, so a `min` run inside parented itself to an orphan. A
+/// trace nobody can follow is worse than a fresh one: hand the box nothing.
+pub(crate) fn box_traceparent(adopted: &AdoptedTrace) -> Option<String> {
+    adopted.recorded.then(|| adopted.ctx.traceparent())
+}
+
+/// Makes `span` a child of the client's `TRACEPARENT` (channel env) and
+/// records its ids. With OTel export on and the span admitted, the exported
+/// span's ids are the ids; otherwise adopt-or-mint exactly as before. The
+/// span must declare the `trace_id`, `span_id` and `parent_span_id` fields.
+pub(crate) fn adopt_client_trace(span: &tracing::Span, config: &ChannelConfig) -> AdoptedTrace {
+>>>>>>> 8f4c7da (fix(diagnostics): mask an argv in a bundle by default (#3919))
     use minimald_rpc::trace::{TRACEPARENT_ENV, TraceContext};
 
     let client_ctx = config
@@ -2508,6 +2649,178 @@ async fn handle_git_upload(
     });
 
     Ok(())
+}
+
+/// The bundle's mask of the exec record ([`diagnostics::redact::mask_exec_command`])
+/// ports the request forms; these tests hold the port to the wire format.
+#[cfg(test)]
+mod mask_exec_command_tests {
+    use diagnostics::redact::mask_exec_command;
+    use minimald_rpc::exec::{ExecId, ExecMode, ExecRequest, ExecSpec};
+
+    /// A secret of no known shape, 20 characters.
+    const SECRET: &str = "unknownShapedSecret0";
+
+    /// An argv holding [`SECRET`] as a value, as `-pSECRET` and after `--`,
+    /// beside kept shapes.
+    fn argv() -> Vec<String> {
+        [
+            "deploy".to_owned(),
+            "-j".to_owned(),
+            "4".to_owned(),
+            SECRET.to_owned(),
+            format!("-p{SECRET}"),
+            "--".to_owned(),
+            format!("--{}", SECRET.to_ascii_lowercase()),
+        ]
+        .to_vec()
+    }
+
+    /// [`argv`] as the argv rule masks it.
+    fn masked_argv() -> Vec<String> {
+        [
+            "deploy",
+            "-j",
+            "4",
+            "<redacted:len=20>",
+            "-p<redacted:len=20>",
+            "--",
+            "<redacted:len=22>",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+
+    /// Every form the daemon logs, encoded as a client sends it, masks to a
+    /// request of the same form that parses back with its argv masked by the
+    /// argv rule and the rest of the request kept, and masking twice equals
+    /// masking once.
+    #[test]
+    fn mask_exec_command_agrees_with_the_wire_forms() {
+        let id = ExecId::parse("01890a5d-ac96-774b-bcce-b302099a8057").unwrap();
+        for (request, expected) in [
+            (ExecRequest::Argv(argv()), ExecRequest::Argv(masked_argv())),
+            (
+                ExecRequest::Exec(ExecSpec {
+                    argv: argv(),
+                    mode: ExecMode::Detached,
+                    timeout_secs: Some(30),
+                }),
+                ExecRequest::Exec(ExecSpec {
+                    argv: masked_argv(),
+                    mode: ExecMode::Detached,
+                    timeout_secs: Some(30),
+                }),
+            ),
+            (
+                ExecRequest::Exec(ExecSpec {
+                    argv: argv(),
+                    mode: ExecMode::Attached,
+                    timeout_secs: None,
+                }),
+                ExecRequest::Exec(ExecSpec {
+                    argv: masked_argv(),
+                    mode: ExecMode::Attached,
+                    timeout_secs: None,
+                }),
+            ),
+            (
+                ExecRequest::TaskRun {
+                    task: "deploy".to_owned(),
+                    owns_box: true,
+                    args: argv()[1..].to_vec(),
+                    cwd: format!("sub/{SECRET}"),
+                },
+                ExecRequest::TaskRun {
+                    task: "deploy".to_owned(),
+                    owns_box: true,
+                    args: masked_argv()[1..].to_vec(),
+                    cwd: "<redacted:len=24>".to_owned(),
+                },
+            ),
+            (
+                ExecRequest::TaskRun {
+                    task: "deploy".to_owned(),
+                    owns_box: false,
+                    args: argv()[1..].to_vec(),
+                    cwd: String::new(),
+                },
+                ExecRequest::TaskRun {
+                    task: "deploy".to_owned(),
+                    owns_box: false,
+                    args: masked_argv()[1..].to_vec(),
+                    cwd: String::new(),
+                },
+            ),
+            (
+                ExecRequest::TaskRun {
+                    task: "deploy".to_owned(),
+                    owns_box: true,
+                    args: vec![],
+                    cwd: String::new(),
+                },
+                ExecRequest::TaskRun {
+                    task: "deploy".to_owned(),
+                    owns_box: true,
+                    args: vec![],
+                    cwd: String::new(),
+                },
+            ),
+            (
+                ExecRequest::Shell(format!("curl -d {SECRET} https://x/")),
+                ExecRequest::Shell("<redacted:len=39>".to_owned()),
+            ),
+            (
+                ExecRequest::PackageBuild(SECRET.to_owned()),
+                ExecRequest::PackageBuild("<redacted:len=20>".to_owned()),
+            ),
+            (
+                ExecRequest::Check(SECRET.to_owned()),
+                ExecRequest::Check("<redacted:len=20>".to_owned()),
+            ),
+            (
+                ExecRequest::ExecWait(id.clone()),
+                ExecRequest::ExecWait(id.clone()),
+            ),
+            (
+                ExecRequest::ExecOutput(id.clone()),
+                ExecRequest::ExecOutput(id.clone()),
+            ),
+            (
+                ExecRequest::ExecAttach(id.clone()),
+                ExecRequest::ExecAttach(id),
+            ),
+        ] {
+            let command = request.encode();
+            let masked = mask_exec_command(&command);
+            assert!(
+                !masked.to_ascii_lowercase().contains("unknownshapedsecret0"),
+                "{command} masked as {masked}"
+            );
+            assert_eq!(
+                ExecRequest::parse(&masked),
+                Ok(expected),
+                "{command} masked as {masked}"
+            );
+            assert_eq!(mask_exec_command(&masked), masked, "{command}");
+        }
+    }
+
+    /// An exec timeout of more than three digits is a value the rule masks:
+    /// the record keeps the form and loses the number.
+    #[test]
+    fn mask_exec_command_masks_a_long_timeout() {
+        let command = ExecRequest::Exec(ExecSpec {
+            argv: vec!["make".to_owned()],
+            mode: ExecMode::Tty,
+            timeout_secs: Some(3600),
+        })
+        .encode();
+        assert_eq!(
+            mask_exec_command(&command),
+            r#"min://exec {"argv":["make"],"mode":"tty","timeout_secs":"<redacted:len=4>"}"#
+        );
+    }
 }
 
 #[cfg(test)]
