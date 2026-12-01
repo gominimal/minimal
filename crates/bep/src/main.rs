@@ -548,7 +548,7 @@ where
 fn registered_union(rules: &[StoreRule]) -> Union {
     Union::new(
         &[GITHUB],
-        rules.iter().flat_map(|rule| rule.upstream.iter()),
+        rules.iter().flat_map(|rule| rule.authorities.iter()),
     )
 }
 
@@ -569,7 +569,7 @@ fn admission(rules: &[StoreRule]) -> Admission {
 fn store_authorities(rules: &[StoreRule], union: &Union) -> Vec<(String, u16)> {
     rules
         .iter()
-        .flat_map(|rule| rule.upstream.iter())
+        .flat_map(|rule| rule.authorities.iter())
         .filter_map(|written| store_handle::parse_authority(written))
         .filter(|authority| union.contains(&authority.host))
         .map(|authority| (authority.host, authority.port))
@@ -2622,7 +2622,7 @@ mod tests {
                 node_id: node.clone(),
                 store: GITHUB.id.into(),
                 id: INSTANCE.into(),
-                upstream: vec!["api.github.com".into()],
+                authorities: vec!["api.github.com".into()],
                 inject: None,
                 iat: now,
                 exp: now + 3600,
@@ -2683,7 +2683,7 @@ mod tests {
                 node_id: node.clone(),
                 store: NATIVE_STORE.into(),
                 id: id.into(),
-                upstream: vec!["api.openai.com".into()],
+                authorities: vec!["api.openai.com".into()],
                 inject: Some(Inject::Header {
                     name: "Authorization".into(),
                     prefix: Some("Bearer ".into()),
@@ -2787,7 +2787,7 @@ mod tests {
 
     /// The `openai` rule: `api.openai.com` as a bearer token.
     const OPENAI_RULE: &str = "[secret-store-rules.openai]\n\
-                               upstream = [\"api.openai.com\"]\n\
+                               authorities = [\"api.openai.com\"]\n\
                                header = \"Authorization\"\n\
                                prefix = \"Bearer \"\n";
 
@@ -2825,11 +2825,11 @@ mod tests {
             format!(
                 "{OPENAI_RULE}\n\
                  [secret-store-rules.leak]\n\
-                 upstream = [\"api.github.com\"]\n\
+                 authorities = [\"api.github.com\"]\n\
                  header = \"x-key\"\n\
                  \n\
                  [secret-store-rules.blocked]\n\
-                 upstream = [\"api.example.com\"]\n\
+                 authorities = [\"api.example.com\"]\n\
                  header = \"x-key\"\n\
                  action = \"deny\"\n"
             ),
@@ -2841,7 +2841,7 @@ mod tests {
             vec![StoreRule {
                 store: NATIVE_STORE.into(),
                 id: "openai".into(),
-                upstream: vec!["api.openai.com".into()],
+                authorities: vec!["api.openai.com".into()],
                 inject: Inject::Header {
                     name: "Authorization".into(),
                     prefix: Some("Bearer ".into()),
@@ -3219,7 +3219,7 @@ mod tests {
         std::fs::write(
             &organization,
             "[secret-store-rules.openai]\naction = \"deny\"\n\
-             upstream = [\"api.openai.com\"]\nheader = \"Authorization\"\n",
+             authorities = [\"api.openai.com\"]\nheader = \"Authorization\"\n",
         )
         .unwrap();
         assert_eq!(
