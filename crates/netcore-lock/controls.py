@@ -421,7 +421,7 @@ def check(crate, script=None, bind=True):
         if r.get('text') != 'tree %s' % tree:
             bad.append('%s: its row in %s is on %r; the crate is tree %s' % (cid, run, r.get('text'), tree))
         if r.get('evidence') != evidence(c):
-            bad.append('%s: its row in %s is of other evidence than the control (%s; edits, fail_in or kind); it is %s'
+            bad.append('%s: its row in %s is of other evidence than the control (%s; edits, fail_in, kind or kani); it is %s'
                        % (cid, run, r.get('evidence'), evidence(c)))
         ps = places_of(r.get('places', ''))
         if r.get('verdict') != 'rejected_within' or not within(c.get('fail_in', []), ps):
