@@ -25457,14 +25457,14 @@ async fn box_spec_render_carries_client_store_rules() {
         .await
         .expect("the entry renders");
     assert!(
-        toml.contains("# secrets.NPM.upstream: from [secret-store-rules]\n"),
+        toml.contains("# secrets.NPM.authorities: from [secret-store-rules]\n"),
         "{toml}"
     );
     assert!(
         toml.contains("# secrets.NPM.inject: from [secret-store-rules]\n"),
         "{toml}"
     );
-    assert!(!toml.contains("secrets.OTHER.upstream"), "{toml}");
+    assert!(!toml.contains("secrets.OTHER.authorities"), "{toml}");
     let parsed: toml::Table = toml::from_str(&toml).expect("the render is TOML");
     let npm = &parsed["secrets"]["NPM"];
     assert_eq!(
@@ -25488,7 +25488,7 @@ async fn box_spec_render_carries_client_store_rules() {
         serde_json_lenient::json!(["registry.npmjs.org"])
     );
     assert_eq!(
-        doc["sources"]["secrets.NPM.upstream"],
+        doc["sources"]["secrets.NPM.authorities"],
         serde_json_lenient::json!(["[secret-store-rules]"])
     );
 }

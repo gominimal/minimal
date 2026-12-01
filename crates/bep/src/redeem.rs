@@ -1785,11 +1785,11 @@ mod kani_proofs {
             verified: kani::any(),
             bound: kani::any(),
             exp: kani::any(),
-            upstream: any_set(),
+            authorities: any_set(),
             inject: inject(kani::any::<u8>() % 4),
             rule: if kani::any() {
                 Some(Rule {
-                    upstream: any_set(),
+                    authorities: any_set(),
                     inject: inject(kani::any::<u8>() % 4),
                 })
             } else {
@@ -1883,12 +1883,12 @@ mod kani_proofs {
         let decision = decide(&r);
         if matches!(decision, Decision::Admit { .. }) {
             assert!(r.bound_set.contains(&r.authority));
-            assert!(r.handle.upstream.contains(&r.authority));
+            assert!(r.handle.authorities.contains(&r.authority));
             assert!(r.current_set.contains(&r.authority));
         }
         if decision == Decision::Refuse(Check::OutsideBoundSet) {
             assert!(
-                !r.bound_set.contains(&r.authority) || !r.handle.upstream.contains(&r.authority)
+                !r.bound_set.contains(&r.authority) || !r.handle.authorities.contains(&r.authority)
             );
         }
         if decision == Decision::Refuse(Check::OutsideCurrentSet) {
@@ -1998,12 +1998,13 @@ mod kani_proofs {
             && h.bound
             && now < h.exp
             && h.rule.as_ref().is_some_and(|rule| {
-                h.upstream.iter().all(|a| rule.upstream.contains(a)) && h.inject == rule.inject
+                h.authorities.iter().all(|a| rule.authorities.contains(a))
+                    && h.inject == rule.inject
             })
     }
 
     /// BEP-064: an admission has a handle whose signature verifies, whose
-    /// expiry is after the clock, whose `upstream` is within the current
+    /// expiry is after the clock, whose `authorities` are within the current
     /// rule and whose `inject` equals the rule's. A handle that fails any of
     /// these is never admitted.
     #[kani::proof]
@@ -2045,7 +2046,7 @@ mod kani_proofs {
                     && !r.revoked.contains(&box_id)
                     && handle_valid(&r.handle, r.now)
                     && r.bound_set.contains(&a)
-                    && r.handle.upstream.contains(&a)
+                    && r.handle.authorities.contains(&a)
                     && r.current_set.contains(&a)
                     && r.egress.contains(&a)
                     && r.request.host == Some(a)
