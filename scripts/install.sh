@@ -709,31 +709,56 @@ maybe_remove_finalize_install() {
 
 # --- Uninstall (walk the install record and undo it) -----------------------
 
-# Offline teardown driven solely by the local install record. The record
-# is a tab-delimited table of `component<TAB>dest<TAB>manifest-hash<TAB>installed-hash`
-# rows, where `dest` is absolute and `installed-hash` is the SHA-256 of the bytes
-# actually written. Uninstall keys off `installed-hash`; the manifest-hash column
-# is unused here (it equals installed-hash for records written by this installer,
-# but may differ in records written by older signing installers). A file is removed
-# only if it is still byte-for-byte what we recorded writing, so a
-# user's edited or replaced file is kept unless --force. Runs entirely on local
-# state: no network, manifest, or bucket.
+# A path with `.`, `..` and repeated slashes folded away, by text alone: no
+# component has to exist, so a dangling link's target folds too. A `..` above
+# `/` stays at `/`. Absolute paths only.
+fold_path() {
+    printf '%s\n' "$1" | awk -F/ '{
+        n = 0
+        for (i = 2; i <= NF; i++) {
+            if ($i == "" || $i == ".") continue
+            if ($i == "..") { if (n > 0) n--; continue }
+            part[++n] = $i
+        }
+        out = ""
+        for (i = 1; i <= n; i++) out = out "/" part[i]
+        print (out == "" ? "/" : out)
+    }'
+}
+
 # The pre-rewrite installer linked `minimal` and `minctl` in the bin dir into
 # ~/.minimal/shim/. This installer places neither name, so after an upgrade
 # those links dangle and typing either name fails with "No such file or
-# directory" (R9.5). Remove a link only while it still points into
-# ~/.minimal/shim/: any other link or file at those names is the user's. The
-# shim tree itself is not touched. Sets shim_links_removed for the uninstall
-# summary.
+# directory" (R9.5). Remove a link only while its target, read relative to
+# the bin dir when it is relative and folded with fold_path, lies inside
+# ~/.minimal/shim/. $HOME is matched as spelled and as its physical path. Any
+# other link or file at those names is the user's. The shim tree itself is
+# not touched. Sets shim_links_removed for the uninstall summary.
 remove_shim_links() {
     shim_links_removed=0
+    _sl_homes="$HOME"
+    _sl_phys="$(cd "$HOME" 2>/dev/null && pwd -P)" || _sl_phys=
+    [ -n "$_sl_phys" ] && [ "$_sl_phys" != "$HOME" ] && _sl_homes="$HOME
+$_sl_phys"
     for _sl in minimal minctl; do
         _sl_path="$bindir/$_sl"
         [ -L "$_sl_path" ] || continue
-        case "$(readlink "$_sl_path")" in
-            "$HOME/.minimal/shim/"*) ;;
-            *) continue ;;
+        _sl_to="$(readlink "$_sl_path")" || continue
+        case "$_sl_to" in
+            /*) ;;
+            *) _sl_to="$bindir/$_sl_to" ;;
         esac
+        _sl_to="$(fold_path "$_sl_to")"
+        _sl_in=0
+        _sl_ifs="$IFS"; IFS='
+'
+        for _sl_home in $_sl_homes; do
+            case "$_sl_to" in
+                "$(fold_path "$_sl_home")/.minimal/shim/"*) _sl_in=1 ;;
+            esac
+        done
+        IFS="$_sl_ifs"
+        [ "$_sl_in" -eq 1 ] || continue
         if [ "$dry_run" -eq 1 ]; then
             row "old $_sl link" "would remove" "$(tilde "$_sl_path")"
             shim_links_removed=$((shim_links_removed + 1))
@@ -746,14 +771,30 @@ remove_shim_links() {
     done
 }
 
+# Offline teardown driven solely by the local install record. The record
+# is a tab-delimited table of `component<TAB>dest<TAB>manifest-hash<TAB>installed-hash`
+# rows, where `dest` is absolute and `installed-hash` is the SHA-256 of the bytes
+# actually written. Uninstall keys off `installed-hash`; the manifest-hash column
+# is unused here (it equals installed-hash for records written by this installer,
+# but may differ in records written by older signing installers). A file is removed
+# only if it is still byte-for-byte what we recorded writing, so a
+# user's edited or replaced file is kept unless --force. Runs entirely on local
+# state: no network, manifest, or bucket.
 do_uninstall() {
     state_dir="$(resolve_prefix state)"
     record="$state_dir/installed"
 
     # No record means nothing to undo (or it is already gone). Absence is
     # success, so a second --uninstall is a clean no-op.
+    # The shim installer's links (R9.5) are not in any record, so they are
+    # handled here too.
     if [ ! -f "$record" ]; then
-        say "uninstall: nothing to uninstall (no install record at $(tilde "$record"))"
+        remove_shim_links
+        if [ "$shim_links_removed" -eq 0 ]; then
+            say "uninstall: nothing to uninstall (no install record at $(tilde "$record"))"
+        else
+            say "uninstall: no install record at $(tilde "$record"), so nothing else to uninstall"
+        fi
         return 0
     fi
     say ""

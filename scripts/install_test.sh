@@ -4991,6 +4991,42 @@ case_shim_links_removed() {
     want_err "sl: uninstall removes the shim link (R9.5)" test -L "$HSL/bin/minimal"
     want_ok "sl: uninstall announces the removal (R9.5)" grep -qE "old minimal link +removed" "$OUT"
     want_ok "sl: uninstall keeps minctl linked elsewhere (R9.5)" test -L "$HSL/bin/minctl"
+
+    # A relative target is read from the bin dir, and `..` is folded before
+    # the match: a link that only spells the shim path but leaves it is kept.
+    HSR="$root/hsr"; mkdir -p "$HSR/bin"
+    ln -s ../.minimal/shim/bin/minimal "$HSR/bin/minimal"
+    ln -s "$HSR/.minimal/shim/../../outside/minctl" "$HSR/bin/minctl"
+    run sl_relative "$HSR"
+    check 0 "$rc" "sl: install with a relative shim link exits 0"
+    want_err "sl: relative link into the shim removed (R9.5)" test -L "$HSR/bin/minimal"
+    want_ok "sl: link that leaves the shim through .. is kept (R9.5)" test -L "$HSR/bin/minctl"
+    want_err "sl: nothing announced for the escaping link (R9.5)" grep -q "old minctl link" "$OUT"
+
+    # $HOME spelled through a symlink: a link that names the physical home
+    # still points into the shim.
+    mkdir -p "$root/hsp-real/bin"
+    ln -s "$root/hsp-real" "$root/hsp"
+    ln -s "$root/hsp-real/.minimal/shim/bin/minimal" "$root/hsp-real/bin/minimal"
+    run sl_physical "$root/hsp"
+    check 0 "$rc" "sl: install with HOME behind a symlink exits 0"
+    want_err "sl: link naming the physical home removed (R9.5)" test -L "$root/hsp-real/bin/minimal"
+
+    # Uninstall with no install record still handles the links: they are in
+    # no record. A run with no such link stays the plain no-op.
+    HSN="$root/hsn"; mkdir -p "$HSN/bin"
+    ln -s "$HSN/.minimal/shim/bin/minimal" "$HSN/bin/minimal"
+    run sl_norecord_dry "$HSN" --uninstall --dry-run
+    check 0 "$rc" "sl: no-record uninstall --dry-run exits 0"
+    want_ok "sl: no-record dry run announces the link (R9.5)" grep -qE "old minimal link +would remove" "$OUT"
+    want_ok "sl: no-record dry run keeps the link (R9.5)" test -L "$HSN/bin/minimal"
+    run sl_norecord "$HSN" --uninstall
+    check 0 "$rc" "sl: no-record uninstall exits 0"
+    want_err "sl: no-record uninstall removes the link (R9.5)" test -L "$HSN/bin/minimal"
+    want_ok "sl: no-record uninstall says nothing else is left (R9.5)" \
+        grep -q "so nothing else to uninstall" "$OUT"
+    run sl_norecord_again "$HSN" --uninstall
+    want_ok "sl: with the link gone it is the plain no-op (R7.2)" grep -q "nothing to uninstall (no install record" "$OUT"
 }
 
 # --- Case dispatch -----------------------------------------------------------
