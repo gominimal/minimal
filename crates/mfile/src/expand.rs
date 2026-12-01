@@ -705,6 +705,7 @@ fn refuse_store_authorities(
                     key: format!("secrets.{name}.{key}"),
                     layer: layer_words(entry, Some(origin)),
                     problem: SpecKeyProblem::Unknown,
+                    in_project_file: in_project_file(Some(origin)),
                 });
             }
         }
@@ -987,6 +988,7 @@ fn loadout_mode(
         None => Err(Error::InvalidSpecKey {
             key: key.to_owned(),
             layer,
+            in_project_file: in_project_file(Some(origin)),
             problem: SpecKeyProblem::UnknownValue {
                 found: found.to_owned(),
                 accepted: LoadoutMode::ACCEPTED,
@@ -1104,6 +1106,7 @@ fn check_project_declarers(
                 key: DECLARED_BY.to_owned(),
                 layer: layer_words(entry, Some(origin)),
                 problem: SpecKeyProblem::DeclarerSet { hook },
+                in_project_file: in_project_file(Some(origin)),
             });
         }
     }
@@ -1275,6 +1278,7 @@ fn check_layer_vars(
             key: (*key).to_owned(),
             table,
             file,
+            in_project_file: in_project_file(Some(origin)),
         });
     }
     if let Some((name, _)) = layer_vars(layer).find(|(name, _)| !is_posix_var_name(name)) {
@@ -1291,6 +1295,7 @@ fn check_layer_vars(
             name: name.to_owned(),
             table,
             file,
+            in_project_file: in_project_file(Some(origin)),
         });
     }
     Ok(())
@@ -1752,10 +1757,21 @@ fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
                 None => match crate::spec::check_section(key, value) {
                     Ok(()) => continue,
                     Err(bad) => {
+                        // The `network` table merges by its own keys, so a
+                        // bad subkey is named by the layer that set that
+                        // subkey, not by the last layer of the table.
+                        let at = bad
+                            .key
+                            .strip_prefix("network.")
+                            .filter(|_| key.as_str() == "network")
+                            .and_then(|rest| rest.split('.').next())
+                            .and_then(|sub| expansion.report.network.get(sub))
+                            .or_else(|| origin.and_then(ValueOrigin::first));
                         return Err(Error::InvalidSpecKey {
                             key: bad.key,
-                            layer: layer_words(entry, origin.and_then(ValueOrigin::first)),
+                            layer: layer_words(entry, at),
                             problem: bad.problem,
+                            in_project_file: in_project_file(at),
                         });
                     }
                 },
@@ -1770,6 +1786,7 @@ fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
             key: key.clone(),
             layer: layer_words(entry, origin),
             problem,
+            in_project_file: in_project_file(origin),
         });
     }
     Ok(())
@@ -1811,6 +1828,7 @@ fn check_upstream(
             key,
             layer: layer_words(entry, origin),
             problem,
+            in_project_file: in_project_file(origin),
         });
     }
     Ok(())
@@ -1828,6 +1846,23 @@ fn bad_value_origin<'a>(
         return origins.get(i);
     }
     origin.and_then(ValueOrigin::first)
+}
+
+/// Whether the layer that [`layer_words`] names for `origin` is a table of
+/// the project's `minimal.toml`. A selected loadout, a command-line flag
+/// and a built-in box type are not, so a refusal of their keys does not
+/// say that the project's file does not load ([`Error::is_in_project_file`]).
+fn in_project_file(origin: Option<&Origin>) -> bool {
+    let Some(origin) = origin else {
+        return true;
+    };
+    match origin.layer {
+        Layer::Upstream | Layer::Defaults | Layer::DefaultsType | Layer::Entry => true,
+        Layer::Loadouts | Layer::Overrides => false,
+        Layer::TypeDefaults => {
+            !BUILTIN_BOX_TYPES.contains(&origin.box_type.as_deref().unwrap_or_default())
+        }
+    }
 }
 
 /// A layer as the error message names it.
@@ -2346,6 +2381,25 @@ mod tests {
         pty_enabled = true
         network = { mode = "own_ip", egress = { allow_dns_hosts = ["b.example", "a.example"] } }
     "#;
+
+    // #3894 review: the `network` table merges by its keys, so a bad
+    // subkey that `minimal.toml` sets is named by its own layer, with the
+    // project-file lead, even when a command-line flag sets another subkey.
+    #[test]
+    fn bad_network_subkey_is_named_by_the_layer_that_set_it() {
+        let file = "[sessions.dev]\nnetwork = { bogus = 1 }\n";
+        let layers = Layers {
+            overrides: table("network = { mode = \"none\" }"),
+            ..Layers::default()
+        };
+        let err = expand_in(file, "dev", layers).expect_err("a bad network key");
+        assert!(
+            matches!(&err, Error::InvalidSpecKey { key, layer, .. }
+                if key == "network.bogus" && layer.contains("minimal.toml")),
+            "{err:?}"
+        );
+        assert!(err.is_in_project_file(), "{err:?}");
+    }
 
     fn example_layers() -> Layers {
         Layers {
@@ -4415,6 +4469,7 @@ mod tests {
                 matches!(err, Error::RetiredVarKey { .. }),
                 "{what}: {err:?}"
             );
+            assert!(err.is_in_project_file(), "{what}: {err:?}");
             assert_eq!(err.exit_code(), Some(3), "{what}");
             assert_eq!(err.to_string(), msg, "{what}");
         }
@@ -4442,6 +4497,7 @@ mod tests {
             ..Layers::default()
         };
         let err = expand_in(open, "dev", layers.clone()).expect_err("the loadout sets vars");
+        assert!(!err.is_in_project_file(), "{err:?}");
         assert_eq!(err.exit_code(), Some(3));
         assert_eq!(
             err.to_string(),
@@ -4487,6 +4543,7 @@ mod tests {
                 matches!(err, Error::InvalidVarName { .. }),
                 "{name}: {err:?}"
             );
+            assert!(err.is_in_project_file(), "{name}: {err:?}");
             assert_eq!(err.exit_code(), Some(3), "{name}");
             let variable = if name.is_empty() {
                 "a variable with an empty name".to_owned()
