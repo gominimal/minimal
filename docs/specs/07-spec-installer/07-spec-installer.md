@@ -149,8 +149,17 @@ installs a staged version that no channel points at.
 writes. When the resolved version is before 0.8 and the state on disk is from
 0.8 or later, the installer shall refuse the install before it fetches the
 manifest (R2.3), and exit non-zero. The state is from 0.8 or later when the
-`key` in an `install.toml` in the state directory names a version from 0.8
-on. When the `key` is a commit hash, the installer asks the `min` on disk
+file `state-version` in the state directory names a version from 0.8 on.
+After each install of 0.8 or later, the installer writes that version into
+the file. The version is the one this run placed. For a commit hash, it is
+the version the installed `min` reports. The file is not in the install
+record, so `--uninstall` keeps it while the state directory holds anything
+else. An uninstall removes `install.toml` and `min`. On the VM provider,
+the box index is inside the VM's volume. So after an uninstall, this file is
+the only sign of 0.8 state. With nothing else in the state directory, the uninstall
+removes the file, and R8.1 prunes the directory. The state is also from 0.8
+or later when the `key` in an `install.toml` in the state directory names a
+version from 0.8 on. When the `key` is a commit hash, the installer asks the `min` on disk
 for its version. The state is then from 0.8 or later when that `min`
 reports a version from 0.8 on. It is also from 0.8 or
 later when `sessions/index.json` under the state directory has a
@@ -209,6 +218,16 @@ is not refused.
   to 0.8.0, the printed restore moves the copy beside the target back, and the
   link points at the restored state. A copy beside the link is copied back to
   the target with `cp -Rp`, and the link stays.
+- **Test** (R2.6, `case_refuses_0_7_after_uninstall`): an install of 0.8.0
+  writes `state-version` with 0.8.0, outside the install record. With VM box
+  state beside it, `--uninstall` removes `min` and `install.toml` and keeps
+  the marker. Then the installer refuses `--version 0.7.3` before any
+  download. The refused run installs nothing, and the box state stays as it
+  was. Then 0.8.0 installs again. A hash-named install whose `min` reports
+  0.8 writes the reported version, and the installer refuses 0.7.3 after
+  its uninstall. With no box state, the uninstall removes the marker and
+  prunes the state directory. Then 0.7.3 installs, and it does not write a
+  marker.
 
 ### Unit 3 - Manifest format and field extraction
 

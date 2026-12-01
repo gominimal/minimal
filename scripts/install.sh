@@ -245,6 +245,9 @@ export MINIMAL_UNDER_INSTALLER
 # takes its own flags; install mode's sole positional is the target, left in `$@`
 # for target resolution below. The two modes are mutually exclusive.
 MODE=install
+# The box state's version marker (R2.6): a file in the box state directory
+# that an install of 0.8 or later writes and --uninstall keeps.
+state_marker=state-version
 uninstall_force=0
 uninstall_purge=0
 dry_run=0
@@ -897,6 +900,16 @@ do_uninstall() {
         done
     fi
 
+    # The box state's version marker (R2.6) stays while the state holds
+    # anything else: it is what refuses a 0.7 install over that state after
+    # this uninstall. Alone in the directory it guards nothing, and it goes,
+    # so the prune below can remove the emptied directory.
+    _um_dir="$(runtime_dir state)"
+    if [ "$dry_run" -eq 0 ] && [ -f "$_um_dir/$state_marker" ] \
+        && [ "$(ls -A "$_um_dir" 2>/dev/null)" = "$state_marker" ]; then
+        rm -f "$_um_dir/$state_marker"
+    fi
+
     # Prune now-empty minimal-owned dirs with rmdir only (never rm -rf):
     # the shared bin/lib dirs are removed only if empty, and a non-empty dir fails
     # rmdir harmlessly. --purge (above) already cleared the data/state/cache trees.
@@ -1281,9 +1294,10 @@ installed_key() {
     sed -n 's/^key = "\(.*\)"$/\1/p' "$1/install.toml" | head -n 1
 }
 
-# Whether the state on disk is 0.8 state: an install.toml in the box state
-# directory names a version from 0.8 on, or the box index carries a
-# format_version above 0. The key is read from $box_state, not $state_dir:
+# Whether the state on disk is 0.8 state: the marker $state_marker in the
+# box state directory names a version from 0.8 on, an install.toml there
+# does, or the box index carries a format_version above 0. Only the marker
+# survives --uninstall. The key is read from $box_state, not $state_dir:
 # the two differ when XDG_STATE_HOME is relative, and the refusal's `mv`
 # moves $box_state. A key left in $state_dir would repeat the refusal.
 #
@@ -1292,6 +1306,11 @@ installed_key() {
 # so it is asked, once per run. The box index alone cannot answer for the VM
 # provider: there it is inside the VM's data volume, not under $box_state.
 state_from_0_8() {
+    # The marker an install of 0.8 or later leaves, which an uninstall keeps.
+    _sv="$(sed -n 1p "$box_state/$state_marker" 2>/dev/null)" || _sv=
+    if [ -n "$_sv" ] && ver_from_0_8 "$_sv"; then
+        return 0
+    fi
     _sk="$(installed_key "$box_state")"
     if [ -n "$_sk" ] && ver_from_0_8 "$_sk"; then
         return 0
@@ -2089,6 +2108,29 @@ printf 'channel = "%s"\nmethod = "installer"\nkey = "%s"\nbin = '"'"'%s'"'"'\n' 
 mv -f "$state_dir/install.toml.tmp" "$state_dir/install.toml"
 record_generated install-metadata "$state_dir/install.toml"
 mv -f "$records" "$prev_record"
+
+# --- The box state's version marker (R2.6) ----------------------------------
+
+# $box_state/state-version names the release that last installed over this
+# state, when that release is 0.8 or later. It is not in the install record,
+# so --uninstall keeps it, and the R2.6 guard still refuses a 0.7 install
+# over this state after an uninstall: by then install.toml and min are gone,
+# and on the VM provider the box index is inside the VM's data volume. The
+# version is the one this run placed, else $VERSION when it is X.Y, else what
+# the min just installed reports (an install by commit hash). Best-effort: a
+# state dir that cannot be written fails nothing.
+_sm_ver="$placed_version"
+if [ -z "$_sm_ver" ] && ver_mm "$VERSION" >/dev/null; then
+    _sm_ver="$VERSION"
+fi
+if [ -z "$_sm_ver" ] && [ -x "$bindir/min" ]; then
+    _sm_ver="$("$bindir/min" version </dev/null 2>/dev/null | client_version)" || _sm_ver=
+fi
+if [ -n "$_sm_ver" ] && ver_from_0_8 "$_sm_ver"; then
+    ( mkdir -p "$box_state" \
+        && printf '%s\n' "$_sm_ver" >"$box_state/$state_marker.tmp" \
+        && mv -f "$box_state/$state_marker.tmp" "$box_state/$state_marker" ) 2>/dev/null || true
+fi
 
 # --- Hook the current shell's rc file --------------------------------------
 

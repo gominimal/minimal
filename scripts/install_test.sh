@@ -4956,10 +4956,88 @@ case_refuses_0_7_over_0_8_state() {
     check "install: refused to install Minimal 0.7.3 over the box state in ~/xdg-state/minimal." \
         "$(grep '^install: refused' "$OUT")" "rd13: the refusal says what was refused (R2.6)"
     check "$h_before" "$(hash_file "$HRL/bin/min")" "rd13: the refusal replaces nothing (R2.6)"
-    # A hash-named install whose `min` reports 0.7 is 0.7 state.
-    printf '0.7.3\n' >"$HRL/minver.client"
-    run rd13_seven "$HRL" --version 0.7.3
+    # A hash-named install whose `min` reports 0.7 is 0.7 state. It is
+    # seeded on its own: a hash install of a 0.7 build leaves no state
+    # version marker, and the one above left a 0.8 marker (#3911).
+    HRM="$root/rd13s"; mkdir -p "$HRM"
+    printf '0.7.3\n' >"$HRM/minver.client"
+    run rd13s_seed "$HRM" --version 9b763dd5
+    check 0 "$rc" "rd13: a hash-named 0.7 install exits 0"
+    want_err "rd13: a hash-named 0.7 install leaves no marker (R2.6)" \
+        test -e "$HRM/xdg-state/minimal/state-version"
+    write_min_stub "$HRM/bin/min"
+    run rd13_seven "$HRM" --version 0.7.3
     check 0 "$rc" "rd13: 0.7.3 over a hash-named 0.7 install installs (R2.6)"
+}
+
+case_refuses_0_7_after_uninstall() {
+    # #3911: --uninstall removes install.toml and min, and with the VM
+    # provider the box index is inside the VM's data volume. The marker an
+    # install of 0.8 or later leaves in the box state directory is not in
+    # the install record, so it outlives the uninstall and the R2.6 guard
+    # still refuses 0.7 over that state.
+    seed_0_8_versions
+    HUA="$root/ru1"; mkdir -p "$HUA"
+    run ru1_seed "$HUA" --version 0.8.0
+    check 0 "$rc" "ru1: a 0.8.0 install exits 0"
+    check 0.8.0 "$(cat "$HUA/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru1: the install leaves the state's version marker (R2.6)"
+    want_err "ru1: the marker is not in the install record (R2.6)" \
+        grep -q 'state-version' "$HUA/xdg-state/minimal/installed"
+    # Box state as the VM provider keeps it: no index on the host.
+    mkdir -p "$HUA/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUA/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru1_uninstall "$HUA" --uninstall
+    check 0 "$rc" "ru1: the uninstall exits 0"
+    want_err "ru1: the uninstall removed min" test -e "$HUA/bin/min"
+    want_err "ru1: the uninstall removed install.toml" test -e "$HUA/xdg-state/minimal/install.toml"
+    want_ok "ru1: the uninstall keeps the marker beside box state (R2.6)" \
+        test -f "$HUA/xdg-state/minimal/state-version"
+    reset_dl
+    run ru1 "$HUA" --version 0.7.3
+    check 1 "$rc" "ru1: 0.7.3 after an uninstall of 0.8.0 is refused (R2.6)"
+    check 0 "$(downloads)" "ru1: the refusal downloads nothing (R2.6)"
+    want_err "ru1: the refusal installs nothing (R2.6)" test -e "$HUA/bin/min"
+    check "install: refused to install Minimal 0.7.3 over the box state in ~/xdg-state/minimal." \
+        "$(grep '^install: refused' "$OUT")" "ru1: the refusal says what was refused (R2.6)"
+    want_ok "ru1: the box state is untouched (R2.6)" \
+        test -f "$HUA/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    # Installing 0.8 again is not refused, and the marker stays.
+    run ru1_again "$HUA" --version 0.8.0
+    check 0 "$rc" "ru1: 0.8.0 over its own state installs (R2.6)"
+
+    # A nightly installed by its commit hash: the marker takes the version
+    # the installed min reports.
+    HUB="$root/ru2"; mkdir -p "$HUB"
+    printf '0.8.0-dev.748.gf0ccb306\n' >"$HUB/minver.client"
+    run ru2_seed "$HUB" --version 9b763dd5
+    check 0 "$rc" "ru2: a hash-named 0.8 install exits 0"
+    check 0.8.0 "$(cat "$HUB/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru2: the marker names the version min reports (R2.6)"
+    mkdir -p "$HUB/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUB/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru2_uninstall "$HUB" --uninstall
+    check 0 "$rc" "ru2: the uninstall exits 0"
+    reset_dl
+    run ru2 "$HUB" --version 0.7.3
+    check 1 "$rc" "ru2: 0.7.3 after an uninstall of a hash-named 0.8 is refused (R2.6)"
+    check 0 "$(downloads)" "ru2: the refusal downloads nothing (R2.6)"
+
+    # With no box state beside it the marker guards nothing: the uninstall
+    # removes it, the emptied state directory is pruned, and 0.7.3 installs.
+    HUC="$root/ru3"; mkdir -p "$HUC"
+    run ru3_seed "$HUC" --version 0.8.0
+    check 0 "$rc" "ru3: a 0.8.0 install exits 0"
+    run ru3_uninstall "$HUC" --uninstall
+    check 0 "$rc" "ru3: the uninstall exits 0"
+    want_err "ru3: a marker alone is removed with the state dir (R2.6, R8.1)" \
+        test -d "$HUC/xdg-state/minimal"
+    run ru3 "$HUC" --version 0.7.3
+    check 0 "$rc" "ru3: 0.7.3 over no box state installs (R2.6)"
+
+    # A 0.7 install writes no marker.
+    want_err "ru3: a 0.7.3 install leaves no marker (R2.6)" \
+        test -e "$HUC/xdg-state/minimal/state-version"
 }
 
 # --- Case dispatch -----------------------------------------------------------
@@ -4999,6 +5077,7 @@ case_for() {
         state_archive_on_upgrade_from_0_7)  case_state_archive_on_upgrade_from_0_7 ;;
         state_archive_refuses_short_space)  case_state_archive_refuses_short_space ;;
         refuses_0_7_over_0_8_state)         case_refuses_0_7_over_0_8_state ;;
+        refuses_0_7_after_uninstall)        case_refuses_0_7_after_uninstall ;;
         *)
             echo "install_test: unknown case '$1' (known cases listed in the dispatch)" >&2
             exit 2
@@ -5019,7 +5098,8 @@ case "${1:-}" in
             host_classifier_tree_installed answerer_source_installed \
             linux_amd64_manifest_ships_vm_stack linux_arm64_manifest_ships_vm_stack \
             bep_installs_beside_minvmd state_archive_on_upgrade_from_0_7 \
-            state_archive_refuses_short_space refuses_0_7_over_0_8_state; do
+            state_archive_refuses_short_space refuses_0_7_over_0_8_state \
+            refuses_0_7_after_uninstall; do
             case_for "$_c"
         done
         ;;
