@@ -4482,6 +4482,7 @@ mod proofs {
                 #[kani::unwind(8)]
                 fn $name() {
                     let _ = victim_of(flows_shaped($cap, $m, $cap));
+                    kani::cover!(true);
                 }
             };
         }
