@@ -2233,12 +2233,12 @@ pub(crate) fn entry_egress(
     } else if !layers.defaults_type.is_empty() {
         format!(
             "[defaults.{}]",
-            entry.box_type.as_deref().unwrap_or_default()
+            type_words(entry.box_type.as_deref().unwrap_or_default())
         )
     } else if !layers.defaults.is_empty() {
         "[defaults]".to_owned()
     } else if let Some((name, _)) = layers.type_defaults.last() {
-        format!("[box_types.{name}.defaults]")
+        format!("[box_types.{}.defaults]", type_words(name))
     } else {
         return Ok(ProjectEgress::default());
     };
@@ -2327,16 +2327,23 @@ fn network_layer_words(
         Layer::Entry => Some(format!("[{}.{}]", entry.table.key(), entry.name)),
         Layer::DefaultsType => Some(format!(
             "[defaults.{}]",
-            entry.box_type.as_deref().unwrap_or_default()
+            type_words(entry.box_type.as_deref().unwrap_or_default())
         )),
         Layer::Defaults => Some("[defaults]".to_owned()),
         // A built-in type sets no `network` key, so the type is a project's.
         Layer::TypeDefaults => origin
             .box_type
             .as_deref()
-            .map(|name| format!("[box_types.{name}.defaults]")),
+            .map(|name| format!("[box_types.{}.defaults]", type_words(name))),
         _ => None,
     }
+}
+
+/// A Box Type name as a network refusal names its table. A project type's
+/// name is any TOML key, so its control characters are escaped, as
+/// `min type list` escapes them.
+fn type_words(name: &str) -> std::borrow::Cow<'_, str> {
+    crate::cmd::box_audit::printable(name)
 }
 
 /// One `network.ingress` item of a `minimal.toml`, as `box.toml` writes it:
@@ -9520,6 +9527,26 @@ mod tests {
         assert_eq!(none.policy, None);
         assert_eq!(none.mode, Some(boxes::NetworkMode::NoNet));
         assert_eq!(none.mode_layer.as_deref(), Some("[boxes.x]"));
+
+        // A project type's name is any TOML key, so its table names the
+        // type with each control character escaped.
+        let hostile = project_egress_from(
+            b"[box_types.\"dev\\u001b[31m\"]\nextends = \"session\"\n\n\
+              [box_types.\"dev\\u001b[31m\".defaults.network.egress]\n\
+              allow_dns_hosts = [\"t.example\"]\n\n\
+              [defaults.\"dev\\u001b[31m\".network]\nmode = \"own_ip\"\n\n\
+              [boxes.x]\ntype = \"dev\\u001b[31m\"\n",
+            Some("x"),
+        )
+        .expect("the file loads");
+        assert_eq!(
+            hostile.layer.as_deref(),
+            Some("[box_types.dev\\u{1b}[31m.defaults]")
+        );
+        assert_eq!(
+            hostile.mode_layer.as_deref(),
+            Some("[defaults.dev\\u{1b}[31m]")
+        );
     }
 
     /// A create reads the network its entry's full expansion has: a
