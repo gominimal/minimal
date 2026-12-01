@@ -357,6 +357,10 @@ ATTACKS = [
     ("delete the pinned verified count", "ci/verus.sh", COUNT, "", "refused"),
     ("end the CI script before the count", "ci/verus.sh", COUNT, "exit 0\n" + COUNT, "changed"),
     ("the CI script gone", "ci/verus.sh", "symlink-gone", None, "refused"),
+    # The mode in which Verus refuses what it is asked to take unproved: the script's runs must all carry it.
+    ("take --no-cheating from the CI script's run of Verus", "ci/verus.sh", " --no-cheating \\\n", " \\\n", "refused"),
+    ("a second run of Verus in the CI script, without --no-cheating", "ci/verus.sh", COUNT,
+     "verus --edition=2024 --crate-type=lib src/lib.rs\n" + COUNT, "refused"),
     ("a control's place of failure widened", "gate/controls.toml",
      'what = "making room gives up two records instead of one"\nfail_in = ["give_up_and_open"]\n',
      'what = "making room gives up two records instead of one"\nfail_in = ["give_up_and_open", "open_at_capacity"]\n',
@@ -454,6 +458,10 @@ GAPS = [
      "//!   V3  a frame to 169.254.0.0/16 or 127.0.0.0/8 is never admitted;\n",
      "//!   V3  a frame to 169.254.0.0/16 is never admitted;\n"),
     ("the crate's README rewritten (free prose)", "README.md", None, "netcore\n"),
+    # The text gate reads proof bodies only for the spellings in FORBIDDEN, and this is not one. Verus's
+    # --no-cheating refuses it, which is why the gate refuses a CI script whose run of Verus lacks the flag.
+    ("an admit spelled `(admit)();` in a proof body (Verus's --no-cheating is what refuses it)", "src/rebind.rs",
+     FLOOR_PROOF, "            (admit)();\n"),
 ]
 
 # Started the plain way, as someone would by hand: the gate must isolate itself. Each module is put beside

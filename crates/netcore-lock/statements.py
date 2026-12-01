@@ -92,6 +92,12 @@ if not os.path.isfile(VERUS_SCRIPT) and os.path.isfile(os.path.join(os.path.dirn
     VERUS_SCRIPT = os.path.join(os.path.dirname(HERE), "ci-verus", "verus.sh")
 COUNT_LINE = re.compile(r"expect netcore [0-9]+")
 OTHER_COUNT = re.compile(r"expect (?!netcore )[a-z][a-z0-9_-]* [0-9]+")
+# A command of the script that runs Verus with an option: `verus --version` asks what it is and checks nothing,
+# and `command -v verus` is not a run. Every other run must carry NO_CHEATING, the mode in which Verus itself
+# refuses assume, admit, external_body and their kin in any spelling (FORBIDDEN below is not relied on for them).
+# The script's digest changes when the flag goes, but as one sha256 line; this refuses its absence by name.
+VERUS_RUN = re.compile(r"(?<![\w./-])verus\s+(?!--version(?:\s|$))-")
+NO_CHEATING = "--no-cheating"
 
 # Every file under the crate, and how the lock holds it. A file that matches no line is refused.
 FILES = [
@@ -213,6 +219,23 @@ INDEX = []
 
 class Refused(Exception):
     """The source is not in the layout this extractor reads, or holds something refused."""
+
+
+def verus_runs(script):
+    """The commands of the CI script that run Verus with an option (VERUS_RUN): a command is its line and the
+    lines a trailing backslash continues it on, and a line that is a comment is none."""
+    commands, held = [], ""
+    for line in script:
+        if line.lstrip().startswith("#"):
+            continue
+        if line.endswith("\\"):
+            held += line[:-1] + " "
+            continue
+        commands.append(held + line)
+        held = ""
+    if held:
+        commands.append(held)
+    return [command for command in commands if VERUS_RUN.search(command)]
 
 
 def read(relative, also=""):
@@ -1109,6 +1132,12 @@ def lock_text():
         except Refused as refusal:
             refused.append(str(refusal))
             script = []
+        runs = verus_runs(script)
+        if not runs:
+            refused.append(f"{VERUS_SCRIPT}: no command of the script runs verus")
+        for run in runs:
+            if NO_CHEATING not in run.split():
+                refused.append(f"{VERUS_SCRIPT}: a run of verus without `{NO_CHEATING}`: {' '.join(run.split())[:120]}")
         ours = [line for line in script if COUNT_LINE.fullmatch(line)]
         if len(ours) != 1 or any("netcore" in line and line.lstrip().startswith("expect ") and line not in ours for line in script):
             refused.append(f"{VERUS_SCRIPT}: not exactly one line `expect netcore <count>`")
