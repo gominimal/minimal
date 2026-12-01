@@ -494,7 +494,10 @@ mod tests {
         };
         let (_, t) = runtime().block_on(poll_timed(true, fut));
         assert!(t.cpu >= Duration::from_millis(30), "{t:?}");
-        assert!(t.poll >= t.cpu, "{t:?}");
+        // Wall time is on CLOCK_MONOTONIC, which NTP slews; CPU time is not.
+        // Over 30 ms a slew can put the CPU clock microseconds ahead, so the
+        // comparison gets slack far above that.
+        assert!(t.cpu <= t.poll + Duration::from_millis(1), "{t:?}");
     }
 
     /// Wall and thread-CPU time inside a future's polls, measured by
