@@ -693,20 +693,20 @@ edit = [{file = "dnsq.rs", text = "        question_start(d, p, k, apex) is Some
 id = "finish:1"
 module = "finish"
 clause = "FN1(c)"
-what = "`finish_node` no longer tests the reply table's owner"
+what = "`finish_node` no longer tests its tables' owner"
 fail_in = ["Config::finish_node"]
 state = "live"
-confirmed = "run-2"
-edit = [{file = "finish.rs", text = "                if t.flows.box_addr() != plan.node() {\n                    return Outcome::Misrouted;\n                }\n", replacement = ""}]
+confirmed = "run-4"
+edit = [{file = "finish.rs", text = "                if t.flows.box_addr() != node\n                    || t.notes.box_addr() != node\n                    || t.pins.owner() != node\n                {\n                    return Outcome::Misrouted;\n                }\n", replacement = ""}]
 [[control]]
 id = "finish:2"
 module = "finish"
 clause = "FN1(c)"
-what = "`finish_cohort` no longer tests the reply table's owner"
+what = "`finish_cohort` no longer tests the node's tables' owner"
 fail_in = ["Config::finish_cohort"]
 state = "live"
-confirmed = "run-2"
-edit = [{file = "finish.rs", text = "                if node.flows.box_addr() != from || pins.owner() != from {\n", replacement = "                if pins.owner() != from {\n"}]
+confirmed = "run-4"
+edit = [{file = "finish.rs", text = "                if node.flows.box_addr() != from\n                    || node.notes.box_addr() != from\n                    || pins.owner() != from\n                {\n", replacement = "                if pins.owner() != from {\n"}]
 [[control]]
 id = "finish:3"
 module = "finish"
@@ -714,8 +714,17 @@ clause = "FN1(c)"
 what = "`finish_cohort` no longer tests the DNS tables' owner"
 fail_in = ["Config::finish_cohort"]
 state = "live"
-confirmed = "run-2"
-edit = [{file = "finish.rs", text = "                if node.flows.box_addr() != from || pins.owner() != from {\n", replacement = "                if node.flows.box_addr() != from {\n"}]
+confirmed = "run-4"
+edit = [{file = "finish.rs", text = "                if node.flows.box_addr() != from\n                    || node.notes.box_addr() != from\n                    || pins.owner() != from\n                {\n", replacement = "                if node.flows.box_addr() != from || node.notes.box_addr() != from {\n"}]
+[[control]]
+id = "finish:6"
+module = "finish"
+clause = "FN1(c)"
+what = "`finish_row` no longer tests its tables' owner"
+fail_in = ["Config::finish_row"]
+state = "live"
+confirmed = "run-4"
+edit = [{file = "finish.rs", text = "                if t.flows.box_addr() != addr\n                    || t.notes.box_addr() != addr\n                    || t.pins.owner() != addr\n                {\n                    return Outcome::Misrouted;\n                }\n", replacement = ""}]
 [[control]]
 id = "finish:4"
 module = "finish"
