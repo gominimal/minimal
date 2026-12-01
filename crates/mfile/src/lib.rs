@@ -1099,6 +1099,10 @@ pub struct File {
     /// [`File::diagnostics`] and puts them on its own surface.
     #[serde(skip)]
     diagnostics: Vec<String>,
+    /// The tables the file wrote [`File::session`] in, as the warnings
+    /// name them. Empty when the file has no session table.
+    #[serde(skip)]
+    session_tables: &'static str,
 }
 
 /// The `[project]` table of a `minimal.toml`.
@@ -1115,27 +1119,25 @@ pub struct Project {
     pub extra: HashMap<String, toml::Value>,
 }
 
-/// The entry keys that `[session]` and a task keep among their unknown
-/// fields but that a box spec reads (BOX-049, BOX-203), so they are not
-/// reported as unknown. A task's `secrets` table is read by the entry
-/// expansion and reaches the box's spec (#3650).
+/// An entry's unknown fields, in key order, less the ones a box spec reads.
+///
+/// `[session]`, `[defaults.session]` and a task keep every spec key they
+/// do not model among their unknown fields, and the expansion reads them
+/// (BOX-049, BOX-076), so none is reported as unknown. A key that is not
+/// a spec key is.
 ///
 /// An entry's `network` table is read by the minimal crate's task reader.
 /// That reader applies the table's `mode`, `egress` and
-/// `vpn_network_names` to a task box and refuses the other sub-keys (`quic443`, `bep`, `ingress`, …), which a
-/// task box does not apply. The sub-keys are not checked here: which ones
-/// a box reads differs per box type, and the minimal crate owns that
-/// knowledge. The projection of a `[network]` table onto a given box
-/// type's settings belongs in the BOX spec, not here. That refusal is
+/// `vpn_network_names` to a task box and refuses the other sub-keys
+/// (`quic443`, `bep`, `ingress`, …), which a task box does not apply. The
+/// sub-keys are not checked here: which ones a box reads differs per box
+/// type, and the minimal crate owns that knowledge. That refusal is
 /// interim (#3671): it goes when a task box applies those sub-keys.
-const SPEC_READ_ENTRY_KEYS: &[&str] = &["network", "timeout", "file_exports", "secrets"];
-
-/// An entry's unknown fields, in key order, less the ones a box spec reads.
 fn unknown_entry_keys(extra: &HashMap<String, toml::Value>) -> Vec<&str> {
     let mut keys: Vec<&str> = extra
         .keys()
         .map(String::as_str)
-        .filter(|key| !SPEC_READ_ENTRY_KEYS.contains(key))
+        .filter(|key| !expand::is_spec_key(key))
         // BOX-206: the expansion refuses a retired variable key, so it is
         // not reported as unknown.
         .filter(|key| !expand::RETIRED_VAR_KEYS.contains(key))
@@ -1155,6 +1157,7 @@ fn check_entry_timeout(layer: &str, extra: &HashMap<String, toml::Value>) -> Res
         Err(found) => Err(Error::InvalidSpecKey {
             key: "timeout".to_owned(),
             layer: layer.to_owned(),
+            in_project_file: true,
             problem: SpecKeyProblem::WrongShape {
                 expected: duration::TIMEOUT_TAKES,
                 found,
@@ -2791,14 +2794,21 @@ impl File {
         }
     }
 
+    /// The tables the file wrote its session settings in, as a warning
+    /// names them: `[defaults.session]`, the legacy `[session]`, or both
+    /// when the file writes both.
+    fn session_tables(&self) -> &'static str {
+        if self.session_tables.is_empty() {
+            "[session] section"
+        } else {
+            self.session_tables
+        }
+    }
+
     /// The warnings about the fields this version does not read, each as the
     /// line the person sees: `warning: …`, and a last `help:` line when a
     /// field is unknown. It prints nothing, and logs each line at debug.
     fn unknown_field_warnings(&self) -> Vec<String> {
-        // BOX-028: an entry's `hooks_on_resume` stays in its `extra`, where
-        // the spec reads it, and is not an unknown key.
-        const HOOKS_ON_RESUME_KEY: &str = "hooks_on_resume";
-
         // A warning names the file it is about. A command can load a file
         // the user did not write (`min init` reads a fetched checkout), so a
         // bare `minimal.toml` would point at the wrong file.
@@ -2925,11 +2935,11 @@ impl File {
             let unknown: Vec<&str> = unknown_entry_keys(&session.extra)
                 .into_iter()
                 .filter(|key| *key != boxes::core::bep::STORE_RULES_TABLE)
-                .filter(|key| *key != HOOKS_ON_RESUME_KEY)
                 .collect();
             if !unknown.is_empty() {
                 warn(format!(
-                    "unknown fields in [session] section of {}: {}",
+                    "unknown fields in {} of {}: {}",
+                    self.session_tables(),
                     shown,
                     unknown.join(",")
                 ));
@@ -2938,10 +2948,7 @@ impl File {
         }
 
         for (task_name, task) in &self.tasks {
-            let unknown: Vec<&str> = unknown_entry_keys(&task.extra)
-                .into_iter()
-                .filter(|key| *key != HOOKS_ON_RESUME_KEY)
-                .collect();
+            let unknown = unknown_entry_keys(&task.extra);
             if !unknown.is_empty() {
                 warn(format!(
                     "unknown fields in task {}: {}",
@@ -3722,6 +3729,7 @@ mod tests {
                 content_hash: None,
                 layout: None,
                 diagnostics: Vec::new(),
+                session_tables: "",
             }
         )
     }
@@ -5537,6 +5545,42 @@ mod tests {
         assert!(out.contains("unknown fields in [session] section"), "{out}");
         assert!(out.contains("bogus"), "{out}");
         assert!(!out.contains("hooks_on_resume"), "{out}");
+    }
+
+    /// #3427: the spec keys `[defaults.session]` and a task set, which
+    /// expansion reads, print no unknown-fields warning, and a key that is
+    /// not a spec key is named under the table the file wrote.
+    #[test]
+    fn spec_keys_in_defaults_session_and_tasks_are_not_reported_unknown() {
+        for body in [
+            "[defaults.session]\nloadout_mode = \"open\"\nlifetime = \"persistent\"\n\
+             box = \"dev\"\n",
+            "[tasks.lint]\nbash = \"true\"\nlifetime = \"ephemeral\"\nbox = \"lint\"\n\
+             [tasks.lint.network]\nmode = \"none\"\n\
+             [tasks.lint.secrets.TOKEN]\nsource = \"broker\"\n",
+        ] {
+            let dir = tempdir().unwrap();
+            std::fs::write(dir.path().join(MFILE_NAME), body).unwrap();
+            let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
+            let out = capture.contents();
+            assert_eq!(count_unknown_warnings(&capture), 0, "{body}: {out}");
+            assert!(!out.contains("update to a newer version"), "{body}: {out}");
+        }
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MFILE_NAME),
+            "[defaults.session]\nloadout_mode = \"open\"\nbogus = 1\n",
+        )
+        .unwrap();
+        let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
+        let out = capture.contents();
+        assert!(
+            out.contains("unknown fields in [defaults.session] section of"),
+            "{out}"
+        );
+        assert!(out.contains("bogus"), "{out}");
+        assert!(!out.contains("loadout_mode"), "{out}");
+        assert!(!out.contains("[session] section"), "{out}");
     }
 
     /// #3190: a file's diagnostics are handed out on the first ask for a

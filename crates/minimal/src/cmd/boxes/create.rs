@@ -244,9 +244,9 @@ impl std::fmt::Display for ProjectFileInvalid {
         // The cause is in this text and `source()` returns none, so `{}`
         // and the printer's `{:#}` each show it once. The mfile error's own
         // cause (the io error of `Error::IO`) is in its Display already.
-        // A loadout file is not the project's file, so its refusal does not
-        // say that the project's file does not load.
-        if let mfile::Error::LoadoutSetsLoadoutMode { .. } = self.error {
+        // A refusal that a loadout causes names the loadout, so it does
+        // not say that the project's file does not load.
+        if !self.error.is_in_project_file() {
             return write!(f, "Cannot start the box: {}", self.error);
         }
         write!(
@@ -2339,6 +2339,7 @@ fn file_port_mappings(ingress: &toml::Value) -> anyhow::Result<Vec<boxes::PortMa
         error: mfile::Error::InvalidSpecKey {
             key: "network.ingress".to_owned(),
             layer: mfile::MFILE_NAME.to_owned(),
+            in_project_file: true,
             problem: mfile::SpecKeyProblem::WrongShape {
                 expected: "a list of port mappings, such as `{ port = 8080 }` or \
                            `{ external_port = 8080, internal_port = 80, proto = \"tcp\" }`",
@@ -2885,6 +2886,7 @@ fn network_key_invalid(
         error: mfile::Error::InvalidSpecKey {
             key,
             layer: mfile::MFILE_NAME.to_owned(),
+            in_project_file: true,
             problem: mfile::SpecKeyProblem::WrongShape { expected, found },
         },
     }
@@ -4239,8 +4241,8 @@ pub(crate) fn put_spec(
     Ok(())
 }
 
-/// Puts `spec` on the create request with the `[secrets]` of `expanded`,
-/// the entry's expanded spec, and sets the client's projection digest of
+/// Puts `spec` on the create request with the `[secrets]`, `env_vars` and
+/// `patches` of `expanded`, the entry's expanded spec, and sets the client's projection digest of
 /// the spec it sends (BOX-068, BOX-071). Each store reference in
 /// `expanded` already carries the `upstream` and `inject` that the client's
 /// store rules wrote, so the digest binds the secret grants, and the daemon
@@ -4255,31 +4257,42 @@ pub(crate) fn put_expanded_spec(
     expanded: &toml::Table,
 ) -> Result<(), anyhow::Error> {
     let mut spec = spec.clone();
-    take_expanded_secrets(&mut spec, expanded);
+    take_expanded_sections(&mut spec, expanded);
     put_spec(request, &spec)
 }
 
-/// Puts the `[secrets]` table of `expanded` on `spec`, whole, or takes it
-/// off when `expanded` has none (BOX-071).
-pub(crate) fn take_expanded_secrets(spec: &mut mfile::spec::BoxSpec, expanded: &toml::Table) {
-    match expanded.get("secrets") {
-        Some(secrets) => {
-            spec.kept_keys.insert(
-                "secrets".to_owned(),
-                mfile::spec::StoredExport(secrets.clone()),
-            );
-        }
-        None => {
-            spec.kept_keys.remove("secrets");
+/// The sections of an expanded spec that the stored spec keeps whole:
+/// `[secrets]` (BOX-071), and the `env_vars` and `patches` the box gets
+/// from every layer, the selected loadouts included (BOX-064, BOX-068).
+const KEPT_EXPANDED_SECTIONS: [&str; 3] = ["secrets", "env_vars", "patches"];
+
+/// Puts each of [`KEPT_EXPANDED_SECTIONS`] of `expanded` on `spec`,
+/// whole, or takes it off when `expanded` has none.
+pub(crate) fn take_expanded_sections(spec: &mut mfile::spec::BoxSpec, expanded: &toml::Table) {
+    for key in KEPT_EXPANDED_SECTIONS {
+        match expanded.get(key) {
+            Some(section) => {
+                spec.kept_keys
+                    .insert(key.to_owned(), mfile::spec::StoredExport(section.clone()));
+            }
+            None => {
+                spec.kept_keys.remove(key);
+            }
         }
     }
+    // Counts only: `env_vars` carries loadout variable values.
+    let count = |key: &str| match expanded.get(key) {
+        Some(toml::Value::Table(table)) => table.len(),
+        Some(toml::Value::Array(list)) => list.len(),
+        Some(_) => 1,
+        None => 0,
+    };
     tracing::debug!(
         entry = %spec.entry,
-        secrets = expanded
-            .get("secrets")
-            .and_then(toml::Value::as_table)
-            .map_or(0, toml::Table::len),
-        "put the expanded spec's secrets on the box spec"
+        secrets = count("secrets"),
+        env_vars = count("env_vars"),
+        patches = count("patches"),
+        "put the expanded spec's secrets, env_vars and patches on the box spec"
     );
 }
 
@@ -4609,14 +4622,16 @@ pub(crate) fn stamp_session_spec(
 /// spec's `[box] name` (BCLI-069).
 ///
 /// The spec comes from the entry's expansion ([`session_box_expansion`])
-/// over its layers, without the selected loadouts. So a typed entry such as
+/// over its layers, without loadouts: [`stamp_session_spec_with`] with
+/// none selected. So a typed entry such as
 /// `[sessions.dev]` stores its own packages, lifetime, timeout and
 /// `hooks_on_resume`, and a project with only a `[session]` table stores
 /// that table's, through the implicit `default` entry (BOX-165). With no
 /// `entry`, the session entry pick applies. A project with no
 /// `minimal.toml` gets the spec of an empty `[session]` table.
 ///
-/// The spec carries the expanded `[secrets]`. With `global`, each store
+/// The spec carries the expanded `[secrets]`, `env_vars` and `patches`.
+/// With `global`, each store
 /// reference carries the `upstream` and `inject` of the client's store rule
 /// for it (BOX-071), and the client digest binds them.
 ///
@@ -4625,6 +4640,7 @@ pub(crate) fn stamp_session_spec(
 /// Fails on a `minimal.toml` in `dir` or a parent of it that does not load
 /// or does not expand, and when no single session entry can be picked.
 /// Fails too on a client configuration whose store rules do not read.
+#[cfg(test)]
 pub(crate) fn stamp_session_spec_as(
     request: &mut minimald_rpc::CreateSessionRequest,
     dir: &camino::Utf8Path,
@@ -4632,14 +4648,36 @@ pub(crate) fn stamp_session_spec_as(
     name: Option<&str>,
     global: Option<&GlobalArgs>,
 ) -> Result<(), anyhow::Error> {
-    let flags = spec_flags(request);
-    let expanded = session_box_expansion_with_rules(
+    stamp_session_spec_with(
+        request,
         dir,
         entry,
-        flags.hooks_enabled,
-        &SelectedLoadouts::default(),
+        name,
         global,
-    )?;
+        &SelectedLoadouts::default(),
+    )
+}
+
+/// [`stamp_session_spec_as`] over the loadouts the create selected, so the
+/// stored spec is the whole expansion, the loadout layer included
+/// (BOX-064, BOX-068). `min box spec <box>` then shows the packages and
+/// `env_vars` the box gets from its loadouts, as `min box spec <entry>`
+/// does.
+///
+/// # Errors
+///
+/// As [`stamp_session_spec_as`].
+pub(crate) fn stamp_session_spec_with(
+    request: &mut minimald_rpc::CreateSessionRequest,
+    dir: &camino::Utf8Path,
+    entry: Option<&str>,
+    name: Option<&str>,
+    global: Option<&GlobalArgs>,
+    selected: &SelectedLoadouts,
+) -> Result<(), anyhow::Error> {
+    let flags = spec_flags(request);
+    let expanded =
+        session_box_expansion_with_rules(dir, entry, flags.hooks_enabled, selected, global)?;
     let mut spec = match &expanded {
         Some(expanded) => mfile::spec::BoxSpec::for_session_entry(
             &expanded.wire.name,
@@ -4772,12 +4810,13 @@ pub(crate) fn put_session_entry(
         .transpose()?;
     contribution.entry = expanded.map(|expanded| Box::new(expanded.wire));
     set_project_root(request, create.project_root.to_path_buf())?;
-    stamp_session_spec_as(
+    stamp_session_spec_with(
         request,
         create.dir,
         create.entry,
         create.box_name,
         create.global,
+        create.selected,
     )?;
     if let Some(hooks) = spec_hooks {
         put_spec_hooks(request, hooks)?;
@@ -7849,8 +7888,8 @@ mod tests {
 
     /// A native store that this host cannot use, as on a Linux host where
     /// no Secret Service answers.
-    struct NoAnswerStore;
-    impl bep::store::SecretStore for NoAnswerStore {
+    struct NoBusStore;
+    impl bep::store::SecretStore for NoBusStore {
         fn name(&self) -> &'static str {
             bep::store::NATIVE_STORE
         }
@@ -7872,8 +7911,8 @@ mod tests {
             panic!("remove was called")
         }
         fn check_available(&self) -> Result<(), bep::store::StoreError> {
-            Err(bep::store::StoreError::NoSecretService {
-                detail: "secret-tool: Cannot autolaunch D-Bus without X11 $DISPLAY".into(),
+            Err(bep::store::StoreError::NoSessionBus {
+                detail: "no session bus answered: failed to connect to `unix:path=/run/user/1000/bus`: No such file or directory (os error 2)".into(),
             })
         }
     }
@@ -7883,13 +7922,13 @@ mod tests {
     // rule names the item. No rule is asked for, since a rule would not let
     // the proxy read the item, and nothing is minted.
     #[test]
-    fn store_reference_refused_when_the_host_store_does_not_answer() {
+    fn store_reference_refused_when_the_host_has_no_session_bus() {
         use bep::store::SecretStore as _;
         let egress = egress_of(&["api.openai.com"]);
         let expected = GrantNotDelivered::StoreUnavailable {
             grant: "OPENAI_KEY".into(),
             item: "openai-key".into(),
-            reason: NoAnswerStore.check_available().unwrap_err().to_string(),
+            reason: NoBusStore.check_available().unwrap_err().to_string(),
             table: boxes::core::bep::SESSION_SECRETS_TABLE.into(),
         };
         for rules in [boxes::core::bep::StoreRules::new(), store_rule(None)] {
@@ -7900,7 +7939,7 @@ mod tests {
                 &rules,
                 true,
                 &mut never_ask,
-                &NoAnswerStore,
+                &NoBusStore,
                 boxes::core::bep::SESSION_SECRETS_TABLE,
             )
             .expect_err("the host store cannot be used");
@@ -7911,10 +7950,10 @@ mod tests {
             "Cannot create the box: the secret OPENAI_KEY in [defaults.session.secrets] in \
              minimal.toml reads the item openai-key from the host's secret store, and this \
              host cannot use that store. `min secret` keeps secrets in Secret Service on \
-             Linux, and no Secret Service answered in this login session: secret-tool: \
-             Cannot autolaunch D-Bus without X11 $DISPLAY. Install a Secret Service provider \
-             such as GNOME Keyring (the `gnome-keyring` package), and run the command again \
-             in a login session that starts it."
+             Linux, and this process reached no D-Bus session bus: no session bus \
+             answered: failed to connect to `unix:path=/run/user/1000/bus`: No such file or \
+             directory (os error 2). Run the command again in a login session where \
+             DBUS_SESSION_BUS_ADDRESS names a running session bus."
         );
 
         // A reference to another store reads nothing from the host store,
@@ -7932,7 +7971,7 @@ mod tests {
             &boxes::core::bep::StoreRules::new(),
             true,
             &mut never_ask,
-            &NoAnswerStore,
+            &NoBusStore,
             boxes::core::bep::SESSION_SECRETS_TABLE,
         )
         .expect_err("no rule");
@@ -8154,7 +8193,7 @@ mod tests {
             &boxes::core::bep::StoreRules::new(),
             true,
             &mut never_ask,
-            &NoAnswerStore,
+            &NoBusStore,
             LEGACY_SESSION_SECRETS_TABLE,
         )
         .expect_err("the host store cannot be used");
