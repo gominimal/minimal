@@ -610,8 +610,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "# mine\n");
     }
 
-    /// BEP-079: an edit made after the rule write is not lost by the
-    /// restore. The restore refuses and names the file.
     // `min secret rm`: the last rule goes with its table, other settings
     // stay, and a file or rule that is not there changes nothing.
     #[test]
@@ -636,6 +634,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 
+    /// BEP-079: an edit made after the rule write is not lost by the
+    /// restore. The restore refuses and names the file.
     #[test]
     fn secret_set_partial_failure_restores_both_keeps_later_edit() {
         let dir = tempfile::tempdir().unwrap();

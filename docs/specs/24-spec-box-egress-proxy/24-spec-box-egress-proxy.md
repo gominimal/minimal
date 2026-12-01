@@ -919,6 +919,9 @@ Setting secrets
   - IF `min secret rm` removed a rule and does not remove the item THEN THE SYSTEM SHALL put the rule back as it was.
     tier:   T0
     verify: cargo nextest run -p minimal secret_rm_puts_the_rule_back_when_the_item_stays
+  - IF `min secret rm` removed a rule and the store cannot tell whether it removed the item THEN THE SYSTEM SHALL keep the rule removed and say that the item's state is unknown.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_rm_unsettled_keeps_the_rule_removed
 
 - **BEP-091** WHERE the host is Linux THE SYSTEM SHALL keep each item of the host's native store in the user's Secret Service, under its identifier, for `min secret set`, `min secret list` and `min secret rm` and for the proxy's read of a store reference.
   tier:     T0
