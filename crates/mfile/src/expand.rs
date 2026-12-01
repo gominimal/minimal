@@ -677,7 +677,8 @@ fn check_file_exports(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Err
 }
 
 /// Refuses a `source = "store"` reference that a layer gives
-/// `authorities` or `inject` (BOX-071). Only the client's
+/// `authorities` or `inject` (BOX-071), or the retired name `upstream`,
+/// which nothing reads any more. Only the client's
 /// `[secret-store-rules]` set them. The error names the secret, the key
 /// and the first layer, in layer order, that sets it. Exits 3.
 fn refuse_store_authorities(
@@ -692,7 +693,7 @@ fn refuse_store_authorities(
         if grant.get("source").and_then(toml::Value::as_str) != Some("store") {
             continue;
         }
-        for key in ["authorities", "inject"] {
+        for key in ["authorities", "inject", "upstream"] {
             let setter = ordered.iter().find(|(_, layer)| {
                 layer
                     .get("secrets")
@@ -4919,6 +4920,19 @@ mod tests {
             "{err:?}"
         );
         assert!(err.to_string().contains("`secrets.OTHER.inject`"), "{err}");
+        // The retired name `upstream` is refused too, not kept unread.
+        let retired = store_file_clean().replace(
+            "        id = \"npm-token\"\n",
+            "        id = \"npm-token\"\n        upstream = [\"project.example\"]\n",
+        );
+        let entries = read_entries(retired.as_bytes()).expect("entries read");
+        let dev = entries.iter().find(|e| e.name == "dev").expect("dev");
+        let err = expand(dev, &layers).expect_err("the project sets upstream");
+        assert!(
+            matches!(&err, Error::InvalidSpecKey { key, .. } if key == "secrets.NPM.upstream"),
+            "{err:?}"
+        );
+        assert_eq!(err.exit_code(), Some(3));
 
         let file = store_file_clean();
         let (e, digest) = expand_projected(&file, "dev", "", npm_rule(&["registry.npmjs.org"]));
