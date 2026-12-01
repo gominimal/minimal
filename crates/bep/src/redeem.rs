@@ -474,9 +474,10 @@ pub fn decide<B: PartialEq, H: PartialEq, I: PartialEq>(
         return Decision::Refuse(Check::OffPort);
     }
     // BEP-021: the authority is in the bound set and in the current set.
-    // BEP-064: the handle's own upstream bounds the bound set too, so a
+    // BEP-064: the handle's own authorities bound the bound set too, so a
     // bound set wider than the checked handle sends the value nowhere new.
-    if !redemption.bound_set.contains(authority) || !redemption.handle.upstream.contains(authority)
+    if !redemption.bound_set.contains(authority)
+        || !redemption.handle.authorities.contains(authority)
     {
         return Decision::Refuse(Check::OutsideBoundSet);
     }
@@ -564,10 +565,10 @@ mod tests {
             verified: true,
             bound: true,
             exp: u64::MAX,
-            upstream: vec![API],
+            authorities: vec![API],
             inject: None,
             rule: Some(Rule {
-                upstream: vec![API],
+                authorities: vec![API],
                 inject: None,
             }),
         }
@@ -642,12 +643,12 @@ mod tests {
         redemption: Redemption<u8, u8, u8>,
     ) -> Redemption<u8, u8, u8> {
         let mut handle = redemption.handle;
-        if !handle.upstream.contains(&authority) {
-            handle.upstream.push(authority);
+        if !handle.authorities.contains(&authority) {
+            handle.authorities.push(authority);
             if let Some(rule) = &mut handle.rule
-                && !rule.upstream.contains(&authority)
+                && !rule.authorities.contains(&authority)
             {
-                rule.upstream.push(authority);
+                rule.authorities.push(authority);
             }
         }
         Redemption {
@@ -750,14 +751,19 @@ mod tests {
                 prop::option::of(0u8..3),
             )),
         )
-            .prop_map(|((verified, bound), exp, upstream, inject, rule)| Handle {
-                verified,
-                bound,
-                exp,
-                upstream,
-                inject,
-                rule: rule.map(|(upstream, inject)| Rule { upstream, inject }),
-            })
+            .prop_map(
+                |((verified, bound), exp, authorities, inject, rule)| Handle {
+                    verified,
+                    bound,
+                    exp,
+                    authorities,
+                    inject,
+                    rule: rule.map(|(authorities, inject)| Rule {
+                        authorities,
+                        inject,
+                    }),
+                },
+            )
     }
 
     /// The checks of BEP-019 to BEP-024, BEP-031 and BEP-058, written out
@@ -815,7 +821,7 @@ mod tests {
             (Check::OffPort, credentialed && !r.current_set.contains(&a)),
             (
                 Check::OutsideBoundSet,
-                !r.bound_set.contains(&a) || !r.handle.upstream.contains(&a),
+                !r.bound_set.contains(&a) || !r.handle.authorities.contains(&a),
             ),
             (Check::OutsideCurrentSet, !r.current_set.contains(&a)),
             (Check::HostMismatch, !(host_pinned && target_pinned)),
@@ -828,7 +834,8 @@ mod tests {
             && h.bound
             && now < h.exp
             && h.rule.as_ref().is_some_and(|rule| {
-                h.upstream.iter().all(|a| rule.upstream.contains(a)) && h.inject == rule.inject
+                h.authorities.iter().all(|a| rule.authorities.contains(a))
+                    && h.inject == rule.inject
             })
     }
 
@@ -1219,7 +1226,7 @@ mod tests {
                 && handle.bound
                 && now < handle.exp
                 && handle.rule.as_ref().is_some_and(|rule| {
-                    handle.upstream.iter().all(|a| rule.upstream.contains(a))
+                    handle.authorities.iter().all(|a| rule.authorities.contains(a))
                         && handle.inject == rule.inject
                 });
             let decision = decide(&r);
@@ -1534,7 +1541,7 @@ mod tests {
                 node_id: "host".into(),
                 store: "keychain".into(),
                 id: "anthropic".into(),
-                upstream: vec!["api.anthropic.com".into()],
+                authorities: vec!["api.anthropic.com".into()],
                 inject: Some(bearer()),
                 iat: 1_000,
                 exp: 2_000,
@@ -1596,7 +1603,7 @@ mod tests {
         let rules = vec![StoreRule {
             store: "keychain".into(),
             id: "anthropic".into(),
-            upstream: vec!["api.anthropic.com:443".into()],
+            authorities: vec!["api.anthropic.com:443".into()],
             inject: bearer(),
         }];
         let read = read_opened(opened, keys, &rules, &GITHUB, 1_500);
@@ -1611,12 +1618,12 @@ mod tests {
             now: 1_500,
             revoked: Vec::new(),
             authority: api.clone(),
-            bound_set: read.handle.upstream.clone(),
+            bound_set: read.handle.authorities.clone(),
             current_set: read
                 .handle
                 .rule
                 .as_ref()
-                .map(|rule| rule.upstream.clone())
+                .map(|rule| rule.authorities.clone())
                 .unwrap_or_default(),
             request: RequestAuthority {
                 host: Some(api.clone()),

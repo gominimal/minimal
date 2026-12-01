@@ -7153,7 +7153,7 @@ mod mint_tests {
         assert_eq!(claims.store, "github");
         assert_eq!(claims.id, instance);
         let upstream: Vec<String> = GITHUB.hosts.iter().map(|a| a.host.to_owned()).collect();
-        assert_eq!(claims.upstream, upstream);
+        assert_eq!(claims.authorities, upstream);
         assert_eq!(claims.inject, None);
         assert_eq!(claims.iat, NOW);
         assert_eq!(claims.exp, ROOT_END);
@@ -25430,7 +25430,7 @@ async fn create_stores_client_digest_equal_to_daemon_digest() {
 }
 
 // BOX-071: `min box spec <entry>` writes each store reference's
-// `upstream` and `inject` from the client's `[secret-store-rules]` into
+// `authorities` and `inject` from the client's `[secret-store-rules]` into
 // the expanded spec, and names that table as their source. A store reference with no rule for its item has neither.
 #[tokio::test]
 async fn box_spec_render_carries_client_store_rules() {
@@ -25447,7 +25447,7 @@ async fn box_spec_render_carries_client_store_rules() {
     std::fs::write(
         config.join("config.toml"),
         "[secret-store-rules.npm-token]\nstore = \"keychain\"\n\
-         upstream = [\"registry.npmjs.org\"]\nheader = \"Authorization\"\n\
+         authorities = [\"registry.npmjs.org\"]\nheader = \"Authorization\"\n\
          prefix = \"Bearer \"\n",
     )
     .unwrap();
@@ -25468,13 +25468,13 @@ async fn box_spec_render_carries_client_store_rules() {
     let parsed: toml::Table = toml::from_str(&toml).expect("the render is TOML");
     let npm = &parsed["secrets"]["NPM"];
     assert_eq!(
-        npm["upstream"],
+        npm["authorities"],
         toml::Value::Array(vec!["registry.npmjs.org".into()])
     );
     assert_eq!(npm["inject"]["header"].as_str(), Some("Authorization"));
     assert_eq!(npm["inject"]["prefix"].as_str(), Some("Bearer "));
     let other = parsed["secrets"]["OTHER"].as_table().unwrap();
-    assert!(!other.contains_key("upstream"), "{toml}");
+    assert!(!other.contains_key("authorities"), "{toml}");
     assert!(!other.contains_key("inject"), "{toml}");
 
     let mut json_argv = argv.to_vec();
@@ -25484,7 +25484,7 @@ async fn box_spec_render_carries_client_store_rules() {
         .expect("the entry renders");
     let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
     assert_eq!(
-        doc["spec"]["secrets"]["NPM"]["upstream"],
+        doc["spec"]["secrets"]["NPM"]["authorities"],
         serde_json_lenient::json!(["registry.npmjs.org"])
     );
     assert_eq!(
