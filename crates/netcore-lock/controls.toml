@@ -2071,6 +2071,15 @@ confirmed = "run-1"
 kani = ["frame::proofs::kani_parse_frame_matches_the_reference"]
 edit = [{file = "frame.rs", text = "        if frame.len() < ETH_HDR + ARP_LEN {\n", replacement = "        if frame.len() < ETH_HDR + ARP_LEN + 1 {\n"}]
 [[control]]
+id = "frame:15"
+module = "frame"
+clause = "P1"
+what = "An ARP packet's Ethernet source is read from its destination's place"
+fail_in = ["parse_frame"]
+state = "live"
+kani = ["frame::proofs::kani_parse_frame_matches_the_reference"]
+edit = [{file = "frame.rs", text = "            eth_src: mac(frame, 6),\n            sender_mac: mac(frame, 22),\n", replacement = "            eth_src: mac(frame, 0),\n            sender_mac: mac(frame, 22),\n"}]
+[[control]]
 id = "frame:2"
 module = "frame"
 clause = "P2"
