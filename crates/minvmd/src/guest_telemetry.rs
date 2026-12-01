@@ -28,20 +28,21 @@
 //! it is stamped by this process ([`stamp`]): every `minimal.*` attribute
 //! the guest wrote, at any level (resource, scope, span, span event and
 //! link, log record), is dropped and `minimal.forwarded_by` and
-//! `minimal.vm` go first in the resource, so a receiver can tell a guest's
-//! records from the host's by what the host says, not what the guest says. The line is then
-//! serialized again from the parsed, stamped value, and only that text
-//! leaves the door: appended to this process's spool, so `min bug` and the
-//! lab see the guest's records beside the host's, and, as one request built
-//! from the parsed entries of a batch ([`request_body`]), sent by the
-//! forwarder thread to the host's endpoint for the signal under the host's
-//! switches (`mlog::otel::forward_request`): off means dropped, on means
-//! sent with the headers that endpoint gets. The collector so reads what
-//! this parser read, never the guest's bytes. The guest never names an
-//! endpoint, and nothing the guest sent is ever logged here: lengths,
-//! counts and error kinds only. When the VMM child exits, the
-//! supervisor drains the door ([`drain_at_exit`], bounded by
-//! [`DRAIN_AT_EXIT`]) so the guest's last batch reaches the endpoint too.
+//! `minimal.vm` go first in the resource, followed by the host's own
+//! `OTEL_RESOURCE_ATTRIBUTES` within bounds ([`carried_attributes`]), so a
+//! receiver can tell a guest's records from the host's by what the host
+//! says, not what the guest says. The line is then serialized again from the
+//! parsed, stamped value, and only that text leaves the door: appended to this
+//! process's spool, so `min bug` and the lab see the guest's records beside the
+//! host's, and, as one request built from the parsed entries of a batch
+//! ([`request_body`]), sent by the forwarder thread to the host's endpoint for
+//! the signal under the host's switches (`mlog::otel::forward_request`): off
+//! means dropped, on means sent with the headers that endpoint gets. The
+//! collector so reads what this parser read, never the guest's bytes. The guest
+//! never names an endpoint, and nothing the guest sent is ever logged here:
+//! lengths, counts and error kinds only. When the VMM child exits, the
+//! supervisor drains the door ([`drain_at_exit`], bounded by [`DRAIN_AT_EXIT`])
+//! so the guest's last batch reaches the endpoint too.
 
 use std::fmt;
 use std::io::{self, Read};
@@ -322,6 +323,7 @@ fn serve_connection(
     let result = read_frames(
         &mut stream,
         vm,
+        host_attributes(),
         budget,
         &mut batches,
         &mut |signal, lines| {
@@ -373,21 +375,22 @@ fn forward_loop(rx: Receiver<(Signal, Vec<Value>)>) {
 
 /// Read frames from `r` until it ends: each frame is charged to `budget`,
 /// and each accepted line ([`accept_line`]) is stamped with this host's
-/// provenance ([`stamp`]), serialized again, spooled, and pushed into
-/// `batches`, which hands full batches to `flush`. A read that times out
-/// flushes everything batched and carries on, keeping any part of a frame
-/// already read (a timeout inside the 4-byte length or the line never
-/// shifts the framing); the end of the stream, and an error, flush and
-/// return. A frame over [`MAX_FRAME_BYTES`], or an empty one, is the error
-/// that ends the connection; a frame that is not one OTLP-JSON request, or
-/// one past the VM's byte budget, is refused and counted, and the next one
-/// is read. The budget is charged the frame before the parse and, for a
-/// line that is accepted, what its spooled form (the stamped line and its
-/// newline) is longer than the frame, so an accepted line costs the larger
-/// of the two; a line refused at that second charge has paid its frame.
+/// provenance and its resource attributes `host` ([`stamp`]), serialized
+/// again, spooled, and pushed into `batches`, which hands full batches to
+/// `flush`. A read that times out flushes everything batched and carries
+/// on, keeping any part of a frame already read (a timeout inside the
+/// 4-byte length or the line never shifts the framing); the end of the stream,
+/// and an error, flush and return. A frame over [`MAX_FRAME_BYTES`], or an
+/// empty one, is the error that ends the connection; a frame that is not one
+/// OTLP-JSON request, or one past the VM's byte budget, is refused and counted,
+/// and the next one is read. The budget is charged the frame before the parse
+/// and, for a line that is accepted, what its spooled form (the stamped line
+/// and its newline) is longer than the frame, so an accepted line costs the
+/// larger of the two; a line refused at that second charge has paid its frame.
 pub(crate) fn read_frames<R: Read>(
     r: &mut R,
     vm: &str,
+    host: &[(String, String)],
     budget: &mut ByteBudget,
     batches: &mut Batches,
     flush: &mut impl FnMut(Signal, Vec<Value>),
@@ -456,7 +459,7 @@ pub(crate) fn read_frames<R: Read>(
             refuse();
             continue;
         };
-        stamp(&mut resources, vm);
+        stamp(&mut resources, vm, host);
         let Some(text) = request_body(signal, resources.clone()) else {
             refuse();
             continue;
@@ -645,20 +648,106 @@ fn string_attr(key: &str, value: &str) -> Value {
     Value::Object(a)
 }
 
+/// At most this many of the host's resource attributes are stamped on a
+/// guest's records ([`host_attributes`]).
+const MAX_HOST_ATTRS: usize = 32;
+/// The longest host attribute key stamped, in bytes.
+const MAX_HOST_ATTR_KEY_BYTES: usize = 128;
+/// The longest host attribute value stamped, in bytes.
+const MAX_HOST_ATTR_VALUE_BYTES: usize = 256;
+/// The most bytes of keys and values, summed, stamped on one resource. The
+/// stamp is charged to the guest's byte budget with the rest of its spooled
+/// line ([`read_frames`]), so this keeps the host's labels from eating it.
+const MAX_HOST_ATTRS_BYTES: usize = 2 * 1024;
+
+/// This host's caller-provided resource attributes, the ones its own
+/// records carry (`OTEL_RESOURCE_ATTRIBUTES`, read the SDK's way by
+/// `mlog::otel::env_resource_attributes`), as far as [`carried_attributes`]
+/// lets them reach a guest's records; computed once. They go from this
+/// process's environment into the lines it spools and forwards, never onto
+/// the guest's boot line (TEL-033).
+fn host_attributes() -> &'static [(String, String)] {
+    static CARRIED: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+    CARRIED.get_or_init(|| {
+        let all = mlog::otel::env_resource_attributes();
+        let carried = carried_attributes(all);
+        // Counts only: the values are the caller's.
+        tracing::debug!(
+            carried = carried.len(),
+            dropped = all.len() - carried.len(),
+            "host resource attributes for guest records"
+        );
+        carried
+    })
+}
+
+/// The pairs of `pairs` that may be stamped on a guest's records, in order,
+/// at most [`MAX_HOST_ATTRS`] and, keys and values summed, at most
+/// [`MAX_HOST_ATTRS_BYTES`]: the first pair that would pass that total
+/// ends the set. A pair is dropped when its key is longer
+/// than [`MAX_HOST_ATTR_KEY_BYTES`] or has a character other than an ASCII
+/// letter, digit, `.`, `_` or `-`; when its value is longer than
+/// [`MAX_HOST_ATTR_VALUE_BYTES`] or has a character other than printable
+/// ASCII; and when either looks like a credential: a key the diagnostic
+/// bundle masks (`diagnostics::redact::is_credential_attribute_key`), or a
+/// value its scrub would change (`diagnostics::redact::scrub_secrets`).
+/// The same rules a bundle applies, so nothing reaches a guest record that
+/// a bundle of the host's own spool would mask.
+fn carried_attributes(pairs: &[(String, String)]) -> Vec<(String, String)> {
+    let key_ok = |k: &str| {
+        !k.is_empty()
+            && k.len() <= MAX_HOST_ATTR_KEY_BYTES
+            && k.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            && !diagnostics::redact::is_credential_attribute_key(k)
+    };
+    let value_ok = |v: &str| {
+        v.len() <= MAX_HOST_ATTR_VALUE_BYTES
+            && v.chars().all(|c| c.is_ascii_graphic() || c == ' ')
+            && matches!(
+                diagnostics::redact::scrub_secrets(v),
+                std::borrow::Cow::Borrowed(_)
+            )
+    };
+    let mut total = 0usize;
+    pairs
+        .iter()
+        .filter(|(k, v)| key_ok(k.as_str()) && value_ok(v.as_str()))
+        .take(MAX_HOST_ATTRS)
+        .take_while(|(k, v)| {
+            total += k.len() + v.len();
+            total <= MAX_HOST_ATTRS_BYTES
+        })
+        .cloned()
+        .collect()
+}
+
 /// Stamp every resource entry in `resources` with this host's provenance:
 /// any `minimal.*` attribute the guest put anywhere in the entry is dropped
 /// (that namespace is the host's to state): in the resource, and in each
 /// scope, span, span event, span link and log record
 /// ([`drop_minimal_below_the_resource`]). Then `minimal.forwarded_by=minvmd`
-/// and `minimal.vm=<vm>` go first in the resource. An entry with no resource gets one; an entry
+/// and `minimal.vm=<vm>` go first in the resource, then each pair of `host`
+/// (this host's resource attributes, [`host_attributes`]) as a string
+/// attribute that replaces any the guest wrote under the same key. A
+/// `host` key in `minimal.*` is skipped, and so is one the guest's own
+/// resource sets (`mlog::otel::OWN_RESOURCE_KEYS`): on the host those win
+/// over `OTEL_RESOURCE_ATTRIBUTES` too, so the guest keeps its own
+/// `service.version`. An entry with no resource gets one; an entry
 /// or a resource that is not an object, or attributes that are not an
 /// array, are replaced by ones that are, so no entry leaves unstamped. The
 /// values are this host's, never the guest's, and `vm` is reduced to a boot
 /// token (letters, digits, `-` and `_`).
-pub(crate) fn stamp(resources: &mut [Value], vm: &str) {
+pub(crate) fn stamp(resources: &mut [Value], vm: &str, host: &[(String, String)]) {
     let vm: String = vm
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let host: Vec<&(String, String)> = host
+        .iter()
+        .filter(|(k, _)| {
+            !k.starts_with("minimal.") && !mlog::otel::OWN_RESOURCE_KEYS.contains(&k.as_str())
+        })
         .collect();
     for entry in resources {
         if !entry.is_object() {
@@ -686,14 +775,18 @@ pub(crate) fn stamp(resources: &mut [Value], vm: &str) {
         let Some(attrs) = attrs.as_array_mut() else {
             continue;
         };
-        attrs.retain(|a| !is_minimal_attr(a));
-        attrs.splice(
-            0..0,
-            [
-                string_attr(FORWARDED_BY_ATTR, "minvmd"),
-                string_attr(VM_ATTR, &vm),
-            ],
-        );
+        attrs.retain(|a| {
+            let key = a.get("key").and_then(Value::as_str);
+            !is_minimal_attr(a) && !key.is_some_and(|key| host.iter().any(|(k, _)| k == key))
+        });
+        let front: Vec<Value> = [
+            string_attr(FORWARDED_BY_ATTR, "minvmd"),
+            string_attr(VM_ATTR, &vm),
+        ]
+        .into_iter()
+        .chain(host.iter().map(|(k, v)| string_attr(k, v)))
+        .collect();
+        attrs.splice(0..0, front);
     }
 }
 
@@ -860,7 +953,7 @@ mod tests {
     /// `line` as the door admits it: parsed, stamped as VM `default`.
     fn stamped(line: &str) -> Vec<Value> {
         let (_, mut r) = accept_line(line).unwrap();
-        stamp(&mut r, "default");
+        stamp(&mut r, "default", &[]);
         r
     }
 
@@ -957,10 +1050,91 @@ mod tests {
             )
             .unwrap(),
         ];
-        stamp(&mut two, "vm 1\"}");
+        stamp(&mut two, "vm 1\"}", &[]);
         for entry in &two {
             assert_eq!(attrs(entry), stamp_pairs("vm1"), "the VM name is a token");
         }
+    }
+
+    /// The host's resource attributes follow its provenance on every
+    /// forwarded line and replace a guest's value under the same key; a
+    /// `minimal.*` key and a key the guest's own resource sets are the
+    /// guest's to keep (`service.version` stays the guest's build).
+    #[test]
+    fn the_hosts_resource_attributes_are_stamped_on_forwarded_lines() {
+        let line = "{\"resourceSpans\":[{\"resource\":{\"attributes\":[\
+            {\"key\":\"service.version\",\"value\":{\"stringValue\":\"guest-v\"}},\
+            {\"key\":\"min_regress.version\",\"value\":{\"stringValue\":\"forged\"}}]},\
+            \"scopeSpans\":[]}]}";
+        let host: Vec<(String, String)> = [
+            ("min_regress.version", "rel-x"),
+            ("min_regress.scenario", "715"),
+            ("service.version", "host-v"),
+            ("minimal.vm", "evil"),
+        ]
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+        let (_, mut r) = accept_line(line).unwrap();
+        stamp(&mut r, "default", &host);
+        let got = attrs(&r[0]);
+        assert_eq!(got[..2], stamp_pairs("default")[..]);
+        let value = |key: &str| -> Vec<String> {
+            got.iter()
+                .filter(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+                .collect()
+        };
+        assert_eq!(value("min_regress.version"), ["rel-x"], "{got:?}");
+        assert_eq!(value("min_regress.scenario"), ["715"], "{got:?}");
+        assert_eq!(value("service.version"), ["guest-v"], "{got:?}");
+        assert_eq!(value("minimal.vm"), ["default"], "{got:?}");
+        assert_eq!(got.len(), 5, "{got:?}");
+    }
+
+    /// Only bounded, plain, credential-free pairs of the host's resource
+    /// attributes reach a guest's records, at most `MAX_HOST_ATTRS` of them
+    /// and at most `MAX_HOST_ATTRS_BYTES` of keys and values together.
+    #[test]
+    fn only_bounded_plain_attributes_without_credentials_are_carried() {
+        let pairs = |p: &[(&str, &str)]| -> Vec<(String, String)> {
+            p.iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        let long_key = "k".repeat(MAX_HOST_ATTR_KEY_BYTES + 1);
+        let long_value = "v".repeat(MAX_HOST_ATTR_VALUE_BYTES + 1);
+        let given = pairs(&[
+            ("min_regress.version", "rel-9566c56d"),
+            ("deployment.environment", "lab one"),
+            ("api.token", "abc"),
+            ("x-honeycomb-team", "abc"),
+            ("collector", "https://user:pw@example.com"),
+            ("gh", "ghp_0123456789abcdef"),
+            ("bad key", "v"),
+            ("newline", "a\nb"),
+            ("utf8", "caf\u{e9}"),
+            (long_key.as_str(), "v"),
+            ("long", long_value.as_str()),
+        ]);
+        assert_eq!(
+            carried_attributes(&given),
+            pairs(&[
+                ("min_regress.version", "rel-9566c56d"),
+                ("deployment.environment", "lab one"),
+            ])
+        );
+        let many: Vec<(String, String)> = (0..MAX_HOST_ATTRS + 5)
+            .map(|i| (format!("a{i}"), "v".to_owned()))
+            .collect();
+        assert_eq!(carried_attributes(&many), many[..MAX_HOST_ATTRS]);
+        // Pairs of 3 + 253 bytes: eight fill the total exactly, the ninth
+        // would pass it and ends the set.
+        let large: Vec<(String, String)> = (0..MAX_HOST_ATTRS)
+            .map(|i| (format!("k{i:02}"), "v".repeat(253)))
+            .collect();
+        assert_eq!(MAX_HOST_ATTRS_BYTES, 8 * 256);
+        assert_eq!(carried_attributes(&large), large[..8]);
     }
 
     /// What leaves the door is serialized from the parsed value: a batch of
@@ -1005,6 +1179,7 @@ mod tests {
         read_frames(
             &mut Cursor::new(bytes),
             "default",
+            &[],
             &mut unbounded(),
             &mut batches,
             &mut |s, l| {
@@ -1031,6 +1206,7 @@ mod tests {
         read_frames(
             &mut Cursor::new(bytes),
             "default",
+            &[],
             &mut unbounded(),
             &mut batches,
             &mut |_, l| {
@@ -1052,6 +1228,7 @@ mod tests {
             let err = read_frames(
                 &mut Cursor::new(bytes),
                 "default",
+                &[],
                 &mut unbounded(),
                 &mut batches,
                 &mut |_, l| {
@@ -1074,6 +1251,7 @@ mod tests {
             let err = read_frames(
                 &mut Cursor::new(bytes),
                 "default",
+                &[],
                 &mut unbounded(),
                 &mut batches,
                 &mut |s, l| {
@@ -1127,6 +1305,7 @@ mod tests {
             read_frames(
                 &mut script,
                 "default",
+                &[],
                 &mut unbounded(),
                 &mut batches,
                 &mut |s, l| {
@@ -1179,6 +1358,7 @@ mod tests {
             read_frames(
                 &mut Cursor::new(bytes),
                 "default",
+                &[],
                 &mut budget,
                 &mut batches,
                 &mut |_, l| {
@@ -1213,7 +1393,7 @@ mod tests {
             \"status\":{}}]}]}]}";
         for line in [SPAN, LOG, RECORD] {
             let (signal, mut resources) = accept_line(line).unwrap();
-            stamp(&mut resources, "default");
+            stamp(&mut resources, "default", &[]);
             let framed = frame(line).len();
             let spooled = spooled_bytes(&request_body(signal, resources).unwrap());
             assert!(
@@ -1226,6 +1406,7 @@ mod tests {
             read_frames(
                 &mut Cursor::new(bytes),
                 "default",
+                &[],
                 &mut budget,
                 &mut Batches::default(),
                 &mut |_, l| accepted += l.len(),
@@ -1285,7 +1466,7 @@ mod tests {
         );
         for line in [spans, logs] {
             let (signal, mut stamped) = accept_line(&line).unwrap();
-            stamp(&mut stamped, "default");
+            stamp(&mut stamped, "default", &[]);
             let text = request_body(signal, stamped.clone()).unwrap();
             assert!(!text.contains("forged"), "{text}");
             assert_eq!(
@@ -1303,7 +1484,7 @@ mod tests {
         // A part of the wrong shape is left as it is.
         let odd = "{\"resourceSpans\":[{\"scopeSpans\":[7,{\"scope\":3,\"spans\":\"x\"}]}]}";
         let (_, mut r) = accept_line(odd).unwrap();
-        stamp(&mut r, "default");
+        stamp(&mut r, "default", &[]);
         assert_eq!(r[0]["scopeSpans"][0], 7);
         assert_eq!(r[0]["scopeSpans"][1]["spans"], "x");
     }
@@ -1365,6 +1546,7 @@ mod tests {
         read_frames(
             &mut Cursor::new(bytes),
             "default",
+            &[],
             &mut unbounded(),
             &mut batches,
             &mut |s, l| {
