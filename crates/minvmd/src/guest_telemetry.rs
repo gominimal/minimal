@@ -222,7 +222,10 @@ const REPORT_EVERY_REFUSALS: u64 = 1000;
 const REPORT_EVERY: Duration = Duration::from_secs(60);
 
 /// One info line with the door's counters, never a guest byte: on every
-/// close, and periodically while refusals come in.
+/// close, and periodically while refusals come in. `host_attr_bytes` is what
+/// this host's own resource attributes add to every accepted record
+/// ([`host_attributes`]): the VM's byte budget pays for them, so a count of
+/// refusals beside a large value there names its cause.
 fn report_counts(why: &'static str) {
     tracing::info!(
         why,
@@ -232,6 +235,7 @@ fn report_counts(why: &'static str) {
         forwarded = FORWARDED.load(Ordering::Relaxed),
         forward_failed = FAILED.load(Ordering::Relaxed),
         queue_dropped = QUEUE_DROPPED.load(Ordering::Relaxed),
+        host_attr_bytes = HOST_ATTR_BYTES.load(Ordering::Relaxed),
         "guest telemetry door counts"
     );
 }
@@ -650,72 +654,109 @@ fn string_attr(key: &str, value: &str) -> Value {
 
 /// At most this many of the host's resource attributes are stamped on a
 /// guest's records ([`host_attributes`]).
-const MAX_HOST_ATTRS: usize = 32;
+const MAX_HOST_ATTRS: usize = 16;
 /// The longest host attribute key stamped, in bytes.
 const MAX_HOST_ATTR_KEY_BYTES: usize = 128;
 /// The longest host attribute value stamped, in bytes.
 const MAX_HOST_ATTR_VALUE_BYTES: usize = 256;
-/// The most bytes of keys and values, summed, stamped on one resource. The
-/// stamp is charged to the guest's byte budget with the rest of its spooled
-/// line ([`read_frames`]), so this keeps the host's labels from eating it.
-const MAX_HOST_ATTRS_BYTES: usize = 2 * 1024;
+/// The most bytes the host's attributes add to one record, as written
+/// ([`stamped_attr_bytes`]). The stamp is charged to the guest's byte budget
+/// with the rest of its spooled line ([`read_frames`]): were it free, a
+/// guest's smallest frame would grow by the whole set on the host's disk and
+/// on its way to the collector. So a full set costs every record 1 KiB of
+/// the VM's [`GUEST_BYTES_PER_SEC`], about 60 records a second at the cap
+/// where a few short labels leave several hundred.
+const MAX_HOST_ATTRS_BYTES: usize = 1024;
+
+/// What [`host_attributes`] adds to every accepted record, in bytes, for
+/// the door's count line ([`report_counts`]).
+static HOST_ATTR_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes one stamped attribute adds to a resource: its OTLP-JSON form
+/// and the comma after it.
+fn stamped_attr_bytes(key: &str, value: &str) -> usize {
+    string_attr(key, value).to_string().len() + 1
+}
 
 /// This host's caller-provided resource attributes, the ones its own
 /// records carry (`OTEL_RESOURCE_ATTRIBUTES`, read the SDK's way by
 /// `mlog::otel::env_resource_attributes`), as far as [`carried_attributes`]
 /// lets them reach a guest's records; computed once. They go from this
 /// process's environment into the lines it spools and forwards, never onto
-/// the guest's boot line (TEL-033).
+/// the guest's boot line (TEL-033). One line says how many are carried and
+/// what they add to a record, at info when any pair is left out.
 fn host_attributes() -> &'static [(String, String)] {
     static CARRIED: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
     CARRIED.get_or_init(|| {
         let all = mlog::otel::env_resource_attributes();
         let carried = carried_attributes(all);
+        let bytes: usize = carried.iter().map(|(k, v)| stamped_attr_bytes(k, v)).sum();
+        HOST_ATTR_BYTES.store(bytes as u64, Ordering::Relaxed);
         // Counts only: the values are the caller's.
-        tracing::debug!(
-            carried = carried.len(),
-            dropped = all.len() - carried.len(),
-            "host resource attributes for guest records"
-        );
+        let left_out = all.len() - carried.len();
+        if left_out > 0 {
+            tracing::info!(
+                carried = carried.len(),
+                left_out,
+                bytes,
+                "some OTEL_RESOURCE_ATTRIBUTES pairs are not stamped on guest records: \
+                 over a bound, a key the guest's records set, or like a credential"
+            );
+        } else {
+            tracing::debug!(
+                carried = carried.len(),
+                bytes,
+                "host resource attributes for guest records"
+            );
+        }
         carried
     })
 }
 
-/// The pairs of `pairs` that may be stamped on a guest's records, in order,
-/// at most [`MAX_HOST_ATTRS`] and, keys and values summed, at most
-/// [`MAX_HOST_ATTRS_BYTES`]: the first pair that would pass that total
-/// ends the set. A pair is dropped when its key is longer
-/// than [`MAX_HOST_ATTR_KEY_BYTES`] or has a character other than an ASCII
-/// letter, digit, `.`, `_` or `-`; when its value is longer than
-/// [`MAX_HOST_ATTR_VALUE_BYTES`] or has a character other than printable
-/// ASCII; and when either looks like a credential: a key the diagnostic
-/// bundle masks (`diagnostics::redact::is_credential_attribute_key`), or a
-/// value its scrub would change (`diagnostics::redact::scrub_secrets`).
-/// The same rules a bundle applies, so nothing reaches a guest record that
-/// a bundle of the host's own spool would mask.
+/// The pairs of `pairs` that may be stamped on a guest's records, in order.
+/// A pair is left out when its key is in `minimal.*` or is one the guest's
+/// own resource sets (`mlog::otel::OWN_RESOURCE_KEYS`), which [`stamp`] would
+/// not write; when its key is longer than [`MAX_HOST_ATTR_KEY_BYTES`] or has
+/// a character other than an ASCII letter, digit, `.`, `_` or `-`; when its
+/// value is longer than [`MAX_HOST_ATTR_VALUE_BYTES`] or has a character
+/// other than printable ASCII; and when either looks like a credential: a
+/// key the diagnostic bundle masks
+/// (`diagnostics::redact::is_credential_attribute_key`), or a key or a value
+/// its scrub would change (`diagnostics::redact::scrub_secrets`). The same
+/// rules a bundle applies, so nothing reaches a guest record that a bundle
+/// of the host's own spool would mask. Of the pairs that remain, at most
+/// [`MAX_HOST_ATTRS`] are carried and, as written, at most
+/// [`MAX_HOST_ATTRS_BYTES`]: the first pair that would pass that total ends
+/// the set. A pair left out never counts toward either bound.
 fn carried_attributes(pairs: &[(String, String)]) -> Vec<(String, String)> {
+    let reserved =
+        |k: &str| k.starts_with("minimal.") || mlog::otel::OWN_RESOURCE_KEYS.contains(&k);
+    let no_secret = |text: &str| {
+        matches!(
+            diagnostics::redact::scrub_secrets(text),
+            std::borrow::Cow::Borrowed(_)
+        )
+    };
     let key_ok = |k: &str| {
         !k.is_empty()
             && k.len() <= MAX_HOST_ATTR_KEY_BYTES
             && k.chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
             && !diagnostics::redact::is_credential_attribute_key(k)
+            && no_secret(k)
     };
     let value_ok = |v: &str| {
         v.len() <= MAX_HOST_ATTR_VALUE_BYTES
             && v.chars().all(|c| c.is_ascii_graphic() || c == ' ')
-            && matches!(
-                diagnostics::redact::scrub_secrets(v),
-                std::borrow::Cow::Borrowed(_)
-            )
+            && no_secret(v)
     };
     let mut total = 0usize;
     pairs
         .iter()
-        .filter(|(k, v)| key_ok(k.as_str()) && value_ok(v.as_str()))
+        .filter(|(k, v)| !reserved(k.as_str()) && key_ok(k.as_str()) && value_ok(v.as_str()))
         .take(MAX_HOST_ATTRS)
         .take_while(|(k, v)| {
-            total += k.len() + v.len();
+            total += stamped_attr_bytes(k, v);
             total <= MAX_HOST_ATTRS_BYTES
         })
         .cloned()
@@ -1111,6 +1152,9 @@ mod tests {
             ("x-honeycomb-team", "abc"),
             ("collector", "https://user:pw@example.com"),
             ("gh", "ghp_0123456789abcdef"),
+            ("ghp_0123456789abcdef", "v"),
+            ("minimal.vm", "evil"),
+            ("service.version", "host-v"),
             ("bad key", "v"),
             ("newline", "a\nb"),
             ("utf8", "caf\u{e9}"),
@@ -1128,13 +1172,65 @@ mod tests {
             .map(|i| (format!("a{i}"), "v".to_owned()))
             .collect();
         assert_eq!(carried_attributes(&many), many[..MAX_HOST_ATTRS]);
-        // Pairs of 3 + 253 bytes: eight fill the total exactly, the ninth
-        // would pass it and ends the set.
+        // Pairs that are 256 bytes each as written: four fill the total
+        // exactly, the fifth would pass it and ends the set.
         let large: Vec<(String, String)> = (0..MAX_HOST_ATTRS)
-            .map(|i| (format!("k{i:02}"), "v".repeat(253)))
+            .map(|i| (format!("k{i:02}"), "v".repeat(215)))
             .collect();
-        assert_eq!(MAX_HOST_ATTRS_BYTES, 8 * 256);
-        assert_eq!(carried_attributes(&large), large[..8]);
+        assert_eq!(stamped_attr_bytes(&large[0].0, &large[0].1), 256);
+        assert_eq!(MAX_HOST_ATTRS_BYTES, 4 * 256);
+        assert_eq!(carried_attributes(&large), large[..4]);
+        // A pair that is never stamped takes none of either bound: a label
+        // after more reserved keys than the bound on pairs is still carried.
+        let mut behind_reserved: Vec<(String, String)> = (0..MAX_HOST_ATTRS + 1)
+            .map(|i| (format!("minimal.label{i}"), "v".repeat(200)))
+            .collect();
+        behind_reserved.push(("deployment.environment".to_owned(), "lab".to_owned()));
+        assert_eq!(
+            carried_attributes(&behind_reserved),
+            pairs(&[("deployment.environment", "lab")])
+        );
+    }
+
+    /// The host's attributes are part of the line the host spools, so the
+    /// VM's budget is charged for them: a budget of three lines as spooled
+    /// with the host's labels admits three, and the same budget counted
+    /// without the labels admits fewer. The bound on the set is what keeps
+    /// that cost small, and `stamped_attr_bytes` is what one pair costs.
+    #[test]
+    fn the_hosts_attributes_are_charged_to_the_guests_budget() {
+        let host: Vec<(String, String)> = (0..4)
+            .map(|i| (format!("label.k{i}"), "v".repeat(60)))
+            .collect();
+        assert_eq!(carried_attributes(&host), host);
+        let admitted = |budget_bytes: usize| {
+            let mut budget = ByteBudget::new(0, budget_bytes as u64);
+            let mut accepted = 0;
+            let bytes: Vec<u8> = (0..8).flat_map(|_| frame(SPAN)).collect();
+            read_frames(
+                &mut Cursor::new(bytes),
+                "default",
+                &host,
+                &mut budget,
+                &mut Batches::default(),
+                &mut |_, l| accepted += l.len(),
+            )
+            .unwrap();
+            accepted
+        };
+        let spooled_with = |host: &[(String, String)]| {
+            let (signal, mut resources) = accept_line(SPAN).unwrap();
+            stamp(&mut resources, "default", host);
+            spooled_bytes(&request_body(signal, resources).unwrap())
+        };
+        let (with, without) = (spooled_with(&host), spooled_with(&[]));
+        let added: usize = host.iter().map(|(k, v)| stamped_attr_bytes(k, v)).sum();
+        assert_eq!(with, without + added, "what the labels add to a line");
+        assert_eq!(admitted(3 * with), 3);
+        assert!(
+            admitted(3 * without) < 3,
+            "{without} -> {with} bytes a line"
+        );
     }
 
     /// What leaves the door is serialized from the parsed value: a batch of
