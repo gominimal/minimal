@@ -330,9 +330,6 @@ HARNESSES="$ws/scripts/kani-netcore-harnesses.txt"
 listed() { # set... : the names of the file's harnesses in these sets, sorted
     awk -v sets=" $* " '!/^#/ && NF == 3 && index(sets, " " $1 " ") { print $3 }' "$HARNESSES" | LC_ALL=C sort
 }
-covered() { # set... : how many of the file's harnesses in these sets carry a cover
-    awk -v sets=" $* " '!/^#/ && NF == 3 && index(sets, " " $1 " ") && $2 == "cover" { n++ } END { print n + 0 }' "$HARNESSES"
-}
 kani_names() { # [cargo kani arguments]: the harnesses Kani lists for netcore, sorted
     # Kani 0.68's `list` takes no -p of its own (and a -p before it takes the
     # word `list` as a package), so it runs in the crate's directory, where
@@ -359,20 +356,83 @@ check_list() { # label, want-file, [cargo kani arguments]
 }
 # A harness whose assumptions no input meets passes having checked nothing.
 # Each shape harness ends with `kani::cover!(true)`, so Kani prints "a of b
-# cover properties satisfied" for it: the lane fails unless every such line
-# has a = b and as many lines appear as the file marks `cover` in this run.
-covers() { # log, expected count
-    awk -v want="$2" '
-        / cover properties satisfied/ {
-            for (i = 1; i < NF; i++) if ($i == "of") { a = $(i - 1); b = $(i + 1) }
+# cover properties satisfied" in its result. The check is per harness, so one
+# harness's missing summary cannot be made up for by another's extra one: a
+# harness the file marks `cover` must report exactly one summary with a = b
+# and b above 0, and a harness the file marks `-` must report none. The file
+# records whether a harness has covers, not how many, so b itself is not
+# compared. Kani names the harness on a "Checking harness <name>..." line; under
+# --jobs each line it prints starts "Thread <n>: " where a harness's output
+# starts, and its result follows as one block, so a summary belongs to the
+# harness its thread was last checking. A summary line of any other shape,
+# or one that no checked harness can own, fails the lane: a format change in
+# Kani must not read as a pass.
+covers() { # log, want-file (one "<cover|-> <name>" line per harness this run checks)
+    awk '
+        NR == FNR { want[$2] = $1; next }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            if (line ~ /^Thread [0-9]+:( |$)/) {
+                t = line
+                sub(/:.*$/, "", t)
+                sub(/^Thread [0-9]+: ?/, "", line)
+                if (line ~ /^Checking harness .*\.\.\.$/) {
+                    h = line
+                    sub(/^Checking harness /, "", h)
+                    sub(/\.\.\.$/, "", h)
+                    by[t] = h
+                }
+                cur = (t in by) ? by[t] : ""
+            } else if (line ~ /^Checking harness .*\.\.\.$/) {
+                cur = line
+                sub(/^Checking harness /, "", cur)
+                sub(/\.\.\.$/, "", cur)
+            }
+            if (index(line, "cover properties satisfied") == 0) next
+            if (line !~ /^ \*\* [0-9]+ of [0-9]+ cover properties satisfied( \(.*\))?$/) {
+                print "  a cover summary not of the form \" ** N of M cover properties satisfied\": " $0
+                bad++
+                next
+            }
+            n = line
+            sub(/^ \*\* /, "", n)
+            a = n
+            sub(/ .*$/, "", a)
+            b = n
+            sub(/^[0-9]+ of /, "", b)
+            sub(/ .*$/, "", b)
+            if (cur == "" || !(cur in want)) {
+                print "  a cover summary for no harness this run checks (" (cur == "" ? "none named" : cur) "): " $0
+                bad++
+                next
+            }
+            if (cur in seen) {
+                print "  " cur ": a second cover summary, " a " of " b " after " seen[cur]
+                bad++
+                next
+            }
+            seen[cur] = a " of " b
             lines++
-            if (a != b) { bad++; print "  not every cover satisfied: " $0 }
+            sat += a
+            all += b
+            if (want[cur] != "cover") {
+                print "  " cur ": the file marks it -, and Kani reports " a " of " b " cover properties satisfied"
+                bad++
+            } else if (a + 0 != b + 0 || b + 0 == 0) {
+                print "  " cur ": " a " of " b " cover properties satisfied; the file marks it cover, so all of them must be"
+                bad++
+            }
         }
         END {
-            if (lines != want) { print "  " lines + 0 " cover summaries, expected " want; bad++ }
+            for (h in want) if (want[h] == "cover" && !(h in seen)) {
+                print "  " h ": the file marks it cover, and Kani reported no cover summary for it"
+                bad++
+            }
+            print "  covers: " lines + 0 " harnesses reported " sat + 0 " of " all + 0 " cover properties satisfied"
             exit bad > 0
-        }' "$1" >&2 || {
-        echo "FATAL: a netcore harness may be vacuous: its cover properties are not all satisfied (above)" >&2
+        }' "$2" "$1" >&2 || {
+        echo "FATAL: a netcore harness may be vacuous, or its cover summary was not read (above)" >&2
         exit 1
     }
 }
@@ -388,7 +448,8 @@ case "$lane" in
         listed default >"$ws/kani-want-default.txt"
         check_list default "$ws/kani-want-default.txt"
         expect netcore "$(listed default | wc -l | tr -d ' ')" --jobs 4
-        covers "$ws/kani-netcore.log" "$(covered default)"
+        awk '!/^#/ && NF == 3 && $1 == "default" { print $2, $3 }' "$HARNESSES" >"$ws/kani-covers.txt"
+        covers "$ws/kani-netcore.log" "$ws/kani-covers.txt"
         ;;
     netcore-heavy)
         # The full list is checked here, not in the default lane: listing it
@@ -397,6 +458,7 @@ case "$lane" in
         listed default heavy full >"$ws/kani-want-all.txt"
         check_list kani-full "$ws/kani-want-all.txt" --features kani-full
         expect netcore 1 --features kani-full --exact --harness "$harness"
-        covers "$ws/kani-netcore.log" "$(awk -v h="$harness" '!/^#/ && NF == 3 && $3 == h { print ($2 == "cover") }' "$HARNESSES")"
+        awk -v h="$harness" '!/^#/ && NF == 3 && $3 == h { print $2, $3 }' "$HARNESSES" >"$ws/kani-covers.txt"
+        covers "$ws/kani-netcore.log" "$ws/kani-covers.txt"
         ;;
 esac
