@@ -41,8 +41,9 @@ set -eu
 VERUS_VERSION="0.2026.11.02.8bf68ee"
 # The default resource limit is 10. The lane runs at 0.3: the proofs are kept
 # passing there, and each change is also checked at 0.2 with six solver seeds
-# before it lands, so a proof that has drifted fails here long before it
-# would at the default.
+# before it lands (scripts/verus-seeds.sh, which runs this script once per
+# seed), so a proof that has drifted fails here long before it would at the
+# default.
 #
 # The solver matters as much as Verus: every result so far was produced with
 # z3 4.16.0, the solver the packaged Verus is pointed at. Another z3 can change
@@ -54,6 +55,17 @@ if ! awk -v r="$VERUS_RLIMIT" 'BEGIN { exit !(r + 0 > 0 && r + 0 <= 0.3) }'; the
     echo "verus.sh: VERUS_RLIMIT=$VERUS_RLIMIT: the lane allows 0.3 or less, and more than 0" >&2
     exit 1
 fi
+# A solver seed, for the seeds check only: unset, z3 runs at its default seed,
+# as the lane does. Set, it is passed to z3 as `--smt-option
+# smt.random_seed=N`. Digits only, so the value cannot carry another option.
+VERUS_SEED="${VERUS_SEED:-}"
+case "$VERUS_SEED" in
+    "") ;;
+    *[!0-9]* | ??????????*)
+        echo "verus.sh: VERUS_SEED=$VERUS_SEED: a seed is one to nine digits" >&2
+        exit 1
+        ;;
+esac
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 failed=0
@@ -66,6 +78,24 @@ have="$(verus --version 2>&1 | sed -n 's/^ *Version: *//p' | head -n 1)"
 if [ "$have" != "$VERUS_VERSION" ]; then
     echo "verus.sh: found Verus '$have', want exactly '$VERUS_VERSION'" >&2
     exit 1
+fi
+# Verus runs the z3 that VERUS_Z3_PATH names when it is set, and the z3 beside
+# verus only when it is not (the verus launcher sets the variable itself then),
+# so a set variable would make the digests below check one solver while Verus
+# runs another. A setting that names the z3 beside verus is let through and any
+# other is refused, not unset: ignoring it silently would hide the caller's
+# mistake. A relative path is refused too, since verus runs in the crate's
+# directory and would resolve it there, not here.
+if [ -n "${VERUS_Z3_PATH+set}" ]; then
+    beside="$(dirname "$(readlink -f "$(command -v verus)")")/z3"
+    named=""
+    case "$VERUS_Z3_PATH" in
+        /*) named="$(readlink -f "$VERUS_Z3_PATH" 2>/dev/null || true)" ;;
+    esac
+    if [ ! -f "$beside" ] || [ -z "$named" ] || [ "$named" != "$(readlink -f "$beside")" ]; then
+        echo "verus.sh: VERUS_Z3_PATH='$VERUS_Z3_PATH' is not the z3 beside verus ($beside); unset it" >&2
+        exit 1
+    fi
 fi
 # A version string says what a build calls itself. On x86-64 Linux, where the
 # lane runs, every file of the release is also held to its digest: verus,
@@ -97,11 +127,12 @@ expect() {
     crate="$1"
     want="$2"
     out="$(mktemp)"
-    echo "verus.sh: $crate (want $want verified, 0 errors, rlimit $VERUS_RLIMIT)"
+    echo "verus.sh: $crate (want $want verified, 0 errors, rlimit $VERUS_RLIMIT${VERUS_SEED:+, seed $VERUS_SEED})"
     status=0
     log="$(mktemp -d)"
     (cd "$root/crates/$crate" &&
         verus --edition=2024 --crate-type=lib --rlimit "$VERUS_RLIMIT" --no-cheating \
+            ${VERUS_SEED:+--smt-option} ${VERUS_SEED:+"smt.random_seed=$VERUS_SEED"} \
             --log vir --log-dir "$log" src/lib.rs) >"$out" 2>&1 || status=$?
     line="$(grep 'verification results::' "$out" | tail -n 1 || true)"
     if [ "$status" -ne 0 ] || [ "$line" != "verification results:: $want verified, 0 errors" ]; then
