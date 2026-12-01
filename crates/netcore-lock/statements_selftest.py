@@ -826,7 +826,8 @@ UNBOUND = [
 # A control that names a Kani harness, a Kani run of its copy, and what --check must then say. The control is
 # JUDGED, given the pairing; its copy is cut by the gate's own --cut, the run directory is made as a runner
 # leaves it (the cut's copies.tsv, and the harness's output under the copy's directory), --judge-kani reads it
-# into results/kani-1.tsv, and kani_runs names that run. (what, the pairing, Kani's output for the harness or None
+# into results/kani-selftest.tsv, and kani_runs names that run beside the runs the file already names (the tree's
+# own Kani runs stay as they are, so the texts below are about this pairing alone). (what, the pairing, Kani's output for the harness or None
 # for none, whether kani_runs names the run, a text --check must print, a text it must not print.) The Verus row
 # of JUDGED is of other evidence in every case, since the pairing is part of the control's evidence: --check
 # fails in all of them, and the texts tell why.
@@ -836,17 +837,17 @@ KANI = [
     ("a harness that fails on the control's copy binds the pairing", KANI_HARNESS, KANI_FAILED, True,
      f"{JUDGED}: its row in {RUN} is of other evidence than the control", "not FAILED"),
     ("a harness that passes on the control's copy does not", KANI_HARNESS, "VERIFICATION:- SUCCESSFUL\n", True,
-     f"{JUDGED}: {KANI_HARNESS} in kani-1 is SUCCESSFUL, not FAILED", None),
+     f"{JUDGED}: {KANI_HARNESS} in kani-selftest is SUCCESSFUL, not FAILED", None),
     ("a harness with no output in the run does not", KANI_HARNESS, None, True,
-     f"{JUDGED}: {KANI_HARNESS} in kani-1 is not_run, not FAILED", None),
+     f"{JUDGED}: {KANI_HARNESS} in kani-selftest is not_run, not FAILED", None),
     ("a harness that printed no verdict does not", KANI_HARNESS, "error: could not compile\n", True,
-     f"{JUDGED}: {KANI_HARNESS} in kani-1 is no_verdict, not FAILED", None),
+     f"{JUDGED}: {KANI_HARNESS} in kani-selftest is no_verdict, not FAILED", None),
     ("a pairing with a harness the crate's list does not name", "frame::proofs::kani_no_such_harness", KANI_FAILED, True,
      "is not a harness the list of the crate's harnesses names", None),
     ("a harness outside the default set, paired without its features", "FULL", KANI_FAILED, True,
      "which runs only with the features kani-full", None),
     ("a pairing, and no Kani run that counts", KANI_HARNESS, KANI_FAILED, False,
-     "1 controls name Kani harnesses, and kani_runs names no run", None),
+     "controls name Kani harnesses, and kani_runs names no run", None),
 ]
 
 
@@ -865,11 +866,22 @@ def kani_attempt(what, pairing, output, named, holds, lacks, verbose):
         crate, gate = os.path.join(scratch, "netcore"), os.path.join(scratch, "gate")
         shutil.copytree(CRATE, crate, symlinks=True)
         copy_gate(gate)
-        stale = edit(scratch, "gate/controls.toml", ("control", JUDGED, f'id = "{JUDGED}"\n'),
-                     f'id = "{JUDGED}"\nkani = ["{pairing}"]\n')
-        if stale:
-            print(f"STALE      {what}: {stale}")
+        # The pairing is the only one JUDGED has, and kani_runs is set below: the file may name runs and pairings
+        # of its own, and the case must not depend on whether it does.
+        manifest = os.path.join(gate, "controls.toml")
+        with open(manifest, encoding="utf-8", newline="") as file:
+            text = file.read()
+        tables = re.split(r"(?m)^(?=\[\[control\]\]\n)", text)
+        found = [index for index, table in enumerate(tables) if f'\nid = "{JUDGED}"\n' in table]
+        if len(found) != 1 or not re.search(r'(?m)^runs = .*\n', tables[0]):
+            print(f"STALE      {what}: not exactly one control {JUDGED!r}, or no runs line at the head of the file")
             return 1
+        tables[found[0]] = re.sub(r"(?m)^kani = .*\n", "", tables[found[0]]).replace(
+            f'id = "{JUDGED}"\n', f'id = "{JUDGED}"\nkani = ["{pairing}"]\n')
+        counted = re.findall(r'"([^"]+)"', "".join(re.findall(r"(?m)^kani_runs = (.*)\n", tables[0])))
+        tables[0] = re.sub(r"(?m)^kani_runs = .*\n", "", tables[0])
+        with open(manifest, "w", encoding="utf-8", newline="") as file:
+            file.write("".join(tables))
         controls = [sys.executable, "-I", "-B", os.path.join(gate, "controls.py")]
         cut, run = os.path.join(scratch, "cut"), os.path.join(scratch, "run")
         src = ["--crate", os.path.join(crate, "src")]
@@ -884,10 +896,15 @@ def kani_attempt(what, pairing, output, named, holds, lacks, verbose):
                 with open(os.path.join(run, copy, "kani", re.sub(r"[^A-Za-z0-9]+", "_", harness) + ".txt"), "w",
                           encoding="utf-8") as file:
                     file.write(output)
-            steps.append(subprocess.run(controls + ["--judge-kani", run, "--cut-dir", cut, "--run-id", "kani-1"],
+            steps.append(subprocess.run(controls + ["--judge-kani", run, "--cut-dir", cut, "--run-id", "kani-selftest"],
                                         capture_output=True, text=True, check=False))
             if named:
-                edit(scratch, "gate/controls.toml", f'runs = ["{RUN}"]\n', f'runs = ["{RUN}"]\nkani_runs = ["kani-1"]\n')
+                names = ", ".join(f'"{name}"' for name in counted + ["kani-selftest"])
+                with open(manifest, encoding="utf-8", newline="") as file:
+                    text = file.read()
+                with open(manifest, "w", encoding="utf-8", newline="") as file:
+                    file.write(re.sub(r"(?m)^(runs = .*\n)", lambda line: line.group(1) + f"kani_runs = [{names}]\n",
+                                      text, count=1))
         done = subprocess.run(controls + ["--check", "--verus-script", VERUS_SCRIPT] + src,
                               capture_output=True, text=True, check=False)
     output = done.stdout + done.stderr
