@@ -2412,7 +2412,9 @@ pub enum SecretCommand {
 
 /// The parser of the retired `--preset`: it refuses every value, naming
 /// `--service`, so clap exits 2.
+/// A bare `--preset` names `--service` with a placeholder.
 fn refuse_preset(name: &str) -> Result<String, String> {
+    let name = if name.is_empty() { "<name>" } else { name };
     Err(format!(
         "--preset is replaced by --service. Run the command again with --service {name}"
     ))
@@ -2457,7 +2459,14 @@ pub struct SecretSetArgs {
     // `--service` replaced `--preset` of the 0.8 development line. The hidden
     // flag is here so that `--preset` is a usage error that names `--service`
     // (gominimal/arch#209), not a generic unknown argument.
-    #[arg(long, value_name = "NAME", hide = true, value_parser = refuse_preset)]
+    #[arg(
+        long,
+        value_name = "NAME",
+        hide = true,
+        num_args = 0..=1,
+        default_missing_value = "",
+        value_parser = refuse_preset
+    )]
     pub preset: Option<String>,
     /// Replace a different rule for this secret without asking
     #[arg(long, short)]

@@ -937,13 +937,21 @@ fn service_mark(id: &str, rule: Option<&StoreRuleConfig>) -> Option<String> {
         .authorities
         .iter()
         .all(|a| authorities.contains(&a.as_str()))
-        && rule.header.as_deref() == Some(header)
+        // A header name matches in any case, as HTTP compares it.
+        && rule
+            .header
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case(header))
         && rule.prefix.as_deref() == prefix
         && rule.basic_auth.is_none();
     Some(if within {
-        format!("{id}, and its rule is within the service's")
+        format!(
+            "{id}, and its rule sends the secret only to the service's hosts, in the service's header"
+        )
     } else {
-        format!("{id}, and its rule is not within the service's")
+        format!(
+            "{id}, and its rule differs from the service: it adds a host, or sends the secret in another form"
+        )
     })
 }
 
@@ -1674,19 +1682,18 @@ mod tests {
     fn secret_list_marks_service_items() {
         let (_dir, proxy) = proxy();
         let store = MemorySecretStore::default();
-        for id in ["anthropic-api-key", "linear", "github"] {
+        for id in ["anthropic-api-key", "linear-api-key", "github"] {
             set_from_stdin(&store, &[id], &proxy, "v").0.unwrap();
         }
         let rules: StoreRules = toml::from_str(
             r#"
             [anthropic-api-key]
             authorities = ["api.anthropic.com"]
-            header = "x-api-key"
+            header = "X-Api-Key"
 
-            [linear]
-            authorities = ["mcp.linear.app", "api.linear.app"]
+            [linear-api-key]
+            authorities = ["api.linear.app", "mcp.linear.app"]
             header = "Authorization"
-            prefix = "Bearer "
             "#,
         )
         .unwrap();
@@ -1700,8 +1707,8 @@ mod tests {
         assert_eq!(
             rows,
             [
-                "  service:               anthropic-api-key, and its rule is within the service's",
-                "  service:               linear, and its rule is not within the service's",
+                "  service:               anthropic-api-key, and its rule sends the secret only to the service's hosts, in the service's header",
+                "  service:               linear-api-key, and its rule differs from the service: it adds a host, or sends the secret in another form",
             ],
             "github's secret is a sign-in, so its item gets no row"
         );
@@ -1771,7 +1778,6 @@ linear
   injection:             none
   consent:               none
   proxy reads it freely: yes, {p}
-  service:               linear, with no rule
 
 sentry
   store:                 keychain
@@ -1779,7 +1785,6 @@ sentry
   injection:             none
   consent:               none
   proxy reads it freely: no
-  service:               sentry, with no rule
 ",
             p = proxy.display()
         );
@@ -2453,7 +2458,7 @@ attributes:
         let store = MemorySecretStore::default();
         let (result, _) = set_with_rule(
             &store,
-            &["claude", "--service", "anthropic"],
+            &["claude", "--service", "anthropic-auth-token"],
             &proxy,
             ValueSource::Stdin,
             &path,
@@ -2484,29 +2489,35 @@ attributes:
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let store = MemorySecretStore::default();
-        let expected = [
+        let sentry = ["sentry.io", "us.sentry.io", "de.sentry.io"];
+        let expected: [(&str, &[&str], &str, Option<&str>); 5] = [
             (
-                "anthropic",
-                "api.anthropic.com",
+                "anthropic-api-key",
+                &["api.anthropic.com"],
+                "x-api-key",
+                None,
+            ),
+            (
+                "anthropic-auth-token",
+                &["api.anthropic.com"],
                 "Authorization",
                 Some("Bearer "),
             ),
-            ("anthropic-api-key", "api.anthropic.com", "x-api-key", None),
-            ("linear", "mcp.linear.app", "Authorization", Some("Bearer ")),
             (
-                "sentry",
-                "mcp.sentry.dev",
+                "cloudflare-api-token",
+                &["api.cloudflare.com"],
                 "Authorization",
-                Some("Sentry-Bearer "),
+                Some("Bearer "),
             ),
+            ("linear-api-key", &["api.linear.app"], "Authorization", None),
             (
-                "cloudflare",
-                "mcp.cloudflare.com",
+                "sentry-auth-token",
+                &sentry,
                 "Authorization",
                 Some("Bearer "),
             ),
         ];
-        for (name, authority, header, prefix) in expected {
+        for (name, authorities, header, prefix) in expected {
             let id = format!("key-{name}");
             let (result, _) = set_with_rule(
                 &store,
@@ -2517,11 +2528,11 @@ attributes:
                 &mut no_confirm,
             );
             result.unwrap();
-            assert_eq!(
-                written_rules(&path).get(&id),
-                Some(&header_rule(authority, header, prefix)),
-                "{name}"
-            );
+            let rule = StoreRuleConfig {
+                authorities: authorities.iter().map(|a| (*a).to_owned()).collect(),
+                ..header_rule("unused", header, prefix)
+            };
+            assert_eq!(written_rules(&path).get(&id), Some(&rule), "{name}");
         }
         // `--service` takes no other rule flag.
         for flags in [
@@ -2530,7 +2541,14 @@ attributes:
             &["--basic-auth", "user"],
             &["--authority", "a.example.com"],
         ] {
-            let mut argv = vec!["min", "secret", "set", "claude", "--service", "anthropic"];
+            let mut argv = vec![
+                "min",
+                "secret",
+                "set",
+                "claude",
+                "--service",
+                "anthropic-auth-token",
+            ];
             argv.extend_from_slice(flags);
             assert!(crate::Cli::try_parse_from(argv).is_err(), "{flags:?}");
         }
@@ -2590,16 +2608,33 @@ attributes:
         assert!(store.value("claude").is_none());
         assert!(!path.exists());
 
-        let Err(err) =
-            crate::Cli::try_parse_from(["min", "secret", "set", "claude", "--preset", "anthropic"])
-        else {
+        let Err(err) = crate::Cli::try_parse_from([
+            "min",
+            "secret",
+            "set",
+            "claude",
+            "--preset",
+            "anthropic-auth-token",
+        ]) else {
             panic!("--preset is retired");
         };
         assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
         assert_eq!(err.exit_code(), 2);
         assert!(
             err.to_string().contains(
-                "--preset is replaced by --service. Run the command again with --service anthropic"
+                "--preset is replaced by --service. Run the command again with --service anthropic-auth-token"
+            ),
+            "{err}"
+        );
+        // A bare `--preset` names `--service` too, with a placeholder.
+        let Err(err) = crate::Cli::try_parse_from(["min", "secret", "set", "claude", "--preset"])
+        else {
+            panic!("a bare --preset is retired");
+        };
+        assert_eq!(err.exit_code(), 2);
+        assert!(
+            err.to_string().contains(
+                "--preset is replaced by --service. Run the command again with --service <name>"
             ),
             "{err}"
         );
@@ -2705,7 +2740,7 @@ attributes:
         let mut shown = Vec::new();
         let (result, out) = set_with_rule(
             &store,
-            &["claude", "--service", "anthropic"],
+            &["claude", "--service", "anthropic-auth-token"],
             &proxy,
             ValueSource::Terminal,
             &path,
@@ -2738,7 +2773,7 @@ attributes:
         let mut asked = 0;
         let (result, out) = set_with_rule(
             &store,
-            &["claude", "--service", "anthropic"],
+            &["claude", "--service", "anthropic-auth-token"],
             &proxy,
             ValueSource::Terminal,
             &path,
@@ -2765,7 +2800,7 @@ attributes:
         // The same rule again is not a change, so nothing is asked.
         let (result, _) = set_with_rule(
             &store,
-            &["claude", "--service", "anthropic"],
+            &["claude", "--service", "anthropic-auth-token"],
             &proxy,
             ValueSource::Terminal,
             &path,
@@ -2792,7 +2827,7 @@ attributes:
             let mut out = Vec::new();
             let err = run_set_with_rule(
                 &store,
-                &set_args(&["claude", "--service", "anthropic"]),
+                &set_args(&["claude", "--service", "anthropic-auth-token"]),
                 &proxy,
                 source,
                 &mut no_terminal,
@@ -3005,7 +3040,7 @@ attributes:
         std::fs::write(&path, EXISTING).unwrap();
         let (result, out) = set_with_rule(
             &UnansweredStore,
-            &["claude", "--service", "anthropic", "--yes"],
+            &["claude", "--service", "anthropic-auth-token", "--yes"],
             &proxy,
             ValueSource::Stdin,
             &path,
@@ -3050,7 +3085,7 @@ attributes:
         std::fs::write(&path, EXISTING).unwrap();
         let (result, out) = set_with_rule(
             &RefusingStore,
-            &["claude", "--service", "anthropic", "--yes"],
+            &["claude", "--service", "anthropic-auth-token", "--yes"],
             &proxy,
             ValueSource::Stdin,
             &path,
@@ -3070,7 +3105,7 @@ attributes:
         std::fs::remove_file(&path).unwrap();
         let (result, _) = set_with_rule(
             &RefusingStore,
-            &["claude", "--service", "anthropic"],
+            &["claude", "--service", "anthropic-auth-token"],
             &proxy,
             ValueSource::Stdin,
             &path,
@@ -3087,7 +3122,7 @@ attributes:
         store.set("claude", b"old", &proxy).unwrap();
         let (result, out) = set_with_rule(
             &store,
-            &["claude", "--service", "anthropic"],
+            &["claude", "--service", "anthropic-auth-token"],
             &proxy,
             ValueSource::Stdin,
             &path,

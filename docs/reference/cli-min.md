@@ -1150,6 +1150,64 @@ installation, `min auth login` gives the install URL again.
 `min login` is the same command as `min auth login`. It takes the same flags
 and prints the same prompts.
 
+### `secret set`, `secret list` and `secret rm`
+
+```
+min secret set <ID> [--authority <HOST[:PORT]>]... [--header <NAME> [--prefix <TEXT>] | --basic-auth <FIELD>] [--yes]
+min secret set <ID> --service <NAME> [--yes]
+min secret list
+min secret rm <ID> [--yes]
+```
+
+These commands keep secrets for the Box Egress Proxy in the host keychain,
+the one store `--store` takes. The proxy reads a stored value and sends it
+upstream for a box. The box itself never gets the value.
+
+`min secret set` reads the value from the terminal, or from standard input
+when that is not a terminal, and prints only the identifier. With
+`--authority` and an injection form, it also writes the secret's rule to
+`[secret-store-rules.<ID>]` in your `config.toml`. The rule names the hosts the
+proxy can send the value to, and the form it sends it in. Repeat `--authority` for more than one host.
+`--header` names the header that holds the value, and `--prefix` gives the
+text before it, such as `"Bearer "`. `--basic-auth user` or
+`--basic-auth password` sends it as that field of HTTP basic authentication.
+
+`--service <NAME>` writes the rule from an entry of the Service Library, which
+`min` holds. The rule is a copy, so a later change to the library
+does not change it. The entries are:
+
+| Service | Authorities | Injection |
+|---|---|---|
+| `anthropic-api-key` | `api.anthropic.com` | `x-api-key: <value>` |
+| `anthropic-auth-token` | `api.anthropic.com` | `Authorization: Bearer <value>` |
+| `cloudflare-api-token` | `api.cloudflare.com` | `Authorization: Bearer <value>` |
+| `linear-api-key` | `api.linear.app` | `Authorization: <value>` |
+| `sentry-auth-token` | `sentry.io`, `us.sentry.io`, `de.sentry.io` | `Authorization: Bearer <value>` |
+
+The library also has `github`, whose secret is your GitHub sign-in.
+`min secret set` refuses `--service github` and names `min auth login`. It
+refuses an unknown name and lists the services. Both refusals come before the
+command reads the value. `--service` replaces `--preset`, which is now a usage error that names
+`--service`.
+
+When a rule for `<ID>` exists with other fields, `min secret set` shows the
+current and the new fields and replaces the rule only when you answer yes.
+`--yes` replaces it without asking. Without a terminal, and without `--yes`,
+the command refuses and changes nothing.
+
+`min secret list` prints each stored secret and its store. It shows the
+secret's rule: the authorities, the injection form and the consent `action`.
+It also says whether the proxy reads the secret without a prompt. It never
+prints a value. A secret named for a stored-secret service gets a `service:`
+row. The row says whether the rule sends the value only to the service's
+hosts, in the service's form.
+
+`min secret rm` removes the secret. When your `config.toml` holds its rule,
+`rm` shows the rule and asks before it removes the secret and the rule. The
+default answer is no. `--yes` removes both without asking. Without a terminal,
+and without `--yes`, `rm` refuses and changes nothing. A rule in the
+organization's `/etc/minimal/config.toml` stays.
+
 ### `loadout list` (alias: `ls`)
 
 ```

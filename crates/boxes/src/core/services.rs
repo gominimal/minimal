@@ -55,19 +55,13 @@ pub const GITHUB_HOSTS: &[&str] = &[
     "codeload.github.com",
 ];
 
-/// The library, in name order. It starts from the five presets of the 0.8
-/// development line, which `--service` replaces, and the GitHub module
-/// (gominimal/arch#209, owner ruling 2026-12-01).
+/// The library, in name order. Each stored-secret entry is named for its
+/// provider and the form of its credential, and gives the API hosts that
+/// the clients of the credential's environment variable call. GitHub's
+/// entry is the GitHub module's. Karl's owner ruling of 2026-12-01 set
+/// this roster, after gominimal/arch#209 started it from the five presets
+/// of the 0.8 development line.
 pub const SERVICE_LIBRARY: &[Service] = &[
-    Service {
-        name: "anthropic",
-        hosts: &["api.anthropic.com"],
-        secret: ServiceSecret::Store {
-            authorities: &["api.anthropic.com"],
-            header: "Authorization",
-            prefix: Some("Bearer "),
-        },
-    },
     Service {
         name: "anthropic-api-key",
         hosts: &["api.anthropic.com"],
@@ -78,10 +72,19 @@ pub const SERVICE_LIBRARY: &[Service] = &[
         },
     },
     Service {
-        name: "cloudflare",
-        hosts: &["mcp.cloudflare.com"],
+        name: "anthropic-auth-token",
+        hosts: &["api.anthropic.com"],
         secret: ServiceSecret::Store {
-            authorities: &["mcp.cloudflare.com"],
+            authorities: &["api.anthropic.com"],
+            header: "Authorization",
+            prefix: Some("Bearer "),
+        },
+    },
+    Service {
+        name: "cloudflare-api-token",
+        hosts: &["api.cloudflare.com"],
+        secret: ServiceSecret::Store {
+            authorities: &["api.cloudflare.com"],
             header: "Authorization",
             prefix: Some("Bearer "),
         },
@@ -92,24 +95,31 @@ pub const SERVICE_LIBRARY: &[Service] = &[
         secret: ServiceSecret::Module { module: "github" },
     },
     Service {
-        name: "linear",
-        hosts: &["mcp.linear.app"],
+        name: "linear-api-key",
+        hosts: &["api.linear.app"],
+        // A Linear personal API key goes in `Authorization` as it is,
+        // with no scheme.
         secret: ServiceSecret::Store {
-            authorities: &["mcp.linear.app"],
+            authorities: &["api.linear.app"],
+            header: "Authorization",
+            prefix: None,
+        },
+    },
+    Service {
+        name: "sentry-auth-token",
+        // `sentry.io`, and the API domain of each data storage location.
+        hosts: SENTRY_HOSTS,
+        secret: ServiceSecret::Store {
+            authorities: SENTRY_HOSTS,
             header: "Authorization",
             prefix: Some("Bearer "),
         },
     },
-    Service {
-        name: "sentry",
-        hosts: &["mcp.sentry.dev"],
-        secret: ServiceSecret::Store {
-            authorities: &["mcp.sentry.dev"],
-            header: "Authorization",
-            prefix: Some("Sentry-Bearer "),
-        },
-    },
 ];
+
+/// Sentry's API hosts: `sentry.io`, and the region domains `us.sentry.io`
+/// and `de.sentry.io` that an organization's data storage location uses.
+const SENTRY_HOSTS: &[&str] = &["sentry.io", "us.sentry.io", "de.sentry.io"];
 
 /// The entry named `name`, if the library holds one.
 #[must_use]
