@@ -149,17 +149,8 @@ installs a staged version that no channel points at.
 writes. When the resolved version is before 0.8 and the state on disk is from
 0.8 or later, the installer shall refuse the install before it fetches the
 manifest (R2.3), and exit non-zero. The state is from 0.8 or later when the
-file `state-version` in the state directory names a version from 0.8 on.
-After each install of 0.8 or later, the installer writes that version into
-the file. The version is the one this run placed. For a commit hash, it is
-the version the installed `min` reports. The file is not in the install
-record, so `--uninstall` keeps it while the state directory holds anything
-else. An uninstall removes `install.toml` and `min`. On the VM provider,
-the box index is inside the VM's volume. So after an uninstall, this file is
-the only sign of 0.8 state. With nothing else in the state directory, the uninstall
-removes the file, and R8.1 prunes the directory. The state is also from 0.8
-or later when the `key` in an `install.toml` in the state directory names a
-version from 0.8 on. When the `key` is a commit hash, the installer asks the `min` on disk
+`key` in an `install.toml` in the state directory names a version from 0.8
+on. When the `key` is a commit hash, the installer asks the `min` on disk
 for its version. The state is then from 0.8 or later when that `min`
 reports a version from 0.8 on. It is also from 0.8 or
 later when `sessions/index.json` under the state directory has a
@@ -185,6 +176,20 @@ is not `X.Y` (a nightly named by its commit hash) is placed from the
 `min version` output of the `min` its manifest ships, after the manifest
 fetch and before any component is replaced. A version that cannot be placed
 is not refused.
+
+The state is also from 0.8 or later when the file `state-version` in the
+state directory names a version from 0.8 on. After each install of 0.8 or
+later, the installer writes that version into the file. The version is the
+one this run placed. For a commit hash, it is the version the installed
+`min` reports. The file is not in the install record, so `--uninstall` keeps
+it while the state directory holds anything else. An uninstall removes
+`install.toml` and `min`. On the VM provider, the box index is inside the
+VM's volume. So after an uninstall, this file is the only sign of 0.8 state.
+With nothing else in the state directory, the uninstall removes the file,
+and R8.1 prunes the directory. An install from before this rule has no
+file. When the file is missing, the uninstall reads the version from
+`install.toml`, or from the `min` on disk when the key is a commit hash. It
+writes the file before it removes them. A dry run does not write it.
 
 **Proof artifacts**:
 
@@ -228,6 +233,9 @@ is not refused.
   its uninstall. With no box state, the uninstall removes the marker and
   prunes the state directory. Then 0.7.3 installs, and it does not write a
   marker.
+  An uninstall of a 0.8.0 install without the marker writes it from
+  `install.toml`, and of a hash-named one from the `min` on disk. The
+  installer then refuses 0.7.3. A dry run does not write the marker.
 
 ### Unit 3 - Manifest format and field extraction
 

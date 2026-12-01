@@ -712,6 +712,45 @@ maybe_remove_finalize_install() {
 
 # --- Uninstall (walk the install record and undo it) -----------------------
 
+# --- Versions on the 0.8 line ---------------------------------------------
+
+# Defined before uninstall mode, which reads them too (state_version_of).
+# ver_mm <version> — "<major> <minor>" for a version that starts X.Y (a
+# leading `v` allowed, anything after the minor ignored); fails otherwise.
+ver_mm() {
+    _vm="${1#v}"
+    _vm_maj="${_vm%%.*}"
+    [ "$_vm_maj" != "$_vm" ] || return 1
+    _vm_min="${_vm#*.}"
+    _vm_min="${_vm_min%%[!0-9]*}"
+    case "$_vm_maj" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "$_vm_min" ] || return 1
+    printf '%s %s\n' "$_vm_maj" "$_vm_min"
+}
+# ver_before_0_8 / ver_from_0_8 <version> — which side of the 0.8 line a
+# version is on. A version neither can place is on neither side.
+ver_before_0_8() {
+    _vb="$(ver_mm "$1")" || return 1
+    [ "${_vb% *}" -eq 0 ] && [ "${_vb#* }" -lt 8 ]
+}
+ver_from_0_8() {
+    _vf="$(ver_mm "$1")" || return 1
+    [ "${_vf% *}" -gt 0 ] || [ "${_vf#* }" -ge 8 ]
+}
+
+# client_version — the X.Y.Z that a `min version` on stdin reports, or empty.
+client_version() {
+    sed -n 's/^Client: minimal v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' \
+        | head -n 1
+}
+
+# installed_key <dir> — the `key` the installer wrote into <dir>/install.toml:
+# the version it installed.
+installed_key() {
+    [ -f "$1/install.toml" ] || return 0
+    sed -n 's/^key = "\(.*\)"$/\1/p' "$1/install.toml" | head -n 1
+}
+
 # Offline teardown driven solely by the local install record. The record
 # is a tab-delimited table of `component<TAB>dest<TAB>manifest-hash<TAB>installed-hash`
 # rows, where `dest` is absolute and `installed-hash` is the SHA-256 of the bytes
@@ -745,6 +784,25 @@ do_uninstall() {
         say "  would stop the running daemon (it is stopped on the real run)"
     else
         stop_running_daemon || die "aborted: the daemon is still running; nothing was removed"
+    fi
+
+    # A 0.8 install from before the state version marker (R2.6) has none.
+    # install.toml and `min` are still on disk here, so the state's version
+    # is read from them, as state_from_0_8 does, and the marker is written
+    # before the walk removes them. A key that is a commit hash asks `min`.
+    _um_dir="$(runtime_dir state)"
+    if [ "$dry_run" -eq 0 ] && [ -d "$_um_dir" ] && [ ! -f "$_um_dir/$state_marker" ]; then
+        _um_ver="$(installed_key "$_um_dir")"
+        if ! ver_mm "$_um_ver" >/dev/null; then
+            _um_ver=
+            if [ -x "$bindir/min" ]; then
+                _um_ver="$("$bindir/min" version </dev/null 2>/dev/null | client_version)" || _um_ver=
+            fi
+        fi
+        if [ -n "$_um_ver" ] && ver_from_0_8 "$_um_ver"; then
+            ( printf '%s\n' "$_um_ver" >"$_um_dir/$state_marker.tmp" \
+                && mv -f "$_um_dir/$state_marker.tmp" "$_um_dir/$state_marker" ) 2>/dev/null || true
+        fi
     fi
 
     # Before the walk (which deletes `min` and the shipped loader), offer to
@@ -1257,42 +1315,6 @@ if [ -L "$box_state" ]; then
     _bsd="$(cd -P "$box_state" 2>/dev/null && pwd -P)" || _bsd=
     [ -z "$_bsd" ] || box_state_dir="$_bsd"
 fi
-
-# ver_mm <version> — "<major> <minor>" for a version that starts X.Y (a
-# leading `v` allowed, anything after the minor ignored); fails otherwise.
-ver_mm() {
-    _vm="${1#v}"
-    _vm_maj="${_vm%%.*}"
-    [ "$_vm_maj" != "$_vm" ] || return 1
-    _vm_min="${_vm#*.}"
-    _vm_min="${_vm_min%%[!0-9]*}"
-    case "$_vm_maj" in ''|*[!0-9]*) return 1 ;; esac
-    [ -n "$_vm_min" ] || return 1
-    printf '%s %s\n' "$_vm_maj" "$_vm_min"
-}
-# ver_before_0_8 / ver_from_0_8 <version> — which side of the 0.8 line a
-# version is on. A version neither can place is on neither side.
-ver_before_0_8() {
-    _vb="$(ver_mm "$1")" || return 1
-    [ "${_vb% *}" -eq 0 ] && [ "${_vb#* }" -lt 8 ]
-}
-ver_from_0_8() {
-    _vf="$(ver_mm "$1")" || return 1
-    [ "${_vf% *}" -gt 0 ] || [ "${_vf#* }" -ge 8 ]
-}
-
-# client_version — the X.Y.Z that a `min version` on stdin reports, or empty.
-client_version() {
-    sed -n 's/^Client: minimal v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' \
-        | head -n 1
-}
-
-# installed_key <dir> — the `key` the installer wrote into <dir>/install.toml:
-# the version it installed.
-installed_key() {
-    [ -f "$1/install.toml" ] || return 0
-    sed -n 's/^key = "\(.*\)"$/\1/p' "$1/install.toml" | head -n 1
-}
 
 # Whether the state on disk is 0.8 state: the marker $state_marker in the
 # box state directory names a version from 0.8 on, an install.toml there

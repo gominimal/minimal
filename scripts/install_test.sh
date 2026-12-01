@@ -5023,6 +5023,47 @@ case_refuses_0_7_after_uninstall() {
     check 1 "$rc" "ru2: 0.7.3 after an uninstall of a hash-named 0.8 is refused (R2.6)"
     check 0 "$(downloads)" "ru2: the refusal downloads nothing (R2.6)"
 
+    # A 0.8 install from before the marker has none. The uninstall reads the
+    # version from install.toml, or from the `min` on disk for a hash key,
+    # and writes the marker before it removes them.
+    HUD="$root/ru4"; mkdir -p "$HUD"
+    run ru4_seed "$HUD" --version 0.8.0
+    check 0 "$rc" "ru4: a 0.8.0 install exits 0"
+    rm -f "$HUD/xdg-state/minimal/state-version"
+    mkdir -p "$HUD/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUD/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru4_uninstall "$HUD" --uninstall
+    check 0 "$rc" "ru4: the uninstall of a marker-less 0.8.0 exits 0"
+    check 0.8.0 "$(cat "$HUD/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru4: the uninstall writes the marker from install.toml (R2.6)"
+    reset_dl
+    run ru4 "$HUD" --version 0.7.3
+    check 1 "$rc" "ru4: 0.7.3 after that uninstall is refused (R2.6)"
+    check 0 "$(downloads)" "ru4: the refusal downloads nothing (R2.6)"
+
+    HUE="$root/ru5"; mkdir -p "$HUE"
+    printf '0.8.0-dev.748.gf0ccb306\n' >"$HUE/minver.client"
+    run ru5_seed "$HUE" --version 9b763dd5
+    check 0 "$rc" "ru5: a hash-named 0.8 install exits 0"
+    rm -f "$HUE/xdg-state/minimal/state-version"
+    mkdir -p "$HUE/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUE/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru5_uninstall "$HUE" --uninstall
+    check 0 "$rc" "ru5: the uninstall of a marker-less hash-named 0.8 exits 0"
+    check 0.8.0 "$(cat "$HUE/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru5: the uninstall writes the marker from the min on disk (R2.6)"
+    reset_dl
+    run ru5 "$HUE" --version 0.7.3
+    check 1 "$rc" "ru5: 0.7.3 after that uninstall is refused (R2.6)"
+
+    # A dry run writes nothing.
+    HUF="$root/ru6"; mkdir -p "$HUF"
+    run ru6_seed "$HUF" --version 0.8.0
+    rm -f "$HUF/xdg-state/minimal/state-version"
+    run ru6_dry "$HUF" --uninstall --dry-run
+    check 0 "$rc" "ru6: the dry run exits 0"
+    want_err "ru6: a dry run writes no marker (R2.6)" test -e "$HUF/xdg-state/minimal/state-version"
+
     # With no box state beside it the marker guards nothing: the uninstall
     # removes it, the emptied state directory is pruned, and 0.7.3 installs.
     HUC="$root/ru3"; mkdir -p "$HUC"
