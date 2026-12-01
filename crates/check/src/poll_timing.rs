@@ -522,7 +522,10 @@ mod tests {
             let start = Instant::now();
             let cpu_start = thread_cpu().expect("the thread CPU clock reads");
             let res = fut.as_mut().poll(cx);
-            seen.cpu += thread_cpu().expect("the thread CPU clock reads") - cpu_start;
+            seen.cpu += thread_cpu()
+                .expect("the thread CPU clock reads")
+                .checked_sub(cpu_start)
+                .expect("the thread CPU clock runs forward");
             seen.poll += start.elapsed();
             if res.is_pending() {
                 for go in release.drain(..) {
