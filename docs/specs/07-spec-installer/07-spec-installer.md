@@ -770,6 +770,16 @@ is the belt-and-braces for dumps that go stale later).
 - `--dry-run` composes: it announces the would-be rc strip and removals and
   touches nothing.
 
+**R9.5**, The pre-rewrite installer linked `minimal` and `minctl` in the bin
+dir into `~/.minimal/shim/`. This installer places neither name, so after an
+upgrade those links dangle, and typing either name fails with "No such file or
+directory". An install, an upgrade and an uninstall each remove a `minimal` or
+`minctl` symlink in the bin dir **only while it points into
+`~/.minimal/shim/`**. Each removal shows in the component table. A link
+that points anywhere else, and a file that is not a symlink, belong to the user
+and stay. `~/.minimal/shim/` itself is left alone. Uninstall `--dry-run`
+announces the removal and touches nothing.
+
 **Proof artifacts**:
 
 - **Test**: after an install with `SHELL=/bin/bash`, the three init files exist
@@ -788,6 +798,10 @@ is the belt-and-braces for dumps that go stale later).
   old block is preserved; a rerun then rewrites nothing. A pre-existing
   `.zcompdump` is dropped by that upgrade (announced), and the rerun, with no
   dump present, announces no drop.
+- **Test**: with `minimal` linked into `~/.minimal/shim/bin` (dangling) and
+  `minctl` linked elsewhere in the bin dir, an install removes `minimal`,
+  announces it, and keeps `minctl`. After the link is put back, uninstall
+  `--dry-run` announces it and keeps it, and uninstall removes it (R9.5).
 - **Test**: the generated `zsh.sh` carries the compinit self-heal (checks
   `_comps[min]` against the `_min` file).
 - **Test**: an rc file with a start marker but no end marker is left untouched

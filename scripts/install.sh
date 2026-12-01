@@ -718,6 +718,34 @@ maybe_remove_finalize_install() {
 # only if it is still byte-for-byte what we recorded writing, so a
 # user's edited or replaced file is kept unless --force. Runs entirely on local
 # state: no network, manifest, or bucket.
+# The pre-rewrite installer linked `minimal` and `minctl` in the bin dir into
+# ~/.minimal/shim/. This installer places neither name, so after an upgrade
+# those links dangle and typing either name fails with "No such file or
+# directory" (R9.5). Remove a link only while it still points into
+# ~/.minimal/shim/: any other link or file at those names is the user's. The
+# shim tree itself is not touched. Sets shim_links_removed for the uninstall
+# summary.
+remove_shim_links() {
+    shim_links_removed=0
+    for _sl in minimal minctl; do
+        _sl_path="$bindir/$_sl"
+        [ -L "$_sl_path" ] || continue
+        case "$(readlink "$_sl_path")" in
+            "$HOME/.minimal/shim/"*) ;;
+            *) continue ;;
+        esac
+        if [ "$dry_run" -eq 1 ]; then
+            row "old $_sl link" "would remove" "$(tilde "$_sl_path")"
+            shim_links_removed=$((shim_links_removed + 1))
+        elif rm -f "$_sl_path" 2>/dev/null; then
+            row "old $_sl link" removed "$(tilde "$_sl_path")"
+            shim_links_removed=$((shim_links_removed + 1))
+        else
+            say "  warning: could not remove $(tilde "$_sl_path"), a link into ~/.minimal/shim"
+        fi
+    done
+}
+
 do_uninstall() {
     state_dir="$(resolve_prefix state)"
     record="$state_dir/installed"
@@ -835,6 +863,10 @@ do_uninstall() {
         # does mean a block survives, which the record teardown below must see.
         strip_rc_block "$_rc" || kept_rc=1
     done
+
+    # The shim installer's leftover links (R9.5), counted as removed.
+    remove_shim_links
+    removed=$((removed + shim_links_removed))
 
     # The `min` registration also lives on inside zsh's compinit dump
     # (see zcompdump above); left behind, the first `min <tab>` in every new
@@ -2172,6 +2204,9 @@ case "$shell_name" in
         add_rc_block "$HOME/.profile" "$posix_line"
         ;;
 esac
+
+# The shim installer's leftover `minimal` and `minctl` links (R9.5).
+remove_shim_links
 
 # The run's own receipt, closing the component table: what changed, what did
 # not, and how long it took. The record path stays on it — dim, but present:

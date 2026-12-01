@@ -4962,6 +4962,37 @@ case_refuses_0_7_over_0_8_state() {
     check 0 "$rc" "rd13: 0.7.3 over a hash-named 0.7 install installs (R2.6)"
 }
 
+case_shim_links_removed() {
+    # R9.5 — the pre-rewrite installer linked `minimal` and `minctl` in the
+    # bin dir into ~/.minimal/shim/. Install and uninstall remove such a link
+    # only while it points there; a link to anywhere else is the user's.
+    HSL="$root/hsl"; mkdir -p "$HSL/bin"
+    ln -s "$HSL/.minimal/shim/bin/minimal" "$HSL/bin/minimal"
+    ln -s /usr/bin/true "$HSL/bin/minctl"
+    run sl_install "$HSL"
+    check 0 "$rc" "sl: install with shim links exits 0"
+    want_err "sl: dangling shim link to minimal removed on install (R9.5)" test -L "$HSL/bin/minimal"
+    want_ok "sl: removal announced (R9.5)" grep -qE "old minimal link +removed" "$OUT"
+    want_ok "sl: minctl linked elsewhere is kept (R9.5)" test -L "$HSL/bin/minctl"
+    check /usr/bin/true "$(readlink "$HSL/bin/minctl")" "sl: kept link keeps its target (R9.5)"
+    want_err "sl: nothing announced for the kept link (R9.5)" grep -q "old minctl link" "$OUT"
+    run sl_rerun "$HSL"
+    check 0 "$rc" "sl: rerun exits 0"
+    want_err "sl: rerun announces no removal (R9.5)" grep -q "old minimal link" "$OUT"
+
+    # Uninstall: --dry-run announces and keeps the link, the real run removes it.
+    ln -s "$HSL/.minimal/shim/bin/minimal" "$HSL/bin/minimal"
+    run sl_uninstall_dry "$HSL" --uninstall --dry-run
+    check 0 "$rc" "sl: uninstall --dry-run exits 0"
+    want_ok "sl: dry run announces the shim link (R9.5)" grep -qE "old minimal link +would remove" "$OUT"
+    want_ok "sl: dry run keeps the shim link (R9.5)" test -L "$HSL/bin/minimal"
+    run sl_uninstall "$HSL" --uninstall
+    check 0 "$rc" "sl: uninstall exits 0"
+    want_err "sl: uninstall removes the shim link (R9.5)" test -L "$HSL/bin/minimal"
+    want_ok "sl: uninstall announces the removal (R9.5)" grep -qE "old minimal link +removed" "$OUT"
+    want_ok "sl: uninstall keeps minctl linked elsewhere (R9.5)" test -L "$HSL/bin/minctl"
+}
+
 # --- Case dispatch -----------------------------------------------------------
 # Every scenario group above is one named case. No argument runs them all, in
 # the order the linear script used to have; one argument runs exactly that
@@ -4999,6 +5030,7 @@ case_for() {
         state_archive_on_upgrade_from_0_7)  case_state_archive_on_upgrade_from_0_7 ;;
         state_archive_refuses_short_space)  case_state_archive_refuses_short_space ;;
         refuses_0_7_over_0_8_state)         case_refuses_0_7_over_0_8_state ;;
+        shim_links_removed)                 case_shim_links_removed ;;
         *)
             echo "install_test: unknown case '$1' (known cases listed in the dispatch)" >&2
             exit 2
@@ -5019,7 +5051,8 @@ case "${1:-}" in
             host_classifier_tree_installed answerer_source_installed \
             linux_amd64_manifest_ships_vm_stack linux_arm64_manifest_ships_vm_stack \
             bep_installs_beside_minvmd state_archive_on_upgrade_from_0_7 \
-            state_archive_refuses_short_space refuses_0_7_over_0_8_state; do
+            state_archive_refuses_short_space refuses_0_7_over_0_8_state \
+            shim_links_removed; do
             case_for "$_c"
         done
         ;;
