@@ -427,11 +427,27 @@ def where_fn():
 def judge(rundir, cutdir, crate, run_id, rejudge=None, rlimit=None, seed=None):
     where = where_fn()
     cs = {c['id']: c for c in load_file()}
-    copies = [l.rstrip('\n').split('\t') for l in open(cutdir + '/copies.tsv') if not l.startswith('#')]
-    # each copy's evidence digest, as the cut wrote it: what the run ran (a cut that names none: the file's now)
-    cut_digests = all(len(row) == 3 for row in copies)
-    copies = [(row[0], row[1], row[2] if cut_digests else evidence(cs[row[0]]) if row[0] in cs else '') for row in copies]
-    head = open(cutdir + '/copies.tsv').readline()
+    cut_text = open(cutdir + '/copies.tsv').read()
+    copies = [l.split('\t') for l in cut_text.split('\n') if l and not l.startswith('#')]
+    # each copy's evidence digest, as the cut wrote it: what the run ran. A cut that names none (one made before
+    # --cut wrote them, or by hand) is not judged: today's controls.toml is not what that run ran.
+    bare = [row[0] for row in copies if len(row) != 3 or not row[2]]
+    if bare:
+        sys.exit('--judge: %s/copies.tsv names no evidence digest for %s: cut again (--cut writes them)'
+                 % (cutdir, ', '.join(bare[:5]) + (' ...' if len(bare) > 5 else '')))
+    copies = [tuple(row) for row in copies]
+    # the run must be of this cut. Verus's output names no source, so the run says it: the runner copies the cut's
+    # copies.tsv (the tree, and each copy's evidence digest) into the run directory before it runs, and a run
+    # directory that holds none, or another's, is refused. Without this, a run of an earlier cut with the same
+    # control ids would be judged under this cut's tree and digests, its places named in this cut's source.
+    try:
+        ran = open(rundir + '/copies.tsv').read()
+    except OSError:
+        sys.exit('--judge: %s holds no copies.tsv: the run does not say which cut it ran (the runner copies the '
+                 'cut\'s copies.tsv into the run directory before it runs)' % rundir)
+    if ran != cut_text:
+        sys.exit('--judge: %s/copies.tsv is not %s/copies.tsv: the run is of another cut' % (rundir, cutdir))
+    head = cut_text.split('\n', 1)[0]
     cut_tree = head.rsplit(' tree ', 1)[1].strip() if ' tree ' in head else '?'
     # a run names only what it was on: the crate's tree (copies.tsv's header, the cut: observed), the verifier's
     # version (every copy's own JSON: observed) and the flags the run was given (stated: Verus writes neither)
@@ -532,8 +548,7 @@ def judge(rundir, cutdir, crate, run_id, rejudge=None, rlimit=None, seed=None):
     with open(outp, 'w') as w:
         w.write(header % run_id + '\n')
         w.write('\n'.join(run_info) + '\n')
-        w.write('# evidence: the sha256 of each control\'s evidence text (controls.py), %s\n' % (
-            'as the cut wrote it' if cut_digests else 'from controls.toml when judged: the cut names none'))
+        w.write('# evidence: the sha256 of each control\'s evidence text (controls.py), as the cut wrote it\n')
         w.write(COST + '\n')
         w.write('\t'.join(COLUMNS) + '\n')
         for cid, k, v, a, b, p, co, n in lines:

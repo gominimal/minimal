@@ -483,8 +483,13 @@ def copy_gate(gate):
 
 
 def edit(root, relative, old, new):
-    """Applies one edit under `root`. Returns None, or why the entry is stale."""
+    """Applies one edit under `root`. Returns None, or why the entry is stale. A file is written only inside
+    `root` and never through a link: the copy keeps the crate's links as links, and a write through one would
+    land on a file outside the copy, which no end of the test puts back."""
     path = os.path.join(root, relative)
+    if old not in ("symlink", "symlink-gone") and (
+            os.path.islink(path) or not os.path.realpath(path).startswith(os.path.realpath(root) + os.sep)):
+        return f"{relative}: a link, or a path that leaves the copy: not written"
     if old is None:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8", newline="") as file:
@@ -683,18 +688,25 @@ SCRIPT_PLANTS = [
 ]
 
 
-def judge_fixture(scratch, crate, gate, message, run_id="selftest", run_info=None, cut_digest=None):
+def judge_fixture(scratch, crate, gate, message, run_id="selftest", run_info=None, cut_digest=None, run_cut="same"):
     """A run of one control (JUDGED) as the lab leaves it, with `message` as the verifier's output, on the tree and
     verifier the recorded run names (so that a re-judge of it is not refused): the arguments of `controls.py
-    --judge` that read it into results/<run_id>.tsv."""
+    --judge` that read it into results/<run_id>.tsv. The cut names `cut_digest` for the copy (a digest of this
+    fixture's own when None, none at all when ""), and the run directory holds the cut's copies.tsv as the
+    runner copies it (`run_cut` "same"), none (None), or this text in its place."""
     cut, run, copy = os.path.join(scratch, "cut"), os.path.join(scratch, "run"), "copy"
     shutil.copytree(os.path.join(crate, "src"), os.path.join(cut, copy, "src"))
     with open(os.path.join(gate, RUN_FILE), encoding="utf-8") as file:
         named = re.match(r"# run [^;]+; tree ([0-9a-f]+); verifier Verus (\S+);", file.readline())
     tree, version = named.groups() if named else ("0000000000000000", "0.0")
+    cut_digest = "c" * 64 if cut_digest is None else cut_digest
+    copies = f"# crate {crate}/src tree {tree}\n{JUDGED}\t{copy}" + (f"\t{cut_digest}" if cut_digest else "") + "\n"
     with open(os.path.join(cut, "copies.tsv"), "w", encoding="utf-8") as file:
-        file.write(f"# crate {crate}/src tree {tree}\n{JUDGED}\t{copy}" + (f"\t{cut_digest}" if cut_digest else "") + "\n")
+        file.write(copies)
     os.makedirs(os.path.join(run, copy))
+    if run_cut is not None:
+        with open(os.path.join(run, "copies.tsv"), "w", encoding="utf-8") as file:
+            file.write(copies if run_cut == "same" else run_cut)
     if run_info is not None:
         with open(os.path.join(run, "RUN-INFO.txt"), "w", encoding="utf-8") as file:
             file.write(run_info)
@@ -801,6 +813,16 @@ JUDGE = [
      "\tSEEDED fail_in, never run before", None, [("gate/controls.toml", ("control", JUDGED, f'confirmed = "{JUDGED_CONFIRMED}"\n'), "")]),
 ]
 
+# A run that --judge must refuse, writing no run file: (what, the words of the refusal, how the fixture differs).
+# A cut that names no digest for a copy is not evidence of what ran, and a run directory that does not hold the
+# cut's own copies.tsv is not known to be a run of that cut.
+UNBOUND = [
+    ("a cut that names no evidence digest is not judged", "names no evidence digest for " + JUDGED, {"cut_digest": ""}),
+    ("a run directory with no copies.tsv is not judged", "holds no copies.tsv", {"run_cut": None}),
+    ("a run directory that holds another cut's copies.tsv is not judged", "the run is of another cut",
+     {"run_cut": "# crate another/src tree 0123456789abcdef\n" + JUDGED + "\tcopy\t" + "e" * 64 + "\n"}),
+]
+
 # What --confirm RUN must leave in a copy of controls.toml: (what, edits before, {id: confirmed after}, or None for
 # "the file byte for byte as it was").
 CONFIRM = [
@@ -848,8 +870,9 @@ def confirm_attempt(what, edits, after, verbose):
     return int(not right)
 
 
-def judge_attempt(what, message, run_info, cut_digest, holds, lacks, edits, verbose):
-    """Runs the copy of `controls.py --judge` on a run of JUDGED whose output is `message`, and reads what it wrote."""
+def judge_attempt(what, message, run_info, cut_digest, holds, lacks, edits, verbose, refused=False, **fixture):
+    """Runs the copy of `controls.py --judge` on a run of JUDGED whose output is `message`, and reads what it wrote.
+    With `refused`, it must write no run file and say `holds` as it stops."""
     with tempfile.TemporaryDirectory(dir=HERE, prefix=".selftest-") as scratch:
         crate, gate = os.path.join(scratch, "netcore"), os.path.join(scratch, "gate")
         shutil.copytree(CRATE, crate, symlinks=True)
@@ -859,14 +882,16 @@ def judge_attempt(what, message, run_info, cut_digest, holds, lacks, edits, verb
             if stale:
                 print(f"STALE      {what}: {stale}")
                 return 1
-        arguments = judge_fixture(scratch, crate, gate, message, run_info=run_info, cut_digest=cut_digest)
+        arguments = judge_fixture(scratch, crate, gate, message, run_info=run_info,
+                                  **dict({"cut_digest": cut_digest}, **fixture))
         done = subprocess.run([sys.executable, "-I", "-B", os.path.join(gate, "controls.py"), "--judge"] + arguments,
                               capture_output=True, text=True, check=False)
         written = os.path.join(gate, "results", "selftest.tsv")
-        # what it wrote, and what it said: a place it took for no cost is said
-        text = (open(written, encoding="utf-8").read() if os.path.isfile(written) else "") + done.stdout
+        wrote = os.path.isfile(written)
+        # what it wrote, and what it said: a place it took for no cost is said, and so is a refusal
+        text = (open(written, encoding="utf-8").read() if wrote else "") + done.stdout + (done.stderr if refused else "")
     right = all(one in text for one in (holds if isinstance(holds, tuple) else (holds,))) and (
-        lacks is None or lacks not in text)
+        lacks is None or lacks not in text) and (not refused or done.returncode != 0 and not wrote)
     print(f"{'ok        ' if right else 'WRONG     '} {what}: {'as named' if right else 'not as named'}")
     if verbose or not right:
         for line in (text or done.stdout + done.stderr).splitlines()[:8]:
@@ -967,6 +992,11 @@ def main():
     for entry in JUDGE:
         result = judge_attempt(*entry, verbose)
         wrong, judged = wrong + result, judged + 1 - result
+    for what, words, fixture in UNBOUND:
+        others = {key: value for key, value in fixture.items() if key != "cut_digest"}
+        result = judge_attempt(what, REJECTED, None, fixture.get("cut_digest"), words, None, [], verbose,
+                               refused=True, **others)
+        wrong, judged = wrong + result, judged + 1 - result
     print("what --confirm leaves in the file:")
     confirmed = 0
     for entry in CONFIRM:
@@ -999,7 +1029,8 @@ def main():
     print(f"attacks caught for the reason named: {caught} of {len(attacks) + len(PLANTS)}; "
           f"honest edits passed: {passed} of {len(honest)}; scripts isolated: {isolated} of {len(SCRIPT_PLANTS)}; "
           f"controls: {controls_caught} of {controls_attacks} caught, "
-          f"{controls_passed} of {len(CONTROLS) - controls_attacks} honest passed; --judge: {judged} of {len(JUDGE)}; "
+          f"{controls_passed} of {len(CONTROLS) - controls_attacks} honest passed; "
+          f"--judge: {judged} of {len(JUDGE) + len(UNBOUND)}; "
           f"--confirm: {confirmed} of {len(CONFIRM)}; "
           f"known gaps let through as listed: {gaps} of {len(GAPS)}; "
           f"second lock: {view_caught} of {view_attacks} caught, {view_passed} of {len(entries) - view_attacks} honest passed")
