@@ -572,6 +572,17 @@ miri:
 kani: (_need "cargo-kani" "cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup")
     ./scripts/kani.sh
 
+# The network kernel's default Kani set (about 12 minutes at four jobs). One
+# of its three heavy harnesses: `./scripts/kani.sh netcore-heavy <harness>`.
+kani-netcore: (_need "cargo-kani" "cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup")
+    ./scripts/kani.sh netcore
+
+# Verus proofs of the crates scripts/verus.sh lists, with their statement
+# locks, controls and the locks' self-test. Needs the pinned Verus on PATH:
+# .github/workflows/ci-verus.yml shows the install (one release archive).
+verus: (_need "verus" "see the install step in .github/workflows/ci-verus.yml")
+    ./scripts/verus.sh
+
 # Each `fuzz/` dir is its OWN workspace (so the nightly/sanitizer build can't
 # perturb the main one), which means no workspace-wide build ever compiles
 # them — they bitrot silently as the crates they target evolve. Plain `cargo
