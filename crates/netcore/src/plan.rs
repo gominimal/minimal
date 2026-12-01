@@ -355,6 +355,8 @@ mod proofs {
         let last = first + size - 1;
         assert!(last <= u64::from(u32::MAX));
         assert!(u64::from(p.network()) == first);
+        // The block starts at a multiple of its size.
+        assert!(first % size == 0);
         assert!(u64::from(p.broadcast()) == last);
 
         let reserved = [

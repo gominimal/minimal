@@ -3548,6 +3548,27 @@ mod proofs {
         }
     }
 
+    /// A response code other than "no error" is unread as failed: the
+    /// written answer with each of the fifteen such codes.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn kani_a_failed_answer_is_unread() {
+        let x: u8 = kani::any();
+        let class: [u8; 2] = kani::any();
+        let data: [u8; 4] = kani::any();
+        let mut d = written(x, 1, class, data);
+        let mut code: u8 = 1;
+        while code < 16 {
+            d[3] = 0x80 | code;
+            assert!(matches!(
+                answer_addresses(&d),
+                Answer::Unread(Unread::Failed)
+            ));
+            code += 1;
+        }
+        kani::cover!(true);
+    }
+
     /// The record count decides how far the reader goes: with a count of
     /// zero the record's bytes are not read, whatever they are.
     #[kani::proof]

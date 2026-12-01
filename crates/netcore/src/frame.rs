@@ -818,6 +818,22 @@ mod proofs {
         Some(u16::from(f[at + 2]) * 256 + u16::from(f[at + 3]))
     }
 
+    /// The sender of an Ethernet/IPv4 ARP packet, hardware and protocol
+    /// address, if the frame is one.
+    fn reference_arp(f: &[u8]) -> Option<([u8; 6], u32)> {
+        if f.len() < 42 || f[12] != 0x08 || f[13] != 0x06 {
+            return None;
+        }
+        if f[14] != 0 || f[15] != 1 || f[16] != 0x08 || f[17] != 0x00 || f[18] != 6 || f[19] != 4 {
+            return None;
+        }
+        let sender = u32::from(f[28]) * 16_777_216
+            + u32::from(f[29]) * 65_536
+            + u32::from(f[30]) * 256
+            + u32::from(f[31]);
+        Some(([f[22], f[23], f[24], f[25], f[26], f[27]], sender))
+    }
+
     #[kani::proof]
     fn kani_parse_frame_matches_the_reference() {
         let bytes: [u8; BOUND] = kani::any();
@@ -842,6 +858,22 @@ mod proofs {
                 assert!(false);
             }
             (Facts::Arp { .. } | Facts::Other(_), None) => {}
+        }
+        // An ARP packet's facts exactly when the frame is one, with its
+        // sender.
+        match (&facts, reference_arp(frame)) {
+            (
+                Facts::Arp {
+                    sender_mac, sender, ..
+                },
+                Some((mac, addr)),
+            ) => {
+                assert!(*sender_mac == mac && *sender == addr);
+            }
+            (Facts::Arp { .. }, None) | (Facts::V4(_) | Facts::Other(_), Some(_)) => {
+                assert!(false);
+            }
+            (Facts::V4(_) | Facts::Other(_), None) => {}
         }
     }
 }
