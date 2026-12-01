@@ -1923,7 +1923,8 @@ mod tests {
                 let mut stream = run_checks(Some(dir.path().join("layer/packages")), None, ctx)
                     .expect("run_checks enumerates the layer");
                 let (_, result) = stream.next().await.expect("one package result");
-                result
+                // As text: the error is not `Send`, so can't leave the task.
+                result.map_err(|e| e.to_string())
             },
             tracing_subscriber::layer::SubscriberExt::with(
                 tracing_subscriber::registry(),
