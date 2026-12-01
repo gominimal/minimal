@@ -593,12 +593,32 @@ fn stack_check_futures(stacks_dir: PathBuf, ctx: CheckCtx) -> Result<Vec<CheckFu
         .collect())
 }
 
-/// Runs every checker over one package.
+/// Runs every checker over one package, under a `check_package` span.
 ///
-/// Its span carries, besides `pkg`, fields saying which checker took the
+/// That span carries, besides `pkg`, fields saying which checker took the
 /// time and whether it was computing or blocked; [`poll_timing`] says what
-/// each number means.
+/// each number means. They are recorded here, after
+/// [`check_package_measured`] has returned and so after the `err` event its
+/// `#[instrument]` emits for a failing package. A fmt layer (`mip`'s) prints
+/// a span's fields as they stand when an event is written, so that error
+/// line still reads `check_package{pkg=..}: error=..`; an exporter that reads
+/// the span when it closes (tracing-opentelemetry) gets every field.
+async fn check_package(
+    pkg: String,
+    package_dir: PathBuf,
+    layer_dir: PathBuf,
+    ctx: CheckCtx,
+) -> Result<Vec<CheckResult>, Error> {
+    let mut timings = poll_timing::PackageTimings::default();
+    let result = check_package_measured(pkg, package_dir, layer_dir, ctx, &mut timings).await;
+    timings.record();
+    result
+}
+
+/// The checks behind [`check_package`], leaving in `timings` its span and
+/// what was measured for [`check_package`] to record.
 #[tracing::instrument(
+    name = "check_package",
     skip_all,
     fields(
         pkg = %pkg,
@@ -617,12 +637,18 @@ fn stack_check_futures(stacks_dir: PathBuf, ctx: CheckCtx) -> Result<Vec<CheckFu
     ),
     err
 )]
-async fn check_package(
+async fn check_package_measured(
     pkg: String,
     package_dir: PathBuf,
     layer_dir: PathBuf,
     ctx: CheckCtx,
+    timings: &mut poll_timing::PackageTimings,
 ) -> Result<Vec<CheckResult>, Error> {
+    let span = tracing::Span::current();
+    // Nothing is measured when no subscriber wants the span.
+    let measure = !span.is_disabled();
+    timings.span = Some(span);
+
     let check_op = OpTracker::new_with_root(&ctx.ot).with_op(Operation::Check {
         kind: ot::CheckKind::CheckPackages,
         name: pkg.clone(),
@@ -636,7 +662,6 @@ async fn check_package(
         // to String at the boundary so the results are Send. Each checker is
         // wrapped in `poll_timed`, which forwards its polls and output
         // unchanged and, when this span is recorded, measures them.
-        let measure = !tracing::Span::current().is_disabled();
         macro_rules! run_checker {
             ($checker:expr) => {
                 async {
@@ -689,11 +714,9 @@ async fn check_package(
             run_checker!(sources::SourceUrlsValid),
         );
         let results = [r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12];
-        // Recorded before any early return below, so a package whose check
-        // fails still says where its time went.
-        let timings: Vec<(&str, poll_timing::PollTiming)> =
-            results.iter().map(|(name, _, t)| (*name, *t)).collect();
-        poll_timing::record_graph_checkers(&tracing::Span::current(), &timings);
+        // Kept before any early return below, so a package whose check fails
+        // still says where its time went.
+        timings.graph = Some(results.iter().map(|(name, _, t)| (*name, *t)).collect());
         for (_, r, _) in results {
             // Checked first: a checker that was interrupted mid-flight reports
             // whatever it tripped over on the way out, which isn't the useful
@@ -710,22 +733,12 @@ async fn check_package(
         let span = tracing::Span::current();
         let check_op = check_op.clone();
 
-        tokio::task::spawn_blocking(move || {
-            fn named<C: FileBasedChecker + 'static>(
-                c: C,
-            ) -> (&'static str, Box<dyn FileBasedChecker>) {
-                (poll_timing::checker_name(&c), Box::new(c))
-            }
+        let (file_timings, file_based_results) = tokio::task::spawn_blocking(move || {
             let _enter = span.enter();
-            let file_based = [
-                named(ParseCheck { layer_dir }),
-                named(ImportLineCheck),
-                named(ImportsCheck),
-                named(FmtCheck),
-            ];
+            let file_based = file_based_checkers(layer_dir);
 
             let mut results = Vec::new();
-            let mut timings = Vec::with_capacity(file_based.len());
+            let mut ran = Vec::with_capacity(file_based.len());
             let mut failure = None;
             for (name, mut c) in file_based {
                 // Only observable between checkers: the blocking pool can't
@@ -735,11 +748,11 @@ async fn check_package(
                 if ctx.cancel.is_cancelled() {
                     break;
                 }
-                let (check_result, timing) = poll_timing::time_blocking(|| {
+                let (check_result, timing) = poll_timing::time_blocking(measure, || {
                     c.as_mut()
                         .check(&ctx, &pkg, &package_dir, Some(check_op.clone()))
                 });
-                timings.push((name, timing));
+                ran.push((name, timing));
                 match check_result {
                     Ok(r) => results.push(r),
                     Err(e) => {
@@ -748,14 +761,14 @@ async fn check_package(
                     }
                 }
             }
-            // Recorded whether or not a checker failed, so a failing package
+            // Returned whether or not a checker failed, so a failing package
             // still says where its time went.
-            poll_timing::record_file_checkers(&span, &timings);
-            failure.map_or(Ok(results), Err)
+            (ran, failure.map_or(Ok(results), Err))
         })
         .await
-        .map_err(|s| Error::Other(anyhow::Error::from(s)))?
-        .map_err(|e| Error::Other(anyhow!(e)))?
+        .map_err(|s| Error::Other(anyhow::Error::from(s)))?;
+        timings.file = Some(file_timings);
+        file_based_results.map_err(|e| Error::Other(anyhow!(e)))?
     };
 
     ctx.bail_if_cancelled()?;
@@ -764,6 +777,20 @@ async fn check_package(
     check_op.set_done();
 
     Ok(out)
+}
+
+/// The file-based checkers, each with its name in the span fields, in the
+/// order they run.
+fn file_based_checkers(layer_dir: PathBuf) -> [(&'static str, Box<dyn FileBasedChecker>); 4] {
+    fn named<C: FileBasedChecker + 'static>(c: C) -> (&'static str, Box<dyn FileBasedChecker>) {
+        (poll_timing::checker_name(&c), Box::new(c))
+    }
+    [
+        named(ParseCheck { layer_dir }),
+        named(ImportLineCheck),
+        named(ImportsCheck),
+        named(FmtCheck),
+    ]
 }
 
 /// A checker which checks a package by looking at its files. These checkers
@@ -1839,9 +1866,10 @@ mod tests {
 
     /// A package checked against a graph says on its `check_package` span
     /// where the time went: every file-based checker in run order, the
-    /// graph-based checkers' totals, and `checkers` and `offloaded` lists
-    /// in the documented shape. The check's results are the same sixteen
-    /// it returns without the timing.
+    /// graph-based checkers' totals, and any `checkers` and `offloaded`
+    /// lists in the documented shape, each bounded by its total. Measuring
+    /// changes nothing the check returns: its results are those of the same
+    /// check run with the span disabled.
     #[test]
     fn check_package_records_where_its_time_went() {
         let _span_lock = CHECK_PACKAGE_SPAN_LOCK.blocking_lock();
@@ -1881,75 +1909,117 @@ mod tests {
             None,
         );
 
-        let fields = poll_timing::capture::SpanFields::named("check_package");
-        let check = tracing::instrument::WithSubscriber::with_subscriber(
-            async move {
-                let mut stream = run_checks(Some(dir.path().join("layer/packages")), None, ctx)
-                    .expect("run_checks enumerates the layer");
-                let (_, result) = stream.next().await.expect("one package result");
-                // As text: the error is not `Send`, so can't leave the task.
-                result.map_err(|e| e.to_string())
-            },
-            tracing_subscriber::layer::SubscriberExt::with(
-                tracing_subscriber::registry(),
-                fields.clone(),
-            ),
-        );
-        // Settles the span site's interest now that a subscriber exists.
-        tracing::callsite::rebuild_interest_cache();
         // Multi-threaded: `EnumerateBins` calls `block_in_place`.
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .unwrap();
-        let results = rt
-            .block_on(rt.spawn(check))
-            .expect("the check task ran")
-            .expect("the package was checked");
-        assert_eq!(results.len(), 16, "{results:?}");
+        // Checks the package under `subscriber`, returning its results as
+        // text: the error is not `Send`, so can't leave the task.
+        let check_under = |subscriber: tracing::Dispatch| {
+            let packages = dir.path().join("layer/packages");
+            let ctx = ctx.clone();
+            let check = tracing::instrument::WithSubscriber::with_subscriber(
+                async move {
+                    let mut stream = run_checks(Some(packages), None, ctx)
+                        .expect("run_checks enumerates the layer");
+                    let (_, result) = stream.next().await.expect("one package result");
+                    result
+                        .map(|results| format!("{results:?}"))
+                        .map_err(|e| e.to_string())
+                },
+                subscriber,
+            );
+            // Settles the span site's interest now that this subscriber exists.
+            tracing::callsite::rebuild_interest_cache();
+            rt.block_on(rt.spawn(check))
+                .expect("the check task ran")
+                .expect("the package was checked")
+        };
+
+        let fields = poll_timing::capture::SpanFields::named("check_package");
+        let measured = check_under(tracing::Dispatch::new(
+            tracing_subscriber::layer::SubscriberExt::with(
+                tracing_subscriber::registry(),
+                fields.clone(),
+            ),
+        ));
+        let unmeasured = check_under(tracing::Dispatch::new(
+            tracing_subscriber::layer::SubscriberExt::with(
+                tracing_subscriber::registry(),
+                tracing_subscriber::filter::LevelFilter::OFF,
+            ),
+        ));
+        assert_eq!(measured, unmeasured);
 
         let fields = fields.get();
-        let field = |name: &str| -> String {
+        let number = |name: &str| -> u64 {
             fields
                 .get(name)
                 .unwrap_or_else(|| panic!("no {name} in {fields:?}"))
-                .clone()
-        };
-        let number = |name: &str| -> u64 {
-            field(name)
                 .parse()
                 .unwrap_or_else(|e| panic!("{name}: {e} in {fields:?}"))
         };
+        // The entries of list field `name` as (checker, first number), each
+        // well formed and naming a checker at most once; none if it is absent.
+        let entry = Regex::new(r"^([A-Za-z]+)=(\d+)/(\d+)$").unwrap();
+        let entries = |name: &str| -> Vec<(String, u64)> {
+            let Some(list) = fields.get(name) else {
+                return vec![];
+            };
+            let parsed: Vec<(String, u64)> = list
+                .split(',')
+                // A `+N` count of entries that did not fit.
+                .filter(|e| {
+                    e.strip_prefix('+')
+                        .is_none_or(|n| n.parse::<u64>().is_err())
+                })
+                .map(|e| {
+                    let c = entry
+                        .captures(e)
+                        .unwrap_or_else(|| panic!("{name}: {e} in {list}"));
+                    (c[1].to_string(), c[2].parse().unwrap())
+                })
+                .collect();
+            let distinct: HashSet<&str> = parsed.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(distinct.len(), parsed.len(), "{name}: {list}");
+            parsed
+        };
+        // Each entry is rounded down on its own, the total once, so the
+        // entries never add up to more than the total.
+        let bounded = |list: &str, total: &str| {
+            let sum: u64 = entries(list).iter().map(|(_, ms)| ms).sum();
+            assert!(sum <= number(total), "{list} vs {total}: {fields:?}");
+        };
 
-        let file_checkers = field("file_checkers");
-        let file_entry = Regex::new(r"^([A-Za-z]+)=(\d+)/(\d+)$").unwrap();
-        let (names, walls): (Vec<String>, Vec<u64>) = file_checkers
-            .split(',')
-            .map(|entry| {
-                let c = file_entry
-                    .captures(entry)
-                    .unwrap_or_else(|| panic!("{entry} in {file_checkers}"));
-                (c[1].to_string(), c[2].parse::<u64>().unwrap())
-            })
-            .unzip();
-        assert_eq!(
-            names,
-            ["ParseCheck", "ImportLineCheck", "ImportsCheck", "FmtCheck"],
-            "{file_checkers}"
+        let ran: Vec<String> = entries("file_checkers")
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        let file_based: Vec<&str> = file_based_checkers(PathBuf::new())
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(ran, file_based, "every file-based checker ran, in order");
+        bounded("file_checkers", "file_checkers_ms");
+        assert!(
+            number("file_checkers_cpu_ms") <= number("file_checkers_ms") + 1,
+            "{fields:?}"
         );
-        // Each entry is rounded down on its own, the total once.
-        let total = number("file_checkers_ms");
-        assert!(walls.iter().sum::<u64>() <= total, "{fields:?}");
-        assert!(number("file_checkers_cpu_ms") <= total + 1, "{fields:?}");
+        bounded("checkers", "checkers_poll_ms");
+        bounded("offloaded", "offloaded_ms");
+        number("checkers_cpu_ms");
+        number("offloaded_cpu_ms");
 
         // The fixture's build is not in the cache, so the graph-based checkers
-        // skip quickly: their totals are there, but no checker held the thread
-        // long enough to be named. That a slow checker is named, with its
-        // time, is `poll_timing`'s `a_join_of_checkers_charges_each_its_own_time`.
+        // skip quickly: their totals are there, but no checker may have held
+        // the thread long enough to be named. That a slow checker is named,
+        // with its time, is `poll_timing`'s
+        // `a_join_of_checkers_charges_each_its_own_time`.
         if let Some(top) = fields.get("checker_top") {
             assert!(
-                top.chars().all(|c| c.is_ascii_alphanumeric()),
-                "checker_top names a checker type: {top}"
+                entries("checkers").first().is_some_and(|(n, _)| n == top),
+                "checker_top heads checkers: {fields:?}"
             );
             assert!(number("checker_top_poll_ms") >= 1, "{fields:?}");
             assert!(
@@ -1957,21 +2027,82 @@ mod tests {
                 "{fields:?}"
             );
         }
-        // The totals are recorded whatever they come to.
-        for total in [
-            "checkers_poll_ms",
-            "checkers_cpu_ms",
-            "offloaded_ms",
-            "offloaded_cpu_ms",
-        ] {
-            number(total);
+    }
+
+    /// Writes what a fmt layer prints into a shared buffer.
+    struct PrintedTo(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for PrintedTo {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
         }
-        let entry = Regex::new(r"^[A-Za-z]+=\d+/\d+$").unwrap();
-        for list in ["checkers", "offloaded"] {
-            let value = field(list);
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What `mip`'s fmt layer prints for a package whose check fails is the
+    /// error under the package's name alone, as before the timing fields
+    /// existed, while the span still carries those fields for an exporter
+    /// that reads it when it closes.
+    #[tokio::test]
+    async fn a_failing_package_prints_its_error_without_the_timing_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layer, ctx) = confined_layer(dir.path(), "{ name = \"p\" }\n", "{ name = \"s\" }\n");
+        // `ImportLineCheck` reads every `.ncl` file as UTF-8, and fails the
+        // check on one that is not.
+        std::fs::write(layer.join("packages/p/bad.ncl"), [0xff, 0xfe, 0xfd]).unwrap();
+
+        let printed = Arc::new(Mutex::new(Vec::new()));
+        let fields = poll_timing::capture::SpanFields::named("check_package");
+        let subscriber = tracing_subscriber::layer::SubscriberExt::with(
+            tracing_subscriber::layer::SubscriberExt::with(
+                tracing_subscriber::registry(),
+                fields.clone(),
+            ),
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer({
+                    let printed = printed.clone();
+                    move || PrintedTo(printed.clone())
+                }),
+        );
+        let _span_lock = CHECK_PACKAGE_SPAN_LOCK.lock().await;
+        let check = tracing::instrument::WithSubscriber::with_subscriber(
+            async move {
+                let mut stream = run_checks(Some(layer.join("packages")), None, ctx)
+                    .expect("run_checks enumerates the layer");
+                let (_, result) = stream.next().await.expect("one package result");
+                result.map(|results| format!("{results:?}"))
+            },
+            subscriber,
+        );
+        // Settles the span site's interest now that a subscriber exists.
+        tracing::callsite::rebuild_interest_cache();
+        let result = check.await;
+        assert!(
+            result.is_err(),
+            "bad.ncl fails the check: {:?}",
+            result.ok()
+        );
+
+        let printed = String::from_utf8(printed.lock().unwrap().clone()).unwrap();
+        assert!(
+            printed
+                .lines()
+                .any(|l| l.contains("check_package{pkg=p}: ") && l.contains("error=")),
+            "the error is printed under the package alone: {printed}"
+        );
+        let fields = fields.get();
+        assert!(
+            fields.contains_key("file_checkers"),
+            "the span carries the timings: {fields:?}"
+        );
+        for name in fields.keys().filter(|name| *name != "pkg") {
             assert!(
-                value.is_empty() || value.split(',').all(|e| entry.is_match(e)),
-                "{list}: {value}"
+                !printed.contains(&format!("{name}=")),
+                "{name} printed: {printed}"
             );
         }
     }

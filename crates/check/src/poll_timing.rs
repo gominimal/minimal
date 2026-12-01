@@ -53,7 +53,14 @@
 //! poll counts as blocked.
 //!
 //! Nothing is measured when the `check_package` span is disabled (no
-//! subscriber wants it), since nothing would read the numbers.
+//! subscriber wants it), since nothing would read the numbers: [`poll_timed`]
+//! and [`time_blocking`] are both told whether to measure.
+//!
+//! The fields are recorded on the span only once its package's check has
+//! returned (see [`PackageTimings`]), after the error event of a failing
+//! check. A fmt layer prints a span's fields as they stand when an event is
+//! written, so it shows none of these; the span still carries them when it
+//! closes.
 //!
 //! # Span fields
 //!
@@ -61,8 +68,8 @@
 //!   that held the thread for at least a millisecond, largest `poll` first,
 //!   e.g. `OutputTypesValid=812/95,EnumerateBins=40/3`. It stays within
 //!   [`ATTRIBUTE_MAX_BYTES`]; entries that would not fit are dropped from the
-//!   end and counted as `+N`. Empty when no checker held the thread that
-//!   long.
+//!   end and counted as `+N`. Not recorded when no checker held the thread
+//!   that long.
 //! - `checkers_poll_ms`, `checkers_cpu_ms`: `poll` and `cpu` summed over all
 //!   graph-based checkers, listed or not. Their difference is the time the
 //!   package's checkers held the driving thread blocked.
@@ -73,11 +80,12 @@
 //!   thread longest and for a measurable time; it does not find packages
 //!   where every checker was quick.
 //! - `offloaded`: `Name=wall/cpu` in milliseconds for each graph-based checker
-//!   whose offloaded work ran for at least a millisecond, longest first.
+//!   whose offloaded work ran for at least a millisecond, longest first. Not
+//!   recorded when none did.
 //! - `offloaded_ms`, `offloaded_cpu_ms`: those summed over all graph-based
 //!   checkers.
 //! - `file_checkers`: `Name=wall/cpu` in milliseconds for every file-based
-//!   checker that ran, in run order.
+//!   checker that ran, in run order. Not recorded when none ran.
 //! - `file_checkers_ms`, `file_checkers_cpu_ms`: those summed.
 
 use std::future::Future;
@@ -185,15 +193,19 @@ where
         return tokio::task::spawn_blocking(f);
     };
     tokio::task::spawn_blocking(move || {
-        let (out, timing) = time_blocking(f);
+        let (out, timing) = time_blocking(true, f);
         *offloaded.lock().unwrap_or_else(PoisonError::into_inner) += timing;
         out
     })
 }
 
 /// Runs `f` on the calling thread and returns its result with how long it
-/// ran and the CPU time the thread used meanwhile.
-pub(crate) fn time_blocking<T>(f: impl FnOnce() -> T) -> (T, BlockingTiming) {
+/// ran and the CPU time the thread used meanwhile. With `measure` false it
+/// just runs `f` and returns zeros.
+pub(crate) fn time_blocking<T>(measure: bool, f: impl FnOnce() -> T) -> (T, BlockingTiming) {
+    if !measure {
+        return (f(), BlockingTiming::default());
+    }
     let start = Instant::now();
     let cpu_start = thread_cpu();
     let out = f();
@@ -271,6 +283,43 @@ pub(crate) fn offloaded_field(timings: &[(&str, PollTiming)]) -> String {
     list_field(timings, |t| t.offloaded.wall, |t| t.offloaded.cpu)
 }
 
+/// Records the list field `name` on `span`, unless it is empty: an empty one
+/// would only take one of the attribute slots Cloud Trace gives a span.
+fn record_list(span: &tracing::Span, name: &str, list: String) {
+    if !list.is_empty() {
+        span.record(name, list.as_str());
+    }
+}
+
+/// What [`check_package`](crate::check_package) measured for one package,
+/// kept until its check has returned and then recorded on its span by
+/// [`PackageTimings::record`], so that no event written during the check,
+/// its error included, shows these fields in a fmt layer.
+#[derive(Default)]
+pub(crate) struct PackageTimings {
+    /// The package's `check_package` span.
+    pub(crate) span: Option<tracing::Span>,
+    /// The graph-based checkers' timings, if they ran.
+    pub(crate) graph: Option<Vec<(&'static str, PollTiming)>>,
+    /// The file-based checkers' timings, if they were reached.
+    pub(crate) file: Option<Vec<(&'static str, BlockingTiming)>>,
+}
+
+impl PackageTimings {
+    /// Records what was measured on the span (see the module docs).
+    pub(crate) fn record(self) {
+        let Some(span) = self.span else {
+            return;
+        };
+        if let Some(graph) = &self.graph {
+            record_graph_checkers(&span, graph);
+        }
+        if let Some(file) = &self.file {
+            record_file_checkers(&span, file);
+        }
+    }
+}
+
 /// Records the graph-based checkers' fields on `span` (see the module docs).
 pub(crate) fn record_graph_checkers(span: &tracing::Span, timings: &[(&str, PollTiming)]) {
     if span.is_disabled() {
@@ -278,7 +327,7 @@ pub(crate) fn record_graph_checkers(span: &tracing::Span, timings: &[(&str, Poll
     }
     let poll: Duration = timings.iter().map(|(_, t)| t.poll).sum();
     let cpu: Duration = timings.iter().map(|(_, t)| t.cpu).sum();
-    span.record("checkers", graph_checkers_field(timings).as_str());
+    record_list(span, "checkers", graph_checkers_field(timings));
     span.record("checkers_poll_ms", ms(poll));
     span.record("checkers_cpu_ms", ms(cpu));
     if let Some((name, top)) = timings
@@ -292,7 +341,7 @@ pub(crate) fn record_graph_checkers(span: &tracing::Span, timings: &[(&str, Poll
     }
     let off_wall: Duration = timings.iter().map(|(_, t)| t.offloaded.wall).sum();
     let off_cpu: Duration = timings.iter().map(|(_, t)| t.offloaded.cpu).sum();
-    span.record("offloaded", offloaded_field(timings).as_str());
+    record_list(span, "offloaded", offloaded_field(timings));
     span.record("offloaded_ms", ms(off_wall));
     span.record("offloaded_cpu_ms", ms(off_cpu));
 }
@@ -309,7 +358,7 @@ pub(crate) fn record_file_checkers(span: &tracing::Span, timings: &[(&str, Block
             .iter()
             .map(|(name, t)| format!("{name}={}/{}", ms(t.wall), ms(t.cpu))),
     );
-    span.record("file_checkers", field.as_str());
+    record_list(span, "file_checkers", field);
     span.record("file_checkers_ms", ms(wall));
     span.record("file_checkers_cpu_ms", ms(cpu));
 }
@@ -459,20 +508,21 @@ mod tests {
     #[test]
     fn work_handed_to_spawn_blocking_is_offloaded_not_poll_time() {
         let (out, t) = runtime().block_on(poll_timed(true, async {
-            let slept = spawn_blocking(|| std::thread::sleep(Duration::from_millis(40)));
-            let computed = spawn_blocking(|| compute_for(Duration::from_millis(20)));
+            let slept = spawn_blocking(|| std::thread::sleep(Duration::from_millis(60)));
+            let computed = spawn_blocking(|| compute_for(Duration::from_millis(30)));
             slept.await.unwrap();
             computed.await.unwrap();
             7
         }));
         assert_eq!(out, 7);
-        assert!(t.offloaded.wall >= Duration::from_millis(60), "{t:?}");
-        assert!(t.offloaded.cpu >= Duration::from_millis(20), "{t:?}");
+        assert!(t.offloaded.wall >= Duration::from_millis(90), "{t:?}");
+        assert!(t.offloaded.cpu >= Duration::from_millis(30), "{t:?}");
         assert!(
-            t.offloaded.cpu < Duration::from_millis(40),
+            t.offloaded.cpu < Duration::from_millis(60),
             "the sleep is not CPU: {t:?}"
         );
-        assert!(t.poll < Duration::from_millis(10), "{t:?}");
+        // Below either piece of work, so neither was charged as poll time.
+        assert!(t.poll < Duration::from_millis(25), "{t:?}");
     }
 
     /// Checkers polled together by one `join!` are each charged their own
@@ -493,12 +543,12 @@ mod tests {
                     true,
                     PolledNTimes {
                         left: 2,
-                        each_poll: || std::thread::sleep(Duration::from_millis(20)),
+                        each_poll: || std::thread::sleep(Duration::from_millis(30)),
                     }
                 ),
                 poll_timed(true, quick()),
                 poll_timed(true, async {
-                    spawn_blocking(|| std::thread::sleep(Duration::from_millis(30)))
+                    spawn_blocking(|| std::thread::sleep(Duration::from_millis(40)))
                         .await
                         .unwrap()
                 }),
@@ -511,8 +561,10 @@ mod tests {
             ("Offloader", offloader.1),
             ("QuickB", quick_b.1),
         ];
+        // Below one of the blocker's polls, and below the offloaded sleep, so
+        // none of either was charged to a sibling.
         for (name, t) in &timings[1..] {
-            assert!(t.poll < Duration::from_millis(10), "{name}: {timings:?}");
+            assert!(t.poll < Duration::from_millis(25), "{name}: {timings:?}");
         }
 
         let fields = capture::SpanFields::named("timed_checkers");
@@ -544,15 +596,66 @@ mod tests {
                 .unwrap_or_else(|| panic!("no number {name} in {fields:?}"))
         };
         assert_eq!(fields["checker_top"], "Blocker", "{fields:?}");
-        assert!(number("checker_top_poll_ms") >= 40, "{fields:?}");
-        assert!(number("checker_top_cpu_ms") < 20, "{fields:?}");
+        assert!(number("checker_top_poll_ms") >= 60, "{fields:?}");
+        assert!(number("checker_top_cpu_ms") < 30, "{fields:?}");
         assert!(fields["checkers"].starts_with("Blocker="), "{fields:?}");
         assert!(number("checkers_poll_ms") >= number("checker_top_poll_ms"));
         assert!(
             fields["offloaded"].starts_with("Offloader=") && !fields["offloaded"].contains(','),
             "only the offloader handed work away: {fields:?}"
         );
-        assert!(number("offloaded_ms") >= 30, "{fields:?}");
+        assert!(number("offloaded_ms") >= 40, "{fields:?}");
+    }
+
+    /// [`spawn_blocking`] behaves as `tokio::task::spawn_blocking` does: a
+    /// panic in the closure reaches the awaiting checker as a panic
+    /// `JoinError`, timed or not. Its work counts as offloaded only for a
+    /// future being measured, and only for work handed away inside that
+    /// future's own polls: not under `poll_timed(false, ..)`, not by a sibling
+    /// in the same `join!`, not by a task it spawned.
+    #[test]
+    fn spawn_blocking_counts_only_for_the_measured_future_that_calls_it() {
+        fn checker_bug() {
+            panic!("a checker bug");
+        }
+        let rt = runtime();
+        let (timed_panic, _) = rt.block_on(poll_timed(true, async {
+            spawn_blocking(checker_bug)
+                .await
+                .expect_err("the closure panicked")
+                .is_panic()
+        }));
+        assert!(timed_panic, "a panic inside a timed poll");
+        let untimed_panic = rt.block_on(async {
+            spawn_blocking(checker_bug)
+                .await
+                .expect_err("the closure panicked")
+                .is_panic()
+        });
+        assert!(untimed_panic, "a panic outside any timed poll");
+
+        let sleep = || std::thread::sleep(Duration::from_millis(20));
+        let (_, unmeasured) = rt.block_on(poll_timed(false, async {
+            spawn_blocking(sleep).await.unwrap()
+        }));
+        assert_eq!(unmeasured.offloaded.wall, Duration::ZERO, "{unmeasured:?}");
+        assert_eq!(unmeasured.poll, Duration::ZERO, "{unmeasured:?}");
+
+        let ((_, measured), ()) = rt.block_on(async {
+            tokio::join!(
+                poll_timed(true, async {
+                    // Work handed away by a task this future spawned is that
+                    // task's.
+                    tokio::spawn(async move { spawn_blocking(sleep).await.unwrap() })
+                        .await
+                        .unwrap()
+                }),
+                // A sibling's work is polled outside the measured future.
+                async { spawn_blocking(sleep).await.unwrap() },
+            )
+        });
+        assert_eq!(measured.offloaded.wall, Duration::ZERO, "{measured:?}");
+        assert_eq!(measured.offloaded.cpu, Duration::ZERO, "{measured:?}");
     }
 
     /// When every checker was quick, no checker is named the top one: a filter
@@ -587,7 +690,9 @@ mod tests {
         });
         let fields = fields.get();
         assert!(!fields.contains_key("checker_top"), "{fields:?}");
-        assert_eq!(fields["checkers"], "", "{fields:?}");
+        // Empty lists are left off the span rather than recorded empty.
+        assert!(!fields.contains_key("checkers"), "{fields:?}");
+        assert!(!fields.contains_key("offloaded"), "{fields:?}");
         assert_eq!(fields["checkers_poll_ms"], "0", "{fields:?}");
     }
 
