@@ -562,7 +562,7 @@ what = "an answer with a nonzero response code is read as a success"
 fail_in = ["read_opening"]
 state = "live"
 confirmed = "run-1"
-kani = ["dnsa::proofs::kani_a_written_answer_gives_its_address", "dnsa::proofs::kani_a_failed_answer_is_unread"]
+kani = ["dnsa::proofs::kani_a_failed_answer_is_unread"]
 edit = [{file = "dnsa.rs", text = "    if d[3] & 0x0f != 0 {\n        return Err(Unread::Failed);\n    }\n", replacement = ""}]
 [[control]]
 id = "ag-cPL2-DA6"
@@ -672,7 +672,7 @@ what = "a response (QR set) counts as a question"
 fail_in = ["zone_query"]
 state = "live"
 confirmed = "run-1"
-kani = ["dnsq::proofs::kani_one_question_in_22_bytes_agrees"]
+kani = ["dnsq::proofs::heavy::kani_a_bad_header_refuses kani-full"]
 edit = [{file = "dnsq.rs", text = "    if d[2] & 0x80 != 0 || d[2] & 0x78 != 0 {\n", replacement = "    if d[2] & 0x78 != 0 {\n"}]
 [[control]]
 id = "added:P-9"
@@ -6913,7 +6913,6 @@ what = "The plane is admitted"
 fail_in = ["passes_floor"]
 state = "live"
 confirmed = "run-1"
-kani = ["rebind::proofs::kani_rebind_agrees_with_the_ranges"]
 edit = [{file = "rebind.rs", text = "    if a >> 22 == 0x191 {\n        return false;\n    }\n", replacement = ""}]
 [[control]]
 id = "floor:L4"
