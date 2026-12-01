@@ -1030,6 +1030,15 @@ pub(crate) fn run_rm_with_rule(
         };
         anyhow::Error::new(e).context(message)
     });
+    // Owner ruling (Karl, 2026-12-01): with the item already gone, the
+    // rule that outlived it goes too, after the same confirmation, and
+    // `rm` says so. Putting it back would leave a rule nothing removes.
+    if let (Ok(false), Some((path, _))) = (&removed, &snapshot) {
+        tracing::info!(%id, file = %path.display(), "orphaned secret-store rule removed");
+        writeln!(out, "There was no secret named {id} in {}.", store.place())?;
+        writeln!(out, "Removed the rule for {id} from {}.", path.display())?;
+        return Ok(());
+    }
     let failure = match removed {
         Ok(true) => None,
         Ok(false) => Some(anyhow::anyhow!(
@@ -1913,26 +1922,67 @@ sentry
         assert!(written_rules(&path).contains_key("op"));
     }
 
-    // The item and its rule go together or not at all: when the item is not
-    // there, the rule is put back.
+    // When the store refuses to remove the item, the rule is put back, so
+    // the item keeps its rule.
     #[test]
     fn secret_rm_puts_the_rule_back_when_the_item_stays() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, RM_RULES).unwrap();
-        let store = MemorySecretStore::default();
-        let (result, out, _, _) =
-            rm_with_rule(&store, &rm_args("claude", true), &path, false, false);
-        assert_eq!(
-            format!("{:#}", result.expect_err("absent")),
-            format!(
-                "There is no secret named claude in the keychain store. Run `min secret list` to \
-                 see the stored names. The rule for claude in {} is back as it was.",
+        let (result, out, _, _) = rm_with_rule(
+            &RefusingStore,
+            &rm_args("claude", true),
+            &path,
+            false,
+            false,
+        );
+        let message = format!("{:#}", result.expect_err("refused"));
+        assert!(
+            message.starts_with("min secret rm did not remove claude"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&format!(
+                "The rule for claude in {} is back as it was.",
                 path.display()
-            )
+            )),
+            "{message}"
         );
         assert!(out.is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), RM_RULES);
+    }
+
+    // Owner ruling (Karl, 2026-12-01): with the item already gone, `rm`
+    // removes the rule that outlived it, after the same confirmation, and
+    // says so. Off a terminal without --yes it still changes nothing.
+    #[test]
+    fn secret_rm_removes_an_orphaned_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, RM_RULES).unwrap();
+        let store = MemorySecretStore::default();
+
+        let (result, out, _, _) =
+            rm_with_rule(&store, &rm_args("claude", false), &path, false, false);
+        assert!(result.is_err());
+        assert!(out.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), RM_RULES);
+
+        let (result, out, _, shown) =
+            rm_with_rule(&store, &rm_args("claude", false), &path, true, true);
+        result.unwrap();
+        assert!(shown.is_some(), "rm asks before it removes the rule");
+        assert_eq!(
+            out,
+            format!(
+                "There was no secret named claude in the keychain store.\n\
+                 Removed the rule for claude from {}.\n",
+                path.display()
+            )
+        );
+        let rules = written_rules(&path);
+        assert!(!rules.contains_key("claude"));
+        assert!(rules.contains_key("other"));
     }
 
     // With no rule for the item, `rm` asks nothing, off a terminal too.
@@ -2836,7 +2886,11 @@ attributes:
             Ok(Vec::new())
         }
         fn remove(&self, _: &str) -> Result<bool, StoreError> {
-            Ok(false)
+            Err(StoreError::Refused {
+                store: NATIVE_STORE,
+                action: "remove the item",
+                detail: "the keychain is locked".into(),
+            })
         }
     }
 

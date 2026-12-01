@@ -916,9 +916,14 @@ Setting secrets
   - IF `min secret rm` finds a rule to remove, `--yes` is absent and the terminal gives no confirmation, THEN THE SYSTEM SHALL refuse the command and change neither the item nor the rule.
     tier:   T0
     verify: cargo nextest run -p minimal secret_rm_removes_its_rule_with_the_item
-  - IF `min secret rm` removed a rule and does not remove the item THEN THE SYSTEM SHALL put the rule back as it was.
+    <!-- Owner ruling, Karl, 2026-12-01 (not an arch#209 ruling): arch#209 asks for confirmation only before `set` replaces a rule. Karl ruled that `rm` asks before it removes a rule too, or takes `--yes`, and refuses off a terminal without `--yes`. -->
+  - IF `min secret rm` removed a rule and the store refuses to remove the item THEN THE SYSTEM SHALL put the rule back as it was.
     tier:   T0
     verify: cargo nextest run -p minimal secret_rm_puts_the_rule_back_when_the_item_stays
+  - IF `min secret rm` removed a rule and the store holds no item for `<id>` THEN THE SYSTEM SHALL keep the rule removed and say that it removed the rule and that the store held no such item.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_rm_removes_an_orphaned_rule
+    <!-- Owner ruling, Karl, 2026-12-01 (not an arch#209 ruling): a rule whose item is already gone goes after the same confirmation. Putting it back would leave a rule that no command removes. -->
   - IF `min secret rm` removed a rule and the store cannot tell whether it removed the item THEN THE SYSTEM SHALL keep the rule removed and say that the item's state is unknown.
     tier:   T0
     verify: cargo nextest run -p minimal secret_rm_unsettled_keeps_the_rule_removed
