@@ -879,5 +879,6 @@ mod proofs {
             }
             (Facts::V4(_) | Facts::Other(_), None) => {}
         }
+        kani::cover!(true);
     }
 }
