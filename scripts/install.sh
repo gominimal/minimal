@@ -729,35 +729,35 @@ fold_path() {
 # The pre-rewrite installer linked `minimal` and `minctl` in the bin dir into
 # ~/.minimal/shim/. This installer places neither name, so after an upgrade
 # those links dangle and typing either name fails with "No such file or
-# directory" (R9.5). Remove a link only while its target, read relative to
-# the bin dir when it is relative and folded with fold_path, lies inside
-# ~/.minimal/shim/. $HOME is matched as spelled and as its physical path. Any
+# directory" (R9.5). Remove a link only while its target, read from the bin
+# dir's physical path when it is relative and folded with fold_path, lies
+# inside ~/.minimal/shim/. $HOME is matched as spelled and as its physical path. Any
 # other link or file at those names is the user's. The shim tree itself is
 # not touched. Sets shim_links_removed for the uninstall summary.
 remove_shim_links() {
     shim_links_removed=0
-    _sl_homes="$HOME"
     _sl_phys="$(cd "$HOME" 2>/dev/null && pwd -P)" || _sl_phys=
-    [ -n "$_sl_phys" ] && [ "$_sl_phys" != "$HOME" ] && _sl_homes="$HOME
-$_sl_phys"
+    # A relative target climbs from where the bin dir really is, so it is
+    # read from the bin dir's physical path.
+    _sl_base="$(cd "$bindir" 2>/dev/null && pwd -P)" || _sl_base="$bindir"
     for _sl in minimal minctl; do
         _sl_path="$bindir/$_sl"
         [ -L "$_sl_path" ] || continue
         _sl_to="$(readlink "$_sl_path")" || continue
         case "$_sl_to" in
             /*) ;;
-            *) _sl_to="$bindir/$_sl_to" ;;
+            *) _sl_to="$_sl_base/$_sl_to" ;;
         esac
         _sl_to="$(fold_path "$_sl_to")"
         _sl_in=0
-        _sl_ifs="$IFS"; IFS='
-'
-        for _sl_home in $_sl_homes; do
+        # Quoted, one value each: an unquoted list would glob a $HOME that
+        # holds `*`, `?` or `[`.
+        for _sl_home in "$HOME" "$_sl_phys"; do
+            [ -n "$_sl_home" ] || continue
             case "$_sl_to" in
                 "$(fold_path "$_sl_home")/.minimal/shim/"*) _sl_in=1 ;;
             esac
         done
-        IFS="$_sl_ifs"
         [ "$_sl_in" -eq 1 ] || continue
         if [ "$dry_run" -eq 1 ]; then
             row "old $_sl link" "would remove" "$(tilde "$_sl_path")"

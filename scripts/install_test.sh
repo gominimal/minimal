@@ -5005,12 +5005,27 @@ case_shim_links_removed() {
 
     # $HOME spelled through a symlink: a link that names the physical home
     # still points into the shim.
+    # The target is built from the physical path: $root itself can sit
+    # under a symlinked ancestor (macOS /var -> /private/var).
     mkdir -p "$root/hsp-real/bin"
     ln -s "$root/hsp-real" "$root/hsp"
-    ln -s "$root/hsp-real/.minimal/shim/bin/minimal" "$root/hsp-real/bin/minimal"
+    _hsp_phys="$(cd "$root/hsp-real" && pwd -P)"
+    ln -s "$_hsp_phys/.minimal/shim/bin/minimal" "$root/hsp-real/bin/minimal"
     run sl_physical "$root/hsp"
     check 0 "$rc" "sl: install with HOME behind a symlink exits 0"
     want_err "sl: link naming the physical home removed (R9.5)" test -L "$root/hsp-real/bin/minimal"
+
+    # A bin dir that is itself a symlink: a relative target climbs from where
+    # the bin dir really is. Read from the spelled path, ../.minimal/shim
+    # would land in this home's shim; read physically, it lands outside it,
+    # so the link is kept.
+    HSB="$root/hsb"; mkdir -p "$HSB" "$root/hsb-elsewhere/tools/bin"
+    ln -s "$root/hsb-elsewhere/tools/bin" "$HSB/bin"
+    ln -s ../.minimal/shim/bin/minimal "$root/hsb-elsewhere/tools/bin/minimal"
+    run sl_symlinked_bin "$HSB"
+    check 0 "$rc" "sl: install with a symlinked bin dir exits 0"
+    want_ok "sl: relative link read from the physical bin dir is kept (R9.5)" \
+        test -L "$root/hsb-elsewhere/tools/bin/minimal"
 
     # Uninstall with no install record still handles the links: they are in
     # no record. A run with no such link stays the plain no-op.

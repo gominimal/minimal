@@ -780,7 +780,8 @@ that points anywhere else, and a file that is not a symlink, belong to the user
 and stay. `~/.minimal/shim/` itself is left alone. Uninstall `--dry-run`
 announces the removal and touches nothing.
 
-The check reads a relative target from the bin dir. It folds `.` and `..` out
+The check reads a relative target from the physical path of the bin dir,
+because `..` climbs from where the bin dir really is. It folds `.` and `..` out
 of the target by text, so a dangling link still resolves. It matches `$HOME`
 both as spelled and as its physical path. A target that only spells the shim
 path and then leaves it with `..` is outside the shim. These links are in no
@@ -811,7 +812,8 @@ then says nothing else is left to uninstall.
   `--dry-run` announces it and keeps it, and uninstall removes it (R9.5).
 - **Test**: an install removes a relative link into the shim and a link that
   names the physical path of a `$HOME` reached through a symlink. It keeps a
-  link that leaves the shim through `..`. An uninstall with no install record
+  link that leaves the shim through `..`, and a relative link in a symlinked
+  bin dir whose physical `..` lands outside the shim. An uninstall with no install record
   announces and keeps the link under `--dry-run` and removes it on the real
   run (R9.5).
 - **Test**: the generated `zsh.sh` carries the compinit self-heal (checks
