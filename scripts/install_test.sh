@@ -5099,6 +5099,88 @@ case_refuses_0_7_after_uninstall() {
         test -e "$HUC/xdg-state/minimal/state-version"
 }
 
+case_shim_links_removed() {
+    # R9.5 — the pre-rewrite installer linked `minimal` and `minctl` in the
+    # bin dir into ~/.minimal/shim/. Install and uninstall remove such a link
+    # only while it points there; a link to anywhere else is the user's.
+    HSL="$root/hsl"; mkdir -p "$HSL/bin"
+    ln -s "$HSL/.minimal/shim/bin/minimal" "$HSL/bin/minimal"
+    ln -s /usr/bin/true "$HSL/bin/minctl"
+    run sl_install "$HSL"
+    check 0 "$rc" "sl: install with shim links exits 0"
+    want_err "sl: dangling shim link to minimal removed on install (R9.5)" test -L "$HSL/bin/minimal"
+    want_ok "sl: removal announced (R9.5)" grep -qE "old minimal link +removed" "$OUT"
+    want_ok "sl: minctl linked elsewhere is kept (R9.5)" test -L "$HSL/bin/minctl"
+    check /usr/bin/true "$(readlink "$HSL/bin/minctl")" "sl: kept link keeps its target (R9.5)"
+    want_err "sl: nothing announced for the kept link (R9.5)" grep -q "old minctl link" "$OUT"
+    run sl_rerun "$HSL"
+    check 0 "$rc" "sl: rerun exits 0"
+    want_err "sl: rerun announces no removal (R9.5)" grep -q "old minimal link" "$OUT"
+
+    # Uninstall: --dry-run announces and keeps the link, the real run removes it.
+    ln -s "$HSL/.minimal/shim/bin/minimal" "$HSL/bin/minimal"
+    run sl_uninstall_dry "$HSL" --uninstall --dry-run
+    check 0 "$rc" "sl: uninstall --dry-run exits 0"
+    want_ok "sl: dry run announces the shim link (R9.5)" grep -qE "old minimal link +would remove" "$OUT"
+    want_ok "sl: dry run keeps the shim link (R9.5)" test -L "$HSL/bin/minimal"
+    run sl_uninstall "$HSL" --uninstall
+    check 0 "$rc" "sl: uninstall exits 0"
+    want_err "sl: uninstall removes the shim link (R9.5)" test -L "$HSL/bin/minimal"
+    want_ok "sl: uninstall announces the removal (R9.5)" grep -qE "old minimal link +removed" "$OUT"
+    want_ok "sl: uninstall keeps minctl linked elsewhere (R9.5)" test -L "$HSL/bin/minctl"
+
+    # A relative target is read from the bin dir, and `..` is folded before
+    # the match: a link that only spells the shim path but leaves it is kept.
+    HSR="$root/hsr"; mkdir -p "$HSR/bin"
+    ln -s ../.minimal/shim/bin/minimal "$HSR/bin/minimal"
+    ln -s "$HSR/.minimal/shim/../../outside/minctl" "$HSR/bin/minctl"
+    run sl_relative "$HSR"
+    check 0 "$rc" "sl: install with a relative shim link exits 0"
+    want_err "sl: relative link into the shim removed (R9.5)" test -L "$HSR/bin/minimal"
+    want_ok "sl: link that leaves the shim through .. is kept (R9.5)" test -L "$HSR/bin/minctl"
+    want_err "sl: nothing announced for the escaping link (R9.5)" grep -q "old minctl link" "$OUT"
+
+    # $HOME spelled through a symlink: a link that names the physical home
+    # still points into the shim.
+    # The target is built from the physical path: $root itself can sit
+    # under a symlinked ancestor (macOS /var -> /private/var).
+    mkdir -p "$root/hsp-real/bin"
+    ln -s "$root/hsp-real" "$root/hsp"
+    _hsp_phys="$(cd "$root/hsp-real" && pwd -P)"
+    ln -s "$_hsp_phys/.minimal/shim/bin/minimal" "$root/hsp-real/bin/minimal"
+    run sl_physical "$root/hsp"
+    check 0 "$rc" "sl: install with HOME behind a symlink exits 0"
+    want_err "sl: link naming the physical home removed (R9.5)" test -L "$root/hsp-real/bin/minimal"
+
+    # A bin dir that is itself a symlink: a relative target climbs from where
+    # the bin dir really is. Read from the spelled path, ../.minimal/shim
+    # would land in this home's shim; read physically, it lands outside it,
+    # so the link is kept.
+    HSB="$root/hsb"; mkdir -p "$HSB" "$root/hsb-elsewhere/tools/bin"
+    ln -s "$root/hsb-elsewhere/tools/bin" "$HSB/bin"
+    ln -s ../.minimal/shim/bin/minimal "$root/hsb-elsewhere/tools/bin/minimal"
+    run sl_symlinked_bin "$HSB"
+    check 0 "$rc" "sl: install with a symlinked bin dir exits 0"
+    want_ok "sl: relative link read from the physical bin dir is kept (R9.5)" \
+        test -L "$root/hsb-elsewhere/tools/bin/minimal"
+
+    # Uninstall with no install record still handles the links: they are in
+    # no record. A run with no such link stays the plain no-op.
+    HSN="$root/hsn"; mkdir -p "$HSN/bin"
+    ln -s "$HSN/.minimal/shim/bin/minimal" "$HSN/bin/minimal"
+    run sl_norecord_dry "$HSN" --uninstall --dry-run
+    check 0 "$rc" "sl: no-record uninstall --dry-run exits 0"
+    want_ok "sl: no-record dry run announces the link (R9.5)" grep -qE "old minimal link +would remove" "$OUT"
+    want_ok "sl: no-record dry run keeps the link (R9.5)" test -L "$HSN/bin/minimal"
+    run sl_norecord "$HSN" --uninstall
+    check 0 "$rc" "sl: no-record uninstall exits 0"
+    want_err "sl: no-record uninstall removes the link (R9.5)" test -L "$HSN/bin/minimal"
+    want_ok "sl: no-record uninstall says nothing else is left (R9.5)" \
+        grep -q "so nothing else to uninstall" "$OUT"
+    run sl_norecord_again "$HSN" --uninstall
+    want_ok "sl: with the link gone it is the plain no-op (R7.2)" grep -q "nothing to uninstall (no install record" "$OUT"
+}
+
 # --- Case dispatch -----------------------------------------------------------
 # Every scenario group above is one named case. No argument runs them all, in
 # the order the linear script used to have; one argument runs exactly that
@@ -5137,6 +5219,7 @@ case_for() {
         state_archive_refuses_short_space)  case_state_archive_refuses_short_space ;;
         refuses_0_7_over_0_8_state)         case_refuses_0_7_over_0_8_state ;;
         refuses_0_7_after_uninstall)        case_refuses_0_7_after_uninstall ;;
+        shim_links_removed)                 case_shim_links_removed ;;
         *)
             echo "install_test: unknown case '$1' (known cases listed in the dispatch)" >&2
             exit 2
@@ -5158,7 +5241,8 @@ case "${1:-}" in
             linux_amd64_manifest_ships_vm_stack linux_arm64_manifest_ships_vm_stack \
             bep_installs_beside_minvmd state_archive_on_upgrade_from_0_7 \
             state_archive_refuses_short_space refuses_0_7_over_0_8_state \
-            refuses_0_7_after_uninstall; do
+            refuses_0_7_after_uninstall \
+            shim_links_removed; do
             case_for "$_c"
         done
         ;;
