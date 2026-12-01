@@ -5056,6 +5056,24 @@ case_refuses_0_7_after_uninstall() {
     run ru5 "$HUE" --version 0.7.3
     check 1 "$rc" "ru5: 0.7.3 after that uninstall is refused (R2.6)"
 
+    # A relative XDG_STATE_HOME puts install.toml outside the box state. The
+    # uninstall reads the key where the installer wrote it, so a marker-less
+    # install whose `min` is already gone still gets its marker.
+    HUG="$root/ru7"; mkdir -p "$HUG/cwd"
+    _ru_cwd="$(pwd)"
+    cd "$HUG/cwd"
+    STATE_HOME=rel-state run ru7_seed "$HUG" --version 0.8.0
+    check 0 "$rc" "ru7: a 0.8.0 install with a relative XDG_STATE_HOME exits 0"
+    want_ok "ru7: install.toml is outside the box state" test -f "$HUG/cwd/rel-state/minimal/install.toml"
+    rm -f "$HUG/.local/state/minimal/state-version" "$HUG/bin/min"
+    mkdir -p "$HUG/.local/state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUG/.local/state/minimal/providers/local-minvmd0/data-vol.raw"
+    STATE_HOME=rel-state run ru7_uninstall "$HUG" --uninstall
+    check 0 "$rc" "ru7: the uninstall exits 0"
+    check 0.8.0 "$(cat "$HUG/.local/state/minimal/state-version" 2>/dev/null)" \
+        "ru7: the marker comes from install.toml outside the box state (R2.6)"
+    cd "$_ru_cwd"
+
     # A dry run writes nothing.
     HUF="$root/ru6"; mkdir -p "$HUF"
     run ru6_seed "$HUF" --version 0.8.0

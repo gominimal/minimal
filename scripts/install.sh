@@ -790,9 +790,12 @@ do_uninstall() {
     # install.toml and `min` are still on disk here, so the state's version
     # is read from them, as state_from_0_8 does, and the marker is written
     # before the walk removes them. A key that is a commit hash asks `min`.
+    # The key is read where the installer wrote install.toml ($state_dir),
+    # and the marker goes into the box state the runtime writes ($_um_dir).
+    # The two differ when XDG_STATE_HOME is relative.
     _um_dir="$(runtime_dir state)"
     if [ "$dry_run" -eq 0 ] && [ -d "$_um_dir" ] && [ ! -f "$_um_dir/$state_marker" ]; then
-        _um_ver="$(installed_key "$_um_dir")"
+        _um_ver="$(installed_key "$state_dir")"
         if ! ver_mm "$_um_ver" >/dev/null; then
             _um_ver=
             if [ -x "$bindir/min" ]; then
