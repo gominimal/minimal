@@ -9213,7 +9213,7 @@ axioms/REGISTRY.md:| Id | What became of it |
 
 ==== the gates themselves (sha256; a change here is reviewed in the script's own diff)
   6f83b05bb1a0a14388240a36755d6528de7b0e5f7f36cf2d19df7428bc6916e6  statements.py
-  0276e20e72906cef137c00e9c7690a9f0a477690473f5e9796d9e7f20b9f2dc0  statements_selftest.py
+  299e59df08ef0e4f4dbe7ad036ccd9bd4665433d1a49f867acdc69fd6a19aebe  statements_selftest.py
   742ea1defee94aabb531786826a9434ef0f3e065e954be1f9265315983ce5393  view.py
   1ca11913d04ba52aa1fef3ec35479f31ee458bf67f41c66dac2a93b96866cdbf  controls.py
   9da03cf5b93ca2968a522a968aab640dac151b55cea1ce162fdb3e94e166539a  scan.py
