@@ -17908,6 +17908,94 @@ lifecycle_hooks = [{ on_activate = { type = "inline", value = "echo project" } }
     assert!(unhooked.spec_hooks().unwrap().is_empty());
 }
 
+// #3852: a spec-key refusal whose layer is a selected loadout names the
+// loadout, without the project-file lead. `loadout_layer` passes only the
+// typed keys of a loadout to the expansion today, so this guards the error
+// rather than a path a loadout reaches now.
+#[test]
+fn loadout_spec_key_refusal_is_not_in_the_project_file() {
+    let refusal = |in_project_file| mfile::Error::InvalidSpecKey {
+        key: "packagess".to_owned(),
+        layer: "the loadout `typo`".to_owned(),
+        problem: mfile::SpecKeyProblem::Unknown,
+        in_project_file,
+    };
+    assert!(!refusal(false).is_in_project_file());
+    assert!(refusal(true).is_in_project_file());
+    let printed = crate::ProjectFileInvalid {
+        error: refusal(false),
+    }
+    .to_string();
+    assert_eq!(
+        printed,
+        "Cannot start the box: the loadout `typo` sets `packagess`, which is not a box \
+         setting. Remove the key or correct its name."
+    );
+}
+
+// BOX-064, BOX-068 (#3257): the spec a session create stores is the whole
+// expansion, the selected loadouts included. Its packages and `env_vars`
+// are the ones `min box spec <entry>` shows for the same loadouts, and a
+// create with no loadout stores neither the loadout's package nor its
+// variable.
+#[test]
+fn stored_session_spec_carries_selected_loadout_packages_and_env_vars() {
+    let toml = r#"
+[sessions.default]
+loadout_mode = "open"
+packages = ["git"]
+env_vars = { PROJECT = "yes" }
+"#;
+    let project = tempfile::tempdir().expect("a project dir");
+    std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
+    let root = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 project path");
+    let selected = crate::SelectedLoadouts {
+        loadouts: vec![named_loadout(
+            "rust",
+            "packages = [\"ripgrep\"]\nenv_vars = { RUST_LOG = \"debug\" }\n",
+        )],
+        ignore: None,
+    };
+    let start = parsed_start(&["min", "box", "start"]);
+    let StartPlan::Session { args, options, .. } =
+        plan_start(&start, &start_entries(toml), true).expect("the start is planned")
+    else {
+        panic!("the default entry is a session");
+    };
+    let stored = |selected: &crate::SelectedLoadouts| {
+        let mut request = planned_session_request(&args, &options, root);
+        crate::stamp_session_spec_with(&mut request, root, None, None, None, selected)
+            .expect("the spec goes on the request");
+        request.spec.expect("the request carries a spec")
+    };
+
+    let with = stored(&selected);
+    let expanded = crate::session_box_expansion(root, None, true, &selected)
+        .expect("the entry expands")
+        .expect("the project declares the entry");
+    let packages: Vec<&str> = with["install"]["packages"]
+        .as_array()
+        .expect("install.packages")
+        .iter()
+        .filter_map(serde_json_lenient::Value::as_str)
+        .collect();
+    assert!(packages.contains(&"git"), "{packages:?}");
+    assert!(packages.contains(&"ripgrep"), "{packages:?}");
+    assert_eq!(with["env_vars"]["PROJECT"], "yes", "{with}");
+    assert_eq!(with["env_vars"]["RUST_LOG"], "debug", "{with}");
+    assert_eq!(
+        with["env_vars"],
+        serde_json_lenient::to_value(&expanded.spec["env_vars"]).unwrap(),
+        "the stored env_vars are the expansion's"
+    );
+
+    let without = stored(&crate::SelectedLoadouts::default());
+    assert_eq!(without["env_vars"]["PROJECT"], "yes", "{without}");
+    assert!(without["env_vars"].get("RUST_LOG").is_none(), "{without}");
+    let packages = without["install"]["packages"].to_string();
+    assert!(!packages.contains("ripgrep"), "{packages}");
+}
+
 // BOX-183: a selected loadout that sets a project variable to another
 // value refuses the start with exit 3 when the client expands the entry.
 // The start expands it before it sends the create request, so no record
@@ -17938,6 +18026,17 @@ fn conflicting_loadout_var_refused_before_create() {
          them, or add `EDITOR` to the `ignore` list under `[vars]` in \
          user_policy.toml to drop every value of `EDITOR`."
     );
+    // #3852: the start's refusal leads with what it refused, not with the
+    // project's minimal.toml, which loads.
+    let printed = error
+        .downcast_ref::<crate::ProjectFileInvalid>()
+        .expect("a project file refusal")
+        .to_string();
+    assert!(
+        printed.starts_with("Cannot start the box: The variable `EDITOR`"),
+        "{printed}"
+    );
+    assert!(!printed.contains("does not load"), "{printed}");
 
     // The same value, or an ignored name, is no conflict.
     selected.ignore = Some(boxes::core::policy::VarNameGlobs::try_new(["EDITOR"]).expect("a glob"));

@@ -1268,6 +1268,12 @@ ver_from_0_8() {
     [ "${_vf% *}" -gt 0 ] || [ "${_vf#* }" -ge 8 ]
 }
 
+# client_version — the X.Y.Z that a `min version` on stdin reports, or empty.
+client_version() {
+    sed -n 's/^Client: minimal v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' \
+        | head -n 1
+}
+
 # installed_key <dir> — the `key` the installer wrote into <dir>/install.toml:
 # the version it installed.
 installed_key() {
@@ -1280,10 +1286,24 @@ installed_key() {
 # format_version above 0. The key is read from $box_state, not $state_dir:
 # the two differ when XDG_STATE_HOME is relative, and the refusal's `mv`
 # moves $box_state. A key left in $state_dir would repeat the refusal.
+#
+# A nightly or candidate installed by its commit hash writes the hash as the
+# key, which places no version. The `min` that install put in $bindir does,
+# so it is asked, once per run. The box index alone cannot answer for the VM
+# provider: there it is inside the VM's data volume, not under $box_state.
 state_from_0_8() {
     _sk="$(installed_key "$box_state")"
     if [ -n "$_sk" ] && ver_from_0_8 "$_sk"; then
         return 0
+    fi
+    if [ -n "$_sk" ] && ! ver_mm "$_sk" >/dev/null && [ -x "$bindir/min" ]; then
+        if [ -z "${_sk_min_asked:-}" ]; then
+            _sk_min_asked=1
+            _sk_min="$("$bindir/min" version </dev/null 2>/dev/null | client_version)" || _sk_min=
+        fi
+        if [ -n "$_sk_min" ] && ver_from_0_8 "$_sk_min"; then
+            return 0
+        fi
     fi
     [ -f "$box_state/sessions/index.json" ] \
         && grep -q '"format_version"[[:space:]]*:[[:space:]]*[1-9]' "$box_state/sessions/index.json"
@@ -1474,12 +1494,6 @@ awk -v o="$os" -v a="$arch" \
 [ -s "$applicable" ] || die "manifest lists no components for $os/$arch at version $VERSION"
 
 # --- Place the version on the 0.8 line ---------------------------------------
-
-# client_version — the X.Y.Z that a `min version` on stdin reports, or empty.
-client_version() {
-    sed -n 's/^Client: minimal v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' \
-        | head -n 1
-}
 
 # The 0.7 release the `min` on disk reports, or empty. That `min` is the
 # build that wrote the state, so it is the one to ask. An install.toml that

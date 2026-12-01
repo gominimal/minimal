@@ -275,10 +275,10 @@ impl SpecFileInvalid {
 impl std::fmt::Display for SpecFileInvalid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The cause is in this text and `source()` returns none, so the
-        // printer's `{:#}` shows it once. A loadout file is not the
-        // project's file, so its refusal does not say that the project's
-        // file does not load.
-        if let mfile::Error::LoadoutSetsLoadoutMode { .. } = self.error {
+        // printer's `{:#}` shows it once. A refusal that a loadout causes
+        // names the loadout, so it does not say that the project's file
+        // does not load.
+        if !self.error.is_in_project_file() {
             return write!(f, "Cannot show the spec: {}", self.error);
         }
         write!(

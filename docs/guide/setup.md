@@ -54,6 +54,6 @@ Create and attach to an isolated session for the project:
 min session start
 ```
 
-Minimal builds or fetches the declared packages, composes them into a sandbox seeded with a copy of your project (streamed in as a tarball), and drops you into a shell inside it. The `[sessions.default]` tools are on your `PATH`, and nothing touches the host. Type `exit` to leave; the session stays up, so you can `min session attach` back to it later.
+Minimal builds or fetches the declared packages and composes them into a sandbox that holds a copy of your project. Then it opens a shell inside it. The `[sessions.default]` tools are on your `PATH`, and nothing touches the host. To leave without stopping the session, press `ctrl-]` and then `d`. `min session attach` rejoins it later. When you exit the shell, `min` offers to keep the session or delete it. When files changed, it also offers to save them to an archive before the delete.
 
 Next: [start a dev shell](./dev-shell.md), or [work alongside an agent](./agents.md).
