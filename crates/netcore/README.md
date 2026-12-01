@@ -89,6 +89,7 @@ Three things the tables do that a reader may not expect:
 - An answer frees expired admissions for its own name only (TA1 to TA5). A DNS table that names more hosts than it holds can stay full of expired admissions until a held name is answered again, and a new name is refused room until then.
 - A zone question's name is compared with the apex byte for byte (DQ1): a query that varies the case of its letters, as a resolver that randomises case sends it, is refused.
 - An answer's first 32 addresses and first 8 alias targets are read (DA4), before the floor and the rebinding check: an answer with more has the rest left out, and `more` and `chain_cut` say so.
+- A reply with a response code other than "no error" is not read (DA1). That such a reply still frees the question it answers is the daemon's composition, not a guarantee of this crate: the daemon reads a copy with the code cleared, for the question alone, and offers none of its addresses (NC41).
 
 No public function takes a row index or trusts a list length: a row is named by its address, and a DNS answer of more than 65,535 addresses changes no table. Results do carry a row's index, and NC10 says how long a caller may keep one.
 
