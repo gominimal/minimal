@@ -511,6 +511,7 @@ what = "every answer is read as too short, whatever it holds"
 fail_in = ["answer_addresses"]
 state = "live"
 confirmed = "run-1"
+kani = ["dnsa::proofs::kani_a_written_answer_gives_its_address"]
 edit = [{file = "dnsa.rs", text = "pub fn answer_addresses(d: &[u8]) -> Answer {\n    let (first, qtype, at) = match read_opening(d) {\n", replacement = "pub fn answer_addresses(d: &[u8]) -> Answer {\n    return Answer::Unread(Unread::Short);\n    let (first, qtype, at) = match read_opening(d) {\n"}]
 [[control]]
 id = "ag-cPL2-DA11"
@@ -519,6 +520,7 @@ what = "every byte below `[` is lowered, not only the capital letters"
 fail_in = ["lower_byte"]
 state = "live"
 confirmed = "run-1"
+kani = ["dnsa::proofs::kani_only_capitals_are_lowered"]
 edit = [{file = "dnsa.rs", text = "        if c <= 90 {\n            return c + 32;\n        }\n", replacement = "        return c + 32;\n"}]
 [[control]]
 id = "ag-cPL2-DA11b"
@@ -527,6 +529,7 @@ what = "`[` is lowered as if it were a capital letter"
 fail_in = ["lower_byte"]
 state = "live"
 confirmed = "run-1"
+kani = ["dnsa::proofs::kani_only_capitals_are_lowered"]
 edit = [{file = "dnsa.rs", text = "        if c <= 90 {\n", replacement = "        if c <= 91 {\n"}]
 [[control]]
 id = "ag-cPL2-DA2"
@@ -559,6 +562,7 @@ what = "an answer with a nonzero response code is read as a success"
 fail_in = ["read_opening"]
 state = "live"
 confirmed = "run-1"
+kani = ["dnsa::proofs::kani_a_written_answer_gives_its_address", "dnsa::proofs::kani_a_failed_answer_is_unread"]
 edit = [{file = "dnsa.rs", text = "    if d[3] & 0x0f != 0 {\n        return Err(Unread::Failed);\n    }\n", replacement = ""}]
 [[control]]
 id = "ag-cPL2-DA6"
@@ -635,6 +639,7 @@ what = "only the first question is checked and the others pass unread"
 fail_in = ["zone_query"]
 state = "live"
 confirmed = "run-1"
+kani = ["dnsq::proofs::kani_the_second_question_decides"]
 edit = [{file = "dnsq.rs", text = "                p = q;\n            }\n", replacement = "                p = q;\n                left = 1;\n            }\n"}]
 [[control]]
 id = "added:P-5"
@@ -667,6 +672,7 @@ what = "a response (QR set) counts as a question"
 fail_in = ["zone_query"]
 state = "live"
 confirmed = "run-1"
+kani = ["dnsq::proofs::kani_one_question_in_22_bytes_agrees"]
 edit = [{file = "dnsq.rs", text = "    if d[2] & 0x80 != 0 || d[2] & 0x78 != 0 {\n", replacement = "    if d[2] & 0x78 != 0 {\n"}]
 [[control]]
 id = "added:P-9"
@@ -966,6 +972,7 @@ what = "The key overlaps two fields"
 fail_in = ["flow::key"]
 state = "live"
 confirmed = "run-1"
+kani = ["flow::proofs::kani_key_injective"]
 edit = [{file = "flow.rs", text = "    (proto as u64) * 4294967296 + (client_port as u64) * 65536 + (box_port as u64)\n", replacement = "    (proto as u64) * 4294967296 + (client_port as u64) * 256 + (box_port as u64)\n"}]
 [[control]]
 id = "flow:13b"
@@ -1974,6 +1981,7 @@ what = "the fragment test reads the don't-fragment bit instead of more-fragments
 fail_in = ["parse_l4"]
 state = "live"
 confirmed = "run-1"
+kani = ["frame::proofs::kani_parse_frame_matches_the_reference"]
 edit = [{file = "frame.rs", text = "        return parse_udp(frame, ihl, total, fragment & 0x2000 != 0);\n", replacement = "        return parse_udp(frame, ihl, total, fragment & 0x4000 != 0);\n"}]
 [[control]]
 id = "added:V1-4"
@@ -2002,6 +2010,7 @@ what = "The port is read from the wrong offset"
 fail_in = ["parse_l4"]
 state = "live"
 confirmed = "run-1"
+kani = ["frame::proofs::kani_parse_frame_matches_the_reference"]
 edit = [{file = "frame.rs", text = "            dport: be16(frame, at + 2),\n", replacement = "            dport: be16(frame, at),\n"}]
 [[control]]
 id = "frame:1"
@@ -2011,6 +2020,7 @@ what = "The version nibble is not checked"
 fail_in = ["parse_frame"]
 state = "live"
 confirmed = "run-1"
+kani = ["frame::proofs::kani_parse_frame_matches_the_reference"]
 edit = [{file = "frame.rs", text = "    if frame[14] >> 4 != 4 {\n", replacement = "    if false {\n"}]
 [[control]]
 id = "frame:10"
@@ -2020,6 +2030,7 @@ what = "A port is reported for any protocol"
 fail_in = ["parse_l4"]
 state = "live"
 confirmed = "run-1"
+kani = ["frame::proofs::kani_parse_frame_matches_the_reference"]
 edit = [{file = "frame.rs", text = "    L4::NoPorts\n", replacement = "    L4::Udp { sport: be16(frame, at), dport: be16(frame, at + 2), payload_at: 0, payload_len: 0 }\n"}]
 [[control]]
 id = "frame:11"
@@ -2047,6 +2058,7 @@ what = "ARP of another protocol type is accepted"
 fail_in = ["parse_frame"]
 state = "live"
 confirmed = "run-1"
+kani = ["frame::proofs::kani_parse_frame_matches_the_reference"]
 edit = [{file = "frame.rs", text = "        if be16(frame, 14) != 1 || be16(frame, 16) != 0x0800 || frame[18] != 6 || frame[19] != 4 {\n", replacement = "        if be16(frame, 14) != 1 || frame[18] != 6 || frame[19] != 4 {\n"}]
 [[control]]
 id = "frame:14"
@@ -2056,6 +2068,7 @@ what = "A well-formed ARP packet is refused"
 fail_in = ["parse_frame"]
 state = "live"
 confirmed = "run-1"
+kani = ["frame::proofs::kani_parse_frame_matches_the_reference"]
 edit = [{file = "frame.rs", text = "        if frame.len() < ETH_HDR + ARP_LEN {\n", replacement = "        if frame.len() < ETH_HDR + ARP_LEN + 1 {\n"}]
 [[control]]
 id = "frame:2"
@@ -2065,6 +2078,7 @@ what = "A header shorter than 20 bytes is accepted"
 fail_in = ["parse_frame"]
 state = "live"
 confirmed = "run-1"
+kani = ["frame::proofs::kani_parse_frame_matches_the_reference"]
 edit = [{file = "frame.rs", text = "    if ihl < 20 {\n", replacement = "    if false {\n"}]
 [[control]]
 id = "frame:3"
@@ -2074,6 +2088,7 @@ what = "The total length may be shorter than the header"
 fail_in = ["parse_frame"]
 state = "live"
 confirmed = "run-1"
+kani = ["frame::proofs::kani_parse_frame_matches_the_reference"]
 edit = [{file = "frame.rs", text = "    if total < ihl || ETH_HDR + total > frame.len() {\n", replacement = "    if ETH_HDR + total > frame.len() {\n"}]
 [[control]]
 id = "frame:4"
@@ -2083,6 +2098,7 @@ what = "The total length may run past the frame"
 fail_in = ["parse_frame"]
 state = "live"
 confirmed = "run-1"
+kani = ["frame::proofs::kani_parse_frame_matches_the_reference"]
 edit = [{file = "frame.rs", text = "    if total < ihl || ETH_HDR + total > frame.len() {\n", replacement = "    if total < ihl {\n"}]
 [[control]]
 id = "frame:5"
@@ -2092,6 +2108,7 @@ what = "A later fragment reports ports"
 fail_in = ["parse_l4"]
 state = "live"
 confirmed = "run-1"
+kani = ["frame::proofs::kani_parse_frame_matches_the_reference"]
 edit = [{file = "frame.rs", text = "    if fragment & 0x1fff != 0 {\n", replacement = "    if false {\n"}]
 [[control]]
 id = "frame:6"
@@ -2148,6 +2165,7 @@ what = "the destination port is read from the source port's bytes"
 fail_in = ["parse_l4"]
 state = "live"
 confirmed = "run-1"
+kani = ["frame::proofs::kani_parse_frame_matches_the_reference"]
 edit = [{file = "frame.rs", text = "            sport: be16(frame, at),\n            dport: be16(frame, at + 2),\n            flags: frame[at + 13],\n", replacement = "            sport: be16(frame, at),\n            dport: be16(frame, at),\n            flags: frame[at + 13],\n"}]
 [[control]]
 id = "premise/pf1"
@@ -5756,6 +5774,7 @@ what = "The alignment check is removed"
 fail_in = ["Plan::new"]
 state = "live"
 confirmed = "run-1"
+kani = ["plan::proofs::kani_plan_a1"]
 edit = [{file = "plan.rs", text = "        if !network.is_multiple_of(size) {\n            return Err(PlanError::Unaligned);\n        }\n", replacement = ""}]
 [[control]]
 id = "plan:6"
@@ -6885,6 +6904,7 @@ what = "The plane is admitted"
 fail_in = ["passes_floor"]
 state = "live"
 confirmed = "run-1"
+kani = ["rebind::proofs::kani_rebind_agrees_with_the_ranges"]
 edit = [{file = "rebind.rs", text = "    if a >> 22 == 0x191 {\n        return false;\n    }\n", replacement = ""}]
 [[control]]
 id = "floor:L4"
@@ -7002,6 +7022,7 @@ what = "This-host space is admitted"
 fail_in = ["rebind::rebind"]
 state = "live"
 confirmed = "run-1"
+kani = ["rebind::proofs::kani_rebind_agrees_with_the_ranges"]
 edit = [{file = "rebind.rs", text = "    }\n    if a >> 16 == 0xa9fe || a >> 24 == 127 || a >> 24 == 0 || a >> 28 == 0xe || a >> 28 == 0xf {\n        return Rebind::Infrastructure;\n", replacement = "    }\n    if a >> 16 == 0xa9fe || a >> 24 == 127 || a >> 28 == 0xe || a >> 28 == 0xf {\n        return Rebind::Infrastructure;\n"}]
 [[control]]
 id = "rebind:B3"
@@ -7042,6 +7063,7 @@ what = "The plane is read one bit short"
 fail_in = ["rebind::rebind"]
 state = "live"
 confirmed = "run-1"
+kani = ["rebind::proofs::kani_rebind_agrees_with_the_ranges"]
 edit = [{file = "rebind.rs", text = "    let plane = a >> 22 == 0x191;\n", replacement = "    let plane = a >> 23 == 0xc8;\n"}]
 [[control]]
 id = "rebind:B8"
@@ -8020,6 +8042,7 @@ what = "The search goes the wrong way"
 fail_in = ["Slab::lower_counted"]
 state = "live"
 confirmed = "run-4"
+kani = ["slab::proofs::lower::c3_6_2"]
 edit = [{file = "slab.rs", text = "            if rank_exec(e.row, e.key) < target {\n", replacement = "            if rank_exec(e.row, e.key) > target {\n"}]
 [[control]]
 id = "slab:SL10"
@@ -8082,6 +8105,7 @@ what = "The search stops one short"
 fail_in = ["Slab::lower_counted"]
 state = "live"
 confirmed = "run-4"
+kani = ["slab::proofs::lower::c3_6_2"]
 edit = [{file = "slab.rs", text = "                lo = mid + 1;\n", replacement = "                lo = mid;\n"}]
 [[control]]
 id = "slab:SL3"
@@ -8102,6 +8126,7 @@ what = "`find` takes a neighbour for the entry"
 fail_in = ["Slab::place_counted"]
 state = "live"
 confirmed = "run-4"
+kani = ["slab::proofs::readers::c3_6_2"]
 edit = [{file = "slab.rs", text = "            held = (e.row == row) & (e.key == key);\n", replacement = "            held = e.row == row;\n"}]
 [[control]]
 id = "slab:SL6"
