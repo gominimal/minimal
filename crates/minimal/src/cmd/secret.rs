@@ -1147,7 +1147,7 @@ fn remove_rule_for_rm(
     } else if !(target.confirm)(&shown)? {
         bail!("min secret rm removed nothing: the secret {id} and its rule are unchanged.");
     }
-    let snapshot = crate::config::remove_store_rule(path, id).with_context(|| {
+    let snapshot = crate::config::remove_store_rule(path, id, rule).with_context(|| {
         format!(
             "min secret rm removed nothing: it did not remove the rule for {id} from {}",
             path.display()
@@ -2021,6 +2021,29 @@ sentry
         );
         assert!(out.is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), RM_RULES);
+    }
+
+    // BEP-053: an edit made to the file after the rule went is kept, and
+    // the message says the rule is not back and how to keep it.
+    #[test]
+    fn secret_rm_keeps_a_later_edit_when_the_item_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, RM_RULES).unwrap();
+        let store = EditingStore(path.clone());
+        let (result, out, _, _) =
+            rm_with_rule(&store, &rm_args("claude", true), &path, false, false);
+        let message = format!("{:#}", result.expect_err("refused"));
+        assert!(message.contains("did not put it back"), "{message}");
+        assert!(
+            message.ends_with(&format!(
+                "Add [secret-store-rules.claude] to {} again to keep the rule.",
+                path.display()
+            )),
+            "{message}"
+        );
+        assert!(out.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# edited\n");
     }
 
     // Owner ruling (Karl, 2026-12-01): with the item already gone, `rm`
@@ -3026,6 +3049,25 @@ attributes:
                 action: "remove the item",
                 detail: "the keychain is locked".into(),
             })
+        }
+    }
+
+    /// A store that refuses to remove the item after another program
+    /// edited the configuration at its path.
+    struct EditingStore(PathBuf);
+    impl SecretStore for EditingStore {
+        fn name(&self) -> &'static str {
+            NATIVE_STORE
+        }
+        fn set(&self, _: &str, _: &[u8], _: &Path) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn list(&self, _: &Path) -> Result<Vec<bep::store::ItemInfo>, StoreError> {
+            Ok(Vec::new())
+        }
+        fn remove(&self, _: &str) -> Result<bool, StoreError> {
+            std::fs::write(&self.0, "# edited\n").unwrap();
+            RefusingStore.remove("")
         }
     }
 

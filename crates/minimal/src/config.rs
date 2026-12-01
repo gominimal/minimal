@@ -287,11 +287,19 @@ pub fn write_store_rule(
 /// Returns the file as it was before, or `None` when there is no file or
 /// no rule for `id` in it, and nothing was written.
 ///
+/// `confirmed` is the rule the person agreed to remove. The file is read
+/// again here, and a rule for `id` that differs from it stays: the file
+/// changed after the confirmation.
+///
 /// # Errors
 ///
-/// A file that is not read or does not parse, or a write that fails,
-/// naming the path.
-pub fn remove_store_rule(path: &Path, id: &str) -> Result<Option<ConfigSnapshot>, anyhow::Error> {
+/// A file that is not read or does not parse, a rule for `id` that differs
+/// from `confirmed`, or a write that fails, naming the path.
+pub fn remove_store_rule(
+    path: &Path,
+    id: &str,
+    confirmed: &boxes::core::bep::StoreRuleConfig,
+) -> Result<Option<ConfigSnapshot>, anyhow::Error> {
     let file = write_target(path);
     let before = match std::fs::read(&file) {
         Ok(bytes) => bytes,
@@ -310,9 +318,21 @@ pub fn remove_store_rule(path: &Path, id: &str) -> Result<Option<ConfigSnapshot>
     else {
         return Ok(None);
     };
-    if table.remove(id).is_none() {
+    if !table.contains_key(id) {
         return Ok(None);
     }
+    let current = toml::from_str::<toml::Table>(text)
+        .ok()
+        .and_then(|doc| doc.get(key)?.get(id).cloned())
+        .and_then(|rule| rule.try_into::<boxes::core::bep::StoreRuleConfig>().ok());
+    if current.as_ref() != Some(confirmed) {
+        anyhow::bail!(
+            "the rule for {id} in `{}` changed after you confirmed its removal. Run the \
+             command again to see the rule it holds now",
+            path.display()
+        );
+    }
+    table.remove(id);
     if table.is_empty() {
         doc.remove(key);
     }
@@ -616,14 +636,22 @@ mod tests {
     fn remove_store_rule_keeps_other_settings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        assert!(remove_store_rule(&path, "claude").unwrap().is_none());
+        let rule = boxes::core::bep::StoreRuleConfig {
+            store: None,
+            authorities: vec!["api.anthropic.com".into()],
+            header: Some("x-api-key".into()),
+            prefix: None,
+            basic_auth: None,
+            action: None,
+        };
+        assert!(remove_store_rule(&path, "claude", &rule).unwrap().is_none());
         assert!(!path.exists());
         let text = "provider = \"local\"\n\n[secret-store-rules.claude]\n\
                     authorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\n";
         std::fs::write(&path, text).unwrap();
-        assert!(remove_store_rule(&path, "other").unwrap().is_none());
+        assert!(remove_store_rule(&path, "other", &rule).unwrap().is_none());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
-        let snapshot = remove_store_rule(&path, "claude")
+        let snapshot = remove_store_rule(&path, "claude", &rule)
             .unwrap()
             .expect("removed");
         assert_eq!(
@@ -631,6 +659,28 @@ mod tests {
             "provider = \"local\"\n"
         );
         restore_config(&snapshot).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    // BEP-053: a rule that changed after the confirmation stays, and the
+    // file is not written.
+    #[test]
+    fn remove_store_rule_keeps_a_rule_changed_after_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let confirmed = boxes::core::bep::StoreRuleConfig {
+            store: None,
+            authorities: vec!["api.anthropic.com".into()],
+            header: Some("x-api-key".into()),
+            prefix: None,
+            basic_auth: None,
+            action: None,
+        };
+        let text = "[secret-store-rules.claude]\nstore = \"1password\"\n\
+                    authorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\n";
+        std::fs::write(&path, text).unwrap();
+        let err = remove_store_rule(&path, "claude", &confirmed).expect_err("changed");
+        assert!(format!("{err:#}").contains("changed after you confirmed its removal"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 

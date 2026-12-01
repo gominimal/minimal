@@ -917,9 +917,15 @@ Setting secrets
     tier:   T0
     verify: cargo nextest run -p minimal secret_rm_removes_its_rule_with_the_item
     <!-- Owner ruling, Karl, 2026-12-01 (not an arch#209 ruling): arch#209 asks for confirmation only before `set` replaces a rule. Karl ruled that `rm` asks before it removes a rule too, or takes `--yes`, and refuses off a terminal without `--yes`. -->
-  - IF `min secret rm` removed a rule and the store refuses to remove the item THEN THE SYSTEM SHALL put the rule back as it was.
+  - IF another program changes the rule for `<id>` in the user-level client configuration after the confirmation and before `min secret rm` removes it THEN THE SYSTEM SHALL refuse the command and change neither the item nor the rule.
+    tier:   T0
+    verify: cargo nextest run -p minimal remove_store_rule_keeps_a_rule_changed_after_confirmation
+  - IF `min secret rm` removed a rule, the store refuses to remove the item and no program changed the user-level client configuration after the removal THEN THE SYSTEM SHALL put the rule back as it was.
     tier:   T0
     verify: cargo nextest run -p minimal secret_rm_puts_the_rule_back_when_the_item_stays
+  - IF `min secret rm` removed a rule, the store refuses to remove the item and another program changed the user-level client configuration after the removal THEN THE SYSTEM SHALL keep that file as it is, and say that the rule was not put back and which table to add to the file to keep it.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_rm_keeps_a_later_edit_when_the_item_stays
   - IF `min secret rm` removed a rule and the store holds no item for `<id>` THEN THE SYSTEM SHALL keep the rule removed and say that it removed the rule and that the store held no such item.
     tier:   T0
     verify: cargo nextest run -p minimal secret_rm_removes_an_orphaned_rule
