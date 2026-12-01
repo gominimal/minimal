@@ -909,6 +909,16 @@ Setting secrets
 - **BEP-053** WHEN `min secret rm <id> [--store <s>]` completes THE SYSTEM SHALL have removed the item from that store.
   tier:     T0
   verify:   cargo nextest run -p minimal secret_rm_removes_item
+  <!-- gominimal/arch#209 (638b24f): a rule that outlived its item would hand its registration to the next `set` of that identifier, so the rule `set` wrote goes with the item -->
+  - WHERE the user-level client configuration holds the `[secret-store-rules]` rule for `<id>` in the host store, WHEN `min secret rm <id>` completes THE SYSTEM SHALL have removed that rule with the item, and SHALL keep every other rule.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_rm_removes_its_rule_with_the_item
+  - IF `min secret rm` finds a rule to remove, `--yes` is absent and the terminal gives no confirmation, THEN THE SYSTEM SHALL refuse the command and change neither the item nor the rule.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_rm_removes_its_rule_with_the_item
+  - IF `min secret rm` removed a rule and does not remove the item THEN THE SYSTEM SHALL put the rule back as it was.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_rm_puts_the_rule_back_when_the_item_stays
 
 - **BEP-091** WHERE the host is Linux THE SYSTEM SHALL keep each item of the host's native store in the user's Secret Service, under its identifier, for `min secret set`, `min secret list` and `min secret rm` and for the proxy's read of a store reference.
   tier:     T0

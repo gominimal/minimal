@@ -1402,10 +1402,11 @@ teardown() {
   [ -n "$RETIRED_SEED_DIR" ] && rm -rf "$RETIRED_SEED_DIR"
   [ -n "$GRANT_SEED_DIR" ] && rm -rf "$GRANT_SEED_DIR"
   # The store-reference proof's Keychain item is in the developer's real
-  # Keychain, not under $WORK. Its rule is in $XDG_CONFIG_HOME, which the
-  # `rm -rf "$WORK"` below removes. `min secret rm` uses only the host store
-  # and starts no daemon, so it runs after the stop above.
-  [ -n "$SR_ID" ] && mnl secret rm "$SR_ID" </dev/null >/dev/null 2>&1
+  # Keychain, not under $WORK. `min secret rm --yes` removes it and its rule
+  # in $XDG_CONFIG_HOME, which the `rm -rf "$WORK"` below removes anyway.
+  # It uses only the host store and starts no daemon, so it runs after the
+  # stop above.
+  [ -n "$SR_ID" ] && mnl secret rm --yes "$SR_ID" </dev/null >/dev/null 2>&1
   [ -n "$PROXY_ENV_SEED_DIR" ] && rm -rf "$PROXY_ENV_SEED_DIR"
   # The round-three walk's planted audit segment: a proxy start refuses a
   # log that holds it, so a run that died with it in place must not keep it.
@@ -15164,7 +15165,7 @@ proof_bep_store_reference_end_to_end() {
   SR_SID="" SR_ID="$sr_id"
   sr_cleanup() {
     [ -n "$SR_SID" ] && mnl box rm --force "$SR_SID" >/dev/null 2>&1
-    [ -n "$SR_ID" ] && mnl secret rm "$SR_ID" </dev/null >/dev/null 2>&1
+    [ -n "$SR_ID" ] && mnl secret rm --yes "$SR_ID" </dev/null >/dev/null 2>&1
     [ -n "$GRANT_SEED_DIR" ] && rm -rf "${GRANT_SEED_DIR:?}"
     GRANT_SEED_DIR=""
     return 0
@@ -16587,7 +16588,7 @@ proof_bep_dns_steering_through_the_box_zone_resolver() {
   bz_cleanup() {
     [ -n "$BZ_STORE_SID" ] && mnl box rm --force "$BZ_STORE_SID" >/dev/null 2>&1
     [ -n "$BZ_GIT_SID" ] && mnl box rm --force "$BZ_GIT_SID" >/dev/null 2>&1
-    [ -n "$BZ_ID" ] && mnl secret rm "$BZ_ID" </dev/null >/dev/null 2>&1
+    [ -n "$BZ_ID" ] && mnl secret rm --yes "$BZ_ID" </dev/null >/dev/null 2>&1
     BZ_STORE_SID="" BZ_GIT_SID="" BZ_ID=""
     [ -n "$GRANT_SEED_DIR" ] && rm -rf "${GRANT_SEED_DIR:?}"
     GRANT_SEED_DIR=""

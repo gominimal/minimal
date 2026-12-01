@@ -200,8 +200,8 @@ pub fn user_config_path(global: &GlobalArgs) -> PathBuf {
     resolve_minimal_config_dir(global).join("config.toml")
 }
 
-/// What [`write_store_rule`] changed: the file it wrote, after any
-/// symlink, with its bytes before and after the write.
+/// What [`write_store_rule`] or [`remove_store_rule`] changed: the file it
+/// wrote, after any symlink, with its bytes before and after the write.
 /// [`restore_config`] puts the old bytes back.
 #[derive(Debug)]
 pub struct ConfigSnapshot {
@@ -279,6 +279,52 @@ pub fn write_store_rule(
     })
 }
 
+/// Remove the `[secret-store-rules.<id>]` rule from the client
+/// configuration at `path` (`min secret rm`). Every other line of the file
+/// stays as it is, and a `[secret-store-rules]` table that the removal
+/// leaves empty goes too. The file is replaced in one rename, so a failed
+/// write leaves the old file. A symlinked file is written at its target.
+/// Returns the file as it was before, or `None` when there is no file or
+/// no rule for `id` in it, and nothing was written.
+///
+/// # Errors
+///
+/// A file that is not read or does not parse, or a write that fails,
+/// naming the path.
+pub fn remove_store_rule(path: &Path, id: &str) -> Result<Option<ConfigSnapshot>, anyhow::Error> {
+    let file = write_target(path);
+    let before = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => anyhow::bail!("read `{}`: {e}", path.display()),
+    };
+    let text = std::str::from_utf8(&before)
+        .map_err(|e| anyhow::anyhow!("parse `{}`: {e}", path.display()))?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| anyhow::anyhow!("parse `{}`: {e}", path.display()))?;
+    let key = boxes::core::bep::STORE_RULES_TABLE;
+    let Some(table) = doc
+        .get_mut(key)
+        .and_then(toml_edit::Item::as_table_like_mut)
+    else {
+        return Ok(None);
+    };
+    if table.remove(id).is_none() {
+        return Ok(None);
+    }
+    if table.is_empty() {
+        doc.remove(key);
+    }
+    let written = doc.to_string().into_bytes();
+    write_config_bytes(&file, &written)?;
+    Ok(Some(ConfigSnapshot {
+        file,
+        before: Some(before),
+        written,
+    }))
+}
+
 /// `rule` as a TOML table, with the fields in the order the docs show.
 fn store_rule_table(rule: &boxes::core::bep::StoreRuleConfig) -> toml_edit::Table {
     let mut table = toml_edit::Table::new();
@@ -324,7 +370,7 @@ pub fn restore_config(snapshot: &ConfigSnapshot) -> Result<(), anyhow::Error> {
     };
     if now.as_deref() != Some(snapshot.written.as_slice()) {
         anyhow::bail!(
-            "`{}` changed after min secret set wrote the rule, so it was left as it is",
+            "`{}` changed after min secret changed the rule, so it was left as it is",
             path.display()
         );
     }
@@ -566,6 +612,30 @@ mod tests {
 
     /// BEP-079: an edit made after the rule write is not lost by the
     /// restore. The restore refuses and names the file.
+    // `min secret rm`: the last rule goes with its table, other settings
+    // stay, and a file or rule that is not there changes nothing.
+    #[test]
+    fn remove_store_rule_keeps_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(remove_store_rule(&path, "claude").unwrap().is_none());
+        assert!(!path.exists());
+        let text = "provider = \"local\"\n\n[secret-store-rules.claude]\n\
+                    authorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\n";
+        std::fs::write(&path, text).unwrap();
+        assert!(remove_store_rule(&path, "other").unwrap().is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let snapshot = remove_store_rule(&path, "claude")
+            .unwrap()
+            .expect("removed");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "provider = \"local\"\n"
+        );
+        restore_config(&snapshot).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
     #[test]
     fn secret_set_partial_failure_restores_both_keeps_later_edit() {
         let dir = tempfile::tempdir().unwrap();
@@ -574,7 +644,7 @@ mod tests {
         let snapshot = write_store_rule(&path, "claude", &sample_rule()).unwrap();
         std::fs::write(&path, "# edited\n").unwrap();
         let err = restore_config(&snapshot).expect_err("the file changed");
-        assert!(format!("{err:#}").contains("changed after min secret set wrote the rule"));
+        assert!(format!("{err:#}").contains("changed after min secret changed the rule"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# edited\n");
     }
 }
