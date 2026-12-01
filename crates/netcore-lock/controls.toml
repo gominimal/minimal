@@ -4,7 +4,8 @@
 # A field left out has its default (controls.py DEFAULTS): clause and what empty, kind verus, confirmed seeded.
 # controls.py --format writes this file in this layout; --confirm writes it the same way.
 # `runs`: the run files of results/ that count; controls.py --check binds each live control to its one row there.
-runs = ["run-4"]
+runs = ["run-5"]
+kani_runs = ["kani-1"]
 [[control]]
 id = "added:A10"
 module = "added"
@@ -247,7 +248,7 @@ what = "a new admission is no longer known to be for an address that passed the 
 fail_in = ["theorem_ta5_a_new_admission_passed_the_check", "lemma_passing_from"]
 state = "live"
 reason = "TA5 gets passes(addrs[i]) only from lemma_passing_from; without it the choose and the final disjunct fail. The lemma's own recursive step also chooses with passes, so its body likely fails too; TA5 is its only caller."
-confirmed = "run-4"
+confirmed = "run-5"
 edit = [{file = "answer.rs", text = "        exists|i: int| 0 <= i < addrs.len() && #[trigger] addrs[i] == passing(addrs, box_zone, rules, own)[k]\n            && passes(addrs[i], box_zone, rules, own),", replacement = "        exists|i: int| 0 <= i < addrs.len() && #[trigger] addrs[i] == passing(addrs, box_zone, rules, own)[k],"}]
 [[control]]
 id = "added:M-10"

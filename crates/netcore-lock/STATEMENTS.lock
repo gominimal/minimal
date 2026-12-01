@@ -937,14 +937,14 @@ Kani code: mod proofs
       use super::*;
       kani fn piece2  sha256 0c241e1987b3671e79f6072fc59ec3d25241f70054c8d104fbbba4ffd32c3f91
       kani fn kani_a_piece_agrees  sha256 e5379f10795bdac66d6a941fa2ec77fdd169a2c2ae5c22cbc7d848af9eccd19e
-      kani fn kani_only_capitals_are_lowered  sha256 3c9d35f528eaab5eaf0e9f10d68490e4e7a2c2c7e107d60f33be1ac845a072e3
-      kani fn kani_words_are_big_endian  sha256 908a4425a7348cf62fe9801f0d727c55840192241c92195da5f3addd831c5566
+      kani fn kani_only_capitals_are_lowered  sha256 d11d86db668765011cc9cec8026fb11a4265662b07c81d3fe558a6183cfd43e3
+      kani fn kani_words_are_big_endian  sha256 d050bb09a3382499444ee54d43b7532c86a876167a1e397538e71704548e64af
       kani fn kani_same_is_equality  sha256 d4692c7af8ec71fecbfdba7042219115f62be31b747eb411857c857d0a870943
-      kani fn kani_too_short_is_unread  sha256 86749130ac157c4a1287834b68ba1426c2df3f87eaa9bae751e590271991f600
+      kani fn kani_too_short_is_unread  sha256 8eec8df9c50272b67b5cd150f00a5d0ff8904ad5ae4e1bc34729e547d1a90f29
       kani fn written  sha256 afde0a6baa67e2bd9b8f20c2f961d55aa742118bb1c54537171c20f37dd0b93e
-      kani fn kani_a_written_answer_gives_its_address  sha256 d1060fd3e0baf6382b00fe97e6f8dbaafe55ba3dd0b8308378942c644e186339
+      kani fn kani_a_written_answer_gives_its_address  sha256 4ccbdcbea604aefae7373b5ff1210f8e2d8ed16efbf7810e797f8f2cd75886f3
       kani fn kani_a_failed_answer_is_unread  sha256 c61f1b8cd75378ca128de62dfeddea1e5934cd62376fb81a793b115eb440bbad
-      kani fn kani_no_counted_record_reads_nothing_more  sha256 56fd77fe1259816fc2f80a21a9e43ec0a3768a2be811792ea187371fd50d1ca8
+      kani fn kani_no_counted_record_reads_nothing_more  sha256 ee9b56297cb38b9294402bc9cd376e43a21eef0fe46f85c99639723320bf4938
   }
 
 
@@ -1105,7 +1105,7 @@ Kani code: mod proofs
       mod heavy {
           use super::*;
           kani fn count2  sha256 f6bc82ce53193104bfa71e6b4632c12b3ead3394425c051652e74fe7e6c8363e
-          kani fn kani_too_short_refuses  sha256 c097287f5b5761b8dc40f109b0e89b3cadebcdeda926f4dbf490c13e07db582e
+          kani fn kani_too_short_refuses  sha256 2c766fc27670067aa537e6830fb6934751713e50356fb60feed9d8ecff965776
           kani fn kani_a_bad_header_refuses  sha256 3eb8e81d6fd560d73fc3145aac9fb1c36a6e6acb2941baf705b7a5065afbdb76
           kani fn kani_one_shortest_question_agrees  sha256 463aadb29017a3987a78eb7295dc917416aea62d9f6162ec5e3731d372a98068
       }
@@ -1116,7 +1116,7 @@ Kani code: mod proofs
       kani fn put_good  sha256 3f3b86a52e99fa963538f07f10e893a24f6c82485638af354674f8c6fe90cb26
       kani fn kani_the_second_question_decides  sha256 cf5cc488b512b59a4738371bf6e4570fee1d943b6e507b7b376224e199886977
       kani fn kani_a_bad_first_question_refuses  sha256 847314434cd1b28ab887e7066d37e372f159f094af92dc80869ccf310b325512
-      kani fn kani_a_third_question_with_no_room_refuses  sha256 cdde7de66a484521acdbf2d96858acca1cc0bb9d2090e00bddfa9a7049b18ae2
+      kani fn kani_a_third_question_with_no_room_refuses  sha256 dfce80cce2a051f6a874c043c3a7f60a45b5c828ae2e3ba1ac56e70f9f67d136
       kani fn kani_a_broken_apex_refuses  sha256 b2f2957fa323b206a71411583ee6ba4ef1f03abfcbbacd713e0d3afa7836a9fa
   }
 
@@ -2035,9 +2035,9 @@ Kani code: mod proofs
       const QUOTA: u8 = 7;
       const FLOOR: u8 = 8;
       const FLAGS: u8 = 9;
-      kani fn kani_key_injective  sha256 7d037cc093b2349ff1bcb7cd4594b0513a6e8aee007db78bb40f3269275a6686
+      kani fn kani_key_injective  sha256 e50ee3a9db15856b0fc5013ba76cc199ab9dfba9265574708cf4b6399364323d
       kani fn key2  sha256 4c636395aa8ea85469415705ada41a5a7b012d014321fbabc5c6f7ca0a1aab4b
-      kani fn kani_flow_key_is_the_three_fields_side_by_side  sha256 dc62872d9e9d3ba0078b3148e3ef22c72f2d2619348ce126c730a6be613768d9
+      kani fn kani_flow_key_is_the_three_fields_side_by_side  sha256 6b3176626c5f84c767d6069d4c1839c71fdfe4835f4b0d4110d15acde75ef643
       kani fn any_conversation  sha256 77793b160891754d042a76a5a65eac4a9b441e07ea23f1fbd7a339b4686566b1
       kani fn flows_shaped  sha256 9199a1c955d2d11a167d36d1110ac264c64b178019bd40fc5b9d962f20ed0df6
       kani fn flows_unmarked  sha256 e66ec8c8a944fbda4dd57f20911fc4ca5c01946f0691e5ee238f749020a61471
@@ -2062,6 +2062,7 @@ Kani code: mod proofs
                   #[kani::unwind(8)]
                   fn $name() {
                       let _ = victim_of(flows_shaped($cap, $m, $cap));
+                      kani::cover!(true);
                   }
               };
           }
@@ -2521,7 +2522,7 @@ Kani code: mod proofs
       kani fn reference  sha256 81c8c39a07b17b70a706a42abfc57ad7b62e24c26a51ff293dc5bf86068bf0e9
       kani fn reference_dport  sha256 05abbfa285dcbbcfdf1e3b08e2e86970157fcc23205ab753d274ec22b99842a3
       kani fn reference_arp  sha256 360606bad4d6f5f816ec7d10066651aafb369de3e70e22b6f33cd0b15cae899f
-      kani fn kani_parse_frame_matches_the_reference  sha256 232b0d99559551fa5a2fc2b5876141e44216eb3d3dc454c6c10b645cc48a58bf
+      kani fn kani_parse_frame_matches_the_reference  sha256 6bb6238f39470e482669eeb85c4b70996599444ca6324de0ebac19059834cae7
   }
 
 
@@ -4203,7 +4204,7 @@ Kani code: mod proofs
               shape!($check, c3_6_3, 3, 6, 3);
           };
       }
-      kani fn kani_notes_key_and_acknowledgement_agree_with_a_second_spelling  sha256 26c0c616638e80556876ea91e6b2dda506c45c263f6325e54a44526cbff776b5
+      kani fn kani_notes_key_and_acknowledgement_agree_with_a_second_spelling  sha256 5590d6b1eccf96e609acf9a8a50b46d898010e23ee463747020e5ae00b733618
       #[cfg(feature = "kani-full")]
       mod refusal_step {
           use super::*;
@@ -5510,7 +5511,7 @@ Kani code: mod proofs
   #[cfg(kani)]
   mod proofs {
       use super::*;
-      kani fn kani_plan_a1  sha256 d6cdb89099c62d128152bbaf2245368d0f63bac8bf3cbe2e0f698cd663575244
+      kani fn kani_plan_a1  sha256 d3bf2d751a78e43783d70598b04efcd7f8d5b34080cccca2db6bfe9dbe1a03fb
   }
 
 
@@ -5551,9 +5552,9 @@ items, in order:
     }
   pub struct Outcome {  @ #[cfg_attr(verus_keep_ghost,verus_verify)]
         policy: Effective,
-        pub skipped_allowed: Vec<usize>,
-        pub skipped_denied: Vec<usize>,
-        pub host_address_unenforced: bool,
+        skipped_allowed: Vec<usize>,
+        skipped_denied: Vec<usize>,
+        host_address_unenforced: bool,
     }
   pub struct Unenforced {  @ #[cfg_attr(verus_keep_ghost,verus_verify)]
         policy: Effective,
@@ -8204,7 +8205,7 @@ axioms/REGISTRY.md:| Id | The kernel relies on | Rests on it | Check | State |
   | NC33 | `Flows::new` is given five windows with `tcp_closed_ms <= tcp_closing_ms <= tcp_idle_ms`, all above zero | That a box has a reply table: `Flows::new` refuses any other order with `None`. No theorem rests on the values | `a_new_configuration_holds_no_row_no_exposure_and_the_baseline_is_not_in_force`: with the windows in any other order no configuration is made, and this test and every test that makes a registry fail | tested |
   | NC35 | A caller that sets a long `tcp_idle_ms` (hours) also sets `evict_after_ms` | Nothing in the kernel. With a long idle window and no floor, a table of idle connections refuses new clients until they expire | `tcp_idle_ms` is a constant of five minutes and `evict_after_ms` is unset, so the condition does not arise. No test would notice the idle window raised without a floor | by construction |
   | NC40 | The `own` addresses given to `answer::answer` are the switch's own, `box_zone` is false for every answer, and the list of addresses is one `rebind::floor` returned for the answer's addresses: a box's DNS tables admit no address in 100.64.0.0/10, and a box's reach to another box is the box-name rule's | TA1 to TA5 as claims about names: the rebinding check reads both. GD2 as a claim about an answer: `answer::answer` does not apply the floor | Tests at the call site: `a_box_zone_name_answered_with_a_boxs_address_admits_nothing` (the box's address kept out, by the floor the caller applies first; the public address in the same answer admitted, which only `box_zone` false gives); `an_answer_naming_the_plans_own_block_admits_nothing` (the floor: on a plan outside 100.64.0.0/10 an address of the plan's block is admitted nowhere, and the same answer's address outside the block is admitted). The `own` addresses are the gateway and the host alias, read from the plan the configuration holds; both are in the plan's block, which the floor has taken out of the list | tested |
-  | NC41 | The bytes given to `dnsa::answer_addresses` are the whole UDP payload of a reply that came from the plan's resolver | DA1 to DA4 as claims about an answer: the reader reads what it is given and does not know where it came from | Tests at the call site. The source address and port: `an_answer_from_another_hosts_port_53_admits_nothing_in_the_kernels_table`. The whole payload: `a_reply_split_in_two_admits_nothing_and_the_same_reply_whole_admits` (an answer is read only from a datagram that is not a fragment) | tested |
+  | NC41 | The bytes given to `dnsa::answer_addresses` are the whole UDP payload of a reply that came from the plan's resolver, or, for a reply the reader gave back as failed, a copy of that payload with the response code cleared, read for its question alone: its addresses are discarded | DA1 to DA4 as claims about an answer: the reader reads what it is given and does not know where it came from | Tests at the call site. The source address and port: `an_answer_from_another_hosts_port_53_admits_nothing_in_the_kernels_table`. The whole payload: `a_reply_split_in_two_admits_nothing_and_the_same_reply_whole_admits` (an answer is read only from a datagram that is not a fragment) | tested |
   | NC42 | A caller of `egress_first` acts on `Arm::RowDns` and `Arm::CohortDns` as drops and asks no judge | EP3: the judges do not know that refusal | Tests at the call site: `a_row_dns_frame_reaches_no_table`, `a_cohort_dns_frame_reaches_no_table`, `deny_all_row_query_outside_zone_dropped_host_side` | tested |
   | NC43 | What a `finish_*` call is given is what `egress_first` or `ingress_first` returned for the frame's bytes, unaltered | RT2 and every statement about ports, which hold of the facts read from bytes, and FN1's lifts, alias state and row index, which the calls read from that value: the frame types have public fields | The value `egress_first` or `ingress_first` returns is passed to the second call in the same function, and the daemon builds or changes no frame value | by construction |
   | NC44 | The tables handed to `finish_row`, `finish_node`, `finish_cohort` and `finish_ingress` are the tables of the box `egress_first` or `ingress_first` named, and the three tables handed to any of them or to `answer::answer` have one owner (`judge::tinv`, which each call requires; the fields of `BoxTables` are public). For the cohort's answer the daemon puts the cohort's DNS table in the node's tables for the call: the two have one owner under the mark spelling only, and the daemon records no such answer under the other spelling | FN1, FN2 and IS1 as claims about that box: `finish_row`, `finish_node` and `finish_cohort` compare the reply table's owner, and `finish_cohort` its DNS tables' owner too, with the address they decide for, and return `Misrouted` when it differs (FN1); two sets of tables with one owner's address, as the node's own and the node's row's are, pass alike. `finish_ingress` compares no owner: a frame is not dropped as another box's when the reply table's and the notes' owner is its destination (IG1). `answer::answer` compares no owner with an address: its guarantee is about the tables it is handed (TA1 to TA5) | `a_rows_tables_exist_exactly_while_a_row_holds_its_address`, which asserts that each of a row's three tables is owned by the row's address, each of the node's by the node's, and the cohort's DNS table by the address the cohort sends from; `a_frame_meeting_another_boxs_tables_is_dropped_and_said_as_an_error` | tested |
@@ -8225,7 +8226,8 @@ axioms/REGISTRY.md:| Id | What became of it |
   | NM5 | Was about a comparison this crate does not ship |
 
 ==== controls.toml (the runs that count; each control by id: its state, where it must fail, the run that confirmed it, and the sha256 of its canonical text, as `controls.py --digests` gives them)
-  runs ["run-4"]
+  runs ["run-5"]
+  kani_runs ["kani-1"]
   7b/fc3  retired  fail_in []  confirmed seeded  f878d98a7008656f372e5f8955464c3fe07ea157e72dfab5b0dc5347e4eea0ed
   7b/gs2  retired  fail_in []  confirmed seeded  efd0dd91f66a45217fb8aac18007d744e07ddff411ac2ca38f6997c1f6b1bea4
   7b3/f1  retired  fail_in []  confirmed seeded  d5fd6183ce4bb00668b4bc26b29aef8dc9d91549c1579d9a2ab19757731dee76
@@ -8267,11 +8269,11 @@ axioms/REGISTRY.md:| Id | What became of it |
   added:P-14  live  fail_in ["theorem_cv7_member_is_its_row","theorem_v9_no_protocol_admits_only_the_resolver"]  confirmed run-1  6ff69517669ae933ba47cdb1282bd4c561f979f391271bd75117c9ce8fee391a
   added:P-2  live  fail_in ["end_of_name"]  confirmed run-1  71c73d4f7f10961d881becd1dcb35c7f33322eac782c21f0d6c1540f4fde273e
   added:P-3  not_cuttable  fail_in []  confirmed seeded  9405cddfa4efd50f8d35914e84fbb362e7bc1a4c6fcea53dcc3e4d934b6088fb
-  added:P-4  live  fail_in ["zone_query"]  confirmed run-1  b5a8283482fbbc5af01591aa7780d6f7bbd52c49d539e872c0662c3dc32f781b
+  added:P-4  live  fail_in ["zone_query"]  confirmed run-1  17d1e8a2c8ce398f8c88d2b05bf7309ae8954cf47a50e4b4f21ac154f4119998
   added:P-5  live  fail_in ["question"]  confirmed run-1  9a252b4dd8499cd92ce3ae25d1ed1fea490fa5d4ac7162c90d3ec3682220ec51
   added:P-6  live  fail_in ["question"]  confirmed run-1  f69efa8b00e11fa8668a151a98b67ad7fb97a6fc9c09cf376194f442ee5e9087
   added:P-7  live  fail_in ["end_of_name"]  confirmed run-1  8413deaa38dc5b2c3961ce3ec10744754054b52eb962389017777af90f2b8799
-  added:P-8  live  fail_in ["zone_query"]  confirmed run-1  7217c3c7a3424cf8dceeed808350a561cf98f3a7d9f385fd2f1c092833003d11
+  added:P-8  live  fail_in ["zone_query"]  confirmed run-1  bb6b6a459ff0e2011b62cfe47679c9afa53629ca285fb8c381abcdc7b45d3e64
   added:P-9  live  fail_in ["theorem_dq4_every_question_is_for_a_zone_name"]  confirmed run-1  d19f0fcde95485042469383cc617ee3dfb705a72c291756b9c6cdf7303e4a363
   added:R-1  live  fail_in ["enforced"]  confirmed run-1  d8a36790d096dab52866f33eefb046e72862ec83e94c40fdad58102f68cf388c
   added:R-2  live  fail_in ["enforced"]  confirmed run-1  0723b4bc0730cc4025a3858f7fa353c65969ed1ab26d5dbf03d1bc232cb70f86
@@ -8297,7 +8299,7 @@ axioms/REGISTRY.md:| Id | What became of it |
   added:T2-7  live  fail_in ["admission"]  confirmed run-1  83da500bed9650dc72a7ffd156dee94deff124b4a5bf17b6820c3f20ea85537e
   added:V1-1  retired  fail_in []  confirmed seeded  78bdbf1d5969dcc626f1e0f422d376f09d269e8401f8c7362d93ac6bd90bf405
   added:V1-2  live  fail_in ["parse_udp"]  confirmed run-1  6dfdd4d9f50d1425d6fb69f9196485d496440009e726039135b3e85252760d35
-  added:V1-3  live  fail_in ["parse_l4"]  confirmed run-1  146f5bbeb34fb39b5eb39de764788508df2556ff1600d4ae8bd72fada2ce0613
+  added:V1-3  live  fail_in ["parse_l4"]  confirmed run-1  a4b8c98d2540491008619a21a2871d33ff0921354023962fc82a05f27ed3495b
   added:V1-4  live  fail_in ["parse_udp"]  confirmed run-1  6cb2119c63f3b24aee2da27ad52b06ade0bcf5e4912fa9d3d96e434ac26bd871
   added:V1-5  live  fail_in ["lemma_l4_udp","parse_udp"]  confirmed run-1  809538ca23f841caaefb94e6184e7da388d69834ea8c6b2f8ea9924e05be4f29
   added:W1-1  live  fail_in ["box_ruled"]  confirmed run-1  d7e280603f8944389f581813903ca513e174b09243d56c3d9d105b0a3a40a5c2
@@ -8307,13 +8309,13 @@ axioms/REGISTRY.md:| Id | What became of it |
   added:W1-6  live  fail_in ["lemma_box_rule_other"]  confirmed run-1  a1a5e12238b29333d810b156f4ac3e46f7aba03e22eca714f3fe31dcb3df2c3a
   added:W1-7  live  fail_in ["lift"]  confirmed run-1  aa8c0a14eda58f078da0b68f9c691fb5077f71e1a6320814d939e99eb2a9b8c1
   ag-cPL2-DA1  live  fail_in ["piece"]  confirmed run-1  f8140b8b1257a131c0bfadb5ce60f4598b2dbed6cdd33b735cab0d312483d7da
-  ag-cPL2-DA10  live  fail_in ["answer_addresses"]  confirmed run-1  20884f91eef2455428516f8f76c424ce3b39b8e43b288f96547ef71c258b298f
-  ag-cPL2-DA11  live  fail_in ["lower_byte"]  confirmed run-1  db61444554a0d5cd25c9dc8a7562b8855fef4097f9d33cc8e20232fbcb7349be
-  ag-cPL2-DA11b  live  fail_in ["lower_byte"]  confirmed run-1  15110c7be41465dc92e8d8dbbc55e91ffab8500d26969f2d3a282db1551eb77c
+  ag-cPL2-DA10  live  fail_in ["answer_addresses"]  confirmed run-1  c10182f8dacfb185c90821a9f22a035ad8a676401e54191c663812e966d28606
+  ag-cPL2-DA11  live  fail_in ["lower_byte"]  confirmed run-1  25a8ea5f8309b2c67a27fc4d3d9f6c6218ddfb75e6ef07157376c62e38a016dc
+  ag-cPL2-DA11b  live  fail_in ["lower_byte"]  confirmed run-1  a3c1c0fbb37e1e6e5662090ecdf8b96172153548cbd6c626744801817647f8e3
   ag-cPL2-DA2  live  fail_in ["take"]  confirmed run-1  92c22432a91d4a0566b32ec599822094d09477eb0296f20857505b7e1ccf3772
   ag-cPL2-DA3  live  fail_in ["take"]  confirmed run-1  47cd1d8ab612a8f197685a621e0335c961486e9e371b7833bc1b469eabca729f
   ag-cPL2-DA4  live  fail_in ["take"]  confirmed run-1  2101bb28c059404fd90de487a74065a4da499b60e73857d734da72d55b638e2c
-  ag-cPL2-DA5  live  fail_in ["read_opening"]  confirmed run-1  999575fd5f18c7cc2ac44940a55bb452e731d7c4f4cebe8682ae25a889c1ec37
+  ag-cPL2-DA5  live  fail_in ["read_opening"]  confirmed run-1  9101224420dc306a99e1910268c2abda73eb8eaed0fbc062d61c293c1de0b2ee
   ag-cPL2-DA6  live  fail_in ["take"]  confirmed run-1  b1ae4bf7c36d2a6d46f9d00d171e8d08e1f3cf69d544413cc48bd57e91a67176
   ag-cPL2-DA7  live  fail_in ["copy_label"]  confirmed run-1  3b84bcca70d53453d39d7972646fcd99768562c3026e8982380cf806ffd4dc72
   ag-cPL2-DA8  live  fail_in ["theorem_da3_addresses_come_from_the_chain"]  confirmed run-1  56f501292f1d551772bebfffd8644edc5c9e51a2c2e0f75e32965a53402cce6c
@@ -8345,7 +8347,7 @@ axioms/REGISTRY.md:| Id | What became of it |
   alias:8  live  fail_in ["theorem_ao3","theorem_ao5"]  confirmed run-1  51e877de1a74af04462f4913ea63de688d81606a879f7610f575898cc1fe61ae
   alias:9  live  fail_in ["theorem_ao4","theorem_ao5"]  confirmed run-1  d6bc859388a572323594ef0d0bdcdeb072ae79fe7b1faa8a079e88c529560d33
   answer:Z-1  live  fail_in ["theorem_ta4_no_room_is_quota_or_capacity"]  confirmed run-1  793a6f9e4a563b12f42120eed410b8139fce81b3fb7a62a1c2ee565e40c32ba9
-  answer:Z-2  live  fail_in ["theorem_ta5_a_new_admission_passed_the_check","lemma_passing_from"]  confirmed run-4  1dca67719a6ec943f79bb0b83b139aeedfd17a80ca5cb61a0f49f83e9cd88d8b
+  answer:Z-2  live  fail_in ["theorem_ta5_a_new_admission_passed_the_check","lemma_passing_from"]  confirmed run-5  1dca67719a6ec943f79bb0b83b139aeedfd17a80ca5cb61a0f49f83e9cd88d8b
   cohort:1  live  fail_in ["decide_cohort"]  confirmed run-1  44813ce4999ace467d7ef1aa393887d9fa20a77c78b05c2e09dd118816bc1b6b
   cohort:10  live  fail_in ["theorem_cv3_named"]  confirmed run-1  c4ff5910f8f7bccd89da7bc01ffe6330d052ffcd0b862453d84ef34fb01867a3
   cohort:11  live  fail_in ["theorem_cj2_no_port_opening_admits_a_frame_without_ports","theorem_cv4"]  confirmed run-1  e3cc3df99705c8996565997255f9e97d7530951d68ceb8bd466e7ecc4418a0d2
@@ -8390,7 +8392,7 @@ axioms/REGISTRY.md:| Id | What became of it |
   flow:10  live  fail_in ["step_live"]  confirmed run-1  14904975e6ac66339d8a9666be78fc4835d8d41c19253ab205bd85f798024cbe
   flow:11  retired  fail_in []  confirmed seeded  d7693ec683bc2a49c5beb96b57f66053ab5881a78a9bc131889d5a0a4cb046f5
   flow:12  retired  fail_in ["Pool::set_at"]  confirmed run-1  2951fbacb8df9ab82da21186a1a60c85588d7a89011af82249ee1ea896abd26c
-  flow:13  live  fail_in ["flow::key"]  confirmed run-1  fe6cb6ca7843c5d44b6bce9398b1bd816d3fd3b38f7e0f4afe2b10f717a0646f
+  flow:13  live  fail_in ["flow::key"]  confirmed run-1  fd44ee98eb8db9656f2e3bced6167ee4711801cef21899aa813856783b8b6614
   flow:13b  live  fail_in ["lemma_at_port_key","lemma_key_injective"]  confirmed run-1  1aaaaaf5a6407d877178e463bb247401b617b6196bf25069433d87e592b1bbdc
   flow:14  retired  fail_in []  confirmed seeded  1dbe2c7516b74865e15a8f5071f5f690b292c70451036a291a6ae54667fcafe8
   flow:14'  live  fail_in ["Flows::new"]  confirmed run-1  b816266e695daa3f21992df7f2fcf50f7c50f9346848ec7e6e06669897482330
@@ -8507,17 +8509,18 @@ axioms/REGISTRY.md:| Id | What became of it |
   flowflag/g19  retired  fail_in []  confirmed seeded  a4441ca7bb99ef12d582c211d5ace5f321d617e4b854485d7bf8cb6dd5e0f871
   flowflag/g20  retired  fail_in []  confirmed seeded  d2f6195a0652125968e2a4bdfb8ad962d082dd9ef235579bd5e7bdefcadcc98d
   flowflag/g23  retired  fail_in []  confirmed seeded  ac50da97ad52902978676c935dc27e19a0f1538969cb2985e8183df918f75902
-  frame2/c11  live  fail_in ["parse_l4"]  confirmed run-1  1964e98da28765179c0d2cd004eedcf9dfcf9e923b1dbd3c990a82ad8c315c4f
-  frame:1  live  fail_in ["parse_frame"]  confirmed run-1  5289eb2b71b6d8342c69b3b27f23a00a86e464d834eff19af4ceefd859c00263
-  frame:10  live  fail_in ["parse_l4"]  confirmed run-1  1f6916d49cbfb57e1c7dc84aedd740feae000dbf7ccfd8165adf8f0a7ac8976d
+  frame2/c11  live  fail_in ["parse_l4"]  confirmed run-1  26f1fccddf4cd2be9ea4b6d4636ea43327b4c34019367b39e8ce1f82ce26260d
+  frame:1  live  fail_in ["parse_frame"]  confirmed run-1  38a1ff72073a88060b3e04764d22b85c5de37215b87c5690b94601e0825ebec3
+  frame:10  live  fail_in ["parse_l4"]  confirmed run-1  9f99df5a9a0466a88c4b1ab42b30ed0c3f66209e7d94fe5100fc87da432b4146
   frame:11  live  fail_in ["parse_udp"]  confirmed run-1  4a269641416a6547b0b5f6d44b3e4ce1f8c582da2fd17496e5b42c1500d81e46
   frame:12  live  fail_in ["parse_frame"]  confirmed run-1  d97f184184019fa857906c79dc2ace75556408a71fe432d3492eef648c6952c0
-  frame:13  live  fail_in ["parse_frame"]  confirmed run-1  0022a1169dcbcf896300cdca3126ea97e5b8988bf3a99bc3033894c81fbaae19
-  frame:14  live  fail_in ["parse_frame"]  confirmed run-1  76f0c61f089789bbf2d21a188109c60ffe58d71c1b7cd857f00a9c19cb06fc6f
-  frame:2  live  fail_in ["parse_frame"]  confirmed run-1  befcd35e33f39c7f18bbda9d485b6841d4b71d335ac3d762b6d733d1387df3ad
-  frame:3  live  fail_in ["parse_frame"]  confirmed run-1  745d5c3bbb4f3dbb4ea9191b492d139628d7a0d2b710a1131b6044d181836279
-  frame:4  live  fail_in ["parse_frame"]  confirmed run-1  aa8fc4b3efe90e949c5a994dc237a8a8c02af631feb87c3a15eede841ff47098
-  frame:5  live  fail_in ["parse_l4"]  confirmed run-1  62f81f1e73ae944fb50a38c20c2d47645714055d33ce10a9f07b32595cf6b245
+  frame:13  live  fail_in ["parse_frame"]  confirmed run-1  6e1e9763cbe4c1f56ef3aecf6d523a949b5cdedadd9ab2310e45909098c0c43a
+  frame:14  live  fail_in ["parse_frame"]  confirmed run-1  d6b403319f6110a0d3dc132ee8a1c70281318fba4ac1c7983e5a8533e14a17bb
+  frame:15  live  fail_in ["parse_frame"]  confirmed seeded  6163345fab90eaa1b64e1851c749920f028420d41d3a4090aeb631c83f87f8f7
+  frame:2  live  fail_in ["parse_frame"]  confirmed run-1  a506e36cf80816187e4b2d29c4bb5758c952074a06aa4d40529a2fddcb89c964
+  frame:3  live  fail_in ["parse_frame"]  confirmed run-1  ee15e8c68901098760946ba9ed58388f5797803534da4ca41d47bfe0cf9bbbb3
+  frame:4  live  fail_in ["parse_frame"]  confirmed run-1  935b5fcd3cd895235f0c0fadfe85321e41a055a8273ef814b2b68f13db8011c2
+  frame:5  live  fail_in ["parse_l4"]  confirmed run-1  aea70719c8f6237f5c97cee60059a32b332009c5778f13db51f05358decad88f
   frame:6  live  fail_in ["parse_l4"]  confirmed run-1  87da74f8ffc21513d0df21930af55d146751e0c0fc264e5da5a3a843ca453f08
   frame:7  live  fail_in ["parse_l4"]  confirmed run-1  bd13246465934d3c7a80269fa2b15d7daac2a84c2a93ab43e7f602e81807ae2a
   frame:8  live  fail_in ["parse_udp"]  confirmed run-1  67a4539bb1b7e76c6d20b0e889f9f8cb12603f105751ae9640731a3380dc4a0e
@@ -8861,7 +8864,7 @@ axioms/REGISTRY.md:| Id | What became of it |
   plan:2  live  fail_in ["first_lease","theorem_a1"]  confirmed run-1  8a7f9d65dcc147289aa2300bf525b1299dcf40507c5589b06fb4342b0a87e13c
   plan:3  live  fail_in ["block_size"]  confirmed run-1  1a7075885bca46117a49a98763e4535b42146e02523d57216724c5e5ae3ab787
   plan:4  live  fail_in ["broadcast","cohort","first_lease","gateway","host_alias","last_lease","lemma_reserved_inside","node","proxy_peer","theorem_a1"]  confirmed run-1  aa2ec3234a78c86ad747a6d5e765b1f8756115b2264ac70bf899bdeb091d350a
-  plan:5  live  fail_in ["Plan::new"]  confirmed run-1  6f54885a199ad2ba6df925e8f26ae014477c0ec00fda2979e543435a9f5aa6d8
+  plan:5  live  fail_in ["Plan::new"]  confirmed run-1  1430f8e97032b7ff777b4eea7985ce6fb9779f67d9c22adfc1df80eba2baf3ed
   plan:6  live  fail_in ["cohort","theorem_a1"]  confirmed run-1  accf9b488fd47b071791c90f6a8775c8994e0000b6cd9c485a9191921e60ddd4
   plan:7  retired  fail_in ["is_reserved"]  confirmed run-1  49fe83e8e1d8e8ba70e855fbd83b1689d89e52a40ea2d9ec474919fd27539acb
   plan:8  live  fail_in ["last_lease"]  confirmed run-1  ed83384b589b19d79b02b533b165a25e8b356ee7e9411260a586421c70ddc241
@@ -8898,7 +8901,7 @@ axioms/REGISTRY.md:| Id | What became of it |
   pr1/a05  not_cuttable  fail_in []  confirmed seeded  d5519efb82044c7252aeff80c925129de6d8472ec0a5e847056c74e932ebdad8
   pr1/c08  not_cuttable  fail_in []  confirmed seeded  462b3c33571b0e3aecf4c607a40ac6c24504374c48f106c3c7e3c5f02e4ec071
   pr1/c09  not_cuttable  fail_in []  confirmed seeded  b3c56aea43781c4f49a9bc6fa388b8a924aba33c66ddafc3cfd62a9f70d27c8a
-  pr1/c11  live  fail_in ["parse_l4"]  confirmed run-1  992b08001dee720929f8cd5f48cf227c27044e731137b2ff15bab1a523e1c588
+  pr1/c11  live  fail_in ["parse_l4"]  confirmed run-1  89b1caf8e01e86b8392d6b251593c020d4aaaec918adab6465bfce2147ca5709
   premise/pf1  live  fail_in ["lemma_l4_bounds"]  confirmed run-1  3750e138c65b2f00c7af59ab15a6c984dbec50f77ef423324620df947d8ab573
   premise/pf2  live  fail_in ["lemma_small_usize"]  confirmed run-1  a832961d71c2c0b52921b338753d43c6ff18f6432e576824856e7fb7331dcefa
   premise/pf3  live  fail_in ["lemma_l4_later"]  confirmed run-1  73a96632fe35fda1969a5dcb4f89e75bdcef8faa90571617bd3b89d20e75429a
@@ -8926,12 +8929,12 @@ axioms/REGISTRY.md:| Id | What became of it |
   rebind:B11  live  fail_in ["theorem_rb1_refused_ranges"]  confirmed run-1  75e8aa33d5e7f73a8734506558d1b59de2840dd1c11f8b7a7842d0c06ac4766d
   rebind:B12  live  fail_in ["theorem_rb1_the_ranges_no_name_may_name"]  confirmed run-1  dc6e885800aa7ae8d79267cfc05a656b623a30d65711cb15000e7800bcceb683
   rebind:B13  live  fail_in ["theorem_rb1_the_ranges_no_name_may_name"]  confirmed run-1  27de637622b869a21f0c022ca93248667d518564792b154e44e0819b2dbe0222
-  rebind:B2  live  fail_in ["rebind::rebind"]  confirmed run-1  62f7452ae242e0627b553d6d887bfd359a2bb66306f21334b6aa5362130cc418
+  rebind:B2  live  fail_in ["rebind::rebind"]  confirmed run-1  7aa1bb1108da8e5037f2e94ce53459a634360fd2124a806e43a26281cd13fdee
   rebind:B3  live  fail_in ["rebind::rebind"]  confirmed run-1  ef7ec29c8e6527e3efef4f14030b2a92b8ebc080cde5fc299969fe399d88ff5a
   rebind:B4  live  fail_in ["rebind::rebind"]  confirmed run-1  a9cc93e4d87a412dca9ecbb03483f74f1382c70e054cc2893ebe2b1b74bb060f
   rebind:B5  live  fail_in ["rebind::rebind"]  confirmed run-1  8edde6afde8966a96de7341692aa88bfe5e5f57c11834a4ded5a117c67cf6f52
   rebind:B6  live  fail_in ["rebind::rebind"]  confirmed run-1  373f5edccf6ec3c95b65a596be28bbec323f1de81d30e6d2855de7edd1ac115f
-  rebind:B7  live  fail_in ["rebind::rebind"]  confirmed run-1  c3758e4a98914ec60bf14fce8fe1f07506fe68e788dabf28998cc0cb1a7b64d8
+  rebind:B7  live  fail_in ["rebind::rebind"]  confirmed run-1  46ad7738dae6447accbbce0e4492816799f2b2a05133557df9820151c4181f3f
   rebind:B8  live  fail_in ["is_own"]  confirmed run-1  ed994324baade17ef5dc38950f6cfed0abbc842934cb8a479339e5d43e3784fe
   rebind:B9  live  fail_in ["theorem_rb1_ordinary_name_reaches_no_box"]  confirmed run-1  86ba494e28c0bbd1fb75c7296953f8917735175a2bb3268f18f64818c03d4aad
   rebind:Z-1  live  fail_in ["theorem_floored_identity","floor"]  confirmed run-1  20b50b9efaa680df9c3f37835d83227205d6b29b9f1f148dd4fffc8338e890c7
@@ -9061,7 +9064,7 @@ axioms/REGISTRY.md:| Id | What became of it |
   slab:SH5  live  fail_in ["Slab::place_counted"]  confirmed run-4  9504d6e642e370603e9089b2fff36ebb223c59603948788dc06c6abf36b126d0
   slab:SH6  live  fail_in ["Slab::place_counted"]  confirmed run-4  e028728960c311aa0ce3c19d53f4aa3689f7015d38ff7edc3f45ba6bc41018b4
   slab:SH7  live  fail_in ["Slab::place_counted"]  confirmed run-4  39af42710d1c3f8f6505340900459337d6b975b5a562dbe2894ba6b5389b8aca
-  slab:SL1  live  fail_in ["Slab::lower_counted"]  confirmed run-4  b80caead00cb23da40b73b52eb2756205db2d32449b874cc4f40066db6008a87
+  slab:SL1  live  fail_in ["Slab::lower_counted"]  confirmed run-4  695cd3b9d48934b78060ac9b8884b0efaba9e70d0293aa117f9302f2ce4a5487
   slab:SL10  live  fail_in ["Slab::set_at"]  confirmed run-1  4676cb65bd1bd92c562bdbd0f380deb14b7a6a20f55e6dbf328b189c1929c29b
   slab:SL11  live  fail_in ["Slab::set_at"]  confirmed run-1  74e56c5e6e3b2104f68d983972fad1617721376361b9f6277d0f876e3d2fba2f
   slab:SL12  live  fail_in ["Slab::new"]  confirmed run-1  91da806852313914e1affaec4d5c2c9f0a468f647f64b8e09041c01bde95129f
@@ -9069,10 +9072,10 @@ axioms/REGISTRY.md:| Id | What became of it |
   slab:SL14  live  fail_in ["Slab::drop_expired","Slab::expire","Slab::find_expired_in_row","lemma_slab_insert","Slab::live","Slab::lower_counted","Slab::place_counted","Slab::release_expired","Slab::remove","Slab::remove_at","Slab::remove_ends","remove_valued","Slab::row_count","Slab::set_at"]  confirmed run-4  a1ab9d19f12819aff7ff61a684946ec6c05fa2bc66de91d3b0b28de8a786f9a3
   slab:SL15  live  fail_in ["at","compact","Slab::expire","lemma_slab_insert","Slab::release_expired","Slab::remove_at","Slab::remove_ends","remove_valued","Slab::set_at"]  confirmed run-1  e1a64e0898762e6c4101850809178f19a19136fc0076ba1881451228d0aaa220
   slab:SL16  live  fail_in ["theorem_sb1_probes_in_numbers"]  confirmed run-1  156d0200f03886e87698da920a1cb055df4bc17aa9d23aec82b52d8516a53304
-  slab:SL2  live  fail_in ["Slab::lower_counted"]  confirmed run-4  e89b092bc53fb94a9a8beb25c0005f12a5eb9a32d22edf3e3a0b02178fbafcbe
+  slab:SL2  live  fail_in ["Slab::lower_counted"]  confirmed run-4  b1dc10c48da4abca0f39a906f940dda633a8f86eb4dca20ef0b9b868d4970353
   slab:SL3  retired  fail_in []  confirmed seeded  1edce59dc99805f628e46915ac1bfd69464a2dbde0156ccad05f11a4e3a16aea
   slab:SL4  retired  fail_in []  confirmed seeded  4831e4eba1598c0b6b88b91344287d3e81820e5e77f281a1d46d77b400128d03
-  slab:SL5  live  fail_in ["Slab::place_counted"]  confirmed run-4  efa5692a3c4deb3a19c2378fccbbaa1d20ea9e2b0fffa8142d23cf13fe2ae7af
+  slab:SL5  live  fail_in ["Slab::place_counted"]  confirmed run-4  6999ad673edc76810a962746ef8ec98d32257f564c58eeedb08120a103e2dd6f
   slab:SL6  live  fail_in ["push_new_at"]  confirmed run-1  84bec992a0f4bb91b425afb7c5b2d162332c237b4e5224217327b107eae5dda5
   slab:SL7  live  fail_in ["push_new_at"]  confirmed run-1  b7b4adb0639ba3a0b344947b2d6f5af7e9b59918ae30247940ef38d66b16a1f4
   slab:SL8  live  fail_in ["Slab::insert"]  confirmed run-1  92b7120d5bacc8890b4fd8afb633cc84c857cd8df95da57a06a444d59185b374
@@ -9200,20 +9203,18 @@ axioms/REGISTRY.md:| Id | What became of it |
 
 ==== the verified count CI pins (scripts/verus.sh, or the script `--verus-script` names)
   expect netcore 716
-  the script, but for the other crates' counts: e04132153098af24b6b842f3d247fca6c97bc58becbce2226958768042e77c73
+  the script, but for the other crates' counts: bff194a0dd54953ba8c123ca636a310affc070061cf1a7939afdeb893f13b9ce
 
 ==== the recorded runs of the controls (results/ beside this script; sha256 of each file)
-  a7831ae5fd72f100f3530fe4c4ecab087015f2608494983acbd40b4fd7880adf  results/README.md
-  26a50716a440a84d05ddf1f615f1295ef73649772da4fcc7ceb934e383c78911  results/cost.md
-  1a9946bd2398adba104a8a081b6c58e1045db28bde69a8ddfa2783a679001ae5  results/run-1.tsv
-  994c538071a8578d7da97b14d3d5013c5fbbe378a2c2a258649ef4c29614c400  results/run-2.tsv
-  48b27dc35bf3b91d935432312459c4108703a9cf760b90538d4fc4ae6d5d33cf  results/run-3.tsv
-  351d831a2ebad740cc08246986dcb15067cb193046e7cc3a4c006029510b7bc5  results/run-4.tsv
+  e13ccd1ab59333adc58b428ed3434b32f552552c35985ad6057e482fd7ca7496  results/README.md
+  4ceca5c2ae6301cb16dddda379de2a292722809c477892f8f834bb3dd613e97e  results/cost.md
+  a14bc382cad79b6870640a3a7dcb3dc970f5d50172697afb711c015739e7e843  results/kani-1.tsv
+  eab7cd60a1aef1f4ef9970ebe1fed331efe9326d6bbbb42fc61d110487fbeb71  results/run-5.tsv
 
 ==== the gates themselves (sha256; a change here is reviewed in the script's own diff)
-  517d6f0e87f872660d9abecedb1d46e567967e39bb570479c226653d502bf347  statements.py
-  11a1db9062cf342fc3547d4acacc1539b82e558b596f484d2162907ee70df4e7  statements_selftest.py
+  6f83b05bb1a0a14388240a36755d6528de7b0e5f7f36cf2d19df7428bc6916e6  statements.py
+  0276e20e72906cef137c00e9c7690a9f0a477690473f5e9796d9e7f20b9f2dc0  statements_selftest.py
   742ea1defee94aabb531786826a9434ef0f3e065e954be1f9265315983ce5393  view.py
-  83f10272a80c31209ec5fe9ad261ff443017719700c76a13b35aa6aef341a69e  controls.py
+  1ca11913d04ba52aa1fef3ec35479f31ee458bf67f41c66dac2a93b96866cdbf  controls.py
   9da03cf5b93ca2968a522a968aab640dac151b55cea1ce162fdb3e94e166539a  scan.py
   4f15198bbd142a9650d426b967539e41df7a78dbff2055d9583dbe819b00fe76  coverage-by-statement.py
