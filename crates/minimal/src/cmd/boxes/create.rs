@@ -1964,9 +1964,10 @@ fn bare_entry(
     }
 }
 
-/// The project's [`ProjectEgress`]. The layers are `[defaults]`,
-/// `[defaults.session]` and the session entry, and a later layer replaces an
-/// earlier one. The entry is `[sessions.default]` when the file declares it,
+/// The project's [`ProjectEgress`]. The layers are the defaults of each
+/// type in the session entry's type chain, `[defaults]`,
+/// `[defaults.<type>]` and the session entry, as its full expansion has
+/// them, and a later layer replaces an earlier one. The entry is `[sessions.default]` when the file declares it,
 /// or else the one `[sessions.<name>]` entry when the file declares exactly
 /// one. With no session entry, the implicit default entry applies. Only the
 /// `network` keys of the layers are read, so a key this read does not own
@@ -2181,8 +2182,11 @@ fn refuse_unapplied_task_network(
     .into())
 }
 
-/// The egress of `entry` in the parsed `file`: its `[defaults]`,
-/// `[defaults.<type>]` and entry layers, read as [`project_egress`] says.
+/// The egress of `entry` in the parsed `file`, read as [`project_egress`]
+/// says. The layers are the ones the entry's full expansion
+/// ([`box_entry`]) has for `network`: the defaults of each type in the
+/// entry's type chain, `[defaults]`, `[defaults.<type>]` and the entry. A
+/// selected loadout sets no `network` key (BOX-167), so none is read here.
 pub(crate) fn entry_egress(
     file: &toml::Table,
     entry: mfile::entry::BoxEntry,
@@ -2198,13 +2202,26 @@ pub(crate) fn entry_egress(
         .and_then(toml::Value::as_table)
         .cloned()
         .unwrap_or_default();
+    // A project type's `[defaults.<type>]` is that type's table, as the
+    // full expansion reads it, and not a key of `[defaults]`.
+    let project_types: std::collections::BTreeSet<String> = file
+        .get("box_types")
+        .and_then(toml::Value::as_table)
+        .map(|types| types.keys().cloned().collect())
+        .unwrap_or_default();
     let mut layers = mfile::expand::Layers::default().with_file_defaults(
         &defaults,
         entry.box_type.as_deref(),
-        &std::collections::BTreeSet::new(),
+        &project_types,
     );
     layers.defaults = network_of(&layers.defaults);
     layers.defaults_type = network_of(&layers.defaults_type);
+    let (type_defaults, _) = entry_type_layers(file, &entry);
+    layers.type_defaults = type_defaults
+        .into_iter()
+        .map(|(name, table)| (name, network_of(&table)))
+        .filter(|(_, table)| !table.is_empty())
+        .collect();
     let entry = mfile::entry::BoxEntry {
         body: network_of(&entry.body),
         ..entry
@@ -2220,6 +2237,8 @@ pub(crate) fn entry_egress(
         )
     } else if !layers.defaults.is_empty() {
         "[defaults]".to_owned()
+    } else if let Some((name, _)) = layers.type_defaults.last() {
+        format!("[box_types.{name}.defaults]")
     } else {
         return Ok(ProjectEgress::default());
     };
@@ -2311,6 +2330,11 @@ fn network_layer_words(
             entry.box_type.as_deref().unwrap_or_default()
         )),
         Layer::Defaults => Some("[defaults]".to_owned()),
+        // A built-in type sets no `network` key, so the type is a project's.
+        Layer::TypeDefaults => origin
+            .box_type
+            .as_deref()
+            .map(|name| format!("[box_types.{name}.defaults]")),
         _ => None,
     }
 }
@@ -9439,6 +9463,82 @@ mod tests {
             &crate::EgressArgs::default(),
         )
         .expect("a host_ip box keeps its egress");
+    }
+
+    /// A create reads the network its entry's full expansion has: a
+    /// project Box Type's `defaults` and `[defaults.<type>]` give the box
+    /// their egress, the entry replaces them, and the policy equals the
+    /// `network.egress` of the expanded spec that the create sends.
+    #[test]
+    fn project_egress_reads_the_type_chain_defaults() {
+        let typed = "[box_types.devbox]\nextends = \"session\"\n\n\
+                     [box_types.devbox.defaults.network]\nmode = \"host_ip\"\n\n\
+                     [box_types.devbox.defaults.network.egress]\n\
+                     allow_dns_hosts = [\"t.example\"]\n\n\
+                     [boxes.dev]\ntype = \"devbox\"\n";
+        let project = project_egress_from(typed.as_bytes(), Some("dev")).expect("the file loads");
+        assert_eq!(
+            project.policy.and_then(|policy| policy.allow_dns_hosts),
+            Some(vec!["t.example".to_owned()])
+        );
+        assert_eq!(project.mode, Some(boxes::NetworkMode::HostNet));
+        assert_eq!(
+            project.layer.as_deref(),
+            Some("[box_types.devbox.defaults]")
+        );
+        assert_eq!(
+            project.mode_layer.as_deref(),
+            Some("[box_types.devbox.defaults]")
+        );
+
+        // `[defaults.<type>]` of a project type is that type's table.
+        let by_defaults = project_egress_from(
+            b"[box_types.devbox]\nextends = \"session\"\n\n\
+              [defaults.devbox.network.egress]\nallow_dns_hosts = [\"d.example\"]\n\n\
+              [boxes.dev]\ntype = \"devbox\"\n",
+            Some("dev"),
+        )
+        .expect("the file loads");
+        assert_eq!(
+            by_defaults.policy.and_then(|policy| policy.allow_dns_hosts),
+            Some(vec!["d.example".to_owned()])
+        );
+        assert_eq!(by_defaults.layer.as_deref(), Some("[defaults.devbox]"));
+
+        // The entry's own egress replaces the type's.
+        let replaced = project_egress_from(
+            format!("{typed}\n[boxes.dev.network.egress]\nallow_dns_hosts = [\"e.example\"]\n")
+                .as_bytes(),
+            Some("dev"),
+        )
+        .expect("the file loads");
+        assert_eq!(
+            replaced.policy.and_then(|policy| policy.allow_dns_hosts),
+            Some(vec!["e.example".to_owned()])
+        );
+        assert_eq!(replaced.layer.as_deref(), Some("[boxes.dev]"));
+        assert_eq!(
+            replaced.mode_layer.as_deref(),
+            Some("[box_types.devbox.defaults]")
+        );
+
+        // The policy is the egress of the expansion the create sends.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(mfile::MFILE_NAME), typed).unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+        let expanded = session_box_expansion(root, Some("dev"), true, &SelectedLoadouts::default())
+            .expect("the entry expands")
+            .expect("the project has a file");
+        let sent: boxes::EgressPolicy = expanded.spec["network"]["egress"]
+            .clone()
+            .try_into()
+            .expect("an egress table");
+        assert_eq!(
+            project_egress(root, Some("dev"))
+                .expect("the file loads")
+                .policy,
+            Some(sent)
+        );
     }
 
     /// NET-060: the egress keys a project's `minimal.toml` declares become
