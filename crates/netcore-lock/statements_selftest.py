@@ -823,6 +823,82 @@ UNBOUND = [
      {"run_cut": "# crate another/src tree 0123456789abcdef\n" + JUDGED + "\tcopy\t" + "e" * 64 + "\n"}),
 ]
 
+# A control that names a Kani harness, a Kani run of its copy, and what --check must then say. The control is
+# JUDGED, given the pairing; its copy is cut by the gate's own --cut, the run directory is made as a runner
+# leaves it (the cut's copies.tsv, and the harness's output under the copy's directory), --judge-kani reads it
+# into results/kani-1.tsv, and kani_runs names that run. (what, the pairing, Kani's output for the harness or None
+# for none, whether kani_runs names the run, a text --check must print, a text it must not print.) The Verus row
+# of JUDGED is of other evidence in every case, since the pairing is part of the control's evidence: --check
+# fails in all of them, and the texts tell why.
+KANI_HARNESS = "frame::proofs::kani_parse_frame_matches_the_reference"
+KANI_FAILED = "Failed Checks: assertion failed: a == b\n\nVERIFICATION:- FAILED\n"
+KANI = [
+    ("a harness that fails on the control's copy binds the pairing", KANI_HARNESS, KANI_FAILED, True,
+     f"{JUDGED}: its row in {RUN} is of other evidence than the control", "not FAILED"),
+    ("a harness that passes on the control's copy does not", KANI_HARNESS, "VERIFICATION:- SUCCESSFUL\n", True,
+     f"{JUDGED}: {KANI_HARNESS} in kani-1 is SUCCESSFUL, not FAILED", None),
+    ("a harness with no output in the run does not", KANI_HARNESS, None, True,
+     f"{JUDGED}: {KANI_HARNESS} in kani-1 is not_run, not FAILED", None),
+    ("a harness that printed no verdict does not", KANI_HARNESS, "error: could not compile\n", True,
+     f"{JUDGED}: {KANI_HARNESS} in kani-1 is no_verdict, not FAILED", None),
+    ("a pairing with a harness the crate's list does not name", "frame::proofs::kani_no_such_harness", KANI_FAILED, True,
+     "is not a harness the list of the crate's harnesses names", None),
+    ("a harness outside the default set, paired without its features", "FULL", KANI_FAILED, True,
+     "which runs only with the features kani-full", None),
+    ("a pairing, and no Kani run that counts", KANI_HARNESS, KANI_FAILED, False,
+     "1 controls name Kani harnesses, and kani_runs names no run", None),
+]
+
+
+def kani_attempt(what, pairing, output, named, holds, lacks, verbose):
+    """Runs the gate's copy through --cut, a run made here, --judge-kani and --check for one pairing on JUDGED."""
+    listed = os.path.join(os.path.dirname(VERUS_SCRIPT), "kani-netcore-harnesses.txt")
+    if pairing == "FULL":
+        with open(listed, encoding="utf-8") as file:
+            full = [line.split()[2] for line in file if line.startswith("full ") and len(line.split()) == 3]
+        if not full:
+            print(f"STALE      {what}: the list of harnesses names none in the set full")
+            return 1
+        pairing = full[0]
+    harness = pairing.split()[0]
+    with tempfile.TemporaryDirectory(dir=HERE, prefix=".selftest-") as scratch:
+        crate, gate = os.path.join(scratch, "netcore"), os.path.join(scratch, "gate")
+        shutil.copytree(CRATE, crate, symlinks=True)
+        copy_gate(gate)
+        stale = edit(scratch, "gate/controls.toml", ("control", JUDGED, f'id = "{JUDGED}"\n'),
+                     f'id = "{JUDGED}"\nkani = ["{pairing}"]\n')
+        if stale:
+            print(f"STALE      {what}: {stale}")
+            return 1
+        controls = [sys.executable, "-I", "-B", os.path.join(gate, "controls.py")]
+        cut, run = os.path.join(scratch, "cut"), os.path.join(scratch, "run")
+        src = ["--crate", os.path.join(crate, "src")]
+        steps = [subprocess.run(controls + ["--cut", cut, "--only", JUDGED] + src, capture_output=True, text=True, check=False)]
+        copies = os.path.join(cut, "copies.tsv")
+        if os.path.isfile(copies):
+            with open(copies, encoding="utf-8") as file:
+                copy = [line.split("\t")[1] for line in file if not line.startswith("#")][0]
+            os.makedirs(os.path.join(run, copy, "kani"))
+            shutil.copy(copies, os.path.join(run, "copies.tsv"))
+            if output is not None:
+                with open(os.path.join(run, copy, "kani", re.sub(r"[^A-Za-z0-9]+", "_", harness) + ".txt"), "w",
+                          encoding="utf-8") as file:
+                    file.write(output)
+            steps.append(subprocess.run(controls + ["--judge-kani", run, "--cut-dir", cut, "--run-id", "kani-1"],
+                                        capture_output=True, text=True, check=False))
+            if named:
+                edit(scratch, "gate/controls.toml", f'runs = ["{RUN}"]\n', f'runs = ["{RUN}"]\nkani_runs = ["kani-1"]\n')
+        done = subprocess.run(controls + ["--check", "--verus-script", VERUS_SCRIPT] + src,
+                              capture_output=True, text=True, check=False)
+    output = done.stdout + done.stderr
+    right = done.returncode != 0 and holds in output and (lacks is None or lacks not in output)
+    print(f"{'ok        ' if right else 'WRONG     '} {what}: {'as named' if right else 'not as named'}")
+    if verbose or not right:
+        for line in (output + "".join(step.stdout + step.stderr for step in steps)).splitlines()[:10]:
+            print(f"             {line[:170]}")
+    return int(not right)
+
+
 # What --confirm RUN must leave in a copy of controls.toml: (what, edits before, {id: confirmed after}, or None for
 # "the file byte for byte as it was").
 CONFIRM = [
@@ -997,6 +1073,11 @@ def main():
         result = judge_attempt(what, REJECTED, None, fixture.get("cut_digest"), words, None, [], verbose,
                                refused=True, **others)
         wrong, judged = wrong + result, judged + 1 - result
+    print("a control that names a Kani harness, with a Kani run of its copy (what --check must say):")
+    paired = 0
+    for entry in KANI:
+        result = kani_attempt(*entry, verbose)
+        wrong, paired = wrong + result, paired + 1 - result
     print("what --confirm leaves in the file:")
     confirmed = 0
     for entry in CONFIRM:
@@ -1031,7 +1112,7 @@ def main():
           f"controls: {controls_caught} of {controls_attacks} caught, "
           f"{controls_passed} of {len(CONTROLS) - controls_attacks} honest passed; "
           f"--judge: {judged} of {len(JUDGE) + len(UNBOUND)}; "
-          f"--confirm: {confirmed} of {len(CONFIRM)}; "
+          f"Kani pairings: {paired} of {len(KANI)}; --confirm: {confirmed} of {len(CONFIRM)}; "
           f"known gaps let through as listed: {gaps} of {len(GAPS)}; "
           f"second lock: {view_caught} of {view_attacks} caught, {view_passed} of {len(entries) - view_attacks} honest passed")
     return 1 if wrong else 0

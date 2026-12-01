@@ -1059,7 +1059,8 @@ def manifest_lines():
     if len({one["id"] for one in controls}) != len(controls):
         raise Refused(f"{MANIFEST}: two controls of one id")
     compact = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    return [f"  runs {compact(found['runs'])}"] + [
+    kani_runs = [f"  kani_runs {compact(found['kani_runs'])}"] if found.get("kani_runs") else []
+    return [f"  runs {compact(found['runs'])}"] + kani_runs + [
         f"  {one['id']}  {one['state']}  fail_in {compact(one['fail_in'])}  confirmed {one['confirmed']}  {one['digest']}"
         for one in controls]
 
@@ -1119,7 +1120,7 @@ def lock_text():
             read(manifest, ALSO_IN_DOCUMENTS)
             held_controls = manifest_lines()
             out.extend(held_controls)
-            counts["manifest controls"] = len(held_controls) - 1
+            counts["manifest controls"] = sum(not line.startswith(("  runs ", "  kani_runs ")) for line in held_controls)
         except Refused as refusal:
             refused.append(str(refusal))
     out.append("")
