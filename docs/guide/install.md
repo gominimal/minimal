@@ -241,8 +241,14 @@ curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- -
 ```
 
 This removes every file a previous install placed, including the shell
-integration. It accepts these flags:
+integration. It stops your boxes and keeps them. Their files stay in the
+state directory of Minimal, and a later install of Minimal 0.8 or later finds
+them again. It accepts these flags:
 
 - `--force` also removes files that you changed.
 - `--purge` also deletes the data, state and cache directories of Minimal.
+  That deletes every box and its files. The command lists the directories
+  and asks before it deletes them. Without a terminal, it deletes them only
+  with `--yes`.
+- `--yes` answers the `--purge` question with yes.
 - `--dry-run` shows what the command removes, and removes nothing.

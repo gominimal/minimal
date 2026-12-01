@@ -1160,6 +1160,19 @@ owns exclusively. `--purge` never touches the shared `bin` directory beyond the
 empty-`rmdir` of R8.1, and never removes individual files outside those
 `minimal`-owned roots.
 
+The state tree holds every box and its files, so `--purge` asks first. It
+asks before it stops a daemon or removes a file. It says that it deletes
+every box and its files, and it lists each tree that exists. It then asks on
+the terminal.
+`--yes` answers yes and asks nothing. With no terminal and no `--yes`, it
+refuses with exit 1 and names `--yes`, and removes nothing. A "no" also
+removes nothing. A real run prints each tree as it removes it. A dry run
+(R8.3) asks nothing.
+
+A plain uninstall keeps the boxes. When it has to end live sessions, it
+says so before the R5.5 question, because that question reads like a
+deletion. A `--purge` run does not say it.
+
 **R8.3**, `--dry-run` (accepted in uninstall mode) prints each planned removal
 and prune, prefixed to make it unmistakable, and touches nothing, no file
 removed, record left intact. It composes with `--force`/`--purge` to preview
@@ -1179,6 +1192,13 @@ what was asked); only an unexpected internal failure is non-zero.
   record; a subsequent plain `--uninstall` then removes everything.
 - **Test**: With a stray build artifact under the `cache` prefix, plain
   `--uninstall` leaves the cache tree; `--purge` removes it.
+- **Test** (R8.2, `case_uninstall`): with box state on disk, `--purge`
+  without a terminal and without `--yes` exits 1. It names `--yes`, lists the
+  state tree, and keeps `min` and the box state. A "no" on the terminal keeps
+  them too. A "yes" removes the trees and prints each one. `--yes` removes
+  them without a question and still lists them. `--purge --dry-run` asks
+  nothing. A plain uninstall over live sessions says that it keeps the
+  boxes before it asks. A `--purge` run does not say it.
 
 ## Non-Goals (uninstaller)
 

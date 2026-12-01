@@ -36,7 +36,8 @@
 # stops the running daemon first — asking on the terminal when that daemon
 # has active sessions, exactly as an upgrade does — and accepts --force
 # (remove modified files too), --force-stop (stop live sessions without
-# asking), --purge (also delete the minimal data/state/cache trees), and
+# asking), --purge (also delete the minimal data/state/cache trees, which
+# hold every box: it asks first), --yes (answer that question yes), and
 # --dry-run.
 #
 # After the files are placed, the installer wires up shell integration:
@@ -247,6 +248,7 @@ export MINIMAL_UNDER_INSTALLER
 MODE=install
 uninstall_force=0
 uninstall_purge=0
+uninstall_yes=0
 dry_run=0
 # Install mode's escape hatch for the active-sessions prompt, settable by
 # flag or environment because `curl … | sh` makes argv awkward. Deliberately NOT
@@ -273,9 +275,10 @@ if [ "${1-}" = "--uninstall" ]; then
         case "$1" in
             --force)      uninstall_force=1 ;;
             --purge)      uninstall_purge=1 ;;
+            -y|--yes)     uninstall_yes=1 ;;
             --force-stop) force_stop=1 ;;
             -n|--dry-run) dry_run=1 ;;
-            *)            die "unknown uninstall option '$1' (allowed: --force, --force-stop, --purge, --dry-run)" ;;
+            *)            die "unknown uninstall option '$1' (allowed: --force, --force-stop, --purge, --yes, --dry-run)" ;;
         esac
         shift
     done
@@ -709,6 +712,54 @@ maybe_remove_finalize_install() {
 
 # --- Uninstall (walk the install record and undo it) -----------------------
 
+# purge_trees — the minimal-owned data, state and cache trees that exist,
+# one per line: each where the installer resolves it and where the runtime
+# writes it, and only an absolute .../minimal path (R8.2). The --purge walk
+# in do_uninstall removes these.
+purge_trees() {
+    for _pt in data state cache; do
+        _pt_inst="$(resolve_prefix "$_pt")"
+        _pt_run="$(runtime_dir "$_pt")"
+        [ "$_pt_run" != "$_pt_inst" ] || _pt_run=
+        for _pt_d in "$_pt_inst" "$_pt_run"; do
+            case "$_pt_d" in
+                /*/minimal) ;;
+                *) continue ;;
+            esac
+            [ -d "$_pt_d" ] && printf '%s\n' "$_pt_d"
+        done
+    done
+    return 0
+}
+
+# confirm_purge — --purge deletes every box and its files with the state
+# tree, so it says which trees go and asks on the terminal (R8.2). --yes
+# answers yes. With no terminal and no --yes it refuses, and the caller
+# aborts before anything is removed. Returns non-zero when the purge must
+# not run. Nothing to delete asks nothing.
+confirm_purge() {
+    _cp_trees="$(purge_trees)"
+    [ -n "$_cp_trees" ] || return 0
+    say ""
+    say "--purge deletes every box and its files, and these directories:"
+    printf '%s\n' "$_cp_trees" | while IFS= read -r _cp_d; do
+        say "      $(tilde "$_cp_d")"
+    done
+    [ "$uninstall_yes" -eq 0 ] || return 0
+    _tty="${MINIMAL_OVERRIDE_TTY:-/dev/tty}"
+    if ! (exec <"$_tty") 2>/dev/null; then
+        say "there is no terminal to confirm on; run again with --yes to delete them."
+        return 1
+    fi
+    printf 'Delete every box and these directories? [y/N] ' >&2
+    _ans=
+    read -r _ans <"$_tty" || _ans=
+    case "$_ans" in
+        [Yy]*) return 0 ;;
+        *)     return 1 ;;
+    esac
+}
+
 # Offline teardown driven solely by the local install record. The record
 # is a tab-delimited table of `component<TAB>dest<TAB>manifest-hash<TAB>installed-hash`
 # rows, where `dest` is absolute and `installed-hash` is the SHA-256 of the bytes
@@ -730,6 +781,12 @@ do_uninstall() {
     fi
     say ""
     [ "$dry_run" -eq 1 ] && say "uninstall: dry run — nothing will be removed"
+
+    # --purge deletes every box, so it asks first, before anything stops or
+    # moves (R8.2). A refusal here leaves the install as it was.
+    if [ "$uninstall_purge" -eq 1 ] && [ "$dry_run" -eq 0 ]; then
+        confirm_purge || die "aborted: nothing was removed"
+    fi
 
     # The walk below deletes `min` itself, so the daemon it runs must be
     # stopped first, while the `min` that matches it is still on disk — a
@@ -892,6 +949,7 @@ do_uninstall() {
                     say "  would purge $d"
                 else
                     rm -rf "$d"
+                    say "  purged $(tilde "$d")"
                 fi
             done
         done
@@ -1084,6 +1142,11 @@ confirm_force_stop() {
             say "(or MINIMAL_INSTALL_FORCE_STOP=1) to stop those sessions anyway."
         fi
         return 1
+    fi
+    # In a plain uninstall the boxes stop and stay: say so, because the
+    # question reads like a deletion (R8.2).
+    if [ "$MODE" = uninstall ] && [ "$uninstall_purge" -eq 0 ]; then
+        say "The uninstall keeps your boxes and their files. Only --purge deletes them."
     fi
     printf 'Stopping the daemon ends %s. Continue? [y/N] ' "$_ends" >&2
     _ans=
