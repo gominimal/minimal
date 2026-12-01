@@ -219,6 +219,10 @@ boxes that you made on 0.8 are lost when you go back.
    curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --version <0.7.x>
    ```
 
+   Each channel serves the installer of the release that is on it. The check
+   below is in the installer from 0.8.0 on. On a 0.8 development build, run
+   this step from `unstable` in place of `stable`.
+
    Over 0.8 state, the installer stops before it downloads or changes
    anything. It prints how to stop the 0.8 hosts: `min host list`, then
    `min host stop <host>` for each host that is not stopped. Then one line
@@ -278,9 +282,10 @@ the link that it prints to the Minimal team.
 
 ## Uninstall
 
-Run the uninstall from the channel that you installed from. For a
-development build, use `unstable` in place of `stable`. The installer on
-`stable` is the 0.7 installer, and it cannot stop a 0.8 daemon.
+Run the uninstall from the channel that you installed from. Each channel
+serves the installer of the release that is on it, and an installer from 0.7
+cannot stop a 0.8 daemon. For a development build, use `unstable` in place
+of `stable`.
 
 ```shell
 curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --uninstall

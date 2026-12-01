@@ -858,14 +858,17 @@ do_uninstall() {
     # A 0.8 install from before the state version marker (R2.6) has none.
     # install.toml and `min` are still on disk here, so the state's version
     # is read from them, as state_from_0_8 does, and the marker is written
-    # before the walk removes them. A key that is a commit hash asks `min`.
-    # The key is read where the installer wrote install.toml ($state_dir),
+    # before the walk removes them. A key that does not name 0.8 or later
+    # asks `min`. The key is read where the installer wrote install.toml ($state_dir),
     # and the marker goes into the box state the runtime writes ($_um_dir).
     # The two differ when XDG_STATE_HOME is relative.
     _um_dir="$(runtime_dir state)"
     if [ "$dry_run" -eq 0 ] && [ -d "$_um_dir" ] && [ ! -f "$_um_dir/$state_marker" ]; then
         _um_ver="$(installed_key "$state_dir")"
-        if ! ver_mm "$_um_ver" >/dev/null; then
+        # Only a key from 0.8 on settles it. A key that names 0.7 can be left
+        # by an upgrade that stopped after it replaced `min`, so `min` is
+        # asked then too, as it is for a commit hash.
+        if [ -z "$_um_ver" ] || ! ver_from_0_8 "$_um_ver"; then
             _um_ver=
             if [ -x "$bindir/min" ]; then
                 _um_ver="$("$bindir/min" version </dev/null 2>/dev/null | client_version)" || _um_ver=

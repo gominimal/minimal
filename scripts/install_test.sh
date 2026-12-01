@@ -5074,6 +5074,25 @@ case_refuses_0_7_after_uninstall() {
         "ru7: the marker comes from install.toml outside the box state (R2.6)"
     cd "$_ru_cwd"
 
+    # An upgrade that stopped after it replaced `min` can leave install.toml
+    # naming 0.7. The uninstall asks `min` then too.
+    HUH="$root/ru8"; mkdir -p "$HUH"
+    printf '0.8.0\n' >"$HUH/minver.client"
+    run ru8_seed "$HUH" --version 0.8.0
+    check 0 "$rc" "ru8: a 0.8.0 install exits 0"
+    rm -f "$HUH/xdg-state/minimal/state-version"
+    sed 's/^key = .*/key = "0.7.3"/' "$HUH/xdg-state/minimal/install.toml" >"$HUH/install.toml.tmp"
+    mv "$HUH/install.toml.tmp" "$HUH/xdg-state/minimal/install.toml"
+    mkdir -p "$HUH/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUH/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru8_uninstall "$HUH" --uninstall --force
+    check 0 "$rc" "ru8: the uninstall exits 0"
+    check 0.8.0 "$(cat "$HUH/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru8: a 0.7 key with a 0.8 min still gets the marker (R2.6)"
+    reset_dl
+    run ru8 "$HUH" --version 0.7.3
+    check 1 "$rc" "ru8: 0.7.3 after that uninstall is refused (R2.6)"
+
     # A dry run writes nothing.
     HUF="$root/ru6"; mkdir -p "$HUF"
     run ru6_seed "$HUF" --version 0.8.0
