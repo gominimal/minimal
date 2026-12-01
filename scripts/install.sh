@@ -732,13 +732,15 @@ purge_trees() {
     return 0
 }
 
-# confirm_purge — --purge deletes every box and its files with the state
-# tree, so it says which trees go and asks on the terminal (R8.2). --yes
-# answers yes. With no terminal and no --yes it refuses, and the caller
-# aborts before anything is removed. Returns non-zero when the purge must
-# not run. Nothing to delete asks nothing.
+# confirm_purge <trees> — --purge deletes every box and its files with the
+# state tree, so it says which trees go and asks on the terminal (R8.2).
+# <trees> is the list do_uninstall deletes, one per line, so what it shows
+# and what goes cannot drift. --yes answers yes. With no terminal and no
+# --yes it refuses, and the caller aborts before anything is removed.
+# Returns non-zero when the purge must not run. Nothing to delete asks
+# nothing.
 confirm_purge() {
-    _cp_trees="$(purge_trees)"
+    _cp_trees="$1"
     [ -n "$_cp_trees" ] || return 0
     say ""
     say "--purge deletes every box and its files, and these directories:"
@@ -784,8 +786,14 @@ do_uninstall() {
 
     # --purge deletes every box, so it asks first, before anything stops or
     # moves (R8.2). A refusal here leaves the install as it was.
+    # The trees --purge deletes, taken once: the question shows this list and
+    # the purge below deletes exactly it.
+    purge_list=
+    if [ "$uninstall_purge" -eq 1 ]; then
+        purge_list="$(purge_trees)"
+    fi
     if [ "$uninstall_purge" -eq 1 ] && [ "$dry_run" -eq 0 ]; then
-        confirm_purge || die "aborted: nothing was removed"
+        confirm_purge "$purge_list" || die "aborted: nothing was removed"
     fi
 
     # The walk below deletes `min` itself, so the daemon it runs must be
@@ -928,31 +936,22 @@ do_uninstall() {
     fi
 
     # --purge additionally deletes the minimal-owned trees wholesale (build
-    # cache included); they live at fixed .../minimal paths the tool owns. It
-    # never removes files outside those roots. Each tree is purged both where
-    # the installer resolves it and where the runtime writes it (runtime_dir):
-    # on macOS the runtime's cache is ~/Library/Caches/minimal, not the
-    # installer's XDG path. Only an absolute .../minimal path is purged, so a
-    # relative XDG value never resolves against the current directory.
-    if [ "$uninstall_purge" -eq 1 ]; then
-        for p in data state cache; do
-            _pg_inst="$(resolve_prefix "$p")"
-            _pg_run="$(runtime_dir "$p")"
-            [ "$_pg_run" != "$_pg_inst" ] || _pg_run=
-            for d in "$_pg_inst" "$_pg_run"; do
-                case "$d" in
-                    /*/minimal) ;;
-                    *) continue ;;
-                esac
-                [ -d "$d" ] || continue
-                if [ "$dry_run" -eq 1 ]; then
-                    say "  would purge $d"
-                else
-                    rm -rf "$d"
-                    say "  purged $(tilde "$d")"
-                fi
-            done
-        done
+    # cache included): exactly $purge_list, the list the question showed
+    # (purge_trees says which trees and why). It never removes files outside
+    # those roots.
+    if [ "$uninstall_purge" -eq 1 ] && [ -n "$purge_list" ]; then
+        # One path per line, read literally: no field splitting or globbing.
+        while IFS= read -r d; do
+            [ -n "$d" ] && [ -d "$d" ] || continue
+            if [ "$dry_run" -eq 1 ]; then
+                say "  would purge $d"
+            else
+                rm -rf "$d"
+                say "  purged $(tilde "$d")"
+            fi
+        done <<PURGE_LIST
+$purge_list
+PURGE_LIST
     fi
 
     # Prune now-empty minimal-owned dirs with rmdir only (never rm -rf):

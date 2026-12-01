@@ -1162,8 +1162,8 @@ empty-`rmdir` of R8.1, and never removes individual files outside those
 
 The state tree holds every box and its files, so `--purge` asks first. It
 asks before it stops a daemon or removes a file. It says that it deletes
-every box and its files, and it lists each tree that exists. It then asks on
-the terminal.
+every box and its files, and it lists each tree that exists. The purge
+deletes exactly the trees that it listed. It then asks on the terminal.
 `--yes` answers yes and asks nothing. With no terminal and no `--yes`, it
 refuses with exit 1 and names `--yes`, and removes nothing. A "no" also
 removes nothing. A real run prints each tree as it removes it. A dry run
@@ -1196,7 +1196,8 @@ what was asked); only an unexpected internal failure is non-zero.
   without a terminal and without `--yes` exits 1. It names `--yes`, lists the
   state tree, and keeps `min` and the box state. A "no" on the terminal keeps
   them too. A "yes" removes the trees and prints each one. `--yes` removes
-  them without a question and still lists them. `--purge --dry-run` asks
+  them without a question and still lists them. The trees that a purge
+  prints as removed are the trees that it listed. `--purge --dry-run` asks
   nothing. A plain uninstall over live sessions says that it keeps the
   boxes before it asks. A `--purge` run does not say it.
 

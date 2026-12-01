@@ -3022,6 +3022,9 @@ case_uninstall() {
     check 0 "$rc" "purge: answering yes purges (R8.2)"
     want_err "purge: the state tree is gone (R8.2)" test -e "$HP1/xdg-state/minimal"
     want_ok "purge: each removed tree is printed (R8.2)" grep -qxF "  purged ~/xdg-state/minimal" "$OUT"
+    _p1_listed="$(sed -n 's/^      \(~.*\)$/\1/p' "$OUT" | sort)"
+    _p1_purged="$(sed -n 's/^  purged //p' "$OUT" | sort)"
+    check "$_p1_listed" "$_p1_purged" "purge: it deletes exactly the trees it listed (R8.2)"
 
     HP2="$root/hp2"; mkdir -p "$HP2"
     run p2_install "$HP2"
