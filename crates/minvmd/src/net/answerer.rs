@@ -7701,7 +7701,14 @@ mod tests {
         let handle = std::thread::Builder::new()
             .name("test-zone-old-hello".to_string())
             .spawn(move || {
-                serve_channel(listener, tables, expected_uid, None, SERVICE_HOLDER, gate);
+                serve_channel(
+                    listener,
+                    tables,
+                    Admission::uid(expected_uid),
+                    None,
+                    SERVICE_HOLDER,
+                    gate,
+                );
             })
             .expect("the channel's thread spawns");
 
