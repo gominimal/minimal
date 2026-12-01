@@ -2038,7 +2038,9 @@ impl KernelConfig {
             // answers its question. The kernel's reader reads it again with
             // the code cleared, for the question alone: the question is
             // consumed, so it does not hold its slot until it expires, and
-            // no address is offered.
+            // no address is offered. A failed reply the reader does not read
+            // with the code cleared either (a record cut short, say) is
+            // offered to no table, and its question waits out its window.
             dnsa::Answer::Unread(dnsa::Unread::Failed) => {
                 said.unread = Some(dnsa::Unread::Failed);
                 let mut cleared = datagram.to_vec();
@@ -5014,6 +5016,48 @@ mod tests {
                 [Answer::NoQuestion]
             ),
             "the question is gone"
+        );
+    }
+
+    /// A failed reply the reader cannot read even with its code cleared is
+    /// offered to no table: its question is still there for a later reply.
+    #[test]
+    fn a_failed_reply_that_does_not_parse_leaves_its_question() {
+        let (config, row) = one_naming_row(&["example.org"]);
+        let from = SocketAddrV4::new(subnet().dns_server(), 53);
+        let now = netcore::time::Instant { ms: 1 };
+        let answer = crate::net::dns_pins::tests::dns_response(
+            "example.org.",
+            &[Ipv4Addr::new(203, 0, 113, 30)],
+        );
+        let mut cut_short = answer.clone();
+        cut_short[3] |= 2;
+        cut_short.truncate(answer.len() - 2);
+        assert!(
+            config
+                .record_question(
+                    row.octets(),
+                    false,
+                    subnet().dns_server().octets(),
+                    "example.org",
+                    0x522a,
+                    40000,
+                    now,
+                )
+                .is_some(),
+            "the question is asked"
+        );
+        let said = config.record_answer_said(from, row.octets(), 40000, &cut_short, now);
+        assert_eq!(said.unread, Some(dnsa::Unread::Failed));
+        assert!(said.taken.is_empty() && !said.cut);
+        assert!(
+            matches!(
+                config
+                    .record_answer(from, row.octets(), 40000, &answer, now)
+                    .as_slice(),
+                [Answer::Fates(fates, _)] if fates.len() == 1
+            ),
+            "the question was still held"
         );
     }
 

@@ -5917,13 +5917,7 @@ fn outcome_verdict(
     table: &BoxTable,
 ) -> Result<GateAdmit, GateDrop> {
     let line = outcome_line(outcome, src, frame, members, table);
-    agreed(
-        line,
-        netcore::finish::admits(outcome),
-        outcome,
-        src,
-        frame.dst,
-    )
+    agreed(line, outcome, src, frame.dst)
 }
 
 /// How many frames the gate dropped because its own match and the network
@@ -5944,12 +5938,14 @@ fn say_disagreed(what: &dyn std::fmt::Debug, passes: bool) {
 }
 
 /// The gate's own answer on a frame's fate, and the two guards that alone
-/// read it: a caller has no answer to act on but the one a guard returns.
+/// read it: a caller of [`outcome_line`] or [`deliver_line`] has no answer
+/// to act on but the one a guard returns, and each guard asks the kernel
+/// itself. A drop decided elsewhere (bytes that are no frame, a refused
+/// source, a poisoned lock) does not pass through here.
 mod own {
     use super::{GateAdmit, GateDrop, InternalCause, Seen, say_disagreed};
 
     /// What the gate's own match says of a frame.
-    #[derive(Debug)]
     pub(super) struct Own<T>(T);
 
     impl<T> Own<T> {
@@ -5964,17 +5960,17 @@ mod own {
     }
 
     /// `line` when it passes the frame exactly when the kernel does
-    /// (`passes`, from `finish::admits`). Otherwise the gate's match is at
+    /// (`finish::admits` of `outcome`, asked here). Otherwise the gate's match is at
     /// fault, not the kernel's step: the frame is dropped under
     /// [`INTERNAL_RULE`](super::INTERNAL_RULE) with
     /// [`InternalCause::Disagreed`], said as an error and counted.
     pub(super) fn agreed(
         line: Own<Result<GateAdmit, GateDrop>>,
-        passes: bool,
         outcome: netcore::finish::Outcome,
         src: [u8; 4],
         dst: Option<[u8; 4]>,
     ) -> Result<GateAdmit, GateDrop> {
+        let passes = netcore::finish::admits(outcome);
         if line.0.is_ok() == passes {
             return line.0;
         }
@@ -17300,32 +17296,20 @@ mod tests {
         });
         let refused = Err(GateDrop::UnknownSource { src: LEASE });
         let own = super::Own::new;
+        // An outcome the kernel passes, beside `Misrouted`, which it does not.
+        let passing = Outcome::Cohort(netcore::cohort::CohortJudged::ReplyFlow);
+        assert!(netcore::finish::admits(passing) && !netcore::finish::admits(Outcome::Misrouted));
         assert_eq!(
-            super::agreed(
-                own(Ok(GateAdmit::Row)),
-                false,
-                Outcome::Misrouted,
-                LEASE,
-                dst
-            ),
+            super::agreed(own(Ok(GateAdmit::Row)), Outcome::Misrouted, LEASE, dst),
             disagreed
         );
+        assert_eq!(super::agreed(own(refused), passing, LEASE, dst), disagreed);
         assert_eq!(
-            super::agreed(own(refused), true, Outcome::Misrouted, LEASE, dst),
-            disagreed
-        );
-        assert_eq!(
-            super::agreed(
-                own(Ok(GateAdmit::Row)),
-                true,
-                Outcome::Misrouted,
-                LEASE,
-                dst
-            ),
+            super::agreed(own(Ok(GateAdmit::Row)), passing, LEASE, dst),
             Ok(GateAdmit::Row)
         );
         assert_eq!(
-            super::agreed(own(refused), false, Outcome::Misrouted, LEASE, dst),
+            super::agreed(own(refused), Outcome::Misrouted, LEASE, dst),
             refused
         );
         assert!(!super::delivery_agreed(
