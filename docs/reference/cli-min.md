@@ -1205,8 +1205,9 @@ hosts, in the service's form.
 `min secret rm` removes the secret. When your `config.toml` holds its rule,
 `rm` shows the rule and asks before it removes the secret and the rule. The
 default answer is no. `--yes` removes both without asking. Without a terminal,
-and without `--yes`, `rm` refuses and changes nothing. A rule in the
-organization's `/etc/minimal/config.toml` stays.
+and without `--yes`, `rm` refuses and changes nothing. When the secret is
+already gone, `rm` still removes its rule, after the same question, and says
+so. A rule in the organization's `/etc/minimal/config.toml` stays.
 
 ### `loadout list` (alias: `ls`)
 
