@@ -1298,14 +1298,15 @@ pub enum TaskCommand {
     Rm(BoxRmArgs),
 }
 
-// BCLI-069 gives `--name` to `min task run` too. It is not here yet: the
-// run path's `RunEntry` takes no box name, and the daemon names every run's
-// box `<entry>-<n>`. The start half is gominimal/minimal#3196. Add the flag
-// here and on `BoxRunArgs` when `RunEntry` takes a name.
+// BCLI-069: `--name` is the requested name of the run's box, in place of
+// the task's `[box] name`.
 #[derive(Debug, Args)]
 pub struct TaskRunArgs {
     /// Name of a task declared in the project's minimal.toml
     pub task: String,
+    /// Name the box. This replaces the `[box] name` in minimal.toml
+    #[arg(long)]
+    pub name: Option<String>,
     // BCLI-042: no `--path`. The global `-C <dir>` names the project.
     // The same values and parser as `min session activate --network`, with
     // help worded for a task box. With no flag, the box takes the task's
@@ -1330,12 +1331,15 @@ pub struct TaskRunArgs {
     pub args: Vec<String>,
 }
 
-// BCLI-010, BCLI-035, BCLI-070: `min box run <entry> [--detach] [-- <args>…]`.
-// BCLI-069's `--name` is not here yet. See the comment on `TaskRunArgs`.
+// BCLI-010, BCLI-035, BCLI-069, BCLI-070:
+// `min box run <entry> [--name <name>] [--detach] [-- <args>…]`.
 #[derive(Debug, Args)]
 pub struct BoxRunArgs {
     /// Name of an entry declared in the project's minimal.toml: a task
     pub entry: String,
+    /// Name the box. This replaces the `[box] name` in minimal.toml
+    #[arg(long)]
+    pub name: Option<String>,
     // BCLI-026: no `--path`. The global `-C <dir>` names the project.
     /// Start the box, print its id and return. The box gets no input
     #[arg(long)]
@@ -1361,19 +1365,15 @@ pub struct BoxRunArgs {
 
 // BCLI-029, BCLI-069, BCLI-070, BCLI-072, and the override flags of
 // BCLI-024 and BCLI-073:
-// `min box start [<entry>] [--name <name>] [--new] [--detach]`.
+// `min box start [<entry>] [--name <name>] [--detach]`.
 #[derive(Debug, Args)]
 pub struct BoxStartArgs {
     /// Name of an entry declared in the project's minimal.toml. With none,
     /// the entry named `default`, else the project's only entry
     pub entry: Option<String>,
-    /// Name the box. With `--new`, the box is named `<name>-<n>`
+    /// Name the box. This replaces the `[box] name` in minimal.toml
     #[arg(long)]
     pub name: Option<String>,
-    /// Create another box from the entry, named `<name>-<n>`, even when a
-    /// running box holds the entry's name
-    #[arg(long)]
-    pub new: bool,
     /// Create the box, print its id and return. This terminal is not
     /// attached to the box
     #[arg(long)]
@@ -1384,20 +1384,16 @@ pub struct BoxStartArgs {
 
 // BCLI-029, BCLI-069, BCLI-070, BCLI-071, and the override flags of
 // BCLI-024 and BCLI-073:
-// `min session start [<entry>] [--name <name>] [--new] [--detach]`.
+// `min session start [<entry>] [--name <name>] [--detach]`.
 #[derive(Debug, Args)]
 pub struct SessionStartArgs {
     /// Name of a session entry declared in the project's minimal.toml. With
     /// none, the session entry named `default`, else the project's only
     /// session entry
     pub entry: Option<String>,
-    /// Name the box. With `--new`, the box is named `<name>-<n>`
+    /// Name the box. This replaces the `[box] name` in minimal.toml
     #[arg(long)]
     pub name: Option<String>,
-    /// Create another box from the entry, named `<name>-<n>`, even when a
-    /// running box holds the entry's name
-    #[arg(long)]
-    pub new: bool,
     /// Create the box, print its id and return. This terminal is not
     /// attached to the box
     #[arg(long)]
@@ -2436,17 +2432,17 @@ pub struct SecretSetArgs {
         conflicts_with = "preset",
         requires = "form"
     )]
-    pub upstream: Vec<String>,
+    pub authority: Vec<String>,
     /// The HTTP header that carries the secret
-    #[arg(long, value_name = "NAME", group = "form", requires = "upstream")]
+    #[arg(long, value_name = "NAME", group = "form", requires = "authority")]
     pub header: Option<String>,
     /// Text sent before the secret in the header, such as "Bearer "
     #[arg(long, value_name = "TEXT", requires = "header")]
     pub prefix: Option<String>,
     /// Send the secret as this basic authentication field: user or password
-    #[arg(long, value_name = "FIELD", group = "form", requires = "upstream")]
+    #[arg(long, value_name = "FIELD", group = "form", requires = "authority")]
     pub basic_auth: Option<String>,
-    /// Use the upstream and header of a known service: anthropic,
+    /// Use the authorities and header of a known service: anthropic,
     /// anthropic-api-key, cloudflare, linear or sentry
     #[arg(long, value_name = "NAME", conflicts_with_all = ["header", "prefix", "basic_auth"])]
     pub preset: Option<String>,

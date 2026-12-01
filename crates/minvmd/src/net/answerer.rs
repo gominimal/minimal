@@ -123,7 +123,9 @@ pub const DEFAULT_ANSWERER_PORT: u16 = 7656;
 /// The interim answerer channel socket's file name inside a state dir's
 /// host dir. Deliberately beside [`crate::control`]'s
 /// `control.sock` rather than in the `paths` crate: this name only means
-/// something where two VM host daemons share a machine.
+/// something where two VM host daemons share a machine. Only the tests name
+/// a channel by it.
+#[cfg(test)]
 pub const CHANNEL_SOCK_FILE: &str = "answerer.sock";
 
 /// Largest datagram the answerer reads: a DNS query fits far below this
@@ -140,7 +142,7 @@ const MAX_DATAGRAM: usize = 4096;
 /// own (this constant, the same install), re-surfacing the privileged step
 /// on a mismatch so an upgrade re-runs it and the installed copy is never
 /// left speaking a wire the daemon no longer understands.
-pub const CHANNEL_PROTOCOL_VERSION: u32 = 3;
+pub const CHANNEL_PROTOCOL_VERSION: u32 = zone_answer::CHANNEL_PROTOCOL_VERSION;
 
 /// How long the serving side waits for a connecting node's hello before
 /// dropping the connection: a connection that never speaks is a stray
@@ -2894,10 +2896,9 @@ fn serve_registration(
     let node = match parse_hello(&hello) {
         Ok(hello) if hello.version == CHANNEL_PROTOCOL_VERSION => hello.node,
         Ok(hello) => {
-            let reply = RegistrationReply::refused(format!(
-                "this answerer speaks channel protocol {CHANNEL_PROTOCOL_VERSION}; the \
-                 node said {}",
-                hello.version
+            let reply = RegistrationReply::refused(protocol_refusal(
+                CHANNEL_PROTOCOL_VERSION,
+                hello.version,
             ));
             if let Err(error) = write_reply(&mut stream, &reply) {
                 tracing::debug!(component = COMPONENT, %error, "channel hello reply failed");
@@ -3721,7 +3722,7 @@ fn refuse_command(command: HandoverCommand, why: &str) {
 /// than at its own timeout.
 fn wait_refusing(
     pings: &std::sync::mpsc::Receiver<()>,
-    commands: &std::sync::mpsc::Receiver<HandoverCommand>,
+    commands: &Commands,
     bound: Duration,
     why: &str,
 ) {
@@ -3729,6 +3730,97 @@ fn wait_refusing(
     loop {
         while let Ok(command) = commands.try_recv() {
             refuse_command(command, why);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        match pings.recv_timeout(remaining.min(CONNECTION_POLL)) {
+            Ok(()) => return,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                std::thread::sleep(remaining.min(CONNECTION_POLL));
+            }
+        }
+    }
+}
+
+/// The acquisition's end of the command door: the channel, behind the
+/// commands a pass took and put back for the next pass to serve. A command
+/// put back is read again before any command still in the channel, so no
+/// later request for the same box overtakes it.
+struct Commands {
+    channel: std::sync::mpsc::Receiver<HandoverCommand>,
+    put_back: std::cell::RefCell<std::collections::VecDeque<HandoverCommand>>,
+}
+
+impl Commands {
+    fn new(channel: std::sync::mpsc::Receiver<HandoverCommand>) -> Self {
+        Self {
+            channel,
+            put_back: std::cell::RefCell::default(),
+        }
+    }
+
+    /// Puts `taken`, in the order it was read, in front of every command
+    /// not yet read.
+    fn put_back(&self, taken: impl IntoIterator<Item = HandoverCommand>) {
+        let mut put_back = self.put_back.borrow_mut();
+        let taken: Vec<HandoverCommand> = taken.into_iter().collect();
+        for command in taken.into_iter().rev() {
+            put_back.push_front(command);
+        }
+    }
+
+    fn take_put_back(&self) -> Option<HandoverCommand> {
+        self.put_back.borrow_mut().pop_front()
+    }
+
+    fn try_recv(&self) -> Result<HandoverCommand, std::sync::mpsc::TryRecvError> {
+        self.take_put_back()
+            .map_or_else(|| self.channel.try_recv(), Ok)
+    }
+
+    fn recv(&self) -> Result<HandoverCommand, std::sync::mpsc::RecvError> {
+        self.take_put_back().map_or_else(|| self.channel.recv(), Ok)
+    }
+
+    fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<HandoverCommand, std::sync::mpsc::RecvTimeoutError> {
+        self.take_put_back()
+            .map_or_else(|| self.channel.recv_timeout(timeout), Ok)
+    }
+}
+
+/// [`wait_refusing`] for a hook port held by a process with no answerer
+/// channel, where every box address request checks the port again. Still
+/// held, the request is refused naming the holder that holds it now. Free,
+/// the request is put back and the wait ends, so the next pass takes the
+/// port and answers it before any later request.
+fn wait_refusing_held_port(
+    pings: &std::sync::mpsc::Receiver<()>,
+    commands: &Commands,
+    port: u16,
+    bound: Duration,
+) {
+    let deadline = Instant::now() + bound;
+    loop {
+        while let Ok(command) = commands.try_recv() {
+            if !matches!(command, HandoverCommand::Allocate { .. }) {
+                refuse_command(command, NO_ANSWERER);
+                continue;
+            }
+            if UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_err() {
+                let holder = hook_port_holder(port);
+                refuse_command(command, &channelless_holder_error(port, holder));
+                continue;
+            }
+            // The probe's socket is dropped here, so the next pass binds the
+            // port and serves the command first.
+            commands.put_back([command]);
+            return;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -3814,10 +3906,84 @@ fn hook_port_holder(port: u16) -> Option<(u32, String)> {
     }
 }
 
+/// The host directory of the native daemon `pid`: the
+/// `providers/local-minimald<N>` directory whose `minimald.lock` it holds
+/// open for its whole life. Read from its open files on Linux; `None` where
+/// they cannot be read or none is such a lock.
+fn native_host_dir(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .ok()?
+            .flatten()
+            .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .find_map(|file| {
+                let dir = file.parent()?;
+                (file.file_name()? == paths::MINIMALD_LOCK_FILE
+                    && native_instance_of(dir).is_some())
+                .then(|| dir.to_path_buf())
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// The instance of the native host directory `dir`,
+/// `<state>/providers/local-minimald<N>`, or `None` for any other path.
+fn native_instance_of(dir: &Path) -> Option<u32> {
+    if dir.parent()?.file_name()? != "providers" {
+        return None;
+    }
+    let digits = dir.file_name()?.to_str()?.strip_prefix("local-minimald")?;
+    let instance: u32 = digits.parse().ok()?;
+    // `local-minimald01` and `+1` are no instance `min` lists.
+    (instance.to_string() == digits).then_some(instance)
+}
+
+/// The `min` command that stops the native daemon whose host directory is
+/// `dir`, when `dir` names one: `min host stop local<N>`, with
+/// `--minimal-dir <state>` unless `<state>` is `default_state`, the state
+/// directory `min` resolves without the flag. `None` when `dir` is no host
+/// directory, or its state directory does not print as one shell word.
+fn native_stop_command(dir: &Path, default_state: Option<&Path>) -> Option<String> {
+    let instance = native_instance_of(dir)?;
+    let state = dir.parent()?.parent()?;
+    let same = |default: &Path| {
+        default == state || std::fs::canonicalize(default).is_ok_and(|default| default == state)
+    };
+    if default_state.is_some_and(same) {
+        return Some(format!("min host stop local{instance}"));
+    }
+    let state = state.to_str()?;
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"/._-+,:@%".contains(&byte);
+    state
+        .bytes()
+        .all(plain)
+        .then(|| format!("min --minimal-dir {state} host stop local{instance}"))
+}
+
 /// The error a node with no answerer channel and the hook port held
 /// surfaces, and every box registration fails with: the port, the holder
 /// when known, and the remedy for its kind.
 fn channelless_holder_error(port: u16, holder: Option<(u32, String)>) -> String {
+    let stop = holder.as_ref().and_then(|(pid, _)| {
+        let default_state = paths::try_minimal_state_dir();
+        native_stop_command(
+            &native_host_dir(*pid)?,
+            default_state
+                .as_ref()
+                .map(|dir| dir.as_utf8_path().as_std_path()),
+        )
+    });
+    holder_error(port, holder, stop.as_deref())
+}
+
+/// [`channelless_holder_error`] with the command that stops a native
+/// holder, `stop`, when it is known.
+fn holder_error(port: u16, holder: Option<(u32, String)>, stop: Option<&str>) -> String {
     let native = holder.as_ref().is_some_and(|(_, exe)| {
         Path::new(exe)
             .file_name()
@@ -3827,18 +3993,24 @@ fn channelless_holder_error(port: u16, holder: Option<(u32, String)>) -> String 
         || "a process this daemon cannot identify".to_string(),
         |(pid, exe)| format!("pid {pid} ({exe})"),
     );
-    if native {
-        format!(
-            "port 127.0.0.1:{port}, which box names are answered on, is in use by a Minimal \
-             daemon running directly on this machine ({who}), so no box in the VM can be given \
-             an address; run `min finalize-install` to install Minimal's DNS service on that \
-             port instead"
-        )
-    } else {
-        format!(
-            "port 127.0.0.1:{port}, which box names are answered on, is in use by {who}, so no \
-             box in the VM can be given an address; free the port, then try again"
-        )
+    let in_use = format!("port 127.0.0.1:{port}, which box names are answered on, is in use by");
+    match (native, stop) {
+        (true, Some(stop)) => format!(
+            "{in_use} a Minimal daemon running directly on this machine ({who}), so no box in \
+             the VM can be given an address; run `{stop}` to stop that daemon and the boxes \
+             running on it, then try again"
+        ),
+        (true, None) => format!(
+            "{in_use} a Minimal daemon running directly on this machine ({who}), so no box in \
+             the VM can be given an address; if `min host list` lists that daemon's host, run \
+             `min host stop <host>` to stop that daemon and the boxes running on it, then try \
+             again. A daemon that another user or another Minimal directory runs is not listed: \
+             stop it from there"
+        ),
+        (false, _) => format!(
+            "{in_use} {who}, so no box in the VM can be given an address; free the port, then \
+             try again"
+        ),
     }
 }
 
@@ -3848,6 +4020,49 @@ const NO_ANSWERER: &str = "the running VM cannot reach Minimal's DNS service for
                            this box cannot be given an address; run `min finalize-install --show` \
                            to check the service's setup, or see minvmd.log for the cause (`min \
                            dirs` shows where logs are kept)";
+
+/// Why a box cannot be handed an address while the installed DNS service
+/// speaks an older channel protocol than this daemon and refuses its hello.
+/// `min finalize-install` replaces that service with this release's copy.
+const OLDER_ANSWERER: &str = "Minimal's DNS service on this machine is from an older release \
+                              and does not work with this version of Minimal, so this box cannot \
+                              be given an address; run `min finalize-install` to replace the \
+                              service, then start the box again";
+
+/// The start of the reason an answerer gives when it refuses a hello for
+/// its protocol version. Answerers from earlier releases send this text, so
+/// it must not change.
+const PROTOCOL_REFUSAL_PREFIX: &str = "this answerer speaks channel protocol ";
+
+/// The reason an answerer that speaks protocol `speaks` gives a node whose
+/// hello said `said`.
+fn protocol_refusal(speaks: u32, said: u32) -> String {
+    format!("{PROTOCOL_REFUSAL_PREFIX}{speaks}; the node said {said}")
+}
+
+/// The protocol version the answerer speaks, when `error` is its refusal
+/// of this daemon's hello for the version the hello said.
+fn refusing_answerer_protocol(error: &io::Error) -> Option<u32> {
+    if error.kind() != io::ErrorKind::PermissionDenied {
+        return None;
+    }
+    let reason = error.to_string();
+    let (speaks, _) = reason
+        .strip_prefix(PROTOCOL_REFUSAL_PREFIX)?
+        .split_once(';')?;
+    speaks.parse().ok()
+}
+
+/// Why a box cannot be handed an address after the installed service's
+/// channel answered a connect with `error`: [`OLDER_ANSWERER`] when the
+/// service refused the hello and speaks an older protocol, and
+/// [`NO_ANSWERER`] for every other cause.
+fn no_installed_answerer(error: &io::Error) -> &'static str {
+    match refusing_answerer_protocol(error) {
+        Some(speaks) if speaks < CHANNEL_PROTOCOL_VERSION => OLDER_ANSWERER,
+        _ => NO_ANSWERER,
+    }
+}
 
 /// The answer to a release or a cancel: whether it changed anything, and
 /// a sentence saying what the daemon did.
@@ -4284,7 +4499,7 @@ enum Wake {
 /// service restart a short absence window.
 fn wait_for_wake(
     pings: &mut std::sync::mpsc::Receiver<()>,
-    commands: &std::sync::mpsc::Receiver<HandoverCommand>,
+    commands: &Commands,
     held: Option<&Registration>,
     bound: Duration,
 ) -> Wake {
@@ -4317,7 +4532,7 @@ fn wait_for_wake(
 /// reconnects — and the caller reconnects next pass.
 fn wait_out_wake(
     pings: &mut std::sync::mpsc::Receiver<()>,
-    commands: &std::sync::mpsc::Receiver<HandoverCommand>,
+    commands: &Commands,
     mut registration: Registration,
     status: &AnswererStatus,
     port: u16,
@@ -4452,7 +4667,7 @@ fn acquire(
     // Subscribed before the first connect, so no change lands unpinged in
     // the window before the answerer is decided.
     let mut pings = registry.subscribe_table_pings();
-    let commands = status.attach_commands();
+    let commands = Commands::new(status.attach_commands());
     status.begin_acquiring();
     let mut held: Option<Registration> = None;
     // The once-only start info line: the first publish that lands says
@@ -4556,7 +4771,7 @@ fn acquire(
                         paths.global.display()
                     ),
                 );
-                wait_refusing(&pings, &commands, retry, NO_ANSWERER);
+                wait_refusing(&pings, &commands, retry, no_installed_answerer(&error));
                 retry = (retry * 2).min(PORT_RECHECK);
                 continue;
             }
@@ -4679,6 +4894,12 @@ fn acquire(
                         );
                     }
                     Err((queued, last)) => {
+                        // The holder can leave inside the wait: then the
+                        // next pass takes the port and serves the requests.
+                        if UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+                            commands.put_back(queued);
+                            continue;
+                        }
                         let why = channelless_holder_error(port, hook_port_holder(port));
                         for command in queued {
                             refuse_command(command, &why);
@@ -4698,7 +4919,7 @@ fn acquire(
                                 paths.interim.display()
                             ),
                         );
-                        wait_refusing(&pings, &commands, PORT_RECHECK, &why);
+                        wait_refusing_held_port(&pings, &commands, port, PORT_RECHECK);
                     }
                 }
             }
@@ -4731,7 +4952,7 @@ fn await_holder_channel(
     channel: &Path,
     node: &str,
     pings: &mut std::sync::mpsc::Receiver<()>,
-    commands: &std::sync::mpsc::Receiver<HandoverCommand>,
+    commands: &Commands,
     bound: Duration,
 ) -> Result<(Published, Vec<HandoverCommand>), (Vec<HandoverCommand>, io::Error)> {
     let deadline = Instant::now() + bound;
@@ -4825,7 +5046,7 @@ fn host_interim(
     paths: &ChannelPaths,
     node: &str,
     status: &AnswererStatus,
-    commands: &std::sync::mpsc::Receiver<HandoverCommand>,
+    commands: &Commands,
     socket: UdpSocket,
 ) -> Option<Published> {
     let mut socket = socket;
@@ -7463,6 +7684,174 @@ mod tests {
             .expect("the channel's thread ends when its stop is set");
     }
 
+    /// The answerer refuses a node that speaks the previous protocol
+    /// version at its hello. The reason names both numbers, and the
+    /// answerer holds none of the node's rows.
+    #[test]
+    fn answerer_channel_refuses_a_hello_from_the_previous_protocol_version() {
+        let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
+        let channel = dir.path().join(CHANNEL_SOCK_FILE);
+        let listener = UnixListener::bind(&channel).expect("the channel binds");
+        // SAFETY: geteuid only reads the process's own uid.
+        let expected_uid = unsafe { libc::geteuid() };
+        let registered = Arc::new(RegisteredTables::new());
+        let tables = Arc::clone(&registered);
+        let stop = Arc::new(AtomicBool::new(false));
+        let gate = Arc::clone(&stop);
+        let handle = std::thread::Builder::new()
+            .name("test-zone-old-hello".to_string())
+            .spawn(move || {
+                serve_channel(
+                    listener,
+                    tables,
+                    Admission::uid(expected_uid),
+                    None,
+                    SERVICE_HOLDER,
+                    gate,
+                );
+            })
+            .expect("the channel's thread spawns");
+
+        let previous = CHANNEL_PROTOCOL_VERSION - 1;
+        let mut stream = UnixStream::connect(&channel).expect("the channel accepts");
+        stream
+            .set_read_timeout(Some(CHANNEL_REPLY_TIMEOUT))
+            .expect("the read bound arms");
+        write_line(
+            &mut stream,
+            &Hello {
+                node: "vm-old".to_string(),
+                version: previous,
+            },
+        )
+        .expect("the hello is written");
+        let reply = read_reply_line(&mut stream)
+            .expect("the hello reply reads")
+            .expect("the answerer answered the old hello");
+        let reply: RegistrationReply =
+            serde_json_lenient::from_str(reply.trim()).expect("the hello reply parses");
+        assert!(
+            !reply.ok,
+            "a hello from another protocol version is refused"
+        );
+        assert_eq!(
+            reply.error.as_deref(),
+            Some(
+                format!(
+                    "this answerer speaks channel protocol {CHANNEL_PROTOCOL_VERSION}; the node \
+                     said {previous}"
+                )
+                .as_str()
+            ),
+            "answerers from earlier releases send this text, and a node reads it"
+        );
+        assert_eq!(
+            read_reply_line(&mut stream).expect("the read ends before its bound"),
+            None,
+            "the answerer closes the connection after the refusal"
+        );
+        assert!(
+            registered.is_empty(),
+            "a refused node's rows are never held"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        handle
+            .join()
+            .expect("the channel's thread ends when its stop is set");
+    }
+
+    /// The installed service is from an older release: it refuses this
+    /// daemon's hello for its protocol version. A box that asks for an
+    /// address is then told to run `min finalize-install`, and every other
+    /// refusal keeps the general reason.
+    #[test]
+    fn an_older_installed_service_names_finalize_install_in_the_address_refusal() {
+        let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
+        let channel = dir.path().join(CHANNEL_SOCK_FILE);
+        private_test_dir(&channel);
+        let marker = dir.path().join("install-marker");
+        std::fs::write(&marker, b"").expect("the install marker writes");
+        let listener = UnixListener::bind(&channel).expect("the service's channel binds");
+        // The reply a 0.7 service gives, as that release wrote it.
+        let previous = CHANNEL_PROTOCOL_VERSION - 1;
+        let refusal = format!(
+            "{{\"ok\":false,\"error\":\"this answerer speaks channel protocol {previous}; the \
+             node said {CHANNEL_PROTOCOL_VERSION}\"}}\n"
+        );
+        std::thread::Builder::new()
+            .name("test-zone-older-service".to_string())
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let mut partial = Vec::new();
+                    if read_line_resumable(&mut stream, &mut partial).is_ok() {
+                        let _sent = stream.write_all(refusal.as_bytes());
+                    }
+                }
+            })
+            .expect("the older service's thread spawns");
+
+        let probe = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("the probe binds loopback");
+        let port = probe.local_addr().expect("the probe names its port").port();
+        drop(probe);
+        let (registry, _) = web_registry();
+        let status = AnswererStatus::starting();
+        let daemon_status = status.clone();
+        let paths = ChannelPaths {
+            global: channel,
+            interim: dir.path().join("no-interim-channel.sock"),
+            marker,
+            release_window: RELEASE_WINDOW,
+        };
+        std::thread::Builder::new()
+            .name("test-zone-newer-daemon".to_string())
+            .spawn(move || acquire(registry, port, &paths, "vm-new", &daemon_status))
+            .expect("the daemon's thread spawns");
+
+        assert_eq!(
+            await_status(
+                || status.get(),
+                "the daemon never said the service refused it"
+            ),
+            ZoneAnswererStatus::PortHeldNoChannel { port },
+        );
+        let refused = status
+            .allocate("web")
+            .expect_err("no address without an answerer");
+        assert_eq!(refused, OLDER_ANSWERER);
+        assert!(
+            refused.contains("run `min finalize-install` to replace the service"),
+            "{refused}"
+        );
+
+        // A service that speaks a newer protocol, a refusal for another
+        // cause, and a channel that never answered keep the general reason.
+        let denied = |reason: String| io::Error::new(io::ErrorKind::PermissionDenied, reason);
+        assert_eq!(
+            no_installed_answerer(&denied(protocol_refusal(
+                previous,
+                CHANNEL_PROTOCOL_VERSION
+            ))),
+            OLDER_ANSWERER
+        );
+        assert_eq!(
+            no_installed_answerer(&denied(protocol_refusal(
+                CHANNEL_PROTOCOL_VERSION + 1,
+                CHANNEL_PROTOCOL_VERSION
+            ))),
+            NO_ANSWERER
+        );
+        assert_eq!(
+            no_installed_answerer(&denied("this channel refuses every hello".to_string())),
+            NO_ANSWERER
+        );
+        assert_eq!(
+            no_installed_answerer(&io::Error::from(io::ErrorKind::TimedOut)),
+            NO_ANSWERER
+        );
+    }
+
     #[test]
     fn foreign_refusals_past_the_cap_close_bare() {
         let _slots = hold_refusal_slots();
@@ -8990,14 +9379,153 @@ mod tests {
             refused.contains("free the port, then try again"),
             "the error gives the remedy: {refused}"
         );
-        // The native remedy, for a minimald holder.
-        let native = channelless_holder_error(port, Some((42, "/usr/bin/minimald".to_string())));
-        assert!(
-            native.contains("run `min finalize-install` to install Minimal's DNS service")
-                && native.contains("pid 42"),
-            "{native}"
+        // A minimald holder whose host directory is known: the command
+        // that stops it.
+        let native = holder_error(
+            port,
+            Some((42, "/usr/bin/minimald".to_string())),
+            Some("min host stop local3"),
+        );
+        assert_eq!(
+            native,
+            format!(
+                "port 127.0.0.1:{port}, which box names are answered on, is in use by a Minimal \
+                 daemon running directly on this machine (pid 42 (/usr/bin/minimald)), so no box \
+                 in the VM can be given an address; run `min host stop local3` to stop that \
+                 daemon and the boxes running on it, then try again"
+            )
+        );
+        // Unknown: how to find the host to stop, and which daemons that
+        // misses, never a host name that could stop another daemon.
+        let unknown = channelless_holder_error(port, Some((0, "/usr/bin/minimald".to_string())));
+        assert_eq!(
+            unknown,
+            format!(
+                "port 127.0.0.1:{port}, which box names are answered on, is in use by a Minimal \
+                 daemon running directly on this machine (pid 0 (/usr/bin/minimald)), so no box \
+                 in the VM can be given an address; if `min host list` lists that daemon's host, \
+                 run `min host stop <host>` to stop that daemon and the boxes running on it, then \
+                 try again. A daemon that another user or another Minimal directory runs is not \
+                 listed: stop it from there"
+            )
         );
         drop(squatter);
+    }
+
+    /// A box registration checks the held port again: once the holder lets
+    /// it go, the next registration is answered at once, not after the
+    /// re-check cadence, and no refusal names the holder that left.
+    #[test]
+    fn registration_after_the_holder_leaves_is_answered() {
+        let dir = tempfile::TempDir::new().expect("a temp dir for the channels");
+        let squatter =
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a foreign holder binds a port");
+        let port = squatter.local_addr().expect("the holder's port").port();
+        let status = start_daemon(
+            web_registry().0,
+            port,
+            test_paths(&dir, RELEASE_WINDOW),
+            "node-a",
+        );
+        await_status_is(
+            &status,
+            ZoneAnswererStatus::PortHeldNoChannel { port },
+            "the daemon never surfaced the held port",
+        );
+        status
+            .allocate("box")
+            .expect_err("no box is handed an address while the port is held");
+        drop(squatter);
+        let asked = Instant::now();
+        status
+            .allocate("box")
+            .expect("the freed port is taken and the box handed an address");
+        assert!(
+            asked.elapsed() < PORT_RECHECK,
+            "answered on the registration, not the re-check cadence: {:?}",
+            asked.elapsed()
+        );
+    }
+
+    /// Commands put back are read again in the order they were taken, and
+    /// before every command still in the channel: a release taken before
+    /// a later allocation for the same box still runs first.
+    #[test]
+    fn put_back_commands_are_read_before_later_ones() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let commands = Commands::new(receiver);
+        let release = |name: &str| HandoverCommand::ReleaseAddress {
+            name: name.to_string(),
+        };
+        for name in ["first", "second", "later"] {
+            sender.send(release(name)).expect("the channel is open");
+        }
+        let taken = vec![
+            commands.try_recv().expect("first"),
+            commands.try_recv().expect("second"),
+        ];
+        commands.put_back(taken);
+        sender
+            .send(release("sent after"))
+            .expect("the channel is open");
+        let names: Vec<String> = std::iter::from_fn(|| commands.try_recv().ok())
+            .map(|command| match command {
+                HandoverCommand::ReleaseAddress { name } => name,
+                _ => unreachable!("only releases were sent"),
+            })
+            .collect();
+        assert_eq!(names, ["first", "second", "later", "sent after"]);
+    }
+
+    /// The stop command names the instance of the holder's host directory,
+    /// and its state directory unless it is the one `min` resolves on its
+    /// own; any other directory names no command.
+    #[test]
+    fn native_stop_command_names_the_holders_host() {
+        let default = Path::new("/home/u/.local/state/minimal");
+        let stop = |dir: &str| native_stop_command(Path::new(dir), Some(default));
+        assert_eq!(
+            stop("/home/u/.local/state/minimal/providers/local-minimald0").as_deref(),
+            Some("min host stop local0")
+        );
+        assert_eq!(
+            stop("/srv/minimal-ci/providers/local-minimald2").as_deref(),
+            Some("min --minimal-dir /srv/minimal-ci host stop local2")
+        );
+        assert_eq!(
+            native_stop_command(Path::new("/srv/m/providers/local-minimald1"), None).as_deref(),
+            Some("min --minimal-dir /srv/m host stop local1")
+        );
+        assert_eq!(stop("/srv/my state/providers/local-minimald0"), None);
+        assert_eq!(stop("/srv/m/providers/local-minimald01"), None);
+        assert_eq!(stop("/srv/m/providers/local-minvmd0"), None);
+        assert_eq!(stop("/srv/m/other/local-minimald0"), None);
+    }
+
+    /// A native daemon's host directory is the one whose lock it holds
+    /// open: here this test process, holding a lock in a temp state
+    /// directory, so the refusal names that directory's host.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_refusal_names_the_host_whose_lock_the_holder_holds() {
+        let state = tempfile::TempDir::new().expect("a temp state directory");
+        let host = state.path().join("providers").join("local-minimald4");
+        std::fs::create_dir_all(&host).expect("the host directory");
+        let _lock =
+            std::fs::File::create(host.join(paths::MINIMALD_LOCK_FILE)).expect("the daemon's lock");
+        let state = std::fs::canonicalize(state.path()).expect("the state directory's path");
+        let refused = channelless_holder_error(
+            53,
+            Some((std::process::id(), "/usr/bin/minimald".to_string())),
+        );
+        assert!(
+            refused.ends_with(&format!(
+                "run `min --minimal-dir {} host stop local4` to stop that daemon and the boxes \
+                 running on it, then try again",
+                state.display()
+            )),
+            "{refused}"
+        );
     }
 
     /// A release whose service never comes re-binds the interim on its own
@@ -9337,5 +9865,207 @@ mod tests {
         assert!(registry.retire_host_ip_box(web, minimald_rpc::HostIpBoxEnd::Destroyed));
         assert_nodata(&ask_a(&own, "web"), "the ended box's name answers NODATA");
         assert_eq!(a_answer(&ask_a(&own, "api")), node);
+    }
+
+    /// The checked-in snapshot of every type the channel carries, with the
+    /// protocol version it belongs to. The native daemon's copies of the
+    /// node-side types are checked against the same file.
+    const WIRE_SNAPSHOT: &str = include_str!("../../tests/golden/answerer_channel.json");
+
+    /// Serializes one wire value whose every field is set, and checks that
+    /// each field is in the JSON. The pattern names every field of the type,
+    /// so a field added to it fails the build here until the sample sets it.
+    macro_rules! full_sample {
+        ($ty:ident { $($field:ident: $value:expr),+ $(,)? }) => {{
+            let sample = $ty { $($field: $value),+ };
+            let $ty { $($field: _),+ } = &sample;
+            let json = serde_json_lenient::to_value(&sample).expect("the sample serializes");
+            for field in [$(stringify!($field)),+] {
+                assert!(
+                    json.get(field).is_some(),
+                    "the full {} sample must put `{field}` on the wire",
+                    stringify!($ty)
+                );
+            }
+            json
+        }};
+    }
+
+    /// One wire value with every optional field left out.
+    fn minimal_sample<T: Serialize>(sample: &T) -> serde_json_lenient::Value {
+        serde_json_lenient::to_value(sample).expect("the sample serializes")
+    }
+
+    /// Every type the channel carries, as JSON. `full` has every field set.
+    /// `minimal`, for a type with optional fields, leaves each of them out.
+    fn wire_document() -> serde_json_lenient::Value {
+        let address = Ipv4Addr::new(127, 0, 64, 9);
+        let row = || RegisteredRow {
+            name: "web.min.internal".to_string(),
+            address: Some(address),
+            live: true,
+            address_only: true,
+            node_address: true,
+        };
+        let bare_row = || RegisteredRow {
+            name: "web.min.internal".to_string(),
+            address: None,
+            live: false,
+            address_only: false,
+            node_address: false,
+        };
+        let refused = || RefusedRow {
+            name: "web.min.internal".to_string(),
+            reason: "another node holds the name".to_string(),
+        };
+        serde_json_lenient::json!({
+            "version": CHANNEL_PROTOCOL_VERSION,
+            "types": {
+                "Hello": {
+                    "full": full_sample!(Hello {
+                        node: "/var/lib/minimal#default".to_string(),
+                        version: CHANNEL_PROTOCOL_VERSION,
+                    }),
+                },
+                "RegisteredRow": {
+                    "full": full_sample!(RegisteredRow {
+                        name: row().name,
+                        address: row().address,
+                        live: true,
+                        address_only: true,
+                        node_address: true,
+                    }),
+                    "minimal": minimal_sample(&bare_row()),
+                },
+                "PublishRequest": {
+                    "full": full_sample!(PublishRequest { rows: vec![row(), bare_row()] }),
+                },
+                "AllocateRequest": {
+                    "full": full_sample!(AllocateRequest {
+                        allocate: "web".to_string(),
+                        keep: Some(address),
+                    }),
+                    "minimal": minimal_sample(&AllocateRequest {
+                        allocate: "web".to_string(),
+                        keep: None,
+                    }),
+                },
+                "ReleaseAddressRequest": {
+                    "full": full_sample!(ReleaseAddressRequest { release: "web".to_string() }),
+                },
+                "RefusedRow": {
+                    "full": full_sample!(RefusedRow {
+                        name: refused().name,
+                        reason: refused().reason,
+                    }),
+                },
+                "RegistrationReply": {
+                    "full": full_sample!(RegistrationReply {
+                        ok: true,
+                        error: Some("the answerer refused the line".to_string()),
+                        refused: vec![refused()],
+                        holder: Some(SERVICE_HOLDER.to_string()),
+                        address: Some(address),
+                    }),
+                    "minimal": minimal_sample(&RegistrationReply::published(Vec::new())),
+                },
+            },
+        })
+    }
+
+    /// Asserts that both pinned forms of `ty` parse back into `T` and
+    /// serialize to the same JSON, so a `default` taken off a field fails
+    /// on the minimal form.
+    fn assert_round_trips<T: Serialize + serde::de::DeserializeOwned>(
+        document: &serde_json_lenient::Value,
+        ty: &str,
+    ) {
+        let forms = document["types"][ty]
+            .as_object()
+            .unwrap_or_else(|| panic!("the wire document has no {ty}"));
+        for (form, json) in forms {
+            let parsed: T = serde_json_lenient::from_value(json.clone())
+                .unwrap_or_else(|error| panic!("the {form} {ty} does not parse: {error}"));
+            assert_eq!(
+                &serde_json_lenient::to_value(&parsed).expect("the value serializes"),
+                json,
+                "the {form} {ty} changes when it is read and written again"
+            );
+        }
+    }
+
+    /// Fails when a channel type changes shape while
+    /// [`CHANNEL_PROTOCOL_VERSION`] stays the same. An installed answerer
+    /// from an earlier release accepts any hello that carries its own
+    /// number, so it would misread the changed line and report nothing.
+    #[test]
+    fn channel_wire_matches_the_snapshot_for_its_protocol_version() {
+        let document = wire_document();
+        let mut actual =
+            serde_json_lenient::to_string_pretty(&document).expect("the wire document renders");
+        actual.push('\n');
+        if actual != WIRE_SNAPSHOT {
+            let pinned: serde_json_lenient::Value =
+                serde_json_lenient::from_str(WIRE_SNAPSHOT).expect("the snapshot is JSON");
+            let refresh = "ANSWERER_WIRE_BLESS=1 just test-one channel_wire_matches_the_snapshot";
+            if pinned["version"] == CHANNEL_PROTOCOL_VERSION {
+                panic!(
+                    "The answerer channel's wire types changed and CHANNEL_PROTOCOL_VERSION is \
+                     still {CHANNEL_PROTOCOL_VERSION}. An installed minzoned from an earlier \
+                     release would accept this daemon's hello and misread its lines. Bump \
+                     CHANNEL_PROTOCOL_VERSION in crates/boxes/src/core/zone_answer.rs, then \
+                     refresh the snapshot with `{refresh}`.\n\
+                     snapshot:\n{WIRE_SNAPSHOT}\nnow:\n{actual}"
+                );
+            }
+            if std::env::var_os("ANSWERER_WIRE_BLESS").is_none() {
+                panic!(
+                    "CHANNEL_PROTOCOL_VERSION is {CHANNEL_PROTOCOL_VERSION} and \
+                     crates/minvmd/tests/golden/answerer_channel.json pins version {}. Refresh \
+                     the snapshot with `{refresh}`.",
+                    pinned["version"]
+                );
+            }
+            std::fs::write(
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/golden/answerer_channel.json"
+                ),
+                &actual,
+            )
+            .expect("the snapshot writes");
+        }
+
+        assert_round_trips::<Hello>(&document, "Hello");
+        assert_round_trips::<RegisteredRow>(&document, "RegisteredRow");
+        assert_round_trips::<PublishRequest>(&document, "PublishRequest");
+        assert_round_trips::<AllocateRequest>(&document, "AllocateRequest");
+        assert_round_trips::<ReleaseAddressRequest>(&document, "ReleaseAddressRequest");
+        assert_round_trips::<RefusedRow>(&document, "RefusedRow");
+        assert_round_trips::<RegistrationReply>(&document, "RegistrationReply");
+
+        // The answerer reads every line after the hello as a `NodeLine`,
+        // which has no tag, so each request must still parse as its own
+        // variant.
+        let node_line = |ty: &str, form: &str| {
+            parse_node_line(&document["types"][ty][form].to_string())
+                .unwrap_or_else(|error| panic!("the {form} {ty} is not a node line: {error}"))
+        };
+        assert!(matches!(
+            node_line("PublishRequest", "full"),
+            NodeLine::Publish(_)
+        ));
+        assert!(matches!(
+            node_line("AllocateRequest", "full"),
+            NodeLine::Allocate(_)
+        ));
+        assert!(matches!(
+            node_line("AllocateRequest", "minimal"),
+            NodeLine::Allocate(_)
+        ));
+        assert!(matches!(
+            node_line("ReleaseAddressRequest", "full"),
+            NodeLine::Release(_)
+        ));
     }
 }

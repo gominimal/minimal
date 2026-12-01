@@ -768,7 +768,7 @@ impl BepRefusal {
             Self::SignInRequired { .. } | Self::UnenrolledNode { .. } => "secrets",
             Self::StoreReferenceToSignIn { .. } => "secrets.id",
             Self::StoreHostsOutsideEgress { .. } => {
-                "secrets.store, secrets.id, egress.allow_dns_hosts, config [secret-store-rules] upstream"
+                "secrets.store, secrets.id, egress.allow_dns_hosts, config [secret-store-rules] authorities"
             }
             Self::BrokerScopeNotGithub { .. } => "secrets.source, secrets.scopes",
         }
@@ -1342,7 +1342,7 @@ pub fn store_references(secrets: &SecretGrants) -> impl Iterator<Item = StoreRef
 
 /// Every reason to refuse the store references in `secrets`, in grant name
 /// order (BEP-034, BEP-036). A reference to the GitHub sign-in item is
-/// refused. So is a reference whose rule registers an upstream host that
+/// refused. So is a reference whose rule registers an authority whose host
 /// `egress` does not admit. A box that [`egress_admits_every_name`] says
 /// reaches every name admits every host, as the GitHub check does.
 #[must_use]
@@ -1376,7 +1376,7 @@ pub fn store_refusals(
             continue;
         };
         let mut missing: Vec<String> = Vec::new();
-        for host in rule.upstream_hosts() {
+        for host in rule.authority_hosts() {
             if !allowed.contains(&host) && !missing.contains(&host) {
                 missing.push(host);
             }
@@ -2724,7 +2724,7 @@ mod tests {
     fn rule(upstream: &[&str]) -> StoreRuleConfig {
         StoreRuleConfig {
             store: Some("keychain".into()),
-            upstream: upstream.iter().map(ToString::to_string).collect(),
+            authorities: upstream.iter().map(ToString::to_string).collect(),
             header: Some("Authorization".into()),
             prefix: Some("Bearer ".into()),
             basic_auth: None,
@@ -2750,32 +2750,32 @@ mod tests {
     fn store_rule_in_deny_set_is_refused() {
         let rules = rules_from(indoc::indoc! {r#"
             [secret-store-rules.anthropic]
-            upstream = ["api.anthropic.com"]
+            authorities = ["api.anthropic.com"]
             header = "Authorization"
             prefix = "Bearer "
 
             [secret-store-rules.gh]
-            upstream = ["API.GitHub.com.:443"]
+            authorities = ["API.GitHub.com.:443"]
             header = "Authorization"
 
             [secret-store-rules.cache]
-            upstream = ["cache.minimal.dev"]
+            authorities = ["cache.minimal.dev"]
             header = "Authorization"
 
             [secret-store-rules.host]
-            upstream = ["example.com"]
+            authorities = ["example.com"]
             header = "Host"
 
             [secret-store-rules.proxy]
-            upstream = ["example.com"]
+            authorities = ["example.com"]
             header = "proxy-authorization"
 
             [secret-store-rules.cookie]
-            upstream = ["example.com"]
+            authorities = ["example.com"]
             header = "Cookie"
 
             [secret-store-rules.both]
-            upstream = ["example.com"]
+            authorities = ["example.com"]
             header = "x-api-key"
             basic_auth = "password"
         "#});
@@ -2966,7 +2966,7 @@ mod tests {
             assert_eq!(
                 refused.first().map(|r| &r.reason),
                 Some(&StoreRuleRefusal::Malformed {
-                    field: "upstream",
+                    field: "authorities",
                     value: upstream.into()
                 }),
                 "{upstream:?} must be refused"
@@ -3087,7 +3087,7 @@ mod tests {
         r.action = Some(StoreAction::Deny);
         assert_eq!(store_consent(&r, true), StoreConsent::Deny);
         let parsed = rules_from(
-            "[secret-store-rules.a]\nupstream = [\"x.example\"]\nheader = \"x-api-key\"\naction = \"ask\"\n",
+            "[secret-store-rules.a]\nauthorities = [\"x.example\"]\nheader = \"x-api-key\"\naction = \"ask\"\n",
         );
         assert_eq!(store_consent(&parsed["a"], false), StoreConsent::Deny);
     }

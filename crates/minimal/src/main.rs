@@ -352,9 +352,10 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if e.downcast_ref::<minimal::task::TaskFileInvalid>().is_some() {
         return minimal::task::TaskFileInvalid::EXIT_CODE;
     }
-    // BCLI-058: `min box rename` to a name BOX-010 refuses.
-    if e.downcast_ref::<minimal::BoxRenameRefusal>().is_some() {
-        return minimal::BoxRenameRefusal::EXIT_CODE;
+    // BCLI-058: `min box rename` to a name BOX-010 refuses: 3 for a name
+    // that breaks a naming rule (BOX-007), 2 for a name another box has.
+    if let Some(refusal) = e.downcast_ref::<minimal::BoxRenameRefusal>() {
+        return refusal.exit_code();
     }
     // BCLI-074: `min box restart` refused, such as for a box that runs to
     // completion (exit 2). The refusal carries its own code, never 0.
@@ -862,6 +863,7 @@ mod tests {
         let cmd = Some(Command::Task(minimal::TaskArgs {
             command: minimal::TaskCommand::Run(minimal::TaskRunArgs {
                 task: "build".to_string(),
+                name: None,
                 network: None,
                 egress: minimal::EgressArgs::default(),
                 other: minimal::BoxOverrideArgs::default(),
@@ -1464,7 +1466,6 @@ mod tests {
                 2,
             ),
             (StartEntryRefusal::DefaultBlocked { box_type: None }, 2),
-            (StartEntryRefusal::NameUnsupported { entry: entry() }, 2),
             (StartEntryRefusal::TaskNotInTasks { entry: entry() }, 2),
             (
                 StartEntryRefusal::UnsupportedType {
@@ -2003,6 +2004,164 @@ mod tests {
         assert_eq!(printed.matches("invalid TOML").count(), 1, "{printed}");
         assert_eq!(printed.matches("[boxes.dev").count(), 1, "{printed}");
         assert!(!printed.contains("Cannot show the spec"), "{printed}");
+    }
+
+    /// A variable that a selected loadout sets to another value than the
+    /// entry does refuses the start with exit 3. The refusal names the two
+    /// layers, as the expansion's labels name them, and not that the
+    /// project's `minimal.toml` does not load (#3852).
+    #[test]
+    fn loadout_var_conflict_does_not_say_the_project_file_does_not_load() {
+        let conflict = || mfile::Error::LoadoutVarConflict {
+            name: "EDITOR".to_owned(),
+            first: "`[sessions.default]` in minimal.toml".to_owned(),
+            second: "the loadout `mine`".to_owned(),
+        };
+        let want = "The variable `EDITOR` has two different values. `[sessions.default]` \
+                    in minimal.toml sets one value, and the loadout `mine` sets the other.";
+        for (e, lead) in [
+            (
+                anyhow::Error::new(minimal::ProjectFileInvalid { error: conflict() }),
+                "Cannot start the box: ",
+            ),
+            (
+                anyhow::Error::new(minimal::SpecFileInvalid { error: conflict() }),
+                "Cannot show the spec: ",
+            ),
+        ] {
+            let mut stderr = Vec::new();
+            let code = answer_failure(&e, false, false, None, &mut stderr);
+            let printed = String::from_utf8(stderr).unwrap();
+            assert_eq!(code, ExitCode::from(3), "{printed}");
+            assert!(printed.contains(&format!("{lead}{want}")), "{printed}");
+            assert!(!printed.contains("does not load"), "{printed}");
+        }
+    }
+
+    /// Every refusal that `is_in_project_file` places outside the project's
+    /// file prints with no project-file lead, on the create and on `min box
+    /// spec`, and exits 3. Each case is a variant and a layer the predicate
+    /// answers false for (#3852).
+    #[test]
+    fn refusals_outside_the_project_file_print_no_project_file_lead() {
+        let var_key = |key: &str, table: Option<&str>, file: &str| mfile::Error::RetiredVarKey {
+            key: key.to_owned(),
+            table: table.map(str::to_owned),
+            file: file.to_owned(),
+            in_project_file: false,
+        };
+        let var_name = |table: Option<&str>, file: &str| mfile::Error::InvalidVarName {
+            name: "my.var".to_owned(),
+            table: table.map(str::to_owned),
+            file: file.to_owned(),
+            in_project_file: false,
+        };
+        type Make = Box<dyn Fn() -> mfile::Error>;
+        let cases: Vec<(&str, Make)> = vec![
+            (
+                "a loadout that sets loadout_mode",
+                Box::new(|| mfile::Error::LoadoutSetsLoadoutMode {
+                    loadout: Some("mine".to_owned()),
+                }),
+            ),
+            (
+                "--loadout on a sealed box",
+                Box::new(|| mfile::Error::NamedLoadoutOnSealedBox {
+                    loadouts: vec!["mine".to_owned()],
+                    layer: None,
+                    entry: "[sessions.default]".to_owned(),
+                    held_by: None,
+                }),
+            ),
+            (
+                "a loadout variable clash",
+                Box::new(|| mfile::Error::LoadoutVarConflict {
+                    name: "EDITOR".to_owned(),
+                    first: "`[sessions.default]` in minimal.toml".to_owned(),
+                    second: "the loadout `mine`".to_owned(),
+                }),
+            ),
+            (
+                "a retired key in a loadout file",
+                Box::new(move || var_key("vars", None, "the loadout file /tmp/l.toml")),
+            ),
+            (
+                "a misnamed variable in a loadout file",
+                Box::new(move || var_name(None, "the loadout file /tmp/l.toml")),
+            ),
+            (
+                "a retired key in a built-in box type",
+                Box::new(move || var_key("vars", None, "the built-in `session` box type")),
+            ),
+            (
+                "a misnamed variable from a command-line flag",
+                Box::new(move || var_name(None, "a command-line flag")),
+            ),
+            (
+                "a spec key a loadout sets",
+                Box::new(|| mfile::Error::InvalidSpecKey {
+                    key: "pty_enabled".to_owned(),
+                    layer: "the loadout `mine`".to_owned(),
+                    problem: mfile::SpecKeyProblem::Unknown,
+                    in_project_file: false,
+                }),
+            ),
+        ];
+        for (what, make) in cases {
+            let error = make();
+            assert!(!error.is_in_project_file(), "{what}: {error:?}");
+            for (wrapped, lead) in [
+                (
+                    anyhow::Error::new(minimal::ProjectFileInvalid { error: make() }),
+                    "Cannot start the box: ",
+                ),
+                (
+                    anyhow::Error::new(minimal::SpecFileInvalid { error: make() }),
+                    "Cannot show the spec: ",
+                ),
+            ] {
+                let mut stderr = Vec::new();
+                let code = answer_failure(&wrapped, false, false, None, &mut stderr);
+                let printed = String::from_utf8(stderr).unwrap();
+                assert_eq!(code, ExitCode::from(3), "{what}: {printed}");
+                assert!(
+                    printed.contains(&format!("{lead}{error}")),
+                    "{what}: {printed}"
+                );
+                assert!(!printed.contains("does not load"), "{what}: {printed}");
+            }
+        }
+    }
+
+    /// A retired variable key refuses with the project-file lead when
+    /// `minimal.toml` sets it, and without it when a loadout file does.
+    #[test]
+    fn retired_var_key_says_the_project_file_does_not_load_only_for_minimal_toml() {
+        let printed = |file: &str, in_project_file| {
+            let error = mfile::Error::RetiredVarKey {
+                key: "vars".to_owned(),
+                table: None,
+                file: file.to_owned(),
+                in_project_file,
+            };
+            let e = anyhow::Error::new(minimal::ProjectFileInvalid { error });
+            let mut stderr = Vec::new();
+            answer_failure(&e, false, false, None, &mut stderr);
+            String::from_utf8(stderr).unwrap()
+        };
+        let project = printed("minimal.toml", true);
+        assert!(
+            project.contains("Cannot start the box: the project's minimal.toml does not load: "),
+            "{project}"
+        );
+        let loadout = printed("the loadout file /tmp/l.toml", false);
+        assert!(
+            loadout.contains(
+                "Cannot start the box: the loadout file /tmp/l.toml sets `vars` at its top level."
+            ),
+            "{loadout}"
+        );
+        assert!(!loadout.contains("does not load"), "{loadout}");
     }
 
     /// `min box spec` of a project whose `minimal.toml` does not load says

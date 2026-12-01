@@ -107,8 +107,9 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     /// the error says how the host noticed, the reap says what became of the
     /// shell — and the reap is the slower of the two. Set only by a pty
     /// failure, never by a deliberate kill, which is what keeps a destroy from
-    /// raising a shell-exit prompt.
-    pending_pty_err: Option<std::io::Error>,
+    /// raising a shell-exit prompt. Held with the operation that failed: only
+    /// a read's `EIO` makes the reap an ordinary end ([`pty_reap_log_level`]).
+    pending_pty_err: Option<(PtyOp, std::io::Error)>,
     /// Set when [`Host::step`] takes a `Message::Kill`. The step-error branch
     /// of [`Host::mainloop`] reads it to tell a requested end from a pty
     /// failure. A pty error stashed before the kill does not hide the kill.
@@ -440,6 +441,44 @@ pub(crate) fn placed_injection_command(
         );
     }
     Ok(command)
+}
+
+/// How long the reap after a master read's `EIO` runs before the host logs
+/// that it is still waiting. That `EIO` is logged at debug and the reap line
+/// after it says how the session ended, but a process that closes every slave
+/// fd and keeps running gives the same `EIO`, and its reap does not return.
+/// This line is then the stuck host's only record above debug.
+const REAP_AFTER_EIO_NOTICE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Runs `reap` on the calling thread and, from a watcher thread, calls
+/// `on_slow` once if `reap` has not returned after `notice`. Nothing else
+/// changes: `reap` runs to its end however long it takes. Returns after the
+/// watcher has ended, so `on_slow` has run by then or never will. If the
+/// watcher cannot be spawned, `reap` runs with no notice. `on_slow` runs in
+/// the caller's span and with its subscriber.
+fn reap_with_slow_notice<T>(
+    notice: std::time::Duration,
+    on_slow: impl FnOnce() + Send + 'static,
+    reap: impl FnOnce() -> T,
+) -> T {
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let span = tracing::Span::current();
+    let watcher = std::thread::Builder::new()
+        .name("reap-notice".into())
+        .spawn(move || {
+            if done_rx.recv_timeout(notice) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                tracing::dispatcher::with_default(&dispatch, || span.in_scope(on_slow));
+            }
+        });
+    let out = reap();
+    drop(done_tx);
+    if let Ok(watcher) = watcher
+        && watcher.join().is_err()
+    {
+        tracing::debug!("the reap notice's watcher panicked");
+    }
+    out
 }
 
 /// How long the daemon waits for an injected shim to join its classifier
@@ -1605,7 +1644,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                 // deliberate kill stays silent: `Message::Kill` also returns
                 // `Err` from `step`, but a destroy or a daemon shutdown either
                 // wants no farewell at all or has already sent its own teardown.
-                let mut pending = self.pending_pty_err.take();
+                let (pending_op, mut pending) = self.pending_pty_err.take().unzip();
                 // Read from the kill itself, not from `pending`: a kill can
                 // arrive after a pty error was stashed, and that end is still
                 // the daemon's, not the entrypoint's own return (BOX-038).
@@ -1622,7 +1661,33 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     });
                 }
 
-                let code = self.process.wait();
+                // A master read's `EIO` is logged at debug, but a process
+                // that closed every slave fd and kept running gives
+                // the same `EIO`, and `wait` then blocks; say so at warn
+                // once it has blocked for `REAP_AFTER_EIO_NOTICE`.
+                let terminal_closed = pending_op
+                    .zip(pending.as_ref())
+                    .is_some_and(|(op, e)| pty_err_log_level(op, e) == tracing::Level::DEBUG);
+                let code = if terminal_closed {
+                    let session_id = self.session_id;
+                    let session = self.session_name.clone();
+                    let process = &mut self.process;
+                    reap_with_slow_notice(
+                        REAP_AFTER_EIO_NOTICE,
+                        move || {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                session = %session,
+                                waited_secs = REAP_AFTER_EIO_NOTICE.as_secs(),
+                                "session terminal closed but its process is not reaped yet; \
+                                 still waiting",
+                            );
+                        },
+                        || process.wait(),
+                    )
+                } else {
+                    self.process.wait()
+                };
                 let exit = self.process.exit_reason();
                 // The pty/step arm that got here already logged the errno; this
                 // records what reaping the process then yielded.
@@ -1636,6 +1701,12 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                 // A requested teardown is logged at info: its SIGKILL reaps
                 // with the same abnormal reason an OOM kill does, and a warn
                 // for every destroy would bury the deaths nobody asked for.
+                //
+                // So is the ordinary end of a session: a master read's `EIO`
+                // (still in `pending`, which only a non-`EIO` error left
+                // empty above) and an exit the process made on its own
+                // (`pty_reap_log_level`). Everything else stays a warning,
+                // a write's `EIO` included.
                 if requested {
                     tracing::info!(
                         session_id = %self.session_id,
@@ -1644,6 +1715,17 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                         abnormal = exit.as_ref().is_some_and(ExitReason::is_abnormal),
                         exit_reason = exit.as_ref().map_or("", |r| r.reason.as_str()),
                         "session process reaped after requested teardown",
+                    );
+                } else if pty_reap_log_level(pending_op.zip(pending.as_ref()), exit.as_ref())
+                    == tracing::Level::INFO
+                {
+                    tracing::info!(
+                        session_id = %self.session_id,
+                        session = %self.session_name,
+                        ?code,
+                        abnormal = exit.as_ref().is_some_and(ExitReason::is_abnormal),
+                        exit_reason = exit.as_ref().map_or("", |r| r.reason.as_str()),
+                        "session process reaped after pty/step error",
                     );
                 } else {
                     tracing::warn!(
@@ -1806,18 +1888,32 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         // rendered message: this is the one line that says whether a session
         // died of the expected EIO-on-exit (5), of an `EINTR` (4) that the read
         // loop treated as fatal rather than retrying, or of something else
-        // entirely.
-        tracing::warn!(
-            session_id = %self.session_id,
-            session = %self.session_name,
-            op = op.as_str(),
-            errno = ?e.raw_os_error(),
-            kind = ?e.kind(),
-            error = %e,
-            attached = self.remote.is_some(),
-            "pty master error; tearing down host",
-        );
-        self.pending_pty_err = Some(e);
+        // entirely. The expected one is debug (`pty_err_log_level`): the reap
+        // line that follows says how the session ended.
+        if pty_err_log_level(op, &e) == tracing::Level::DEBUG {
+            tracing::debug!(
+                session_id = %self.session_id,
+                session = %self.session_name,
+                op = op.as_str(),
+                errno = ?e.raw_os_error(),
+                kind = ?e.kind(),
+                error = %e,
+                attached = self.remote.is_some(),
+                "pty master error; tearing down host",
+            );
+        } else {
+            tracing::warn!(
+                session_id = %self.session_id,
+                session = %self.session_name,
+                op = op.as_str(),
+                errno = ?e.raw_os_error(),
+                kind = ?e.kind(),
+                error = %e,
+                attached = self.remote.is_some(),
+                "pty master error; tearing down host",
+            );
+        }
+        self.pending_pty_err = Some((op, e));
     }
 
     /// Notifies the attached binding that the session is going away, so it
@@ -2675,6 +2771,9 @@ mod proxy_env_tests {
             parent: None,
             project_root: None,
             attrs: BTreeMap::new(),
+            project_name: None,
+            entry: None,
+            name_origin: boxes::NameOrigin::Written,
         }
     }
 

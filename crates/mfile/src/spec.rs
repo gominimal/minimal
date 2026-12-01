@@ -112,7 +112,7 @@ pub struct BoxSpec {
     /// no field above types, such as `io.exec_enabled` or
     /// `network.dynamic_ingress`. Each value is kept as it was written,
     /// by its dotted path, and a section with no typed keys, such as
-    /// `nesting` or `secrets`, is kept whole. A newer client can store such a key, and
+    /// `nesting`, `secrets`, `env_vars` or `patches`, is kept whole. A newer client can store such a key, and
     /// the box still resumes from its stored spec.
     pub kept_keys: std::collections::BTreeMap<String, StoredExport>,
 }
@@ -595,10 +595,20 @@ struct SpecDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     nesting: Option<StoredExport>,
     /// The `[secrets]` section of the expanded spec, kept whole, with the
-    /// `upstream` and `inject` the client's store rules wrote (BOX-071).
+    /// `authorities` and `inject` the client's store rules wrote (BOX-071).
     /// Absent when the spec sets none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     secrets: Option<StoredExport>,
+    /// The `env_vars` table of the expanded spec, kept whole, the selected
+    /// loadouts' variables included (BOX-064, BOX-068). Absent when the
+    /// spec sets none, and from a spec stored before the key existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    env_vars: Option<StoredExport>,
+    /// The `patches` list of the expanded spec, kept whole (BOX-064,
+    /// BOX-068). Absent when the spec sets none, and from a spec stored
+    /// before the key existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    patches: Option<StoredExport>,
 }
 
 /// Declares the fields of a `Doc*` table that keep a schema key as it was
@@ -907,6 +917,8 @@ impl From<BoxSpec> for SpecDoc {
             file_exports: spec.file_exports,
             nesting: kept.remove("nesting"),
             secrets: kept.remove("secrets"),
+            env_vars: kept.remove("env_vars"),
+            patches: kept.remove("patches"),
         }
     }
 }
@@ -924,8 +936,14 @@ impl From<SpecDoc> for BoxSpec {
         if let Some(nesting) = doc.nesting {
             kept.insert("nesting".to_owned(), nesting);
         }
-        if let Some(secrets) = doc.secrets {
-            kept.insert("secrets".to_owned(), secrets);
+        for (key, section) in [
+            ("secrets", doc.secrets),
+            ("env_vars", doc.env_vars),
+            ("patches", doc.patches),
+        ] {
+            if let Some(section) = section {
+                kept.insert(key.to_owned(), section);
+            }
         }
         let hooks_on_resume = doc.execution.as_ref().is_some_and(|e| e.hooks_on_resume);
         let timeout = doc.execution.as_ref().and_then(|e| e.timeout);
@@ -1466,6 +1484,40 @@ mod tests {
         unknown.insert("file_imports".to_owned(), toml::Value::Array(Vec::new()));
         let refused = unknown.try_into::<BoxSpec>().unwrap_err();
         assert!(refused.to_string().contains("file_imports"), "{refused}");
+    }
+
+    // #3257: a spec stored before `env_vars` and `patches` existed reads
+    // back without them, and a spec that carries them keeps each whole
+    // through a read and a write.
+    #[test]
+    fn stored_spec_with_env_vars_and_patches_round_trips() {
+        let spec = BoxSpec::for_session(None, SpecFlags::default());
+        let old = toml::Table::try_from(&spec).unwrap();
+        assert!(!old.contains_key("env_vars") && !old.contains_key("patches"));
+        let read: BoxSpec = old.clone().try_into().unwrap();
+        assert!(!read.kept_keys.contains_key("env_vars"));
+        assert!(!read.kept_keys.contains_key("patches"));
+
+        let mut stored = old;
+        let extra: toml::Table = toml::from_str(
+            r#"
+            env_vars = { EDITOR = "hx", HOME_DIR = { inherit = "HOME", default = "/root" } }
+            patches = [{ package = "git", file = "fix.patch" }]
+            "#,
+        )
+        .unwrap();
+        stored.extend(extra.clone());
+        let read: BoxSpec = stored.clone().try_into().unwrap();
+        assert_eq!(
+            read.kept_keys.get("env_vars"),
+            Some(&StoredExport(extra["env_vars"].clone()))
+        );
+        assert_eq!(
+            read.kept_keys.get("patches"),
+            Some(&StoredExport(extra["patches"].clone()))
+        );
+        let written = toml::Table::try_from(&read).unwrap();
+        assert_eq!(written, stored, "a read and a write keep the stored spec");
     }
 
     /// A value that fits `shape`, for a key the stored spec does not set.
@@ -2520,7 +2572,7 @@ mod tests {
             [sessions.dev]
             packages = ["git"]
             [sessions.dev.secret-store-rules.gh]
-            upstream = ["github.com"]
+            authorities = ["github.com"]
             [sessions.dev.loadout-file-rules]
             keep = ["b"]
             [sessions.dev.package-file-rules]

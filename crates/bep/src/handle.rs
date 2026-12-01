@@ -12,7 +12,7 @@
 //!   "kid":<kid>}`. `kid` is the RFC 7638 thumbprint of the signing key (see
 //!   [`crate::seal::ProxyPublicKey::kid`]).
 //! - The payload is a [`Claims`]: `sub`, `node_id`, `store`, `id`,
-//!   `upstream`, `inject`, `iat`, `exp` and `jti`.
+//!   `authorities`, `inject`, `iat`, `exp` and `jti`.
 //! - The signature is ES256 over `header.payload`, as the 64-byte `r || s`.
 //!
 //! The handle's kind is not in the payload. The sealed member carries it,
@@ -91,9 +91,9 @@ pub struct Claims {
     /// The item's identifier in the store. A sign-in reference carries the
     /// sign-in's instance identifier.
     pub id: String,
-    /// The upstream authorities, each `host` or `host:port`. A `host` with
+    /// The authorities, each `host` or `host:port`. A `host` with
     /// no port is port 443.
-    pub upstream: Vec<String>,
+    pub authorities: Vec<String>,
     /// The injection form. A sign-in reference carries none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inject: Option<Inject>,
@@ -266,9 +266,9 @@ pub struct StoreRule {
     pub store: String,
     /// The item's identifier in the store.
     pub id: String,
-    /// The upstream authorities the rule registers, each `host` or
+    /// The authorities the rule registers, each `host` or
     /// `host:port`.
-    pub upstream: Vec<String>,
+    pub authorities: Vec<String>,
     /// The injection form the rule registers.
     pub inject: Inject,
 }
@@ -301,7 +301,7 @@ impl StoreRule {
                 .clone()
                 .unwrap_or_else(|| crate::store::NATIVE_STORE.to_owned()),
             id: id.to_owned(),
-            upstream: rule.upstream.clone(),
+            authorities: rule.authorities.clone(),
             inject,
         })
     }
@@ -339,7 +339,7 @@ impl<F: Fn(&str, &str) -> Option<StoreRule>> Rules for F {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule<H, I> {
     /// The authorities the rule registers.
-    pub upstream: Vec<Authority<H>>,
+    pub authorities: Vec<Authority<H>>,
     /// The rule's injection form. `None` for a module, which injects in its
     /// own way.
     pub inject: Option<I>,
@@ -358,8 +358,8 @@ pub struct Handle<H, I> {
     pub bound: bool,
     /// The handle's expiry, in seconds since the Unix epoch.
     pub exp: u64,
-    /// The handle's upstream authorities.
-    pub upstream: Vec<Authority<H>>,
+    /// The handle's authorities.
+    pub authorities: Vec<Authority<H>>,
     /// The handle's injection form.
     pub inject: Option<I>,
     /// The current rule for the handle's store and identifier, or `None`
@@ -418,7 +418,11 @@ impl<H: PartialEq, I: PartialEq> Handle<H, I> {
         let Some(rule) = &self.rule else {
             return Err(Invalid::NoRule);
         };
-        if !self.upstream.iter().all(|a| rule.upstream.contains(a)) {
+        if !self
+            .authorities
+            .iter()
+            .all(|a| rule.authorities.contains(a))
+        {
             return Err(Invalid::OutsideRule);
         }
         if self.inject != rule.inject {
@@ -520,7 +524,7 @@ fn read<R: Rules + ?Sized>(
                 verified: false,
                 bound: false,
                 exp: 0,
-                upstream: Vec::new(),
+                authorities: Vec::new(),
                 inject: None,
                 rule: None,
             },
@@ -532,7 +536,7 @@ fn read<R: Rules + ?Sized>(
         // A sign-in reference for another module has no rule here.
         HandleKind::SignIn if claims.store != module.id => None,
         HandleKind::SignIn => Some(Rule {
-            upstream: module
+            authorities: module
                 .hosts
                 .iter()
                 .map(|a| Authority {
@@ -544,23 +548,23 @@ fn read<R: Rules + ?Sized>(
         }),
         HandleKind::Store => rules.rule(&claims.store, &claims.id).and_then(|rule| {
             Some(Rule {
-                upstream: parse_authorities(&rule.upstream)?,
+                authorities: parse_authorities(&rule.authorities)?,
                 inject: Some(rule.inject),
             })
         }),
     };
     // An authority that does not parse is in no rule.
-    let upstream = parse_authorities(&claims.upstream);
-    let upstream_parsed = upstream.is_some();
+    let authorities = parse_authorities(&claims.authorities);
+    let authorities_parsed = authorities.is_some();
     let handle = Handle {
-        verified: verified.is_ok() && upstream_parsed,
+        verified: verified.is_ok() && authorities_parsed,
         bound: claims.sub == origin.box_id && claims.node_id == origin.host,
         exp: claims.exp,
-        upstream: upstream.unwrap_or_default(),
+        authorities: authorities.unwrap_or_default(),
         inject: claims.inject.clone(),
         rule,
     };
-    let outcome = outcome(verified, upstream_parsed, handle.check(now));
+    let outcome = outcome(verified, authorities_parsed, handle.check(now));
     // The store, the identifier and the `kid` can come from a handle that
     // did not verify, so they are logged escaped.
     if let Some(kid) = refused_kid {
@@ -588,18 +592,18 @@ fn read<R: Rules + ?Sized>(
 
 /// The outcome that the debug line names for one handle.
 ///
-/// A handle whose signature verifies but whose `upstream` does not parse is
+/// A handle whose signature verifies but whose `authorities` does not parse is
 /// refused through `verified`, so [`Handle::check`] gives
-/// [`Invalid::Signature`]. The log names `unparsed_upstream` for it, so the
+/// [`Invalid::Signature`]. The log names `unparsed_authorities` for it, so the
 /// line gives the real cause.
 fn outcome(
     verified: Result<(), VerifyError>,
-    upstream_parsed: bool,
+    authorities_parsed: bool,
     check: Result<(), Invalid>,
 ) -> String {
     match (verified, check) {
         (Err(error), _) => error.to_string(),
-        (Ok(()), _) if !upstream_parsed => "unparsed_upstream".to_owned(),
+        (Ok(()), _) if !authorities_parsed => "unparsed_authorities".to_owned(),
         (Ok(()), Err(invalid)) => invalid.to_string(),
         (Ok(()), Ok(())) => "valid".to_owned(),
     }
@@ -651,10 +655,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unparsed_upstream_is_logged_apart_from_the_signature() {
+    fn unparsed_authorities_are_logged_apart_from_the_signature() {
         assert_eq!(
             outcome(Ok(()), false, Err(Invalid::Signature)),
-            "unparsed_upstream"
+            "unparsed_authorities"
         );
         assert_eq!(outcome(Ok(()), true, Err(Invalid::Expired)), "expired");
         assert_eq!(outcome(Ok(()), true, Ok(())), "valid");
@@ -689,7 +693,7 @@ mod tests {
             node_id: "host".into(),
             store: "keychain".into(),
             id: "anthropic".into(),
-            upstream: vec!["api.anthropic.com".into()],
+            authorities: vec!["api.anthropic.com".into()],
             inject: Some(bearer()),
             iat: 0,
             exp: 2_000,
@@ -715,7 +719,7 @@ mod tests {
         StoreRule {
             store: "keychain".into(),
             id: "anthropic".into(),
-            upstream: vec!["api.anthropic.com:443".into()],
+            authorities: vec!["api.anthropic.com:443".into()],
             inject: bearer(),
         }
     }
@@ -818,7 +822,7 @@ mod tests {
         );
         // A widened payload under the original signature.
         let mut wide = store_claims();
-        wide.upstream.push("evil.example".into());
+        wide.authorities.push("evil.example".into());
         let wide = sign(&key, &wide);
         let (_, sig) = jws.rsplit_once('.').expect("three parts");
         let (wide_input, _) = wide.rsplit_once('.').expect("three parts");
@@ -845,7 +849,7 @@ mod tests {
 
     /// A redemption from box `b1` to `authority`, which passes every check
     /// but the handle's. For a store handle the bound set is the handle's
-    /// `upstream` and the current set is the rule's (BEP-032).
+    /// `authorities` and the current set is the rule's (BEP-032).
     fn redemption(
         authority: Authority<String>,
         read: Read,
@@ -855,13 +859,13 @@ mod tests {
             read.handle
                 .rule
                 .as_ref()
-                .map(|r| r.upstream.clone())
+                .map(|r| r.authorities.clone())
                 .unwrap_or_default()
         } else {
             vec![authority.clone()]
         };
         let bound = if module_sets {
-            read.handle.upstream.clone()
+            read.handle.authorities.clone()
         } else {
             vec![authority.clone()]
         };
@@ -911,7 +915,7 @@ mod tests {
         assert!(admitted(decide(&redemption(api.clone(), first, true))));
 
         // The operator narrows the rule to another authority.
-        current.borrow_mut()[0].upstream = vec!["other.example.com".into()];
+        current.borrow_mut()[0].authorities = vec!["other.example.com".into()];
         let narrowed = read(&jws, &STORE, &keys, &rules, &GITHUB, 1_000);
         assert_eq!(narrowed.handle.check(1_000), Err(Invalid::OutsideRule));
         assert_eq!(
@@ -962,7 +966,7 @@ mod tests {
             node_id: "host".into(),
             store: GITHUB.id.into(),
             id: "instance-1".into(),
-            upstream: GITHUB.hosts.iter().map(ToString::to_string).collect(),
+            authorities: GITHUB.hosts.iter().map(ToString::to_string).collect(),
             inject: None,
             iat: 0,
             exp: 2_000,
@@ -971,7 +975,7 @@ mod tests {
     }
 
     /// BEP-064: a sign-in reference has the GitHub module as its rule. Its
-    /// `upstream` is within the module's current authorities and it carries
+    /// `authorities` is within the module's current authorities and it carries
     /// no `inject`. A reference that disagrees refuses, as a stale
     /// registration does. No `[secret-store-rules]` rule decides it.
     #[test]
@@ -992,7 +996,7 @@ mod tests {
         let rules = vec![StoreRule {
             store: GITHUB.id.into(),
             id: "instance-1".into(),
-            upstream: vec!["evil.example".into()],
+            authorities: vec!["evil.example".into()],
             inject: Inject::BasicAuth {
                 field: "password".into(),
             },
@@ -1000,7 +1004,7 @@ mod tests {
         let wide = sign(
             &key,
             &Claims {
-                upstream: vec!["evil.example".into()],
+                authorities: vec!["evil.example".into()],
                 ..sign_in_claims()
             },
         );
@@ -1015,7 +1019,7 @@ mod tests {
         let off_port = sign(
             &key,
             &Claims {
-                upstream: vec!["api.github.com:8443".into()],
+                authorities: vec!["api.github.com:8443".into()],
                 ..sign_in_claims()
             },
         );
@@ -1041,7 +1045,7 @@ mod tests {
         );
 
         // A reference signed for another module is not judged against this
-        // one, even when its upstream is within this module's hosts.
+        // one, even when its authorities are within this module's hosts.
         let other = sign(
             &key,
             &Claims {

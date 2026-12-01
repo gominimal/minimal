@@ -1073,6 +1073,9 @@ pub struct File {
     /// this project. Consumed by the `ProjectComposable` at
     /// `CreateSession` time.
     pub session: Option<Session>,
+    /// The `[project]` table: the name the project gives its boxes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<Project>,
 
     /// Any fields which are not understood by this version of minimal.
     #[serde(flatten)]
@@ -1096,29 +1099,45 @@ pub struct File {
     /// [`File::diagnostics`] and puts them on its own surface.
     #[serde(skip)]
     diagnostics: Vec<String>,
+    /// The tables the file wrote [`File::session`] in, as the warnings
+    /// name them. Empty when the file has no session table.
+    #[serde(skip)]
+    session_tables: &'static str,
 }
 
-/// The entry keys that `[session]` and a task keep among their unknown
-/// fields but that a box spec reads (BOX-049, BOX-203), so they are not
-/// reported as unknown. A task's `secrets` table is read by the entry
-/// expansion and reaches the box's spec (#3650).
+/// The `[project]` table of a `minimal.toml`.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct Project {
+    /// `[project] name`: the project name a box with no name of its own is
+    /// named from (BOX-214). It must be a DNS label (BOX-216).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Keys of `[project]` that this version does not know, such as a
+    /// misspelt `nmae`. The load warns about them, as it does for the
+    /// other tables' unknown fields.
+    #[serde(flatten)]
+    pub extra: HashMap<String, toml::Value>,
+}
+
+/// An entry's unknown fields, in key order, less the ones a box spec reads.
+///
+/// `[session]`, `[defaults.session]` and a task keep every spec key they
+/// do not model among their unknown fields, and the expansion reads them
+/// (BOX-049, BOX-076), so none is reported as unknown. A key that is not
+/// a spec key is.
 ///
 /// An entry's `network` table is read by the minimal crate's task reader.
 /// That reader applies the table's `mode`, `egress` and
-/// `vpn_network_names` to a task box and refuses the other sub-keys (`quic443`, `bep`, `ingress`, …), which a
-/// task box does not apply. The sub-keys are not checked here: which ones
-/// a box reads differs per box type, and the minimal crate owns that
-/// knowledge. The projection of a `[network]` table onto a given box
-/// type's settings belongs in the BOX spec, not here. That refusal is
+/// `vpn_network_names` to a task box and refuses the other sub-keys
+/// (`quic443`, `bep`, `ingress`, …), which a task box does not apply. The
+/// sub-keys are not checked here: which ones a box reads differs per box
+/// type, and the minimal crate owns that knowledge. That refusal is
 /// interim (#3671): it goes when a task box applies those sub-keys.
-const SPEC_READ_ENTRY_KEYS: &[&str] = &["network", "timeout", "file_exports", "secrets"];
-
-/// An entry's unknown fields, in key order, less the ones a box spec reads.
 fn unknown_entry_keys(extra: &HashMap<String, toml::Value>) -> Vec<&str> {
     let mut keys: Vec<&str> = extra
         .keys()
         .map(String::as_str)
-        .filter(|key| !SPEC_READ_ENTRY_KEYS.contains(key))
+        .filter(|key| !expand::is_spec_key(key))
         // BOX-206: the expansion refuses a retired variable key, so it is
         // not reported as unknown.
         .filter(|key| !expand::RETIRED_VAR_KEYS.contains(key))
@@ -1138,6 +1157,7 @@ fn check_entry_timeout(layer: &str, extra: &HashMap<String, toml::Value>) -> Res
         Err(found) => Err(Error::InvalidSpecKey {
             key: "timeout".to_owned(),
             layer: layer.to_owned(),
+            in_project_file: true,
             problem: SpecKeyProblem::WrongShape {
                 expected: duration::TIMEOUT_TAKES,
                 found,
@@ -1629,6 +1649,7 @@ impl File {
         if self.extra.contains_key("harness") {
             return Err(Error::HarnessTable(self.mfile_path.clone()));
         }
+        self.declared_project_name()?;
         // serde takes one action key as `task.action` and leaves any other in
         // `task.extra`. Refuse the task here, before `unknown_field_warnings`
         // would misreport the extra action key as unknown and suggest an
@@ -2773,14 +2794,21 @@ impl File {
         }
     }
 
+    /// The tables the file wrote its session settings in, as a warning
+    /// names them: `[defaults.session]`, the legacy `[session]`, or both
+    /// when the file writes both.
+    fn session_tables(&self) -> &'static str {
+        if self.session_tables.is_empty() {
+            "[session] section"
+        } else {
+            self.session_tables
+        }
+    }
+
     /// The warnings about the fields this version does not read, each as the
     /// line the person sees: `warning: …`, and a last `help:` line when a
     /// field is unknown. It prints nothing, and logs each line at debug.
     fn unknown_field_warnings(&self) -> Vec<String> {
-        // BOX-028: an entry's `hooks_on_resume` stays in its `extra`, where
-        // the spec reads it, and is not an unknown key.
-        const HOOKS_ON_RESUME_KEY: &str = "hooks_on_resume";
-
         // A warning names the file it is about. A command can load a file
         // the user did not write (`min init` reads a fetched checkout), so a
         // bare `minimal.toml` would point at the wrong file.
@@ -2883,6 +2911,18 @@ impl File {
             ));
             was_unknown_fields = true;
         }
+        if let Some(project) = &self.project
+            && !project.extra.is_empty()
+        {
+            let mut keys: Vec<&str> = project.extra.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            warn(format!(
+                "unknown fields in [project] section of {}: {}",
+                shown,
+                keys.join(",")
+            ));
+            was_unknown_fields = true;
+        }
         if let Some(session) = &self.session
             && !session.extra.is_empty()
         {
@@ -2895,11 +2935,11 @@ impl File {
             let unknown: Vec<&str> = unknown_entry_keys(&session.extra)
                 .into_iter()
                 .filter(|key| *key != boxes::core::bep::STORE_RULES_TABLE)
-                .filter(|key| *key != HOOKS_ON_RESUME_KEY)
                 .collect();
             if !unknown.is_empty() {
                 warn(format!(
-                    "unknown fields in [session] section of {}: {}",
+                    "unknown fields in {} of {}: {}",
+                    self.session_tables(),
                     shown,
                     unknown.join(",")
                 ));
@@ -2908,10 +2948,7 @@ impl File {
         }
 
         for (task_name, task) in &self.tasks {
-            let unknown: Vec<&str> = unknown_entry_keys(&task.extra)
-                .into_iter()
-                .filter(|key| *key != HOOKS_ON_RESUME_KEY)
-                .collect();
+            let unknown = unknown_entry_keys(&task.extra);
             if !unknown.is_empty() {
                 warn(format!(
                     "unknown fields in task {}: {}",
@@ -2944,6 +2981,43 @@ impl File {
             tracing::debug!(file = %shown, "{line}");
         }
         lines
+    }
+
+    /// The project name (BOX-214): `[project] name` where the file declares
+    /// it, else the name of the project root directory converted as
+    /// BOX-215 states, else `box` for a file not loaded from disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidProjectName`] when `[project] name` is not a
+    /// DNS label (BOX-216). The declared name is never converted.
+    pub fn project_name(&self) -> Result<String, Error> {
+        if let Some(name) = self.declared_project_name()? {
+            return Ok(name.to_string());
+        }
+        // A root reached through `..` or `.` has no file name of its own, so
+        // it is resolved first: from `/work/web/sub`, `..` names `web`.
+        let root = self
+            .repo_path()
+            .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+        Ok(root.as_deref().and_then(Path::file_name).map_or_else(
+            || boxes::box_name::NO_PROJECT_NAME.to_string(),
+            |dir| boxes::box_name::project_name_from_dir_bytes(dir.as_encoded_bytes()),
+        ))
+    }
+
+    /// `[project] name` when the file declares it, refused when it is not a
+    /// DNS label (BOX-216).
+    fn declared_project_name(&self) -> Result<Option<&str>, Error> {
+        let Some(name) = self.project.as_ref().and_then(|p| p.name.as_deref()) else {
+            return Ok(None);
+        };
+        if !boxes::box_name::is_dns_label(name) {
+            return Err(Error::InvalidProjectName {
+                value: name.to_string(),
+            });
+        }
+        Ok(Some(name))
     }
 
     /// Returns the path to the directory where the minimal file is located.
@@ -3649,11 +3723,13 @@ mod tests {
                 stdlib: Default::default(),
                 cache: Default::default(),
                 session: None,
+                project: None,
                 extra: HashMap::new(),
                 mfile_path: None,
                 content_hash: None,
                 layout: None,
                 diagnostics: Vec::new(),
+                session_tables: "",
             }
         )
     }
@@ -5000,6 +5076,129 @@ mod tests {
         assert!(msg.starts_with(&path.display().to_string()), "{msg}");
     }
 
+    /// BOX-214: the project name is `[project] name` where the file declares
+    /// it, else the root directory's name converted as BOX-215 states.
+    #[test]
+    fn project_name_declared_else_root_directory() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("My_Web App");
+        std::fs::create_dir(&root).unwrap();
+        let mfile = root.join(MFILE_NAME);
+
+        std::fs::write(&mfile, "[project]\nname = \"web\"\n").unwrap();
+        let file = File::from_dir(&root).unwrap();
+        assert_eq!(file.project_name().unwrap(), "web");
+        assert!(file.diagnostics().is_empty(), "{:?}", file.diagnostics());
+
+        std::fs::write(&mfile, "").unwrap();
+        let file = File::from_dir(&root).unwrap();
+        assert_eq!(file.project_name().unwrap(), "my-web-app");
+
+        // `.minimal/minimal.toml` takes the name of the folder above it.
+        let dot = root.join(".minimal");
+        std::fs::remove_file(&mfile).unwrap();
+        std::fs::create_dir(&dot).unwrap();
+        std::fs::write(dot.join(MFILE_NAME), "").unwrap();
+        let file = File::from_dir(&root).unwrap();
+        assert_eq!(file.project_name().unwrap(), "my-web-app");
+
+        // A file not loaded from disk has no root directory.
+        let file = File::from_toml_bytes(b"").unwrap();
+        assert_eq!(file.project_name().unwrap(), "box");
+    }
+
+    /// An unknown key in `[project]`, such as a misspelt `nmae`, is warned
+    /// about, and the project takes the directory's name.
+    #[test]
+    fn project_unknown_key_warns_and_name_comes_from_directory() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("web");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join(MFILE_NAME), "[project]\nnmae = \"other\"\n").unwrap();
+        let file = File::from_dir(&root).unwrap();
+        assert_eq!(file.project_name().unwrap(), "web");
+        assert!(
+            file.diagnostics()
+                .iter()
+                .any(|line| line.contains("unknown fields in [project] section")
+                    && line.contains("nmae")),
+            "{:?}",
+            file.diagnostics()
+        );
+    }
+
+    /// BOX-214: a project root reached through `..` takes the name of the
+    /// directory it resolves to, not `box`.
+    #[test]
+    fn project_name_resolves_a_relative_root() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("web");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.join(MFILE_NAME), "").unwrap();
+        let file = File::from_dir(sub.join("..")).unwrap();
+        assert_eq!(file.project_name().unwrap(), "web");
+    }
+
+    /// BOX-215: a directory name's bytes convert to one DNS label, and a
+    /// name with nothing left gives `box`.
+    #[cfg(unix)]
+    #[test]
+    fn project_name_from_directory_bytes_is_dns_label() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempdir().unwrap();
+        let long = format!("{}..x", "A".repeat(62));
+        let cases: [(&[u8], String); 5] = [
+            (b"--Caf\xc3\xa9 Bar--", "caf-bar".to_string()),
+            (b"\xffweb\xfe\xfdapp", "web-app".to_string()),
+            ("日本".as_bytes(), "box".to_string()),
+            (b"___", "box".to_string()),
+            (long.as_bytes(), "a".repeat(62)),
+        ];
+        for (name, want) in cases {
+            let root = dir.path().join(std::ffi::OsStr::from_bytes(name));
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join(MFILE_NAME), "").unwrap();
+            let got = File::from_dir(&root).unwrap().project_name().unwrap();
+            assert_eq!(got, want, "{name:?}");
+            assert!(boxes::box_name::is_dns_label(&got), "{got}");
+        }
+    }
+
+    /// BOX-216: a `[project] name` that is not a DNS label refuses the load
+    /// with exit 3, names the key, quotes the value and states the rule. It
+    /// is never converted into a label.
+    #[test]
+    fn invalid_project_name_exit3_not_converted() {
+        let dir = tempdir().unwrap();
+        for bad in ["my_app", "-web", "web-", "", "caf\u{e9}"] {
+            let text = format!("[project]\nname = {bad:?}\n");
+            std::fs::write(dir.path().join(MFILE_NAME), &text).unwrap();
+            let err = File::from_dir(dir.path()).unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidProjectName { value } if value == bad),
+                "{err:?}"
+            );
+            assert_eq!(err.exit_code(), Some(3), "{err}");
+            let msg = err.to_string();
+            assert!(msg.contains("[project] name"), "{msg}");
+            assert!(msg.contains(&format!("{bad:?}")), "{msg}");
+            assert!(
+                msg.contains("1 to 63 ASCII letters, digits and `-`, with no `-` at either end"),
+                "{msg}"
+            );
+
+            // A file that skipped the load's checks is refused the same way.
+            let file = File::from_toml_bytes(text.as_bytes()).unwrap();
+            assert!(matches!(
+                file.project_name(),
+                Err(Error::InvalidProjectName { .. })
+            ));
+            assert!(file.validate().is_err());
+        }
+    }
+
     /// The project's file is refused at load, with exit 3, when a task sets a
     /// `state_key` that is not one directory name. The refusal names the task's
     /// table and the key. A plain name loads, and so does an empty key, which
@@ -5284,8 +5483,8 @@ mod tests {
     #[test]
     fn project_store_rules_are_ignored_with_warning() {
         for body in [
-            "[secret-store-rules.claude]\nupstream = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\n",
-            "[session.secret-store-rules.claude]\nupstream = [\"api.anthropic.com\"]\n",
+            "[secret-store-rules.claude]\nauthorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\n",
+            "[session.secret-store-rules.claude]\nauthorities = [\"api.anthropic.com\"]\n",
         ] {
             let dir = tempdir().unwrap();
             std::fs::write(dir.path().join(MFILE_NAME), body).unwrap();
@@ -5346,6 +5545,42 @@ mod tests {
         assert!(out.contains("unknown fields in [session] section"), "{out}");
         assert!(out.contains("bogus"), "{out}");
         assert!(!out.contains("hooks_on_resume"), "{out}");
+    }
+
+    /// #3427: the spec keys `[defaults.session]` and a task set, which
+    /// expansion reads, print no unknown-fields warning, and a key that is
+    /// not a spec key is named under the table the file wrote.
+    #[test]
+    fn spec_keys_in_defaults_session_and_tasks_are_not_reported_unknown() {
+        for body in [
+            "[defaults.session]\nloadout_mode = \"open\"\nlifetime = \"persistent\"\n\
+             box = \"dev\"\n",
+            "[tasks.lint]\nbash = \"true\"\nlifetime = \"ephemeral\"\nbox = \"lint\"\n\
+             [tasks.lint.network]\nmode = \"none\"\n\
+             [tasks.lint.secrets.TOKEN]\nsource = \"broker\"\n",
+        ] {
+            let dir = tempdir().unwrap();
+            std::fs::write(dir.path().join(MFILE_NAME), body).unwrap();
+            let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
+            let out = capture.contents();
+            assert_eq!(count_unknown_warnings(&capture), 0, "{body}: {out}");
+            assert!(!out.contains("update to a newer version"), "{body}: {out}");
+        }
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MFILE_NAME),
+            "[defaults.session]\nloadout_mode = \"open\"\nbogus = 1\n",
+        )
+        .unwrap();
+        let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
+        let out = capture.contents();
+        assert!(
+            out.contains("unknown fields in [defaults.session] section of"),
+            "{out}"
+        );
+        assert!(out.contains("bogus"), "{out}");
+        assert!(!out.contains("loadout_mode"), "{out}");
+        assert!(!out.contains("[session] section"), "{out}");
     }
 
     /// #3190: a file's diagnostics are handed out on the first ask for a

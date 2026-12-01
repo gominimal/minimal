@@ -424,8 +424,8 @@ fn nesting(spec: &toml::Table) -> Json {
 /// The grants of `[secrets]`, one object for each entry in name order,
 /// each built from the §6.3.2 key set of its kind, never from the entry's
 /// own keys. The entry's name is `env`. A `source = "store"` reference
-/// carries `env`, `source`, `store`, `id`, `upstream` (a list of
-/// authorities) and `inject`, as expansion wrote them. Every other grant
+/// carries `env`, `source`, `store`, `id`, `authorities` (a list of
+/// `host` or `host:port`) and `inject`, as expansion wrote them. Every other grant
 /// is brokered and carries `env`, `scopes`, and `mode` when it is set or
 /// filled, and no `source`.
 fn secret_grants(spec: &toml::Table) -> Json {
@@ -448,7 +448,7 @@ fn secret_grants(spec: &toml::Table) -> Json {
                     for key in ["store", "id", "inject"] {
                         grant.insert(key.to_owned(), value(key));
                     }
-                    grant.insert("upstream".to_owned(), list("upstream"));
+                    grant.insert("authorities".to_owned(), list("authorities"));
                 } else {
                     grant.insert("scopes".to_owned(), list("scopes"));
                     if let Some(mode) = entry.get("mode") {
@@ -735,7 +735,7 @@ mod tests {
         source = "store"
         store = "keychain"
         id = "npm-token"
-        upstream = ["registry.npmjs.org"]
+        authorities = ["registry.npmjs.org"]
         inject = { header = "Authorization", prefix = "Bearer " }
     "#;
 
@@ -838,14 +838,14 @@ mod tests {
             keys,
             [
                 vec!["env", "mode", "scopes"],
-                vec!["env", "id", "inject", "source", "store", "upstream"],
+                vec!["authorities", "env", "id", "inject", "source", "store"],
             ]
         );
         assert_eq!(grants[0].get("env"), Some(&s("GH")));
         assert_eq!(grants[0].get("mode"), Some(&s("user")), "filled");
         assert_eq!(grants[1].get("env"), Some(&s("NPM")));
         assert_eq!(
-            grants[1].get("upstream"),
+            grants[1].get("authorities"),
             Some(&Json::List(vec![s("registry.npmjs.org")]))
         );
         // A key the entry sets outside its kind's set is not projected.

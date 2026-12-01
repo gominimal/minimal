@@ -40,9 +40,8 @@ pub struct StoreRuleConfig {
     /// The store that holds the item. `None` is the host's native store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<String>,
-    /// The upstream authorities the rule registers, each `host` or
-    /// `host:port`.
-    pub upstream: Vec<String>,
+    /// The authorities the rule registers, each `host` or `host:port`.
+    pub authorities: Vec<String>,
     /// The header the value goes in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,
@@ -59,9 +58,9 @@ pub struct StoreRuleConfig {
 }
 
 impl StoreRuleConfig {
-    /// The host part of each upstream authority, normalised.
-    pub fn upstream_hosts(&self) -> impl Iterator<Item = String> + '_ {
-        self.upstream
+    /// The host part of each authority, normalised.
+    pub fn authority_hosts(&self) -> impl Iterator<Item = String> + '_ {
+        self.authorities
             .iter()
             .map(|authority| authority_host(authority))
     }
@@ -77,7 +76,7 @@ pub struct StoreDenySet<'a> {
     /// The hosts of every configured deep module, such as the GitHub set.
     pub module_hosts: &'a [&'a str],
     /// The domains of Minimal's own infrastructure: the infrastructure deny
-    /// set. A rule's upstream can name neither a domain here nor a name
+    /// set. A rule's authorities can name neither a domain here nor a name
     /// under it. The caller passes `bep::ca::DENY_SET`, the one definition
     /// of the set, so one list feeds the root's name constraints and this
     /// check.
@@ -100,12 +99,12 @@ impl StoreDenySet<'_> {
 /// Why a store rule was refused when the configuration was read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreRuleRefusal {
-    /// BEP-034: an upstream is a deep module's host or a name under it.
+    /// BEP-034: an authority is a deep module's host or a name under it.
     ModuleHost {
         /// The host, as the rule writes it.
         host: String,
     },
-    /// BEP-034: an upstream is Minimal's own infrastructure.
+    /// BEP-034: an authority is Minimal's own infrastructure.
     MinimalInfrastructure {
         /// The host, as the rule writes it.
         host: String,
@@ -121,16 +120,16 @@ pub enum StoreRuleRefusal {
     /// BEP-034: the rule names the GitHub sign-in item.
     SignInItem,
     /// BEP-034: a field is not in the shape the deny set can judge: an
-    /// upstream that is not a plain `host` or `host:port`, a header that is
+    /// authority that is not a plain `host` or `host:port`, a header that is
     /// not an HTTP token, a prefix with a control character, or a
     /// `basic_auth` other than `user` or `password`.
     Malformed {
-        /// The field: `upstream`, `header`, `prefix` or `basic_auth`.
+        /// The field: `authorities`, `header`, `prefix` or `basic_auth`.
         field: &'static str,
         /// The value, as the rule writes it.
         value: String,
     },
-    /// The rule registers no upstream, or not exactly one injection form.
+    /// The rule registers no authority, or not exactly one injection form.
     Incomplete,
 }
 
@@ -182,9 +181,18 @@ impl fmt::Display for StoreRuleRefused {
                      the rule."
                 );
             }
+            StoreRuleRefusal::Malformed {
+                field: "authorities",
+                value,
+            } => {
+                return write!(
+                    f,
+                    "The secret-store rule {rule} in {file} lists {value:?} in authorities, which \
+                     is not a host name or host:port. Change the rule."
+                );
+            }
             StoreRuleRefusal::Malformed { field, value } => {
                 let shape = match *field {
-                    "upstream" => "a host name or host:port",
                     "header" => "an HTTP header name",
                     "basic_auth" => "user or password",
                     _ => "text without control characters",
@@ -198,8 +206,9 @@ impl fmt::Display for StoreRuleRefused {
             StoreRuleRefusal::Incomplete => {
                 return write!(
                     f,
-                    "The secret-store rule {rule} in {file} needs at least one upstream, and \
-                     either a header or basic_auth, but not both. Change the rule."
+                    "The secret-store rule {rule} in {file} needs at least one entry in \
+                     authorities, and either a header or basic_auth, but not both. Change the \
+                     rule."
                 );
             }
         };
@@ -221,10 +230,10 @@ fn store_rule_refusal(
     if deny.is_sign_in_item(id) {
         return Some(StoreRuleRefusal::SignInItem);
     }
-    for (written, host) in rule.upstream.iter().zip(rule.upstream_hosts()) {
+    for (written, host) in rule.authorities.iter().zip(rule.authority_hosts()) {
         if !is_plain_authority(written) {
             return Some(StoreRuleRefusal::Malformed {
-                field: "upstream",
+                field: "authorities",
                 value: written.clone(),
             });
         }
@@ -279,7 +288,8 @@ fn store_rule_refusal(
         });
     }
     let forms = usize::from(rule.header.is_some()) + usize::from(rule.basic_auth.is_some());
-    if rule.upstream.is_empty() || forms != 1 || (rule.prefix.is_some() && rule.header.is_none()) {
+    if rule.authorities.is_empty() || forms != 1 || (rule.prefix.is_some() && rule.header.is_none())
+    {
         return Some(StoreRuleRefusal::Incomplete);
     }
     None

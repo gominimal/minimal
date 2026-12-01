@@ -43,6 +43,9 @@ pub enum Error {
         key: String,
         layer: String,
         problem: SpecKeyProblem,
+        /// Whether `layer` is a table of the project's `minimal.toml`:
+        /// `false` for a selected loadout or a built-in box type.
+        in_project_file: bool,
     },
     /// The file carries a legacy table, and this release is past the one
     /// release that read it (BOX-050). Carries the file, when it is known,
@@ -113,6 +116,8 @@ pub enum Error {
         key: String,
         table: Option<String>,
         file: String,
+        /// Whether `file` is the project's `minimal.toml`.
+        in_project_file: bool,
     },
     /// An `env_vars` table sets a variable whose name is not POSIX-shaped
     /// (BOX-207). Carries the name, the table (`None` for the top level of
@@ -121,6 +126,8 @@ pub enum Error {
         name: String,
         table: Option<String>,
         file: String,
+        /// Whether `file` is the project's `minimal.toml`.
+        in_project_file: bool,
     },
     /// A `[[file_exports]]` path is absolute, has a `..` component, or
     /// names the project root itself (BOX-189). Carries the path and the
@@ -128,6 +135,11 @@ pub enum Error {
     ExportOutsideProject {
         path: String,
         layer: String,
+    },
+    /// `[project] name` is not a DNS label (BOX-216). Carries the value as
+    /// written. The name is never converted. Exits 3.
+    InvalidProjectName {
+        value: String,
     },
 }
 
@@ -195,8 +207,11 @@ impl fmt::Display for EntryHeader<'_> {
     }
 }
 
-/// `words` with its first letter in upper case, to open a sentence.
-fn sentence_start(words: &str) -> String {
+/// `words` with its first letter in upper case, to open a sentence. A
+/// label that starts with a backtick, such as "`[sessions.dev]` in
+/// minimal.toml", is unchanged. The label builders keep labels lower case
+/// because most messages use them mid-sentence.
+pub(crate) fn sentence_start(words: &str) -> String {
     let mut chars = words.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
@@ -223,8 +238,34 @@ impl Error {
             | Error::LoadoutVarConflict { .. }
             | Error::RetiredVarKey { .. }
             | Error::InvalidVarName { .. }
-            | Error::ExportOutsideProject { .. } => Some(3),
+            | Error::ExportOutsideProject { .. }
+            | Error::InvalidProjectName { .. } => Some(3),
             _ => None,
+        }
+    }
+
+    /// Whether the error is in the project's `minimal.toml`. A refusal
+    /// that a loadout or a `--loadout` flag causes is not: its message
+    /// names the loadout or the flag, so a caller does not add that the
+    /// project's file does not load. Nor is a variable or spec-key refusal
+    /// whose layer is a built-in box type or a command-line flag. Every
+    /// other error is in the project's file.
+    #[must_use]
+    pub fn is_in_project_file(&self) -> bool {
+        match self {
+            Error::LoadoutSetsLoadoutMode { .. }
+            | Error::NamedLoadoutOnSealedBox { .. }
+            | Error::LoadoutVarConflict { .. } => false,
+            Error::RetiredVarKey {
+                in_project_file, ..
+            }
+            | Error::InvalidVarName {
+                in_project_file, ..
+            }
+            | Error::InvalidSpecKey {
+                in_project_file, ..
+            } => *in_project_file,
+            _ => true,
         }
     }
 }
@@ -329,6 +370,7 @@ impl fmt::Display for Error {
                 key,
                 layer,
                 problem,
+                ..
             } => match problem {
                 SpecKeyProblem::Unknown => write!(
                     f,
@@ -463,13 +505,17 @@ impl fmt::Display for Error {
                 second,
             } => write!(
                 f,
-                "The variable `{name}` has two different values. {first} sets one \
+                "The variable `{name}` has two different values. {} sets one \
                  value, and {second} sets the other. A loadout cannot change a \
                  variable that is already set. Remove `{name}` from one of them, \
                  or add `{name}` to the `ignore` list under `[vars]` in \
-                 user_policy.toml to drop every value of `{name}`."
+                 user_policy.toml to drop every value of `{name}`.",
+                // The first layer starts a sentence. `second` is mid-sentence.
+                sentence_start(first)
             ),
-            Error::RetiredVarKey { key, table, file } => match table {
+            Error::RetiredVarKey {
+                key, table, file, ..
+            } => match table {
                 Some(table) => write!(
                     f,
                     "{table} in {file} sets `{key}`. This key is no longer read. \
@@ -481,7 +527,9 @@ impl fmt::Display for Error {
                      read. Move its variables to an `[env_vars]` table in that file."
                 ),
             },
-            Error::InvalidVarName { name, table, file } => {
+            Error::InvalidVarName {
+                name, table, file, ..
+            } => {
                 match table {
                     Some(table) => write!(f, "{table} in {file} sets ")?,
                     None => write!(f, "{file} sets ")?,
@@ -502,6 +550,12 @@ impl fmt::Display for Error {
                 "{layer} exports `{path}`, which points outside the folder \
                  that holds minimal.toml or names that folder itself. Give \
                  the path of a file or folder inside that folder."
+            ),
+            Error::InvalidProjectName { value } => write!(
+                f,
+                "[project] name = {value:?} in minimal.toml is not a DNS label. \
+                 A DNS label holds 1 to 63 ASCII letters, digits and `-`, with \
+                 no `-` at either end. Change [project] name to a DNS label."
             ),
         }
     }
@@ -537,6 +591,7 @@ impl std::error::Error for Error {
             Error::RetiredVarKey { .. } => None,
             Error::InvalidVarName { .. } => None,
             Error::ExportOutsideProject { .. } => None,
+            Error::InvalidProjectName { .. } => None,
         }
     }
 }
