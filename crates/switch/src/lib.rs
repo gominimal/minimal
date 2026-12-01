@@ -1112,8 +1112,16 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     #[test]
     fn a_binary_only_root_can_change_is_kept_and_a_users_is_not() {
-        // The system's own tools: root's file in root's directory.
-        assert!(root_keeps(Path::new("/bin/ls")));
+        // The system's own tools: root's file in root's directory. Read
+        // through its links first: on Linux `/bin` is a link to `usr/bin`,
+        // and the check keeps no path that runs through a link.
+        let ls = std::fs::canonicalize("/bin/ls").expect("the system has an ls");
+        assert!(root_keeps(&ls), "{}", ls.display());
+        #[cfg(target_os = "linux")]
+        assert!(
+            !root_keeps(Path::new("/bin/ls")) || !Path::new("/bin").is_symlink(),
+            "a directory that is a link is not root's directory"
+        );
         // A file this test wrote, in a directory it owns.
         let tmp = tempfile::tempdir().unwrap();
         let mine = tmp.path().join(GVPROXY_FILE);
