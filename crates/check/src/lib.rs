@@ -598,57 +598,60 @@ fn stack_check_futures(stacks_dir: PathBuf, ctx: CheckCtx) -> Result<Vec<CheckFu
 /// That span carries, besides `pkg`, fields saying which checker took the
 /// time and whether it was computing or blocked; [`poll_timing`] says what
 /// each number means. They are recorded here, after
-/// [`check_package_measured`] has returned and so after the `err` event its
-/// `#[instrument]` emits for a failing package. A fmt layer (`mip`'s) prints
-/// a span's fields as they stand when an event is written, so that error
-/// line still reads `check_package{pkg=..}: error=..`; an exporter that reads
-/// the span when it closes (tracing-opentelemetry) gets every field.
+/// [`check_package_measured`] has returned and after the error event of a
+/// failing package. A fmt layer (`mip`'s) prints a span's fields as they
+/// stand when an event is written, so that error line still reads
+/// `check_package{pkg=..}: check: error=..`; an exporter that reads the span
+/// when it closes (tracing-opentelemetry) gets every field.
 async fn check_package(
     pkg: String,
     package_dir: PathBuf,
     layer_dir: PathBuf,
     ctx: CheckCtx,
 ) -> Result<Vec<CheckResult>, Error> {
+    use tracing::Instrument as _;
+    use tracing::field::Empty;
+    let span = tracing::info_span!(
+        "check_package",
+        pkg = %pkg,
+        checkers = Empty,
+        checkers_poll_ms = Empty,
+        checkers_cpu_ms = Empty,
+        checker_top = Empty,
+        checker_top_poll_ms = Empty,
+        checker_top_cpu_ms = Empty,
+        file_checkers = Empty,
+        file_checkers_ms = Empty,
+        file_checkers_cpu_ms = Empty,
+        offloaded = Empty,
+        offloaded_ms = Empty,
+        offloaded_cpu_ms = Empty,
+    );
+    // Asked of this span itself: inside a disabled span, `Span::current()` is
+    // the caller's.
+    let measure = !span.is_disabled();
     let mut timings = poll_timing::PackageTimings::default();
-    let result = check_package_measured(pkg, package_dir, layer_dir, ctx, &mut timings).await;
-    timings.record();
+    let result = check_package_measured(pkg, package_dir, layer_dir, ctx, measure, &mut timings)
+        .instrument(span.clone())
+        .await;
+    if let Err(e) = &result {
+        // The event `#[instrument(err)]` would emit, in the span.
+        span.in_scope(|| tracing::error!(error = %e));
+    }
+    timings.record(&span);
     result
 }
 
-/// The checks behind [`check_package`], leaving in `timings` its span and
-/// what was measured for [`check_package`] to record.
-#[tracing::instrument(
-    name = "check_package",
-    skip_all,
-    fields(
-        pkg = %pkg,
-        checkers = tracing::field::Empty,
-        checkers_poll_ms = tracing::field::Empty,
-        checkers_cpu_ms = tracing::field::Empty,
-        checker_top = tracing::field::Empty,
-        checker_top_poll_ms = tracing::field::Empty,
-        checker_top_cpu_ms = tracing::field::Empty,
-        file_checkers = tracing::field::Empty,
-        file_checkers_ms = tracing::field::Empty,
-        file_checkers_cpu_ms = tracing::field::Empty,
-        offloaded = tracing::field::Empty,
-        offloaded_ms = tracing::field::Empty,
-        offloaded_cpu_ms = tracing::field::Empty,
-    ),
-    err
-)]
+/// The checks behind [`check_package`], run in its span. Measures only when
+/// `measure` is set, leaving what it measured in `timings`.
 async fn check_package_measured(
     pkg: String,
     package_dir: PathBuf,
     layer_dir: PathBuf,
     ctx: CheckCtx,
+    measure: bool,
     timings: &mut poll_timing::PackageTimings,
 ) -> Result<Vec<CheckResult>, Error> {
-    let span = tracing::Span::current();
-    // Nothing is measured when no subscriber wants the span.
-    let measure = !span.is_disabled();
-    timings.span = Some(span);
-
     let check_op = OpTracker::new_with_root(&ctx.ot).with_op(Operation::Check {
         kind: ot::CheckKind::CheckPackages,
         name: pkg.clone(),

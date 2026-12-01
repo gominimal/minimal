@@ -297,8 +297,6 @@ fn record_list(span: &tracing::Span, name: &str, list: String) {
 /// its error included, shows these fields in a fmt layer.
 #[derive(Default)]
 pub(crate) struct PackageTimings {
-    /// The package's `check_package` span.
-    pub(crate) span: Option<tracing::Span>,
     /// The graph-based checkers' timings, if they ran.
     pub(crate) graph: Option<Vec<(&'static str, PollTiming)>>,
     /// The file-based checkers' timings, if they were reached.
@@ -306,16 +304,13 @@ pub(crate) struct PackageTimings {
 }
 
 impl PackageTimings {
-    /// Records what was measured on the span (see the module docs).
-    pub(crate) fn record(self) {
-        let Some(span) = self.span else {
-            return;
-        };
+    /// Records what was measured on `span` (see the module docs).
+    pub(crate) fn record(self, span: &tracing::Span) {
         if let Some(graph) = &self.graph {
-            record_graph_checkers(&span, graph);
+            record_graph_checkers(span, graph);
         }
         if let Some(file) = &self.file {
-            record_file_checkers(&span, file);
+            record_file_checkers(span, file);
         }
     }
 }
