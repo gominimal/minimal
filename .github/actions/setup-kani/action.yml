@@ -1,0 +1,37 @@
+name: Set up Kani
+description: >-
+    The pinned Kani: cargo-kani from crates.io at KANI_VERSION, and its bundle
+    (CBMC, the Kani compiler and its toolchain) downloaded by this action and
+    held to its digest before `cargo kani setup` unpacks it. Cached by version
+    and digest, so a cache entry is one this action installed.
+runs:
+    using: composite
+    steps:
+        - name: Cache Kani install
+          id: kani-cache
+          uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+          with:
+              path: |
+                  ~/.cargo/bin/cargo-kani
+                  ~/.cargo/bin/kani
+                  ~/.kani
+              key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}-32e2b484d73e
+        - name: Install Kani
+          if: steps.kani-cache.outputs.cache-hit != 'true'
+          shell: bash
+          env:
+              # sha256 of kani-0.68.0-x86_64-unknown-linux-gnu.tar.gz, the
+              # release asset of model-checking/kani tag kani-0.68.0.
+              KANI_BUNDLE_SHA256: 32e2b484d73ede0bbf64a2cf0879c4259422497d8aec4ee67d448de9ae7843d3
+          run: |
+              set -euo pipefail
+              if [ "$KANI_VERSION" != 0.68.0 ]; then
+                  echo "::error::KANI_VERSION is $KANI_VERSION; .github/actions/setup-kani pins the bundle digest of 0.68.0"
+                  exit 1
+              fi
+              cargo install --locked kani-verifier --version "$KANI_VERSION"
+              bundle="kani-$KANI_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+              curl --fail --location --silent --show-error --retry 3 --output "$RUNNER_TEMP/$bundle" \
+                  "https://github.com/model-checking/kani/releases/download/kani-$KANI_VERSION/$bundle"
+              echo "$KANI_BUNDLE_SHA256  $RUNNER_TEMP/$bundle" | sha256sum --check
+              cargo kani setup --use-local-bundle "$RUNNER_TEMP/$bundle"
