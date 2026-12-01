@@ -1,5 +1,5 @@
 ---
-description: What a Minimal session is, how a provider creates and hosts one, and how sessions compose from your project config plus loadouts.
+description: A Minimal session, the host that creates and runs it, and how sessions compose from your project config plus loadouts.
 ---
 
 # Sessions
@@ -12,9 +12,9 @@ it; detach and the session keeps running in the background, ready to rejoin.
 When you are done you tear it down.
 
 Sessions are managed by `min`, the Minimal session CLI. This guide explains
-what a session is, the provider that hosts it, how one is created and entered,
-how it is composed from your project config plus loadouts, and how sessions
-relate to sandboxes and tasks. For the exact flags of every command mentioned
+what a session is and the host that runs it. It covers how you create and enter
+a session and how your project config and loadouts compose it. It ends with how
+sessions relate to sandboxes and tasks. For the exact flags of every command mentioned
 here, see the [`min` command reference](../reference/cli-min.md).
 
 ## Why sessions
@@ -38,27 +38,29 @@ own tools — your editor, your shell configuration — into a session without
 those personal choices contaminating the project's declared environment. See
 the [loadouts guide](./loadouts.md).
 
-## The provider and session model
+## The host and session model
 
 Two roles are in play whenever you use sessions:
 
 - A **session** is the durable environment itself: a single isolated
   workspace tied to one project directory.
-- A **provider** is the daemon that creates and hosts sessions. On Linux the
-  provider is `minimald`, an SSH server that owns session lifecycle and hosts
-  the shells and executions that run inside each session.
+- A **host** is the daemon that creates and hosts sessions. The host is
+  `minimald`, an SSH server that owns session lifecycle and hosts the shells
+  and executions that run inside each session.
 
-The `min` CLI is a thin client. It discovers the provider's socket,
-auto-spawns a provider if none is running, and speaks to it over SSH on a UNIX
-domain socket. You rarely interact with the provider directly: running a `min`
-command is enough, and the provider comes up on demand.
+The `min` CLI is a thin client. It finds the host's socket and speaks to the
+host over SSH on that UNIX domain socket. When no host daemon runs, `min`
+starts one. You rarely interact with the host directly: running a `min` command is
+enough, and the host comes up on demand.
 
-On platforms where `minimald` cannot run natively (macOS, or a Linux setup that
-opts into it), a second daemon, `minvmd`, boots a lightweight Linux microVM and
-runs `minimald` inside it, bridging the connection so `min` reaches the session
-without needing to know a VM is involved. From the user's point of view the
-model is identical: a provider creates and hosts sessions, and `min` talks to
-it.
+A second daemon, `minvmd`, can boot a lightweight Linux microVM and run
+`minimald` inside it. It bridges the connection, so `min` reaches the session
+the same way. How `min` reaches a host is its provider: `local` runs
+`minimald` natively, and `local-minvmd` runs it inside the microVM. macOS
+always uses `local-minvmd`. On Linux, `min` uses `local-minvmd` when it can
+open `/dev/kvm`, and `local` otherwise. On Linux, the `--provider` flag, the
+`MIN_PROVIDER` variable or the `provider` key of the user config chooses one.
+Either way, `minimald` creates and hosts the session, and `min` talks to it.
 
 ## Creating and entering a session
 
@@ -76,12 +78,11 @@ ready in the background for you to attach to later.
 
 A few things happen when a session starts:
 
-1. `min` resolves the project directory and, if the project has no `minimal.toml`
-   yet, offers to scaffold one on an interactive terminal; when prompts are
-   skipped (`--no-input`, or a non-terminal stdin) it prints a notice and
-   continues without writing anything to the directory. Either way the session
-   still comes up with a default environment.
-2. Your project files are uploaded into the session's workspace on the provider
+1. `min` resolves the project directory. When the project has no
+   `minimal.toml`, the session still starts. The host writes a default
+   `minimal.toml` into the session's workspace, not into your directory. Run
+   `min init` to give the project a `minimal.toml` of its own.
+2. `min` uploads your project files into the session's workspace on the host
    so it can read your config.
 3. The session is composed from your project config plus any loadouts (see the
    next section), and any environment values that need your approval are gated
@@ -91,8 +92,6 @@ Useful start options:
 
 - `--name <NAME>` gives the session a stable, human-friendly name you can use
   in place of its id.
-- `--new` creates another session from the same entry, even when a running
-  session holds the entry's name.
 - `--detach` creates the session and returns without attaching. Off a terminal,
   the command requires `--detach`.
 - `--loadout <NAME>` applies a named loadout (repeatable); `--no-loadouts`
@@ -112,15 +111,30 @@ and the session's workspace (your project files, uploaded at start) as your
 working directory. That shell is bash unless a loadout asks for another one it
 has installed — set `SHELL` in `[env_vars]` to be dropped into zsh, fish, nushell,
 or POSIX `sh` instead ([reference](../reference/loadouts.md#session-shell)).
-Exiting the shell detaches: the session keeps running in the
-background, and `min session attach` rejoins it later. Changes you make inside stay in
-the session's workspace; bring them back to the host by pushing them out with
-`git push min://<session>`.
+To detach, press `ctrl-]` and then `d`. The session keeps running in the
+background, and `min session attach` rejoins it later. When you exit the shell,
+the session asks what to do with it. Keep it, or delete it. When files
+changed, a third choice saves them to an archive before the delete. An attach to a kept session
+that stopped starts it again.
 
-Starting an entry whose name a running session already holds does not reuse
-that session: `min session start` refuses, and creates nothing. Attach to the
-existing session when you mean to rejoin it. Pass `--new` or `--name <NAME>`
-when you want a second session from the same entry. Once two sessions share a
+Changes you make inside stay in the session's workspace. To bring commits back
+to your machine, run `git fetch min://<session>` or `git pull min://<session>`
+in your checkout. A `git push min://<session>` from your checkout sends your
+commits into the session.
+
+A start never reuses a session that already exists. Without a name you
+choose, the start gives the session a name. If a session already has that name,
+the new session takes it with a number at the end. You choose the name with
+`--name <NAME>` or with the entry's `[box] name` in `minimal.toml`. If a box on
+the host already has that name, in any state, `min session start` refuses and
+creates nothing. When you can read the box that has the name, the refusal names
+it, its state, and the command that goes back into it. It also names
+`min box rm`, which removes that box and frees the name. Attach
+to the existing session when you mean to rejoin it, or pass another
+`--name <NAME>` for a second session from the same entry. A `--detach` start of
+a session that takes a number prints one line on stderr. The line names the
+name that the session took. The line always names `min box prune`, which
+removes stopped boxes. Once two sessions share a
 project directory, a bare `min session attach` there cannot choose between
 them. When more than one session can match, the command lists them and exits
 with code 2.
@@ -128,40 +142,37 @@ with code 2.
 ## How a session is composed
 
 A session's contents are not hand-configured. They are **composed** from
-several declarative sources into a single result the provider applies when it
+several declarative sources into one result that the host applies when it
 mints your shell. The composition is a pipeline that spans the `min` client and
-the provider:
+the host:
 
 1. **Your loadouts, composed on the client.** A loadout is a reusable bundle of
    session contributions (environment variables, file mappings, package
    selections, and lifecycle hooks) kept in your user config. `min` composes the loadouts you
    selected, resolving values and gating them against your user policy. See the
    [loadouts guide](./loadouts.md) for how to write and select them.
-2. **Your project config, collected on the provider.** The provider reads your
-   project's `minimal.toml` from the uploaded workspace: its session block, the
-   packages the project's stack declares as build and runtime dependencies, and
-   any environment the stack contributes.
-3. **Package contributions, collected on the provider.** Packages in the
-   project's dependency closure can contribute environment wiring and file
-   mappings of their own. These are collected alongside the project's own
-   contributions.
+2. **Your project config.** `min` expands the session entry from your
+   `minimal.toml` and sends it with the request. The host adds the packages
+   that the project's stack declares as build and runtime dependencies.
+3. **Package contributions, collected on the host.** A package that the
+   project depends on can contribute environment variables with fixed values.
+   The host does not apply a file mapping or an inherited variable from a
+   package.
 
-The provider routes anything that needs your approval (chiefly environment
-values sourced from your own environment, and file patches) back to `min`,
-which gates them against your user policy and, when the policy cannot decide,
+The host sends anything that needs your approval back to `min`. That is
+chiefly environment values from your own environment, and file patches. `min` gates them against your user policy and, when the policy cannot decide,
 prompts you. Approved items, plus the selections that were already decided, are
 assembled into the final composition. The result carries four kinds of item:
 
 - **Variables**: environment variables set inside the session.
 - **File patches**: files copied into the session's home when it is finalized.
 - **Packages**: the tools and libraries that make up the environment.
-- **Lifecycle hooks**: scripts declared to run at defined points in a
-  session's life. Hooks are inert in the current release: a hook declared in
-  a project's `[session]` block is composed but never executed, and hooks
-  declared in loadouts are excluded from composition entirely.
+- **Lifecycle hooks**: scripts from your loadouts and your project. They run
+  inside the session when it activates, attaches, detaches and ends. The
+  `--no-hooks` start flag turns them all off for that session.
 
 A key principle: **your user policy is enforced only on the client.** The
-provider never runs your policy. It forwards the items that need a decision, and
+host never runs your policy. It forwards the items that need a decision, and
 `min` applies your allow, deny, and ignore rules, prompting you for anything
 left undecided. Every surviving item keeps a record of which source contributed
 it, so a session's contents can always be traced back to your loadout, your
@@ -175,14 +186,16 @@ through without prompting.
 
 ## Session lifecycle
 
-List the sessions the provider is currently hosting:
+List the sessions the host is currently hosting:
 
 ```console
 $ min ls
 ```
 
-`min ls` prints a table of session ids, names, titles, and last activity, along
-with the shared resource pool. `--raw` prints bare ids one per line for
+`min ls` prints a table of sessions, with columns that include the id, name,
+address, status, egress, title and last activity. When the host reports a shared
+resource pool, a `RESOURCE POOL:` line above the table shows its CPU cores and
+memory. `--raw` prints bare ids one per line for
 scripting, and `--json` prints the full list as JSON.
 
 Rename a session:
@@ -204,24 +217,25 @@ Stop a host, which is the daemon that runs your sessions:
 
 ```console
 $ min host list
-$ min host stop local0
+$ min host stop <host>
 ```
 
-`min host list` prints the names of the local hosts. `min host stop <host>`
+`min host list` prints each local host with its provider and state. `min host stop <host>`
 stops each running session on that host, and then stops its daemon. Pass
 `--force` to force-stop each session and to stop the daemon without waiting
 for a clean shutdown. Contrast this with `min box rm`, which
 removes one session entirely and leaves the host running for the other sessions.
-Because `min` auto-spawns a provider on demand, the next `min` command after a
+Because `min` auto-spawns a host on demand, the next `min` command after a
 stop simply brings one back up.
 
-You can inspect the network settings that a session was created with:
+You can inspect the network policy that a session runs under:
 
 ```console
 $ min box show my-session --network
 ```
 
-`min box show <box> --network` prints the `[network]` section of the box.
+`min box show <box> --network` prints the ingress and egress rules in force,
+defaults included, and the ports that the box published while it ran.
 
 And list the loadouts available in your user config:
 
@@ -232,52 +246,52 @@ $ min loadout list
 ## Sessions, sandboxes, and tasks
 
 A session is not itself a sandbox: it is the managed, named environment the
-provider hosts. But everything that runs *inside* a session runs in a
+host runs. But everything that runs *inside* a session runs in a
 **sandbox**, the low-level isolation primitive built from Linux user and mount
-namespaces. The first time you attach a shell, the provider composes a sandbox
-whose root filesystem is assembled from the package closure your session needs
-(each package's files hardlinked into place), mounts the session's workspace
-(your uploaded project files) into it, sets the composed environment variables,
-and launches your shell there. Detaching leaves that sandbox running;
-reattaching joins it. The sandbox is how the session's isolation and
+namespaces. The first time you attach a shell, the host composes a sandbox.
+Its root filesystem holds the packages your session needs, with each package's
+files hardlinked into place. The host mounts the session's workspace (your
+uploaded project files) into it and sets the composed environment variables.
+Then it launches your shell there. Detaching leaves that sandbox running,
+and a reattach joins it. The sandbox is how the session's isolation and
 reproducibility are actually delivered.
 
 **Tasks** run in sandboxes of their own. A task is a command your project
 defines in its `minimal.toml`: a named, repeatable operation (a build step, a
 test run, a linter) that executes in a freshly composed sandbox built from the
 packages that task needs. If a needed package is not present, Minimal builds it
-or fetches it from a remote cache first. Loadouts contribute to the session's
-interactive shell only, never to tasks, so your personal tooling cannot
-influence a task's deterministic execution. Running `min task run <task>` is
-the non-interactive way to trigger a declared task. It runs the task as a box
-of its own, with its own filesystem and network.
+or fetches it from a remote cache first. By default a task takes no
+loadouts, so your personal tooling does not reach it. A task entry that sets
+`loadout_mode = "open"` takes your default loadouts. Running
+`min task run <task>` is the non-interactive way to trigger a declared task. It
+runs the task as a box of its own, with its own filesystem. Its network follows
+the task's `network.mode` or the `--network` flag, and is `host_ip` by default.
 
-The through-line: a **session** is the durable, named environment a provider
-hosts; a **sandbox** is the isolated execution context composed from a package
-closure; and a **task** is a declared command that runs in such a sandbox. Your
+In short, a **session** is the durable environment a host
+runs. A **sandbox** is the isolated execution context composed from a package
+closure, and a **task** is a declared command that runs in such a sandbox. Your
 project config and loadouts decide what goes into all three.
 
 ## Old command names
 
-Earlier releases spelled some session commands differently. These spellings
-are gone, and `min` refuses each of them as an unknown command, with exit
+`min` refuses each spelling below as an unknown command or flag, with exit
 code 2. Use the command on the right in its place.
 
-| Old spelling | Use now |
+| Old spelling | Use |
 |--------------|---------|
 | `min session activate` | `min session start` |
 | `min session destroy <box>` | `min box rm --force <box>` |
 | `min session exec <box>` | `min box exec <box> -- <command>` |
 | `min session rename <box> <name>` | `min box rename <box> <name>` |
 | `min session policy <box>` | `min box show <box> --network` |
-| `min session hooks <box>` | `min box spec <box-id>` |
-| `min session run` | No replacement yet. `min task run <task>` runs a task in a box of its own |
+| `min session hooks <box>` | `min box spec <box>` |
+| `min session run` | `min task run <task>`, which runs a task in a box of its own |
 | `min task run --path <dir>` | `min -C <dir> task run <task>` |
 | `min stop` | `min host stop <host>`. `min host list` prints the host names |
 
-The provider name `local-minimald` still works for `--provider`, and means
-`local`. After such a command ends, `min` prints a hint that names `local`.
-Release 0.9 removes the old name, so use `--provider local` now.
+`min` reads the provider name `local-minimald` as `local`. After such a
+command ends, `min` prints a hint that names `local`. Release 0.9 removes
+`local-minimald`, so use `--provider local`.
 
 ## See also
 

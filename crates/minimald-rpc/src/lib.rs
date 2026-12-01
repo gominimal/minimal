@@ -667,6 +667,14 @@ pub struct BoxConfig {
     /// field. The daemon then records `project_path` as the root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_root: Option<paths::HostAbsPath>,
+    /// The project name the client read (BOX-214): `[project] name` where
+    /// the project declares it, else the project root directory's name
+    /// converted to a DNS label. The daemon names a box that has no
+    /// requested name from it, and refuses one that is not a DNS label.
+    /// `None` from a client that predates the field. The daemon then takes
+    /// the name of [`Self::project_root`]'s directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     /// The name a `host_ip` grant box registered under with the VM host
     /// daemon, when that is not the name the daemon gives the box. A fresh
     /// instance registers under a creation key of its own, because the
@@ -2496,31 +2504,81 @@ pub struct CreateSessionRequest {
     /// Whether the create asks for a fresh instance (BOX-163). The daemon
     /// names the box `<name>-<n>`, with the smallest `n` that no retained
     /// record on the host uses, and never refuses it for a held name.
-    /// `false`, the default, names the box `<name>` and refuses the create
-    /// when a running box holds that name ([`HeldNameRefusal`]). A daemon
-    /// that predates the field reads every create as `false`.
+    /// Nobody wrote `<name>-<n>`, so a reserved or box-id-form `<name>`
+    /// takes a number too (`local` becomes `local-1`). Only a `<name>`
+    /// that is not one DNS label refuses it, with [`NAME_RULE_EXIT_CODE`].
+    /// `false`, the default, names the box `<name>`. A requested name
+    /// that any retained box has, in any state, refuses the create
+    /// ([`HeldNameRefusal`]), and one that breaks a naming rule refuses
+    /// it with [`NAME_RULE_EXIT_CODE`].
+    /// A derived name is never refused: when a retained record in any
+    /// state has it, or it is reserved or of box-id form, the box takes
+    /// the smallest free `<name>-<n>`, and the reply's
+    /// [`CreateSessionResponse::name_not_taken`] says so. A daemon that
+    /// predates the field reads every create as `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fresh_instance: bool,
 }
 
-/// The refusal of a [`CreateSession`] whose name a running box on the host
-/// holds (BOX-163). It names the holder, as a rename's refusal does
-/// (BOX-010). The daemon sends its [`Display`](std::fmt::Display) text as
-/// the reply's error, and a client reads the holder back with
-/// [`Self::from_error`], so one definition spells and parses it.
+/// The refusal of a [`CreateSession`] whose name another box on the host
+/// has, in any state (BOX-007, BOX-163). The daemon sends its
+/// [`Display`](std::fmt::Display) text as the reply's error, and a client
+/// reads it back with [`Self::from_error`], so one definition spells and
+/// parses it.
 ///
-/// `holder` is `None` only on the client: the VM host refused the box's
-/// registration under the name, and the in-VM daemon could not say which
-/// box holds it. The refusal then names the held spelling alone, and still
-/// ends the command with [`Self::EXIT_CODE`].
+/// The refusal names the holder and its state only to a caller who may
+/// read that box: the daemon read its record, and it names the caller as
+/// its creator. For any other caller, `holder_name` is `None`, and the
+/// text says only that the name is taken.
+///
+/// `holder` is `None` with a `holder_name` on the client too: the VM host
+/// refused the box's registration under the name, and the in-VM daemon
+/// could not say which box holds it. The refusal then names the held
+/// spelling alone. Every form ends the command with [`Self::EXIT_CODE`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldNameRefusal {
     /// The name the create asked for.
     pub name: String,
-    /// The running box that holds the name, when it is known.
+    /// The box that has the name, when it is known and the caller may
+    /// read it.
     pub holder: Option<SessionId>,
-    /// The holder's name, with the case it was given.
-    pub holder_name: String,
+    /// The holder's name, with the case it was given, when the caller may
+    /// read it.
+    pub holder_name: Option<String>,
+    /// The holder's state word (`running`, `stopped`, ...), when it is
+    /// known and the caller may read it.
+    pub state: Option<String>,
+}
+
+/// The exit code a client ends with when the daemon refuses a create's
+/// requested name or a rename's new name for a naming rule (BOX-007):
+/// not one DNS label, reserved, or of box-id form. The reply's text is
+/// [`boxes::box_name::NameRuleRefusal`]'s.
+pub const NAME_RULE_EXIT_CODE: u8 = 3;
+
+/// The exit code of a [`RenameSession`] refusal, read from the reply's
+/// error: [`NAME_RULE_EXIT_CODE`] for a name that breaks a naming rule,
+/// [`HeldNameRefusal::EXIT_CODE`] for a name another box has, and `None`
+/// for any other failure. A daemon that predates BOX-007 sends
+/// `invalid box name: ...` for a name rule and `The name \`self\` is
+/// reserved. ...` for `self`, and those read as the name-rule code too.
+#[must_use]
+pub fn rename_refusal_exit_code(error: &str) -> Option<u8> {
+    use boxes::box_name::{NameRuleRefusal, RenameRefusal};
+    let name_rule = NameRuleRefusal::is_text(error)
+        || error.starts_with("invalid box name: ")
+        || error == "The name `self` is reserved. Choose another name.";
+    // The holder is named to its reader, else the name is said to be taken.
+    let held = (error.starts_with("The ") && error.contains(" holds the name `"))
+        || (error.starts_with(RenameRefusal::TAKEN_LEAD)
+            && error.ends_with(RenameRefusal::TAKEN_TAIL));
+    if name_rule {
+        Some(NAME_RULE_EXIT_CODE)
+    } else if held {
+        Some(HeldNameRefusal::EXIT_CODE)
+    } else {
+        None
+    }
 }
 
 impl HeldNameRefusal {
@@ -2529,14 +2587,27 @@ impl HeldNameRefusal {
     pub const EXIT_CODE: u8 = 2;
 
     const HEAD: &'static str = "Cannot create a session named `";
-    const TAKEN: &'static str = "`: the running session `";
+    const NAME_END: &'static str = "`: ";
+    const TAKEN: &'static str = "the name is taken.";
+    const SESSION: &'static str = "session `";
     const HOLDS: &'static str = " holds that name.";
 
     /// The refusal a create reply's `error` carries, or `None` when the
     /// error is any other failure.
     pub fn from_error(error: &str) -> Option<Self> {
         let rest = error.strip_prefix(Self::HEAD)?;
-        let (name, rest) = rest.split_once(Self::TAKEN)?;
+        let (name, rest) = rest.split_once(Self::NAME_END)?;
+        if rest.starts_with(Self::TAKEN) {
+            return Some(Self {
+                name: name.to_string(),
+                holder: None,
+                holder_name: None,
+                state: None,
+            });
+        }
+        let rest = rest.strip_prefix("the ")?;
+        let (state, rest) = rest.split_once(Self::SESSION)?;
+        let state = state.trim_end();
         // A box name is a DNS label, so it holds no backtick.
         let (holder_name, rest) = rest.split_once('`')?;
         let holder = if rest.starts_with(Self::HOLDS) {
@@ -2551,7 +2622,8 @@ impl HeldNameRefusal {
         Some(Self {
             name: name.to_string(),
             holder,
-            holder_name: holder_name.to_string(),
+            holder_name: Some(holder_name.to_string()),
+            state: (!state.is_empty()).then(|| state.to_string()),
         })
     }
 }
@@ -2562,18 +2634,26 @@ impl std::fmt::Display for HeldNameRefusal {
             name,
             holder,
             holder_name,
+            state,
         } = self;
-        let (head, taken, holds) = (Self::HEAD, Self::TAKEN, Self::HOLDS);
+        let (head, end, holds) = (Self::HEAD, Self::NAME_END, Self::HOLDS);
+        let Some(holder_name) = holder_name else {
+            return write!(f, "{head}{name}{end}{} Choose another name.", Self::TAKEN);
+        };
+        let state = state
+            .as_deref()
+            .map(|s| format!("{s} "))
+            .unwrap_or_default();
         match holder {
             Some(holder) => write!(
                 f,
-                "{head}{name}{taken}{holder_name}` ({holder}){holds} \
+                "{head}{name}{end}the {state}session `{holder_name}` ({holder}){holds} \
                  Rename that session with `min box rename {holder} <new-name>`, \
                  or choose another name.",
             ),
             None => write!(
                 f,
-                "{head}{name}{taken}{holder_name}`{holds} Choose another name.",
+                "{head}{name}{end}the {state}session `{holder_name}`{holds} Choose another name.",
             ),
         }
     }
@@ -2612,6 +2692,7 @@ impl CreateSessionRequest {
                 creating_verb: CreatingVerb::default(),
                 project_root: None,
                 host_ip_registration: None,
+                project_name: None,
             },
             must_match_version: None,
             spec: None,
@@ -2748,6 +2829,55 @@ pub struct CreateSessionResponse {
     /// `per_box`: a client that reads nothing here claims nothing from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_ip_enforcement: Option<String>,
+    /// The name the box took. `None` from a daemon that predates the
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The name a create with no requested name did not get, and why.
+    /// `None` when the create took the first name it derived, when the
+    /// request named the box, for a fresh instance, and from a daemon
+    /// that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_not_taken: Option<NameNotTaken>,
+}
+
+/// The name a create with no requested name did not get (BOX-163,
+/// BOX-211): the daemon gave the box the smallest free `<name>-<n>` in its
+/// place, and never refused the create.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NameNotTaken {
+    /// The name the create derived first.
+    pub name: String,
+    /// Why the box did not get it.
+    pub reason: NameTakenReason,
+}
+
+/// Why a derived name was taken.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NameTakenReason {
+    /// A box on the host has the name, in any state. `holder` is `None`
+    /// when the caller may not read that box.
+    Held {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder: Option<NameHolder>,
+    },
+    /// The name is reserved.
+    Reserved,
+    /// The name has the form of a box id.
+    BoxIdForm,
+}
+
+/// The box that has a name a create did not get.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NameHolder {
+    /// The box's id.
+    pub id: SessionId,
+    /// The box's name, with the case it was given.
+    pub name: String,
+    /// The box's state word: `pending`, `materializing`, `running`,
+    /// `stopped` or `exited`.
+    pub state: String,
 }
 
 impl OneshotSshRpc for CreateSession {
@@ -3345,6 +3475,18 @@ pub struct BoxListingEntry {
     /// that predates the field.
     #[serde(default)]
     pub project_root: Option<paths::HostAbsPath>,
+    /// The project name the box's name derives from, `None` for a record
+    /// or a daemon that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    /// The entry the box's spec names, `None` for a box with no entry, and
+    /// for a record or a daemon that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// Whether the box's name was written or derived. A record or a daemon
+    /// that predates the field reads as written.
+    #[serde(default)]
+    pub name_origin: boxes::NameOrigin,
     /// The record's state as BOX-011 spells it: `pending`,
     /// `materializing`, `running`, `stopped` or `exited`.
     pub state: String,
@@ -4744,6 +4886,9 @@ mod box_listing_tests {
             box_type: Some("session".to_string()),
             parent: None,
             project_root: Some(paths::HostAbsPath::try_new("/home/dev/proj").unwrap()),
+            project_name: Some("proj".to_string()),
+            entry: Some("web".to_string()),
+            name_origin: boxes::NameOrigin::Derived,
             state: state.to_string(),
             reason: None,
             exit_code: None,
@@ -4817,6 +4962,21 @@ mod box_listing_tests {
         ))
         .unwrap();
         assert!(!older.pty_enabled);
+        // A reply from a daemon that predates the name fields reads with no
+        // project name and no entry, and its name as written.
+        assert_eq!(older.project_name, None);
+        assert_eq!(older.entry, None);
+        assert_eq!(older.name_origin, boxes::NameOrigin::Written);
+        // A newer reply keeps the three fields across the wire.
+        let named = entry("running");
+        let text = serde_json_lenient::to_string(&named).unwrap();
+        assert!(text.contains(r#""project_name":"proj""#), "{text}");
+        assert!(text.contains(r#""entry":"web""#), "{text}");
+        assert!(text.contains(r#""name_origin":"derived""#), "{text}");
+        assert_eq!(
+            serde_json_lenient::from_str::<BoxListingEntry>(&text).unwrap(),
+            named
+        );
         // The identity none serialises with the name BOX-140 reports.
         assert_eq!(
             serde_json_lenient::to_string(&BoxIdentity::None).unwrap(),

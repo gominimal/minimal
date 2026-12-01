@@ -528,6 +528,7 @@ fn create_session_request_round_trips() {
             creating_verb: CreatingVerb::Task,
             project_root: Some(paths::HostAbsPath::try_new("/home/u").unwrap()),
             host_ip_registration: Some("dev~0123456789abcdef".into()),
+            project_name: Some("proj".into()),
         },
         must_match_version: Some("0.6.0".into()),
         spec: Some(serde_json_lenient::json!({"v": 0, "box": {"type": "task"}})),
@@ -605,6 +606,7 @@ fn create_request_constructor_round_trips() {
                 creating_verb: CreatingVerb::Session,
                 project_root: None,
                 host_ip_registration: None,
+                project_name: None,
             },
             must_match_version: None,
             spec: None,
@@ -803,6 +805,8 @@ fn create_session_response_round_trips() {
         // must not be able to silently drop off either.
         classifier_advisory: None,
         host_ip_enforcement: None,
+        name: None,
+        name_not_taken: None,
     };
     let json = serde_json_lenient::to_string(&resp).expect("serializes");
     assert!(
@@ -830,6 +834,8 @@ fn create_session_response_carries_the_deny_all_opt_out() {
         answerer_bound: false,
         classifier_advisory: None,
         host_ip_enforcement: None,
+        name: None,
+        name_not_taken: None,
     };
     let json = serde_json_lenient::to_string(&opted_out).expect("serializes");
     assert!(
@@ -882,6 +888,8 @@ fn create_response_carries_the_classifier_state() {
                 .to_string(),
         ),
         host_ip_enforcement: Some("none".into()),
+        name: None,
+        name_not_taken: None,
     };
     let json = serde_json_lenient::to_string(&step_missing).expect("serializes");
     assert!(
@@ -2186,6 +2194,9 @@ fn reap_and_prune_requests_round_trip() {
         pty_enabled: false,
         lifetime: None,
         build_boxes: Vec::new(),
+        project_name: None,
+        entry: None,
+        name_origin: boxes::NameOrigin::Written,
     };
     let reap = ReapBoxResponse {
         reaped: entry.clone(),
@@ -2239,6 +2250,9 @@ fn preview_prune_and_show_disk_round_trip() {
         pty_enabled: true,
         lifetime: None,
         build_boxes: Vec::new(),
+        project_name: None,
+        entry: None,
+        name_origin: boxes::NameOrigin::Written,
     };
     let preview = PreviewPruneResponse {
         matched: vec![

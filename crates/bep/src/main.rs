@@ -548,7 +548,7 @@ where
 fn registered_union(rules: &[StoreRule]) -> Union {
     Union::new(
         &[GITHUB],
-        rules.iter().flat_map(|rule| rule.upstream.iter()),
+        rules.iter().flat_map(|rule| rule.authorities.iter()),
     )
 }
 
@@ -569,7 +569,7 @@ fn admission(rules: &[StoreRule]) -> Admission {
 fn store_authorities(rules: &[StoreRule], union: &Union) -> Vec<(String, u16)> {
     rules
         .iter()
-        .flat_map(|rule| rule.upstream.iter())
+        .flat_map(|rule| rule.authorities.iter())
         .filter_map(|written| store_handle::parse_authority(written))
         .filter(|authority| union.contains(&authority.host))
         .map(|authority| (authority.host, authority.port))
@@ -2622,7 +2622,7 @@ mod tests {
                 node_id: node.clone(),
                 store: GITHUB.id.into(),
                 id: INSTANCE.into(),
-                upstream: vec!["api.github.com".into()],
+                authorities: vec!["api.github.com".into()],
                 inject: None,
                 iat: now,
                 exp: now + 3600,
@@ -2683,7 +2683,7 @@ mod tests {
                 node_id: node.clone(),
                 store: NATIVE_STORE.into(),
                 id: id.into(),
-                upstream: vec!["api.openai.com".into()],
+                authorities: vec!["api.openai.com".into()],
                 inject: Some(Inject::Header {
                     name: "Authorization".into(),
                     prefix: Some("Bearer ".into()),
@@ -2787,7 +2787,7 @@ mod tests {
 
     /// The `openai` rule: `api.openai.com` as a bearer token.
     const OPENAI_RULE: &str = "[secret-store-rules.openai]\n\
-                               upstream = [\"api.openai.com\"]\n\
+                               authorities = [\"api.openai.com\"]\n\
                                header = \"Authorization\"\n\
                                prefix = \"Bearer \"\n";
 
@@ -2825,11 +2825,11 @@ mod tests {
             format!(
                 "{OPENAI_RULE}\n\
                  [secret-store-rules.leak]\n\
-                 upstream = [\"api.github.com\"]\n\
+                 authorities = [\"api.github.com\"]\n\
                  header = \"x-key\"\n\
                  \n\
                  [secret-store-rules.blocked]\n\
-                 upstream = [\"api.example.com\"]\n\
+                 authorities = [\"api.example.com\"]\n\
                  header = \"x-key\"\n\
                  action = \"deny\"\n"
             ),
@@ -2841,7 +2841,7 @@ mod tests {
             vec![StoreRule {
                 store: NATIVE_STORE.into(),
                 id: "openai".into(),
-                upstream: vec!["api.openai.com".into()],
+                authorities: vec!["api.openai.com".into()],
                 inject: Inject::Header {
                     name: "Authorization".into(),
                     prefix: Some("Bearer ".into()),
@@ -3219,7 +3219,7 @@ mod tests {
         std::fs::write(
             &organization,
             "[secret-store-rules.openai]\naction = \"deny\"\n\
-             upstream = [\"api.openai.com\"]\nheader = \"Authorization\"\n",
+             authorities = [\"api.openai.com\"]\nheader = \"Authorization\"\n",
         )
         .unwrap();
         assert_eq!(
@@ -4043,29 +4043,6 @@ mod tests {
         assert!(!path.exists());
     }
 
-    /// A fake `secret-tool` that keeps each item in a file under `dir`.
-    #[cfg(target_os = "linux")]
-    fn fake_secret_tool(dir: &Path) -> bep::secret_service::SecretService {
-        let script = dir.join("secret-tool");
-        let body = format!(
-            r#"dir='{dir}'
-cmd=$1; shift
-[ "$cmd" = store ] && shift
-name=$2
-case "$cmd" in
-  store) cat > "$dir/item.$name" ;;
-  lookup) [ -f "$dir/item.$name" ] || exit 1; cat "$dir/item.$name" ;;
-  search) [ -f "$dir/item.$name" ] && printf '[/org/freedesktop/secrets/collection/login/1]\nlabel = %s\n' "$name"; exit 0 ;;
-  clear) rm -f "$dir/item.$name" ;;
-  *) echo "unknown command $cmd" >&2; exit 2 ;;
-esac
-"#,
-            dir = dir.display()
-        );
-        std::fs::write(&script, body).unwrap();
-        bep::secret_service::SecretService::with_program("/bin/sh", [script])
-    }
-
     // BEP-088, BEP-089: on Linux, `bep` and `bep --replace-key` run on the
     // Linux key store. With no TPM, the keys go to Secret Service.
     #[cfg(target_os = "linux")]
@@ -4075,29 +4052,16 @@ esac
         use bep::tpm::TpmStore;
 
         let tmp = tempfile::tempdir().unwrap();
-        let items = tmp.path().join("secret-service");
-        std::fs::create_dir(&items).unwrap();
+        let items = bep::secret_items::MemoryItems::default();
         let path = tmp.path().join("identity.json");
         let store = || {
             LinuxStore::new(
                 TpmStore::new(tmp.path().join("tpm"), "device:/nonexistent/tpm"),
-                fake_secret_tool(&items),
+                bep::secret_service::SecretService::with_items(items.clone()),
             )
         };
         let identity = path.to_str().unwrap();
-        let count_items = || {
-            std::fs::read_dir(&items)
-                .unwrap()
-                .filter(|entry| {
-                    entry
-                        .as_ref()
-                        .unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with("item.")
-                })
-                .count()
-        };
+        let count_items = || items.len();
 
         let args = Args::try_parse_from(["bep", "--identity", identity]).unwrap();
         assert_eq!(run(&store(), &args), ExitCode::SUCCESS);

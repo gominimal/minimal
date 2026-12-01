@@ -327,6 +327,9 @@ fn build_record(
         box_type: Some(box_type.to_string()),
         parent,
         attrs: config.attrs,
+        project_name: None,
+        entry: None,
+        name_origin: boxes::NameOrigin::Written,
     };
     record
         .validate_new_policy()
@@ -381,20 +384,27 @@ struct CreateBoxMsg {
     /// Where a created box's host-address fact goes: the one the create's
     /// own gate read ([`create_host_ip_fact`]), so the reply states what
     /// this create saw rather than whatever the global fact reads later.
-    fact: Option<tokio::sync::oneshot::Sender<crate::box_runtime::HostIpEnforcementFact>>,
+    fact: Option<
+        tokio::sync::oneshot::Sender<(crate::box_runtime::HostIpEnforcementFact, CreatedName)>,
+    >,
 }
 
-/// The refusal of a create whose name a running box holds (BOX-163). It
-/// names the holder, as a rename's refusal does (BOX-010), and the
-/// rename command that frees the name.
+/// The refusal of a create whose name another box has, in any state
+/// (BOX-007, BOX-163). It names the holder, as a rename's refusal does
+/// (BOX-010), and the rename command that frees the name. The reply
+/// names the holder only to a caller who may read it ([`Self::creator`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HeldNameRefusal {
     /// The name the create asked for.
     pub(crate) name: String,
-    /// The running box that holds it.
+    /// The box that has it.
     pub(crate) holder: SessionId,
     /// The holder's name, with the case it was given.
     pub(crate) holder_name: String,
+    /// The holder's state word (`running`, `stopped`, ...).
+    pub(crate) state: &'static str,
+    /// The holder's creator, as read from its record.
+    pub(crate) creator: HolderCreator,
 }
 
 impl HeldNameRefusal {
@@ -410,17 +420,54 @@ impl std::fmt::Display for HeldNameRefusal {
             name,
             holder,
             holder_name,
+            state,
+            ..
         } = self;
         write!(
             f,
-            "A running session named `{holder_name}` ({holder}) already exists, so a new \
+            "A {state} session named `{holder_name}` ({holder}) already exists, so a new \
              box cannot take the name `{name}`. Rename it with \
-             `min session rename {holder} <new-name>`, or choose another name."
+             `min box rename {holder} <new-name>`, or choose another name."
         )
     }
 }
 
 impl std::error::Error for HeldNameRefusal {}
+
+/// The name a create gave its box, for the create's reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CreatedName {
+    /// The name the box took.
+    pub(crate) name: Option<String>,
+    /// The derived name the box did not get, when it was taken.
+    pub(crate) not_taken: Option<NotTakenName>,
+}
+
+/// A derived name a create did not get (BOX-163), with the reason, and
+/// the creator of the box that has it. The reply names that box only to
+/// a caller who may read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NotTakenName {
+    /// The name the create derived first.
+    pub(crate) name: String,
+    /// Why the box did not get it.
+    pub(crate) reason: boxes::box_name::DerivedNameTaken,
+    /// The creator of the box that has the name, as read from its record.
+    pub(crate) holder_creator: HolderCreator,
+}
+
+/// The creator of the box that holds a derived name, as the create read
+/// it back. A record that was not read is kept apart from one that records
+/// no creator, so the reply never names a holder it could not check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HolderCreator {
+    /// The record was read and names this SSH user as its creator.
+    User(String),
+    /// The record was read and records no creator.
+    NoCreator,
+    /// The record is gone or could not be read, or the name has no holder.
+    Unread,
+}
 
 /// Where a new box's name came from (BOX-211), for the create's log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,35 +487,110 @@ impl NameSource {
     }
 }
 
-/// What a derived box name comes from (BOX-211): the project root, else
-/// the project path, and the stored spec, whose `entry` names the entry.
-#[derive(Debug, Clone, Copy)]
-struct DerivedName<'a> {
-    root: &'a str,
-    spec: Option<&'a serde_json_lenient::Value>,
+impl NameSource {
+    /// The origin a record keeps for a name from this source.
+    const fn origin(self) -> boxes::NameOrigin {
+        match self {
+            Self::Request => boxes::NameOrigin::Written,
+            Self::Derived => boxes::NameOrigin::Derived,
+        }
+    }
 }
 
-impl<'a> DerivedName<'a> {
-    /// The parts of a create's derived name: the project root (else the
-    /// project path) and the spec.
+/// The name fields a create stamps on its record (BOX-158, BOX-159,
+/// BOX-164): the name's origin, the project name and the entry. The
+/// daemon reads them from the request and the stored spec at creation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordNaming {
+    project_name: String,
+    entry: Option<String>,
+    origin: boxes::NameOrigin,
+}
+
+impl RecordNaming {
+    /// The fields for a create of `config` with `spec`, named from
+    /// `source`. The project name is the one a derived name uses, also
+    /// when the request wrote the name.
     fn of(
-        config: &'a minimald_rpc::BoxConfig,
-        spec: Option<&'a serde_json_lenient::Value>,
+        config: &minimald_rpc::BoxConfig,
+        spec: Option<&serde_json_lenient::Value>,
+        source: NameSource,
     ) -> Self {
-        let root = config
-            .project_root
-            .as_ref()
-            .unwrap_or(&config.project_path)
-            .as_str();
-        Self { root, spec }
+        let entry = spec
+            .and_then(|spec| spec.get("entry"))
+            .and_then(serde_json_lenient::Value::as_str)
+            .map(str::to_string);
+        Self {
+            project_name: request_project(config),
+            entry,
+            origin: source.origin(),
+        }
     }
 
-    /// The name, with the `n`th fresh instance's number when `instance` is
-    /// set. The client derives the same name through the same function.
-    fn name(&self, instance: Option<usize>) -> String {
-        boxes::box_name::create_derived_name(self.root, self.spec, instance)
+    /// Writes the fields onto `record`.
+    fn stamp(self, record: &mut boxes::Record) {
+        record.project_name = Some(self.project_name);
+        record.entry = self.entry;
+        record.name_origin = self.origin;
     }
 }
+
+/// What a derived box name comes from (BOX-211, BOX-214): the project
+/// name the request carries, else the project root directory's name, and
+/// the stored spec, whose `entry` names the entry. A sent project name is
+/// never overridden by a path, and the spec's `[box] name` is never read.
+/// The client derives the same name through the same functions.
+fn derived_name_of(
+    config: &minimald_rpc::BoxConfig,
+    spec: Option<&serde_json_lenient::Value>,
+) -> boxes::box_name::DerivedName {
+    boxes::box_name::DerivedName::new(&request_project(config), spec)
+}
+
+/// The project name a create's derived name uses: the name the request
+/// carries, else the project root directory's name, else `box`.
+fn request_project(config: &minimald_rpc::BoxConfig) -> String {
+    // A client that predates `project_root` sends none, and the record
+    // takes `project_path` as the root, so the name does too.
+    let root = config.project_root.as_ref().unwrap_or(&config.project_path);
+    boxes::box_name::request_project_name(config.project_name.as_deref(), Some(root.as_str()))
+}
+
+/// The refusal of a create whose project name is not a DNS label
+/// (BOX-216). The name is never converted. Exits 3.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectNameRefusal {
+    /// The project name the request carried, as written.
+    pub(crate) value: String,
+}
+
+impl ProjectNameRefusal {
+    /// The exit code of the refusal: 3, a configuration error.
+    pub(crate) const EXIT_CODE: i32 = 3;
+
+    /// The refusal of `config`'s project name, when it carries one that is
+    /// not a DNS label.
+    fn of(config: &minimald_rpc::BoxConfig) -> Option<Self> {
+        let value = config.project_name.as_deref()?;
+        (!boxes::box_name::is_dns_label(value)).then(|| Self {
+            value: value.to_string(),
+        })
+    }
+}
+
+impl std::fmt::Display for ProjectNameRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "[project] name = {:?} in minimal.toml is not a DNS label, so no box was \
+             created. A DNS label holds 1 to 63 ASCII letters, digits and `-`, with no \
+             `-` at either end. Change [project] name to a DNS label.",
+            self.value
+        )
+    }
+}
+
+impl std::error::Error for ProjectNameRefusal {}
 
 /// The name a create gives its box (BOX-211): the request's name exactly
 /// as written, else the name derived from the project and the entry. A
@@ -481,25 +603,10 @@ fn creation_name(
     match config.name.as_deref() {
         Some(name) => (name.to_string(), NameSource::Request),
         None => (
-            DerivedName::of(config, spec).name(None),
+            derived_name_of(config, spec).name(None),
             NameSource::Derived,
         ),
     }
-}
-
-/// The name of a fresh instance of a derived name (BOX-163, BOX-213):
-/// the derived name with the smallest positive `n` such that no name in
-/// `retained` is the same under ASCII case. The number is never cut, so
-/// the name stays one label. Answers the name and its `n`.
-fn fresh_derived_name<'a>(
-    derived: &DerivedName<'_>,
-    retained: impl IntoIterator<Item = &'a str>,
-) -> (String, usize) {
-    let used: Vec<&str> = retained.into_iter().collect();
-    (1..)
-        .map(|n| (derived.name(Some(n)), n))
-        .find(|(name, _)| !used.iter().any(|used| used.eq_ignore_ascii_case(name)))
-        .expect("a finite set leaves a name unused")
 }
 
 /// The name of a fresh instance of `base` (BOX-163): `<base>-<n>`, with
@@ -575,15 +682,22 @@ impl BoxManagerHandle {
         fresh: bool,
         username: Option<String>,
         creator: Option<std::sync::Weak<()>>,
-    ) -> Result<(SessionId, crate::box_runtime::HostIpEnforcementFact), BoxManagerError> {
+    ) -> Result<
+        (
+            SessionId,
+            crate::box_runtime::HostIpEnforcementFact,
+            CreatedName,
+        ),
+        BoxManagerError,
+    > {
         let (send, recv) = tokio::sync::oneshot::channel();
         let id = self
             .send_create_box(config, spec, fresh, username, creator, Some(send))
             .await?;
-        let fact = recv
+        let (fact, created_name) = recv
             .await
             .expect("a created box's manager sends its fact before its id");
-        Ok((id, fact))
+        Ok((id, fact, created_name))
     }
 
     async fn send_create_box(
@@ -593,7 +707,9 @@ impl BoxManagerHandle {
         fresh: bool,
         username: Option<String>,
         creator: Option<std::sync::Weak<()>>,
-        fact: Option<tokio::sync::oneshot::Sender<crate::box_runtime::HostIpEnforcementFact>>,
+        fact: Option<
+            tokio::sync::oneshot::Sender<(crate::box_runtime::HostIpEnforcementFact, CreatedName)>,
+        >,
     ) -> Result<SessionId, BoxManagerError> {
         let (send, recv) = Responder::channel();
         // Ignore send errors - the recv will also fail.
@@ -1324,6 +1440,9 @@ fn box_listing_entry(
         box_type: record.box_type.clone(),
         parent: record.parent,
         project_root: record.project_root.clone(),
+        project_name: record.project_name.clone(),
+        entry: record.entry.clone(),
+        name_origin: record.name_origin,
         state: state.to_string(),
         reason,
         exit_code,
@@ -2144,10 +2263,16 @@ fn proxy_root_certificate(certificate: Option<&str>, published: &PublishedRoot) 
 
 /// The exit code of a create that the admission check of BOX-160 refused:
 /// the error carries a [`RootConstraintRefusal`] or an
-/// [`UnknownRootRefusal`]. `None` for any other error.
+/// [`UnknownRootRefusal`]. A [`ProjectNameRefusal`] (BOX-216) and a
+/// requested name that breaks a naming rule (BOX-007) give their exit
+/// code too. `None` for any other error.
 pub(crate) fn admission_refusal(error: &std::io::Error) -> Option<u8> {
     let inner = error.get_ref()?;
     let code = if let Some(refusal) = inner.downcast_ref::<RootConstraintRefusal>() {
+        refusal.exit_code()
+    } else if inner.is::<ProjectNameRefusal>() {
+        ProjectNameRefusal::EXIT_CODE
+    } else if let Some(refusal) = inner.downcast_ref::<boxes::box_name::NameRuleRefusal>() {
         refusal.exit_code()
     } else {
         inner.downcast_ref::<UnknownRootRefusal>()?.exit_code()
@@ -4607,11 +4732,31 @@ impl BoxManager {
         fresh: bool,
         username: Option<String>,
         creator: Option<std::sync::Weak<()>>,
-    ) -> Result<(SessionId, crate::box_runtime::HostIpEnforcementFact), BoxManagerError> {
+    ) -> Result<
+        (
+            SessionId,
+            crate::box_runtime::HostIpEnforcementFact,
+            CreatedName,
+        ),
+        BoxManagerError,
+    > {
         if self.in_shutdown.is_cancelled() {
             return Err(BoxManagerError::new(
                 std::io::ErrorKind::ConnectionRefused,
                 minimald_rpc::SHUTDOWN_REFUSAL,
+            ));
+        }
+        // BOX-216: a project name that is not a DNS label is refused before
+        // any name is derived, and before anything is allocated.
+        if let Some(refusal) = ProjectNameRefusal::of(&config) {
+            tracing::info!(
+                project_name = %refusal.value,
+                exit_code = ProjectNameRefusal::EXIT_CODE,
+                "create refused: the project name is not a DNS label"
+            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                refusal,
             ));
         }
         // NET-079: a host that decides per box refuses a host-address
@@ -4667,19 +4812,44 @@ impl BoxManager {
                 .unwrap_or(crate::rpc::ANONYMOUS_SESSION),
         );
         let (base, source) = creation_name(&config, spec.as_ref());
-        // BEP-082: only a fresh instance registered under a creation key,
-        // and only a key for its own base. See `host_ip_mint_name`.
-        let fresh_base = fresh.then(|| base.clone());
+        // BOX-007: a requested name is a written name. One that breaks a
+        // naming rule refuses the create with exit 3, before any name is
+        // assigned and before any record is read. A fresh instance's name
+        // is `<base>-<n>`, which nobody wrote: `min task run` sends an
+        // interactive task's entry name this way. Only a base that is not
+        // one DNS label refuses it. A reserved or box-id-form base takes a
+        // number, as any name the form rule excludes does.
+        if source == NameSource::Request
+            && let Err(refusal) = boxes::box_name::check_written_name(&base)
+            && (!fresh || refusal.rule == boxes::box_name::NameRule::NotDnsLabel)
+        {
+            tracing::info!(
+                rule = refusal.rule.word(),
+                exit_code = refusal.exit_code(),
+                fresh,
+                "refused a create: the requested name breaks a naming rule"
+            );
+            return Err(refusal.into());
+        }
+        // The record keeps where its name came from, the project name and
+        // the entry, stamped here from the request and the spec. Nothing the
+        // box itself runs writes them.
+        let naming = RecordNaming::of(&config, spec.as_ref(), source);
+        // BEP-082: a fresh instance and a derived-name create registered
+        // under a creation key, and only a key for their own base counts.
+        // A derived name's base is its first candidate: the store can give
+        // the box `<base>-<n>` after the mint. See `host_ip_mint_name`.
+        let key_base = (fresh || source == NameSource::Derived).then(|| base.clone());
+        // A derived name goes to the store, which walks its candidates
+        // against every retained record and files the record in one step.
+        // Until then the box carries the first candidate.
+        let derived =
+            (source == NameSource::Derived).then(|| derived_name_of(&config, spec.as_ref()));
         let name = match base {
-            base if fresh => {
+            base if fresh && derived.is_none() => {
                 let retained = self.retained_names().await?;
                 let retained_names = retained.iter().map(String::as_str);
-                let (name, n) = match source {
-                    NameSource::Request => fresh_instance_name(&base, retained_names),
-                    NameSource::Derived => {
-                        fresh_derived_name(&DerivedName::of(&config, spec.as_ref()), retained_names)
-                    }
-                };
+                let (name, n) = fresh_instance_name(&base, retained_names);
                 tracing::info!(
                     base = %base,
                     name = %name,
@@ -4873,7 +5043,7 @@ impl BoxManager {
         let switch_address = config.box_addresses.as_ref().map(|a| a.switch_address);
         // BEP-082: a `host_ip` grant box has no row, and its registration
         // minted its id under the box's name. See `host_ip_mint_name`.
-        let host_ip_name = host_ip_mint_name(&config, fresh_base.as_deref());
+        let host_ip_name = host_ip_mint_name(&config, key_base.as_deref());
         let control = crate::box_actor::switch_control_of(&self.net_switch).await;
         let minted = match crate::net::listeners::mint_box_id(
             &control,
@@ -4939,7 +5109,9 @@ impl BoxManager {
             minimald_rpc::CreatingVerb::Session => boxes::SESSION_BOX_TYPE,
             minimald_rpc::CreatingVerb::Task => boxes::TASK_BOX_TYPE,
         };
-        let record = build_record(config, username, boxes::BoxState::Pending, box_type, parent)?;
+        let mut record =
+            build_record(config, username, boxes::BoxState::Pending, box_type, parent)?;
+        naming.stamp(&mut record);
         tracing::Span::current().record("box_type", box_type);
         let project_root = record.project_root.clone();
         let name = record.name.clone();
@@ -4954,43 +5126,67 @@ impl BoxManager {
                 }
             }
         };
-        let handle = match create(record).await {
-            Ok(handle) => handle,
-            // The name may be held by a session whose destroy is still
-            // running (its record outlives its actor by the length of the
-            // teardown task, a stalled clone's connect timeout at worst):
-            // say so, rather than report a plain collision the user cannot
-            // see in `min ls`, where that session is no longer listed.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // The teardown runs beside this mainloop, so it can end
-                // between the collision and the re-read: a record gone by
-                // then was a session destroyed meanwhile, and the name is
-                // free now, so take it. Once: a second collision is a
-                // session created meanwhile, which is a plain collision.
-                let Some(name) = name else { return Err(e) };
-                match self.name_is_being_destroyed(&name).await {
-                    Some(true) => {
-                        return Err(BoxManagerError::new(
-                            std::io::ErrorKind::AlreadyExists,
-                            format!(
-                                "a session named `{name}` is still being destroyed; run \
-                                 `min session activate --name {name}` again once it is gone"
-                            ),
-                        ));
-                    }
-                    None => match create(retry).await {
-                        Ok(handle) => handle,
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                            return Err(self.held_name_refusal(&name, e).await);
-                        }
-                        Err(e) => return Err(e),
-                    },
-                    // BOX-163: a running box holds the name, so the create
-                    // is refused, naming the holder, and files nothing.
-                    Some(false) => return Err(self.held_name_refusal(&name, e).await),
-                }
+        let (handle, created_name) = if let Some(derived) = derived {
+            // BOX-163, BOX-211: a derived name is never refused. A taken
+            // one gives the smallest free `<name>-<n>`.
+            let (handle, assigned) = store.create_derived(record, minted, derived, fresh).await?;
+            tracing::Span::current().record("name", assigned.name.as_str());
+            if fresh && let Some(n) = assigned.instance {
+                tracing::info!(
+                    base = ?key_base,
+                    name = %assigned.name,
+                    suffix = n,
+                    "named a fresh box with the smallest suffix no retained record uses"
+                );
             }
-            Err(e) => return Err(e),
+            let created_name = self.created_name(assigned).await;
+            (handle, created_name)
+        } else {
+            let handle = match create(record).await {
+                Ok(handle) => handle,
+                // The name may be held by a session whose destroy is still
+                // running (its record outlives its actor by the length of the
+                // teardown task, a stalled clone's connect timeout at worst):
+                // say so, rather than report a plain collision the user cannot
+                // see in `min ls`, where that session is no longer listed.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // The teardown runs beside this mainloop, so it can end
+                    // between the collision and the re-read: a record gone by
+                    // then was a session destroyed meanwhile, and the name is
+                    // free now, so take it. Once: a second collision is a
+                    // session created meanwhile, which is a plain collision.
+                    let Some(name) = name.clone() else {
+                        return Err(e);
+                    };
+                    match self.name_is_being_destroyed(&name).await {
+                        Some(true) => {
+                            return Err(BoxManagerError::new(
+                                std::io::ErrorKind::AlreadyExists,
+                                format!(
+                                    "a session named `{name}` is still being destroyed; run \
+                                 `min session activate --name {name}` again once it is gone"
+                                ),
+                            ));
+                        }
+                        None => match create(retry).await {
+                            Ok(handle) => handle,
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                                return Err(self.held_name_refusal(&name, e).await);
+                            }
+                            Err(e) => return Err(e),
+                        },
+                        // BOX-163: a running box holds the name, so the create
+                        // is refused, naming the holder, and files nothing.
+                        Some(false) => return Err(self.held_name_refusal(&name, e).await),
+                    }
+                }
+                Err(e) => return Err(e),
+            };
+            let created_name = CreatedName {
+                name,
+                not_taken: None,
+            };
+            (handle, created_name)
         };
         let session_id = *handle.id();
         let box_id = session_id;
@@ -5080,7 +5276,7 @@ impl BoxManager {
         match BoxActor::run(seed).await {
             Ok(session) => {
                 self.running.insert(session_id, session);
-                Ok((session_id, host_ip_fact))
+                Ok((session_id, host_ip_fact, created_name))
             }
             // The actor never started, so no one else will delete the
             // record. Best-effort: the spawn error is what the client needs
@@ -5099,6 +5295,42 @@ impl BoxManager {
                 }
                 Err(e)
             }
+        }
+    }
+
+    /// What a create's reply says about the name the store assigned: the
+    /// name, and the name not taken with its holder's creator, read back
+    /// from the holder's record. A holder gone since, or a record that
+    /// cannot be read, is `Unread`, and the reply then hides the holder.
+    async fn created_name(&self, assigned: boxes::box_name::DerivedAssignment) -> CreatedName {
+        let not_taken = match assigned.not_taken {
+            None => None,
+            Some((name, reason)) => {
+                let holder_creator = match &reason {
+                    boxes::box_name::DerivedNameTaken::Held(holder) => {
+                        match self.store.find(RecordPredicate::Id(holder.id)).await {
+                            Ok(Some(handle)) => match handle.record().await {
+                                Ok(record) => match record.username {
+                                    Some(user) => HolderCreator::User(user),
+                                    None => HolderCreator::NoCreator,
+                                },
+                                Err(_) => HolderCreator::Unread,
+                            },
+                            _ => HolderCreator::Unread,
+                        }
+                    }
+                    _ => HolderCreator::Unread,
+                };
+                Some(NotTakenName {
+                    name,
+                    reason,
+                    holder_creator,
+                })
+            }
+        };
+        CreatedName {
+            name: Some(assigned.name),
+            not_taken,
         }
     }
 
@@ -5125,49 +5357,53 @@ impl BoxManager {
         Ok(names)
     }
 
-    /// The refusal of a create whose name `name` a running box holds
-    /// (BOX-163), naming the holder, with exit code 2 in the log. `store`
-    /// is the store's own refusal, answered as it is when the holder is
-    /// gone by the time this reads the records.
+    /// The refusal of a create whose name `name` another box has, in any
+    /// state (BOX-007, BOX-163): the running box of the name, else the
+    /// latest, with its state and its creator. `store` is the store's own
+    /// refusal, answered as it is when the holder is gone by the time this
+    /// reads the records.
     async fn held_name_refusal(&self, name: &str, store: std::io::Error) -> BoxManagerError {
-        let holder = match self.store.handles().await {
-            Ok(handles) => {
-                let mut found = None;
-                for handle in handles {
-                    let Ok(record) = handle.record().await else {
-                        continue;
+        let mut named = Vec::new();
+        let mut creators = std::collections::BTreeMap::new();
+        if let Ok(handles) = self.store.handles().await {
+            for handle in handles {
+                let Ok(record) = handle.record().await else {
+                    continue;
+                };
+                if let Some(found) = boxes::box_name::NamedBox::from_record(&record)
+                    && found.name.eq_ignore_ascii_case(name)
+                {
+                    let creator = match record.username {
+                        Some(user) => HolderCreator::User(user),
+                        None => HolderCreator::NoCreator,
                     };
-                    if boxes::box_name::holds_name(record.status)
-                        && let Some(held) = record.name
-                        && held.eq_ignore_ascii_case(name)
-                    {
-                        found = Some((*handle.id(), held));
-                        break;
-                    }
+                    creators.insert(found.id, creator);
+                    named.push(found);
                 }
-                found
             }
-            Err(_) => None,
-        };
-        let Some((holder, holder_name)) = holder else {
+        }
+        let Some(holder) = boxes::box_name::name_holder(&named, name, None) else {
             tracing::info!(
                 name,
                 error = %store,
-                "refused a create whose name a running box holds; the holder is gone since"
+                "refused a create whose name another box has; the holder is gone since"
             );
             return store;
         };
         let refusal = HeldNameRefusal {
             name: name.to_string(),
-            holder,
-            holder_name,
+            holder: holder.id,
+            holder_name: holder.name.clone(),
+            state: holder.state_word(),
+            creator: creators.remove(&holder.id).unwrap_or(HolderCreator::Unread),
         };
         tracing::info!(
             name,
             holder = %refusal.holder,
             holder_name = %refusal.holder_name,
+            holder_state = refusal.state,
             exit_code = refusal.exit_code(),
-            "refused a create: a running box holds its name"
+            "refused a create: another box has its name"
         );
         std::io::Error::new(std::io::ErrorKind::AlreadyExists, refusal)
     }
@@ -5439,7 +5675,7 @@ impl BoxManager {
                 let created = self
                     .create_session(config, None, false, username, creator)
                     .await
-                    .map(|(id, _)| id);
+                    .map(|(id, _, _)| id);
                 responder.handle(async move { created }).await;
             }
             ManagerMessage::CreateBox(msg) => {
@@ -5458,9 +5694,9 @@ impl BoxManager {
                 let created = self
                     .create_session(config, spec, fresh, username, creator)
                     .await
-                    .map(|(id, host_ip_fact)| {
+                    .map(|(id, host_ip_fact, created_name)| {
                         if let Some(fact) = fact {
-                            let _ = fact.send(host_ip_fact);
+                            let _ = fact.send((host_ip_fact, created_name));
                         }
                         id
                     });
@@ -6937,15 +7173,16 @@ impl Drop for TearingDown {
 /// Only a `host_ip` box with no box addresses and a declared credentialed
 /// upstream registered, so only that box sends a name. It sends the name
 /// it registered under: the config's `host_ip_registration`, else the
-/// box's name. A fresh instance registered under a creation key, because
-/// this daemon names it `<base>-<n>` only after the registration.
-/// `fresh_base` is that base, and `None` when the create is not a fresh
-/// instance. The key counts only as `<fresh_base>~<hex>`. Any other value
+/// box's name. A fresh instance and a derived-name create registered
+/// under a creation key, because this daemon names them `<base>` or
+/// `<base>-<n>` only after the registration. `key_base` is that base: the
+/// first derived candidate for a derived name. It is `None` for a create
+/// with a written name. The key counts only as `<key_base>~<hex>`. Any other value
 /// is ignored, so a client cannot name another box's registration and
 /// take its id. A `host_ip` box with no grant registered nothing. If it
 /// sent its name, it could take the id of another live box that
 /// registered the same name.
-fn host_ip_mint_name(config: &minimald_rpc::BoxConfig, fresh_base: Option<&str>) -> Option<String> {
+fn host_ip_mint_name(config: &minimald_rpc::BoxConfig, key_base: Option<&str>) -> Option<String> {
     let grant_box = matches!(config.network, boxes::NetworkMode::HostNet)
         && config.box_addresses.is_none()
         && config.policy.credentialed_upstream.is_some();
@@ -6953,15 +7190,15 @@ fn host_ip_mint_name(config: &minimald_rpc::BoxConfig, fresh_base: Option<&str>)
         return None;
     }
     if let Some(key) = config.host_ip_registration.as_deref() {
-        if fresh_base.is_some_and(|base| is_creation_key_of(key, base)) {
+        if key_base.is_some_and(|base| is_creation_key_of(key, base)) {
             return Some(key.to_string());
         }
         tracing::warn!(
             host_ip_registration = %key,
-            fresh_base = ?fresh_base,
+            key_base = ?key_base,
             box_name = ?config.name,
             "ignored a host_ip registration key that is not a creation key \
-             for this fresh box's base; the mint asks by the box's name"
+             for this box's base; the mint asks by the box's name"
         );
     }
     config.name.clone()
@@ -7005,6 +7242,7 @@ mod host_ip_mint_name_tests {
             creating_verb: minimald_rpc::CreatingVerb::Session,
             project_root: None,
             host_ip_registration: None,
+            project_name: None,
         }
     }
 
@@ -7041,8 +7279,8 @@ mod host_ip_mint_name_tests {
         assert_eq!(host_ip_mint_name(&config, None), None);
     }
 
-    // BEP-082: the mint asks by a creation key only on a fresh instance,
-    // and only by a key for the box's own base.
+    // BEP-082: the mint asks by a creation key only on a fresh instance or
+    // a derived-name create, and only by a key for the box's own base.
     #[test]
     fn host_ip_box_record_takes_the_registration_key_only_for_its_own_fresh_base() {
         let key = "agent~00112233445566778899aabbccddeeff";
@@ -7055,7 +7293,7 @@ mod host_ip_mint_name_tests {
         assert_eq!(
             host_ip_mint_name(&config, None),
             Some("agent".to_string()),
-            "a create that is not a fresh instance asks by its name"
+            "a create with a written name asks by its name"
         );
         assert_eq!(
             host_ip_mint_name(&config, Some("other")),
@@ -7141,6 +7379,7 @@ mod create_stamp_tests {
             creating_verb: minimald_rpc::CreatingVerb::Session,
             project_root: None,
             host_ip_registration: None,
+            project_name: None,
         }
     }
 
@@ -7386,6 +7625,7 @@ mod ended_box_tests {
             creating_verb: minimald_rpc::CreatingVerb::Session,
             project_root: None,
             host_ip_registration: None,
+            project_name: None,
         }
     }
 
