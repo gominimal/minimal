@@ -20004,8 +20004,9 @@ main()
 GOA_PROBE_EOF
   # The in-box TCP DNS probe (NET-141's TCP leg): one query, framed as DNS
   # over TCP carries it, to the box's own resolver's port 53. It prints
-  # ANSWERED when any reply byte comes back, or NOANSWER and the exception's
-  # kind, and the elapsed milliseconds. stdlib only, at column zero for the
+  # NOANSWER and the exception's kind when the connect fails, or CONNECTED
+  # and what followed when the connect succeeds, and the elapsed
+  # milliseconds. Only a connect that times out shows the SYN was dropped. stdlib only, at column zero for the
   # reason the UDP probe's heredoc gives.
   cat > "$GOA_T_SEED_DIR/e2e-dns-tcp-probe.py" <<'GOA_TCP_PROBE_EOF'
 """One DNS question over TCP to the box's own resolver, port 53."""
@@ -20034,15 +20035,19 @@ def main():
     query += struct.pack("!HH", 1, 1)
     start = time.monotonic()
     try:
-        with socket.create_connection((resolver(), 53), timeout=8) as sock:
-            sock.settimeout(8)
-            sock.sendall(struct.pack("!H", len(query)) + query)
-            reply = sock.recv(2)
-        outcome = f"ANSWERED bytes={len(reply)}"
+        sock = socket.create_connection((resolver(), 53), timeout=8)
     except socket.timeout:
         outcome = "NOANSWER timeout"
     except OSError as error:
         outcome = f"NOANSWER {type(error).__name__}"
+    else:
+        with sock:
+            sock.settimeout(8)
+            try:
+                sock.sendall(struct.pack("!H", len(query)) + query)
+                outcome = f"CONNECTED answered bytes={len(sock.recv(2))}"
+            except OSError as error:
+                outcome = f"CONNECTED {type(error).__name__}"
     print(f"{outcome} ms={int((time.monotonic() - start) * 1000)}")
 
 
@@ -20288,7 +20293,7 @@ $(cat "$WORK/goa-$label-1.err" "$WORK/goa-$label-2.err" 2>/dev/null || true)"
     case "$goa_tcp_out" in
       NOANSWER\ timeout\ *) ;;
       *)
-        echo "::error::NET-141: the resolver-reach box's TCP query to its resolver's port 53 was answered, rejected or reset, not silently dropped (got '${goa_tcp_out:-none}')"
+        echo "::error::NET-141: the resolver-reach box's TCP query to its resolver's port 53 connected, or was rejected or reset: the connect did not time out, so the SYN was not silently dropped (got '${goa_tcp_out:-none}')"
         cat "$WORK/goa-tcp53.err" 2>/dev/null || true
         fail
         ;;
