@@ -131,29 +131,28 @@ fn command_path(args: &[String]) -> (Vec<String>, Option<String>) {
         if word == "--" {
             break;
         }
-        let takes_value =
-            |arg: Option<&clap::Arg>| arg.is_some_and(|arg| arg.get_action().takes_values());
-        if let Some(long) = word.strip_prefix("--") {
-            if !long.contains('=')
-                && takes_value(
-                    command
-                        .get_arguments()
-                        .find(|arg| arg.get_long() == Some(long)),
-                )
-            {
-                words.next();
-            }
-            continue;
-        }
-        if let Some(short) = word.strip_prefix('-') {
-            let mut chars = short.chars();
-            if let (Some(flag), None) = (chars.next(), chars.next())
-                && takes_value(
-                    command
-                        .get_arguments()
-                        .find(|arg| arg.get_short() == Some(flag)),
-                )
-            {
+        // An option the command has: skip it, and its value when it takes
+        // one as the next word. An option it does not have is where the
+        // parser stops, so the path ends there.
+        if word.len() > 1 && word.starts_with('-') {
+            let found = if let Some(long) = word.strip_prefix("--") {
+                let name = long.split('=').next().unwrap_or(long);
+                command
+                    .get_arguments()
+                    .find(|arg| arg.get_long() == Some(name))
+                    .map(|arg| (arg.get_action().takes_values(), !long.contains('=')))
+            } else {
+                let mut chars = word[1..].chars();
+                let flag = chars.next();
+                command
+                    .get_arguments()
+                    .find(|arg| arg.get_short() == flag)
+                    .map(|arg| (arg.get_action().takes_values(), chars.next().is_none()))
+            };
+            let Some((takes_value, value_is_next)) = found else {
+                return (path, None);
+            };
+            if takes_value && value_is_next {
                 words.next();
             }
             continue;

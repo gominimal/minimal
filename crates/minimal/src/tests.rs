@@ -915,6 +915,10 @@ fn removed_spellings_name_their_replacement() {
             &["session", "start", "--new"],
             "run `min session start <ENTRY>`",
         ),
+        (
+            &["box", "start", "--detach", "--new"],
+            "run `min box start <ENTRY>`",
+        ),
         // A global option and its value, before or after the noun, are
         // never read as the command.
         (
@@ -955,6 +959,9 @@ fn removed_spellings_name_their_replacement() {
         &["min", "-C", "session", "activate"],
         // Words that are a positional value are not the command.
         &["min", "box", "rename", "task", "run", "--path", "x"],
+        // A flag refused before the command it was retired from.
+        &["min", "--new", "box", "start", "web"],
+        &["min", "box", "--new", "start", "web"],
     ] {
         let rendered = hint(argv);
         assert!(!rendered.contains("was removed"), "{argv:?}: {rendered}");
