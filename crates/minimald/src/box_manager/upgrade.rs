@@ -13,8 +13,7 @@
 //! The store's own start-up migration has already given such a record the
 //! Box Type `session`, whatever created it (BOX-003), so the type does not
 //! tell a 0.7 task box apart. Its name does: 0.7 named every box
-//! `min task run` created `task-<stem>-<hex>`, and the pass types such a
-//! box `task`.
+//! `min task run` created `task-<stem>-<hex>`.
 
 use boxes::Record;
 
@@ -52,18 +51,6 @@ pub(crate) fn complete_upgraded_record(record: &mut Record) -> bool {
         record.entry = upgraded_entry(record, || {
             read_project_file(root.as_utf8_path().as_std_path())
         });
-    }
-    // The store's migration typed every 0.7 record `session`. A box named
-    // `task-<stem>-<hex>` is a task box 0.7 kept: it is typed `task`, so
-    // `min task list` and `min task rm` find it. It keeps its terminal, as
-    // `--keep` kept it attachable ([`super::record_has_pty`]).
-    if record
-        .name
-        .as_deref()
-        .and_then(task_box_name_stem)
-        .is_some()
-    {
-        record.box_type = Some(boxes::TASK_BOX_TYPE.to_string());
     }
     record.project_root = Some(root);
     record.created_before_0_8 = true;
@@ -302,14 +289,6 @@ mod tests {
         assert_eq!(record.project_name.as_deref(), Some("webapp"));
         assert_eq!(record.entry.as_deref(), Some("default"));
         assert!(record.created_before_0_8);
-        assert_eq!(record.box_type, None, "a session keeps the type it has");
-
-        // A box named as 0.7 named a kept task box is typed `task`, over
-        // the `session` the store's migration gave it.
-        let mut task = v07_record("task-check-all-9c1e", "/home/dev/webapp");
-        task.box_type = Some(boxes::SESSION_BOX_TYPE.to_string());
-        assert!(complete_upgraded_record(&mut task));
-        assert_eq!(task.box_type.as_deref(), Some(boxes::TASK_BOX_TYPE));
 
         // A second pass changes nothing.
         let before = record.clone();
