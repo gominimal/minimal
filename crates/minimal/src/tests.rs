@@ -25841,27 +25841,42 @@ async fn git_dir_named_by_a_link_or_a_spaced_path_is_covered() {
         "Export shared-git/config was not copied: it leads into a git folder.\n"
     );
 
-    // A common folder that does not exist yet is covered too.
-    let missing = tempfile::tempdir().expect("a temp project dir");
-    let root = missing.path();
-    std::fs::create_dir_all(root.join(".git")).unwrap();
-    std::fs::write(root.join(".git/commondir"), b"../not-yet\n").unwrap();
-    let mut source = ExportBox::default().file("/workbench/not-yet/config", b"config");
-    let mut err = Vec::new();
-    let outcomes = cmd::copy_exports(
-        &mut source,
-        &["not-yet/config".to_owned()],
-        root,
-        "web",
-        &mut err,
-    )
-    .await;
-    assert!(!outcomes[0].copied);
-    assert!(!root.join("not-yet").exists());
-    assert_eq!(
-        String::from_utf8(err).unwrap(),
-        "Export not-yet/config was not copied: it leads into a git folder.\n"
-    );
+    // A common folder that git cannot reach yet, because a part of its path
+    // is missing, refuses the export rather than guess where it lands
+    // (BOX-237): here `not-yet` and a link through it to `metadata`.
+    for commondir in ["../not-yet", "../not-yet/../alias"] {
+        let missing = tempfile::tempdir().expect("a temp project dir");
+        let root = missing.path();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("metadata")).unwrap();
+        std::os::unix::fs::symlink("metadata", root.join("alias")).unwrap();
+        std::fs::write(root.join(".git/commondir"), format!("{commondir}\n")).unwrap();
+        let mut source = ExportBox::default()
+            .file("/workbench/not-yet/config", b"config")
+            .file("/workbench/metadata/config", b"config");
+        let mut err = Vec::new();
+        let outcomes = cmd::copy_exports(
+            &mut source,
+            &["not-yet/config".to_owned(), "metadata/config".to_owned()],
+            root,
+            "web",
+            &mut err,
+        )
+        .await;
+        let copied: Vec<_> = outcomes.iter().map(|o| o.copied).collect();
+        assert_eq!(copied, [false, false], "{commondir}");
+        assert!(!root.join("not-yet").exists(), "{commondir}");
+        assert!(!root.join("metadata/config").exists(), "{commondir}");
+        let err = String::from_utf8(err).unwrap();
+        for (line, path) in err.lines().zip(["not-yet/config", "metadata/config"]) {
+            assert!(
+                line.starts_with(&format!(
+                    "Export {path} was not copied: the git folder that "
+                )) && line.ends_with("/.git/commondir names is not in the project yet."),
+                "{commondir}: {err}"
+            );
+        }
+    }
 
     let unreadable = tempfile::tempdir().expect("a temp project dir");
     let root = unreadable.path();

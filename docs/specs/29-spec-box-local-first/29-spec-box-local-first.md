@@ -770,7 +770,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   tier:     T0
   verify:   cargo nextest run -p minimal export_through_symlink_into_git_dir_writes_nothing
 
-- **BOX-237** IF the copy of an export cannot read the project's `.git` file or the `commondir` file of its git directory, or finds no path in it, THEN THE SYSTEM SHALL write nothing for that export, print on stderr one line that names the export's path and the file it could not read, and still copy the other exports.
+- **BOX-237** IF the copy of an export cannot read the project's `.git` file or the `commondir` file of its git directory, finds no path in it, or cannot resolve the directory that the path names because a part of it is missing, where that path would land inside the project root, THEN THE SYSTEM SHALL write nothing for that export, print on stderr one line that names the export's path and the file whose path it could not read or resolve, and still copy the other exports.
   <!-- unwanted; review of gominimal/minimal#3924: a pointer the copy cannot read would leave its git directory unprotected, so the copy refuses rather than guess; it counts as skipped, so BOX-193 and BOX-194 apply -->
   tier:     T0
   verify:   cargo nextest run -p minimal git_dir_named_by_a_link_or_a_spaced_path_is_covered

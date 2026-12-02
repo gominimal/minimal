@@ -185,20 +185,39 @@ fn named_git_dirs(root: &std::path::Path) -> Result<Vec<std::path::PathBuf>, Str
                     commondir.display()
                 )
             })?;
-            // A folder that does not exist yet stays covered: git would
-            // read it once something made it.
-            if let Some(common) = resolve_dest(&gitdir.join(path), 40) {
-                dirs.push(common);
-            }
+            push_git_dir(&mut dirs, root, &gitdir.join(path), &commondir)?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("could not read {}: {e}", commondir.display())),
     }
-    if let Some(gitdir) = resolve_dest(&gitdir, 40) {
-        dirs.push(gitdir);
-    }
+    push_git_dir(&mut dirs, root, &gitdir, &entry)?;
     dirs.retain(|dir| dir.starts_with(root));
     Ok(dirs)
+}
+
+/// Adds the git folder at `path`, which the file `named_by` names, to
+/// `dirs`. A folder that cannot be resolved, because a part of its path is
+/// missing, is one that the copy cannot place for sure: where its path
+/// would land inside `root` the copy refuses with `Err` rather than guess
+/// at a folder that git would read once the missing part exists
+/// (BOX-237). One that lands outside `root` concerns no export.
+fn push_git_dir(
+    dirs: &mut Vec<std::path::PathBuf>,
+    root: &std::path::Path,
+    path: &std::path::Path,
+    named_by: &std::path::Path,
+) -> Result<(), String> {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        dirs.push(real);
+        return Ok(());
+    }
+    match resolve_dest(path, 40) {
+        Some(guess) if !guess.starts_with(root) => Ok(()),
+        _ => Err(format!(
+            "the git folder that {} names is not in the project yet",
+            named_by.display()
+        )),
+    }
 }
 
 /// The path in a `.git` file or a `commondir` file: the bytes after
@@ -242,10 +261,20 @@ fn check_dests(project_root: &std::path::Path, dests: &[std::path::PathBuf]) -> 
         Ok(named) => named,
         Err(reason) => return Some(NotCopied::Failed(reason)),
     };
+    check_dests_against(&root, &named, dests)
+}
+
+/// [`check_dests`], against `root`, the resolved project root, and
+/// `named`, its git folders under other names, read once for an export.
+fn check_dests_against(
+    root: &std::path::Path,
+    named: &[std::path::PathBuf],
+    dests: &[std::path::PathBuf],
+) -> Option<NotCopied> {
     for dest in dests {
         match resolve_dest(dest, 40) {
-            Some(real) if real.starts_with(&root) && real != root => {
-                if leads_into_git_dir(&root, &real, &named) {
+            Some(real) if real.starts_with(root) && real != root => {
+                if leads_into_git_dir(root, &real, named) {
                     tracing::info!(
                         dest = %dest.display(),
                         resolved = %real.display(),
@@ -874,10 +903,14 @@ async fn copy_one<S: ExportSource>(
                 )));
             }
             // Each write checks its destination again, on the project as it
-            // is then (BOX-236).
+            // is then (BOX-236). The git folders were read once, above.
+            let recheck = |target: &std::path::PathBuf| match &real_root {
+                Some(root) => check_dests_against(root, &named, std::slice::from_ref(target)),
+                None => check_dests(project_root, std::slice::from_ref(target)),
+            };
             for dir in &tree.dirs {
                 let target = dest.join(dir);
-                if let Some(refused) = check_dests(project_root, std::slice::from_ref(&target)) {
+                if let Some(refused) = recheck(&target) {
                     failed.get_or_insert_with(|| refused.why());
                     continue;
                 }
@@ -889,7 +922,7 @@ async fn copy_one<S: ExportSource>(
             }
             for file in &tree.files {
                 let target = dest.join(file);
-                if let Some(refused) = check_dests(project_root, std::slice::from_ref(&target)) {
+                if let Some(refused) = recheck(&target) {
                     failed.get_or_insert_with(|| refused.why());
                     continue;
                 }
