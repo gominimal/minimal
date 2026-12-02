@@ -5,7 +5,7 @@ owner: mitodrummer
 epic: gominimal/inbox#731
 arch: https://github.com/gominimal/arch/blob/4f2eb87d5d12485906e73e2dcaeeae1c56e76d66/architecture.md
 arch_sha: "4f2eb87d5d12485906e73e2dcaeeae1c56e76d66"
-updated: 2026-11-23
+updated: 2026-12-01
 ---
 
 # BCLI — The box grammar (`min box`, the type nouns, and the migration from the session verbs)
@@ -238,6 +238,11 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     <!-- ubiquitous; the AGENTS.md rule for the box shell: the shell's first paint replaces anything printed before it, so an advisory goes to a surface that stays. `min box spec` is that surface -->
     tier:   T0
     verify: cargo nextest run -p minimal secret_name_warnings_print_only_from_box_spec
+
+- **BCLI-085** WHEN `min box spec <entry> -o json` runs THE SYSTEM SHALL name beside each value the principal that BOX-233 reports for it.
+  <!-- event-driven; decided 2026-12-01. BCLI-021 already names the layer and type beside each value. The principal says which project or loadout set it, and a value from `[upstream]` or a built-in Box Type's defaults has none -->
+  tier:     T0
+  verify:   cargo nextest run -p minimal box_spec_json_names_principal_per_value
 
 - **BCLI-078** IF expanding an entry fails under BOX-172, BOX-174, BOX-181, BOX-182, BOX-183, BOX-206 or BOX-207 THEN THE SYSTEM SHALL fail `min box spec <entry>`, `min box start`, `min box run`, `min session start` and `min task run` with exit 3, and print the error that requirement states. It SHALL create nothing and render nothing.
   <!-- unwanted; spec 29 states each refusal's content, and this requirement binds the commands that print it. What each error tells the person:
