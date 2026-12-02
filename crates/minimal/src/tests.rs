@@ -25609,6 +25609,364 @@ async fn export_through_escaping_symlink_writes_nothing() {
     );
 }
 
+// BOX-235: a folder export leaves out every entry named `.git`, in any
+// letter case, with all below it, says so on stderr for each, and copies
+// the rest. The export still counts as copied.
+#[tokio::test]
+async fn directory_export_leaves_out_git_dirs() {
+    let project = tempfile::tempdir().expect("a temp project dir");
+    let root = project.path();
+
+    let mut source = ExportBox::default()
+        .dir("/workbench/site")
+        .dir("/workbench/site/.git")
+        .dir("/workbench/site/.git/hooks")
+        .file("/workbench/site/.git/hooks/pre-commit", b"hook")
+        .file("/workbench/site/.git/config", b"config")
+        .dir("/workbench/site/sub")
+        .dir("/workbench/site/sub/.GIT")
+        .file("/workbench/site/sub/.GIT/config", b"config")
+        .file("/workbench/site/sub/.Git", b"a file of that name")
+        .file("/workbench/site/sub/.gitignore", b"kept")
+        .file("/workbench/site/index.html", b"page");
+    let mut err = Vec::new();
+    let outcomes =
+        cmd::copy_exports(&mut source, &["site".to_owned()], root, "web", &mut err).await;
+
+    assert_eq!(
+        std::fs::read(root.join("site/index.html")).unwrap(),
+        b"page"
+    );
+    assert_eq!(
+        std::fs::read(root.join("site/sub/.gitignore")).unwrap(),
+        b"kept"
+    );
+    assert!(
+        !root.join("site/.git").exists(),
+        "no .git folder is written"
+    );
+    assert!(
+        !root.join("site/sub/.GIT").exists(),
+        "no .GIT folder is written"
+    );
+    assert!(
+        !root.join("site/sub/.Git").exists(),
+        "no .Git file is written"
+    );
+    assert!(
+        source.reads.iter().all(|read| read
+            .split('/')
+            .all(|part| !part.eq_ignore_ascii_case(".git"))),
+        "nothing below a .git entry is read: {:?}",
+        source.reads
+    );
+    assert_eq!(outcomes.len(), 1);
+    assert!(outcomes[0].copied);
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Export site left out site/.git: an export never writes into a git folder.\n\
+         Export site left out site/sub/.GIT: an export never writes into a git folder.\n\
+         Export site left out site/sub/.Git: an export never writes into a git folder.\n"
+    );
+}
+
+// BOX-235: a folder export that fails part way through its copy still
+// names each `.git` entry it left out, since it wrote some of its tree.
+#[tokio::test]
+async fn partly_copied_directory_export_names_left_out_git_dirs() {
+    let project = tempfile::tempdir().expect("a temp project dir");
+    let root = project.path();
+
+    let mut source = ExportBox::default()
+        .dir("/workbench/site")
+        .dir("/workbench/site/.git")
+        .file("/workbench/site/.git/config", b"config")
+        .file("/workbench/site/a.txt", b"written")
+        .file("/workbench/site/b.txt", b"fails part way");
+    source.fails = Some("/workbench/site/b.txt".to_owned());
+    let mut err = Vec::new();
+    let outcomes =
+        cmd::copy_exports(&mut source, &["site".to_owned()], root, "web", &mut err).await;
+
+    assert_eq!(std::fs::read(root.join("site/a.txt")).unwrap(), b"written");
+    assert!(!root.join("site/.git").exists());
+    assert!(!outcomes[0].copied);
+    let err = String::from_utf8(err).unwrap();
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 2, "{err}");
+    assert_eq!(
+        lines[0],
+        "Export site left out site/.git: an export never writes into a git folder."
+    );
+    assert!(
+        lines[1].starts_with("Export site was not copied: "),
+        "{err}"
+    );
+}
+
+// BOX-236: where the project's `.git` is a file that places the git
+// folder, and through its `commondir` the common folder, inside the project
+// under other names, those folders are covered as a `.git` folder is: an
+// export into one is refused, a folder export leaves one out and copies the
+// rest, and a link into one is refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn export_into_git_dir_under_another_name_is_refused_or_left_out() {
+    let project = tempfile::tempdir().expect("a temp project dir");
+    let root = project.path();
+    std::fs::create_dir_all(root.join("meta/store/hooks")).unwrap();
+    std::fs::create_dir_all(root.join("common")).unwrap();
+    std::fs::write(root.join(".git"), b"gitdir: meta/store\n").unwrap();
+    std::fs::write(root.join("meta/store/commondir"), b"../../common\n").unwrap();
+    std::os::unix::fs::symlink(root.join("common"), root.join("shared")).unwrap();
+
+    let mut source = ExportBox::default()
+        .file("/workbench/meta/store/hooks/pre-commit", b"hook")
+        .file("/workbench/common/config", b"config")
+        .file("/workbench/shared/config", b"through a link")
+        .dir("/workbench/meta")
+        .dir("/workbench/meta/store")
+        .file("/workbench/meta/store/config", b"config")
+        .file("/workbench/meta/readme.txt", b"copied");
+    let mut err = Vec::new();
+    let outcomes = cmd::copy_exports(
+        &mut source,
+        &[
+            "meta/store/hooks/pre-commit".to_owned(),
+            "common/config".to_owned(),
+            "shared/config".to_owned(),
+            "meta".to_owned(),
+        ],
+        root,
+        "web",
+        &mut err,
+    )
+    .await;
+
+    assert_eq!(
+        std::fs::read_dir(root.join("meta/store/hooks"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(!root.join("meta/store/config").exists());
+    assert_eq!(std::fs::read_dir(root.join("common")).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read(root.join("meta/readme.txt")).unwrap(),
+        b"copied"
+    );
+    let copied: Vec<_> = outcomes.iter().map(|o| o.copied).collect();
+    assert_eq!(copied, [false, false, false, true]);
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Export meta/store/hooks/pre-commit was not copied: it leads into a git folder.\n\
+         Export common/config was not copied: it leads into a git folder.\n\
+         Export shared/config was not copied: it leads into a git folder.\n\
+         Export meta left out meta/store: an export never writes into a git folder.\n"
+    );
+}
+
+// BOX-236: a `.git` link's target folder in the project is a git folder
+// under another name, as is the common folder that a plain `.git` folder's
+// `commondir` names, a `gitdir: ` path keeps its spaces as git reads it,
+// and a `.git` file that names no folder refuses the copy rather than
+// leave the git folder unprotected.
+#[cfg(unix)]
+#[tokio::test]
+async fn git_dir_named_by_a_link_or_a_spaced_path_is_covered() {
+    let linked = tempfile::tempdir().expect("a temp project dir");
+    let root = linked.path();
+    std::fs::create_dir_all(root.join("metadata")).unwrap();
+    std::os::unix::fs::symlink("metadata", root.join(".git")).unwrap();
+    let mut source = ExportBox::default().file("/workbench/metadata/config", b"config");
+    let mut err = Vec::new();
+    let outcomes = cmd::copy_exports(
+        &mut source,
+        &["metadata/config".to_owned()],
+        root,
+        "web",
+        &mut err,
+    )
+    .await;
+    assert!(!outcomes[0].copied);
+    assert!(!root.join("metadata/config").exists());
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Export metadata/config was not copied: it leads into a git folder.\n"
+    );
+
+    let spaced = tempfile::tempdir().expect("a temp project dir");
+    let root = spaced.path();
+    std::fs::create_dir_all(root.join("store ")).unwrap();
+    std::fs::write(root.join(".git"), b"gitdir: store \r\n").unwrap();
+    let mut source = ExportBox::default()
+        .file("/workbench/store /config", b"config")
+        .file("/workbench/store/config", b"another folder");
+    let mut err = Vec::new();
+    let outcomes = cmd::copy_exports(
+        &mut source,
+        &["store /config".to_owned(), "store/config".to_owned()],
+        root,
+        "web",
+        &mut err,
+    )
+    .await;
+    let copied: Vec<_> = outcomes.iter().map(|o| o.copied).collect();
+    assert_eq!(copied, [false, true]);
+    assert!(!root.join("store /config").exists());
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Export store /config was not copied: it leads into a git folder.\n"
+    );
+
+    let common = tempfile::tempdir().expect("a temp project dir");
+    let root = common.path();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::create_dir_all(root.join("shared-git")).unwrap();
+    std::fs::write(root.join(".git/commondir"), b"../shared-git\n").unwrap();
+    let mut source = ExportBox::default().file("/workbench/shared-git/config", b"config");
+    let mut err = Vec::new();
+    let outcomes = cmd::copy_exports(
+        &mut source,
+        &["shared-git/config".to_owned()],
+        root,
+        "web",
+        &mut err,
+    )
+    .await;
+    assert!(!outcomes[0].copied);
+    assert!(!root.join("shared-git/config").exists());
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Export shared-git/config was not copied: it leads into a git folder.\n"
+    );
+
+    // A common folder that git cannot reach yet, because a part of its path
+    // is missing, refuses the export rather than guess where it lands
+    // (BOX-237): here `not-yet` and a link through it to `metadata`.
+    for commondir in ["../not-yet", "../not-yet/../alias"] {
+        let missing = tempfile::tempdir().expect("a temp project dir");
+        let root = missing.path();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("metadata")).unwrap();
+        std::os::unix::fs::symlink("metadata", root.join("alias")).unwrap();
+        std::fs::write(root.join(".git/commondir"), format!("{commondir}\n")).unwrap();
+        let mut source = ExportBox::default()
+            .file("/workbench/not-yet/config", b"config")
+            .file("/workbench/metadata/config", b"config");
+        let mut err = Vec::new();
+        let outcomes = cmd::copy_exports(
+            &mut source,
+            &["not-yet/config".to_owned(), "metadata/config".to_owned()],
+            root,
+            "web",
+            &mut err,
+        )
+        .await;
+        let copied: Vec<_> = outcomes.iter().map(|o| o.copied).collect();
+        assert_eq!(copied, [false, false], "{commondir}");
+        assert!(!root.join("not-yet").exists(), "{commondir}");
+        assert!(!root.join("metadata/config").exists(), "{commondir}");
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(err.lines().count(), 2, "{commondir}: {err}");
+        for (line, path) in err.lines().zip(["not-yet/config", "metadata/config"]) {
+            assert!(
+                line.starts_with(&format!(
+                    "Export {path} was not copied: the git folder that "
+                )) && line.ends_with("/.git/commondir names is not in the project yet."),
+                "{commondir}: {err}"
+            );
+        }
+    }
+
+    let unreadable = tempfile::tempdir().expect("a temp project dir");
+    let root = unreadable.path();
+    std::fs::write(root.join(".git"), b"not a pointer\n").unwrap();
+    let mut source = ExportBox::default().file("/workbench/out.txt", b"out");
+    let mut err = Vec::new();
+    let outcomes =
+        cmd::copy_exports(&mut source, &["out.txt".to_owned()], root, "web", &mut err).await;
+    assert!(!outcomes[0].copied);
+    assert!(!root.join("out.txt").exists());
+    let err = String::from_utf8(err).unwrap();
+    assert!(
+        err.starts_with("Export out.txt was not copied: could not read the git folder that ")
+            && err.ends_with("/.git names.\n"),
+        "{err}"
+    );
+}
+
+// BOX-236: an export whose destination, or a destination inside a folder
+// export, leads through a link in the project into a `.git` folder there,
+// in any letter case, writes nothing at all. Its line names its path, and
+// the next export is copied, and a refused folder export names no entry
+// that it left out (BOX-235). BOX-234: a stored path with a `.git`
+// component is refused at the copy too.
+#[cfg(unix)]
+#[tokio::test]
+async fn export_through_symlink_into_git_dir_writes_nothing() {
+    let project = tempfile::tempdir().expect("a temp project dir");
+    let root = project.path();
+    std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(root.join("vendor/.Git")).unwrap();
+    std::os::unix::fs::symlink(root.join(".git/hooks"), root.join("hooks")).unwrap();
+    std::fs::create_dir_all(root.join("site")).unwrap();
+    std::os::unix::fs::symlink(root.join("vendor/.Git"), root.join("site/meta")).unwrap();
+    std::os::unix::fs::symlink(".git", root.join("repo")).unwrap();
+
+    let mut source = ExportBox::default()
+        .file("/workbench/hooks/pre-commit", b"hook")
+        .dir("/workbench/site")
+        .dir("/workbench/site/meta")
+        .dir("/workbench/site/.git")
+        .file("/workbench/site/.git/config", b"config")
+        .file("/workbench/site/index.html", b"page")
+        .file("/workbench/site/meta/config", b"config")
+        .file("/workbench/repo", b"over the link itself")
+        .file("/workbench/.git/config", b"config")
+        .file("/workbench/inside.txt", b"copied");
+    let mut err = Vec::new();
+    let outcomes = cmd::copy_exports(
+        &mut source,
+        &[
+            "hooks/pre-commit".to_owned(),
+            "site".to_owned(),
+            "repo".to_owned(),
+            ".git/config".to_owned(),
+            "inside.txt".to_owned(),
+        ],
+        root,
+        "web",
+        &mut err,
+    )
+    .await;
+
+    assert_eq!(
+        std::fs::read_dir(root.join(".git/hooks")).unwrap().count(),
+        0
+    );
+    assert_eq!(std::fs::read_dir(root.join(".git")).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read_dir(root.join("vendor/.Git")).unwrap().count(),
+        0
+    );
+    assert!(
+        !root.join("site/index.html").exists(),
+        "a refused folder export writes none of its files"
+    );
+    assert_eq!(source.reads, ["/workbench/inside.txt"]);
+    assert_eq!(std::fs::read(root.join("inside.txt")).unwrap(), b"copied");
+    let copied: Vec<_> = outcomes.iter().map(|o| o.copied).collect();
+    assert_eq!(copied, [false, false, false, false, true]);
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Export hooks/pre-commit was not copied: it leads into a git folder.\n\
+         Export site was not copied: it leads into a git folder.\n\
+         Export repo was not copied: it leads into a git folder.\n\
+         Export .git/config was not copied: it leads into a git folder.\n"
+    );
+}
+
 // BOX-196: an export whose path in the box, or a file inside a folder
 // export, is a link that leads out of /workbench, here into the box's
 // home, writes nothing. Its line names its path, and the next export is
