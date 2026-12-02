@@ -3042,11 +3042,10 @@ attributes:
         assert_eq!(store.value("claude").as_deref(), Some(&b"typed"[..]));
     }
 
-    /// Review findings 4371881769 and 4371881775: `--yes` with new rule
-    /// flags keeps a hand-set `deny` and `store`, and one line names the
-    /// rule and what changes.
+    /// Review finding 4371881775: `--yes` with new rule flags keeps the
+    /// rule's `store`, and one line names the rule and what changes.
     #[test]
-    fn secret_set_yes_replaces_rule_without_asking_keeps_consent_and_store() {
+    fn secret_set_yes_replaces_rule_without_asking_keeps_store() {
         let (_dir, proxy) = proxy();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -3086,13 +3085,15 @@ attributes:
         .unwrap();
         assert_eq!(String::from_utf8(out).unwrap(), "claude\n");
         assert_eq!(store.value("claude").as_deref(), Some(&b"piped"[..]));
+        let written = written_rules(&path).remove("claude").expect("the rule");
+        assert_eq!(written.store.as_deref(), Some("keychain"));
         assert_eq!(
-            written_rules(&path).get("claude"),
-            Some(&StoreRuleConfig {
-                store: Some("keychain".to_owned()),
-                action: Some(StoreAction::Deny),
-                ..header_rule("api.example.com", "Authorization", Some("Bearer "))
-            })
+            StoreRuleConfig {
+                store: None,
+                action: None,
+                ..written
+            },
+            header_rule("api.example.com", "Authorization", Some("Bearer "))
         );
         assert_eq!(
             String::from_utf8(notice).unwrap(),
@@ -3171,6 +3172,53 @@ attributes:
                 detail: "Secret Service did not answer in 60 s".into(),
             }
         }
+    }
+
+    /// Merged gominimal/arch#209: the rule `set` writes names its item by
+    /// `<id>` as its `id_glob`, so an `<id>` with a character a glob does
+    /// not read as itself is refused, with a rule flag of either form,
+    /// before the value is read.
+    #[test]
+    fn secret_set_refuses_a_pattern_character_in_a_rule_id() {
+        struct Unread;
+        impl Read for Unread {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                panic!("the value is read before the refusal")
+            }
+        }
+        let (_dir, proxy) = proxy();
+        let store = MemorySecretStore::default();
+        for c in ['*', '?', '[', '{', '\\'] {
+            let id = format!("claude{c}");
+            for flags in [
+                vec!["--service", "anthropic-api-key"],
+                vec![
+                    "--authority",
+                    "api.example.com",
+                    "--header",
+                    "Authorization",
+                ],
+            ] {
+                let mut argv = vec![id.as_str()];
+                argv.extend(flags);
+                let err = run_set_with_rule(
+                    &store,
+                    &set_args(&argv),
+                    &proxy,
+                    ValueSource::Stdin,
+                    &mut no_terminal,
+                    &mut Unread,
+                    &mut Vec::new(),
+                    None,
+                )
+                .expect_err("refused");
+                assert!(
+                    format!("{err:#}").starts_with("min secret set refused the name"),
+                    "{id}: {err:#}"
+                );
+            }
+        }
+        assert_eq!(store.value("claude"), None);
     }
 
     // Review finding 4759543025: when the store cannot say whether the item

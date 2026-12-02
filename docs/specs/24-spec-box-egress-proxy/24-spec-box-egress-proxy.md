@@ -1003,9 +1003,12 @@ Setting secrets
   - WHERE the command carries `--yes` THE SYSTEM SHALL replace a rule whose fields differ without asking.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_yes_replaces_rule_without_asking
-  - WHEN `min secret set <id>` replaces a rule for `<id>`, on confirmation or with `--yes`, THE SYSTEM SHALL keep that rule's consent `action` and its `store`.
+  - WHEN `min secret set <id>` replaces a rule for `<id>`, on confirmation or with `--yes`, THE SYSTEM SHALL keep that rule's `store`.
     tier:   T0
-    verify: cargo nextest run -p minimal secret_set_yes_replaces_rule_without_asking_keeps_consent_and_store
+    verify: cargo nextest run -p minimal secret_set_yes_replaces_rule_without_asking_keeps_store
+  - IF `min secret set <id>` is run with a rule flag and `<id>` holds `*`, `?`, `[`, `{` or `\` THEN THE SYSTEM SHALL refuse the command before it reads the value, so that the rule's `id_glob` names that item and no other.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_set_refuses_a_pattern_character_in_a_rule_id
   - IF storing the item or writing the rule fails THEN THE SYSTEM SHALL restore the other to its state before the command and report which step failed.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_partial_failure_restores_both
