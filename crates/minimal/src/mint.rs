@@ -1004,7 +1004,7 @@ mod host_key {
 
 #[cfg(target_os = "linux")]
 mod host_key {
-    use bep::secret_items::{Items, SessionItems};
+    use bep::secret_items::{HostItems, Items};
     use zeroize::Zeroizing;
 
     use super::{CLIENT_KEY_ACCOUNT, CLIENT_KEY_LABEL, CLIENT_KEY_SERVICE, ClientKeyError};
@@ -1016,11 +1016,11 @@ mod host_key {
     ];
 
     pub(super) fn find() -> Result<Option<Zeroizing<Vec<u8>>>, ClientKeyError> {
-        find_in(&SessionItems::new())
+        find_in(&HostItems::new())
     }
 
     pub(super) fn store(secret: &str) -> Result<(), ClientKeyError> {
-        store_in(&SessionItems::new(), secret)
+        store_in(&HostItems::new(), secret)
     }
 
     /// The kept item's text. Every failure is [`ClientKeyError::Store`]: a

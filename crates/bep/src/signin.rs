@@ -353,11 +353,30 @@ pub trait Keychain {
             _ => Ok(Updated::Gone),
         }
     }
+
+    /// The directory of the encrypted file store, when that store holds
+    /// the item. `None` when the host keychain holds it, or no item is
+    /// held. Reads no token.
+    ///
+    /// On Linux the item is in the file store when it was written in a
+    /// session with no Secret Service. Its files are in the home directory,
+    /// so a command that shows the sign-in says where it is.
+    ///
+    /// # Errors
+    ///
+    /// When the keychain refuses the read.
+    fn file_store(&self) -> Result<Option<std::path::PathBuf>, SignInError> {
+        Ok(None)
+    }
 }
 
 impl<T: Keychain + ?Sized> Keychain for Arc<T> {
     fn metadata(&self) -> Result<Option<Metadata>, SignInError> {
         (**self).metadata()
+    }
+
+    fn file_store(&self) -> Result<Option<std::path::PathBuf>, SignInError> {
+        (**self).file_store()
     }
 
     fn material(&self) -> Result<Option<Material>, SignInError> {
@@ -650,6 +669,7 @@ pub fn new_instance_id() -> Result<String, SignInError> {
 #[derive(Debug, Default)]
 pub struct MemoryKeychain {
     items: Mutex<Vec<(&'static str, String)>>,
+    file_store: Mutex<Option<std::path::PathBuf>>,
 }
 
 impl MemoryKeychain {
@@ -667,6 +687,14 @@ impl MemoryKeychain {
     #[must_use]
     pub fn raw(&self) -> Option<(String, String)> {
         Some((self.item(META_SERVICE)?, self.item(SERVICE)?))
+    }
+
+    /// Answers [`Keychain::file_store`] with `dir` while an item is held,
+    /// as a Linux host with no Secret Service does.
+    pub fn keep_in_file_store(&self, dir: &std::path::Path) {
+        if let Ok(mut g) = self.file_store.lock() {
+            *g = Some(dir.to_path_buf());
+        }
     }
 
     /// Delete both items, as a logout does.
@@ -702,6 +730,13 @@ impl Keychain for MemoryKeychain {
         let secret = encode_secret(metadata, material)?;
         self.store(SERVICE, secret)?;
         self.store(META_SERVICE, metadata.encode())
+    }
+
+    fn file_store(&self) -> Result<Option<std::path::PathBuf>, SignInError> {
+        if self.item(META_SERVICE).is_none() {
+            return Ok(None);
+        }
+        Ok(self.file_store.lock().ok().and_then(|g| g.clone()))
     }
 
     fn update(&self, metadata: &Metadata, material: &Material) -> Result<Updated, SignInError> {
@@ -792,6 +827,11 @@ fn decode_captured(stdout: &mut Vec<u8>) -> Result<Material, SignInError> {
 /// The host keychain of this machine: the login keychain through
 /// `/usr/bin/security` on macOS, and Secret Service on Linux. Both keep the
 /// material out of every file this program writes.
+///
+/// A Linux session with no Secret Service is the exception: there the
+/// item is in the encrypted file store
+/// ([`age_items`](crate::age_items)), and [`Keychain::file_store`] names
+/// its directory.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HostKeychain;
 
@@ -831,6 +871,11 @@ impl Keychain for HostKeychain {
             }
             _ => Ok(Updated::Gone),
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "secret-service"))]
+    fn file_store(&self) -> Result<Option<std::path::PathBuf>, SignInError> {
+        host::file_store()
     }
 }
 
@@ -1013,7 +1058,7 @@ mod host {
 #[cfg(all(target_os = "linux", feature = "secret-service"))]
 mod host {
     use super::{LABEL, META_SERVICE, Material, SERVICE, SignInError, decode_captured};
-    use crate::secret_items::{Cause, Items, SessionItems};
+    use crate::secret_items::{Cause, HostItems, Items, Place};
 
     /// The label of the item under [`META_SERVICE`].
     const META_LABEL: &str = "Minimal GitHub sign-in details";
@@ -1025,15 +1070,33 @@ mod host {
     const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
     pub(super) fn metadata() -> Result<Option<String>, SignInError> {
-        metadata_in(&SessionItems::within(READ_TIMEOUT))
+        metadata_in(&HostItems::within(READ_TIMEOUT))
     }
 
     pub(super) fn material() -> Result<Option<Material>, SignInError> {
-        material_in(&SessionItems::within(READ_TIMEOUT))
+        material_in(&HostItems::within(READ_TIMEOUT))
     }
 
     pub(super) fn write(metadata: &str, secret: &str) -> Result<(), SignInError> {
-        write_in(&SessionItems::new(), metadata, secret)
+        write_in(&HostItems::new(), metadata, secret)
+    }
+
+    pub(super) fn file_store() -> Result<Option<std::path::PathBuf>, SignInError> {
+        file_store_in(&HostItems::within(READ_TIMEOUT))
+    }
+
+    /// The directory of the encrypted file store, when the item under
+    /// [`META_SERVICE`] is read from it. That item holds no token.
+    pub(super) fn file_store_in(
+        items: &impl Items,
+    ) -> Result<Option<std::path::PathBuf>, SignInError> {
+        let held = items
+            .lookup_placed(&[("service", META_SERVICE)])
+            .map_err(|cause| refused("read the sign-in", &cause))?;
+        Ok(match held {
+            Some((Place::Files(dir), _)) => Some(dir),
+            Some((Place::SecretService, _)) | None => None,
+        })
     }
 
     /// Read the metadata from the item under [`META_SERVICE`]. That item's
@@ -1187,5 +1250,42 @@ mod tests {
             host::metadata_in(&items).unwrap_err().to_string(),
             "the host keychain refused to read the sign-in: Secret Service did not answer in 60 s"
         );
+    }
+
+    // In a session with no Secret Service the sign-in is two items of the
+    // encrypted file store, and the keychain names that store's directory.
+    // With Secret Service it names none.
+    #[cfg(all(target_os = "linux", feature = "secret-service"))]
+    #[test]
+    fn the_linux_sign_in_without_secret_service_is_in_the_file_store() {
+        use crate::age_items::AgeItems;
+        use crate::secret_items::{Cause, HostItems, MemoryItems};
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("secrets");
+        let service = MemoryItems::default();
+        let items = HostItems::over(
+            service.clone(),
+            AgeItems::at(dir.clone(), root.path().join("secrets-identity.txt")),
+        );
+        assert_eq!(host::file_store_in(&items).unwrap(), None);
+
+        service.set_failure(Some(Cause::NoProvider("no Secret Service".into())));
+        let instance = "0123456789abcdef0123456789abcdef";
+        host::write_in(&items, "meta", &format!("v1 {instance} token refresh")).unwrap();
+        assert!(service.is_empty());
+        assert_eq!(host::metadata_in(&items).unwrap().as_deref(), Some("meta"));
+        assert_eq!(
+            host::material_in(&items).unwrap().unwrap().access_token,
+            "token"
+        );
+        assert_eq!(host::file_store_in(&items).unwrap(), Some(dir));
+
+        // A later write in a session with Secret Service goes there, and
+        // that item is the one that is read.
+        service.set_failure(None);
+        host::write_in(&items, "newer", &format!("v1 {instance} token refresh")).unwrap();
+        assert_eq!(host::metadata_in(&items).unwrap().as_deref(), Some("newer"));
+        assert_eq!(host::file_store_in(&items).unwrap(), None);
     }
 }

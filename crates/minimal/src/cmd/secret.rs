@@ -14,7 +14,9 @@ use std::io::{IsTerminal as _, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
-use bep::store::{HostStore, NATIVE_STORE, ProxyLookupError, SecretStore, StoreError, valid_id};
+use bep::store::{
+    HostStore, Kept, NATIVE_STORE, ProxyLookupError, SecretStore, StoreError, valid_id,
+};
 use boxes::core::bep::{StoreAction, StoreRuleConfig, StoreRuleRefusal, StoreRules};
 use zeroize::Zeroizing;
 
@@ -442,7 +444,8 @@ pub(crate) struct RuleTarget<'a> {
     /// the rule.
     pub confirm: &'a mut dyn FnMut(&str) -> anyhow::Result<bool>,
     /// Where `--yes` says which rule it replaces and what changes, and
-    /// where a proxy that did not re-certify its root is reported.
+    /// where a proxy that did not re-certify its root is reported. A value
+    /// that went to the encrypted file store is named here too.
     pub notice: &'a mut dyn Write,
     /// The proxy's control socket, which gets the re-certify request after
     /// the rule is written. `None` asks no proxy.
@@ -796,6 +799,17 @@ pub(crate) fn run_set_with_rule(
     if let (Some(control), Some((_, rule, _, notice))) = (control, &mut write) {
         recertify(control, &args.id, &rule.authorities, &mut **notice)?;
     }
+    // The value went to the encrypted file store only when this session
+    // has no Secret Service keyring that takes it, and the command says so.
+    // A lookup that fails here changes nothing: the value is stored.
+    if let (Some(target), Ok(Some(Kept::Files(dir)))) = (target, store.kept(&args.id)) {
+        writeln!(
+            target.notice,
+            "This session has no default Secret Service keyring, so {} is in the encrypted file store in {}.",
+            args.id,
+            dir.display()
+        )?;
+    }
     Ok(())
 }
 
@@ -908,6 +922,9 @@ pub(crate) fn run_list(
         };
         writeln!(out, "{}", item.id)?;
         writeln!(out, "  store:                 {}", store.name())?;
+        if let Some(kept) = store.kept(&item.id).ok().flatten() {
+            writeln!(out, "  kept in:               {kept}")?;
+        }
         writeln!(out, "  authorities:           {authorities}")?;
         writeln!(out, "  injection:             {injection}")?;
         writeln!(out, "  consent:               {consent}")?;
@@ -1007,6 +1024,8 @@ pub(crate) fn run_rm_with_rule(
         None => None,
         Some(target) => remove_rule_for_rm(store, args, target)?,
     };
+    // Which place held the item, read before it goes, for the last line.
+    let kept = store.kept(id).ok().flatten();
     let removed = store.remove(id);
     // Review finding 4759543025: when the store cannot say whether the item
     // went, the rule stays removed. A rule with no item would hand its
@@ -1073,7 +1092,10 @@ pub(crate) fn run_rm_with_rule(
         });
     }
     tracing::info!(store = store.name(), %id, "secret removed");
-    writeln!(out, "Removed {id} from {}.", store.place())?;
+    match kept {
+        Some(kept) => writeln!(out, "Removed {id} from {kept}.")?,
+        None => writeln!(out, "Removed {id} from {}.", store.place())?,
+    }
     if let Some((path, _)) = &snapshot {
         writeln!(out, "Removed the rule for {id} from {}.", path.display())?;
     }
@@ -1565,6 +1587,97 @@ mod tests {
         fn binds_program(&self) -> bool {
             false
         }
+    }
+
+    /// A [`UserWideStore`] whose items are in the encrypted file store, as
+    /// [`HostStore`] keeps them in a Linux session with no Secret Service.
+    #[derive(Default)]
+    struct FileKeptStore(UserWideStore);
+    impl SecretStore for FileKeptStore {
+        fn name(&self) -> &'static str {
+            NATIVE_STORE
+        }
+        fn set(&self, id: &str, value: &[u8], proxy: &Path) -> Result<(), StoreError> {
+            self.0.set(id, value, proxy)
+        }
+        fn list(&self, proxy: &Path) -> Result<Vec<bep::store::ItemInfo>, StoreError> {
+            self.0.list(proxy)
+        }
+        fn remove(&self, id: &str) -> Result<bool, StoreError> {
+            self.0.remove(id)
+        }
+        fn place(&self) -> String {
+            "Secret Service or the encrypted file store in /home/u/.local/share/minimal/secrets"
+                .to_owned()
+        }
+        fn kept(&self, id: &str) -> Result<Option<Kept>, StoreError> {
+            Ok(self
+                .0
+                .0
+                .value(id)
+                .map(|_| Kept::Files("/home/u/.local/share/minimal/secrets".into())))
+        }
+        fn binds_program(&self) -> bool {
+            false
+        }
+    }
+
+    // `set` says on stderr that the value went to the encrypted file store,
+    // and `list` and `rm` name that store for the item, never Secret Service.
+    #[test]
+    fn secret_commands_name_the_file_store_that_holds_an_item() {
+        let store = FileKeptStore::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut out = Vec::new();
+        let mut notice = Vec::new();
+        run_set_with_rule(
+            &store,
+            &set_args(&["claude"]),
+            Path::new(""),
+            ValueSource::Stdin,
+            &mut no_terminal,
+            &mut &b"sk-ant-secret"[..],
+            &mut out,
+            Some(RuleTarget {
+                path: &dir.path().join("config.toml"),
+                confirm: &mut no_confirm,
+                notice: &mut notice,
+                control: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(out, b"claude\n");
+        assert_eq!(
+            String::from_utf8(notice).unwrap(),
+            "This session has no default Secret Service keyring, so claude is in the encrypted \
+             file store in /home/u/.local/share/minimal/secrets.\n"
+        );
+
+        let mut out = Vec::new();
+        run_list(
+            &store,
+            &StoreRules::new(),
+            Ok(Path::new("/opt/minimal/bep")),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "claude\n  \
+             store:                 keychain\n  \
+             kept in:               the encrypted file store in /home/u/.local/share/minimal/secrets\n  \
+             authorities:           none (no [secret-store-rules] rule)\n  \
+             injection:             none\n  \
+             consent:               none\n  \
+             proxy reads it freely: yes, as every program you run can\n"
+        );
+
+        let mut out = Vec::new();
+        run_rm(&store, &rm_args("claude", false), &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Removed claude from the encrypted file store in /home/u/.local/share/minimal/secrets.\n"
+        );
     }
 
     // On Linux the store names no program, so `set` needs no proxy path,

@@ -563,6 +563,13 @@ pub fn minimal_data_dir() -> DaemonAbsPath {
     default_dir(xdg_data_home, ".local/share")
 }
 
+/// [`minimal_data_dir`] without the panics: `None` when neither
+/// `$XDG_DATA_HOME` nor a home directory can be resolved, or the path is not
+/// valid UTF-8. For a caller that reports the missing directory as an error.
+pub fn try_minimal_data_dir() -> Option<DaemonAbsPath> {
+    try_default_dir(xdg_data_home, ".local/share")
+}
+
 /// Return `$XDG_DATA_HOME` if it's set to an absolute path, per the XDG
 /// spec's rule that relative paths are invalid and should be ignored.
 fn xdg_data_home() -> Option<std::path::PathBuf> {

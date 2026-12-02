@@ -1136,7 +1136,10 @@ min login [--device]
 Signs in to GitHub and keeps the sign-in in the host keychain. It opens
 GitHub in your browser. With `--device`, or in a build with no browser
 sign-in, it prints a code to enter at github.com. The token stays in the host
-keychain and is never written to a file.
+keychain. On Linux the host keychain is Secret Service, and a session with no
+Secret Service keyring keeps the token in the
+[encrypted file store](#the-encrypted-file-store-on-linux). `min auth login`
+then prints one line that says so and names the directory.
 
 The browser sign-in ends on a page that states the outcome. After a sign-in,
 `min auth login` names the accounts that have an installation of the Minimal
@@ -1149,6 +1152,81 @@ installation, `min auth login` gives the install URL again.
 
 `min login` is the same command as `min auth login`. It takes the same flags
 and prints the same prompts.
+
+### `auth status`
+
+```
+min auth status
+```
+
+Shows whether `min` holds a GitHub sign-in, and when the token expires. It
+never prints the token. When the sign-in is in the
+[encrypted file store](#the-encrypted-file-store-on-linux), one more line
+names that store and its directory.
+
+### `secret set`, `secret list` (alias: `ls`), `secret rm`
+
+```
+min secret set <ID>
+min secret list
+min secret rm [-y|--yes] <ID>
+```
+
+`min secret set` stores a secret in the host keychain under a name, and
+prints the name. It reads the value from the terminal, or from standard input
+when that is not a terminal. `min secret list` lists the stored secrets and
+never prints a value. `min secret rm` removes one.
+
+On Linux the host keychain is Secret Service. In a session with no Secret
+Service keyring, `min secret set` keeps the value in the
+[encrypted file store](#the-encrypted-file-store-on-linux). It then prints one
+line on standard error that says so and names the directory. `min secret list`
+shows a `kept in` line for each secret, which names Secret Service or the
+encrypted file store. `min secret rm` names the store it removed the secret
+from.
+
+### The encrypted file store on Linux
+
+On Linux, `min` keeps the GitHub sign-in and the secrets of `min secret set`
+in Secret Service. Some sessions have none, such as an SSH session on a
+headless host. There `min` keeps them in files under
+`$XDG_DATA_HOME/minimal/secrets`, which is `~/.local/share/minimal/secrets`
+by default. macOS does not use this store.
+
+`min` writes to the file store in three cases only:
+
+- No session bus answers.
+- The session bus has no Secret Service.
+- Secret Service has no default keyring to take a new item.
+
+A locked keyring, and a Secret Service that does not answer in time, stay
+errors. `min` does not write a file then.
+
+`min` reads both stores. When both hold an item, it uses the one in Secret
+Service. `min auth logout` and `min secret rm` remove the item from both.
+An item stays in the store that took it: `min` moves nothing between the
+stores.
+
+Each item is one file, encrypted with [age](https://age-encryption.org/v1).
+The directory has mode 0700 and each file 0600. `min` refuses a directory or
+a file that another user owns, or that group or others can reach.
+
+The key is an age identity that `min` generates on the first write. It is in
+`$XDG_DATA_HOME/minimal/secrets-identity.txt`, a file of mode 0600 beside the
+directory. `min` asks for no passphrase, because a headless host has nobody
+to type one. So the encryption has these limits:
+
+- It protects an item file that leaves the host without the identity file,
+  such as a stray copy or a backup of the directory alone.
+- It does not protect against anyone who can read your home directory, or
+  against a program that runs as your user. The identity file is there, and
+  it decrypts every item.
+- Without the identity file, nothing can read the items. `min` does not
+  generate a new identity while item files remain. Remove the files in the
+  directory, then sign in and set the secrets again.
+
+The files are in the age format, so the `age` program decrypts one with
+`age -d -i secrets-identity.txt secrets/<FILE>.age`.
 
 ### `loadout list` (alias: `ls`)
 

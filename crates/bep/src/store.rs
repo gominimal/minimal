@@ -300,6 +300,28 @@ pub struct ItemInfo {
     pub proxy_access: bool,
 }
 
+/// Where the host's store keeps one item, on a host whose store has more
+/// than one place for it: a Linux host, which keeps an item in Secret
+/// Service, or in the encrypted file store when the session that wrote it
+/// had no Secret Service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kept {
+    /// In Secret Service.
+    SecretService,
+    /// In the encrypted file store, in this directory.
+    Files(PathBuf),
+}
+
+/// The place as a message names it.
+impl std::fmt::Display for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SecretService => f.write_str("Secret Service"),
+            Self::Files(dir) => write!(f, "the encrypted file store in {}", dir.display()),
+        }
+    }
+}
+
 /// An error from a secret store.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -440,6 +462,17 @@ pub trait SecretStore {
     /// The store as a message names it, such as "the keychain store".
     fn place(&self) -> String {
         format!("the {} store", self.name())
+    }
+
+    /// Which place of the store holds the item under `id`. `None` for a
+    /// store with one place, which [`place`](SecretStore::place) names, and
+    /// when no item is held. Reads no value.
+    ///
+    /// # Errors
+    ///
+    /// When the store refuses the lookup.
+    fn kept(&self, _id: &str) -> Result<Option<Kept>, StoreError> {
+        Ok(None)
     }
 
     /// Whether an item's access control names one program, the proxy, as
@@ -979,6 +1012,10 @@ fn add_checked(
 /// The native store of this host: the macOS Keychain through
 /// `/usr/bin/security` on macOS, and Secret Service on Linux. Other hosts
 /// refuse every operation.
+///
+/// In a Linux session with no Secret Service, an item is written to the
+/// encrypted file store ([`age_items`](crate::age_items)). Every read looks
+/// in both, and [`SecretStore::kept`] says which one holds an item.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HostStore;
 
@@ -1010,14 +1047,25 @@ impl SecretStore for HostStore {
         host::holds(id)
     }
 
-    /// Secret Service on Linux, where a store reference still names the
-    /// store `keychain`. The keychain store elsewhere.
+    /// Secret Service and the encrypted file store on Linux, where a
+    /// store reference still names the store `keychain`: an item is in one
+    /// of the two, and a lookup reads both. The keychain store elsewhere.
     fn place(&self) -> String {
+        #[cfg(all(target_os = "linux", feature = "secret-service"))]
+        {
+            host::place()
+        }
+        #[cfg(not(all(target_os = "linux", feature = "secret-service")))]
         if cfg!(target_os = "linux") {
             "Secret Service".to_owned()
         } else {
             format!("the {NATIVE_STORE} store")
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "secret-service"))]
+    fn kept(&self, id: &str) -> Result<Option<Kept>, StoreError> {
+        host::kept(id)
     }
 
     fn binds_program(&self) -> bool {
@@ -1498,8 +1546,9 @@ impl ValueReader for UnansweredHostStore {
 
 #[cfg(all(target_os = "linux", feature = "secret-service"))]
 mod host {
-    use super::{ItemInfo, ReadError, SERVICE, StoreError, valid_id};
-    use crate::secret_items::{Cause, Items, SessionItems, TIMEOUT};
+    use super::{ItemInfo, Kept, ReadError, SERVICE, StoreError, valid_id};
+    use crate::age_items::AgeItems;
+    use crate::secret_items::{Cause, HostItems, Items, Place, TIMEOUT};
     use std::path::Path;
     use std::time::Duration;
     use zeroize::Zeroizing;
@@ -1583,6 +1632,20 @@ mod host {
             Ok(!self.ids("find the secret", Some(id))?.is_empty())
         }
 
+        /// The store that holds the item under `id`, locked or not. Reads
+        /// no value.
+        pub(super) fn kept(&self, id: &str) -> Result<Option<Kept>, StoreError> {
+            check_id(id)?;
+            let held = self
+                .items
+                .attribute_values_placed(&[("service", SERVICE), (ID, id)], ID)
+                .map_err(|cause| failure("find the secret", cause))?;
+            Ok(held.into_iter().next().map(|(_, place)| match place {
+                Place::SecretService => Kept::SecretService,
+                Place::Files(dir) => Kept::Files(dir),
+            }))
+        }
+
         /// The value under `id`, read now.
         pub(super) fn read(&self, id: &str) -> Result<Zeroizing<Vec<u8>>, ReadError> {
             check_id(id).map_err(ReadError::Store)?;
@@ -1642,6 +1705,12 @@ mod host {
             Cause::NoAnswer(_) => StoreError::Unanswered {
                 detail: cause.to_string(),
             },
+            // The refusal names the store that made it.
+            Cause::Files(detail) => StoreError::Refused {
+                store: "encrypted file",
+                action,
+                detail,
+            },
             cause => refused(action, cause.to_string()),
         }
     }
@@ -1658,19 +1727,22 @@ mod host {
         }
     }
 
-    fn items() -> SecretItems<SessionItems> {
-        SecretItems::new(SessionItems::within(TIMEOUT))
+    fn items() -> SecretItems<HostItems> {
+        SecretItems::new(HostItems::within(TIMEOUT))
     }
 
     pub(super) fn read(id: &str) -> Result<Zeroizing<Vec<u8>>, ReadError> {
-        SecretItems::new(SessionItems::within(READ_TIMEOUT)).read(id)
+        SecretItems::new(HostItems::within(READ_TIMEOUT)).read(id)
     }
 
     /// [`read`] in a session whose bus address nothing listens on.
     #[cfg(test)]
     pub(super) fn read_unreachable(id: &str) -> Result<Zeroizing<Vec<u8>>, ReadError> {
-        SecretItems::new(SessionItems::within(READ_TIMEOUT).at("unix:path=/nonexistent/bus"))
-            .read(id)
+        SecretItems::new(
+            crate::secret_items::SessionItems::within(READ_TIMEOUT)
+                .at("unix:path=/nonexistent/bus"),
+        )
+        .read(id)
     }
 
     /// [`read`] when Secret Service gives no answer in [`READ_TIMEOUT`].
@@ -1703,6 +1775,22 @@ mod host {
 
     pub(super) fn holds(id: &str) -> Result<bool, StoreError> {
         items().holds(id)
+    }
+
+    pub(super) fn kept(id: &str) -> Result<Option<Kept>, StoreError> {
+        items().kept(id)
+    }
+
+    /// Both places an item can be in, for a message about no one item.
+    pub(super) fn place() -> String {
+        match AgeItems::at_data_dir().dir() {
+            Some(dir) => format!(
+                "{} or {}",
+                Place::SecretService,
+                Place::Files(dir.to_path_buf())
+            ),
+            None => Place::SecretService.to_string(),
+        }
     }
 }
 
@@ -2597,12 +2685,84 @@ access: 1 entries
             HostStore.holds("-x"),
             Err(StoreError::InvalidId(_))
         ));
-        let host = if cfg!(target_os = "linux") {
-            "Secret Service"
-        } else {
-            "the keychain store"
+        #[cfg(not(all(target_os = "linux", feature = "secret-service")))]
+        assert_eq!(HostStore.place(), "the keychain store");
+        #[cfg(all(target_os = "linux", feature = "secret-service"))]
+        assert_eq!(
+            HostStore.place(),
+            format!(
+                "Secret Service or the encrypted file store in {}",
+                paths::minimal_data_dir().as_utf8_path().join("secrets")
+            )
+        );
+        assert_eq!(store.kept("claude").unwrap(), None);
+        assert_eq!(Kept::SecretService.to_string(), "Secret Service");
+        assert_eq!(
+            Kept::Files("/home/u/.local/share/minimal/secrets".into()).to_string(),
+            "the encrypted file store in /home/u/.local/share/minimal/secrets"
+        );
+    }
+
+    // In a Linux session with no Secret Service, `min secret` keeps each
+    // item in the encrypted file store, and says which store holds one.
+    #[cfg(all(target_os = "linux", feature = "secret-service"))]
+    #[test]
+    fn linux_native_store_without_secret_service_is_the_file_store() {
+        use crate::age_items::AgeItems;
+        use crate::secret_items::{Cause, HostItems, MemoryItems};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("secrets");
+        let service = MemoryItems::default();
+        let store = host::SecretItems::new(HostItems::over(
+            service.clone(),
+            AgeItems::at(dir.clone(), root.path().join("secrets-identity.txt")),
+        ));
+        store.set(SERVICE, "desktop", b"in the keyring").unwrap();
+        assert_eq!(store.kept("desktop").unwrap(), Some(Kept::SecretService));
+        assert_eq!(store.kept("absent").unwrap(), None);
+
+        for absent in [
+            Cause::Unreachable("no session bus answered".into()),
+            Cause::NoProvider("the session bus has no Secret Service".into()),
+        ] {
+            service.set_failure(Some(absent));
+            store.check_available().expect("the file store answers");
+            store.set(SERVICE, "claude", b"\xffvalue").unwrap();
+            assert_eq!(
+                store.kept("claude").unwrap(),
+                Some(Kept::Files(dir.clone()))
+            );
+            assert!(store.holds("claude").unwrap());
+            assert_eq!(store.read("claude").unwrap().as_slice(), b"\xffvalue");
+            let ids: Vec<String> = store.list().unwrap().into_iter().map(|i| i.id).collect();
+            assert_eq!(ids, ["claude"]);
+            assert!(store.remove("claude").unwrap());
+            assert!(!store.remove("claude").unwrap());
+            assert!(matches!(store.read("claude"), Err(ReadError::Deleted(_))));
+        }
+
+        // A refusal of the file store names that store, never Secret
+        // Service.
+        store.set(SERVICE, "claude", b"value").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let Err(ReadError::Store(err)) = store.read("claude") else {
+            panic!("the read of an open directory answered");
         };
-        assert_eq!(HostStore.place(), host);
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "the encrypted file store refused to read the secret: other users can read or write {dir} (mode 0755). Run `chmod 700 {dir}`, then run the command again",
+                dir = dir.display()
+            )
+        );
+
+        // With Secret Service back, both stores are listed.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        service.set_failure(None);
+        let ids: Vec<String> = store.list().unwrap().into_iter().map(|i| i.id).collect();
+        assert_eq!(ids, ["claude", "desktop"]);
     }
 
     // On Linux, `min secret` and the proxy's read use Secret Service: set,

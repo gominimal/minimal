@@ -244,7 +244,7 @@ fn host_delete() -> anyhow::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn host_delete() -> anyhow::Result<()> {
-    host_delete_in(&bep::secret_items::SessionItems::new())
+    host_delete_in(&bep::secret_items::HostItems::new())
 }
 
 #[cfg(target_os = "linux")]
@@ -408,12 +408,14 @@ pub(crate) async fn run_login(
             let signed = read_sign_in(&http, login.endpoints, token).await?;
             let (stored, _) = save(login, flow, signed.token, &signed.account)?;
             report(out, err, &stored.metadata.account, &signed.installs)?;
+            note_file_store(login.keychain, err)?;
             Ok(stored)
         }
         Flow::Browser => {
             let mut browser = Browser::open(login.endpoints, login.open_browser, err).await?;
             let (stored, installs, access) = browser.sign_in(&http, login).await?;
             report(out, err, &stored.metadata.account, &installs)?;
+            note_file_store(login.keychain, err)?;
             // Only an empty list shows that no installation exists. After a
             // failed read the App may already be installed.
             if installs.none() {
@@ -499,6 +501,26 @@ fn save(
         "GitHub sign-in stored in the host keychain"
     );
     Ok((stored, access))
+}
+
+/// After a sign-in that went to the encrypted file store, say why it is
+/// there and name the directory. A sign-in in the host keychain prints
+/// nothing.
+///
+/// The keychain names the file store only when the sign-in is read from
+/// it. The sign-in was written a moment ago, so it is there because the
+/// write found no Secret Service keyring to take it.
+fn note_file_store(keychain: &dyn Keychain, err: &mut (dyn Write + Send)) -> anyhow::Result<()> {
+    // The sign-in is saved. A failed read of where it is does not fail the
+    // command, and `min auth status` shows the same store.
+    if let Ok(Some(dir)) = keychain.file_store() {
+        writeln!(
+            err,
+            "This session has no default Secret Service keyring, so the GitHub sign-in is in the encrypted file store in {}.",
+            dir.display()
+        )?;
+    }
+    Ok(())
 }
 
 /// Print the account, then where the App's installations let boxes reach,
@@ -627,6 +649,15 @@ fn write_sign_in(keychain: &dyn Keychain, now: u64, out: &mut dyn Write) -> anyh
             "The GitHub sign-in for {account} expired at {}. Run `min auth login` to sign in again.",
             format_time(meta.refresh_expires_at)
         )?,
+    }
+    // A sign-in in the host keychain names no store. One in the encrypted
+    // file store is in the home directory, so the status says where.
+    if let Some(dir) = keychain.file_store()? {
+        writeln!(
+            out,
+            "The GitHub sign-in is in the encrypted file store in {}.",
+            dir.display()
+        )?;
     }
     Ok(())
 }
@@ -1936,6 +1967,36 @@ mod tests {
             .count()
     }
 
+    // A sign-in that went to the encrypted file store says why it is
+    // there and where, on stderr, after the account. One in the host
+    // keychain adds no line.
+    #[tokio::test]
+    async fn auth_login_names_the_file_store_that_took_the_sign_in() {
+        let gh = fake_github("octocat").await;
+        let keychain = MemoryKeychain::default();
+        keychain.keep_in_file_store(std::path::Path::new("/home/u/.local/share/minimal/secrets"));
+        let (_, out, err) =
+            login_with(&keychain, &gh, Some("test-secret"), true, &no_browser).await;
+        assert_eq!(out, "Signed in to GitHub as octocat.\n");
+        assert!(
+            err.ends_with(
+                "This session has no default Secret Service keyring, so the GitHub sign-in is in the encrypted file store in /home/u/.local/share/minimal/secrets.\n"
+            ),
+            "{err}"
+        );
+
+        let gh = fake_github("octocat").await;
+        let (_, _, err) = login_with(
+            &MemoryKeychain::default(),
+            &gh,
+            Some("test-secret"),
+            true,
+            &no_browser,
+        )
+        .await;
+        assert!(!err.contains("encrypted file store"), "{err}");
+    }
+
     // BEP-001
     #[tokio::test]
     async fn auth_login_completes_device_flow_and_reports_account() {
@@ -2904,6 +2965,25 @@ mod tests {
             "{lapsed}"
         );
         assert!(!lapsed.contains(ACCESS) && !lapsed.contains(REFRESH));
+    }
+
+    // A sign-in read from the encrypted file store names that store and
+    // its directory. Not signed in names none.
+    #[test]
+    fn auth_status_names_the_file_store_that_holds_the_sign_in() {
+        let now = 1_792_411_200;
+        let keychain = held(now + 8 * 3600, now + 180 * 86_400);
+        keychain.keep_in_file_store(std::path::Path::new("/home/u/.local/share/minimal/secrets"));
+        assert_eq!(
+            status(&keychain, now),
+            "Signed in to GitHub as octocat. The token expires at 2026-10-19 20:00 UTC.\n\
+             The GitHub sign-in is in the encrypted file store in /home/u/.local/share/minimal/secrets.\n"
+        );
+        keychain.clear();
+        assert_eq!(
+            status(&keychain, now),
+            "Not signed in to GitHub. Run `min auth login` to sign in.\n"
+        );
     }
 
     // BEP-004: an expired token with live refresh material

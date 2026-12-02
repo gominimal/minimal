@@ -11,6 +11,8 @@
 //! and the current set. A member sealed under an old host-set version still
 //! opens.
 
+#[cfg(all(target_os = "linux", feature = "secret-service"))]
+pub mod age_items;
 pub mod audit;
 
 /// The first line of the message `bep serve` prints when it refuses to

@@ -7,6 +7,10 @@
 //! [`SessionItems`] is the user's Secret Service on the session bus.
 //! [`MemoryItems`] holds items in memory, for tests.
 //!
+//! Those callers construct [`HostItems`]: Secret Service first, and the
+//! encrypted file store ([`age_items`](crate::age_items)) where this
+//! session has no Secret Service. [`falls_back`] is the whole rule.
+//!
 //! No call unlocks a keyring or shows a prompt. A search returns the paths
 //! of locked and unlocked items apart, a secret is read from an unlocked
 //! item only, and a write asks whether the collection is locked first. A
@@ -16,11 +20,14 @@
 //! and in any encoding.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use secret_service::{EncryptionType, Error, SecretService};
 use zeroize::Zeroizing;
+
+use crate::age_items::AgeItems;
 
 /// The content type of each item's secret, the one `secret-tool store`
 /// gives, so items written by either read the same.
@@ -50,6 +57,11 @@ pub enum Cause {
     /// known: the answer to it did not arrive, or a later step of the
     /// change failed after an earlier one was made.
     Unsettled(String),
+    /// Secret Service answers, and it has no default collection to write
+    /// an item to.
+    NoCollection(String),
+    /// The encrypted file store refused the call or failed it.
+    Files(String),
     /// Anything else.
     Other(String),
 }
@@ -76,6 +88,8 @@ impl std::fmt::Display for Cause {
             | Self::Unreachable(detail)
             | Self::NoProvider(detail)
             | Self::Unsettled(detail)
+            | Self::NoCollection(detail)
+            | Self::Files(detail)
             | Self::Other(detail) => f.write_str(detail),
             Self::NoAnswer(timeout) => {
                 write!(
@@ -87,6 +101,28 @@ impl std::fmt::Display for Cause {
         }
     }
 }
+
+/// The store that holds an item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// Secret Service.
+    SecretService,
+    /// The encrypted file store, in this directory.
+    Files(PathBuf),
+}
+
+/// The place as a message names it.
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SecretService => f.write_str("Secret Service"),
+            Self::Files(dir) => write!(f, "the encrypted file store in {}", dir.display()),
+        }
+    }
+}
+
+/// An item's secret with the store that holds it.
+pub type Placed = (Place, Zeroizing<Vec<u8>>);
 
 /// The Secret Service operations that this crate and `min` use. Attributes
 /// match as Secret Service matches them: an item matches when it carries
@@ -131,6 +167,50 @@ pub trait Items {
         attributes: &[(&str, &str)],
         key: &str,
     ) -> Result<Vec<String>, Cause>;
+
+    /// [`lookup`](Items::lookup), with the store that holds the item.
+    ///
+    /// # Errors
+    ///
+    /// As [`lookup`](Items::lookup).
+    fn lookup_placed(&self, attributes: &[(&str, &str)]) -> Result<Option<Placed>, Cause> {
+        Ok(self
+            .lookup(attributes)?
+            .map(|secret| (Place::SecretService, secret)))
+    }
+
+    /// [`store`](Items::store), with the store that took the item.
+    ///
+    /// # Errors
+    ///
+    /// As [`store`](Items::store).
+    fn store_placed(
+        &self,
+        label: &str,
+        attributes: &[(&str, &str)],
+        secret: &[u8],
+    ) -> Result<Place, Cause> {
+        self.store(label, attributes, secret)?;
+        Ok(Place::SecretService)
+    }
+
+    /// [`attribute_values`](Items::attribute_values), each with the store
+    /// that holds its item.
+    ///
+    /// # Errors
+    ///
+    /// As [`attribute_values`](Items::attribute_values).
+    fn attribute_values_placed(
+        &self,
+        attributes: &[(&str, &str)],
+        key: &str,
+    ) -> Result<Vec<(String, Place)>, Cause> {
+        Ok(self
+            .attribute_values(attributes, key)?
+            .into_iter()
+            .map(|value| (value, Place::SecretService))
+            .collect())
+    }
 }
 
 /// The user's Secret Service, on the session bus. Each call makes its own
@@ -239,7 +319,9 @@ impl Items for SessionItems {
         let attributes = owned(attributes);
         self.run(async |ss| {
             let collection = ss.get_default_collection().await.map_err(|err| match err {
-                Error::NoResult => Cause::Other("Secret Service has no default collection".into()),
+                Error::NoResult => {
+                    Cause::NoCollection("Secret Service has no default collection".into())
+                }
                 err => sort(err),
             })?;
             // `CreateItem` on a locked collection answers with a prompt to
@@ -530,6 +612,167 @@ fn sort_fdo(err: &zbus::fdo::Error) -> Option<Cause> {
     }
 }
 
+/// A call on the items: one that changes nothing, or one that writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Call {
+    /// A lookup, a search or a removal.
+    Read,
+    /// A store of an item.
+    Write,
+}
+
+/// Whether a Secret Service call that failed with `cause` goes to the
+/// encrypted file store in its place.
+///
+/// It does when this session has no Secret Service: no session bus, or a
+/// bus with no provider on it. A write goes there too when the provider has
+/// no default collection, since no item can be written to it.
+///
+/// Every other failure is of a Secret Service that is there and can hold
+/// the item, so it stays an error: a locked keyring, a provider that does
+/// not answer, a change that is not settled. An item written to the file
+/// store then would hide the one in the keyring, or be hidden by it.
+#[must_use]
+pub fn falls_back(call: Call, cause: &Cause) -> bool {
+    match cause {
+        Cause::Unreachable(_) | Cause::NoProvider(_) => true,
+        Cause::NoCollection(_) => call == Call::Write,
+        Cause::Locked(_)
+        | Cause::NoAnswer(_)
+        | Cause::Unsettled(_)
+        | Cause::Files(_)
+        | Cause::Other(_) => false,
+    }
+}
+
+/// The items of this host: Secret Service, and the encrypted file store
+/// where this session has no Secret Service ([`falls_back`]).
+///
+/// A read looks in both. Secret Service answers first, and its item wins
+/// when both hold one. A write goes to Secret Service, and to the file
+/// store only when Secret Service is absent. A removal removes from both.
+///
+/// The two stores are not kept alike. An item written to the file store in
+/// a session with no Secret Service stays there when a later session has
+/// one, and a newer item in Secret Service is then the one that is read.
+#[derive(Debug, Clone)]
+pub struct HostItems<S = SessionItems, F = AgeItems> {
+    service: S,
+    files: F,
+}
+
+impl Default for HostItems {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HostItems {
+    /// The items, with [`TIMEOUT`] for each Secret Service call.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::within(TIMEOUT)
+    }
+
+    /// The items, with `timeout` for each Secret Service call.
+    #[must_use]
+    pub fn within(timeout: Duration) -> Self {
+        Self::over(SessionItems::within(timeout), AgeItems::at_data_dir())
+    }
+}
+
+impl<S: Items, F: Items> HostItems<S, F> {
+    /// The items over `service`, with `files` where it is absent.
+    pub fn over(service: S, files: F) -> Self {
+        Self { service, files }
+    }
+
+    /// The answer of a Secret Service read, or `None` when this session
+    /// has no Secret Service.
+    fn read<T>(answer: Result<T, Cause>) -> Result<Option<T>, Cause> {
+        match answer {
+            Ok(answer) => Ok(Some(answer)),
+            Err(cause) if falls_back(Call::Read, &cause) => Ok(None),
+            Err(cause) => Err(cause),
+        }
+    }
+}
+
+impl<S: Items, F: Items> Items for HostItems<S, F> {
+    fn lookup(&self, attributes: &[(&str, &str)]) -> Result<Option<Zeroizing<Vec<u8>>>, Cause> {
+        Ok(self.lookup_placed(attributes)?.map(|(_, secret)| secret))
+    }
+
+    fn store(&self, label: &str, attributes: &[(&str, &str)], secret: &[u8]) -> Result<(), Cause> {
+        self.store_placed(label, attributes, secret).map(|_| ())
+    }
+
+    fn clear(&self, attributes: &[(&str, &str)]) -> Result<usize, Cause> {
+        // Secret Service first: a locked keyring stops the removal before
+        // the file store loses its item.
+        let service = Self::read(self.service.clear(attributes))?.unwrap_or(0);
+        match self.files.clear(attributes) {
+            Ok(files) => Ok(service + files),
+            Err(cause) if service == 0 => Err(cause),
+            Err(cause) => Err(Cause::Unsettled(format!(
+                "Secret Service removed {service} matching items, and then: {cause}"
+            ))),
+        }
+    }
+
+    fn attribute_values(
+        &self,
+        attributes: &[(&str, &str)],
+        key: &str,
+    ) -> Result<Vec<String>, Cause> {
+        Ok(self
+            .attribute_values_placed(attributes, key)?
+            .into_iter()
+            .map(|(value, _)| value)
+            .collect())
+    }
+
+    fn lookup_placed(&self, attributes: &[(&str, &str)]) -> Result<Option<Placed>, Cause> {
+        match Self::read(self.service.lookup_placed(attributes))?.flatten() {
+            Some(held) => Ok(Some(held)),
+            None => self.files.lookup_placed(attributes),
+        }
+    }
+
+    fn store_placed(
+        &self,
+        label: &str,
+        attributes: &[(&str, &str)],
+        secret: &[u8],
+    ) -> Result<Place, Cause> {
+        match self.service.store_placed(label, attributes, secret) {
+            Err(cause) if falls_back(Call::Write, &cause) => {
+                tracing::info!(cause = %cause, "stored an item in the encrypted file store, because this session has no Secret Service to hold it");
+                self.files.store_placed(label, attributes, secret)
+            }
+            answer => answer,
+        }
+    }
+
+    fn attribute_values_placed(
+        &self,
+        attributes: &[(&str, &str)],
+        key: &str,
+    ) -> Result<Vec<(String, Place)>, Cause> {
+        let mut values =
+            Self::read(self.service.attribute_values_placed(attributes, key))?.unwrap_or_default();
+        // The item in Secret Service is the one a lookup reads, so a value
+        // that both stores hold is listed once, for Secret Service.
+        for (value, place) in self.files.attribute_values_placed(attributes, key)? {
+            if !values.iter().any(|(held, _)| *held == value) {
+                values.push((value, place));
+            }
+        }
+        values.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(values)
+    }
+}
+
 /// One item of [`MemoryItems`].
 struct MemoryItem {
     attributes: BTreeMap<String, String>,
@@ -557,6 +800,7 @@ impl MemoryItem {
 struct Memory {
     items: Vec<MemoryItem>,
     locked: bool,
+    no_collection: bool,
     failure: Option<Cause>,
 }
 
@@ -588,6 +832,12 @@ impl MemoryItems {
     /// Locks or unlocks the keyring.
     pub fn set_locked(&self, locked: bool) {
         self.memory().locked = locked;
+    }
+
+    /// Takes the default collection away, or gives it back. Without it a
+    /// store has nowhere to write, and every other call answers.
+    pub fn set_no_collection(&self, none: bool) {
+        self.memory().no_collection = none;
     }
 
     /// Makes every call fail with `failure`, or answer again with `None`.
@@ -622,6 +872,11 @@ impl Items for MemoryItems {
 
     fn store(&self, _label: &str, attributes: &[(&str, &str)], secret: &[u8]) -> Result<(), Cause> {
         let mut memory = self.answering()?;
+        if memory.no_collection {
+            return Err(Cause::NoCollection(
+                "Secret Service has no default collection".into(),
+            ));
+        }
         if memory.locked {
             return Err(Cause::Locked("the default collection is locked".into()));
         }
@@ -976,5 +1231,191 @@ mod tests {
 
         assert_eq!(items.clear(service).unwrap(), 2);
         assert!(items.is_empty());
+    }
+
+    // The whole rule for which failures of Secret Service send a call to
+    // the encrypted file store.
+    #[test]
+    fn only_an_absent_secret_service_falls_back() {
+        let detail = || "detail".to_owned();
+        for (cause, read, write) in [
+            (Cause::Unreachable(detail()), true, true),
+            (Cause::NoProvider(detail()), true, true),
+            (Cause::NoCollection(detail()), false, true),
+            (Cause::Locked(detail()), false, false),
+            (Cause::NoAnswer(Duration::from_secs(60)), false, false),
+            (Cause::Unsettled(detail()), false, false),
+            (Cause::Files(detail()), false, false),
+            (Cause::Other(detail()), false, false),
+        ] {
+            assert_eq!(falls_back(Call::Read, &cause), read, "read {cause:?}");
+            assert_eq!(falls_back(Call::Write, &cause), write, "write {cause:?}");
+        }
+    }
+
+    struct Host {
+        _root: tempfile::TempDir,
+        dir: PathBuf,
+        service: MemoryItems,
+        items: HostItems<MemoryItems, AgeItems>,
+    }
+
+    fn host() -> Host {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("minimal/secrets");
+        let files = AgeItems::at(
+            dir.clone(),
+            root.path().join("minimal/secrets-identity.txt"),
+        );
+        let service = MemoryItems::default();
+        Host {
+            items: HostItems::over(service.clone(), files),
+            _root: root,
+            dir,
+            service,
+        }
+    }
+
+    // With a Secret Service that answers, the file store is never
+    // written: no directory and no identity are made.
+    #[test]
+    fn a_secret_service_that_answers_holds_every_item() {
+        let host = host();
+        assert_eq!(host.items.lookup(ONE).unwrap(), None);
+        assert_eq!(
+            host.items.store_placed("one", ONE, b"v").unwrap(),
+            Place::SecretService
+        );
+        let (place, secret) = host.items.lookup_placed(ONE).unwrap().unwrap();
+        assert_eq!(
+            (place, secret.as_slice()),
+            (Place::SecretService, &b"v"[..])
+        );
+        assert_eq!(host.items.clear(ONE).unwrap(), 1);
+        assert!(!host.dir.exists());
+    }
+
+    // A session with no bus, and a bus with no Secret Service, keep each
+    // item in the file store. A later session that has Secret Service
+    // still reads it there.
+    #[test]
+    fn a_session_with_no_secret_service_uses_the_file_store() {
+        for absent in [
+            Cause::Unreachable("no session bus answered".into()),
+            Cause::NoProvider("the session bus has no Secret Service".into()),
+        ] {
+            let host = host();
+            let files = Place::Files(host.dir.clone());
+            host.service.set_failure(Some(absent.clone()));
+            assert_eq!(host.items.lookup(ONE).unwrap(), None);
+            assert_eq!(host.items.store_placed("one", ONE, b"v").unwrap(), files);
+            assert!(host.service.is_empty());
+            let (place, secret) = host.items.lookup_placed(ONE).unwrap().unwrap();
+            assert_eq!((&place, secret.as_slice()), (&files, &b"v"[..]));
+            assert_eq!(
+                host.items.attribute_values_placed(ONE, "id").unwrap(),
+                vec![("one".to_owned(), files.clone())]
+            );
+
+            host.service.set_failure(None);
+            assert_eq!(host.items.lookup_placed(ONE).unwrap().unwrap().0, files);
+            assert_eq!(host.items.clear(ONE).unwrap(), 1);
+            assert_eq!(host.items.lookup(ONE).unwrap(), None);
+        }
+    }
+
+    // A Secret Service with no default collection answers each read and
+    // takes no write, so only the write goes to the file store.
+    #[test]
+    fn a_secret_service_with_no_default_collection_writes_to_the_file_store() {
+        let host = host();
+        host.service.set_no_collection(true);
+        assert_eq!(
+            host.items.store_placed("one", ONE, b"v").unwrap(),
+            Place::Files(host.dir.clone())
+        );
+        assert!(host.service.is_empty());
+        assert_eq!(host.items.lookup(ONE).unwrap().unwrap().as_slice(), b"v");
+    }
+
+    // Both stores can hold an item under the same attributes. The one in
+    // Secret Service is read and listed, and a removal takes both.
+    #[test]
+    fn secret_service_wins_when_both_stores_hold_an_item() {
+        let host = host();
+        host.service
+            .set_failure(Some(Cause::Unreachable("no bus".into())));
+        host.items.store("one", ONE, b"in the file store").unwrap();
+        host.service.set_failure(None);
+        host.items.store("one", ONE, b"in secret service").unwrap();
+        assert_eq!(host.service.len(), 1);
+
+        let (place, secret) = host.items.lookup_placed(ONE).unwrap().unwrap();
+        assert_eq!(place, Place::SecretService);
+        assert_eq!(secret.as_slice(), b"in secret service");
+        assert_eq!(
+            host.items.attribute_values_placed(ONE, "id").unwrap(),
+            vec![("one".to_owned(), Place::SecretService)]
+        );
+        assert_eq!(host.items.clear(ONE).unwrap(), 2);
+        assert!(host.service.is_empty());
+        assert_eq!(host.items.lookup(ONE).unwrap(), None);
+    }
+
+    // A Secret Service that is there and does not serve the call stays an
+    // error. Nothing is written to the file store, and nothing is removed
+    // from it.
+    #[test]
+    fn a_secret_service_that_is_there_never_falls_back() {
+        let host = host();
+        host.service
+            .set_failure(Some(Cause::Unreachable("no bus".into())));
+        host.items.store("one", ONE, b"kept").unwrap();
+        let two = [("service", "dev.minimal.test"), ("id", "two")];
+        for failure in [
+            Cause::Locked("locked".into()),
+            Cause::NoAnswer(Duration::from_secs(60)),
+            Cause::Unsettled("unsettled".into()),
+            Cause::Other("failed".into()),
+        ] {
+            host.service.set_failure(Some(failure.clone()));
+            assert_eq!(host.items.lookup(ONE), Err(failure.clone()));
+            assert_eq!(host.items.store("two", &two, b"v"), Err(failure.clone()));
+            assert_eq!(host.items.clear(ONE), Err(failure.clone()));
+            assert_eq!(host.items.attribute_values(ONE, "id"), Err(failure.clone()));
+        }
+        host.service.set_failure(None);
+        // A locked keyring that lists a matching item stops the removal
+        // before the file store loses its own.
+        host.items.store("one", ONE, b"in secret service").unwrap();
+        host.service.set_locked(true);
+        assert!(matches!(host.items.clear(ONE), Err(Cause::Locked(_))));
+        host.service.set_locked(false);
+        host.service
+            .set_failure(Some(Cause::Unreachable("no bus".into())));
+        assert_eq!(host.items.lookup(ONE).unwrap().unwrap().as_slice(), b"kept");
+        assert_eq!(host.items.lookup(&two).unwrap(), None);
+    }
+
+    // The real client in a session with no bus: the item goes to the file
+    // store and is read back, with no D-Bus in the test.
+    #[test]
+    fn a_session_with_no_bus_stores_in_the_file_store() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("secrets");
+        let items = HostItems::over(
+            SessionItems::new().at("unix:path=/nonexistent/bus"),
+            AgeItems::at(dir.clone(), root.path().join("secrets-identity.txt")),
+        );
+        assert_eq!(
+            items.store_placed("one", ONE, b"v").unwrap(),
+            Place::Files(dir.clone())
+        );
+        assert_eq!(items.lookup(ONE).unwrap().unwrap().as_slice(), b"v");
+        assert_eq!(
+            Place::Files(dir.clone()).to_string(),
+            format!("the encrypted file store in {}", dir.display())
+        );
+        assert_eq!(Place::SecretService.to_string(), "Secret Service");
     }
 }
