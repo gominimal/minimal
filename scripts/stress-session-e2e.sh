@@ -151,13 +151,15 @@ fi
 echo "minted $count/$N sessions concurrently"
 
 # Every minted session must be listed — the daemon tracked all N under load.
-listing="$(mnl ls --raw 2>/dev/null || true)"
+# The ids `min box list --all -o json` lists, one per line (`min ls --raw`
+# is gone since #3937).
+listing="$(mnl box list --all -o json 2>/dev/null | jq -r '.[] | .id // empty' || true)"
 for sid in $sids; do
   printf '%s\n' "$listing" | grep -Fqx "$sid" \
-    || { echo "::error::session $sid missing from 'min ls --raw' after concurrent mint"; fail; }
+    || { echo "::error::session $sid missing from 'min box list --all' after concurrent mint"; fail; }
 done
 listed="$(printf '%s\n' "$listing" | grep -Ecx '[0-9a-f-]{36}' || true)"
-echo "all $N sessions listed (min ls --raw reports $listed)"
+echo "all $N sessions listed (min box list --all reports $listed)"
 
 # Bulk teardown: one `min host stop <host> --force` must stop every box, then
 # take the daemon (and, on a VM lane, the guest) down cleanly despite N live

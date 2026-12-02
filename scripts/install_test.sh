@@ -208,6 +208,11 @@ case "${1:-}" in
     ls)
         # `ls --raw` prints one session id per line: those in
         # $HOME/sessions.ids, else session-alpha while sessions are live.
+        # $HOME/ls_raw.gone: a min from after #3937, which has no `--raw`.
+        if [ "${2:-}" = --raw ] && [ -f "$HOME/ls_raw.gone" ]; then
+            echo "error: unexpected argument '--raw' found" >&2
+            exit 2
+        fi
         if [ "${2:-}" = --raw ]; then
             if [ -f "$HOME/sessions.ids" ]; then
                 cat "$HOME/sessions.ids"
@@ -261,7 +266,15 @@ case "${1:-}" in
         if [ -f "$HOME/boxlist.unreached" ]; then
             echo "Could not reach host local1; its boxes are not listed." >&2
         fi
-        if [ -f "$HOME/sessions.live" ]; then
+        if [ -f "$HOME/sessions.live" ] && [ -s "$HOME/sessions.ids" ]; then
+            # The ids in $HOME/sessions.ids, each a running box, with a
+            # build box whose id is null beside them.
+            printf '['
+            while read -r _sid; do
+                printf '\n  {\n    "id": "%s",\n    "state": "running"\n  },' "$_sid"
+            done <"$HOME/sessions.ids"
+            printf '\n  {\n    "id": null,\n    "state": "running"\n  }\n]\n'
+        elif [ -f "$HOME/sessions.live" ]; then
             printf '[\n  {\n    "id": "session-alpha",\n    "state": "running"\n  }\n]\n'
         else
             printf '[\n  {\n    "id": "session-beta",\n    "state": "stopped"\n  }\n]\n'
@@ -2111,6 +2124,28 @@ stop --force" "$(cat "$HL10/stop.calls")" \
         "the closing stop is graceful first, then forced on the second yes (R5.5)"
     check "$h_minimald" "$(hash_file "$HL10/daemon.running")" \
         "the daemon the run leaves is the one just installed (R5.5)"
+
+    # The same upgrade with a min from after #3937, which has no
+    # `ls --raw`: the installer reads the ids from `min box list --all -o json`
+    # instead, and the closing stop still asks about the new session.
+    HL10R="$root/hl10r"; mkdir -p "$HL10R"
+    stage_live_upgrade "$HL10R" livenewsessionyesnoraw
+    printf 'stale\n' >"$HL10R/daemon.running"
+    : >"$HL10R/daemon.reconnect"
+    : >"$HL10R/ls_raw.gone"
+    printf 'session-beta\n' >"$HL10R/respawn.sessions"
+    printf 'y\n' >"$root/tty-yes10r"
+    TTY_FILE="$root/tty-yes10r"
+    run livenewsessionyesnoraw "$HL10R"
+    TTY_FILE=
+    check 0 "$rc" "an upgrade whose min has no ls --raw exits 0 (#3937)"
+    check 2 "$(grep -c "Continue?" "$OUT")" \
+        "with no ls --raw, a session opened after the pre-swap yes is asked about again (#3937)"
+    check "stop
+stop --force
+stop
+stop --force" "$(cat "$HL10R/stop.calls")" \
+        "with no ls --raw, the closing stop is graceful first, then forced on the second yes (#3937)"
 
     # The same session, but the terminal is gone after the pre-swap yes: the
     # closing stop never forces it. The session survives, and the user is

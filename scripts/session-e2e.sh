@@ -1080,6 +1080,18 @@ mnl() {
   fi
 }
 
+# The ids of the boxes `min box list --all -o json` lists, one per line: what
+# `min ls --raw` printed before #3937 removed it. A build box's row has no id
+# and prints none. Fails with the listing's own status when it fails.
+box_ids() {
+  local json
+  json="$(mnl box list --all -o json)" || return $?
+  printf '%s\n' "$json" | python3 -c 'import json, sys
+for row in json.load(sys.stdin):
+    if row.get("id"):
+        print(row["id"])'
+}
+
 # The local host that `min host stop` stops: the name `min host list` prints
 # for this lane's daemon. A VM lane runs it in the default VM of the first
 # VM host, and the native lane on the first native host. A second daemon
@@ -1707,7 +1719,7 @@ box_exited_check() {
 }
 
 # Destroys box $1 (an id or a name) and asserts it is no longer listed. $2
-# is the id to look for in `min ls --raw`, $3 names the leg for the error.
+# is the id to look for in `min box list --all`, $3 names the leg for the error.
 # `--force`: the box can hold in-session files, and without a terminal a
 # destroy of such a box refuses unless `--force` confirms it.
 destroy_box_and_assert_gone() {
@@ -1718,7 +1730,7 @@ destroy_box_and_assert_gone() {
     fail
   }
   # Capture, then match: `| grep -q` exits early and SIGPIPEs the producer.
-  listed="$(mnl ls --raw 2>/dev/null || true)"
+  listed="$(box_ids 2>/dev/null || true)"
   if printf '%s\n' "$listed" | grep -Fqx "$id"; then
     echo "::error::$leg: box $id is still listed after 'min box rm --force $box'"
     fail
@@ -1785,8 +1797,8 @@ proof_shared_session
 echo "::endgroup::"
 
 # The session must be listed.
-mnl ls --raw 2>/dev/null | grep -Fqx "$sid" \
-  || { echo "::error::'min ls --raw' does not list new session $sid"; fail; }
+box_ids 2>/dev/null | grep -Fqx "$sid" \
+  || { echo "::error::'min box list --all' does not list new session $sid"; fail; }
 
 # Warm: the daemon is up; a second CLI call must succeed without respawning.
 t0=$(now_ms)
@@ -2331,7 +2343,7 @@ mnl box rm --force "$stop_sid" </dev/null >"$WORK/box-exec-rm.out" 2>&1 || {
   cat "$WORK/box-exec-rm.out" 2>/dev/null || true
   fail
 }
-listed="$(mnl ls --raw 2>/dev/null || true)"
+listed="$(box_ids 2>/dev/null || true)"
 if printf '%s\n' "$listed" | grep -Fqx "$stop_sid"; then
   echo "::error::box $stop_sid is still listed after 'min box rm'"
   fail
@@ -2553,7 +2565,8 @@ ls_json="$(mnl ls --json 2>"$WORK/ls-json.err")" \
 # exit SIGPIPEs the producer under pipefail and reads as "not found".
 if ! printf '%s' "$ls_json" | python3 -c '
 import json, sys
-names = [s.get("name") for s in json.load(sys.stdin)["sessions"]]
+# `min ls --json` writes the `min/v1/box` array (#3937).
+names = [b.get("name") for b in json.load(sys.stdin)]
 want, old = sys.argv[1], sys.argv[2]
 if want not in names:
     sys.exit("renamed name not listed")
@@ -6683,11 +6696,11 @@ STUB
         ;;
     esac
     echo "hint: $(head -n1 "$np_hint_err")"
-    mnl ls --raw 2>/dev/null | grep -Fqx "$np_hint_sid" || {
+    box_ids 2>/dev/null | grep -Fqx "$np_hint_sid" || {
       echo "::error::the session activated through --network no-net is not listed"
       exit 1
     }
-    echo "step: min ls --raw lists the legacy-spelling session → exit 0"
+    echo "step: min box list --all lists the legacy-spelling session → exit 0"
     mnl box rm --force "$np_hint_sid" >/dev/null 2>&1 || true
     echo "step: min box rm --force (the hint probe's throwaway) → exit 0"
 
@@ -7489,7 +7502,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     cat "$WORK/dirty-refuse.err" 2>/dev/null || true
     fail
   fi
-  listed="$(mnl ls --raw 2>/dev/null || true)"
+  listed="$(box_ids 2>/dev/null || true)"
   if ! printf '%s\n' "$listed" | grep -Fqx "$sr_sid"; then
     echo "::error::the dirty gate refused 'min box rm $sr_sid', but the box is not listed any more"
     fail
@@ -8018,16 +8031,16 @@ __e2e_same_shell=yes' \
     fail
   fi
   # The detach chord leaves the session running, and it must survive it.
-  # Capture-then-match, never `mnl ls --raw | grep -q`: grep's early exit
+  # Capture-then-match, never `box_ids | grep -q`: grep's early exit
   # SIGPIPEs the CLI under pipefail, and a failed listing would read as a
   # gone session. On a miss, print what the listing said and its stderr so
-  # a failed `min ls` is told apart from a session that is truly gone.
+  # a failed listing is told apart from a session that is truly gone.
   hook_ls_status=0
-  hook_ls="$(mnl ls --raw 2>"$WORK/hooks-ls.err")" || hook_ls_status=$?
+  hook_ls="$(box_ids 2>"$WORK/hooks-ls.err")" || hook_ls_status=$?
   if ! printf '%s\n' "$hook_ls" | grep -Fq -- "$hook_sid"; then
     echo "::error::session gone after the detach chord"
-    echo "--- min ls --raw (exit $hook_ls_status) ---"; printf '%s\n' "$hook_ls"
-    echo "--- min ls --raw stderr ---"; cat "$WORK/hooks-ls.err" 2>/dev/null || true
+    echo "--- min box list --all (exit $hook_ls_status) ---"; printf '%s\n' "$hook_ls"
+    echo "--- min box list --all stderr ---"; cat "$WORK/hooks-ls.err" 2>/dev/null || true
     echo "--- attach transcript ---"; printf '%s\n' "$attach_out"
     echo "--- attach stderr ---"; cat "$WORK/hooks-attach.err" 2>/dev/null || true
     fail
@@ -8110,7 +8123,7 @@ exit' TERM=vt220 python3 "$ROOT/scripts/e2e-attach-pty.py" - \
     echo "on_destroy: output check skipped (guest-side daemon log)"
   fi
   # Lane-agnostic half: a failing teardown hook must not keep the session.
-  if mnl ls --raw 2>/dev/null | grep -q -- "$hook_sid"; then
+  if box_ids 2>/dev/null | grep -q -- "$hook_sid"; then
     echo "::error::a failing on_destroy hook blocked the teardown"
     fail
   fi
@@ -8638,7 +8651,7 @@ if [[ "$relay_out" != *"RELAY_SIZE[41 117]"* ]]; then
   echo "--- transcript ---"; printf '%s\n' "$relay_out"
   fail
 fi
-if ! mnl ls --raw 2>/dev/null | grep -Fqx "$relay_sid"; then
+if ! box_ids 2>/dev/null | grep -Fqx "$relay_sid"; then
   echo "::error::the session is gone after the detach chord"
   fail
 fi
@@ -8890,7 +8903,7 @@ if [ -n "$HOOK_RESTART_SID" ]; then
       fail
     fi
   fi
-  if mnl ls --raw 2>/dev/null | grep -q -- "$HOOK_RESTART_SID"; then
+  if box_ids 2>/dev/null | grep -q -- "$HOOK_RESTART_SID"; then
     echo "::error::the hooks-restart session survived its destroy"
     fail
   fi
@@ -30986,7 +30999,7 @@ run_mock_bucket_install() {
 # switch resolution must come from the installed prefixes alone. Stops any
 # daemon under the harness's state base; then activates a VM box and checks
 # the outcome: the CLI's last stdout line is the new session's UUID, and
-# `min ls --raw` lists it. Prints the UUID on stdout — every diagnostic goes
+# `min box list --all` lists it. Prints the UUID on stdout — every diagnostic goes
 # to STDERR, so the capture keeps only the id. Returns nonzero on any
 # failure; the caller (in its install-proof subshell) unwinds with
 # `exit 1`, printing any extra diagnostics of its own first.
@@ -31015,8 +31028,8 @@ drive_installed_vm_pair() {
     echo "::error::activate's last stdout line is not a session UUID: '$dvp_sid'" >&2
     return 1
   fi
-  if ! mnl ls --raw 2>/dev/null | grep -Fqx "$dvp_sid"; then
-    echo "::error::'min ls --raw' does not list $dvp_ls_label $dvp_sid" >&2
+  if ! box_ids 2>/dev/null | grep -Fqx "$dvp_sid"; then
+    echo "::error::'min box list --all' does not list $dvp_ls_label $dvp_sid" >&2
     return 1
   fi
   printf '%s\n' "$dvp_sid"
@@ -31379,7 +31392,7 @@ proof_linux_stock_install_runs_vm_boxes() {
       echo "::error::could not destroy the stock-installed VM session $sb_sid"
       exit 1
     }
-    if mnl ls --raw 2>/dev/null | grep -Fqx "$sb_sid"; then
+    if box_ids 2>/dev/null | grep -Fqx "$sb_sid"; then
       echo "::error::the stock-installed VM session survived its destroy"
       exit 1
     fi
@@ -31864,38 +31877,34 @@ proof_two_named_vms_on_one_machine() {
     || { echo "::error::'min ls' — no flag — failed on a two-VM host"
          echo "--- stderr ---"; cat "$WORK/two-vm-ls.err" 2>/dev/null || true
          fail; }
-  # The table's VM column: each box's row names the VM it lives on. awk
-  # field compare again — the column is padded, and a name can be a prefix.
-  if ! printf '%s\n' "$tw_ls" | awk -v vm=default -v sid="$tw_a_sid" \
-       '$1 == vm && $2 == sid { found = 1 } END { exit !found }'; then
-    echo "::error::min ls does not show box A's row attributed to VM default (NET-057)"
-    echo "--- min ls output ---"; printf '%s\n' "$tw_ls"
-    fail
-  fi
-  if ! printf '%s\n' "$tw_ls" | awk -v vm="$tw_name" -v sid="$tw_b_sid" \
-       '$1 == vm && $2 == sid { found = 1 } END { exit !found }'; then
-    echo "::error::min ls does not show box B's row attributed to VM $tw_name (NET-057)"
-    echo "--- min ls output ---"; printf '%s\n' "$tw_ls"
-    fail
-  fi
-  printf '%s\n' "$tw_ls" | sed 's/^/  /'
-  # The machine surface of the same statement: `min ls --json` stays ONE
-  # object whose single sessions array carries every VM's boxes, each
-  # attributed — a pipeline parsing `.sessions` sees both VMs without ever
-  # knowing a flag (crates/minimal/src/cmd/list.rs).
-  for tw_vm in default "$tw_name"; do
-    tw_json_has="$(mnl ls --json 2>/dev/null | python3 -c '
+  # NET-057 (amended by Karl's ruling on #3937): each box's host — its VM —
+  # shows in `min ls -o wide` and always in the JSON, as `host`. The default
+  # VM is the host local-minvmd0, and a named VM is <vm>.local-minvmd0.
+  tw_json="$(mnl ls --json 2>"$WORK/two-vm-ls-json.err")" \
+    || { echo "::error::'min ls --json' failed on a two-VM host"
+         cat "$WORK/two-vm-ls-json.err" 2>/dev/null || true
+         fail; }
+  if ! printf '%s' "$tw_json" | python3 -c '
 import json, sys
-doc = json.load(sys.stdin)
-print("yes" if any(s.get("vm") == sys.argv[1] for s in doc["sessions"]) else "no")' \
-      "$tw_vm" 2>/dev/null || true)"
-    if [ "$tw_json_has" != "yes" ]; then
-      echo "::error::min ls --json's one sessions array does not attribute a box to VM '$tw_vm' (NET-057)"
-      mnl ls --json 2>&1 | head -40 || true
-      fail
-    fi
-  done
-  echo "min ls --json: both VMs' boxes in one sessions array, each entry attributed to its VM"
+hosts = {b.get("id"): b.get("host") for b in json.load(sys.stdin)}
+a, b, vm = sys.argv[1], sys.argv[2], sys.argv[3]
+if hosts.get(a) != "local-minvmd0":
+    sys.exit("box A is on %r, not local-minvmd0" % hosts.get(a))
+if hosts.get(b) != vm + ".local-minvmd0":
+    sys.exit("box B is on %r, not %s.local-minvmd0" % (hosts.get(b), vm))
+' "$tw_a_sid" "$tw_b_sid" "$tw_name"; then
+    echo "::error::min ls --json does not attribute each box to its VM's host (NET-057)"
+    printf '%s\n' "$tw_json" | head -60
+    fail
+  fi
+  tw_wide="$(mnl ls -o wide 2>/dev/null || true)"
+  if ! printf '%s\n' "$tw_wide" | grep -F -- "$tw_b_sid" | grep -Fq -- "  $tw_name.local-minvmd0  "; then
+    echo "::error::min ls -o wide does not show box B's host $tw_name.local-minvmd0 (NET-057)"
+    echo "--- min ls -o wide ---"; printf '%s\n' "$tw_wide"
+    fail
+  fi
+  printf '%s\n' "$tw_wide" | sed 's/^/  /'
+  echo "min ls: each box's host names its VM, in -o wide and in the JSON"
 
   # ---- NET-059's discovery: two published ports, one per VM ----------------
   tw_port_a="$(two_vm_ls_proxy_port default "$tw_ls")"
@@ -32455,7 +32464,7 @@ while True:
 #     default VM stops and frees the preferred port, the named VM takes it
 #     back, and its `HOSTNAME PROXY` row lists both ports. A request through
 #     each port reaches the box.
-#   * a stopped VM's boxes stay in `min ls`, marked `(stopped)`.
+#   * a stopped VM's boxes stay in `min ls`, each `stopped` (NET-152).
 #   * inside a box, `min net expose --public` and an expose outside the
 #     box's --dynamic-range are refused, and each refusal says nothing was
 #     published.
@@ -32572,31 +32581,38 @@ proof_ls_and_box_commands_tell_the_truth() {
     echo "check: $1: $line"
   }
 
-  # The cells of one box's row in a `min ls` table, as `VM|ADDRESS|STATUS|EGRESS`.
-  # The columns are cut at the header's own offsets, so a cell with spaces in
-  # it (`lsvm (stopped)`, `deny-all (default)`) stays whole.
+  # The cells of one box's row in a `min ls -o wide` table, as
+  # `VM|ADDRESS|STATE|EGRESS`. The VM is read from the HOST cell: the default
+  # VM is the host local-minvmd0, and a named VM is <vm>.local-minvmd0. The
+  # columns are cut at the header's own offsets (a header column is the
+  # text between runs of two spaces), so a cell with spaces in it
+  # (`deny-all (default)`) stays whole.
   lt_ls_cells() {
     printf '%s\n' "$2" | python3 -c '
-import sys
+import re, sys
 name = sys.argv[1]
 lines = sys.stdin.read().splitlines()
-header = next((l for l in lines if "SESSION ID" in l and "EGRESS" in l), None)
+header = next((l for l in lines if l.startswith("ID ") and "EGRESS" in l), None)
 if header is None:
     sys.exit(0)
-cols = ["VM", "SESSION ID", "NAME", "ADDRESS", "STATUS", "EGRESS", "TITLE"]
-starts = {c: header.find(c) for c in cols}
+cols = [(m.group(0), m.start()) for m in re.finditer(r"\S+(?: \S+)*", header)]
+starts = {c: s for c, s in cols}
 def cell(row, col):
-    start = starts[col]
+    start = starts.get(col, -1)
     if start < 0:
         return ""
     later = sorted(s for s in starts.values() if s > start)
     end = later[0] if later else len(row)
     return row[start:end].strip()
+def vm(host):
+    if host == "local-minvmd0":
+        return "default"
+    return host[: -len(".local-minvmd0")] if host.endswith(".local-minvmd0") else host
 for row in lines:
     if row is header or "  " not in row:
         continue
     if cell(row, "NAME") == name:
-        print("|".join(cell(row, c) for c in ["VM", "ADDRESS", "STATUS", "EGRESS"]))
+        print("|".join([vm(cell(row, "HOST")), cell(row, "ADDRESS"), cell(row, "STATE"), cell(row, "EGRESS")]))
         break
 ' "$1"
   }
@@ -32727,8 +32743,8 @@ for row in lines:
   echo "responder: $lt_b answers 127.0.0.1:$lt_port with $lt_marker"
 
   # ---- `min ls`: every box on every VM, with its address and egress -------
-  lt_run ls mnl ls
-  lt_want_rc ok "min ls with both VMs running"
+  lt_run ls mnl ls -o wide
+  lt_want_rc ok "min ls -o wide with both VMs running"
   local lt_ls="$LT_OUT" lt_cells_a lt_cells_b
   lt_cells_a="$(lt_ls_cells "$lt_a" "$lt_ls")"
   lt_cells_b="$(lt_ls_cells "$lt_b" "$lt_ls")"
@@ -32932,13 +32948,13 @@ $LT_ERR"
   TWO_VM_NAME=""
   # `min ls` starts the default VM again and lists the stopped VM's box from
   # its persisted record.
-  lt_run ls-stopped mnl ls
-  lt_want_rc ok "min ls with VM $lt_vm stopped"
+  lt_run ls-stopped mnl ls -o wide
+  lt_want_rc ok "min ls -o wide with VM $lt_vm stopped"
   lt_cells_b="$(lt_ls_cells "$lt_b" "$LT_OUT")"
   echo "check: min ls row for $lt_b: ${lt_cells_b:-<missing>}"
-  if [ "$(printf '%s' "$lt_cells_b" | cut -d'|' -f1)" != "$lt_vm (stopped)" ] \
+  if [ "$(printf '%s' "$lt_cells_b" | cut -d'|' -f1)" != "$lt_vm" ] \
      || [ "$(printf '%s' "$lt_cells_b" | cut -d'|' -f3)" != stopped ]; then
-    echo "::error::min ls does not list $lt_b as a stopped box on '$lt_vm (stopped)'"
+    echo "::error::min ls does not list $lt_b as a stopped box on VM '$lt_vm' (NET-152)"
     printf '%s\n' "$LT_OUT"
     lt_fail
   fi
