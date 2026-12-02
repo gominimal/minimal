@@ -2101,7 +2101,7 @@ mod tests {
         std::fs::create_dir_all(config.path().join("minimal")).unwrap();
         std::fs::write(
             config.path().join("minimal/config.toml"),
-            "[secret-store-rules.npm-token]\nupstream = [\"registry.npmjs.org\"]\n\
+            "[secret-store-rules.npm-token]\nauthorities = [\"registry.npmjs.org\"]\n\
              header = \"Authorization\"\nprefix = \"Bearer \"\n",
         )
         .unwrap();

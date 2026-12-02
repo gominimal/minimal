@@ -2432,17 +2432,17 @@ pub struct SecretSetArgs {
         conflicts_with = "preset",
         requires = "form"
     )]
-    pub upstream: Vec<String>,
+    pub authority: Vec<String>,
     /// The HTTP header that carries the secret
-    #[arg(long, value_name = "NAME", group = "form", requires = "upstream")]
+    #[arg(long, value_name = "NAME", group = "form", requires = "authority")]
     pub header: Option<String>,
     /// Text sent before the secret in the header, such as "Bearer "
     #[arg(long, value_name = "TEXT", requires = "header")]
     pub prefix: Option<String>,
     /// Send the secret as this basic authentication field: user or password
-    #[arg(long, value_name = "FIELD", group = "form", requires = "upstream")]
+    #[arg(long, value_name = "FIELD", group = "form", requires = "authority")]
     pub basic_auth: Option<String>,
-    /// Use the upstream and header of a known service: anthropic,
+    /// Use the authorities and header of a known service: anthropic,
     /// anthropic-api-key, cloudflare, linear or sentry
     #[arg(long, value_name = "NAME", conflicts_with_all = ["header", "prefix", "basic_auth"])]
     pub preset: Option<String>,

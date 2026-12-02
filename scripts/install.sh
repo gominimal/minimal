@@ -709,6 +709,68 @@ maybe_remove_finalize_install() {
 
 # --- Uninstall (walk the install record and undo it) -----------------------
 
+# A path with `.`, `..` and repeated slashes folded away, by text alone: no
+# component has to exist, so a dangling link's target folds too. A `..` above
+# `/` stays at `/`. Absolute paths only.
+fold_path() {
+    printf '%s\n' "$1" | awk -F/ '{
+        n = 0
+        for (i = 2; i <= NF; i++) {
+            if ($i == "" || $i == ".") continue
+            if ($i == "..") { if (n > 0) n--; continue }
+            part[++n] = $i
+        }
+        out = ""
+        for (i = 1; i <= n; i++) out = out "/" part[i]
+        print (out == "" ? "/" : out)
+    }'
+}
+
+# The pre-rewrite installer linked `minimal` and `minctl` in the bin dir into
+# ~/.minimal/shim/. This installer places neither name, so after an upgrade
+# those links dangle and typing either name fails with "No such file or
+# directory" (R9.5). Remove a link only while its target, read from the bin
+# dir's physical path when it is relative and folded with fold_path, lies
+# inside ~/.minimal/shim/. $HOME is matched as spelled and as its physical path. Any
+# other link or file at those names is the user's. The shim tree itself is
+# not touched. Sets shim_links_removed for the uninstall summary.
+remove_shim_links() {
+    shim_links_removed=0
+    _sl_phys="$(cd "$HOME" 2>/dev/null && pwd -P)" || _sl_phys=
+    # A relative target climbs from where the bin dir really is, so it is
+    # read from the bin dir's physical path.
+    _sl_base="$(cd "$bindir" 2>/dev/null && pwd -P)" || _sl_base="$bindir"
+    for _sl in minimal minctl; do
+        _sl_path="$bindir/$_sl"
+        [ -L "$_sl_path" ] || continue
+        _sl_to="$(readlink "$_sl_path")" || continue
+        case "$_sl_to" in
+            /*) ;;
+            *) _sl_to="$_sl_base/$_sl_to" ;;
+        esac
+        _sl_to="$(fold_path "$_sl_to")"
+        _sl_in=0
+        # Quoted, one value each: an unquoted list would glob a $HOME that
+        # holds `*`, `?` or `[`.
+        for _sl_home in "$HOME" "$_sl_phys"; do
+            [ -n "$_sl_home" ] || continue
+            case "$_sl_to" in
+                "$(fold_path "$_sl_home")/.minimal/shim/"*) _sl_in=1 ;;
+            esac
+        done
+        [ "$_sl_in" -eq 1 ] || continue
+        if [ "$dry_run" -eq 1 ]; then
+            row "old $_sl link" "would remove" "$(tilde "$_sl_path")"
+            shim_links_removed=$((shim_links_removed + 1))
+        elif rm -f "$_sl_path" 2>/dev/null; then
+            row "old $_sl link" removed "$(tilde "$_sl_path")"
+            shim_links_removed=$((shim_links_removed + 1))
+        else
+            say "  warning: could not remove $(tilde "$_sl_path"), a link into ~/.minimal/shim"
+        fi
+    done
+}
+
 # Offline teardown driven solely by the local install record. The record
 # is a tab-delimited table of `component<TAB>dest<TAB>manifest-hash<TAB>installed-hash`
 # rows, where `dest` is absolute and `installed-hash` is the SHA-256 of the bytes
@@ -724,8 +786,15 @@ do_uninstall() {
 
     # No record means nothing to undo (or it is already gone). Absence is
     # success, so a second --uninstall is a clean no-op.
+    # The shim installer's links (R9.5) are not in any record, so they are
+    # handled here too.
     if [ ! -f "$record" ]; then
-        say "uninstall: nothing to uninstall (no install record at $(tilde "$record"))"
+        remove_shim_links
+        if [ "$shim_links_removed" -eq 0 ]; then
+            say "uninstall: nothing to uninstall (no install record at $(tilde "$record"))"
+        else
+            say "uninstall: no install record at $(tilde "$record"), so nothing else to uninstall"
+        fi
         return 0
     fi
     say ""
@@ -835,6 +904,10 @@ do_uninstall() {
         # does mean a block survives, which the record teardown below must see.
         strip_rc_block "$_rc" || kept_rc=1
     done
+
+    # The shim installer's leftover links (R9.5), counted as removed.
+    remove_shim_links
+    removed=$((removed + shim_links_removed))
 
     # The `min` registration also lives on inside zsh's compinit dump
     # (see zcompdump above); left behind, the first `min <tab>` in every new
@@ -1268,6 +1341,12 @@ ver_from_0_8() {
     [ "${_vf% *}" -gt 0 ] || [ "${_vf#* }" -ge 8 ]
 }
 
+# client_version — the X.Y.Z that a `min version` on stdin reports, or empty.
+client_version() {
+    sed -n 's/^Client: minimal v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' \
+        | head -n 1
+}
+
 # installed_key <dir> — the `key` the installer wrote into <dir>/install.toml:
 # the version it installed.
 installed_key() {
@@ -1280,10 +1359,24 @@ installed_key() {
 # format_version above 0. The key is read from $box_state, not $state_dir:
 # the two differ when XDG_STATE_HOME is relative, and the refusal's `mv`
 # moves $box_state. A key left in $state_dir would repeat the refusal.
+#
+# A nightly or candidate installed by its commit hash writes the hash as the
+# key, which places no version. The `min` that install put in $bindir does,
+# so it is asked, once per run. The box index alone cannot answer for the VM
+# provider: there it is inside the VM's data volume, not under $box_state.
 state_from_0_8() {
     _sk="$(installed_key "$box_state")"
     if [ -n "$_sk" ] && ver_from_0_8 "$_sk"; then
         return 0
+    fi
+    if [ -n "$_sk" ] && ! ver_mm "$_sk" >/dev/null && [ -x "$bindir/min" ]; then
+        if [ -z "${_sk_min_asked:-}" ]; then
+            _sk_min_asked=1
+            _sk_min="$("$bindir/min" version </dev/null 2>/dev/null | client_version)" || _sk_min=
+        fi
+        if [ -n "$_sk_min" ] && ver_from_0_8 "$_sk_min"; then
+            return 0
+        fi
     fi
     [ -f "$box_state/sessions/index.json" ] \
         && grep -q '"format_version"[[:space:]]*:[[:space:]]*[1-9]' "$box_state/sessions/index.json"
@@ -1474,12 +1567,6 @@ awk -v o="$os" -v a="$arch" \
 [ -s "$applicable" ] || die "manifest lists no components for $os/$arch at version $VERSION"
 
 # --- Place the version on the 0.8 line ---------------------------------------
-
-# client_version — the X.Y.Z that a `min version` on stdin reports, or empty.
-client_version() {
-    sed -n 's/^Client: minimal v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' \
-        | head -n 1
-}
 
 # The 0.7 release the `min` on disk reports, or empty. That `min` is the
 # build that wrote the state, so it is the one to ask. An install.toml that
@@ -2158,6 +2245,9 @@ case "$shell_name" in
         add_rc_block "$HOME/.profile" "$posix_line"
         ;;
 esac
+
+# The shim installer's leftover `minimal` and `minctl` links (R9.5).
+remove_shim_links
 
 # The run's own receipt, closing the component table: what changed, what did
 # not, and how long it took. The record path stays on it — dim, but present:

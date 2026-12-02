@@ -302,8 +302,8 @@ fn refuse_set_args(args: &SecretSetArgs) -> anyhow::Result<()> {
 pub(crate) struct Preset {
     /// The name `--preset` takes.
     pub name: &'static str,
-    /// The one upstream authority.
-    pub upstream: &'static str,
+    /// The one authority.
+    pub authority: &'static str,
     /// The header the value goes in.
     pub header: &'static str,
     /// The text before the value, if any.
@@ -314,31 +314,31 @@ pub(crate) struct Preset {
 pub(crate) const PRESETS: [Preset; 5] = [
     Preset {
         name: "anthropic",
-        upstream: "api.anthropic.com",
+        authority: "api.anthropic.com",
         header: "Authorization",
         prefix: Some("Bearer "),
     },
     Preset {
         name: "anthropic-api-key",
-        upstream: "api.anthropic.com",
+        authority: "api.anthropic.com",
         header: "x-api-key",
         prefix: None,
     },
     Preset {
         name: "cloudflare",
-        upstream: "mcp.cloudflare.com",
+        authority: "mcp.cloudflare.com",
         header: "Authorization",
         prefix: Some("Bearer "),
     },
     Preset {
         name: "linear",
-        upstream: "mcp.linear.app",
+        authority: "mcp.linear.app",
         header: "Authorization",
         prefix: Some("Bearer "),
     },
     Preset {
         name: "sentry",
-        upstream: "mcp.sentry.dev",
+        authority: "mcp.sentry.dev",
         header: "Authorization",
         prefix: Some("Sentry-Bearer "),
     },
@@ -359,14 +359,14 @@ fn requested_rule(args: &SecretSetArgs) -> anyhow::Result<Option<StoreRuleConfig
         };
         return Ok(Some(StoreRuleConfig {
             store: None,
-            upstream: vec![preset.upstream.to_owned()],
+            authorities: vec![preset.authority.to_owned()],
             header: Some(preset.header.to_owned()),
             prefix: preset.prefix.map(str::to_owned),
             basic_auth: None,
             action: None,
         }));
     }
-    if args.upstream.is_empty()
+    if args.authority.is_empty()
         && args.header.is_none()
         && args.prefix.is_none()
         && args.basic_auth.is_none()
@@ -375,7 +375,7 @@ fn requested_rule(args: &SecretSetArgs) -> anyhow::Result<Option<StoreRuleConfig
     }
     Ok(Some(StoreRuleConfig {
         store: None,
-        upstream: args.upstream.clone(),
+        authorities: args.authority.clone(),
         header: args.header.clone(),
         prefix: args.prefix.clone(),
         basic_auth: args.basic_auth.clone(),
@@ -400,13 +400,13 @@ fn check_new_rule(id: &str, rule: &StoreRuleConfig, path: &Path) -> anyhow::Resu
         {
             format!(
                 "{host} is under {entry}, and a secret can never be sent to {entry} or a name \
-                 under it. Run the command again with another --upstream."
+                 under it. Run the command again with another --authority."
             )
         }
         StoreRuleRefusal::ModuleHost { host }
         | StoreRuleRefusal::MinimalInfrastructure { host, .. } => {
             format!(
-                "a secret can never be sent to {host}. Run the command again with another --upstream."
+                "a secret can never be sent to {host}. Run the command again with another --authority."
             )
         }
         StoreRuleRefusal::DeniedHeader { header } => format!(
@@ -418,7 +418,7 @@ fn check_new_rule(id: &str, rule: &StoreRuleConfig, path: &Path) -> anyhow::Resu
         ),
         StoreRuleRefusal::Malformed { field, value } => {
             let (flag, shape) = match *field {
-                "upstream" => ("--upstream", "a host name or host:port"),
+                "authorities" => ("--authority", "a host name or host:port"),
                 "header" => ("--header", "an HTTP header name"),
                 "basic_auth" => ("--basic-auth", "user or password"),
                 _ => ("--prefix", "text without control characters"),
@@ -427,7 +427,7 @@ fn check_new_rule(id: &str, rule: &StoreRuleConfig, path: &Path) -> anyhow::Resu
                 "the {flag} value {value:?} is not {shape}. Run the command again with another {flag}."
             )
         }
-        StoreRuleRefusal::Incomplete => "a rule needs at least one --upstream, and either \
+        StoreRuleRefusal::Incomplete => "a rule needs at least one --authority, and either \
              --header or --basic-auth. Run the command again with both."
             .to_owned(),
     };
@@ -458,8 +458,8 @@ fn rule_lines(rule: &StoreRuleConfig) -> String {
         Some(StoreAction::Deny) => "deny",
     };
     format!(
-        "  upstream:  {}\n  injection: {}\n  consent:   {consent}",
-        rule.upstream.join(", "),
+        "  authorities: {}\n  injection:   {}\n  consent:     {consent}",
+        rule.authorities.join(", "),
         injection(rule)
     )
 }
@@ -478,11 +478,11 @@ fn rule_change(id: &str, path: &Path, current: &StoreRuleConfig, new: &StoreRule
 /// names them.
 fn rule_diff(current: &StoreRuleConfig, new: &StoreRuleConfig) -> String {
     let mut changes = Vec::new();
-    if current.upstream != new.upstream {
+    if current.authorities != new.authorities {
         changes.push(format!(
-            "upstream {} becomes {}",
-            current.upstream.join(", "),
-            new.upstream.join(", ")
+            "authorities {} becomes {}",
+            current.authorities.join(", "),
+            new.authorities.join(", ")
         ));
     }
     let (from, to) = (injection(current), injection(new));
@@ -732,11 +732,6 @@ pub(crate) fn run_set_with_rule(
             "min secret set stored nothing: the value is empty. Run the command again and give a value."
         );
     }
-    // Before the rule is written, so a value the store cannot keep whole
-    // changes nothing.
-    store
-        .check_value(&value)
-        .context("min secret set stored nothing")?;
     let snapshot = match &mut write {
         None => None,
         Some((path, rule, line, notice)) => {
@@ -753,7 +748,7 @@ pub(crate) fn run_set_with_rule(
                 })?;
             tracing::info!(
                 id = %args.id,
-                upstream = %rule.upstream.join(", "),
+                authorities = %rule.authorities.join(", "),
                 file = %path.display(),
                 "secret-store rule written"
             );
@@ -766,7 +761,13 @@ pub(crate) fn run_set_with_rule(
         if matches!(e, StoreError::StagingLeft { .. }) {
             return Err(anyhow::Error::new(e));
         }
-        let mut message = format!("min secret set did not store {}", args.id);
+        // With no answer to the request, the store can still make the
+        // change, so "did not store" is not known.
+        let mut message = if matches!(e, StoreError::ChangeUnsettled { .. }) {
+            format!("min secret set cannot tell whether it stored {}", args.id)
+        } else {
+            format!("min secret set did not store {}", args.id)
+        };
         if let Some((path, snapshot)) = &snapshot {
             match crate::config::restore_config(snapshot) {
                 Ok(()) => {
@@ -793,13 +794,13 @@ pub(crate) fn run_set_with_rule(
     tracing::info!(store = store.name(), id = %args.id, "secret stored");
     writeln!(out, "{}", args.id)?;
     if let (Some(control), Some((_, rule, _, notice))) = (control, &mut write) {
-        recertify(control, &args.id, &rule.upstream, &mut **notice)?;
+        recertify(control, &args.id, &rule.authorities, &mut **notice)?;
     }
     Ok(())
 }
 
 /// Asks the proxy on `control` to re-certify its root after the rule for
-/// `id` was written, so a box created next trusts the rule's `upstream`
+/// `id` was written, so a box created next trusts the rule's `authorities`
 /// with no restart of the proxy (BEP-013, #2746). With no proxy running it
 /// says nothing, because `bep serve` issues its root from the current rules
 /// when it starts. A proxy that did not re-issue or publish the root is
@@ -807,7 +808,7 @@ pub(crate) fn run_set_with_rule(
 fn recertify(
     control: &Path,
     id: &str,
-    upstream: &[String],
+    authorities: &[String],
     notice: &mut dyn Write,
 ) -> anyhow::Result<()> {
     use crate::mint::{ControlClient, MintError};
@@ -833,12 +834,12 @@ fn recertify(
         reason,
         "the proxy did not re-certify its root for the secret-store rule"
     );
-    let upstream = upstream.join(", ");
+    let authorities = authorities.join(", ");
     writeln!(
         notice,
         "min secret set saved the rule for {id}. \
-         The Box Egress Proxy did not update its root certificate for {upstream}: {reason}. \
-         A box created before the proxy updates its root certificate does not reach {upstream}."
+         The Box Egress Proxy did not update its root certificate for {authorities}: {reason}. \
+         A box created before the proxy updates its root certificate does not reach {authorities}."
     )?;
     Ok(())
 }
@@ -886,8 +887,8 @@ pub(crate) fn run_list(
             writeln!(out)?;
         }
         let rule = rule_for(rules, store.name(), &item.id);
-        let (upstream, injection) = match rule {
-            Some(rule) => (rule.upstream.join(", "), injection(rule)),
+        let (authorities, injection) = match rule {
+            Some(rule) => (rule.authorities.join(", "), injection(rule)),
             None => (
                 "none (no [secret-store-rules] rule)".to_owned(),
                 "none".to_owned(),
@@ -907,7 +908,7 @@ pub(crate) fn run_list(
         };
         writeln!(out, "{}", item.id)?;
         writeln!(out, "  store:                 {}", store.name())?;
-        writeln!(out, "  upstream:              {upstream}")?;
+        writeln!(out, "  authorities:           {authorities}")?;
         writeln!(out, "  injection:             {injection}")?;
         writeln!(out, "  consent:               {consent}")?;
         writeln!(out, "  proxy reads it freely: {access}")?;
@@ -948,9 +949,14 @@ pub(crate) fn run_rm(
 ) -> anyhow::Result<()> {
     check_id(RM, &args.id)?;
     check_store(RM, args.store.as_deref())?;
-    let removed = store
-        .remove(&args.id)
-        .with_context(|| format!("min secret rm did not remove {}", args.id))?;
+    let removed = store.remove(&args.id).map_err(|e| {
+        let message = if matches!(e, StoreError::ChangeUnsettled { .. }) {
+            format!("min secret rm cannot tell whether it removed {}", args.id)
+        } else {
+            format!("min secret rm did not remove {}", args.id)
+        };
+        anyhow::Error::new(e).context(message)
+    })?;
     if !removed {
         bail!(
             "There is no secret named {} in {}. Run `min secret list` to see the stored names.",
@@ -1387,9 +1393,6 @@ mod tests {
         fn place(&self) -> String {
             "Secret Service".to_owned()
         }
-        fn check_value(&self, value: &[u8]) -> Result<(), StoreError> {
-            bep::store::check_secret_tool_value(value)
-        }
         fn binds_program(&self) -> bool {
             false
         }
@@ -1428,7 +1431,7 @@ mod tests {
                 String::from_utf8(out).unwrap(),
                 "claude
   store:                 keychain
-  upstream:              none (no [secret-store-rules] rule)
+  authorities:           none (no [secret-store-rules] rule)
   injection:             none
   consent:               none
   proxy reads it freely: yes, as every program you run can
@@ -1454,54 +1457,6 @@ mod tests {
         let mut out = Vec::new();
         run_list(&store, &StoreRules::new(), Err(&missing), &mut out).unwrap();
         assert_eq!(out, b"No secrets in Secret Service.\n");
-    }
-
-    // On Linux, `set` refuses a value that Secret Service would refuse or
-    // keep cut short through `secret-tool`, after the read and before the
-    // rule or the item is written, so nothing changes.
-    #[test]
-    fn secret_set_refuses_a_value_secret_tool_cannot_keep() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.toml");
-        std::fs::write(&path, EXISTING).unwrap();
-        let store = UserWideStore::default();
-        let cases: [(Vec<u8>, &str); 2] = [
-            (
-                vec![b'a'; bep::store::SECRET_TOOL_MAX_VALUE + 1],
-                "min secret set stored nothing: On Linux, `min secret` stores a value in \
-                 Secret Service through `secret-tool`, which keeps at most 8192 bytes, and \
-                 this value is 8193 bytes. Give a value of 8192 bytes or fewer.",
-            ),
-            (
-                b"\xff\x00\xfe".to_vec(),
-                "min secret set stored nothing: On Linux, `min secret` stores a value in \
-                 Secret Service through `secret-tool`, which keeps only UTF-8 text, and this \
-                 value is not valid UTF-8. Give the value as UTF-8 text.",
-            ),
-        ];
-        for (value, want) in cases {
-            let mut out = Vec::new();
-            let err = run_set_with_rule(
-                &store,
-                &set_args(&["linear", "--preset", "linear", "--yes"]),
-                Path::new(""),
-                ValueSource::Stdin,
-                &mut no_terminal,
-                &mut &value[..],
-                &mut out,
-                Some(RuleTarget {
-                    path: &path,
-                    confirm: &mut no_confirm,
-                    notice: &mut std::io::sink(),
-                    control: None,
-                }),
-            )
-            .expect_err("refused");
-            assert_eq!(format!("{err:#}"), want);
-            assert!(out.is_empty());
-            assert!(store.0.value("linear").is_none());
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), EXISTING);
-        }
     }
 
     #[test]
@@ -1558,14 +1513,14 @@ mod tests {
         let rules: StoreRules = toml::from_str(
             r#"
             [claude]
-            upstream = ["api.anthropic.com"]
+            authorities = ["api.anthropic.com"]
             header = "Authorization"
             prefix = "Bearer "
             action = "ask"
 
             [linear]
             store = "onepassword"
-            upstream = ["mcp.linear.app"]
+            authorities = ["mcp.linear.app"]
             basic_auth = "password"
             "#,
         )
@@ -1579,21 +1534,21 @@ mod tests {
         let expected = format!(
             "claude
   store:                 keychain
-  upstream:              api.anthropic.com
+  authorities:           api.anthropic.com
   injection:             header Authorization, prefix \"Bearer \"
   consent:               ask
   proxy reads it freely: yes, {p}
 
 linear
   store:                 keychain
-  upstream:              none (no [secret-store-rules] rule)
+  authorities:           none (no [secret-store-rules] rule)
   injection:             none
   consent:               none
   proxy reads it freely: yes, {p}
 
 sentry
   store:                 keychain
-  upstream:              none (no [secret-store-rules] rule)
+  authorities:           none (no [secret-store-rules] rule)
   injection:             none
   consent:               none
   proxy reads it freely: no
@@ -1949,10 +1904,10 @@ attributes:
         crate::config::read_config_parts(path).expect("parses").1
     }
 
-    fn header_rule(upstream: &str, header: &str, prefix: Option<&str>) -> StoreRuleConfig {
+    fn header_rule(authority: &str, header: &str, prefix: Option<&str>) -> StoreRuleConfig {
         StoreRuleConfig {
             store: None,
-            upstream: vec![upstream.to_owned()],
+            authorities: vec![authority.to_owned()],
             header: Some(header.to_owned()),
             prefix: prefix.map(str::to_owned),
             basic_auth: None,
@@ -1964,8 +1919,8 @@ attributes:
     /// rule for another item.
     const EXISTING: &str = "# my settings\n\
         [secrets]\nacknowledge_full_breadth_unenrolled = true\n\n\
-        [secret-store-rules.claude]\nupstream = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\naction = \"ask\"\n\n\
-        [secret-store-rules.other]\nupstream = [\"api.example.com\"]\nbasic_auth = \"password\"\n";
+        [secret-store-rules.claude]\nauthorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\naction = \"ask\"\n\n\
+        [secret-store-rules.other]\nauthorities = [\"api.example.com\"]\nbasic_auth = \"password\"\n";
 
     #[test]
     fn secret_set_writes_user_level_store_rule() {
@@ -1974,12 +1929,12 @@ attributes:
         let path = dir.path().join("config.toml");
         let store = MemorySecretStore::default();
 
-        // A new file, from --upstream and --header with --prefix.
+        // A new file, from --authority and --header with --prefix.
         let (result, out) = set_with_rule(
             &store,
             &[
                 "linear-key",
-                "--upstream",
+                "--authority",
                 "mcp.linear.app",
                 "--header",
                 "Authorization",
@@ -2010,16 +1965,16 @@ attributes:
         assert!(accepted.contains_key("linear-key"));
         assert!(!std::fs::read_to_string(&path).unwrap().contains("piped"));
 
-        // Basic auth, with two upstreams, into a file with other settings.
+        // Basic auth, with two authorities, into a file with other settings.
         // The hand-set rule for `claude` and the rest of the file stay.
         std::fs::write(&path, EXISTING).unwrap();
         let (result, _) = set_with_rule(
             &store,
             &[
                 "basic",
-                "--upstream",
+                "--authority",
                 "a.example.com",
-                "--upstream",
+                "--authority",
                 "b.example.com:8443",
                 "--basic-auth",
                 "user",
@@ -2037,7 +1992,7 @@ attributes:
             rules.get("basic"),
             Some(&StoreRuleConfig {
                 store: None,
-                upstream: vec!["a.example.com".into(), "b.example.com:8443".into()],
+                authorities: vec!["a.example.com".into(), "b.example.com:8443".into()],
                 header: None,
                 prefix: None,
                 basic_auth: Some("user".into()),
@@ -2144,7 +2099,7 @@ attributes:
             ),
         ];
         assert_eq!(PRESETS.len(), expected.len());
-        for (name, upstream, header, prefix) in expected {
+        for (name, authority, header, prefix) in expected {
             let id = format!("key-{name}");
             let (result, _) = set_with_rule(
                 &store,
@@ -2157,7 +2112,7 @@ attributes:
             result.unwrap();
             assert_eq!(
                 written_rules(&path).get(&id),
-                Some(&header_rule(upstream, header, prefix)),
+                Some(&header_rule(authority, header, prefix)),
                 "{name}"
             );
         }
@@ -2166,7 +2121,7 @@ attributes:
             &["--header", "x"][..],
             &["--prefix", "x"],
             &["--basic-auth", "user"],
-            &["--upstream", "a.example.com"],
+            &["--authority", "a.example.com"],
         ] {
             let mut argv = vec!["min", "secret", "set", "claude", "--preset", "anthropic"];
             argv.extend_from_slice(flags);
@@ -2221,7 +2176,7 @@ attributes:
             (
                 &[
                     "k",
-                    "--upstream",
+                    "--authority",
                     "api.github.com",
                     "--header",
                     "Authorization",
@@ -2229,17 +2184,17 @@ attributes:
                 "api.github.com",
             ),
             (
-                &["k", "--upstream", "host.min.internal", "--header", "X-Key"],
+                &["k", "--authority", "host.min.internal", "--header", "X-Key"],
                 "host.min.internal",
             ),
             (
-                &["k", "--upstream", "api.example.com", "--header", "Cookie"],
+                &["k", "--authority", "api.example.com", "--header", "Cookie"],
                 "the header Cookie",
             ),
             (
                 &[
                     "k",
-                    "--upstream",
+                    "--authority",
                     "api.example.com",
                     "--header",
                     "Proxy-Authorization",
@@ -2249,17 +2204,17 @@ attributes:
             (
                 &[
                     "k",
-                    "--upstream",
+                    "--authority",
                     "https://api.example.com/",
                     "--header",
                     "X-Key",
                 ],
-                "--upstream value \"https://api.example.com/\"",
+                "--authority value \"https://api.example.com/\"",
             ),
             (
                 &[
                     "k",
-                    "--upstream",
+                    "--authority",
                     "api.example.com",
                     "--basic-auth",
                     "token",
@@ -2332,8 +2287,8 @@ attributes:
             shown,
             [format!(
                 "{} has a different secret-store rule for claude.\n\
-                 Current rule:\n  upstream:  api.anthropic.com\n  injection: header x-api-key\n  consent:   ask\n\
-                 New rule:\n  upstream:  api.anthropic.com\n  injection: header Authorization, prefix \"Bearer \"\n  consent:   ask",
+                 Current rule:\n  authorities: api.anthropic.com\n  injection:   header x-api-key\n  consent:     ask\n\
+                 New rule:\n  authorities: api.anthropic.com\n  injection:   header Authorization, prefix \"Bearer \"\n  consent:     ask",
                 path.display()
             )]
         );
@@ -2472,7 +2427,7 @@ attributes:
         std::fs::write(
             &path,
             "[secret-store-rules.claude]\nstore = \"keychain\"\n\
-             upstream = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\naction = \"deny\"\n",
+             authorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\naction = \"deny\"\n",
         )
         .unwrap();
         let store = MemorySecretStore::default();
@@ -2482,7 +2437,7 @@ attributes:
             &store,
             &set_args(&[
                 "claude",
-                "--upstream",
+                "--authority",
                 "api.example.com",
                 "--header",
                 "Authorization",
@@ -2517,7 +2472,7 @@ attributes:
             String::from_utf8(notice).unwrap(),
             format!(
                 "min secret set replaces the rule for claude in {}: \
-                 upstream api.anthropic.com becomes api.example.com, \
+                 authorities api.anthropic.com becomes api.example.com, \
                  and injection header x-api-key becomes header Authorization, prefix \"Bearer \".\n",
                 path.display()
             )
@@ -2543,6 +2498,73 @@ attributes:
         fn remove(&self, _: &str) -> Result<bool, StoreError> {
             Ok(false)
         }
+    }
+
+    /// A store that gets no answer to a change.
+    struct UnansweredStore;
+    impl SecretStore for UnansweredStore {
+        fn name(&self) -> &'static str {
+            NATIVE_STORE
+        }
+        fn set(&self, _: &str, _: &[u8], _: &Path) -> Result<(), StoreError> {
+            Err(Self::unsettled())
+        }
+        fn list(&self, _: &Path) -> Result<Vec<bep::store::ItemInfo>, StoreError> {
+            Ok(Vec::new())
+        }
+        fn remove(&self, _: &str) -> Result<bool, StoreError> {
+            Err(Self::unsettled())
+        }
+    }
+    impl UnansweredStore {
+        fn unsettled() -> StoreError {
+            StoreError::ChangeUnsettled {
+                detail: "Secret Service did not answer in 60 s".into(),
+            }
+        }
+    }
+
+    // A change that got no answer can still be made, so neither command
+    // says that it changed nothing.
+    #[test]
+    fn secret_change_with_no_answer_says_the_outcome_is_unknown() {
+        let (_dir, proxy) = proxy();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, EXISTING).unwrap();
+        let (result, out) = set_with_rule(
+            &UnansweredStore,
+            &["claude", "--preset", "anthropic", "--yes"],
+            &proxy,
+            ValueSource::Stdin,
+            &path,
+            &mut no_confirm,
+        );
+        assert_eq!(
+            format!("{:#}", result.expect_err("no answer")),
+            format!(
+                "min secret set cannot tell whether it stored claude. The rule for claude in {} \
+                 is back as it was: Secret Service did not answer in 60 s. Secret Service can \
+                 still make the change, or it made a part of it. Run the command again.",
+                path.display()
+            )
+        );
+        assert!(out.is_empty());
+
+        let args = SecretRmArgs {
+            id: "claude".into(),
+            store: None,
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            format!(
+                "{:#}",
+                run_rm(&UnansweredStore, &args, &mut out).unwrap_err()
+            ),
+            "min secret rm cannot tell whether it removed claude: Secret Service did not answer \
+             in 60 s. Secret Service can still make the change, or it made a part of it. Run \
+             the command again."
+        );
     }
 
     #[test]
@@ -2679,7 +2701,7 @@ attributes:
             store,
             &set_args(&[
                 "openai",
-                "--upstream",
+                "--authority",
                 "api.openai.com",
                 "--header",
                 "Authorization",
@@ -2700,9 +2722,9 @@ attributes:
     }
 
     // BEP-013, #2746: after `set` writes a rule, it asks a running proxy to
-    // re-certify its root, so the next box trusts the upstream with no
+    // re-certify its root, so the next box trusts the authority with no
     // restart. A proxy that did not re-issue or publish the root is named
-    // with the upstream. With no proxy running, `set` prints nothing new.
+    // with the authority. With no proxy running, `set` prints nothing new.
     #[test]
     fn secret_set_asks_a_running_proxy_to_recertify() {
         let (_dir, proxy) = proxy();
@@ -2720,7 +2742,7 @@ attributes:
         assert_eq!(store.value("openai").as_deref(), Some(&b"piped"[..]));
 
         // A running proxy that did not publish: the rule stays saved, and
-        // the notice names the upstream.
+        // the notice names the authority.
         let dir = tempfile::tempdir().unwrap();
         let control = dir.path().join("control.sock");
         let asked = fake_proxy(

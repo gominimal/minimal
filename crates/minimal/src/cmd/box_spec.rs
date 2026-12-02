@@ -152,8 +152,8 @@ pub(crate) fn render(inputs: &SpecInputs<'_>, out: &mut dyn std::io::Write) -> a
     }
     for reference in store_references(inputs.secrets) {
         // BEP-038, BEP-063: the authorities the matching rule registers
-        // are the upstream the store handle carries.
-        // A deny rule never redeems the reference, whatever upstream it
+        // are the authorities the store handle carries.
+        // A deny rule never redeems the reference, whatever authorities it
         // keeps, so the row says it is denied and lists no authorities.
         let item = reference.item();
         let name = reference.grant;
@@ -162,12 +162,12 @@ pub(crate) fn render(inputs: &SpecInputs<'_>, out: &mut dyn std::io::Write) -> a
                 out,
                 "store  {item}  {name}  denied by its rule in [secret-store-rules] in config.toml"
             )?,
-            Some(rule) if !rule.upstream.is_empty() => writeln!(
+            Some(rule) if !rule.authorities.is_empty() => writeln!(
                 out,
-                "store  {item}  {name}  upstream {}",
-                rule.upstream.join(", ")
+                "store  {item}  {name}  authorities {}",
+                rule.authorities.join(", ")
             )?,
-            Some(_) => writeln!(out, "store  {item}  {name}  no upstream registered")?,
+            Some(_) => writeln!(out, "store  {item}  {name}  no authorities registered")?,
             None => writeln!(
                 out,
                 "store  {item}  {name}  no rule in [secret-store-rules] in config.toml"
@@ -275,10 +275,10 @@ impl SpecFileInvalid {
 impl std::fmt::Display for SpecFileInvalid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The cause is in this text and `source()` returns none, so the
-        // printer's `{:#}` shows it once. A loadout file is not the
-        // project's file, so its refusal does not say that the project's
-        // file does not load.
-        if let mfile::Error::LoadoutSetsLoadoutMode { .. } = self.error {
+        // printer's `{:#}` shows it once. A refusal that a loadout causes
+        // names the loadout, so it does not say that the project's file
+        // does not load.
+        if !self.error.is_in_project_file() {
             return write!(f, "Cannot show the spec: {}", self.error);
         }
         write!(
@@ -833,14 +833,20 @@ fn origin_labels(
 }
 
 /// The keys of a `[secrets.<VAR>]` grant that name where its value comes
-/// from, and where a store reference's value goes: its `upstream` and
-/// `inject`. Every other key is left out of a render, so a secret shows as
+/// from, and where a store reference's value goes: its `authorities`
+/// and `inject`. Every other key is left out of a render, so a secret shows as
 /// its reference only.
 const SECRET_REFERENCE_KEYS: [&str; 7] = [
-    "source", "store", "id", "scopes", "mode", "upstream", "inject",
+    "source",
+    "store",
+    "id",
+    "scopes",
+    "mode",
+    "authorities",
+    "inject",
 ];
 
-/// The source of a store reference's `upstream` and `inject`: the client's
+/// The source of a store reference's `authorities` and `inject`: the client's
 /// `[secret-store-rules]`, never `minimal.toml`.
 const STORE_RULES_SOURCE: &str = "[secret-store-rules]";
 
@@ -864,7 +870,7 @@ fn store_reference_ids(spec: &toml::Table) -> Vec<(String, String)> {
 }
 
 /// The client's `[secret-store-rules]` as expansion writes them into a
-/// store reference (BOX-071): each rule's `upstream`, and its `header`,
+/// store reference (BOX-071): each rule's `authorities`, and its `header`,
 /// `prefix` and `basic_auth` as `inject`, as the rule sets them.
 pub(crate) fn expansion_store_rules(
     rules: &StoreRules,
@@ -883,7 +889,7 @@ pub(crate) fn expansion_store_rules(
                 }
             }
             let rule = mfile::expand::StoreRule {
-                upstream: rule.upstream.clone(),
+                authorities: rule.authorities.clone(),
                 inject,
             };
             (id.clone(), rule)
@@ -895,7 +901,7 @@ pub(crate) fn expansion_store_rules(
 /// expanded spec has a `source = "store"` reference and `global` is given,
 /// the client's `[secret-store-rules]` are read once, set as
 /// [`mfile::expand::Layers::store_rules`], and the entry expands again, so
-/// each store reference carries its rule's `upstream` and `inject`.
+/// each store reference carries its rule's `authorities` and `inject`.
 ///
 /// Returns the expansion and the rules read. The rules are `None` when the
 /// spec has no store reference, or with no `global`.
@@ -1152,7 +1158,7 @@ fn expand_entry(
         .filter_map(|name| std::env::var(&name).ok().map(|value| (name, value)))
         .collect();
     // BOX-071: the client's `[secret-store-rules]` write each store
-    // reference's `upstream` and `inject` into the expanded spec, as the
+    // reference's `authorities` and `inject` into the expanded spec, as the
     // create writes them into the spec it sends. They are read once, only
     // for a spec with a store reference, and the proxy rows below use the
     // same read.
@@ -1198,7 +1204,7 @@ fn expand_entry(
     let bep_table = setting_table(&expansion.report, entry, "network.bep", "network.bep");
     for (var, id) in &store_ids {
         if layers.store_rules.contains_key(id) {
-            for key in ["upstream", "inject"] {
+            for key in ["authorities", "inject"] {
                 sources.insert(
                     format!("secrets.{var}.{key}"),
                     vec![STORE_RULES_SOURCE.to_owned()],
@@ -1326,7 +1332,7 @@ fn expand_entry(
     // refused here too.
     let mut grants = SecretGrants::new();
     if let Some(toml::Value::Table(secrets)) = spec.get_mut("secrets") {
-        // The `upstream` and `inject` that the client's store rules wrote
+        // The `authorities` and `inject` that the client's store rules wrote
         // into a store reference are not grant keys, so the grants parse
         // without them. Expansion refuses a layer that sets either.
         let mut declared = secrets.clone();
@@ -1334,7 +1340,7 @@ fn expand_entry(
             if let toml::Value::Table(fields) = grant
                 && fields.get("source").and_then(toml::Value::as_str) == Some("store")
             {
-                fields.remove("upstream");
+                fields.remove("authorities");
                 fields.remove("inject");
             }
         }
@@ -1878,7 +1884,7 @@ mod tests {
             SecretGrants::from([("CLAUDE".to_string(), store_grant("keychain", "claude"))]);
         let rule = |store: &str| boxes::core::bep::StoreRuleConfig {
             store: Some(store.to_string()),
-            upstream: vec![
+            authorities: vec![
                 "api.anthropic.com".into(),
                 "console.anthropic.com:8443".into(),
             ],
@@ -1887,7 +1893,7 @@ mod tests {
             basic_auth: None,
             action: None,
         };
-        // The egress admits the rule's upstream, so the start's store
+        // The egress admits the rule's authorities, so the start's store
         // check (BEP-036) accepts the reference.
         let egress = boxes::EgressPolicy {
             allow_dns_hosts: Some(vec![
@@ -1922,7 +1928,7 @@ mod tests {
         let text = render_with(&rules);
         assert!(
             text.contains(
-                "store  claude  CLAUDE  upstream api.anthropic.com, \
+                "store  claude  CLAUDE  authorities api.anthropic.com, \
                  console.anthropic.com:8443\n"
             ),
             "{text}"
@@ -1938,7 +1944,7 @@ mod tests {
             "{text}"
         );
 
-        // A deny rule lists no authorities, even when it keeps an upstream.
+        // A deny rule lists no authorities, even when it keeps some.
         let mut denied = rule("keychain");
         denied.action = Some(StoreAction::Deny);
         let text = render_with(&StoreRules::from([("claude".to_string(), denied)]));
@@ -1956,7 +1962,7 @@ mod tests {
         native.store = None;
         let text = render_with(&StoreRules::from([("claude".to_string(), native)]));
         assert!(
-            text.contains("store  claude  CLAUDE  upstream api.anthropic.com"),
+            text.contains("store  claude  CLAUDE  authorities api.anthropic.com"),
             "{text}"
         );
 
@@ -1982,7 +1988,7 @@ mod tests {
         .expect("renders");
         let text = String::from_utf8(out).expect("utf-8");
         assert!(
-            text.contains("store  vault:claude  CLAUDE  upstream api.anthropic.com"),
+            text.contains("store  vault:claude  CLAUDE  authorities api.anthropic.com"),
             "{text}"
         );
 

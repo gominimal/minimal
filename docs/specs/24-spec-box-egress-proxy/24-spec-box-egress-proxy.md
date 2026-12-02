@@ -328,6 +328,10 @@ Steering and the interception CA
     tier:   T0
     verify: cargo nextest run -p bep an_unreachable_secret_service_refuses_start
     <!-- unwanted; distinct from a locked keyring, because unlocking does not help when no session bus or keyring daemon runs, as in a plain SSH session; the keys still exist, so the remedy is where the proxy starts, never `bep --replace-key` -->
+  - IF Secret Service does not answer a lookup of a proxy key in time THEN THE SYSTEM SHALL refuse to start, report that Secret Service did not answer, and not name `bep --replace-key`.
+    tier:   T0
+    verify: cargo nextest run -p bep a_secret_service_that_does_not_answer_refuses_start
+    <!-- unwanted; no lookup shows an unlock prompt, so a lookup with no answer is a stuck provider and not a locked keyring; the provider is there and can hold the keys, so the host is not the headless one that BEP-088 starts on its TPM, and the start generates no key in another store -->
   - IF a proxy key is in a TPM and the TPM cannot be reached, or answers that it cannot load an object now, THEN THE SYSTEM SHALL refuse to start, report that the TPM cannot load the key of that role now, and not name `bep --replace-key`.
     tier:   T0
     verify: cargo nextest run -p bep an_unreachable_tpm_refuses_start_and_keeps_the_key
@@ -555,7 +559,7 @@ Redemption
     tier:   T0
     verify: cargo nextest run -p minimal host_ip_grant_box_with_no_egress_section_registers_the_github_hosts
     <!-- the box lists no names, so an empty registration would refuse the hosts BEP-008 lets it reach -->
-  - WHEN a `host_ip` box that declares a store reference matched by a `[secret-store-rules]` rule and has no `egress` section registers with the proxy THE SYSTEM SHALL register each of the rule's upstream authorities, with its port, as part of its declared egress.
+  - WHEN a `host_ip` box that declares a store reference matched by a `[secret-store-rules]` rule and has no `egress` section registers with the proxy THE SYSTEM SHALL register each of the rule's authorities, with its port, as part of its declared egress.
     tier:   T0
     verify: cargo nextest run -p minimal host_ip_store_box_with_no_egress_section_registers_the_rule_upstream
     <!-- the box lists no names, so an empty registration would refuse the upstream BEP-036 lets it reach -->
@@ -628,16 +632,16 @@ Redemption
 
 Store references
 
-- **BEP-032** WHERE a box declares a `source = "store"` reference matched by a `[secret-store-rules]` rule, WHEN a request from that box to the rule's registered upstream passes BEP-019, BEP-020, BEP-022 to BEP-024 and BEP-064 THE SYSTEM SHALL inject the referenced Keychain value in the rule's injection form.
+- **BEP-032** WHERE a box declares a `source = "store"` reference matched by a `[secret-store-rules]` rule, WHEN a request from that box to an authority the rule registers passes BEP-019, BEP-020, BEP-022 to BEP-024 and BEP-064 THE SYSTEM SHALL inject the referenced Keychain value in the rule's injection form.
   tier:     T0
   verify:   cargo nextest run -p bep store_reference_injects_in_registered_form
-  <!-- the store handle (BEP-063) is the member inside the same sealed envelope, so BEP-019 and BEP-020 apply unchanged; BEP-064's handle checks stand where BEP-021, BEP-031 and BEP-058 read a module host set, mode and breadth, with the handle's `upstream` as the bound set; one decision function over both member kinds (BEP-025) -->
+  <!-- the store handle (BEP-063) is the member inside the same sealed envelope, so BEP-019 and BEP-020 apply unchanged; BEP-064's handle checks stand where BEP-021, BEP-031 and BEP-058 read a module host set, mode and breadth, with the handle's `authorities` as the bound set; one decision function over both member kinds (BEP-025) -->
 
 - **BEP-033** WHEN a store reference is redeemed THE SYSTEM SHALL read the value from the Keychain for that request and write it to no file.
   tier:     T0
   verify:   cargo nextest run -p bep store_value_read_per_request_never_written
 
-- **BEP-063** WHEN a store reference is minted for a box THE SYSTEM SHALL issue a handle of JWS `typ` `gatehouse-store-handle+jws`, signed under the client's local key, carrying the box id (`sub`), the host (`node_id`), the store, the identifier, the registered upstream authorities, the injection form, the issue time (`iat`), a unique handle id (`jti`) and an expiry equal to the root CA's remaining validity at the mint, and register that key with the proxy over the proxy's control socket before the handle is delivered.
+- **BEP-063** WHEN a store reference is minted for a box THE SYSTEM SHALL issue a handle of JWS `typ` `gatehouse-store-handle+jws`, signed under the client's local key, carrying the box id (`sub`), the host (`node_id`), the store, the identifier, the registered authorities (`authorities`), the injection form, the issue time (`iat`), a unique handle id (`jti`) and an expiry equal to the root CA's remaining validity at the mint, and register that key with the proxy over the proxy's control socket before the handle is delivered.
   tier:     T0
   verify:   cargo nextest run -p minimal store_handle_signed_and_key_registered
   <!-- Gatehouse §6.10 store members, un-enrolled: the client signs handles in the store-handle wire format under its local key, and an un-enrolled handle's expiry is the credentialed-lane ceiling (v1.23), the same as a sign-in reference's (BEP-005): the value is resolved per request, item deletion revokes it at once, and revoking the signing key by its `kid` ends every handle signed under it, so a shorter clock would only end a running box's references with no re-mint path to renew them; the control socket is the local UDS of §6.2's same-machine trust, distinct from the redemption listener BEP-026 closes to non-box connections -->
@@ -670,17 +674,17 @@ Store references
     verify: cargo nextest run -p bep control_socket_is_owner_only_and_separate_from_listener
     <!-- ubiquitous; the operator's own processes are the trust boundary un-enrolled (Gatehouse §6.2), and the redemption listener stays closed to them (BEP-026) -->
 
-- **BEP-064** IF a store handle's signature does not verify under a registered client key, its `sub` or `node_id` differs from the sealed value's box or host, its expiry has passed, its `upstream` is not a subset of the current rule for its store and identifier, or its `inject` differs from that rule's THEN THE SYSTEM SHALL refuse the request and record an audit event marked `store_handle_invalid`.
+- **BEP-064** IF a store handle's signature does not verify under a registered client key, its `sub` or `node_id` differs from the sealed value's box or host, its expiry has passed, its `authorities` are not a subset of the current rule for its store and identifier, or its `inject` differs from that rule's THEN THE SYSTEM SHALL refuse the request and record an audit event marked `store_handle_invalid`.
   tier:     T2
   verify:   cargo nextest run -p bep prop_store_handle_verified_against_current_rule
-  property: for every handle, every registered key set, every clock reading and every current rule, redemption admits only when the signature verifies, `sub` and `node_id` equal the sealed value's box and host, the clock is before `exp`, `upstream` is a subset of the rule's authorities and `inject` equals the rule's form
+  property: for every handle, every registered key set, every clock reading and every current rule, redemption admits only when the signature verifies, `sub` and `node_id` equal the sealed value's box and host, the clock is before `exp`, `authorities` is a subset of the rule's authorities and `inject` equals the rule's form
   harness:  kani_redeem_refuses_invalid_store_handle, same bound and purity constraint as BEP-019
   <!-- a rule that has since narrowed, or changed its injection form, refuses: editing a rule bites a running box -->
   - WHEN the operator's `[secret-store-rules]` change THE SYSTEM SHALL judge the next request against the changed rules, with no restart of the proxy or the box.
     tier:   T0
     verify: cargo nextest run -p bep edited_store_rule_applies_to_next_request
     <!-- event-driven; the rule is read as current at each request, as BEP-054 reads the stored value; a rule registering a new authority also changes the root's constraints (BEP-013), which reach boxes created afterwards -->
-  - WHERE the handle is a sign-in reference THE SYSTEM SHALL judge it against the GitHub module as its rule: `upstream` within the module's current authorities and no `inject`.
+  - WHERE the handle is a sign-in reference THE SYSTEM SHALL judge it against the GitHub module as its rule: `authorities` within the module's current authorities and no `inject`.
     tier:   T0
     verify: cargo nextest run -p bep sign_in_reference_is_judged_against_the_module
     <!-- Gatehouse §6.10 store-handle wire format (v1.23): the GitHub module stands as the registration, so the same check applies module-supplied and a reference whose fields disagree with the module refuses as a stale registration does -->
@@ -909,28 +913,28 @@ Setting secrets
 - **BEP-091** WHERE the host is Linux THE SYSTEM SHALL keep each item of the host's native store in the user's Secret Service, under its identifier, for `min secret set`, `min secret list` and `min secret rm` and for the proxy's read of a store reference.
   tier:     T0
   verify:   cargo nextest run -p bep linux_native_store_is_secret_service
-  <!-- the store that the GitHub sign-in uses on Linux; a store reference names it `keychain`, as on macOS, so one project file names the native store on both hosts; a listing reads identifiers only, never a value -->
-  - IF `secret-tool` is not installed or no Secret Service answers in the session THEN THE SYSTEM SHALL refuse `min secret set`, `min secret list` and `min secret rm`, before reading a value, and report which of the two it is and what to install or set up.
+  <!-- the store that the GitHub sign-in uses on Linux; a store reference names it `keychain`, as on macOS, so one project file names the native store on both hosts; a listing reads identifiers only, never a value; the store keeps the bytes that `min secret set` hands it, of any length and in any encoding -->
+  - IF the process reaches no session bus, or the session bus has no Secret Service, THEN THE SYSTEM SHALL refuse `min secret set`, `min secret list` and `min secret rm`, before reading a value, and report which of the two it is and the next step for it.
     tier:   T0
     verify: cargo nextest run -p bep linux_native_store_refusals_name_what_to_install
-    <!-- unwanted; a Linux-only test, which a fake `secret-tool` drives -->
-  - IF the value given to `min secret set` is not UTF-8 text or is longer than 8192 bytes THEN THE SYSTEM SHALL refuse it before it writes the rule or the item, and report the limit.
-    tier:   T0
-    verify: cargo nextest run -p minimal secret_set_refuses_a_value_secret_tool_cannot_keep
-    <!-- unwanted; `secret-tool store` refuses a value that is not UTF-8, and keeps only the first 8192 bytes of a longer one while it reports success; the limit holds until the store reads and writes Secret Service without `secret-tool` -->
+    <!-- unwanted; a session with no bus can still have a provider installed, so the two get different next steps; a Linux-only test, which items held in memory drive -->
   - IF the keyring is locked THEN THE SYSTEM SHALL refuse `min secret set` and report that the keyring is locked.
     tier:   T0
     verify: cargo nextest run -p bep linux_native_store_refusals_name_what_to_install
     <!-- unwanted; no command unlocks a keyring on every desktop, so the message states the situation; a listing of a locked keyring still names its items, because it reads no value -->
-  - WHILE the keyring is locked THE SYSTEM SHALL wait at most 10 seconds on the proxy's read of a value, and refuse that request.
+  - IF the keyring is locked THEN THE SYSTEM SHALL refuse the proxy's read of a value, and not show an unlock prompt.
     tier:   T0
     verify: cargo nextest run -p bep linux_native_store_refusals_name_what_to_install
-    <!-- a lookup on a locked keyring can show an unlock prompt; on macOS the read shows no prompt at all -->
+    <!-- unwanted; no call to Secret Service unlocks a keyring or shows a prompt, as on macOS the read shows none; a locked item is never read as a deleted one -->
+  - IF Secret Service does not answer the proxy's read of a value within 10 seconds THEN THE SYSTEM SHALL refuse that request.
+    tier:   T0
+    verify: cargo nextest run -p bep serve_refuses_a_store_member_that_secret_service_does_not_answer
+    <!-- unwanted; no prompt is ever waiting, so a call that gets no answer is a stuck provider, and the request does not wait on it; the one time covers the bus handshake and every method of the read (`a_bus_that_says_nothing_ends_at_the_timeout`) -->
 
 
 - **BEP-092** IF a box spec declares a store reference to the host's native store and this host cannot use that store THEN THE SYSTEM SHALL refuse the creation with exit 3 before it seals a value, and report the store's reason and next step.
   tier:     T0
-  verify:   cargo nextest run -p minimal store_reference_refused_when_the_host_store_does_not_answer
+  verify:   cargo nextest run -p minimal store_reference_refused_when_the_host_has_no_session_bus
   <!-- unwanted; without it the box starts and every credentialed request fails; the check runs after the deny-set and egress checks (BEP-034, BEP-036) and before the rule check (BEP-035), because a rule cannot make an unusable store readable -->
   - IF a box spec declares a store reference to an item that the host's native store does not hold THEN THE SYSTEM SHALL refuse the creation with exit 3 before it seals a value, and name the `min secret set` command that stores the item.
     tier:   T0
@@ -941,7 +945,7 @@ Setting secrets
   tier:     T0
   verify:   cargo nextest run -p bep replaced_secret_is_injected_on_next_request
 
-- **BEP-079** WHEN `min secret set <id>` is run with `--upstream <authority>` and an injection form, `--header <name>` with an optional `--prefix <text>` or `--basic-auth <field>`, or with `--preset <name>` THE SYSTEM SHALL write the `[secret-store-rules]` rule for `<id>` with those fields and no consent `action` to the user-level client configuration, replacing any rule for `<id>` there.
+- **BEP-079** WHEN `min secret set <id>` is run with `--authority <authority>` and an injection form, `--header <name>` with an optional `--prefix <text>` or `--basic-auth <field>`, or with `--preset <name>` THE SYSTEM SHALL write the `[secret-store-rules]` rule for `<id>` with those fields and no consent `action` to the user-level client configuration, replacing any rule for `<id>` there.
   tier:     T0
   verify:   cargo nextest run -p minimal secret_set_writes_user_level_store_rule
   <!-- the rule is client-owned (BEP-037), so the verb writes the one file the operator owns; consent stays a hand-set field -->

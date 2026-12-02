@@ -150,8 +150,10 @@ writes. When the resolved version is before 0.8 and the state on disk is from
 0.8 or later, the installer shall refuse the install before it fetches the
 manifest (R2.3), and exit non-zero. The state is from 0.8 or later when the
 `key` in an `install.toml` in the state directory names a version from 0.8
-on. It is also from 0.8 or
-later when `sessions/index.json` under the state directory carries a
+on. When the `key` is a commit hash, the installer asks the `min` on disk
+for its version. The state is then from 0.8 or later when that `min`
+reports a version from 0.8 on. It is also from 0.8 or
+later when `sessions/index.json` under the state directory has a
 `format_version` above 0. The refusal says what it refused and why. When a
 `min` is on disk, the first steps it prints stop every Minimal host before
 anything moves: `min host list`, then `min host stop <host>` for each host,
@@ -198,6 +200,10 @@ is not refused.
   copies, the refusal names the newest one and says where the other is. A
   hash-named version whose `min` reports 0.7.3 is refused before any
   component is replaced. A hash-named version that cannot be placed installs.
+  After a hash-named install whose `min` reports 0.8, the installer refuses
+  0.7.3 with no box index on disk, as with the VM provider, whose index is
+  inside the VM's volume. After one whose `min` reports 0.7.3, 0.7.3
+  installs.
   With a symlinked state directory, the refusal names the link and its
   target, and the printed `mv` moves the target. After an upgrade from 0.7.3
   to 0.8.0, the printed restore moves the copy beside the target back, and the
@@ -764,6 +770,24 @@ is the belt-and-braces for dumps that go stale later).
 - `--dry-run` composes: it announces the would-be rc strip and removals and
   touches nothing.
 
+**R9.5**, The pre-rewrite installer linked `minimal` and `minctl` in the bin
+dir into `~/.minimal/shim/`. This installer places neither name, so after an
+upgrade those links dangle, and typing either name fails with "No such file or
+directory". An install, an upgrade and an uninstall each remove a `minimal` or
+`minctl` symlink in the bin dir **only while it points into
+`~/.minimal/shim/`**. Each removal shows in the component table. A link
+that points anywhere else, and a file that is not a symlink, belong to the user
+and stay. `~/.minimal/shim/` itself is left alone. Uninstall `--dry-run`
+announces the removal and touches nothing.
+
+The check reads a relative target from the physical path of the bin dir,
+because `..` climbs from where the bin dir really is. It folds `.` and `..` out
+of the target by text, so a dangling link still resolves. It matches `$HOME`
+both as spelled and as its physical path. A target that only spells the shim
+path and then leaves it with `..` is outside the shim. These links are in no
+install record, so an uninstall with no record still removes them. That run
+then says nothing else is left to uninstall.
+
 **Proof artifacts**:
 
 - **Test**: after an install with `SHELL=/bin/bash`, the three init files exist
@@ -782,6 +806,16 @@ is the belt-and-braces for dumps that go stale later).
   old block is preserved; a rerun then rewrites nothing. A pre-existing
   `.zcompdump` is dropped by that upgrade (announced), and the rerun, with no
   dump present, announces no drop.
+- **Test**: with `minimal` linked into `~/.minimal/shim/bin` (dangling) and
+  `minctl` linked elsewhere in the bin dir, an install removes `minimal`,
+  announces it, and keeps `minctl`. After the link is put back, uninstall
+  `--dry-run` announces it and keeps it, and uninstall removes it (R9.5).
+- **Test**: an install removes a relative link into the shim and a link that
+  names the physical path of a `$HOME` reached through a symlink. It keeps a
+  link that leaves the shim through `..`, and a relative link in a symlinked
+  bin dir whose physical `..` lands outside the shim. An uninstall with no install record
+  announces and keeps the link under `--dry-run` and removes it on the real
+  run (R9.5).
 - **Test**: the generated `zsh.sh` carries the compinit self-heal (checks
   `_comps[min]` against the `_min` file).
 - **Test**: an rc file with a start marker but no end marker is left untouched

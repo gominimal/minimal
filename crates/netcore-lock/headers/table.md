@@ -1,0 +1,1 @@
+`table`: the entry a record table holds, what a table with a hard capacity and a quota per row is, and the lemmas the slab and the record tables use about making room. Each control below breaks one thing in a copy of the crate; the verifier must reject the copy in the functions named, and the last run's places are shown beside them.

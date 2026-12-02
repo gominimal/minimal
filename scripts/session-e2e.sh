@@ -1338,8 +1338,8 @@ teardown() {
   # answerer; a run that died between that and its own revert must not leave
   # the change behind. `resolvectl revert` restores the link's DNS state and
   # `ip link del` removes the dedicated link the command created — the soak
-  # runs this script ten times on one runner, so the next iteration must
-  # find the host as this one did.
+  # runs this script many times on one runner, so the next run must find
+  # the host as this one did.
   if [ -n "$NATIVE_REVERT_LINK" ]; then
     sudo -n resolvectl revert "$NATIVE_REVERT_LINK" >/dev/null 2>&1 || true
     sudo -n ip link del "$NATIVE_REVERT_LINK" >/dev/null 2>&1 || true
@@ -1533,9 +1533,9 @@ teardown() {
   # allocation is everything the guest wrote into it: its package cache, the
   # session rootfs, the workspace. WORK is fresh per run, so nothing is shared
   # and every run pays that allocation again. Leaving one behind is survivable;
-  # scripts/soak-session-e2e.sh runs this script TEN times back-to-back, so ten
-  # accumulate on one runner — and the nightly soak now dies inside that step
-  # with the runner agent gone (job `failure`, step still `in_progress`, no
+  # scripts/soak-session-e2e.sh runs this script dozens of times back-to-back
+  # (once per case in every iteration), so they accumulate on one runner —
+  # and the nightly soak then dies inside that step with the runner agent gone (job `failure`, step still `in_progress`, no
   # retrievable log lines and no uploaded artifacts), which is the shape a
   # runner ENOSPC takes. The sibling harnesses (bulk-upload-e2e.sh,
   # stress-session-e2e.sh) already remove theirs; this one was the outlier.
@@ -9907,7 +9907,7 @@ proof_native_resolution_without_proxy_env() {
     if [ -n "$NATIVE_REVERT_LINK" ]; then
       # Undo the whole command: `resolvectl revert` restores the link's
       # DNS state, `ip link del` removes the dedicated link itself — the
-      # next iteration (the soak runs this script ten times) must find the
+      # next run (the soak runs this script many times) must find the
       # host as this run did. The record is kept when a deletion fails, so
       # the teardown retries it: this block must not clear the variable on
       # a link it could not remove.
@@ -14410,7 +14410,7 @@ s.settimeout(2)
 s.connect(sys.argv[1])' "$1" 2>/dev/null
 }
 # On Linux `bep serve` keeps its keys in the TPM (through tpm2-tools on
-# /dev/tpmrm0) or in Secret Service (through secret-tool), BEP-088 and
+# /dev/tpmrm0) or in Secret Service, BEP-088 and
 # BEP-089. Returns 0 when one of them answers, or when the lane sets
 # E2E_BEP_KEY_STORE=1 to say that it provides one: then a proxy that does
 # not come up is a failure. Else prints why neither answers and returns 1.
@@ -15087,7 +15087,7 @@ proof_bep_first_slice_end_to_end() {
 # A host-store secret by reference, end to end (BEP-032, BEP-033, BEP-050,
 # BEP-079, BEP-063, BEP-038, BEP-042). With the Box Egress Proxy running:
 #   1. `min secret set` stores a fresh random value under a fresh identifier
-#      from standard input, and writes its rule from --upstream and --header
+#      from standard input, and writes its rule from --authority and --header
 #      to the user-level config.toml. It prints the identifier, never the
 #      value, and `min secret list` names the identifier and no value.
 #   2. A box spec references the identifier as a broker grant scope.
@@ -15185,8 +15185,8 @@ proof_bep_store_reference_end_to_end() {
   # 1. `min secret set`, with the value on standard input and the rule from
   # the flags (BEP-050, BEP-079), then `min secret list` (BEP-052).
   if ! sr_out="$(printf '%s' "$sr_value" | mnl secret set "$sr_id" \
-    --upstream "$sr_host" --header "$sr_header" --yes 2>"$WORK/$sr_case.set.err")"; then
-    echo "::error::'min secret set $sr_id --upstream $sr_host --header $sr_header' failed"
+    --authority "$sr_host" --header "$sr_header" --yes 2>"$WORK/$sr_case.set.err")"; then
+    echo "::error::'min secret set $sr_id --authority $sr_host --header $sr_header' failed"
     grep -vF -- "$sr_value" "$WORK/$sr_case.set.err" 2>/dev/null || true
     sr_fail
   fi
@@ -15213,8 +15213,8 @@ proof_bep_store_reference_end_to_end() {
     echo "::error::'min secret list' printed the stored value"
     sr_fail
   fi
-  if ! printf '%s\n' "$sr_out" | grep -F -A2 -- "$sr_id" | grep -qE -- "^ +upstream: +$sr_host\$"; then
-    echo "::error::'min secret list' has no row for $sr_id with the upstream $sr_host"
+  if ! printf '%s\n' "$sr_out" | grep -F -A2 -- "$sr_id" | grep -qE -- "^ +authorities: +$sr_host\$"; then
+    echo "::error::'min secret list' has no row for $sr_id with the authority $sr_host"
     echo "--- min secret list ---"; printf '%s\n' "$sr_out"
     sr_fail
   fi
@@ -15250,12 +15250,12 @@ proof_bep_store_reference_end_to_end() {
     sr_fail
   fi
   sr_spec="$(printf '%s\n' "$sr_spec" | tr -d '\r')"
-  if ! printf '%s\n' "$sr_spec" | grep -Eq -- "^store  $sr_id  E2E_STORE_KEY  upstream .*$sr_host"; then
-    echo "::error::'min box spec' has no line 'store  $sr_id  E2E_STORE_KEY  upstream $sr_host'"
+  if ! printf '%s\n' "$sr_spec" | grep -Eq -- "^store  $sr_id  E2E_STORE_KEY  authorities .*$sr_host"; then
+    echo "::error::'min box spec' has no line 'store  $sr_id  E2E_STORE_KEY  authorities $sr_host'"
     echo "--- min box spec ---"; printf '%s\n' "$sr_spec"
     sr_fail
   fi
-  echo "min box spec: store $sr_id for E2E_STORE_KEY, upstream $sr_host"
+  echo "min box spec: store $sr_id for E2E_STORE_KEY, authorities $sr_host"
 
   # 3. The box, headless, with egress to the upstream only (BEP-036).
   sr_out="$(cd "$GRANT_SEED_DIR" && mnl session start --detach --no-input --name "$sr_name" \
@@ -16722,8 +16722,8 @@ print(rcode, an, addr)' "$dq_b64"
     bz_value="mne2e$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
     BZ_ID="$bz_id"
     if ! printf '%s' "$bz_value" | mnl secret set "$bz_id" \
-      --upstream "$bz_host" --header "$bz_header" --yes >/dev/null 2>"$WORK/$bz_case.set.err"; then
-      echo "::error::'min secret set $bz_id --upstream $bz_host --header $bz_header' failed"
+      --authority "$bz_host" --header "$bz_header" --yes >/dev/null 2>"$WORK/$bz_case.set.err"; then
+      echo "::error::'min secret set $bz_id --authority $bz_host --header $bz_header' failed"
       grep -vF -- "$bz_value" "$WORK/$bz_case.set.err" 2>/dev/null || true
       bz_fail
     fi
@@ -18756,7 +18756,7 @@ proof_bep_r3_widened_store_rule_without_restart() {
   fi
 
   mkdir -p "$(dirname "$wr_config")"
-  printf '\n[secret-store-rules.%s]\nupstream = ["%s"]\nheader = "Authorization"\nprefix = "Bearer "\n' \
+  printf '\n[secret-store-rules.%s]\nauthorities = ["%s"]\nheader = "Authorization"\nprefix = "Bearer "\n' \
     "$R3_STORE_RULE_ID" "$R3_STORE_HOST" >>"$wr_config"
   echo "added [secret-store-rules.$R3_STORE_RULE_ID] for $R3_STORE_HOST to $wr_config"
 
@@ -18797,7 +18797,7 @@ proof_bep_r3_config_dir_rule_reaches_bep_serve() {
   mkdir "$cd_dir/minimal"
   [ -f "$XDG_CONFIG_HOME/minimal/config.toml" ] \
     && cp "$XDG_CONFIG_HOME/minimal/config.toml" "$cd_dir/minimal/config.toml"
-  printf '\n[secret-store-rules.%s]\nupstream = ["%s"]\nheader = "Authorization"\nprefix = "Bearer "\n' \
+  printf '\n[secret-store-rules.%s]\nauthorities = ["%s"]\nheader = "Authorization"\nprefix = "Bearer "\n' \
     "$cd_id" "$R3_STORE_HOST" >>"$cd_dir/minimal/config.toml"
   GRANT_SEED_DIR="$(hook_mktemp /tmp/mnlconfigdirseed.XXXXXX)"
   {

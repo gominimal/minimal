@@ -36,7 +36,7 @@ These apply to every subcommand.
 |------|-------|-------------|
 | `--repo-dir <PATH>` | `-C` | Use the given directory as the repository root, instead of the current working directory |
 | `--minimal-dir <PATH>` | | Override the base directory for minimal's state; the session store, provider instances, and other on-disk state live under `<minimal_dir>/`. Defaults to `$XDG_STATE_HOME/minimal` on Linux (or `$HOME/.local/state/minimal`); macOS also uses `$HOME/.local/state/minimal` |
-| `--config-dir <PATH>` | | Override the user config directory; everything under `<config_dir>/minimal/` (`config.toml`, `loadouts/`, ...) resolves relative to it. Defaults to `$XDG_CONFIG_HOME` on Linux (or `$HOME/.config`); macOS also uses `$HOME/.config` |
+| `--config-dir <PATH>` | | Override the user config directory. Everything under `<config_dir>/minimal/` (`config.toml`, `loadouts/`, ...) resolves relative to it. Defaults to `$XDG_CONFIG_HOME` when it is an absolute path, else `$HOME/.config`. Linux and macOS use the same rule |
 | `--provider <PROVIDER>` | | Daemon backend that hosts sessions: `local` (`minimald` natively on the host) or `local-minvmd` (`minimald` inside the `minvmd` microVM). Without the flag, Linux uses `MIN_PROVIDER`, then the `provider` key of `config.toml`, then `local-minvmd` where `/dev/kvm` opens for you and `local` where it does not. No effect on macOS, where `minvmd` is the only backend |
 | `--no-input` | | Skip interactive prompts that need a terminal (such as the session picker); ambiguous choices error with a list of candidates instead. Implied when stdin/stdout is not a terminal |
 
@@ -827,12 +827,14 @@ A task entry refuses `--ingress` and `--loadout` with exit code 2, as
 host stores it. It takes `-o` and no override flag. An override flag with a
 box gives exit code 2.
 
-The host does not yet store the packages that loadouts add, or any
-`env_vars`, in the spec of a box. The box still gets those packages and
-variables. `min box spec <ENTRY>` shows them when you pass it the same
-`--loadout` or `--no-loadouts` flags that you gave `min box start`.
-[#3257](https://github.com/gominimal/minimal/issues/3257) tracks storing them
-in the spec.
+The spec of a box holds the packages that its loadouts add, and the
+`env_vars` and `patches` of every layer, the loadouts included. So
+`min box spec <BOX>` shows what `min box spec <ENTRY>` shows when you pass it
+the same `--loadout` or `--no-loadouts` flags that you gave `min box start`.
+A box that an earlier release created has a spec without them. The host
+still builds the box from what `min` sends with the spec, not from these keys.
+[#3257](https://github.com/gominimal/minimal/issues/3257) tracks building it
+from the stored spec.
 
 The TOML form starts with the box's name and its origin, as the box's record
 holds them. The origin says whether a person wrote the name or the host
@@ -1018,6 +1020,28 @@ Minimal, in General, then Login Items & Extensions. A host that ran the step
 from an earlier release has a bare `minzoned` program in the same directory
 and a script for the local range. The next `min finalize-install` replaces
 both with the bundle.
+
+After an upgrade, the box-name service on this host can be the one that an
+earlier release installed. When it speaks an older protocol than this
+release's daemon, it refuses the daemon. A box that already exists stays
+reachable through the hostname proxy, and its host line ends with
+`; finish setup: min finalize-install`. A new box in a VM does not start,
+because the service gives it no address. The start fails with this reason:
+
+```text
+Minimal's DNS service on this machine is from an older release and does not work with this version of Minimal, so this box cannot be given an address; run `min finalize-install` to replace the service, then start the box again
+```
+
+A box on a native Linux host does not take its address from the service, so a
+new box starts there. The hostname proxy opens the box, and DNS answers its
+name only after `min finalize-install` replaces the service. On a host that
+has the classifier, a host-address box with deny-all egress cannot start,
+because its name lookups fail.
+
+`min finalize-install --show` lists the names item as missing and gives the
+reason, `the installed DNS service speaks protocol <installed>, not this daemon's <daemon>`.
+The next `min finalize-install` replaces the service with this release's
+copy.
 
 `min finalize-install` prints the summary of what is missing. It writes the
 script to a temporary file that only you can read (mode `0600`) and runs it

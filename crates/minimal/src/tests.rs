@@ -7153,7 +7153,7 @@ mod mint_tests {
         assert_eq!(claims.store, "github");
         assert_eq!(claims.id, instance);
         let upstream: Vec<String> = GITHUB.hosts.iter().map(|a| a.host.to_owned()).collect();
-        assert_eq!(claims.upstream, upstream);
+        assert_eq!(claims.authorities, upstream);
         assert_eq!(claims.inject, None);
         assert_eq!(claims.iat, NOW);
         assert_eq!(claims.exp, ROOT_END);
@@ -17908,6 +17908,94 @@ lifecycle_hooks = [{ on_activate = { type = "inline", value = "echo project" } }
     assert!(unhooked.spec_hooks().unwrap().is_empty());
 }
 
+// #3852: a spec-key refusal whose layer is a selected loadout names the
+// loadout, without the project-file lead. `loadout_layer` passes only the
+// typed keys of a loadout to the expansion today, so this guards the error
+// rather than a path a loadout reaches now.
+#[test]
+fn loadout_spec_key_refusal_is_not_in_the_project_file() {
+    let refusal = |in_project_file| mfile::Error::InvalidSpecKey {
+        key: "packagess".to_owned(),
+        layer: "the loadout `typo`".to_owned(),
+        problem: mfile::SpecKeyProblem::Unknown,
+        in_project_file,
+    };
+    assert!(!refusal(false).is_in_project_file());
+    assert!(refusal(true).is_in_project_file());
+    let printed = crate::ProjectFileInvalid {
+        error: refusal(false),
+    }
+    .to_string();
+    assert_eq!(
+        printed,
+        "Cannot start the box: the loadout `typo` sets `packagess`, which is not a box \
+         setting. Remove the key or correct its name."
+    );
+}
+
+// BOX-064, BOX-068 (#3257): the spec a session create stores is the whole
+// expansion, the selected loadouts included. Its packages and `env_vars`
+// are the ones `min box spec <entry>` shows for the same loadouts, and a
+// create with no loadout stores neither the loadout's package nor its
+// variable.
+#[test]
+fn stored_session_spec_carries_selected_loadout_packages_and_env_vars() {
+    let toml = r#"
+[sessions.default]
+loadout_mode = "open"
+packages = ["git"]
+env_vars = { PROJECT = "yes" }
+"#;
+    let project = tempfile::tempdir().expect("a project dir");
+    std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
+    let root = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 project path");
+    let selected = crate::SelectedLoadouts {
+        loadouts: vec![named_loadout(
+            "rust",
+            "packages = [\"ripgrep\"]\nenv_vars = { RUST_LOG = \"debug\" }\n",
+        )],
+        ignore: None,
+    };
+    let start = parsed_start(&["min", "box", "start"]);
+    let StartPlan::Session { args, options, .. } =
+        plan_start(&start, &start_entries(toml), true).expect("the start is planned")
+    else {
+        panic!("the default entry is a session");
+    };
+    let stored = |selected: &crate::SelectedLoadouts| {
+        let mut request = planned_session_request(&args, &options, root);
+        crate::stamp_session_spec_with(&mut request, root, None, None, None, selected)
+            .expect("the spec goes on the request");
+        request.spec.expect("the request carries a spec")
+    };
+
+    let with = stored(&selected);
+    let expanded = crate::session_box_expansion(root, None, true, &selected)
+        .expect("the entry expands")
+        .expect("the project declares the entry");
+    let packages: Vec<&str> = with["install"]["packages"]
+        .as_array()
+        .expect("install.packages")
+        .iter()
+        .filter_map(serde_json_lenient::Value::as_str)
+        .collect();
+    assert!(packages.contains(&"git"), "{packages:?}");
+    assert!(packages.contains(&"ripgrep"), "{packages:?}");
+    assert_eq!(with["env_vars"]["PROJECT"], "yes", "{with}");
+    assert_eq!(with["env_vars"]["RUST_LOG"], "debug", "{with}");
+    assert_eq!(
+        with["env_vars"],
+        serde_json_lenient::to_value(&expanded.spec["env_vars"]).unwrap(),
+        "the stored env_vars are the expansion's"
+    );
+
+    let without = stored(&crate::SelectedLoadouts::default());
+    assert_eq!(without["env_vars"]["PROJECT"], "yes", "{without}");
+    assert!(without["env_vars"].get("RUST_LOG").is_none(), "{without}");
+    let packages = without["install"]["packages"].to_string();
+    assert!(!packages.contains("ripgrep"), "{packages}");
+}
+
 // BOX-183: a selected loadout that sets a project variable to another
 // value refuses the start with exit 3 when the client expands the entry.
 // The start expands it before it sends the create request, so no record
@@ -17938,6 +18026,17 @@ fn conflicting_loadout_var_refused_before_create() {
          them, or add `EDITOR` to the `ignore` list under `[vars]` in \
          user_policy.toml to drop every value of `EDITOR`."
     );
+    // #3852: the start's refusal leads with what it refused, not with the
+    // project's minimal.toml, which loads.
+    let printed = error
+        .downcast_ref::<crate::ProjectFileInvalid>()
+        .expect("a project file refusal")
+        .to_string();
+    assert!(
+        printed.starts_with("Cannot start the box: The variable `EDITOR`"),
+        "{printed}"
+    );
+    assert!(!printed.contains("does not load"), "{printed}");
 
     // The same value, or an ignored name, is no conflict.
     selected.ignore = Some(boxes::core::policy::VarNameGlobs::try_new(["EDITOR"]).expect("a glob"));
@@ -25331,7 +25430,7 @@ async fn create_stores_client_digest_equal_to_daemon_digest() {
 }
 
 // BOX-071: `min box spec <entry>` writes each store reference's
-// `upstream` and `inject` from the client's `[secret-store-rules]` into
+// `authorities` and `inject` from the client's `[secret-store-rules]` into
 // the expanded spec, and names that table as their source. A store reference with no rule for its item has neither.
 #[tokio::test]
 async fn box_spec_render_carries_client_store_rules() {
@@ -25348,7 +25447,7 @@ async fn box_spec_render_carries_client_store_rules() {
     std::fs::write(
         config.join("config.toml"),
         "[secret-store-rules.npm-token]\nstore = \"keychain\"\n\
-         upstream = [\"registry.npmjs.org\"]\nheader = \"Authorization\"\n\
+         authorities = [\"registry.npmjs.org\"]\nheader = \"Authorization\"\n\
          prefix = \"Bearer \"\n",
     )
     .unwrap();
@@ -25358,24 +25457,24 @@ async fn box_spec_render_carries_client_store_rules() {
         .await
         .expect("the entry renders");
     assert!(
-        toml.contains("# secrets.NPM.upstream: from [secret-store-rules]\n"),
+        toml.contains("# secrets.NPM.authorities: from [secret-store-rules]\n"),
         "{toml}"
     );
     assert!(
         toml.contains("# secrets.NPM.inject: from [secret-store-rules]\n"),
         "{toml}"
     );
-    assert!(!toml.contains("secrets.OTHER.upstream"), "{toml}");
+    assert!(!toml.contains("secrets.OTHER.authorities"), "{toml}");
     let parsed: toml::Table = toml::from_str(&toml).expect("the render is TOML");
     let npm = &parsed["secrets"]["NPM"];
     assert_eq!(
-        npm["upstream"],
+        npm["authorities"],
         toml::Value::Array(vec!["registry.npmjs.org".into()])
     );
     assert_eq!(npm["inject"]["header"].as_str(), Some("Authorization"));
     assert_eq!(npm["inject"]["prefix"].as_str(), Some("Bearer "));
     let other = parsed["secrets"]["OTHER"].as_table().unwrap();
-    assert!(!other.contains_key("upstream"), "{toml}");
+    assert!(!other.contains_key("authorities"), "{toml}");
     assert!(!other.contains_key("inject"), "{toml}");
 
     let mut json_argv = argv.to_vec();
@@ -25385,11 +25484,11 @@ async fn box_spec_render_carries_client_store_rules() {
         .expect("the entry renders");
     let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
     assert_eq!(
-        doc["spec"]["secrets"]["NPM"]["upstream"],
+        doc["spec"]["secrets"]["NPM"]["authorities"],
         serde_json_lenient::json!(["registry.npmjs.org"])
     );
     assert_eq!(
-        doc["sources"]["secrets.NPM.upstream"],
+        doc["sources"]["secrets.NPM.authorities"],
         serde_json_lenient::json!(["[secret-store-rules]"])
     );
 }
