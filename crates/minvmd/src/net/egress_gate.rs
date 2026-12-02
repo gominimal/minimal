@@ -502,6 +502,17 @@ const INBOUND_FLOW_CAP_RULE: &str = "egress-inbound-flow-cap";
 /// this names is the name the carve-out may not carry out.
 const DENY_ALL_DNS_RULE: &str = "egress-deny-all-dns-query";
 
+/// The rule name for a DNS query to the resolver the host drops rather than
+/// write on to the switch (NET-141, decided host-side for own-address rows)
+/// from a row that declared `egress.allow_dns_hosts`: a UDP query with a
+/// question outside class IN, or naming anything the list does not match
+/// other than a box-zone name, or anything that is not a readable standard
+/// query
+/// ([`dns_pins::unmatched_question`]), and every TCP segment to the
+/// resolver's port. The kernel passes these frames; the gate drops them
+/// after its answer ([`resolver_narrowing`]).
+const UNMATCHED_NAME_DNS_RULE: &str = "egress-unmatched-dns-name";
+
 /// The port the resolver carve-out is keyed to at the gateway (NET-079):
 /// DNS, over UDP or TCP (a query falls back to TCP on truncation, so the
 /// carve-out is by address and port, not protocol). The switch's
@@ -5151,6 +5162,86 @@ async fn relay_frames_to_switch(
                 );
                 continue;
             }
+<<<<<<< HEAD
+=======
+            Err(GateDrop::DenyAllDns { src }) => {
+                // NET-141's deny-all case: the query is dropped by not being
+                // written on, silently toward the guest, before any resolver
+                // beyond the box sees the name. The line names the question,
+                // read for the line alone after the kernel decided, and says
+                // it once per box per name per interval.
+                let payload = decided
+                    .facts
+                    .as_ref()
+                    .and_then(|facts| kernel_facts::udp_datagram(&frame[..n], facts))
+                    .map(|(_, payload)| payload);
+                // The row at the source names the line only while it is the
+                // one the frame was decided for.
+                let decided_row = decided.decided_for.row.as_ref().map(|row| row.generation());
+                match table
+                    .by_source(src)
+                    .filter(|row| Some(row.generation()) == decided_row)
+                {
+                    Some(record) => {
+                        limiter.warn_deny_all_query(&dns_pins::deny_all_line(record, payload));
+                    }
+                    None => {
+                        limiter.emit(Some(src), Who::decided(table, &decided), DENY_ALL_DNS_RULE);
+                    }
+                }
+                continue;
+            }
+            Err(dropped @ GateDrop::UnmatchedDnsName { src }) => {
+                // NET-141 for a box that declared allow_dns_hosts: the query
+                // is dropped by not being written on, silently toward the
+                // guest, before any resolver beyond the box sees the name.
+                // The line names the question, read again for the line.
+                let payload = decided
+                    .facts
+                    .as_ref()
+                    .and_then(|facts| kernel_facts::udp_datagram(&frame[..n], facts))
+                    .map(|(_, payload)| payload);
+                let declared = decided
+                    .decided_for
+                    .row
+                    .as_ref()
+                    .map_or(&[][..], |row| row.allow_dns_hosts());
+                let (name, query_type) = dns_pins::unmatched_question(declared, payload)
+                    .unwrap_or_else(|| ("<unparseable>".to_string(), None));
+                limiter.warn_resolver_drop(
+                    src,
+                    Who::decided(table, &decided),
+                    dropped.rule(),
+                    Some((&name, query_type)),
+                );
+                continue;
+            }
+            Err(dropped @ GateDrop::ResolverTcp { src, .. }) => {
+                limiter.warn_resolver_drop(
+                    src,
+                    Who::decided(table, &decided),
+                    dropped.rule(),
+                    None,
+                );
+                continue;
+            }
+            Err(GateDrop::Internal { src, dst, cause }) => {
+                limiter.warn_internal(src, Who::decided(table, &decided), dst, cause);
+                continue;
+            }
+            Err(GateDrop::CohortDenyAllDns { src }) => {
+                // The cohort's refusal: the same line without a box, since
+                // the node address names none of the members.
+                let payload = decided
+                    .facts
+                    .as_ref()
+                    .and_then(|facts| kernel_facts::udp_datagram(&frame[..n], facts))
+                    .map(|(_, payload)| payload);
+                let (name, query_type, outside_zone) = dns_pins::deny_all_question(payload);
+                limiter.warn_cohort_deny_all_query(src, &name, query_type, outside_zone);
+                continue;
+            }
+>>>>>>> 0016c8f (fix(minvmd): drop an allow-list box's DNS query for an unmatched name host-side (#3931))
             Err(dropped) => {
                 limiter.emit(summary.source(), dropped.rule());
                 continue;
@@ -5970,6 +6061,7 @@ fn note_flows_ended(record: &BoxRecord, ended: usize, why: &str) {
     }
 }
 
+<<<<<<< HEAD
 /// The reply-flow identity one L4 packet's addressing spells, in the
 /// direction the packet itself traveled — the same key the in-guest relay's
 /// table builds, so the shared decision's reverse lookup means the same thing
@@ -5981,6 +6073,504 @@ fn reply_tuple_of(pkt: &dns_pins::L4Packet) -> egress::FlowTuple {
         pkt.src.port(),
         pkt.dst.ip().octets(),
         pkt.dst.port(),
+=======
+/// How many times a frame to the host alias reads the exposure list, hands
+/// it over and asks the kernel, when another frame handed over a different
+/// list in between. When every round finds the configuration holding
+/// another list, the frame is dropped under [`INTERNAL_RULE`].
+const ALIAS_ASKS: usize = 3;
+
+/// How many times a frame a guest sent is asked of the kernel when a
+/// record the registry holds (the row at its source, and for a marked frame
+/// from the node address the resident `host_ip` boxes' record) is not the
+/// one the kernel's answer was made for. When the second answer is not for
+/// the records held either, the frame is dropped under [`INTERNAL_RULE`].
+const ROW_ASKS: usize = 2;
+
+/// Seams between the gate's reads of one frame a guest sent, where a test
+/// changes the configuration the way a concurrent write section would. Each
+/// does nothing outside tests.
+mod test_hooks {
+    use crate::box_registry::BoxTable;
+
+    /// A test's hook given the table and the frame's source address.
+    #[cfg(test)]
+    pub(super) type SourceHook = Box<dyn FnMut(&BoxTable, [u8; 4])>;
+
+    /// A test's hook given the table.
+    #[cfg(test)]
+    pub(super) type TableHook = Box<dyn FnMut(&BoxTable)>;
+
+    #[cfg(test)]
+    thread_local! {
+        /// Run after the kernel's answer for a frame is copied out and before
+        /// the registry's row at its source is read.
+        pub(super) static BETWEEN_READS: std::cell::RefCell<Option<SourceHook>> =
+            const { std::cell::RefCell::new(None) };
+        /// Run after a frame to the host alias hands over the exposure list
+        /// it read, before it asks the kernel again.
+        pub(super) static AFTER_EXPOSURES_PUSHED: std::cell::RefCell<Option<TableHook>> =
+            const { std::cell::RefCell::new(None) };
+        /// Run on the relay after a frame a guest sent is decided, before
+        /// anything is recorded for it.
+        pub(super) static AFTER_DECIDED: std::cell::RefCell<Option<SourceHook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs the test's `BETWEEN_READS` hook, when one is set.
+    pub(super) fn between_reads(table: &BoxTable, src: [u8; 4]) {
+        #[cfg(test)]
+        BETWEEN_READS.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook(table, src);
+            }
+        });
+        #[cfg(not(test))]
+        let _ = (table, src);
+    }
+
+    /// Runs the test's `AFTER_EXPOSURES_PUSHED` hook, when one is set.
+    pub(super) fn after_exposures_pushed(table: &BoxTable) {
+        #[cfg(test)]
+        AFTER_EXPOSURES_PUSHED.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook(table);
+            }
+        });
+        #[cfg(not(test))]
+        let _ = table;
+    }
+
+    /// Runs the test's `AFTER_DECIDED` hook, when one is set.
+    pub(super) fn after_decided(table: &BoxTable, src: [u8; 4]) {
+        #[cfg(test)]
+        AFTER_DECIDED.with_borrow_mut(|hook| {
+            if let Some(hook) = hook {
+                hook(table, src);
+            }
+        });
+        #[cfg(not(test))]
+        let _ = (table, src);
+    }
+}
+
+/// A rule the kernel reports by number, by its name.
+fn rule_name(rule: u8) -> &'static str {
+    netcore::report::NAMES
+        .get(usize::from(rule))
+        .copied()
+        .unwrap_or("internal")
+}
+
+/// The gate's decision for one frame a guest sent ([`guest_frame`]), with
+/// what the relay acts on beside it and what the drop lines name.
+struct GuestFrame {
+    /// Admitted, and how; or dropped, and why.
+    verdict: Result<GateAdmit, GateDrop>,
+    /// What the kernel read of the frame; `None` for bytes that are no
+    /// frame or carry a short transport header.
+    facts: Option<Facts>,
+    /// The frame's TCP or UDP addressing on a first fragment with a whole
+    /// header, built from the kernel's reading, for the daemon's own tables.
+    l4: Option<dns_pins::L4Packet>,
+    /// The source address the frame carries, when it carries one.
+    src: Option<[u8; 4]>,
+    /// The destination address, when the frame is IPv4.
+    dst: Option<[u8; 4]>,
+    /// The destination port, when the frame is TCP or UDP with a whole
+    /// header on a first fragment; `None` for a frame that has no port.
+    port: Option<u16>,
+    /// The frame wears the host-address boxes' mark.
+    marked: bool,
+    /// The registry records the frame was decided for; the relay records
+    /// what it observes of the frame for them alone.
+    decided_for: DecidedFor,
+    /// The frame was admitted on a DNS window alone because the table's
+    /// flows were at their capacity.
+    at_cap: Option<AtCap>,
+}
+
+impl GuestFrame {
+    /// The record a line about the frame names: the one it was decided for
+    /// (the resident `host_ip` boxes' for a marked frame from the node
+    /// address, the row at its source otherwise), while the registry holds it
+    /// there; none once it holds another.
+    fn named(&self, table: &BoxTable) -> Option<Arc<BoxRecord>> {
+        let from_node = self.src == Some(table.subnet().daemon_ip().octets());
+        let (decided, held) = if self.marked && from_node {
+            (self.decided_for.cohort.as_ref(), table.host_ip_cohort())
+        } else {
+            (
+                self.decided_for.row.as_ref(),
+                self.src.and_then(|src| table.by_source(src)),
+            )
+        };
+        let generation = decided?.generation();
+        held.filter(|record| record.generation() == generation)
+    }
+
+    /// A drop decided before the frame was routed: nothing of it was read
+    /// for the daemon's tables.
+    fn unrouted(verdict: Result<GateAdmit, GateDrop>, src: Option<[u8; 4]>) -> Self {
+        Self {
+            verdict,
+            facts: None,
+            l4: None,
+            src,
+            dst: None,
+            port: None,
+            marked: false,
+            decided_for: DecidedFor::default(),
+            at_cap: None,
+        }
+    }
+}
+
+/// The registry records a frame a guest sent was decided for, each the one
+/// the kernel's answer was made for ([`guest_frame`]).
+#[derive(Default)]
+struct DecidedFor {
+    /// The row at the frame's source; `None` when no row holds it.
+    row: Option<Arc<BoxRecord>>,
+    /// The resident `host_ip` boxes' record, for a marked frame from the
+    /// node address; `None` for every other frame, and while no resident
+    /// box declares a DNS host.
+    cohort: Option<Arc<BoxRecord>>,
+}
+
+impl DecidedFor {
+    /// The records' generations, as the kernel's tables are keyed by them
+    /// ([`AskedFor`]): what the relay records in the kernel's tables for the
+    /// frame is recorded for these records alone.
+    fn asked(&self) -> AskedFor {
+        let generation = |record: &Option<Arc<BoxRecord>>| record.as_ref().map(|r| r.generation());
+        AskedFor {
+            row: generation(&self.row),
+            cohort: generation(&self.cohort),
+        }
+    }
+}
+
+/// The gate's decision for one frame a guest sent (`bytes`), all of it the
+/// kernel's, on the kernel's tables ([`ask_kernel`]), at the frame's one
+/// instant `now`. Bytes that are no frame, or carry a short transport
+/// header, drop under the kernel's rule; a stray source drops under its
+/// own; a query to the resolver from a row, or the cohort, that names
+/// nothing drops under [`DENY_ALL_DNS_RULE`] before any table is asked.
+/// Every other frame is the outcome of the kernel's judge for its kind on
+/// the box's tables: a reply on a live record, the refusal of a noted
+/// connect, the arm, and the lifts the arm allows (a DNS admission, the
+/// alias by name, a box name), in the kernel's order, turned into the
+/// gate's terms ([`outcome_verdict`]). The daemon reads no byte of the
+/// frame to decide, except where it narrows a frame the kernel passed to
+/// the resolver from a row that restricts names ([`resolver_narrowing`]),
+/// which only ever drops.
+///
+/// The decision stands only for the records the registry holds when it is
+/// read here: the row at the frame's source, and for a marked frame from
+/// the node address the resident `host_ip` boxes' record. When one is not
+/// the record the kernel decided for, the frame is asked again once, at the
+/// same instant; when the second decision is not for the records held
+/// either, the frame is dropped under [`INTERNAL_RULE`]. A decision asked
+/// again wrote only to the tables of the row it was made for, which left
+/// the configuration with that row: nothing is recorded in the tables of
+/// the row now at the address.
+fn guest_frame(
+    bytes: &[u8],
+    table: &BoxTable,
+    baseline: &NodePlaneBaseline,
+    now: netcore::time::Instant,
+) -> GuestFrame {
+    let mut asks = 0;
+    let (decided, decided_for) = loop {
+        let decided = match ask_kernel(bytes, table, baseline, now) {
+            Ok(decided) => decided,
+            Err(dropped) => {
+                let src = match dropped {
+                    GateDrop::Internal { src, .. } => src,
+                    _ => None,
+                };
+                return GuestFrame::unrouted(Err(dropped), src);
+            }
+        };
+        let First::Frame { frame, facts, .. } = decided.first else {
+            break (decided, DecidedFor::default());
+        };
+        let src = frame.sent.src.to_be_bytes();
+        test_hooks::between_reads(table, src);
+        // The records the kernel's decision was made for must be the ones
+        // the registry holds when they are read here: their tables are the
+        // ones the decision read and wrote, and the ones the relay records
+        // in. The resident `host_ip` boxes' record is read for a marked
+        // frame from the node address alone.
+        let row = table.by_source(src);
+        let cohort_frame = marked_from_node(&facts, frame.dscp, src, table);
+        let cohort = if cohort_frame {
+            table.host_ip_cohort()
+        } else {
+            None
+        };
+        let generation = |record: &Option<Arc<BoxRecord>>| record.as_ref().map(|r| r.generation());
+        if generation(&row) == decided.asked.row
+            && (!cohort_frame || generation(&cohort) == decided.asked.cohort)
+        {
+            break (decided, DecidedFor { row, cohort });
+        }
+        asks += 1;
+        if asks == ROW_ASKS {
+            let dst = match frame.sent.kind {
+                SentKind::V4 { dst, .. } => Some(dst.to_be_bytes()),
+                SentKind::Arp => None,
+            };
+            let dropped = GateDrop::Internal {
+                src: Some(src),
+                dst,
+                cause: InternalCause::RowChanged,
+            };
+            return GuestFrame::unrouted(Err(dropped), Some(src));
+        }
+    };
+    let (frame, facts, arm) = match decided.first {
+        First::NotAFrame(why) => {
+            let rule = rule_name(netcore::report::not_a_frame(why));
+            return GuestFrame::unrouted(Err(GateDrop::NotAFrame { rule }), None);
+        }
+        First::ShortHeader => {
+            // The source, for the line alone, from the kernel's own reading.
+            let src = match netcore::frame::parse_frame(bytes) {
+                Facts::V4(v) => Some(v.src.to_be_bytes()),
+                Facts::Arp { .. } | Facts::Other(_) => None,
+            };
+            return GuestFrame::unrouted(Err(GateDrop::ShortHeader { src }), src);
+        }
+        First::Frame {
+            frame, facts, arm, ..
+        } => (frame, facts, arm),
+    };
+    let src = frame.sent.src.to_be_bytes();
+    let (dst, port) = match frame.sent.kind {
+        SentKind::V4 { dst, l4, .. } => (Some(dst.to_be_bytes()), l4.map(|ports| ports.dport)),
+        SentKind::Arp => (None, None),
+    };
+    let marked = matches!(facts, Facts::V4(_)) && frame.dscp == egress::BOX_COHORT_DSCP;
+    let l4 = kernel_facts::l4_packet(&facts);
+    let mut decided_frame = GuestFrame {
+        verdict: Err(GateDrop::Internal {
+            src: Some(src),
+            dst,
+            cause: InternalCause::Misrouted,
+        }),
+        facts: Some(facts),
+        l4,
+        src: Some(src),
+        dst,
+        port,
+        marked,
+        decided_for,
+        at_cap: decided.at_cap,
+    };
+    let dst_port = port.unwrap_or(0);
+    // A frame no judge decides is egress_first's drop, as the arm says;
+    // every other frame is the kernel's outcome on the box's tables.
+    decided_frame.verdict = match (arm, decided.outcome) {
+        (Arm::RowDns(_), _) => Err(GateDrop::DenyAllDns { src }),
+        (Arm::CohortDns, _) => Err(GateDrop::CohortDenyAllDns { src }),
+        (Arm::Refused(Stray::ControlSurface), _) => {
+            Err(GateDrop::SwitchControlSurface { src, dst_port })
+        }
+        (Arm::Refused(Stray::Unregistered), _) => Err(GateDrop::UnregisteredSource { src }),
+        (Arm::Refused(Stray::Unknown), _) => Err(GateDrop::UnknownSource { src }),
+        (_, Some(outcome)) => outcome_verdict(outcome, src, &decided_frame, decided.members, table),
+        (_, None) => Err(GateDrop::Internal {
+            src: Some(src),
+            dst,
+            cause: InternalCause::Misrouted,
+        }),
+    };
+    // After the kernel's answer, and after the guard that checks the gate's
+    // reading of it: a frame the kernel passed may still be dropped here,
+    // and nothing the kernel refused is passed.
+    if decided_frame.verdict.is_ok()
+        && let Some(dropped) = resolver_narrowing(&decided_frame, bytes, table)
+    {
+        decided_frame.verdict = Err(dropped);
+    }
+    decided_frame
+}
+
+/// The gate's own narrowing of what a row that restricts names may send its
+/// resolver (NET-141, decided host-side for own-address rows), applied to a
+/// frame the kernel passed: `Some` is the drop. It only ever drops, so it
+/// never passes a frame the kernel refused, and it runs after
+/// [`outcome_verdict`]'s guard, which compares the gate's reading of the
+/// kernel's outcome with `finish::admits` and is left as it was.
+///
+/// Only a TCP or UDP frame to the resolver's port at the gateway, from the
+/// row the frame was decided for, is read, and only when that row is
+/// deny-all or declared `egress.allow_dns_hosts`:
+///
+/// * A TCP segment is dropped, whatever it carries
+///   ([`GateDrop::ResolverTcp`]). A box sends a query over TCP only after a
+///   truncated UDP answer, and for such a row that lookup is not served.
+/// * A UDP datagram from a row that declared `allow_dns_hosts` is dropped
+///   unless every question is in class IN and names a declared name or a
+///   box-zone name ([`dns_pins::unmatched_question`], [`GateDrop::UnmatchedDnsName`]). A
+///   deny-all row's UDP queries are the kernel's to decide, and are left to
+///   it.
+///
+/// A row with neither, the node's row among them, which every host-address
+/// box's frames ride, is not read: a box with unrestricted egress resolves
+/// every name.
+fn resolver_narrowing(frame: &GuestFrame, bytes: &[u8], table: &BoxTable) -> Option<GateDrop> {
+    let row = frame.decided_for.row.as_ref()?;
+    let deny_all = row.is_deny_all();
+    let declared = row.allow_dns_hosts();
+    if !deny_all && declared.is_empty() {
+        return None;
+    }
+    let src = frame.src?;
+    let l4 = frame.l4.as_ref()?;
+    if l4.dst.ip().octets() != table.gateway() || l4.dst.port() != RESOLVER_PORT {
+        return None;
+    }
+    match l4.proto {
+        egress::IPPROTO_TCP => Some(GateDrop::ResolverTcp { src, deny_all }),
+        egress::IPPROTO_UDP if !deny_all => {
+            let payload = frame
+                .facts
+                .as_ref()
+                .and_then(|facts| kernel_facts::udp_datagram(bytes, facts))
+                .map(|(_, payload)| payload);
+            dns_pins::unmatched_question(declared, payload)
+                .map(|_| GateDrop::UnmatchedDnsName { src })
+        }
+        _ => None,
+    }
+}
+
+/// Whether a frame a guest sent wears the host-address boxes' mark and the
+/// node's address: the resident `host_ip` boxes' frame, whose DNS question
+/// and pins are theirs.
+fn marked_from_node(facts: &Facts, dscp: u8, src: [u8; 4], table: &BoxTable) -> bool {
+    matches!(facts, Facts::V4(_))
+        && dscp == egress::BOX_COHORT_DSCP
+        && src == table.subnet().daemon_ip().octets()
+}
+
+/// The kernel's decision for a frame a guest sent, at the frame's instant
+/// `now`, with the number of resident `host_ip` boxes and the registry
+/// records it was made for ([`crate::net::kernel_config::Decided`]). A
+/// frame to the host alias is decided on a configuration that holds the
+/// exposure list this frame read from the exposure table, under the read
+/// lock it is decided under: when the configuration holds another list,
+/// nothing is decided and no table is touched, the lock is released, the
+/// list is handed over, and the frame is asked again. When [`ALIAS_ASKS`]
+/// rounds all find another list, the frame is dropped under
+/// [`INTERNAL_RULE`], recorded nowhere. A frame to any other address is
+/// decided at the first ask: no arm reads the list for it.
+///
+/// Every frame to the alias reads the exposure table, those whose arm reads
+/// no list included: a frame without ports, and the node's at a fetch port
+/// its baseline opens there (the kernel's `alias_open` answers both before
+/// the list). Such a frame pays for the read and may hand over a new list,
+/// though its own answer does not depend on one.
+///
+/// A frame that meets the configuration's lock poisoned is answered
+/// nothing and dropped under [`INTERNAL_RULE`] ([`InternalCause::Poisoned`]).
+fn ask_kernel(
+    bytes: &[u8],
+    table: &BoxTable,
+    baseline: &NodePlaneBaseline,
+    now: netcore::time::Instant,
+) -> Result<Decided, GateDrop> {
+    let decided = table
+        .decide_egress(bytes, None, now)
+        .map_err(|Poisoned| poisoned_drop(bytes))?;
+    if let Some(decided) = decided {
+        return Ok(decided);
+    }
+    for _ in 0..ALIAS_ASKS {
+        let open = alias_exposures(table, baseline);
+        let decided = table
+            .decide_egress(bytes, Some(&open), now)
+            .map_err(|Poisoned| poisoned_drop(bytes))?;
+        if let Some(decided) = decided {
+            return Ok(decided);
+        }
+        table.push_exposures(&open);
+        test_hooks::after_exposures_pushed(table);
+    }
+    // Only a frame to the alias is left undecided; its source is the
+    // kernel's own reading of it.
+    let src = match netcore::frame::parse_frame(bytes) {
+        Facts::V4(v) => Some(v.src.to_be_bytes()),
+        Facts::Arp { .. } | Facts::Other(_) => None,
+    };
+    Err(GateDrop::Internal {
+        src,
+        dst: Some(table.subnet().host_alias().octets()),
+        cause: InternalCause::ExposuresChanged,
+    })
+}
+
+/// The drop of a frame a guest sent that met a lock it is decided under
+/// poisoned: its source and destination are the kernel's own reading of it,
+/// taken without the lock, and `None` for bytes that carry no IPv4 header.
+fn poisoned_drop(bytes: &[u8]) -> GateDrop {
+    let (src, dst) = match netcore::frame::parse_frame(bytes) {
+        Facts::V4(v) => (Some(v.src.to_be_bytes()), Some(v.dst.to_be_bytes())),
+        Facts::Arp { .. } | Facts::Other(_) => (None, None),
+    };
+    GateDrop::Internal {
+        src,
+        dst,
+        cause: InternalCause::Poisoned,
+    }
+}
+
+/// The host exposures the exposure table opens at the alias while
+/// Minimal's own listeners hold their ports (NET-162), read where the frame
+/// path reads them: the hostname proxy at the node row's ports, the
+/// box-name answerer, the Box Egress Proxy and the baseline's endpoints at
+/// the alias. The table stats its file at most once a second, and says once
+/// each entry a listener shadows.
+fn alias_exposures(
+    table: &BoxTable,
+    baseline: &NodePlaneBaseline,
+) -> Arc<[host_exposures::HostExposure]> {
+    let node = table.by_source(table.subnet().daemon_ip().octets());
+    let held = host_exposures::minimal_listeners(
+        node.as_deref().map_or(&[][..], BoxRecord::admitted_ports),
+        baseline.alias_ports(),
+        baseline::ALIAS_FETCH_PROTOCOL,
+    );
+    baseline.host_exposure_ports(&held)
+}
+
+/// The kernel's whole decision for a frame a guest sent, in the gate's
+/// terms: the admit, or the drop the lines take. `src` is the frame's source
+/// as the kernel read it, `frame` what egress_first read of the frame, and
+/// `members` the resident `host_ip` boxes. A reply,
+/// a refusal, a box name or the alias by name admits as a row's frame; a
+/// DNS admission as its kind's lift does (a row's, the node's baseline, a
+/// `host_ip` box); a stateless arm under the rule the kernel reports for it.
+/// Whether the frame passes is the kernel's to say (`finish::admits`): where
+/// [`outcome_line`] differs from it the frame is dropped ([`agreed`]).
+fn outcome_verdict(
+    outcome: netcore::finish::Outcome,
+    src: [u8; 4],
+    frame: &GuestFrame,
+    members: usize,
+    table: &BoxTable,
+) -> Result<GateAdmit, GateDrop> {
+    let line = outcome_line(outcome, src, frame, members, table);
+    agreed(
+        line,
+        netcore::finish::admits(outcome),
+        outcome,
+        src,
+        frame.dst,
+>>>>>>> 0016c8f (fix(minvmd): drop an allow-list box's DNS query for an unmatched name host-side (#3931))
     )
 }
 
@@ -6644,6 +7234,108 @@ enum GateDrop {
         /// How many `host_ip` boxes were resident: `0` when none was.
         resident: usize,
     },
+<<<<<<< HEAD
+=======
+    /// The kernel read no IPv4 datagram and no ARP packet in the bytes.
+    NotAFrame {
+        /// The rule the kernel reports for why.
+        rule: &'static str,
+    },
+    /// TCP or UDP on a first fragment without a whole header: dropped before
+    /// any decision.
+    ShortHeader {
+        /// The source address the frame wore, when it wore one.
+        src: Option<[u8; 4]>,
+    },
+    /// A query to the resolver from a row, or from the cohort, that declares
+    /// no subnet and no DNS host, other than a whole query for names in the
+    /// box zone ([`DENY_ALL_DNS_RULE`]).
+    DenyAllDns {
+        /// The source address the frame wore.
+        src: [u8; 4],
+    },
+    /// The same refusal for the cohort's frame (the kernel's `CohortDns`):
+    /// its line names no box, since the node address it wears is shared by
+    /// every member and by the VM's own namespace.
+    CohortDenyAllDns {
+        /// The node address the frame wore.
+        src: [u8; 4],
+    },
+    /// A UDP datagram to the resolver's port from a row that declared
+    /// `egress.allow_dns_hosts`, which the kernel passed, that is not a
+    /// standard query whose every question is in class IN and names a
+    /// declared name or a box-zone name ([`UNMATCHED_NAME_DNS_RULE`]). Decided after the
+    /// kernel's answer ([`resolver_narrowing`]).
+    UnmatchedDnsName {
+        /// The source address the frame wore.
+        src: [u8; 4],
+    },
+    /// A TCP segment to the resolver's port from a deny-all row or a row that
+    /// declared `egress.allow_dns_hosts`, which the kernel passed: DNS over
+    /// TCP is not served to such a row, under the row's DNS rule
+    /// ([`DENY_ALL_DNS_RULE`] or [`UNMATCHED_NAME_DNS_RULE`]). Decided after
+    /// the kernel's answer ([`resolver_narrowing`]).
+    ResolverTcp {
+        /// The source address the frame wore.
+        src: [u8; 4],
+        /// Whether the row is deny-all.
+        deny_all: bool,
+    },
+    /// The gate could not decide the frame on the configuration it asked
+    /// ([`INTERNAL_RULE`]), for the cause named. Recorded nowhere.
+    Internal {
+        /// The source address the frame wore, when its bytes carry one.
+        src: Option<[u8; 4]>,
+        /// The frame's destination, when it is IPv4.
+        dst: Option<[u8; 4]>,
+        /// Why the frame was not decided.
+        cause: InternalCause,
+    },
+}
+
+/// The cause [`InternalCause::Misrouted`] names in its line.
+const MISROUTED_CAUSE: &str =
+    "the finish step was handed a frame of another kind, or tables that are not its box's";
+
+/// Why a frame [`GateDrop::Internal`] drops was not decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InternalCause {
+    /// A frame to the host alias: every one of [`ALIAS_ASKS`] rounds found
+    /// the configuration holding an exposure list other than the one the
+    /// frame read.
+    ExposuresChanged,
+    /// Both of [`ROW_ASKS`] answers were made for a record other than the
+    /// one the registry held when the answer was read: the row at the
+    /// frame's source, or, for a marked frame from the node address, the
+    /// resident `host_ip` boxes' record.
+    RowChanged,
+    /// A lock the frame is decided under was poisoned by a panic while it was
+    /// held; nothing is decided under it.
+    Poisoned,
+    /// The finish step was handed a frame of another kind, or tables that
+    /// are not its box's, or a row's frame met no tables: no judge was
+    /// asked. A broken invariant, not a case.
+    Misrouted,
+    /// The gate's own match of an outcome and the kernel's function differ
+    /// on whether the frame passes ([`agreed`]): the match is at fault. A
+    /// broken invariant, not a case.
+    Disagreed,
+}
+
+impl InternalCause {
+    /// The cause as the drop line names it.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ExposuresChanged => "the host exposure list changed in every round",
+            Self::RowChanged => "the records the frame was decided for changed after each answer",
+            Self::Poisoned => "a lock the frame is decided under was poisoned by a panic",
+            Self::Misrouted => MISROUTED_CAUSE,
+            Self::Disagreed => {
+                "the gate's own match and the network kernel differ on whether the frame passes"
+            }
+        }
+    }
+>>>>>>> 0016c8f (fix(minvmd): drop an allow-list box's DNS query for an unmatched name host-side (#3931))
 }
 
 impl GateDrop {
@@ -6660,6 +7352,19 @@ impl GateDrop {
             Self::ProxyLane { .. } => PROXY_LANE_RULE,
             Self::NodePlaneUnpinned { .. } => NODE_PLANE_UNPINNED_RULE,
             Self::HostIpUnbounded { .. } => HOST_IP_BOXES_RULE,
+<<<<<<< HEAD
+=======
+            Self::NotAFrame { rule } => rule,
+            Self::ShortHeader { .. } => rule_name(netcore::report::SHORT_HEADER_OUT),
+            Self::DenyAllDns { .. }
+            | Self::CohortDenyAllDns { .. }
+            | Self::ResolverTcp { deny_all: true, .. } => DENY_ALL_DNS_RULE,
+            Self::UnmatchedDnsName { .. }
+            | Self::ResolverTcp {
+                deny_all: false, ..
+            } => UNMATCHED_NAME_DNS_RULE,
+            Self::Internal { .. } => INTERNAL_RULE,
+>>>>>>> 0016c8f (fix(minvmd): drop an allow-list box's DNS query for an unmatched name host-side (#3931))
         }
     }
 }
@@ -7287,6 +7992,67 @@ impl DropLimiter {
                     rule_matched = DENY_ALL_DNS_RULE,
                     "dropped deny-all boxes' DNS queries for more distinct boxes and names \
                      than the gate keeps a window for; one line per rule covers the rest",
+                );
+                true
+            }
+        }
+    }
+
+    /// Emits the warning for one frame to the resolver the gate's own
+    /// narrowing dropped ([`resolver_narrowing`]): a UDP query from a box
+    /// that declared `allow_dns_hosts`, naming `name` (the first question
+    /// that failed, or a placeholder in angle brackets) and its type, or a
+    /// TCP segment (`name` `None`). The same rate limit as a deny-all box's
+    /// query line, keyed by the source, the rule and the name, the TCP
+    /// segments of one box under one key. `who` names the box. Returns
+    /// whether a line was written.
+    fn warn_resolver_drop(
+        &self,
+        src: [u8; 4],
+        who: Who<'_>,
+        rule: &'static str,
+        name: Option<(&str, Option<hickory_proto::rr::RecordType>)>,
+    ) -> bool {
+        let key = name.map_or("<tcp>", |(name, _)| name);
+        match self.should_warn_refusal_at(src, key, rule, Instant::now()) {
+            WarnDecision::Silent => false,
+            WarnDecision::Named => {
+                let who = who.resolve();
+                match name {
+                    Some((name, query_type)) => {
+                        let query_type = query_type
+                            .map_or_else(|| "none".to_string(), |rtype| rtype.to_string());
+                        tracing::warn!(
+                            source = %Ipv4Addr::from(src),
+                            box = who.name().as_deref(),
+                            box_id = who.id(),
+                            name,
+                            query_type,
+                            rule_matched = rule,
+                            "dropped a box's DNS query at the host-side egress gate: it is not a \
+                             plain question for a name the box's allow_dns_hosts declares or for \
+                             a box-zone name",
+                        );
+                    }
+                    None => {
+                        tracing::warn!(
+                            source = %Ipv4Addr::from(src),
+                            box = who.name().as_deref(),
+                            box_id = who.id(),
+                            rule_matched = rule,
+                            "dropped a TCP segment to the box's DNS resolver at the host-side \
+                             egress gate: a box whose egress restricts names is not served DNS \
+                             over TCP",
+                        );
+                    }
+                }
+                true
+            }
+            WarnDecision::Overflow => {
+                tracing::warn!(
+                    rule_matched = rule,
+                    "dropped boxes' frames to their DNS resolver for more distinct boxes and \
+                     names than the gate keeps a window for; one line per rule covers the rest",
                 );
                 true
             }
@@ -16372,9 +17138,1663 @@ mod tests {
         // are what the rows bound, each on its own.
         let spoofed_arp = sessions::core::egress::summarize(&arp_frame(LEASE));
         assert!(matches!(
+<<<<<<< HEAD
             gate_verdict(
                 &spoofed_arp,
                 None,
+=======
+            guest_verdict(&spoofed_arp, None, &table, &baseline),
+            Ok(GateAdmit::Row)
+        ));
+    }
+
+    /// A whole IPv4 frame from `src` to `dst` carrying `transport` as
+    /// protocol `proto`, with the flags and fragment field `fragment` and its
+    /// true total length: what the behaviour rows below send.
+    fn whole_frame(
+        src: [u8; 4],
+        dst: [u8; 4],
+        proto: u8,
+        transport: &[u8],
+        fragment: u16,
+    ) -> Vec<u8> {
+        let total = u16::try_from(20 + transport.len()).unwrap();
+        let mut frame = vec![0x52, 0x54, 0, 0, 0, 1, 0x52, 0x54, 0, 0, 0, 2, 0x08, 0x00];
+        frame.extend_from_slice(&[0x45, 0]);
+        frame.extend_from_slice(&total.to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&fragment.to_be_bytes());
+        frame.extend_from_slice(&[64, proto, 0, 0]);
+        frame.extend_from_slice(&src);
+        frame.extend_from_slice(&dst);
+        frame.extend_from_slice(transport);
+        frame
+    }
+
+    /// A UDP header and `payload` from port 40000 to `port`.
+    fn udp_transport(port: u16, payload: &[u8]) -> Vec<u8> {
+        let mut udp = 40000u16.to_be_bytes().to_vec();
+        udp.extend_from_slice(&port.to_be_bytes());
+        udp.extend_from_slice(&u16::try_from(8 + payload.len()).unwrap().to_be_bytes());
+        udp.extend_from_slice(&[0, 0]);
+        udp.extend_from_slice(payload);
+        udp
+    }
+
+    /// A query for `name` of type `kind`, class IN.
+    fn zone_query(name: &str, kind: hickory_proto::rr::RecordType) -> Vec<u8> {
+        dns_pins::tests::dns_query_of(&[(dns_pins::tests::qname(name), kind)])
+    }
+
+    /// A registry holding one row at `LEASE` with `policy`, its table, and
+    /// the shipped baseline.
+    fn one_row(policy: Option<EgressPolicy>) -> (BoxRegistry, BoxTable, NodePlaneBaseline) {
+        let registry = BoxRegistry::new(SUBNET);
+        let mut registration =
+            BoxRegistration::new("probe", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST);
+        if let Some(policy) = policy {
+            registration = registration.with_egress_policy(policy);
+        }
+        registry.register(registration);
+        let table = registry.table();
+        (registry, table, NodePlaneBaseline::built_in(SUBNET))
+    }
+
+    /// The gate's decision for a frame `bytes` from a guest, by the
+    /// configuration `table` keeps, with no reply, refusal or pin.
+    fn guest(table: &BoxTable, baseline: &NodePlaneBaseline, bytes: &[u8]) -> super::GuestFrame {
+        table.adopt_node_baseline(baseline);
+        super::guest_frame(bytes, table, baseline, table.kernel_now())
+    }
+
+    /// Every outcome the kernel can return gets an admit exactly when the
+    /// kernel says it passes, so the guard in `outcome_verdict` drops none
+    /// of them; and a drop's rule is the one the kernel's report tables give
+    /// the outcome. `listed` does not compile when an outcome is added that
+    /// the lists below do not hold.
+    #[test]
+    fn every_outcome_is_admitted_exactly_when_the_kernel_says_it_passes() {
+        use netcore::cohort::{CohortArm, CohortJudged};
+        use netcore::finish::Outcome;
+        use netcore::frame::Reason;
+        use netcore::gate::{Decision, Stray};
+        use netcore::judge::Judged;
+        use netcore::node::{NodeArm, NodeJudged};
+        use netcore::pins::Egress;
+        use netcore::report::{self, Reported};
+        use netcore::row::RowArm;
+        fn listed(outcome: Outcome) {
+            match outcome {
+                Outcome::ShortHeader
+                | Outcome::CohortDns
+                | Outcome::Misrouted
+                | Outcome::RowDns(_)
+                | Outcome::Refused(Stray::ControlSurface | Stray::Unregistered | Stray::Unknown)
+                | Outcome::NotAFrame(
+                    Reason::Short
+                    | Reason::Ipv6
+                    | Reason::Vlan
+                    | Reason::OtherEtherType
+                    | Reason::ArpShape
+                    | Reason::BadVersion
+                    | Reason::BadHeaderLength
+                    | Reason::BadTotalLength,
+                )
+                | Outcome::Row(
+                    _,
+                    Judged::ReplyFlow
+                    | Judged::Refusal
+                    | Judged::AliasByName
+                    | Judged::BoxName
+                    | Judged::BoxNameRefused
+                    | Judged::Pinned(
+                        Egress::ByFlow | Egress::Retained | Egress::Window | Egress::Refused,
+                    )
+                    | Judged::Row(
+                        RowArm::Arp
+                        | RowArm::Resolver
+                        | RowArm::Rules
+                        | RowArm::LaneAdmit
+                        | RowArm::ControlSurface
+                        | RowArm::InfraFixed
+                        | RowArm::InfraPlane
+                        | RowArm::InfraPrivate
+                        | RowArm::AliasClosed
+                        | RowArm::LaneRefuse
+                        | RowArm::UndeclaredProtocol
+                        | RowArm::DeniedSubnet
+                        | RowArm::UndeclaredSubnet,
+                    ),
+                )
+                | Outcome::Node(
+                    NodeJudged::ReplyFlow
+                    | NodeJudged::Refusal
+                    | NodeJudged::Pinned(
+                        Egress::ByFlow | Egress::Retained | Egress::Window | Egress::Refused,
+                    )
+                    | NodeJudged::Node(
+                        NodeArm::Arp
+                        | NodeArm::AliasOpen
+                        | NodeArm::Sibling
+                        | NodeArm::Resolver
+                        | NodeArm::Baseline
+                        | NodeArm::ControlSurface
+                        | NodeArm::ProxyRefuse
+                        | NodeArm::InfraFixed
+                        | NodeArm::InfraPlane
+                        | NodeArm::InfraPrivate
+                        | NodeArm::AliasClosed
+                        | NodeArm::Unpinned,
+                    ),
+                )
+                | Outcome::Cohort(
+                    CohortJudged::ReplyFlow
+                    | CohortJudged::Refusal
+                    | CohortJudged::Pinned(
+                        Egress::ByFlow | Egress::Retained | Egress::Window | Egress::Refused,
+                    )
+                    | CohortJudged::Cohort(
+                        CohortArm::Arp
+                        | CohortArm::Member
+                        | CohortArm::LaneAdmit
+                        | CohortArm::ControlSurface
+                        | CohortArm::NoMember
+                        | CohortArm::LaneRefuse
+                        | CohortArm::AliasClosed
+                        | CohortArm::Infrastructure
+                        | CohortArm::Unbounded
+                        | CohortArm::NeedsPin,
+                    ),
+                ) => {}
+            }
+        }
+        // The rule the kernel's report tables give an outcome: `None` for an
+        // admit.
+        let kernel_rule = |outcome: Outcome| {
+            let reported = match outcome {
+                Outcome::NotAFrame(why) => Reported::Rule(report::not_a_frame(why)),
+                Outcome::ShortHeader => Reported::Rule(report::SHORT_HEADER_OUT),
+                Outcome::RowDns(_) | Outcome::CohortDns => Reported::Rule(report::DENY_ALL_DNS),
+                Outcome::Misrouted => Reported::Internal,
+                Outcome::Refused(stray) => report::egress(Decision::Refused(stray), false),
+                Outcome::Row(index, judged) => report::egress(Decision::Row(index, judged), false),
+                Outcome::Node(judged) => report::egress(Decision::Node(judged), false),
+                Outcome::Cohort(judged) => report::egress(Decision::Cohort(judged), false),
+            };
+            match reported {
+                Reported::Rule(report::NONE) => None,
+                Reported::Rule(rule) => Some(super::rule_name(rule)),
+                Reported::Internal => Some(super::INTERNAL_RULE),
+            }
+        };
+        let lifts = [
+            Egress::ByFlow,
+            Egress::Retained,
+            Egress::Window,
+            Egress::Refused,
+        ];
+        let mut outcomes = vec![
+            Outcome::ShortHeader,
+            Outcome::Refused(Stray::ControlSurface),
+            Outcome::Refused(Stray::Unregistered),
+            Outcome::Refused(Stray::Unknown),
+            Outcome::RowDns(0),
+            Outcome::CohortDns,
+            Outcome::Misrouted,
+        ];
+        outcomes.extend(
+            [
+                Reason::Short,
+                Reason::Ipv6,
+                Reason::Vlan,
+                Reason::OtherEtherType,
+                Reason::ArpShape,
+                Reason::BadVersion,
+                Reason::BadHeaderLength,
+                Reason::BadTotalLength,
+            ]
+            .map(Outcome::NotAFrame),
+        );
+        let row = [
+            Judged::ReplyFlow,
+            Judged::Refusal,
+            Judged::AliasByName,
+            Judged::BoxName,
+            Judged::BoxNameRefused,
+        ];
+        let row_arms = [
+            RowArm::Arp,
+            RowArm::Resolver,
+            RowArm::Rules,
+            RowArm::LaneAdmit,
+            RowArm::ControlSurface,
+            RowArm::InfraFixed,
+            RowArm::InfraPlane,
+            RowArm::InfraPrivate,
+            RowArm::AliasClosed,
+            RowArm::LaneRefuse,
+            RowArm::UndeclaredProtocol,
+            RowArm::DeniedSubnet,
+            RowArm::UndeclaredSubnet,
+        ];
+        outcomes.extend(
+            row.into_iter()
+                .chain(row_arms.map(Judged::Row))
+                .chain(lifts.map(Judged::Pinned))
+                .map(|judged| Outcome::Row(0, judged)),
+        );
+        let node_arms = [
+            NodeArm::Arp,
+            NodeArm::AliasOpen,
+            NodeArm::Sibling,
+            NodeArm::Resolver,
+            NodeArm::Baseline,
+            NodeArm::ControlSurface,
+            NodeArm::ProxyRefuse,
+            NodeArm::InfraFixed,
+            NodeArm::InfraPlane,
+            NodeArm::InfraPrivate,
+            NodeArm::AliasClosed,
+            NodeArm::Unpinned,
+        ];
+        outcomes.extend(
+            [NodeJudged::ReplyFlow, NodeJudged::Refusal]
+                .into_iter()
+                .chain(node_arms.map(NodeJudged::Node))
+                .chain(lifts.map(NodeJudged::Pinned))
+                .map(Outcome::Node),
+        );
+        let cohort_arms = [
+            CohortArm::Arp,
+            CohortArm::Member,
+            CohortArm::LaneAdmit,
+            CohortArm::ControlSurface,
+            CohortArm::NoMember,
+            CohortArm::LaneRefuse,
+            CohortArm::AliasClosed,
+            CohortArm::Infrastructure,
+            CohortArm::Unbounded,
+            CohortArm::NeedsPin,
+        ];
+        outcomes.extend(
+            [CohortJudged::ReplyFlow, CohortJudged::Refusal]
+                .into_iter()
+                .chain(cohort_arms.map(CohortJudged::Cohort))
+                .chain(lifts.map(CohortJudged::Pinned))
+                .map(Outcome::Cohort),
+        );
+        let (_registry, table, baseline) = one_row(None);
+        let frame = guest(
+            &table,
+            &baseline,
+            &whole_frame(
+                LEASE,
+                [203, 0, 113, 7],
+                17,
+                &[0x9c, 0x40, 0, 53, 0, 8, 0, 0],
+                0,
+            ),
+        );
+        for outcome in outcomes {
+            listed(outcome);
+            let line = super::outcome_line(outcome, LEASE, &frame, 1, &table);
+            assert_eq!(
+                line.is_ok(),
+                netcore::finish::admits(outcome),
+                "{outcome:?} is given {line:?}"
+            );
+            assert_eq!(
+                line.as_ref().err().map(GateDrop::rule),
+                kernel_rule(outcome),
+                "{outcome:?} is given {line:?}"
+            );
+            assert_eq!(
+                super::outcome_verdict(outcome, LEASE, &frame, 1, &table),
+                line,
+                "{outcome:?}"
+            );
+        }
+    }
+
+    /// The two guards: a frame the gate's own match passes and the kernel
+    /// does not, or the other way round, is dropped, in both directions,
+    /// with a cause of its own, said as an error and counted. Where the two
+    /// agree the match's answer stands.
+    #[test]
+    fn a_fate_the_kernel_does_not_share_is_a_drop_with_a_cause_of_its_own() {
+        use netcore::finish::Outcome;
+        use netcore::ingress::Seen;
+        use std::sync::atomic::Ordering;
+        let (log, _guard) = capture_log();
+        let before = super::DISAGREED.load(Ordering::Relaxed);
+        let dst = Some([203, 0, 113, 7]);
+        let disagreed = Err(GateDrop::Internal {
+            src: Some(LEASE),
+            dst,
+            cause: InternalCause::Disagreed,
+        });
+        let refused = Err(GateDrop::UnknownSource { src: LEASE });
+        assert_eq!(
+            super::agreed(Ok(GateAdmit::Row), false, Outcome::Misrouted, LEASE, dst),
+            disagreed
+        );
+        assert_eq!(
+            super::agreed(refused, true, Outcome::Misrouted, LEASE, dst),
+            disagreed
+        );
+        assert_eq!(
+            super::agreed(Ok(GateAdmit::Row), true, Outcome::Misrouted, LEASE, dst),
+            Ok(GateAdmit::Row)
+        );
+        assert_eq!(
+            super::agreed(refused, false, Outcome::Misrouted, LEASE, dst),
+            refused
+        );
+        assert!(!super::delivery_agreed(true, Seen::ProxyOpening));
+        assert!(!super::delivery_agreed(false, Seen::Passed));
+        assert!(super::delivery_agreed(true, Seen::Passed));
+        assert!(!super::delivery_agreed(false, Seen::ProxyOpening));
+        assert!(
+            super::DISAGREED.load(Ordering::Relaxed) >= before + 4,
+            "each disagreement is counted"
+        );
+        assert_eq!(
+            log.contents()
+                .matches("the gate's own match and the network kernel differ")
+                .count(),
+            4,
+            "{}",
+            log.contents()
+        );
+    }
+
+    /// Every result the kernel's tables can give a frame toward a guest is
+    /// delivered exactly when the kernel says so, so the guard in
+    /// `deliver_toward_guest` drops none of them. `listed` does not compile
+    /// when a result is added that the list below does not hold.
+    #[test]
+    fn every_result_toward_a_guest_is_delivered_exactly_when_the_kernel_says() {
+        use netcore::flow::Inbound;
+        use netcore::ingress::Seen;
+        use netcore::notes::Noted;
+        fn listed(seen: Seen) {
+            match seen {
+                Seen::Passed
+                | Seen::ProxyOpening
+                | Seen::Noted(
+                    Noted::Noted
+                    | Noted::Renoted
+                    | Noted::NotAConnect
+                    | Noted::NotThisBox
+                    | Noted::ClientAtQuota
+                    | Noted::Full,
+                )
+                | Seen::Flow(
+                    Inbound::Opened
+                    | Inbound::Refreshed { .. }
+                    | Inbound::Ended
+                    | Inbound::Untracked
+                    | Inbound::NotThisBox
+                    | Inbound::TableFull,
+                ) => {}
+            }
+        }
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register(web_registration());
+        let table = registry.table();
+        let dial = forwarded(40000, true, boxes::core::egress::TCP_SYN);
+        let mut said = table
+            .kernel_ingress(&dial, true, table.kernel_now())
+            .expect("no lock is poisoned")
+            .recorded
+            .expect("the box's tables take the frame");
+        let pkt = parse_l4(&dial).expect("the dial is a whole segment");
+        let record = table.by_source(LEASE).expect("the box's row is held");
+        let limiter = DropLimiter::new();
+        for seen in [
+            Seen::Passed,
+            Seen::ProxyOpening,
+            Seen::Noted(Noted::Noted),
+            Seen::Noted(Noted::Renoted),
+            Seen::Noted(Noted::NotAConnect),
+            Seen::Noted(Noted::NotThisBox),
+            Seen::Noted(Noted::ClientAtQuota),
+            Seen::Noted(Noted::Full),
+            Seen::Flow(Inbound::Opened),
+            Seen::Flow(Inbound::Refreshed { replied: false }),
+            Seen::Flow(Inbound::Refreshed { replied: true }),
+            Seen::Flow(Inbound::Ended),
+            Seen::Flow(Inbound::Untracked),
+            Seen::Flow(Inbound::NotThisBox),
+            Seen::Flow(Inbound::TableFull),
+        ] {
+            listed(seen);
+            said.seen = seen;
+            let at = Some((&pkt, Some(&*record)));
+            let line = super::deliver_line(&said, at, &limiter);
+            assert_eq!(line, netcore::ingress::delivers(seen), "{seen:?}");
+            assert_eq!(
+                super::deliver_toward_guest(&said, at, &limiter),
+                line,
+                "{seen:?}"
+            );
+        }
+    }
+
+    /// TCP or UDP from a guest on a first fragment without
+    /// a whole transport header is dropped before any decision, under the
+    /// truncated-transport rule.
+    #[test]
+    fn a_guest_first_fragment_without_a_whole_transport_header_is_dropped_as_truncated_transport() {
+        let (_registry, table, baseline) = one_row(None);
+        // Ten bytes of a TCP header: ports, sequence number, half the rest.
+        let short = whole_frame(
+            LEASE,
+            [203, 0, 113, 7],
+            6,
+            &[0x9c, 0x40, 1, 187, 0, 0, 0, 1, 0, 0],
+            0,
+        );
+        let decided = guest(&table, &baseline, &short);
+        assert_eq!(
+            decided.verdict,
+            Err(GateDrop::ShortHeader { src: Some(LEASE) })
+        );
+        assert_eq!(
+            decided.verdict.map_err(|drop| drop.rule()),
+            Err("egress-truncated-transport")
+        );
+    }
+
+    /// The same toward a guest is dropped, and recorded
+    /// nowhere, under the ingress truncated-transport rule.
+    #[test]
+    fn a_short_first_fragment_toward_a_guest_is_dropped_and_recorded_nowhere() {
+        let (_registry, table, _baseline) = one_row(None);
+        let short = whole_frame([203, 0, 113, 7], LEASE, 17, &[0, 53, 0x9c, 0x40], 0);
+        assert!(matches!(
+            super::toward_guest(&short, &table),
+            super::TowardGuest::Drop {
+                dst: Some(LEASE),
+                rule: "ingress-truncated-transport",
+                cause: None,
+            }
+        ));
+    }
+
+    /// A box whose kernel tables' lock was poisoned by a panic is decided on
+    /// by no frame: its next frame is dropped under the internal rule with
+    /// the poisoned cause, no table touched, while another box's frame is
+    /// decided with the same verdict it had before the poison.
+    #[test]
+    fn a_box_whose_tables_lock_was_poisoned_drops_its_frames_and_another_box_is_decided() {
+        const SIBLING: [u8; 4] = [100, 64, 0, 10];
+        let (registry, table, baseline) = one_row(None);
+        registry.register(BoxRegistration::new(
+            "sibling",
+            Ipv4Addr::from(SIBLING),
+            Ipv4Addr::LOCALHOST,
+        ));
+        let leaving = |src: [u8; 4]| ipv4_frame(src, 6, [203, 0, 113, 7], 443);
+        let poisoned = Err(GateDrop::Internal {
+            src: Some(LEASE),
+            dst: Some([203, 0, 113, 7]),
+            cause: InternalCause::Poisoned,
+        });
+        let sibling_before = guest(&table, &baseline, &leaving(SIBLING)).verdict;
+        assert_ne!(guest(&table, &baseline, &leaving(LEASE)).verdict, poisoned);
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            registry
+                .kernel_for_tests()
+                .with_row_pins(Ipv4Addr::from(LEASE), |_| {
+                    panic!("a panic while the row's tables' lock is held");
+                })
+        }));
+        assert!(caught.is_err(), "the closure panicked");
+
+        assert_eq!(guest(&table, &baseline, &leaving(LEASE)).verdict, poisoned);
+        assert_eq!(
+            guest(&table, &baseline, &leaving(SIBLING)).verdict,
+            sibling_before,
+            "the other box's frame keeps its verdict"
+        );
+    }
+
+    /// A row registered again whose restate the kernel's configuration
+    /// refuses is rebuilt from the registry, and its tables are made empty:
+    /// a reply on the flow the earlier registration recorded is not
+    /// admitted through the decision. The restate is refused by giving out
+    /// every name number, so the new registration's DNS name has none.
+    #[test]
+    fn a_row_whose_restate_is_refused_admits_no_reply_on_the_earlier_registrations_flow() {
+        use boxes::core::egress::{TCP_ACK, TCP_SYN};
+        let deny_all = EgressPolicy {
+            allow_protocols: None,
+            allow_subnets: Some(Vec::new()),
+            allow_dns_hosts: None,
+            deny_subnets: None,
+        };
+        let (registry, table, baseline) = one_row(Some(deny_all.clone()));
+        let client = Ipv4Addr::new(203, 0, 113, 7);
+        let dial = dns_pins::tests::tcp_frame(client, 40000, Ipv4Addr::from(LEASE), 8080, TCP_SYN);
+        let answer = dns_pins::tests::tcp_frame(
+            Ipv4Addr::from(LEASE),
+            8080,
+            client,
+            40000,
+            TCP_SYN | TCP_ACK,
+        );
+        assert_eq!(
+            table.kernel_toward_guest(&dial, true, table.kernel_now()),
+            Some(netcore::ingress::Seen::Flow(netcore::flow::Inbound::Opened)),
+            "the kernel records the client's dial"
+        );
+        assert_eq!(
+            guest(&table, &baseline, &answer).verdict,
+            Ok(GateAdmit::Row),
+            "the box's answer passes on the recorded flow"
+        );
+
+        registry.kernel_exhaust_names_for_tests();
+        registry.register(
+            BoxRegistration::new("probe", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
+                .with_egress_policy(EgressPolicy {
+                    allow_dns_hosts: Some(vec!["db.min.internal".to_string()]),
+                    ..deny_all
+                }),
+        );
+        assert_eq!(
+            registry.kernel_for_tests().divergences(),
+            1,
+            "the refused restate rebuilt the configuration"
+        );
+        let after = guest(&table, &baseline, &answer).verdict;
+        assert_ne!(after, Ok(GateAdmit::Row), "the earlier flow admits nothing");
+        let ack = dns_pins::tests::tcp_frame(Ipv4Addr::from(LEASE), 8080, client, 40000, TCP_ACK);
+        assert_ne!(guest(&table, &baseline, &ack).verdict, Ok(GateAdmit::Row));
+    }
+
+    /// A configuration whose lock was poisoned by a panic is decided on by no
+    /// frame: a frame a guest sent is dropped under the internal rule with
+    /// the poisoned cause, and a frame toward a guest under the internal
+    /// rule, each with no table touched. The registry's write sections go on:
+    /// a withdrawal completes, and the configuration no longer holds the row.
+    #[test]
+    fn a_poisoned_configuration_decides_no_frame_and_a_withdrawal_still_completes() {
+        let (registry, table, baseline) = one_row(None);
+        let leaving = ipv4_frame(LEASE, 6, [203, 0, 113, 7], 443);
+        let toward = ipv4_frame([203, 0, 113, 7], 6, LEASE, 40000);
+        let poisoned = Err(GateDrop::Internal {
+            src: Some(LEASE),
+            dst: Some([203, 0, 113, 7]),
+            cause: InternalCause::Poisoned,
+        });
+        assert_ne!(guest(&table, &baseline, &leaving).verdict, poisoned);
+        assert!(matches!(
+            super::toward_guest(&toward, &table),
+            super::TowardGuest::Deliver { .. }
+        ));
+
+        registry.poison_kernel_for_tests();
+        assert_eq!(guest(&table, &baseline, &leaving).verdict, poisoned);
+        assert!(matches!(
+            super::toward_guest(&toward, &table),
+            super::TowardGuest::Drop {
+                dst: Some(LEASE),
+                rule: super::INTERNAL_RULE,
+                cause: Some(InternalCause::Poisoned),
+            }
+        ));
+        assert_eq!(
+            table
+                .kernel_ingress(&toward, false, table.kernel_now())
+                .map(|_| ()),
+            Err(crate::net::kernel_config::Unrecorded::Poisoned),
+            "a frame toward a guest is recorded nowhere"
+        );
+        let open: Arc<[_]> = Arc::from(vec![crate::net::egress_gate::test_support::NC7_EXPOSURE]);
+        let (_other, sound, _) = one_row(None);
+        assert!(
+            sound.push_exposures(&open),
+            "a configuration takes a new exposure list"
+        );
+        assert!(
+            !table.push_exposures(&open),
+            "a poisoned one is left as it is"
+        );
+
+        assert!(registry.withdraw(Ipv4Addr::from(LEASE)).is_some());
+        assert!(table.by_source(LEASE).is_none(), "the row is withdrawn");
+        assert_eq!(
+            registry.kernel_for_tests().generation_at(LEASE),
+            None,
+            "the configuration followed the withdrawal"
+        );
+    }
+
+    /// The same drop on the relay: the line it writes names the frame's
+    /// destination as the destination, says the frame was headed toward a
+    /// guest, and carries the ingress rule; the whole frame behind it is
+    /// delivered.
+    #[tokio::test]
+    async fn a_short_first_fragment_toward_a_guest_is_said_as_an_ingress_drop() {
+        let registry = BoxRegistry::new(SUBNET);
+        tcp_lan_box(&registry, LEASE);
+        let mut h = gate_over(registry).await;
+        let short = whole_frame([203, 0, 113, 7], LEASE, 17, &[0, 53, 0x9c, 0x40], 0);
+        let whole = ipv4_frame([203, 0, 113, 7], 17, LEASE, 40000);
+        send_frame(&mut h.switch, &short).await;
+        send_frame(&mut h.switch, &whole).await;
+        assert_eq!(
+            expect_frame(&mut h.guest).await,
+            whole,
+            "the short frame never reached the guest; the whole one did"
+        );
+        wait_for_log(&h.log, "ingress-truncated-transport").await;
+        let logged = h.log.contents();
+        let line = logged
+            .lines()
+            .find(|line| line.contains("ingress-truncated-transport"))
+            .expect("the drop's line was written");
+        assert!(
+            line.contains("destination=100.64.0.9")
+                && line.contains("toward a guest")
+                && !line.contains("source=")
+                && !line.contains("leaving the VM"),
+            "the line is an ingress drop's: {line}"
+        );
+    }
+
+    /// Bytes that claim a header and do not carry one, toward a guest.
+    fn malformed_toward_a_guest() -> Vec<(&'static str, Vec<u8>)> {
+        let mut arp = arp_frame([100, 64, 0, 1]);
+        arp[18] = 5;
+        let ipv4 = ipv4_frame([203, 0, 113, 7], 6, LEASE, 8080);
+        let mut version = ipv4.clone();
+        version[14] = 0x65;
+        let mut header_length = ipv4.clone();
+        header_length[14] = 0x44;
+        let mut total_length = ipv4;
+        total_length[16..18].copy_from_slice(&0xffffu16.to_be_bytes());
+        vec![
+            ("bytes too short for a header", vec![0u8; 10]),
+            ("an ARP packet of another shape", arp),
+            ("an IPv4 header with another version", version),
+            ("an IPv4 header too short for itself", header_length),
+            ("an IPv4 total length past the bytes", total_length),
+        ]
+    }
+
+    /// An Ethernet frame of `ethertype` carrying 46 zero bytes.
+    fn ethertype_frame(ethertype: u16) -> Vec<u8> {
+        let mut frame = vec![0x52, 0x54, 0, 0, 0, 1, 0x52, 0x54, 0, 0, 0, 2];
+        frame.extend_from_slice(&ethertype.to_be_bytes());
+        frame.extend_from_slice(&[0u8; 46]);
+        frame
+    }
+
+    /// Toward a guest, bytes that are not a frame are dropped as no frame,
+    /// with no destination and recorded nowhere; another kind of frame (IPv6,
+    /// a VLAN tag, another EtherType) is delivered.
+    #[test]
+    fn a_malformed_frame_toward_a_guest_is_dropped_as_no_frame_and_another_kind_is_delivered() {
+        let (_registry, table, _baseline) = one_row(None);
+        for (what, bytes) in malformed_toward_a_guest() {
+            assert!(
+                matches!(
+                    super::toward_guest(&bytes, &table),
+                    super::TowardGuest::Drop {
+                        dst: None,
+                        rule: "ingress-truncated-ipv4",
+                        cause: None,
+                    }
+                ),
+                "{what} is dropped as no frame"
+            );
+        }
+        for (what, bytes) in [
+            ("an IPv6 frame", ipv6_frame()),
+            ("a VLAN-tagged frame", ethertype_frame(0x8100)),
+            ("another EtherType", ethertype_frame(0x88cc)),
+        ] {
+            assert!(
+                matches!(
+                    super::toward_guest(&bytes, &table),
+                    super::TowardGuest::Deliver { .. }
+                ),
+                "{what} is delivered"
+            );
+        }
+    }
+
+    /// The same at the relay: a malformed frame from the switch is not
+    /// delivered and its line names no destination, says the frame was
+    /// headed toward a guest and carries the rule for bytes that are no
+    /// frame; the whole frame behind it is delivered.
+    #[tokio::test]
+    async fn a_malformed_frame_toward_a_guest_is_dropped_as_no_frame_and_the_next_is_delivered() {
+        let registry = BoxRegistry::new(SUBNET);
+        tcp_lan_box(&registry, LEASE);
+        let mut h = gate_over(registry).await;
+        let mut malformed = ipv4_frame([203, 0, 113, 7], 17, LEASE, 40000);
+        malformed[14] = 0x65;
+        let whole = ipv4_frame([203, 0, 113, 7], 17, LEASE, 40000);
+        send_frame(&mut h.switch, &malformed).await;
+        send_frame(&mut h.switch, &whole).await;
+        assert_eq!(
+            expect_frame(&mut h.guest).await,
+            whole,
+            "the malformed frame never reached the guest; the whole one did"
+        );
+        wait_for_log(&h.log, "ingress-truncated-ipv4").await;
+        let logged = h.log.contents();
+        let line = logged
+            .lines()
+            .find(|line| line.contains("ingress-truncated-ipv4"))
+            .expect("the drop's line was written");
+        assert!(
+            line.contains("destination=none") && line.contains("toward a guest"),
+            "the line is an ingress drop's with no destination: {line}"
+        );
+    }
+
+    /// The refusal notes the kernel's tables hold for the box at `addr`;
+    /// `None` for an address no table holds.
+    fn kernel_notes(h: &super::test_support::GateHarness, addr: [u8; 4]) -> Option<usize> {
+        h.table
+            .kernel_for_tests()
+            .with_tables_at(addr, |t| t.notes.len())
+    }
+
+    /// The box the recording checks below send toward, at `LEASE`: it
+    /// declares a DNS host, so the resolver's answer to its own question
+    /// pins, and its rules pass TCP to 203.0.113.0/24.
+    fn recording_box() -> BoxRegistry {
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register(
+            BoxRegistration::new("weather", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
+                .with_egress_policy(EgressPolicy {
+                    allow_protocols: Some(vec![boxes::IpProto::Tcp]),
+                    allow_subnets: Some(vec!["203.0.113.0/24".to_string()]),
+                    allow_dns_hosts: Some(vec!["example.com".to_string()]),
+                    deny_subnets: None,
+                }),
+        );
+        registry
+    }
+
+    /// Sends toward the box at `LEASE`, each with `spoil` applied, a bare SYN
+    /// at a port no publish dials and the resolver's answer to the box's own
+    /// question, and asserts each is dropped under `rule` and recorded
+    /// nowhere: the kernel's tables hold no note for the box, and the address
+    /// the answer names is not admitted by a pin. Then the same two frames,
+    /// whole, are delivered and recorded, so the checks read tables that do
+    /// record.
+    async fn assert_spoiled_frames_toward_a_guest_record_nothing(spoil: fn(&mut [u8]), rule: &str) {
+        let mut h = gate_over(recording_box()).await;
+        let client = Ipv4Addr::new(203, 0, 113, 7);
+        // A datagram toward the box that no table records: not TCP, from no
+        // resolver, at a port no publish dials.
+        let toward_marker = ipv4_frame(client.octets(), 17, LEASE, 40001);
+
+        // A bare SYN, whole, is noted as refusable in the kernel's tables.
+        let syn = dns_pins::tests::tcp_frame(client, 40000, Ipv4Addr::from(LEASE), 8080, 0x02);
+        let mut spoiled_syn = syn.clone();
+        spoil(&mut spoiled_syn);
+        send_frame(&mut h.switch, &spoiled_syn).await;
+        send_frame(&mut h.switch, &toward_marker).await;
+        assert_eq!(
+            expect_frame(&mut h.guest).await,
+            toward_marker,
+            "the spoiled SYN never reached the guest; the marker did"
+        );
+        wait_for_log(&h.log, rule).await;
+        assert_eq!(
+            kernel_notes(&h, LEASE),
+            Some(0),
+            "the spoiled SYN made no note in the kernel's tables"
+        );
+
+        // The box's own question, then the resolver's answer to it, spoiled.
+        let query = query_from(Ipv4Addr::from(LEASE), 40000, "example.com");
+        send_frame(&mut h.guest, &query).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            query,
+            "the box's own query reaches the switch"
+        );
+        let answer = Ipv4Addr::new(93, 184, 216, 34);
+        let reply = answer_toward(Ipv4Addr::from(LEASE), 40000, "example.com", answer);
+        let mut spoiled_reply = reply.clone();
+        spoil(&mut spoiled_reply);
+        send_frame(&mut h.switch, &spoiled_reply).await;
+        send_frame(&mut h.switch, &toward_marker).await;
+        assert_eq!(
+            expect_frame(&mut h.guest).await,
+            toward_marker,
+            "the spoiled answer never reached the guest; the marker did"
+        );
+        let to_answer = ipv4_frame(LEASE, 6, answer.octets(), 443);
+        let marker = ipv4_frame(LEASE, 6, client.octets(), 443);
+        send_frame(&mut h.guest, &to_answer).await;
+        send_frame(&mut h.guest, &marker).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            marker,
+            "the spoiled answer pinned nothing: the frame to its address was refused; the \
+             marker passed"
+        );
+        assert!(
+            !kernel_admits(&h, LEASE, answer.octets()),
+            "the kernel's DNS table admits nothing for the answer's address"
+        );
+        assert!(
+            !h.log
+                .contents()
+                .contains("filled the box's host-side DNS admission table"),
+            "the spoiled answer filled no pin"
+        );
+
+        // Whole, the same answer pins its address, and the same SYN makes the
+        // box's entry.
+        send_frame(&mut h.switch, &reply).await;
+        assert_eq!(
+            expect_frame(&mut h.guest).await,
+            reply,
+            "the whole answer reaches the guest"
+        );
+        wait_for_log(&h.log, "filled the box's host-side DNS admission table").await;
+        send_frame(&mut h.guest, &to_answer).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            to_answer,
+            "the whole answer's address is admitted by its pin"
+        );
+        send_frame(&mut h.switch, &syn).await;
+        assert_eq!(
+            expect_frame(&mut h.guest).await,
+            syn,
+            "the whole SYN reaches the guest"
+        );
+        assert_eq!(
+            kernel_notes(&h, LEASE),
+            Some(1),
+            "the whole SYN is noted in the kernel's tables"
+        );
+    }
+
+    /// Toward a guest, a TCP or UDP first fragment whose transport header
+    /// does not agree with its datagram (a TCP data offset past it, a UDP
+    /// length past it) is dropped under the ingress truncated-transport rule
+    /// and records nothing: no reply-table entry, no pin.
+    #[tokio::test]
+    async fn a_short_first_fragment_toward_a_guest_records_nothing() {
+        assert_spoiled_frames_toward_a_guest_record_nothing(
+            |frame| {
+                if frame[23] == 6 {
+                    // The TCP data offset: fifteen words, past the datagram.
+                    frame[46] = 0xf0;
+                } else {
+                    // The UDP length: one byte past the datagram, with no
+                    // more fragments to follow.
+                    let length = u16::from_be_bytes([frame[38], frame[39]]) + 1;
+                    frame[38..40].copy_from_slice(&length.to_be_bytes());
+                }
+            },
+            "ingress-truncated-transport",
+        )
+        .await;
+    }
+
+    /// Toward a guest, bytes whose IPv4 total length runs past them are no
+    /// frame: dropped under the ingress rule for bytes that are no frame, and
+    /// they record nothing: no reply-table entry, no pin.
+    #[tokio::test]
+    async fn a_malformed_frame_toward_a_guest_records_nothing() {
+        assert_spoiled_frames_toward_a_guest_record_nothing(
+            |frame| frame[16..18].copy_from_slice(&0xffffu16.to_be_bytes()),
+            "ingress-truncated-ipv4",
+        )
+        .await;
+    }
+
+    /// A deny-all line for a query refused though the question it names is
+    /// in the box zone (here for its class) says the query is not a plain
+    /// question for a box-zone name; a query naming an outside name keeps
+    /// the outside-the-zone sentence.
+    #[test]
+    fn a_refused_zone_question_is_said_as_not_a_plain_zone_question() {
+        let (_registry, table, _baseline) = one_row(Some(EgressPolicy::deny_all()));
+        let record = table.by_source(LEASE).expect("the row is held");
+        let (log, _guard) = capture_log();
+        let limiter = DropLimiter::new();
+        let class_ch = raw_query(b"\x03web\x03min\x08internal\x00\x00\x01\x00\x03");
+        assert!(limiter.warn_deny_all_query(&dns_pins::deny_all_line(
+            Arc::clone(&record),
+            Some(&class_ch)
+        )));
+        let outside = zone_query("example.org.", hickory_proto::rr::RecordType::A);
+        assert!(limiter.warn_deny_all_query(&dns_pins::deny_all_line(record, Some(&outside))));
+        let logged = log.contents();
+        let line_of = |name: &str| {
+            logged
+                .lines()
+                .find(|line| line.contains(name))
+                .unwrap_or_else(|| panic!("a line names {name}: {logged}"))
+                .to_string()
+        };
+        let in_zone = line_of("name=\"web.min.internal\"");
+        assert!(
+            in_zone.contains("not a plain question for a box-zone name")
+                && !in_zone.contains("outside the box zone"),
+            "{in_zone}"
+        );
+        let off_zone = line_of("name=\"example.org\"");
+        assert!(
+            off_zone.contains("naming something outside the box zone at the host-side egress gate"),
+            "{off_zone}"
+        );
+    }
+
+    /// The protocol-without-ports row, the same outcome for a different
+    /// reason: an ICMP first fragment to the alias whose bytes after the
+    /// header spell an exposed port is refused, and the kernel's frame has
+    /// no port, so its drop line names none.
+    #[test]
+    fn a_protocol_without_ports_is_decided_with_no_port() {
+        let (_registry, table, baseline) = one_row(None);
+        let exposed =
+            baseline.with_host_exposure(vec![crate::net::host_exposures::HostExposure::tcp(8080)]);
+        let alias = SUBNET.host_alias().octets();
+        let icmp = whole_frame(LEASE, alias, 1, &[0x1f, 0x90, 0x1f, 0x90, 0, 0, 0, 0], 0);
+        let decided = guest(&table, &exposed, &icmp);
+        assert_eq!(decided.port, None, "the kernel's frame has no port");
+        assert_eq!(
+            guest(&table, &exposed, &ipv4_frame(LEASE, 6, alias, 8080)).verdict,
+            Ok(GateAdmit::Row),
+            "the exposure is in force for the port the ICMP bytes spell"
+        );
+        assert_eq!(
+            decided.verdict,
+            Err(GateDrop::HostAlias {
+                src: LEASE,
+                dst_port: 0,
+                row: AliasRow::Box
+            })
+        );
+    }
+
+    /// A TCP header from port 40000 to 8080 with ACK set: the bytes a first
+    /// fragment would carry its ports in, which a later fragment carries as
+    /// data.
+    const PORTS_8080: [u8; 20] = [
+        0x9c, 0x40, 0x1f, 0x90, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x10, 0xff, 0xff, 0, 0, 0, 0,
+    ];
+
+    /// A fragment that is not the first has no port either: TCP to the
+    /// alias at a fragment offset past zero, whose bytes spell the exposed
+    /// port where a first fragment's header would, is refused with no port,
+    /// while the same bytes as a first fragment reach the exposure.
+    #[test]
+    fn a_fragment_that_is_not_the_first_is_decided_with_no_port() {
+        let (_registry, table, baseline) = one_row(None);
+        let exposed =
+            baseline.with_host_exposure(vec![crate::net::host_exposures::HostExposure::tcp(8080)]);
+        let alias = SUBNET.host_alias().octets();
+        let first = whole_frame(LEASE, alias, 6, &PORTS_8080, 0);
+        assert_eq!(
+            guest(&table, &exposed, &first).verdict,
+            Ok(GateAdmit::Row),
+            "the exposure is in force for the port the fragment's bytes spell"
+        );
+        // A fragment offset of one unit of eight bytes, no more to follow.
+        let later = whole_frame(LEASE, alias, 6, &PORTS_8080, 1);
+        let decided = guest(&table, &exposed, &later);
+        assert_eq!(decided.port, None, "the kernel's frame has no port");
+        assert_eq!(
+            decided.verdict,
+            Err(GateDrop::HostAlias {
+                src: LEASE,
+                dst_port: 0,
+                row: AliasRow::Box
+            })
+        );
+    }
+
+    /// The same on the relay, for both kinds of frame without a port: the
+    /// host-alias line for an ICMP frame and for a TCP fragment that is not
+    /// the first, each to the alias where an exposure is open, names its
+    /// source and prints no port field, while a whole TCP frame to the
+    /// exposure is delivered.
+    #[tokio::test]
+    async fn a_frame_without_a_port_is_said_with_no_port() {
+        let registry = BoxRegistry::new(SUBNET);
+        let other = [100, 64, 0, 10];
+        for (name, lease) in [("probe", LEASE), ("other", other)] {
+            registry.register(BoxRegistration::new(
+                name,
+                Ipv4Addr::from(lease),
+                Ipv4Addr::LOCALHOST,
+            ));
+        }
+        let exposed = NodePlaneBaseline::built_in(SUBNET)
+            .with_host_exposure(vec![crate::net::host_exposures::HostExposure::tcp(8080)]);
+        let mut h =
+            gate_over_with_node_baseline(registry, UNREGISTERED_SOURCE_PHASE, exposed).await;
+        let alias = SUBNET.host_alias().octets();
+        let icmp = whole_frame(LEASE, alias, 1, &[0x1f, 0x90, 0x1f, 0x90, 0, 0, 0, 0], 0);
+        let later = whole_frame(other, alias, 6, &PORTS_8080, 1);
+        let marker = whole_frame(LEASE, alias, 6, &PORTS_8080, 0);
+        send_frame(&mut h.guest, &icmp).await;
+        send_frame(&mut h.guest, &later).await;
+        send_frame(&mut h.guest, &marker).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            marker,
+            "neither frame without a port reached the switch; the whole frame to the exposure did"
+        );
+        expect_silence(&mut h.switch).await;
+        let rule = format!("rule_matched=\"{}\"", super::HOST_ALIAS_RULE);
+        for lease in [LEASE, other] {
+            let source = format!("source={}", Ipv4Addr::from(lease));
+            wait_for_log(&h.log, &source).await;
+            let logged = h.log.contents();
+            let line = logged
+                .lines()
+                .find(|line| line.contains(&rule) && line.contains(&source))
+                .unwrap_or_else(|| panic!("a host-alias line names {source}: {logged}"));
+            assert!(!line.contains("port="), "the line prints no port: {line}");
+        }
+    }
+
+    /// An ARP packet that is not Ethernet/IPv4 with six-
+    /// and four-byte addresses is no frame, under the truncated-IPv4 rule.
+    #[test]
+    fn an_arp_of_another_shape_is_no_frame() {
+        let (_registry, table, baseline) = one_row(None);
+        let mut arp = arp_frame(LEASE);
+        arp[18] = 8; // a hardware address length that is not six
+        assert_eq!(
+            guest(&table, &baseline, &arp).verdict,
+            Err(GateDrop::NotAFrame {
+                rule: "egress-truncated-ipv4"
+            })
+        );
+    }
+
+    /// An IPv4 header with a bad version, a bad header
+    /// length or a bad total length is no frame, under the truncated-IPv4
+    /// rule, whatever its protocol.
+    #[test]
+    fn an_ipv4_header_with_a_bad_version_length_or_total_is_no_frame() {
+        let (_registry, table, baseline) = one_row(None);
+        let good = ipv4_frame(LEASE, 6, [203, 0, 113, 7], 443);
+        let mut version = good.clone();
+        version[14] = 0x65;
+        let mut header_length = good.clone();
+        header_length[14] = 0x44;
+        let mut total = good.clone();
+        total[16] = 0;
+        total[17] = 0;
+        for bad in [version, header_length, total] {
+            assert_eq!(
+                guest(&table, &baseline, &bad).verdict,
+                Err(GateDrop::NotAFrame {
+                    rule: "egress-truncated-ipv4"
+                })
+            );
+        }
+    }
+
+    /// A row that names nothing reaches the resolver with a
+    /// query for a name below the box zone of any type, not only A.
+    #[test]
+    fn a_narrowed_rows_zone_query_of_any_type_is_admitted() {
+        let (_registry, table, baseline) = one_row(Some(EgressPolicy::deny_all()));
+        let resolver = SUBNET.dns_server().octets();
+        for kind in [
+            hickory_proto::rr::RecordType::A,
+            hickory_proto::rr::RecordType::AAAA,
+            hickory_proto::rr::RecordType::HTTPS,
+        ] {
+            let query = udp_transport(53, &zone_query("web.min.internal.", kind));
+            let frame = whole_frame(LEASE, resolver, 17, &query, 0);
+            assert_eq!(guest(&table, &baseline, &frame).verdict, Ok(GateAdmit::Row));
+        }
+    }
+
+    /// The zone's apex is not a name below the zone: from a row that names
+    /// nothing, a query for `min.internal` itself is refused for every type,
+    /// as is one for a name outside the zone.
+    #[test]
+    fn a_narrowed_rows_query_for_the_zone_apex_is_refused() {
+        let (_registry, table, baseline) = one_row(Some(EgressPolicy::deny_all()));
+        let resolver = SUBNET.dns_server().octets();
+        for name in ["min.internal.", "example.org."] {
+            for kind in [
+                hickory_proto::rr::RecordType::A,
+                hickory_proto::rr::RecordType::AAAA,
+                hickory_proto::rr::RecordType::HTTPS,
+            ] {
+                let query = udp_transport(53, &zone_query(name, kind));
+                let frame = whole_frame(LEASE, resolver, 17, &query, 0);
+                assert_eq!(
+                    guest(&table, &baseline, &frame).verdict,
+                    Err(GateDrop::DenyAllDns { src: LEASE }),
+                    "{kind:?} for {name} is refused"
+                );
+            }
+        }
+    }
+
+    /// A row that declares no subnet and no DNS host is
+    /// narrowed whether its DNS-host list is empty or absent.
+    #[test]
+    fn a_row_that_declares_no_subnet_and_no_dns_host_is_narrowed() {
+        let absent = EgressPolicy {
+            allow_dns_hosts: None,
+            ..EgressPolicy::deny_all()
+        };
+        let (_registry, table, baseline) = one_row(Some(absent));
+        let query = udp_transport(
+            53,
+            &zone_query("example.org.", hickory_proto::rr::RecordType::A),
+        );
+        let frame = whole_frame(LEASE, SUBNET.dns_server().octets(), 17, &query, 0);
+        assert_eq!(
+            guest(&table, &baseline, &frame).verdict,
+            Err(GateDrop::DenyAllDns { src: LEASE })
+        );
+    }
+
+    /// Only the resolver's arm is narrowed, and a datagram
+    /// to it whose payload cannot be read as a query is refused; a datagram
+    /// to DNS's port anywhere else is decided by the row's rules.
+    #[test]
+    fn only_the_resolvers_arm_is_narrowed_and_a_query_that_cannot_be_read_is_refused() {
+        let (_registry, table, baseline) = one_row(Some(EgressPolicy::deny_all()));
+        let unreadable = udp_transport(53, &[0x12, 0x34, 0x01]);
+        let to_resolver = whole_frame(LEASE, SUBNET.dns_server().octets(), 17, &unreadable, 0);
+        assert_eq!(
+            guest(&table, &baseline, &to_resolver).verdict,
+            Err(GateDrop::DenyAllDns { src: LEASE })
+        );
+        let elsewhere = whole_frame(LEASE, [8, 8, 8, 8], 17, &unreadable, 0);
+        let decided = guest(&table, &baseline, &elsewhere).verdict;
+        assert!(
+            matches!(&decided, Err(drop) if drop.rule() != "egress-deny-all-dns-query"),
+            "port 53 off the resolver is the row's rules' to decide: {decided:?}"
+        );
+    }
+
+    /// A cohort none of whose members names anything is
+    /// narrowed as a row is.
+    #[test]
+    fn a_cohort_whose_members_name_nothing_is_narrowed() {
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register_node_namespace(7654);
+        let member = boxes::SessionId::from_bytes([0x31; 16]);
+        assert!(registry.admit_host_ip_box(member, Some(&EgressPolicy::deny_all())));
+        let table = registry.table();
+        let baseline = NodePlaneBaseline::built_in(SUBNET);
+        let node = SUBNET.daemon_ip().octets();
+        let query = udp_transport(
+            53,
+            &zone_query("example.org.", hickory_proto::rr::RecordType::A),
+        );
+        let marked = box_cohort_frame(whole_frame(
+            node,
+            SUBNET.dns_server().octets(),
+            17,
+            &query,
+            0,
+        ));
+        assert_eq!(
+            guest(&table, &baseline, &marked).verdict,
+            Err(GateDrop::CohortDenyAllDns { src: node })
+        );
+    }
+
+    /// A DNS query from a narrowed row that is a first
+    /// fragment with more to follow is refused, though what it carries asks
+    /// for a name in the zone.
+    #[test]
+    fn a_fragmented_dns_query_from_a_narrowed_row_is_refused() {
+        let (_registry, table, baseline) = one_row(Some(EgressPolicy::deny_all()));
+        let query = udp_transport(
+            53,
+            &zone_query("web.min.internal.", hickory_proto::rr::RecordType::A),
+        );
+        let more_to_follow = 0x2000;
+        let frame = whole_frame(
+            LEASE,
+            SUBNET.dns_server().octets(),
+            17,
+            &query,
+            more_to_follow,
+        );
+        assert_eq!(
+            guest(&table, &baseline, &frame).verdict,
+            Err(GateDrop::DenyAllDns { src: LEASE })
+        );
+    }
+
+    /// A fragment to the resolver's address that carries no readable port is
+    /// dropped by that address, from a row that declares DNS hosts and
+    /// allows every subnet: a TCP first fragment with no transport bytes as
+    /// a short header, and a later TCP or UDP fragment, whose bytes spell
+    /// port 53 where a first fragment's header would, at the switch's control
+    /// surface with no port. The same later fragment to another address the
+    /// row allows is admitted, so the drop is the resolver's address and not
+    /// the row's rules.
+    #[test]
+    fn a_fragment_to_the_resolver_without_a_port_is_dropped_by_its_address() {
+        let (_registry, table, baseline) = one_row(Some(EgressPolicy {
+            allow_subnets: Some(vec!["0.0.0.0/0".to_string()]),
+            allow_dns_hosts: Some(vec!["github.com".to_string()]),
+            allow_protocols: None,
+            deny_subnets: None,
+        }));
+        let resolver = SUBNET.dns_server().octets();
+        let more_to_follow = 0x2000;
+        let first_without_transport = whole_frame(LEASE, resolver, 6, &[], more_to_follow);
+        assert_eq!(
+            guest(&table, &baseline, &first_without_transport).verdict,
+            Err(GateDrop::ShortHeader { src: Some(LEASE) })
+        );
+        // Ports 53 to 53, then the rest of a UDP header; at a fragment offset
+        // of one unit of eight bytes, so no reader takes them for ports.
+        let spelled = [0, 53, 0, 53, 0, 8, 0, 0];
+        for proto in [6, 17] {
+            let later = whole_frame(LEASE, resolver, proto, &spelled, 1);
+            let decided = guest(&table, &baseline, &later);
+            assert_eq!(decided.port, None, "protocol {proto}");
+            assert_eq!(
+                decided.verdict,
+                Err(GateDrop::SwitchControlSurface {
+                    src: LEASE,
+                    dst_port: 0
+                }),
+                "protocol {proto}"
+            );
+            let elsewhere = whole_frame(LEASE, [203, 0, 113, 7], proto, &spelled, 1);
+            assert_eq!(
+                guest(&table, &baseline, &elsewhere).verdict,
+                Ok(GateAdmit::Row),
+                "protocol {proto}: the row's rules admit a fragment to an address they cover"
+            );
+        }
+    }
+
+    /// A TCP header from port 41000 to `port` with `flags`, and `payload`.
+    fn tcp_transport(port: u16, flags: u8, payload: &[u8]) -> Vec<u8> {
+        let mut tcp = 41000u16.to_be_bytes().to_vec();
+        tcp.extend_from_slice(&port.to_be_bytes());
+        tcp.extend_from_slice(&[
+            0, 0, 0x03, 0xe8, 0, 0, 0, 0, 0x50, flags, 0xff, 0xff, 0, 0, 0, 0,
+        ]);
+        tcp.extend_from_slice(payload);
+        tcp
+    }
+
+    /// `message` as DNS over TCP carries it: its 2-byte length, then itself.
+    fn tcp_dns_message(message: &[u8]) -> Vec<u8> {
+        let mut framed = u16::try_from(message.len()).unwrap().to_be_bytes().to_vec();
+        framed.extend_from_slice(message);
+        framed
+    }
+
+    /// NET-141 for an own-address row that declares DNS hosts, decided
+    /// host-side after the kernel's answer: a UDP datagram to the resolver
+    /// passes only as a standard query whose every question is in class IN
+    /// and names a declared name (in any case, the root dot ignored, of any
+    /// type) or a box-zone name (of any type, as the kernel passes a
+    /// deny-all row's). A name the
+    /// list does not match, an unmatched name behind a passing one, and a
+    /// datagram that is not a readable standard query are dropped under the
+    /// unmatched-name rule. A query to another address at port 53 is left to
+    /// the row's rules.
+    #[test]
+    fn an_allow_list_rows_resolver_query_passes_only_declared_and_zone_names() {
+        use dns_pins::tests::{dns_query_of, dns_response, qname};
+        use hickory_proto::rr::{Name, RecordType};
+
+        let (_registry, table, baseline) = one_row(Some(EgressPolicy {
+            allow_subnets: Some(vec!["0.0.0.0/0".to_string()]),
+            allow_dns_hosts: Some(vec![
+                "Example.com.".to_string(),
+                "api.github.com".to_string(),
+            ]),
+            allow_protocols: None,
+            deny_subnets: None,
+        }));
+        let resolver = SUBNET.dns_server().octets();
+        let to = |dst: [u8; 4], payload: &[u8], fragment: u16| {
+            guest(
+                &table,
+                &baseline,
+                &whole_frame(LEASE, dst, 17, &udp_transport(53, payload), fragment),
+            )
+            .verdict
+        };
+        let verdict = |payload: &[u8]| to(resolver, payload, 0);
+        // `from_ascii` keeps the case a guest puts on the wire.
+        let cased = |name: &str| Name::from_ascii(name).expect("query name parses");
+        let refused = Err(GateDrop::UnmatchedDnsName { src: LEASE });
+
+        for (name, kind) in [
+            ("example.com.", RecordType::A),
+            ("EXAMPLE.COM", RecordType::AAAA),
+            ("api.github.com.", RecordType::HTTPS),
+            ("Api.GitHub.com", RecordType::TXT),
+        ] {
+            assert_eq!(
+                verdict(&dns_query_of(&[(cased(name), kind)])),
+                Ok(GateAdmit::Row),
+                "a {kind} lookup of the declared {name} passes"
+            );
+        }
+        for (name, kind) in [
+            ("web.min.internal.", RecordType::A),
+            ("Host.min.internal.", RecordType::AAAA),
+            ("db.min.internal.", RecordType::TXT),
+        ] {
+            assert_eq!(
+                verdict(&dns_query_of(&[(cased(name), kind)])),
+                Ok(GateAdmit::Row),
+                "a {kind} lookup of the zone name {name} passes"
+            );
+        }
+        assert_eq!(
+            verdict(&dns_query_of(&[
+                (qname("example.com."), RecordType::A),
+                (qname("web.min.internal."), RecordType::A),
+            ])),
+            Ok(GateAdmit::Row),
+            "a declared name and a zone name, written without a pointer, pass together"
+        );
+
+        for name in [
+            "example.org.",
+            "www.example.com.",
+            "com.",
+            "github.com.",
+            "web.min.internal.example.com.",
+            "x.MIN.INTERNAL.",
+            "min.internal.",
+        ] {
+            for kind in [RecordType::A, RecordType::TXT] {
+                assert_eq!(
+                    verdict(&dns_query_of(&[(cased(name), kind)])),
+                    refused,
+                    "a {kind} lookup of {name} is dropped"
+                );
+            }
+        }
+        for front in ["example.com.", "web.min.internal."] {
+            assert_eq!(
+                verdict(&dns_query_of(&[
+                    (qname(front), RecordType::A),
+                    (qname("leak.example.net."), RecordType::A),
+                ])),
+                refused,
+                "an unmatched name behind {front} is dropped"
+            );
+        }
+        for (payload, what) in [
+            (
+                vec![0xde, 0xad, 0xbe, 0xef],
+                "bytes that are no DNS message",
+            ),
+            (Vec::new(), "an empty datagram"),
+            (
+                dns_response("example.com", &[Ipv4Addr::new(93, 184, 216, 34)]),
+                "a response",
+            ),
+            (dns_query_of(&[]), "a query with no question"),
+        ] {
+            assert_eq!(verdict(&payload), refused, "{what} is dropped");
+        }
+        let declared = dns_query_of(&[(qname("example.com."), RecordType::A)]);
+        assert_eq!(
+            to(resolver, &declared, 0x2000),
+            refused,
+            "a declared name's query in a first fragment with more to follow is dropped"
+        );
+        assert_eq!(
+            to(
+                [203, 0, 113, 53],
+                &dns_query_of(&[(qname("example.org."), RecordType::A)]),
+                0
+            ),
+            Ok(GateAdmit::Row),
+            "a query to another address the row's subnets cover is left to its rules"
+        );
+    }
+
+    /// NET-141 over TCP, decided host-side after the kernel's answer: every
+    /// TCP segment to the resolver's port at the gateway, an opening, a
+    /// query for a declared name and a first fragment alike, is dropped for
+    /// a row that declares DNS hosts, though its subnets cover the gateway,
+    /// and for a deny-all row. The allow-list row's TCP to another address
+    /// at port 53 passes.
+    #[test]
+    fn tcp_to_the_resolver_is_dropped_for_rows_that_restrict_names() {
+        use dns_pins::tests::{dns_query_of, qname};
+        use hickory_proto::rr::RecordType;
+
+        const SYN: u8 = 0x02;
+        const PSH_ACK: u8 = 0x18;
+        let resolver = SUBNET.dns_server().octets();
+        let query = tcp_dns_message(&dns_query_of(&[(qname("example.com."), RecordType::A)]));
+        let segments = [
+            tcp_transport(53, SYN, &[]),
+            tcp_transport(53, PSH_ACK, &query),
+        ];
+
+        let (_registry, table, baseline) = one_row(Some(EgressPolicy {
+            allow_subnets: Some(vec!["0.0.0.0/0".to_string()]),
+            allow_dns_hosts: Some(vec!["example.com".to_string()]),
+            allow_protocols: None,
+            deny_subnets: None,
+        }));
+        for (segment, fragment) in [(&segments[0], 0), (&segments[1], 0), (&segments[1], 0x2000)] {
+            assert_eq!(
+                guest(
+                    &table,
+                    &baseline,
+                    &whole_frame(LEASE, resolver, 6, segment, fragment)
+                )
+                .verdict,
+                Err(GateDrop::ResolverTcp {
+                    src: LEASE,
+                    deny_all: false
+                }),
+                "an allow-list row's TCP to the resolver is dropped (fragment field {fragment:#x})"
+            );
+        }
+        for segment in &segments {
+            assert_eq!(
+                guest(
+                    &table,
+                    &baseline,
+                    &whole_frame(LEASE, [203, 0, 113, 53], 6, segment, 0)
+                )
+                .verdict,
+                Ok(GateAdmit::Row),
+                "TCP to another address at port 53 is left to the row's rules"
+            );
+        }
+
+        let (_registry, table, baseline) = one_row(Some(EgressPolicy::deny_all()));
+        for segment in &segments {
+            assert!(
+                guest(
+                    &table,
+                    &baseline,
+                    &whole_frame(LEASE, resolver, 6, segment, 0)
+                )
+                .verdict
+                .is_err(),
+                "a deny-all row's TCP to the resolver is dropped"
+            );
+        }
+    }
+
+    /// The narrowing reads only rows that restrict names: a row with
+    /// unrestricted egress, and one that declares an empty name list beside
+    /// open subnets, reach the resolver over UDP with any name and with
+    /// bytes that are no DNS message, and over TCP, as the kernel passes
+    /// them.
+    #[test]
+    fn rows_that_do_not_restrict_names_reach_the_resolver_as_the_kernel_passes() {
+        use dns_pins::tests::{dns_query_of, qname};
+        use hickory_proto::rr::RecordType;
+
+        let resolver = SUBNET.dns_server().octets();
+        for (names, what) in [
+            (None, "unrestricted egress"),
+            (Some(Vec::new()), "no names"),
+        ] {
+            let (_registry, table, baseline) = one_row(Some(EgressPolicy {
+                allow_subnets: Some(vec!["0.0.0.0/0".to_string()]),
+                allow_dns_hosts: names,
+                allow_protocols: None,
+                deny_subnets: None,
+            }));
+            for payload in [
+                dns_query_of(&[(qname("example.org."), RecordType::A)]),
+                vec![0xde, 0xad],
+            ] {
+                assert_eq!(
+                    guest(
+                        &table,
+                        &baseline,
+                        &whole_frame(LEASE, resolver, 17, &udp_transport(53, &payload), 0)
+                    )
+                    .verdict,
+                    Ok(GateAdmit::Row),
+                    "a row with {what} reaches the resolver over UDP"
+                );
+            }
+            assert_eq!(
+                guest(
+                    &table,
+                    &baseline,
+                    &whole_frame(LEASE, resolver, 6, &tcp_transport(53, 0x02, &[]), 0)
+                )
+                .verdict,
+                Ok(GateAdmit::Row),
+                "a row with {what} reaches the resolver over TCP"
+            );
+        }
+    }
+
+    /// A cohort frame its members' DNS admissions could
+    /// lift, which no admission lifts, is refused under the host-address
+    /// boxes' rule.
+    #[test]
+    fn a_cohorts_unlifted_dns_admission_is_reported_under_the_host_ip_boxes_rule() {
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register_node_namespace(7654);
+        let member = boxes::SessionId::from_bytes([0x32; 16]);
+        let names = EgressPolicy {
+            allow_subnets: Some(vec![]),
+            allow_dns_hosts: Some(vec!["example.org".to_string()]),
+            allow_protocols: None,
+            deny_subnets: None,
+        };
+        assert!(registry.admit_host_ip_box(member, Some(&names)));
+        let table = registry.table();
+        let baseline = NodePlaneBaseline::built_in(SUBNET);
+        let node = SUBNET.daemon_ip().octets();
+        let syn = box_cohort_frame(ipv4_frame(node, 6, [203, 0, 113, 7], 443));
+        let decided = guest(&table, &baseline, &syn);
+        assert_eq!(
+            decided.verdict.map_err(|drop| drop.rule()),
+            Err(HOST_IP_BOXES_RULE)
+        );
+    }
+
+    /// Whether the kernel's tables at `box_addr` hold a live reply record
+    /// for the UDP conversation from `client`:`client_port` to the box's
+    /// `box_port` at `now`: the record the gate's reply lookup reads.
+    fn kernel_udp_record_live(
+        table: &BoxTable,
+        box_addr: [u8; 4],
+        box_port: u16,
+        client: [u8; 4],
+        client_port: u16,
+        now: netcore::time::Instant,
+    ) -> bool {
+        let conversation = netcore::flow::Conversation {
+            proto: boxes::core::egress::IPPROTO_UDP,
+            client: u32::from_be_bytes(client),
+            client_port,
+            box_addr: u32::from_be_bytes(box_addr),
+            box_port,
+        };
+        table
+            .kernel_for_tests()
+            .with_tables_at(box_addr, |t| t.flows.has_live(conversation, now))
+            .unwrap_or(false)
+    }
+
+    /// The order on the guest-to-switch leg: a query a row that names
+    /// nothing may not send is refused under the deny-all DNS rule before
+    /// any table is asked, a live reply record in the kernel's tables that
+    /// the same frame would answer included.
+    #[test]
+    fn a_row_dns_frame_reaches_no_table() {
+        let (_registry, table, baseline) = one_row(Some(EgressPolicy::deny_all()));
+        table.adopt_node_baseline(&baseline);
+        let resolver = SUBNET.dns_server();
+        let now = table.kernel_now();
+        // A client's datagram from the resolver's address and port, delivered
+        // to the box at a published port: the box's answer to it would be
+        // the record's reverse.
+        let dial =
+            dns_pins::tests::udp_payload_frame(resolver, 53, Ipv4Addr::from(LEASE), 40000, b"");
+        assert_eq!(
+            table.kernel_toward_guest(&dial, true, now),
+            Some(netcore::ingress::Seen::Flow(netcore::flow::Inbound::Opened)),
+            "the kernel records the dial in the row's tables"
+        );
+        assert!(
+            kernel_udp_record_live(&table, LEASE, 40000, resolver.octets(), 53, now),
+            "the kernel's reply record is live and would admit the query"
+        );
+        let off_zone = udp_transport(
+            53,
+            &zone_query("example.org.", hickory_proto::rr::RecordType::A),
+        );
+        let frame = whole_frame(LEASE, resolver.octets(), 17, &off_zone, 0);
+        assert_eq!(
+            super::guest_frame(&frame, &table, &baseline, now).verdict,
+            Err(GateDrop::DenyAllDns { src: LEASE })
+        );
+    }
+
+    /// A standard query, one question, whose question is `question` as
+    /// written: the name's wire form, the type and the class.
+    fn raw_query(question: &[u8]) -> Vec<u8> {
+        let mut query = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
+        query.extend_from_slice(question);
+        query
+    }
+
+    /// From a row that names nothing, a question counts
+    /// as one for a zone name only if its class is IN and its name is plain
+    /// labels with no compression pointer; any other is refused.
+    #[test]
+    fn a_narrowed_rows_zone_question_must_be_class_in_and_plain_labels() {
+        let (_registry, table, baseline) = one_row(Some(EgressPolicy::deny_all()));
+        let resolver = SUBNET.dns_server().octets();
+        let decide = |question: &[u8]| {
+            let datagram = udp_transport(53, &raw_query(question));
+            guest(
+>>>>>>> 0016c8f (fix(minvmd): drop an allow-list box's DNS query for an unmatched name host-side (#3931))
                 &table,
                 &baseline,
                 &pins,
@@ -19987,11 +22407,18 @@ mod tests {
     /// deny-all box's query for a name outside the box zone is dropped at the
     /// relay — never written on to the switch, nothing written back toward
     /// the guest — with one rate-limited warn line naming the box and the
+<<<<<<< HEAD
     /// name; zone A lookups (`host.min.internal` among them) pass byte for
     /// byte; a zone name asked for any other type, a multi-question query
     /// with a zone A in front, an unparseable datagram, and TCP to the
     /// resolver are all dropped; and an allow-list row's queries are left
     /// as they were.
+=======
+    /// name; zone lookups of any type (`host.min.internal` among them) pass
+    /// byte for byte; a multi-question query with a zone A in front, an
+    /// unparseable datagram, and TCP to the resolver are all dropped; and an
+    /// allow-list row's declared name passes whatever its type.
+>>>>>>> 0016c8f (fix(minvmd): drop an allow-list box's DNS query for an unmatched name host-side (#3931))
     #[tokio::test]
     async fn deny_all_row_query_outside_zone_dropped_host_side() {
         use hickory_proto::rr::RecordType;
@@ -20115,16 +22542,231 @@ mod tests {
             "each dropped name says so: {logged}"
         );
 
-        // A row that is not deny-all is untouched: the allow-list box's
-        // lookup of its declared name, and of a name it did not declare,
-        // both reach the switch as they always have.
-        for (port, name) in [(40006, "example.com."), (40007, "other.example.")] {
-            let query = query_from(lister, port, &dns_query_of(&[(qname(name), RecordType::A)]));
+        // A row that is not deny-all is decided by its own list: the
+        // allow-list box's lookups of its declared name reach the switch
+        // whatever their type
+        // (`allow_list_row_unmatched_name_never_reaches_the_switch` covers
+        // the names it did not declare).
+        for (port, rtype) in [(40006, RecordType::A), (40007, RecordType::TXT)] {
+            let query = query_from(
+                lister,
+                port,
+                &dns_query_of(&[(qname("example.com."), rtype)]),
+            );
             send_frame(&mut h.guest, &query).await;
             assert_eq!(
                 expect_frame(&mut h.switch).await,
                 query,
-                "an allow-list row's lookup of {name} is forwarded"
+                "an allow-list row's {rtype} lookup of its declared name is forwarded"
+            );
+        }
+    }
+
+    /// NET-141, decided host-side for an own-address row that declares DNS
+    /// hosts: a query for a name the list does not match is dropped at the
+    /// relay, never written on to the switch and with nothing written back
+    /// toward the guest, with one rate-limited line naming the box and the
+    /// name under the unmatched-name rule. The declared name and zone names
+    /// pass byte for byte, and a box with unrestricted egress resolves any
+    /// name.
+    #[tokio::test]
+    async fn allow_list_row_unmatched_name_never_reaches_the_switch() {
+        use hickory_proto::rr::RecordType;
+
+        use super::UNMATCHED_NAME_DNS_RULE;
+        use crate::net::dns_pins::tests::{dns_query_of, qname, udp_payload_frame};
+
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register(
+            BoxRegistration::new("weather", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
+                .with_egress_policy(EgressPolicy {
+                    allow_protocols: Some(vec![boxes::IpProto::Tcp]),
+                    allow_subnets: Some(Vec::new()),
+                    allow_dns_hosts: Some(vec!["example.com".to_string()]),
+                    deny_subnets: None,
+                }),
+        );
+        let unrestricted = [100, 64, 0, 10];
+        registry.register(
+            BoxRegistration::new(
+                "unrestricted",
+                Ipv4Addr::from(unrestricted),
+                Ipv4Addr::LOCALHOST,
+            )
+            .with_egress_policy(EgressPolicy {
+                allow_protocols: None,
+                allow_subnets: Some(vec!["0.0.0.0/0".to_string()]),
+                allow_dns_hosts: None,
+                deny_subnets: None,
+            }),
+        );
+        let mut h = gate_over(registry).await;
+        let query = |lease: [u8; 4], port: u16, questions: &[(&str, RecordType)]| {
+            let questions: Vec<_> = questions
+                .iter()
+                .map(|(name, kind)| (qname(name), *kind))
+                .collect();
+            udp_payload_frame(
+                Ipv4Addr::from(lease),
+                port,
+                SUBNET.dns_server(),
+                53,
+                &dns_query_of(&questions),
+            )
+        };
+        // The marker every drop below is proved against: the declared name.
+        let marker = query(LEASE, 40100, &[("example.com.", RecordType::A)]);
+
+        // The same unmatched name twice, and one behind the declared name:
+        // all dropped, one line per name.
+        let unmatched = query(LEASE, 40000, &[("example.org.", RecordType::A)]);
+        send_frame(&mut h.guest, &unmatched).await;
+        send_frame(&mut h.guest, &unmatched).await;
+        let behind = query(
+            LEASE,
+            40001,
+            &[
+                ("example.com.", RecordType::A),
+                ("leak.example.net.", RecordType::A),
+            ],
+        );
+        send_frame(&mut h.guest, &behind).await;
+        send_frame(&mut h.guest, &marker).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            marker,
+            "no unmatched lookup reached the switch; the declared name did"
+        );
+        expect_silence(&mut h.switch).await;
+        wait_for_log(&h.log, "name=\"leak.example.net\"").await;
+        let logged = h.log.contents();
+        assert!(
+            logged.contains("source=100.64.0.9")
+                && logged.contains("box=\"weather\"")
+                && logged.contains("name=\"example.org\""),
+            "the drop line names the box and the name: {logged}"
+        );
+        assert_eq!(
+            logged
+                .matches(&format!("rule_matched=\"{UNMATCHED_NAME_DNS_RULE}\""))
+                .count(),
+            2,
+            "one line per name, not one per drop: {logged}"
+        );
+        // Nothing was written back toward the guest: the drop is silent.
+        expect_silence(&mut h.guest).await;
+
+        // Zone lookups pass byte for byte, and the unrestricted box's lookup
+        // of any name is forwarded.
+        for (lease, port, name, kind) in [
+            (LEASE, 40002, "host.min.internal.", RecordType::A),
+            (LEASE, 40003, "web.min.internal.", RecordType::TXT),
+            (unrestricted, 40004, "example.org.", RecordType::A),
+        ] {
+            let frame = query(lease, port, &[(name, kind)]);
+            send_frame(&mut h.guest, &frame).await;
+            assert_eq!(
+                expect_frame(&mut h.switch).await,
+                frame,
+                "the {kind} lookup of {name} reaches the switch"
+            );
+        }
+    }
+
+    /// NET-141 over TCP, through the relay: an opening and a data segment to
+    /// the resolver's port from a row that declares DNS hosts, whose subnets
+    /// cover the gateway, never reach the switch, and the line names the box
+    /// under the unmatched-name rule. Nothing is written back toward the
+    /// guest. The same row's TCP to another address at port 53 passes, and so
+    /// does TCP to the resolver from a row with unrestricted egress.
+    #[tokio::test]
+    async fn allow_list_rows_tcp_to_the_resolver_never_reaches_the_switch() {
+        use hickory_proto::rr::RecordType;
+
+        use super::UNMATCHED_NAME_DNS_RULE;
+        use crate::net::dns_pins::tests::{dns_query_of, qname, udp_payload_frame};
+
+        const SYN: u8 = 0x02;
+        const PSH_ACK: u8 = 0x18;
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register(
+            BoxRegistration::new("weather", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
+                .with_egress_policy(EgressPolicy {
+                    allow_protocols: None,
+                    allow_subnets: Some(vec!["0.0.0.0/0".to_string()]),
+                    allow_dns_hosts: Some(vec!["example.com".to_string()]),
+                    deny_subnets: None,
+                }),
+        );
+        let unrestricted = [100, 64, 0, 10];
+        registry.register(
+            BoxRegistration::new(
+                "unrestricted",
+                Ipv4Addr::from(unrestricted),
+                Ipv4Addr::LOCALHOST,
+            )
+            .with_egress_policy(EgressPolicy {
+                allow_protocols: None,
+                allow_subnets: Some(vec!["0.0.0.0/0".to_string()]),
+                allow_dns_hosts: None,
+                deny_subnets: None,
+            }),
+        );
+        let mut h = gate_over(registry).await;
+        let resolver = SUBNET.dns_server().octets();
+        let declared = dns_query_of(&[(qname("example.com."), RecordType::A)]);
+        let query = tcp_dns_message(&declared);
+        let marker = udp_payload_frame(
+            Ipv4Addr::from(LEASE),
+            40100,
+            SUBNET.dns_server(),
+            53,
+            &declared,
+        );
+
+        for segment in [
+            tcp_transport(53, SYN, &[]),
+            tcp_transport(53, PSH_ACK, &query),
+        ] {
+            send_frame(&mut h.guest, &whole_frame(LEASE, resolver, 6, &segment, 0)).await;
+        }
+        send_frame(&mut h.guest, &marker).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            marker,
+            "no TCP segment to the resolver reached the switch; the marker did"
+        );
+        expect_silence(&mut h.switch).await;
+        wait_for_log(&h.log, UNMATCHED_NAME_DNS_RULE).await;
+        let logged = h.log.contents();
+        let line = logged
+            .lines()
+            .find(|line| line.contains(UNMATCHED_NAME_DNS_RULE))
+            .expect("the drop's line was written");
+        assert!(
+            line.contains("source=100.64.0.9")
+                && line.contains("box=\"weather\"")
+                && line.contains("TCP segment"),
+            "the line names the box and says what was dropped: {line}"
+        );
+        expect_silence(&mut h.guest).await;
+
+        for frame in [
+            whole_frame(LEASE, [203, 0, 113, 53], 6, &tcp_transport(53, SYN, &[]), 0),
+            whole_frame(unrestricted, resolver, 6, &tcp_transport(53, SYN, &[]), 0),
+            whole_frame(
+                unrestricted,
+                resolver,
+                6,
+                &tcp_transport(53, PSH_ACK, &query),
+                0,
+            ),
+        ] {
+            send_frame(&mut h.guest, &frame).await;
+            assert_eq!(
+                expect_frame(&mut h.switch).await,
+                frame,
+                "the segment reaches the switch"
             );
         }
     }
@@ -20898,4 +23540,2435 @@ mod tests {
             );
         }
     }
+<<<<<<< HEAD
+=======
+
+    /// A registry holding one row at `LEASE` that declares `names` as its
+    /// DNS hosts and no subnet: a row whose answers the kernel's DNS table
+    /// takes.
+    fn row_naming(names: &[&str]) -> BoxRegistry {
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register(
+            BoxRegistration::new("probe", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
+                .with_egress_policy(EgressPolicy {
+                    allow_protocols: None,
+                    allow_subnets: Some(vec![]),
+                    allow_dns_hosts: Some(names.iter().map(ToString::to_string).collect()),
+                    deny_subnets: None,
+                }),
+        );
+        registry
+    }
+
+    /// The box at `LEASE` asks for `name` from `port` through the relay;
+    /// the query reaches the switch, and the kernel's DNS table records the
+    /// question on the way.
+    async fn ask_through(h: &mut super::test_support::GateHarness, name: &str, port: u16) {
+        let query = query_from(Ipv4Addr::from(LEASE), port, name);
+        send_frame(&mut h.guest, &query).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            query,
+            "the box's query reaches the switch"
+        );
+    }
+
+    /// The resolver's `datagram` toward the box's `port` through the relay:
+    /// it reaches the box, and the kernel's DNS table is offered it on the
+    /// way.
+    async fn answer_through(h: &mut super::test_support::GateHarness, port: u16, datagram: &[u8]) {
+        let reply = dns_pins::tests::udp_payload_frame(
+            SUBNET.dns_server(),
+            53,
+            Ipv4Addr::from(LEASE),
+            port,
+            datagram,
+        );
+        send_frame(&mut h.switch, &reply).await;
+        assert_eq!(
+            expect_frame(&mut h.guest).await,
+            reply,
+            "the answer reaches the box"
+        );
+    }
+
+    /// Matching by id, through the relay: an answer whose id is not the
+    /// box's question's admits nothing in the kernel's DNS table, and the
+    /// question stays for the answer that carries its id.
+    #[tokio::test]
+    async fn an_answer_with_another_id_admits_nothing() {
+        let mut h = gate_over(row_naming(&["example.com"])).await;
+        let site = Ipv4Addr::new(93, 184, 216, 34);
+        ask_through(&mut h, "example.com", 40000).await;
+        let forged = dns_pins::tests::dns_response_with(0x1234, "example.com", &[site]);
+        answer_through(&mut h, 40000, &forged).await;
+        assert!(
+            !kernel_admits(&h, LEASE, site.octets()),
+            "an answer with another id admits nothing"
+        );
+        let own = dns_pins::tests::dns_response("example.com", &[site]);
+        answer_through(&mut h, 40000, &own).await;
+        assert!(
+            kernel_admits(&h, LEASE, site.octets()),
+            "the answer with the question's id admits its address"
+        );
+    }
+
+    /// Matching by port, through the relay: an answer toward a port the
+    /// box's question did not leave from admits nothing in the kernel's DNS
+    /// table, and the question stays for the answer to its own port.
+    #[tokio::test]
+    async fn an_answer_to_another_port_admits_nothing() {
+        let mut h = gate_over(row_naming(&["example.com"])).await;
+        let site = Ipv4Addr::new(93, 184, 216, 34);
+        ask_through(&mut h, "example.com", 40000).await;
+        let answer = dns_pins::tests::dns_response("example.com", &[site]);
+        answer_through(&mut h, 40001, &answer).await;
+        assert!(
+            !kernel_admits(&h, LEASE, site.octets()),
+            "an answer to another port admits nothing"
+        );
+        answer_through(&mut h, 40000, &answer).await;
+        assert!(
+            kernel_admits(&h, LEASE, site.octets()),
+            "the answer to the question's port admits its address"
+        );
+    }
+
+    /// Matching by consumption, through the relay: an answer takes its
+    /// question, so a second answer with the same name, id and port, after
+    /// the first was taken, admits nothing in the kernel's DNS table.
+    #[tokio::test]
+    async fn a_second_answer_to_a_question_already_answered_admits_nothing() {
+        let mut h = gate_over(row_naming(&["example.com"])).await;
+        let site = Ipv4Addr::new(93, 184, 216, 34);
+        let other = Ipv4Addr::new(93, 184, 216, 35);
+        ask_through(&mut h, "example.com", 40000).await;
+        let first = dns_pins::tests::dns_response("example.com", &[site]);
+        answer_through(&mut h, 40000, &first).await;
+        assert!(
+            kernel_admits(&h, LEASE, site.octets()),
+            "the first answer admits its address"
+        );
+        let replayed = dns_pins::tests::dns_response("example.com", &[other]);
+        answer_through(&mut h, 40000, &replayed).await;
+        assert!(
+            !kernel_admits(&h, LEASE, other.octets()),
+            "an answer to a question already answered admits nothing"
+        );
+    }
+
+    /// netcore's NC40, through the relay: a declared box-zone name answered
+    /// with another box's address admits nothing in the kernel's DNS table
+    /// (no answer is read as the box zone's; reach to another box is the
+    /// box-name rule's), while the same answer's public address is admitted.
+    #[tokio::test]
+    async fn a_box_zone_name_answered_with_a_boxs_address_admits_nothing() {
+        let mut h = gate_over(row_naming(&["web.min.internal"])).await;
+        let other_box = Ipv4Addr::new(100, 64, 0, 10);
+        let public = Ipv4Addr::new(93, 184, 216, 34);
+        ask_through(&mut h, "web.min.internal", 40000).await;
+        let answer = dns_pins::tests::dns_response("web.min.internal", &[other_box, public]);
+        answer_through(&mut h, 40000, &answer).await;
+        // The plane address is kept out by the floor; the public address is
+        // admitted only because box_zone is false: with it true, a box-zone
+        // name admits only plane addresses, which the floor then removes.
+        assert!(
+            !kernel_admits(&h, LEASE, other_box.octets()),
+            "a box's address named by a box-zone name is admitted for no box"
+        );
+        assert!(
+            kernel_admits(&h, LEASE, public.octets()),
+            "the answer was taken: its public address is admitted"
+        );
+    }
+
+    /// The row the close-sequence tests run on: `web` at `LEASE`, allowing
+    /// no subnet, so a frame the box sends to the forwarder passes only on a
+    /// reply record (the gateway is otherwise the control surface).
+    fn web_registration() -> BoxRegistration {
+        BoxRegistration::new("web", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
+            .with_admitted_ports([8080])
+            .with_egress_policy(EgressPolicy {
+                allow_protocols: None,
+                allow_subnets: Some(vec![]),
+                allow_dns_hosts: None,
+                deny_subnets: None,
+            })
+    }
+
+    /// A gate over the `web` row with the forwarder's mapping to the box's
+    /// port 18080 published, the frame connection its dials and answers
+    /// ride, and the registry, for a test that registers the row again.
+    async fn published_web() -> (
+        super::test_support::GateHarness,
+        UnixStream,
+        UnixStream,
+        BoxRegistry,
+    ) {
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register(web_registration());
+        let publish = expose_request("127.0.0.1:8080", "100.64.0.9:18080", "tcp");
+        let h = gate_over_control(registry.clone(), publish).await;
+        let (guest, switch) = connect_over(&h).await;
+        (h, guest, switch, registry)
+    }
+
+    /// A segment of the forwarder's conversation from its port `port` with
+    /// the box's published port: toward the box, or from it.
+    fn forwarded(port: u16, toward_box: bool, flags: u8) -> Vec<u8> {
+        let forwarder = SUBNET.gateway();
+        let lease = Ipv4Addr::from(LEASE);
+        if toward_box {
+            dns_pins::tests::tcp_frame(forwarder, port, lease, 18080, flags)
+        } else {
+            dns_pins::tests::tcp_frame(lease, 18080, forwarder, port, flags)
+        }
+    }
+
+    /// Sends `frame` from the switch and expects it delivered to the box.
+    async fn delivered(switch: &mut UnixStream, guest: &mut UnixStream, frame: &[u8]) {
+        send_frame(switch, frame).await;
+        assert_eq!(
+            expect_frame(guest).await,
+            frame,
+            "the frame is delivered toward the box"
+        );
+    }
+
+    /// Sends `frame` from the box and expects it to reach the switch.
+    async fn passes(guest: &mut UnixStream, switch: &mut UnixStream, frame: &[u8], what: &str) {
+        send_frame(guest, frame).await;
+        assert_eq!(expect_frame(switch).await, frame, "{what}");
+    }
+
+    /// Whether the kernel holds a live record of the forwarder's
+    /// conversation from `port`.
+    fn forwarded_record(h: &super::test_support::GateHarness, port: u16) -> bool {
+        kernel_holds_record(h, LEASE, 18080, SUBNET.gateway().octets(), port)
+    }
+
+    /// Through the relay: a TCP record lives through its
+    /// close. The client's FIN and the box's give it the closing and then
+    /// the closed window, and no frame of the conversation removes it, so
+    /// the box's last acknowledgement and a retransmitted FIN pass.
+    #[tokio::test]
+    async fn the_boxs_last_ack_and_a_retransmitted_fin_pass_after_both_fins() {
+        use boxes::core::egress::{TCP_ACK, TCP_FIN, TCP_SYN};
+        let (h, mut guest, mut switch, _registry) = published_web().await;
+        delivered(&mut switch, &mut guest, &forwarded(40000, true, TCP_SYN)).await;
+        let answer = forwarded(40000, false, TCP_SYN | TCP_ACK);
+        passes(&mut guest, &mut switch, &answer, "the box's answer passes").await;
+        delivered(
+            &mut switch,
+            &mut guest,
+            &forwarded(40000, true, TCP_FIN | TCP_ACK),
+        )
+        .await;
+        let fin = forwarded(40000, false, TCP_FIN | TCP_ACK);
+        passes(&mut guest, &mut switch, &fin, "the box's FIN passes").await;
+        assert!(
+            forwarded_record(&h, 40000),
+            "both FINs leave the record for its closed window"
+        );
+        let last_ack = forwarded(40000, false, TCP_ACK);
+        passes(
+            &mut guest,
+            &mut switch,
+            &last_ack,
+            "the box's last acknowledgement passes",
+        )
+        .await;
+        passes(
+            &mut guest,
+            &mut switch,
+            &fin,
+            "a retransmitted FIN from the box passes",
+        )
+        .await;
+    }
+
+    /// Through the relay: a reset from the client closes
+    /// the record for both sides, and the box is still heard for the closed
+    /// window.
+    #[tokio::test]
+    async fn the_box_is_heard_for_the_closed_window_after_the_clients_reset() {
+        use boxes::core::egress::{TCP_ACK, TCP_RST, TCP_SYN};
+        let (h, mut guest, mut switch, _registry) = published_web().await;
+        delivered(&mut switch, &mut guest, &forwarded(40000, true, TCP_SYN)).await;
+        let answer = forwarded(40000, false, TCP_SYN | TCP_ACK);
+        passes(&mut guest, &mut switch, &answer, "the box's answer passes").await;
+        delivered(&mut switch, &mut guest, &forwarded(40000, true, TCP_RST)).await;
+        assert!(
+            forwarded_record(&h, 40000),
+            "the client's reset leaves the record for its closed window"
+        );
+        let late = forwarded(40000, false, TCP_ACK);
+        passes(
+            &mut guest,
+            &mut switch,
+            &late,
+            "the box is heard after the client's reset",
+        )
+        .await;
+    }
+
+    /// Through the relay: at a full reply table, the place
+    /// of a conversation both sides finished goes to a new dial at once, and
+    /// the dial is delivered and answered; a conversation one side has not
+    /// finished keeps its place, so a further dial at a table holding no
+    /// finished conversation is refused toward the guest, said under the
+    /// cap's line and counted for the box, at a cap of two records.
+    #[tokio::test]
+    async fn a_full_tables_finished_conversation_gives_its_place_to_a_new_dial_at_once() {
+        use boxes::core::egress::{TCP_ACK, TCP_FIN, TCP_SYN};
+        let (h, mut guest, mut switch, _registry) = published_web().await;
+        h.table.kernel_shrink_reply_cap_for_tests(LEASE, 2);
+        for port in [40000, 40001] {
+            delivered(&mut switch, &mut guest, &forwarded(port, true, TCP_SYN)).await;
+            let answer = forwarded(port, false, TCP_SYN | TCP_ACK);
+            passes(&mut guest, &mut switch, &answer, "the box's answer passes").await;
+        }
+        // The first conversation finished by both sides; the second by the
+        // client alone.
+        for frame in [
+            forwarded(40000, true, TCP_FIN | TCP_ACK),
+            forwarded(40001, true, TCP_FIN | TCP_ACK),
+        ] {
+            delivered(&mut switch, &mut guest, &frame).await;
+        }
+        let fin = forwarded(40000, false, TCP_FIN | TCP_ACK);
+        passes(&mut guest, &mut switch, &fin, "the box's FIN passes").await;
+
+        delivered(&mut switch, &mut guest, &forwarded(40002, true, TCP_SYN)).await;
+        assert!(
+            forwarded_record(&h, 40002),
+            "the new dial takes the finished conversation's place at once"
+        );
+        let answer = forwarded(40002, false, TCP_SYN | TCP_ACK);
+        passes(
+            &mut guest,
+            &mut switch,
+            &answer,
+            "the box's answer to the new dial passes",
+        )
+        .await;
+
+        let marker = forwarded(40001, true, TCP_ACK);
+        send_frame(&mut switch, &forwarded(40003, true, TCP_SYN)).await;
+        delivered(&mut switch, &mut guest, &marker).await;
+        assert!(
+            !forwarded_record(&h, 40003),
+            "no place is free: no record for a further dial"
+        );
+        assert!(
+            forwarded_record(&h, 40001),
+            "the conversation one side has not finished keeps its place"
+        );
+        wait_for_log(
+            &h.log,
+            "refused an inbound flow at the box's reply-flow cap",
+        )
+        .await;
+        assert_eq!(
+            h.table.kernel_for_tests().refused_at_cap_of(LEASE),
+            Some(1),
+            "the refusal is counted for the box"
+        );
+    }
+
+    /// The regression the kernel's decision of delivery closes: at a cap of
+    /// two, three conversations in a row that both sides close are each
+    /// delivered and answered, with no refusal at the cap said or counted.
+    #[tokio::test]
+    async fn conversations_the_box_closes_never_fill_the_reply_table() {
+        use boxes::core::egress::{TCP_ACK, TCP_FIN, TCP_SYN};
+        let (h, mut guest, mut switch, _registry) = published_web().await;
+        h.table.kernel_shrink_reply_cap_for_tests(LEASE, 2);
+        for port in [40000, 40001, 40002] {
+            delivered(&mut switch, &mut guest, &forwarded(port, true, TCP_SYN)).await;
+            let answer = forwarded(port, false, TCP_SYN | TCP_ACK);
+            passes(&mut guest, &mut switch, &answer, "the box's answer passes").await;
+            let fin = forwarded(port, false, TCP_FIN | TCP_ACK);
+            passes(&mut guest, &mut switch, &fin, "the box's FIN passes").await;
+            delivered(
+                &mut switch,
+                &mut guest,
+                &forwarded(port, true, TCP_FIN | TCP_ACK),
+            )
+            .await;
+        }
+        assert!(
+            !h.log
+                .contents()
+                .contains("refused an inbound flow at the box's reply-flow cap"),
+            "no refusal at the cap is said"
+        );
+        assert_eq!(
+            h.table.kernel_for_tests().refused_at_cap_of(LEASE),
+            Some(0),
+            "and none is counted"
+        );
+    }
+
+    /// A frame toward a guest that meets another box's tables is dropped and
+    /// said as an error. The relay cannot reach this: the kernel's reading
+    /// chooses the tables by the frame's destination. So the check hands the
+    /// decision another box's tables directly.
+    #[test]
+    fn a_frame_meeting_another_boxs_tables_is_dropped_and_said_as_an_error() {
+        use netcore::flow::Inbound;
+        use netcore::ingress::Seen;
+        let (log, _guard) = capture_log();
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register(web_registration());
+        let other = [100, 64, 0, 10];
+        registry.register(BoxRegistration::new(
+            "other",
+            Ipv4Addr::from(other),
+            Ipv4Addr::LOCALHOST,
+        ));
+        let table = registry.table();
+        let dial = forwarded(40000, true, boxes::core::egress::TCP_SYN);
+        let said = table
+            .kernel_for_tests()
+            .record_toward_guest_into(&dial, true, table.kernel_now(), other)
+            .expect("the other box's tables take the frame's reading");
+        assert_eq!(said.seen, Seen::Flow(Inbound::NotThisBox));
+        let pkt = parse_l4(&dial).expect("the dial is a whole segment");
+        let record = table.by_source(LEASE).expect("the box's row is held");
+        assert!(
+            !super::deliver_toward_guest(&said, Some((&pkt, Some(&record))), &DropLimiter::new()),
+            "the frame is dropped"
+        );
+        assert!(
+            log.contents().contains(
+                "the network kernel's tables for the frame's destination belong to another box"
+            ),
+            "the drop is said as an error: {}",
+            log.contents()
+        );
+    }
+
+    /// A frame refused at the reply table's cap, and the proxy's opening
+    /// packet, are said when the registry holds no row at the destination
+    /// by then: the line names the address and no box. Through what the
+    /// relay calls once the frame is recorded: the row is withdrawn between
+    /// the recording and the line. A frame whose destination had no tables
+    /// when it was recorded is delivered and nothing is said of it.
+    #[test]
+    fn a_refused_delivery_is_said_when_no_row_is_held_at_its_destination() {
+        use netcore::flow::Inbound;
+        use netcore::ingress::Seen;
+        let (log, _guard) = capture_log();
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register(web_registration());
+        let table = registry.table();
+        let dial = forwarded(40000, true, boxes::core::egress::TCP_SYN);
+        let mut toward = table
+            .kernel_ingress(&dial, true, table.kernel_now())
+            .expect("no lock is poisoned");
+        assert!(toward.observed, "the destination has tables");
+        let mut said = toward.recorded.expect("the box's tables take the frame");
+        assert!(registry.withdraw(Ipv4Addr::from(LEASE)).is_some());
+        let limiter = DropLimiter::new();
+        for (seen, line) in [
+            (
+                Seen::Flow(Inbound::TableFull),
+                "refused an inbound flow at the box's reply-flow cap",
+            ),
+            (
+                Seen::ProxyOpening,
+                "dropped an opening TCP packet from the box egress proxy's address",
+            ),
+        ] {
+            said.seen = seen;
+            toward.recorded = Some(said);
+            let pkt = parse_l4(&dial).expect("the dial is a whole segment");
+            assert!(
+                super::settle_toward_guest(&toward, Some(pkt), &table, &limiter).is_none(),
+                "the frame is dropped"
+            );
+            assert!(log.contents().contains(line), "{}", log.contents());
+        }
+        let unheld = table
+            .kernel_ingress(&dial, true, table.kernel_now())
+            .expect("no lock is poisoned");
+        assert_eq!(
+            (unheld.observed, unheld.recorded),
+            (false, None),
+            "the destination has no tables now"
+        );
+        let pkt = parse_l4(&dial).expect("the dial is a whole segment");
+        assert!(
+            matches!(
+                super::settle_toward_guest(&unheld, Some(pkt), &table, &limiter),
+                Some((None, None))
+            ),
+            "a frame for no box is delivered"
+        );
+    }
+
+    /// Through the relay, with a note table of one: another client's connect
+    /// at a full notes table is refused a note, so the box's reset to it does
+    /// not pass, and the first client's note, still live, answers its own
+    /// connect's reset.
+    #[tokio::test]
+    async fn at_a_full_notes_table_another_clients_connect_is_refused_a_note() {
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register(
+            BoxRegistration::new("web", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
+                .with_admitted_ports([8080])
+                .with_egress_policy(EgressPolicy::deny_all()),
+        );
+        let mut h = gate_over(registry).await;
+        h.table.kernel_shrink_notes_cap_for_tests(LEASE, 1, 1);
+        let first = sibling_syn([100, 64, 0, 10], LEASE, 18121, 1000);
+        let second = sibling_syn([100, 64, 0, 11], LEASE, 18122, 2000);
+        for syn in [&first, &second] {
+            send_frame(&mut h.switch, syn).await;
+            assert_eq!(
+                &expect_frame(&mut h.guest).await,
+                syn,
+                "the connect at a port no publish dials is delivered"
+            );
+        }
+        send_frame(&mut h.guest, &refusal_of(&second)).await;
+        let answer = refusal_of(&first);
+        send_frame(&mut h.guest, &answer).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            answer,
+            "the first client's reset passes on its note; the second's, noted nowhere, did not"
+        );
+        expect_silence(&mut h.switch).await;
+    }
+
+    /// Through the relay: a box's tables are empty from
+    /// the moment its row is registered again, so the box's frame on a
+    /// conversation recorded before is refused.
+    #[tokio::test]
+    async fn a_row_registered_again_holds_no_record_from_before() {
+        use boxes::core::egress::{TCP_ACK, TCP_SYN};
+        let (h, mut guest, mut switch, registry) = published_web().await;
+        delivered(&mut switch, &mut guest, &forwarded(40000, true, TCP_SYN)).await;
+        let answer = forwarded(40000, false, TCP_SYN | TCP_ACK);
+        passes(&mut guest, &mut switch, &answer, "the box's answer passes").await;
+        registry.register(web_registration());
+        assert!(
+            !forwarded_record(&h, 40000),
+            "the row registered again holds no record"
+        );
+        send_frame(&mut guest, &forwarded(40000, false, TCP_ACK)).await;
+        expect_silence(&mut switch).await;
+    }
+
+    /// `datagram`'s header with response code `code`.
+    fn with_response_code(mut datagram: Vec<u8>, code: u8) -> Vec<u8> {
+        datagram[3] = (datagram[3] & 0xf0) | code;
+        datagram
+    }
+
+    /// `datagram`, whose last record is one A record, with that record's
+    /// class set to CH (3).
+    fn with_last_record_in_ch(mut datagram: Vec<u8>) -> Vec<u8> {
+        // The A record's tail: class (2), TTL (4), length (2), address (4).
+        let class = datagram.len() - 12;
+        datagram[class..class + 2].copy_from_slice(&3u16.to_be_bytes());
+        datagram
+    }
+
+    /// `datagram`, with one question, carrying that question twice.
+    fn with_the_question_twice(datagram: &[u8]) -> Vec<u8> {
+        let mut end = 12;
+        while datagram[end] != 0 {
+            end += 1 + usize::from(datagram[end]);
+        }
+        end += 1 + 4;
+        let mut twice = datagram[..end].to_vec();
+        twice[4..6].copy_from_slice(&2u16.to_be_bytes());
+        twice.extend_from_slice(&datagram[12..end]);
+        twice.extend_from_slice(&datagram[end..]);
+        twice
+    }
+
+    /// On the answer side, through the relay: the kernel's
+    /// reader takes an answer only with no error code, exactly one question
+    /// and its records in class IN, so an answer with an error code, one
+    /// whose address record is in class CH, and one with two questions each
+    /// admit nothing in the kernel's DNS table; a well-formed answer after
+    /// them admits its address.
+    #[tokio::test]
+    async fn an_answer_the_kernels_reader_refuses_admits_nothing() {
+        let mut h = gate_over(row_naming(&["example.com"])).await;
+        let site = |last| Ipv4Addr::new(93, 184, 216, last);
+        let answer = |last| dns_pins::tests::dns_response("example.com", &[site(last)]);
+        // Each case its own address and its own question, so no case reads
+        // another's admission.
+        let refused = [
+            (
+                "an error code",
+                40000,
+                31,
+                with_response_code(answer(31), 2),
+            ),
+            (
+                "a record in class CH",
+                40001,
+                32,
+                with_last_record_in_ch(answer(32)),
+            ),
+            (
+                "two questions",
+                40002,
+                33,
+                with_the_question_twice(&answer(33)),
+            ),
+        ];
+        for (what, port, last, datagram) in refused {
+            ask_through(&mut h, "example.com", port).await;
+            answer_through(&mut h, port, &datagram).await;
+            assert!(
+                !kernel_admits(&h, LEASE, site(last).octets()),
+                "an answer with {what} admits nothing"
+            );
+        }
+        ask_through(&mut h, "example.com", 40003).await;
+        answer_through(&mut h, 40003, &answer(34)).await;
+        assert!(
+            kernel_admits(&h, LEASE, site(34).octets()),
+            "the well-formed answer admits its address"
+        );
+    }
+
+    /// Through the relay: each address an answer offers is
+    /// put to the rebinding check, so an address in the row's denied range
+    /// and a private address the row does not allow are admitted in no
+    /// table of the kernel's, while the answer's public address is; each
+    /// refusal is said under its rule, from the kernel's fates.
+    #[tokio::test]
+    async fn a_rebinding_answers_refused_addresses_are_admitted_nowhere_and_said() {
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register(
+            BoxRegistration::new("probe", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
+                .with_egress_policy(EgressPolicy {
+                    allow_protocols: None,
+                    allow_subnets: Some(vec![]),
+                    allow_dns_hosts: Some(vec!["example.com".to_string()]),
+                    deny_subnets: Some(vec!["198.51.100.0/24".to_string()]),
+                }),
+        );
+        let mut h = gate_over(registry).await;
+        let denied = Ipv4Addr::new(198, 51, 100, 7);
+        let private = Ipv4Addr::new(10, 0, 0, 5);
+        let public = Ipv4Addr::new(93, 184, 216, 34);
+        ask_through(&mut h, "example.com", 40000).await;
+        let answer = dns_pins::tests::dns_response("example.com", &[denied, private, public]);
+        answer_through(&mut h, 40000, &answer).await;
+        assert!(
+            !kernel_admits(&h, LEASE, denied.octets()),
+            "an address in the denied range is admitted nowhere"
+        );
+        assert!(
+            !kernel_admits(&h, LEASE, private.octets()),
+            "a private address the row does not allow is admitted nowhere"
+        );
+        assert!(
+            kernel_admits(&h, LEASE, public.octets()),
+            "the answer's public address is admitted"
+        );
+        wait_for_log(&h.log, "dns-rebinding-denied-subnet").await;
+        wait_for_log(&h.log, "dns-rebinding-infrastructure").await;
+    }
+
+    /// On the kernel's side, through the relay: the admitted
+    /// addresses' table holds the row's names times 32; with it full, the
+    /// next address an answer to a live question offers is not admitted.
+    #[tokio::test]
+    async fn an_address_past_the_admission_tables_room_is_not_admitted() {
+        let mut h = gate_over(row_naming(&["example.com"])).await;
+        let held: Vec<Ipv4Addr> = (1..=32)
+            .map(|last| Ipv4Addr::new(93, 184, 216, last))
+            .collect();
+        ask_through(&mut h, "example.com", 40000).await;
+        let filling = dns_pins::tests::dns_response("example.com", &held);
+        answer_through(&mut h, 40000, &filling).await;
+        assert!(
+            held.iter()
+                .all(|address| kernel_admits(&h, LEASE, address.octets())),
+            "one name's 32 addresses fill the table"
+        );
+        let past = Ipv4Addr::new(93, 184, 216, 100);
+        ask_through(&mut h, "example.com", 40001).await;
+        let answer = dns_pins::tests::dns_response("example.com", &[past]);
+        answer_through(&mut h, 40001, &answer).await;
+        assert!(
+            !kernel_admits(&h, LEASE, past.octets()),
+            "an address past the table's room is not admitted"
+        );
+        assert!(
+            held.iter()
+                .all(|address| kernel_admits(&h, LEASE, address.octets())),
+            "the addresses held keep their places"
+        );
+    }
+
+    /// The per-name cap's line and counter: an address an answer offers a full admission
+    /// table is said once, at debug, under the per-name cap's line naming the
+    /// box, the name, the addresses refused and the quota (a full table has
+    /// every name at its quota), and is counted for the box. Read here at
+    /// debug, which the relay harness's log does not keep.
+    #[test]
+    fn an_address_refused_for_room_is_said_and_counted() {
+        let log = CaptureWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let registry = row_naming(&["example.com"]);
+        let table = registry.table();
+        let resolver = SUBNET.dns_server();
+        let exchange = |port: u16, addrs: &[Ipv4Addr]| {
+            let asked = table.kernel_question(
+                LEASE,
+                table.asked_now(LEASE),
+                false,
+                resolver.octets(),
+                "example.com",
+                0x522a,
+                port,
+                table.kernel_now(),
+            );
+            assert!(matches!(asked, Ok(Some(_))), "the box asks its name");
+            let datagram = dns_pins::tests::dns_response("example.com", addrs);
+            let said = table.kernel_answer_said(
+                std::net::SocketAddrV4::new(resolver, 53),
+                LEASE,
+                port,
+                &datagram,
+                table.kernel_now(),
+            );
+            super::say_answer(&said, &table, LEASE, &datagram, &DropLimiter::new());
+        };
+        let held: Vec<Ipv4Addr> = (1..=32)
+            .map(|last| Ipv4Addr::new(93, 184, 216, last))
+            .collect();
+        exchange(40000, &held);
+        exchange(40001, &[Ipv4Addr::new(93, 184, 216, 100)]);
+        let logged = log.contents();
+        let room = "refused a resolved name's answers past the per-name cap on the host";
+        assert_eq!(logged.matches(room).count(), 1, "said once: {logged}");
+        let line = logged
+            .lines()
+            .find(|line| line.contains(room))
+            .expect("the room line was written");
+        assert!(
+            line.contains("switch_addr=100.64.0.9")
+                && line.contains("name=\"example.com\"")
+                && line.contains("over_cap=[93.184.216.100]")
+                && line.contains("cap=32"),
+            "the line names the box, the name, the refused and the quota: {line}"
+        );
+        assert_eq!(
+            table.kernel_for_tests().refused_for_room_of(LEASE),
+            Some(1),
+            "the refusal is counted for the box"
+        );
+    }
+
+    /// The row at `LEASE` registered again, naming what `row_naming(names)`
+    /// names: a new record at the address, with new tables.
+    fn register_naming_again(registry: &BoxRegistry, names: &[&str]) {
+        registry.register(
+            BoxRegistration::new("probe", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
+                .with_egress_policy(EgressPolicy {
+                    allow_protocols: None,
+                    allow_subnets: Some(vec![]),
+                    allow_dns_hosts: Some(names.iter().map(ToString::to_string).collect()),
+                    deny_subnets: None,
+                }),
+        );
+    }
+
+    /// A refusal about a box's DNS question is said whoever holds the
+    /// address: decided for the row at `LEASE`, an unreadable query is said
+    /// naming the box; when the row there has been registered again by the
+    /// time the line is written, the same line is said naming no box. Read at
+    /// debug, which the relay harness's log does not keep, so the line
+    /// functions are called as the relay calls them.
+    #[test]
+    fn a_refusal_is_said_naming_no_box_once_the_row_at_the_address_is_another_one() {
+        let log = CaptureWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let registry = row_naming(&["example.com"]);
+        let table = registry.table();
+        let baseline = NodePlaneBaseline::built_in(SUBNET);
+        table.adopt_node_baseline(&baseline);
+        let garbage = [0x12, 0x34, 0x01];
+        let frame = dns_pins::tests::udp_payload_frame(
+            Ipv4Addr::from(LEASE),
+            40000,
+            SUBNET.dns_server(),
+            53,
+            &garbage,
+        );
+        let facts = netcore::frame::parse_frame(&frame);
+        let (query, datagram) = super::kernel_facts::udp_datagram(&frame, &facts)
+            .expect("the query is a whole datagram");
+        let unreadable = "passing an unparseable DNS query through unrecorded on the host";
+        let lines = || {
+            log.contents()
+                .lines()
+                .filter(|line| line.contains(unreadable))
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+
+        let decided = super::guest_frame(&frame, &table, &baseline, table.kernel_now());
+        super::say_question(
+            &table,
+            &decided,
+            LEASE,
+            &query,
+            datagram,
+            false,
+            table.kernel_now(),
+        );
+        assert!(
+            lines()
+                .last()
+                .is_some_and(|line| line.contains("namespace=probe")),
+            "while the row is the one decided for, the line names it: {:?}",
+            lines()
+        );
+
+        let decided = super::guest_frame(&frame, &table, &baseline, table.kernel_now());
+        register_naming_again(&registry, &["example.com"]);
+        super::say_question(
+            &table,
+            &decided,
+            LEASE,
+            &query,
+            datagram,
+            false,
+            table.kernel_now(),
+        );
+        let said = lines();
+        assert_eq!(said.len(), 2, "the refusal is said again: {said:?}");
+        assert!(
+            !said[1].contains("namespace="),
+            "with another row at the address, it names no box: {}",
+            said[1]
+        );
+
+        // A whole question decided for the row there, which is registered
+        // again before it is recorded: the kernel's table does not record it,
+        // and the line says so naming no box.
+        let question = query_from(Ipv4Addr::from(LEASE), 40001, "example.com");
+        let facts = netcore::frame::parse_frame(&question);
+        let (query, datagram) = super::kernel_facts::udp_datagram(&question, &facts)
+            .expect("the question is a whole datagram");
+        let decided = super::guest_frame(&question, &table, &baseline, table.kernel_now());
+        register_naming_again(&registry, &["example.com"]);
+        super::say_question(
+            &table,
+            &decided,
+            LEASE,
+            &query,
+            datagram,
+            true,
+            table.kernel_now(),
+        );
+        let moved =
+            "not recorded: the row the question was decided for is no longer at its address";
+        let line = log
+            .contents()
+            .lines()
+            .find(|line| line.contains(moved))
+            .map(ToString::to_string)
+            .expect("the unrecorded question is said");
+        assert!(
+            line.contains("name=example.com") && !line.contains("namespace="),
+            "the line names the question and no box: {line}"
+        );
+    }
+
+    /// The oversized and unreadable query lines are said only for a datagram
+    /// to the resolver's port at the switch's address: the same two datagrams
+    /// a box sends to another host's port 53 say neither line, and sent to
+    /// the resolver each says its line once. Read at debug, which the relay
+    /// harness's log does not keep, so the line function is called as the
+    /// relay calls it.
+    #[test]
+    fn a_query_to_another_hosts_dns_port_says_no_oversized_or_unreadable_line() {
+        let log = CaptureWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let registry = row_naming(&["example.com"]);
+        let table = registry.table();
+        let baseline = NodePlaneBaseline::built_in(SUBNET);
+        table.adopt_node_baseline(&baseline);
+        let garbage = [0x12, 0x34, 0x01];
+        let oversized = vec![0u8; dns_pins::MAX_DATAGRAM + 1];
+        let unreadable = "passing an unparseable DNS query through unrecorded on the host";
+        let too_large = "ignoring an oversized DNS query at the host-side admission table";
+        let count = |line: &str| log.contents().matches(line).count();
+        let say_to = |dst: Ipv4Addr| {
+            let frame =
+                dns_pins::tests::udp_payload_frame(Ipv4Addr::from(LEASE), 40000, dst, 53, &garbage);
+            let facts = netcore::frame::parse_frame(&frame);
+            let (query, datagram) = super::kernel_facts::udp_datagram(&frame, &facts)
+                .expect("the query is a whole datagram");
+            let decided = super::guest_frame(&frame, &table, &baseline, table.kernel_now());
+            for datagram in [datagram, &oversized[..]] {
+                super::say_question(
+                    &table,
+                    &decided,
+                    LEASE,
+                    &query,
+                    datagram,
+                    false,
+                    table.kernel_now(),
+                );
+            }
+        };
+
+        say_to(Ipv4Addr::new(93, 184, 216, 34));
+        assert_eq!(
+            (count(unreadable), count(too_large)),
+            (0, 0),
+            "a datagram to another host's port 53 says neither line: {}",
+            log.contents()
+        );
+
+        say_to(SUBNET.dns_server());
+        assert_eq!(
+            (count(unreadable), count(too_large)),
+            (1, 1),
+            "the same datagrams to the resolver each say their line: {}",
+            log.contents()
+        );
+    }
+
+    /// A line that reports a box's own state is said only for the record
+    /// the frame was decided for: at the box's DNS flow capacity, a frame
+    /// admitted on the window says the at-capacity line once a minute; when
+    /// the row at the address is registered again between the verdict and
+    /// the line, it is not said.
+    #[tokio::test]
+    async fn a_state_line_is_not_said_once_the_row_at_the_address_is_another_one() {
+        use boxes::core::egress::TCP_SYN;
+        let registry = Arc::new(row_naming(&["example.com"]));
+        let mut h = gate_over_kept(&registry).await;
+        h.table.kernel_shrink_dns_flow_cap_for_tests(LEASE, 1);
+        let site = Ipv4Addr::new(93, 184, 216, 34);
+        ask_through(&mut h, "example.com", 40000).await;
+        let answer = dns_pins::tests::dns_response("example.com", &[site]);
+        answer_through(&mut h, 40000, &answer).await;
+        let lease = Ipv4Addr::from(LEASE);
+        let first = dns_pins::tests::tcp_frame(lease, 50000, site, 443, TCP_SYN);
+        send_frame(&mut h.guest, &first).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            first,
+            "the first flow passes"
+        );
+
+        let again = Arc::clone(&registry);
+        let mut fired = false;
+        super::test_hooks::AFTER_DECIDED.set(Some(Box::new(move |_: &BoxTable, _: [u8; 4]| {
+            if !fired {
+                fired = true;
+                register_naming_again(&again, &["example.com"]);
+            }
+        })));
+        let second = dns_pins::tests::tcp_frame(lease, 50001, site, 443, TCP_SYN);
+        // A query for the declared name: the row's resolver passes nothing
+        // else.
+        let marker = dns_pins::tests::udp_payload_frame(
+            lease,
+            40001,
+            SUBNET.dns_server(),
+            53,
+            &dns_pins::tests::dns_query("example.com"),
+        );
+        send_frame(&mut h.guest, &second).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            second,
+            "at the capacity, the frame passes on the window"
+        );
+        super::test_hooks::AFTER_DECIDED.set(None);
+        send_frame(&mut h.guest, &marker).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            marker,
+            "the marker passes"
+        );
+        assert!(
+            !h.log
+                .contents()
+                .contains("the box's flow table is at its cap"),
+            "the at-capacity line is not said for the row registered again: {}",
+            h.log.contents()
+        );
+    }
+
+    /// The node plane's pin and re-pin lines, through the relay, from the
+    /// kernel's tables: the node's own lookup of a baseline entry's name pins
+    /// its answer and says so, naming the entry, the addresses, the lookup's
+    /// source and the resolver; the same answer again re-pins and says that.
+    #[tokio::test]
+    async fn the_node_planes_pin_and_re_pin_lines_come_from_the_kernel() {
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register_node_namespace(7654);
+        let mut h = gate_over(registry).await;
+        let node = SUBNET.daemon_ip();
+        let resolver = SUBNET.dns_server();
+        let cache = Ipv4Addr::new(203, 0, 113, 10);
+        let name = crate::net::baseline::DAEMON_CACHE_ENDPOINT;
+        for port in [40000, 40001] {
+            let query = dns_pins::tests::udp_payload_frame(
+                node,
+                port,
+                resolver,
+                53,
+                &dns_pins::tests::dns_query(name),
+            );
+            send_frame(&mut h.guest, &query).await;
+            assert_eq!(
+                expect_frame(&mut h.switch).await,
+                query,
+                "the node's query reaches the switch"
+            );
+            let reply = dns_pins::tests::udp_payload_frame(
+                resolver,
+                53,
+                node,
+                port,
+                &dns_pins::tests::dns_response(name, &[cache]),
+            );
+            send_frame(&mut h.switch, &reply).await;
+            assert_eq!(
+                expect_frame(&mut h.guest).await,
+                reply,
+                "the answer reaches the node"
+            );
+        }
+        wait_for_log(&h.log, "re-pinned a node-plane baseline entry's addresses").await;
+        let logged = h.log.contents();
+        let pin = logged
+            .lines()
+            .find(|line| {
+                line.contains("pinned a node-plane baseline entry's addresses")
+                    && !line.contains("re-pinned")
+            })
+            .expect("the first answer pins and says so");
+        assert!(
+            pin.contains("entry=cache")
+                && pin.contains("addresses=[203.0.113.10]")
+                && pin.contains(&format!("lookup_source={node}"))
+                && pin.contains(&format!("resolver={resolver}")),
+            "the pin line names the entry, the addresses, the source and the resolver: {pin}"
+        );
+    }
+
+    /// The first-fill line, through the relay, from the kernel's tables: the
+    /// first answer each box's table admitted says so once, naming the box
+    /// and the name; a later answer adds no second line for the same box,
+    /// and another box has its own.
+    #[tokio::test]
+    async fn the_first_fill_line_is_said_once_per_box_from_the_kernel() {
+        let registry = row_naming(&["example.com"]);
+        let other = [100, 64, 0, 10];
+        registry.register(
+            BoxRegistration::new("other", Ipv4Addr::from(other), Ipv4Addr::LOCALHOST)
+                .with_egress_policy(EgressPolicy {
+                    allow_protocols: None,
+                    allow_subnets: Some(vec![]),
+                    allow_dns_hosts: Some(vec!["other.example".to_string()]),
+                    deny_subnets: None,
+                }),
+        );
+        let mut h = gate_over(registry).await;
+        let resolver = SUBNET.dns_server();
+        for (lease, name, port, last) in [
+            (LEASE, "example.com", 40000, 1),
+            (LEASE, "example.com", 40001, 2),
+            (other, "other.example", 40000, 3),
+        ] {
+            let query = dns_pins::tests::udp_payload_frame(
+                Ipv4Addr::from(lease),
+                port,
+                resolver,
+                53,
+                &dns_pins::tests::dns_query(name),
+            );
+            send_frame(&mut h.guest, &query).await;
+            assert_eq!(expect_frame(&mut h.switch).await, query, "the query passes");
+            let reply = dns_pins::tests::udp_payload_frame(
+                resolver,
+                53,
+                Ipv4Addr::from(lease),
+                port,
+                &dns_pins::tests::dns_response(name, &[Ipv4Addr::new(93, 184, 216, last)]),
+            );
+            send_frame(&mut h.switch, &reply).await;
+            assert_eq!(expect_frame(&mut h.guest).await, reply, "the answer passes");
+        }
+        wait_for_log(&h.log, "name=\"other.example\"").await;
+        let logged = h.log.contents();
+        let first = "filled the box's host-side DNS admission table";
+        assert_eq!(
+            logged.matches(first).count(),
+            2,
+            "one first-fill line per box: {logged}"
+        );
+        assert!(
+            logged.lines().any(|line| line.contains(first)
+                && line.contains("switch_addr=100.64.0.9")
+                && line.contains("namespace=probe")
+                && line.contains("name=\"example.com\"")),
+            "the first box's line names it and its name: {logged}"
+        );
+        assert!(
+            logged.lines().any(|line| line.contains(first)
+                && line.contains("switch_addr=100.64.0.10")
+                && line.contains("name=\"other.example\"")),
+            "the second box's line names it and its name: {logged}"
+        );
+    }
+
+    /// The refusal lines, through the relay, from the kernel's tables and
+    /// matched by address: in one answer, an address in the row's denied
+    /// range is said under the denied-subnet rule from its fate, and a
+    /// link-local address the floor removed is said under the
+    /// infrastructure rule the check gives it, while the answer's public
+    /// address is admitted; another name's multicast answer, which the floor
+    /// removes too, is said under its own name.
+    #[tokio::test]
+    async fn a_rebinding_answers_refusals_are_said_by_address_from_the_kernel() {
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register(
+            BoxRegistration::new("probe", Ipv4Addr::from(LEASE), Ipv4Addr::LOCALHOST)
+                .with_egress_policy(EgressPolicy {
+                    allow_protocols: None,
+                    allow_subnets: Some(vec![]),
+                    allow_dns_hosts: Some(vec![
+                        "example.com".to_string(),
+                        "other.example".to_string(),
+                    ]),
+                    deny_subnets: Some(vec!["198.51.100.0/24".to_string()]),
+                }),
+        );
+        let mut h = gate_over(registry).await;
+        let denied = Ipv4Addr::new(198, 51, 100, 7);
+        let link_local = Ipv4Addr::new(169, 254, 169, 254);
+        let public = Ipv4Addr::new(93, 184, 216, 34);
+        ask_through(&mut h, "example.com", 40000).await;
+        let answer = dns_pins::tests::dns_response("example.com", &[denied, link_local, public]);
+        answer_through(&mut h, 40000, &answer).await;
+        let multicast = Ipv4Addr::new(224, 0, 0, 1);
+        let other_public = Ipv4Addr::new(93, 184, 216, 35);
+        ask_through(&mut h, "other.example", 40001).await;
+        let answer = dns_pins::tests::dns_response("other.example", &[multicast, other_public]);
+        answer_through(&mut h, 40001, &answer).await;
+        wait_for_log(&h.log, "answer=224.0.0.1").await;
+        let logged = h.log.contents();
+        let said = |answer: Ipv4Addr, name: &str, rule: &str| {
+            logged.lines().any(|line| {
+                line.contains("an allowed name resolved into a refused range")
+                    && line.contains(&format!("answer={answer}"))
+                    && line.contains(&format!("name=\"{name}\""))
+                    && line.contains(&format!("rule_matched=\"{rule}\""))
+            })
+        };
+        assert!(
+            said(denied, "example.com", "dns-rebinding-denied-subnet"),
+            "the denied address is said from its fate: {logged}"
+        );
+        assert!(
+            said(link_local, "example.com", "dns-rebinding-infrastructure"),
+            "the link-local address is said under the rule the check gives it: {logged}"
+        );
+        assert!(
+            said(multicast, "other.example", "dns-rebinding-infrastructure"),
+            "the other name's multicast address is said under its name: {logged}"
+        );
+        assert!(
+            kernel_admits(&h, LEASE, public.octets()),
+            "the public address is admitted"
+        );
+        assert!(
+            kernel_admits(&h, LEASE, other_public.octets()),
+            "the other name's public address is admitted"
+        );
+    }
+
+    /// A question past `MAX_DATAGRAM` is not recorded. The relay cannot carry
+    /// it to show this end to end: its frames end at the MTU (`max_frame`,
+    /// 1,518 bytes), below the bound of 4,096, so the check is read here
+    /// directly; the same datagram within the bound is recorded.
+    #[test]
+    fn a_question_past_max_datagram_is_not_recorded() {
+        let query = dns_pins::tests::dns_query("example.com");
+        assert!(
+            super::standard_query(&query),
+            "a standard query is recorded"
+        );
+        let mut oversized = query;
+        oversized.resize(dns_pins::MAX_DATAGRAM + 1, 0);
+        assert!(
+            !super::standard_query(&oversized),
+            "a question past the size bound is not"
+        );
+    }
+
+    /// A datagram the box sends its resolver with the response flag set,
+    /// for a declared name, is not a question: it is dropped before the
+    /// switch and not recorded, so the resolver's later answer admits
+    /// nothing.
+    #[tokio::test]
+    async fn a_response_the_box_sends_is_not_recorded_and_the_answer_admits_nothing() {
+        let mut h = gate_over(row_naming(&["example.com"])).await;
+        let mut response = dns_pins::tests::dns_query("example.com");
+        response[2] |= 0x80;
+        let frame = dns_pins::tests::udp_payload_frame(
+            Ipv4Addr::from(LEASE),
+            40000,
+            SUBNET.dns_server(),
+            53,
+            &response,
+        );
+        send_frame(&mut h.guest, &frame).await;
+        expect_silence(&mut h.switch).await;
+        let site = Ipv4Addr::new(93, 184, 216, 34);
+        let answer = dns_pins::tests::dns_response("example.com", &[site]);
+        answer_through(&mut h, 40000, &answer).await;
+        assert!(
+            !kernel_admits(&h, LEASE, site.octets()),
+            "a response the box sent is not recorded: the answer admits nothing"
+        );
+    }
+
+    /// A UDP header from `sport` to `dport` claiming `extra` bytes past
+    /// `payload`, and `payload`: the transport a first fragment carries when
+    /// the rest of its datagram follows in another fragment.
+    fn udp_claiming(sport: u16, dport: u16, payload: &[u8], extra: usize) -> Vec<u8> {
+        let mut udp = sport.to_be_bytes().to_vec();
+        udp.extend_from_slice(&dport.to_be_bytes());
+        udp.extend_from_slice(
+            &u16::try_from(8 + payload.len() + extra)
+                .unwrap()
+                .to_be_bytes(),
+        );
+        udp.extend_from_slice(&[0, 0]);
+        udp.extend_from_slice(payload);
+        udp
+    }
+
+    /// The flags and fragment field of a first fragment with more to follow.
+    const MORE_FRAGMENTS: u16 = 0x2000;
+
+    /// netcore's NC41, through the relay: the gate reads a DNS answer only
+    /// from a whole datagram. A reply split in two, whose first fragment holds
+    /// the whole answer section, is delivered as any frame is and admits
+    /// nothing in the kernel's DNS table; the same reply whole admits its
+    /// address for the question the fragment left outstanding.
+    #[tokio::test]
+    async fn a_reply_split_in_two_admits_nothing_and_the_same_reply_whole_admits() {
+        let mut h = gate_over(row_naming(&["example.com"])).await;
+        ask_through(&mut h, "example.com", 40000).await;
+        let site = Ipv4Addr::new(93, 184, 216, 34);
+        let reply = dns_pins::tests::dns_response("example.com", &[site]);
+        let first = whole_frame(
+            SUBNET.dns_server().octets(),
+            LEASE,
+            17,
+            &udp_claiming(53, 40000, &reply, 8),
+            MORE_FRAGMENTS,
+        );
+        send_frame(&mut h.switch, &first).await;
+        assert_eq!(
+            expect_frame(&mut h.guest).await,
+            first,
+            "the first fragment is delivered as any frame is"
+        );
+        assert!(
+            !kernel_admits(&h, LEASE, site.octets()),
+            "a fragment of a reply admits nothing"
+        );
+        answer_through(&mut h, 40000, &reply).await;
+        assert!(
+            kernel_admits(&h, LEASE, site.octets()),
+            "the same reply whole admits its address"
+        );
+    }
+
+    /// netcore's NC41 for questions, through the relay: a question the box
+    /// sends as a first fragment with more to follow is not recorded, so the
+    /// resolver's answer to it admits nothing. The kernel passes the
+    /// fragment; the gate's narrowing of a row that declares DNS hosts drops
+    /// it, since no whole datagram can be read from it.
+    #[tokio::test]
+    async fn a_question_sent_as_a_first_fragment_is_not_recorded_and_its_answer_admits_nothing() {
+        let mut h = gate_over(row_naming(&["example.com"])).await;
+        let query = dns_pins::tests::dns_query("example.com");
+        let first = whole_frame(
+            LEASE,
+            SUBNET.dns_server().octets(),
+            17,
+            &udp_claiming(40000, 53, &query, 8),
+            MORE_FRAGMENTS,
+        );
+        send_frame(&mut h.guest, &first).await;
+        expect_silence(&mut h.switch).await;
+        let site = Ipv4Addr::new(93, 184, 216, 34);
+        let answer = dns_pins::tests::dns_response("example.com", &[site]);
+        answer_through(&mut h, 40000, &answer).await;
+        assert!(
+            !kernel_admits(&h, LEASE, site.octets()),
+            "a question read from no whole datagram is not recorded: its answer admits nothing"
+        );
+    }
+
+    /// netcore's NC15, through the relay: a reply the switch-to-guest leg
+    /// drops (a first fragment from the resolver's port too short for its UDP
+    /// header) offers nothing, so the box's question stays outstanding and
+    /// the resolver's whole answer after it admits.
+    #[tokio::test]
+    async fn a_reply_the_ingress_leg_drops_offers_nothing() {
+        let mut h = gate_over(row_naming(&["example.com"])).await;
+        ask_through(&mut h, "example.com", 40000).await;
+        let short = whole_frame(
+            SUBNET.dns_server().octets(),
+            LEASE,
+            17,
+            &[0, 53, 0x9c, 0x40],
+            0,
+        );
+        send_frame(&mut h.switch, &short).await;
+        expect_silence(&mut h.guest).await;
+        let site = Ipv4Addr::new(93, 184, 216, 34);
+        assert!(
+            !kernel_admits(&h, LEASE, site.octets()),
+            "the dropped reply admitted nothing"
+        );
+        let answer = dns_pins::tests::dns_response("example.com", &[site]);
+        answer_through(&mut h, 40000, &answer).await;
+        assert!(
+            kernel_admits(&h, LEASE, site.octets()),
+            "the question it left outstanding is answered by the whole reply"
+        );
+    }
+
+    /// The number of DNS flows the kernel holds for the box at `LEASE`.
+    fn kernel_dns_flows(h: &super::test_support::GateHarness) -> usize {
+        h.table
+            .kernel_for_tests()
+            .with_tables_at(LEASE, |t| t.pins.flow_count())
+            .unwrap_or(0)
+    }
+
+    /// Through the relay: with the box's DNS flows at
+    /// their capacity (one, here), a frame to an admitted address still
+    /// passes while the address's window is live, and no flow is recorded
+    /// for it.
+    #[tokio::test]
+    async fn a_frame_at_the_dns_flow_capacity_passes_on_the_window_with_no_flow() {
+        use boxes::core::egress::TCP_SYN;
+        let mut h = gate_over(row_naming(&["example.com"])).await;
+        h.table.kernel_shrink_dns_flow_cap_for_tests(LEASE, 1);
+        let site = Ipv4Addr::new(93, 184, 216, 34);
+        ask_through(&mut h, "example.com", 40000).await;
+        let answer = dns_pins::tests::dns_response("example.com", &[site]);
+        answer_through(&mut h, 40000, &answer).await;
+        let lease = Ipv4Addr::from(LEASE);
+        let first = dns_pins::tests::tcp_frame(lease, 50000, site, 443, TCP_SYN);
+        send_frame(&mut h.guest, &first).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            first,
+            "the first flow passes"
+        );
+        assert_eq!(kernel_dns_flows(&h), 1, "its flow is recorded");
+        let second = dns_pins::tests::tcp_frame(lease, 50001, site, 443, TCP_SYN);
+        send_frame(&mut h.guest, &second).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            second,
+            "at the capacity, the second flow passes on the window"
+        );
+        assert_eq!(
+            kernel_dns_flows(&h),
+            1,
+            "at the capacity, no flow is recorded for it"
+        );
+    }
+
+    /// A registry with the node namespace and two resident `host_ip` boxes,
+    /// each declaring one name and no subnet, and the first box's session
+    /// with the policy that admits it under `host`.
+    fn two_members() -> (BoxRegistry, boxes::SessionId, impl Fn(&str) -> EgressPolicy) {
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register_node_namespace(7654);
+        let policy = |host: &str| EgressPolicy {
+            allow_protocols: None,
+            allow_subnets: Some(Vec::new()),
+            allow_dns_hosts: Some(vec![host.to_string()]),
+            deny_subnets: None,
+        };
+        let box_a = boxes::SessionId::from_bytes([0x41; 16]);
+        let box_b = boxes::SessionId::from_bytes([0x42; 16]);
+        assert!(registry.admit_host_ip_box(box_a, Some(&policy("a.example.com"))));
+        assert!(registry.admit_host_ip_box(box_b, Some(&policy("b.example.com"))));
+        (registry, box_a, policy)
+    }
+
+    /// Whether the kernel's cohort DNS table admits `addr` now.
+    fn cohort_admits(table: &BoxTable, addr: Ipv4Addr) -> bool {
+        let now = table.kernel_now();
+        table
+            .kernel_for_tests()
+            .with_cohort_pins(|pins| pins.admitted_live(u32::from(addr), now))
+    }
+
+    /// NET-085 through the registry: an attach that re-admits a `host_ip`
+    /// box with the rules the set holds keeps the kernel's cohort DNS table,
+    /// so the admission another resident box's lookup took stays; a re-admit
+    /// with other rules renews the table.
+    #[test]
+    fn an_equal_readmit_keeps_the_kernels_cohort_table_and_a_changed_one_empties_it() {
+        let (registry, box_a, policy) = two_members();
+        let table = registry.table();
+        table.adopt_node_baseline(&NodePlaneBaseline::built_in(SUBNET));
+        let node = SUBNET.daemon_ip().octets();
+        let resolver = SUBNET.dns_server();
+        let site = Ipv4Addr::new(203, 0, 113, 60);
+        let now = table.kernel_now();
+        let asked = table.kernel_question(
+            node,
+            table.asked_now(node),
+            true,
+            resolver.octets(),
+            "b.example.com",
+            0x522a,
+            40000,
+            now,
+        );
+        assert!(
+            matches!(asked, Ok(Some(_))),
+            "the cohort asks the second box's name"
+        );
+        let answer = dns_pins::tests::dns_response("b.example.com", &[site]);
+        let _answered = table.kernel_answer_said(
+            std::net::SocketAddrV4::new(resolver, 53),
+            node,
+            40000,
+            &answer,
+            now,
+        );
+        assert!(
+            cohort_admits(&table, site),
+            "the cohort holds the admission"
+        );
+        assert!(registry.admit_host_ip_box(box_a, Some(&policy("a.example.com"))));
+        assert!(
+            cohort_admits(&table, site),
+            "a re-admit with equal rules keeps the cohort's table"
+        );
+        assert!(registry.admit_host_ip_box(box_a, Some(&policy("c.example.com"))));
+        assert!(
+            !cohort_admits(&table, site),
+            "a re-admit with other rules empties the cohort's table"
+        );
+    }
+
+    /// NET-085 through the relay: after an attach re-admits a `host_ip` box
+    /// with equal rules, the cohort's frame to the address another box's
+    /// lookup admitted still passes; after a re-admit with other rules it is
+    /// refused under the host-address boxes' rule.
+    #[tokio::test]
+    async fn the_cohorts_admission_survives_an_equal_readmit_at_the_relay() {
+        let (registry, box_a, policy) = two_members();
+        let mut h = gate_over(registry.clone()).await;
+        let node = SUBNET.daemon_ip();
+        let resolver = SUBNET.dns_server();
+        let site = Ipv4Addr::new(203, 0, 113, 60);
+        let query = box_cohort_frame(dns_pins::tests::udp_payload_frame(
+            node,
+            40000,
+            resolver,
+            53,
+            &dns_pins::tests::dns_query("b.example.com"),
+        ));
+        send_frame(&mut h.guest, &query).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            query,
+            "the cohort's query reaches the switch"
+        );
+        let reply = dns_pins::tests::udp_payload_frame(
+            resolver,
+            53,
+            node,
+            40000,
+            &dns_pins::tests::dns_response("b.example.com", &[site]),
+        );
+        send_frame(&mut h.switch, &reply).await;
+        assert_eq!(
+            expect_frame(&mut h.guest).await,
+            reply,
+            "the answer reaches the node"
+        );
+        let frame = box_cohort_frame(ipv4_frame(node.octets(), 6, site.octets(), 443));
+        send_frame(&mut h.guest, &frame).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            frame,
+            "the cohort's frame to the admitted address passes"
+        );
+        assert!(registry.admit_host_ip_box(box_a, Some(&policy("a.example.com"))));
+        send_frame(&mut h.guest, &frame).await;
+        assert_eq!(
+            expect_frame(&mut h.switch).await,
+            frame,
+            "after a re-admit with equal rules it still passes"
+        );
+        assert!(registry.admit_host_ip_box(box_a, Some(&policy("c.example.com"))));
+        send_frame(&mut h.guest, &frame).await;
+        expect_silence(&mut h.switch).await;
+        wait_for_log(&h.log, HOST_IP_BOXES_RULE).await;
+    }
+
+    /// An answer for a name the row did not declare, through the relay,
+    /// admits nothing in the kernel's DNS table, and the box's frame to its
+    /// address is refused under the undeclared-subnet rule. The box's query
+    /// for the name never reached the switch; the answer comes as if it had.
+    #[tokio::test]
+    async fn an_answer_for_an_undeclared_name_admits_nothing_and_its_address_is_refused() {
+        let mut h = gate_over(row_naming(&["example.com"])).await;
+        let site = Ipv4Addr::new(93, 184, 216, 34);
+        send_frame(
+            &mut h.guest,
+            &query_from(Ipv4Addr::from(LEASE), 40000, "other.example"),
+        )
+        .await;
+        expect_silence(&mut h.switch).await;
+        let answer = dns_pins::tests::dns_response("other.example", &[site]);
+        answer_through(&mut h, 40000, &answer).await;
+        assert!(
+            !kernel_admits(&h, LEASE, site.octets()),
+            "an undeclared name's answer admits nothing"
+        );
+        send_frame(&mut h.guest, &ipv4_frame(LEASE, 6, site.octets(), 443)).await;
+        expect_silence(&mut h.switch).await;
+        wait_for_log(&h.log, "egress-undeclared-subnet").await;
+    }
+
+    /// An answer to one box's question addressed to another box's lease at
+    /// the first box's port, through the relay, admits for neither; the
+    /// answer addressed to the box that asked then admits for it.
+    #[tokio::test]
+    async fn an_answer_toward_another_box_admits_for_neither() {
+        let registry = row_naming(&["example.com"]);
+        let other = [100, 64, 0, 10];
+        registry.register(
+            BoxRegistration::new("other", Ipv4Addr::from(other), Ipv4Addr::LOCALHOST)
+                .with_egress_policy(EgressPolicy {
+                    allow_protocols: None,
+                    allow_subnets: Some(vec![]),
+                    allow_dns_hosts: Some(vec!["example.com".to_string()]),
+                    deny_subnets: None,
+                }),
+        );
+        let mut h = gate_over(registry).await;
+        let site = Ipv4Addr::new(93, 184, 216, 34);
+        ask_through(&mut h, "example.com", 40000).await;
+        let answer = dns_pins::tests::dns_response("example.com", &[site]);
+        let misaddressed = dns_pins::tests::udp_payload_frame(
+            SUBNET.dns_server(),
+            53,
+            Ipv4Addr::from(other),
+            40000,
+            &answer,
+        );
+        send_frame(&mut h.switch, &misaddressed).await;
+        assert_eq!(
+            expect_frame(&mut h.guest).await,
+            misaddressed,
+            "the misaddressed answer is delivered"
+        );
+        assert!(
+            !kernel_admits(&h, other, site.octets()),
+            "the box that did not ask holds nothing"
+        );
+        assert!(
+            !kernel_admits(&h, LEASE, site.octets()),
+            "the box that asked holds nothing from an answer to another box"
+        );
+        answer_through(&mut h, 40000, &answer).await;
+        assert!(
+            kernel_admits(&h, LEASE, site.octets()),
+            "the answer to the box that asked admits for it"
+        );
+    }
+
+    /// An unmarked query from the node address for a name only a resident
+    /// host_ip box declared, through the relay, admits nothing for the
+    /// cohort: the cohort's frame to the answer's address is refused under
+    /// the host-address boxes' rule.
+    #[tokio::test]
+    async fn an_unmarked_node_query_for_a_members_name_admits_no_cohort_frame() {
+        let (registry, _box_a, _policy) = two_members();
+        let mut h = gate_over(registry).await;
+        let node = SUBNET.daemon_ip();
+        let resolver = SUBNET.dns_server();
+        let site = Ipv4Addr::new(203, 0, 113, 61);
+        let query = dns_pins::tests::udp_payload_frame(
+            node,
+            40000,
+            resolver,
+            53,
+            &dns_pins::tests::dns_query("b.example.com"),
+        );
+        send_frame(&mut h.guest, &query).await;
+        let _ = expect_frame(&mut h.switch).await;
+        let reply = dns_pins::tests::udp_payload_frame(
+            resolver,
+            53,
+            node,
+            40000,
+            &dns_pins::tests::dns_response("b.example.com", &[site]),
+        );
+        send_frame(&mut h.switch, &reply).await;
+        assert_eq!(
+            expect_frame(&mut h.guest).await,
+            reply,
+            "the answer reaches the node"
+        );
+        assert!(
+            !cohort_admits(&h.table, site),
+            "an unmarked query admits nothing for the cohort"
+        );
+        let frame = box_cohort_frame(ipv4_frame(node.octets(), 6, site.octets(), 443));
+        send_frame(&mut h.guest, &frame).await;
+        expect_silence(&mut h.switch).await;
+        wait_for_log(&h.log, HOST_IP_BOXES_RULE).await;
+    }
+
+    /// A member change empties the cohort's DNS table, its questions with
+    /// it: a cohort question asked before an equal readmit is still taken by
+    /// its answer, and one asked before a readmit with other rules is not.
+    #[test]
+    fn a_member_change_empties_the_cohorts_questions_and_an_equal_readmit_keeps_them() {
+        let (registry, box_a, policy) = two_members();
+        let table = registry.table();
+        table.adopt_node_baseline(&NodePlaneBaseline::built_in(SUBNET));
+        let node = SUBNET.daemon_ip().octets();
+        let resolver = SUBNET.dns_server();
+        let ask = |port: u16| {
+            let asked = table.kernel_question(
+                node,
+                table.asked_now(node),
+                true,
+                resolver.octets(),
+                "b.example.com",
+                0x522a,
+                port,
+                table.kernel_now(),
+            );
+            assert!(
+                matches!(asked, Ok(Some(_))),
+                "the cohort asks the second box's name"
+            );
+        };
+        let answer = |port: u16, site: Ipv4Addr| {
+            let datagram = dns_pins::tests::dns_response("b.example.com", &[site]);
+            let _answered = table.kernel_answer_said(
+                std::net::SocketAddrV4::new(resolver, 53),
+                node,
+                port,
+                &datagram,
+                table.kernel_now(),
+            );
+        };
+        let kept = Ipv4Addr::new(203, 0, 113, 62);
+        ask(40000);
+        assert!(registry.admit_host_ip_box(box_a, Some(&policy("a.example.com"))));
+        answer(40000, kept);
+        assert!(
+            cohort_admits(&table, kept),
+            "the question asked before an equal readmit is taken"
+        );
+        let dropped = Ipv4Addr::new(203, 0, 113, 63);
+        ask(40001);
+        assert!(registry.admit_host_ip_box(box_a, Some(&policy("c.example.com"))));
+        answer(40001, dropped);
+        assert!(
+            !cohort_admits(&table, dropped),
+            "the question asked before a member change went with the table"
+        );
+    }
+
+    /// Whether the kernel's DNS table for the node admits `addr` now.
+    fn node_admits(table: &BoxTable, addr: Ipv4Addr) -> bool {
+        let now = table.kernel_now();
+        table
+            .kernel_for_tests()
+            .with_tables_at(SUBNET.daemon_ip().octets(), |t| {
+                t.pins.admitted_live(u32::from(addr), now)
+            })
+            .unwrap_or(false)
+    }
+
+    /// The node plane's own lookups at the kernel, with the built-in
+    /// baseline in force: a private answer for a baseline name admits
+    /// nothing; a reply to no question admits nothing; a box's lookup of the
+    /// same name admits nothing for the node; and the node holds at most 32
+    /// addresses for one name.
+    #[test]
+    fn the_nodes_baseline_names_admit_only_their_own_answers_within_the_cap() {
+        let registry = row_naming(&["github.com"]);
+        registry.register_node_namespace(7654);
+        let table = registry.table();
+        let baseline = NodePlaneBaseline::built_in(SUBNET);
+        table.adopt_node_baseline(&baseline);
+        let node = SUBNET.daemon_ip().octets();
+        let resolver = SUBNET.dns_server();
+        let name = crate::net::baseline::DAEMON_REGISTRY_ENDPOINT;
+        let answer = |dst: [u8; 4], port: u16, addrs: &[Ipv4Addr]| {
+            let datagram = dns_pins::tests::dns_response(name, addrs);
+            let _answered = table.kernel_answer_said(
+                std::net::SocketAddrV4::new(resolver, 53),
+                dst,
+                port,
+                &datagram,
+                table.kernel_now(),
+            );
+        };
+        let ask = |src: [u8; 4], port: u16| {
+            let asked = table.kernel_question(
+                src,
+                table.asked_now(src),
+                false,
+                resolver.octets(),
+                name,
+                0x522a,
+                port,
+                table.kernel_now(),
+            );
+            assert!(matches!(asked, Ok(Some(_))), "the question is asked");
+        };
+
+        let private = Ipv4Addr::new(10, 0, 0, 5);
+        ask(node, 40000);
+        answer(node, 40000, &[private]);
+        assert!(
+            !node_admits(&table, private),
+            "a private answer for a baseline name admits nothing"
+        );
+
+        let unasked = Ipv4Addr::new(203, 0, 113, 70);
+        answer(node, 40001, &[unasked]);
+        assert!(
+            !node_admits(&table, unasked),
+            "a reply to no question admits nothing"
+        );
+
+        let boxs = Ipv4Addr::new(203, 0, 113, 71);
+        ask(LEASE, 40002);
+        answer(LEASE, 40002, &[boxs]);
+        assert!(
+            !node_admits(&table, boxs),
+            "a box's lookup of the same name admits nothing for the node"
+        );
+
+        let held: Vec<Ipv4Addr> = (1..=32)
+            .map(|last| Ipv4Addr::new(93, 184, 216, last))
+            .collect();
+        ask(node, 40003);
+        answer(node, 40003, &held);
+        assert!(
+            held.iter().all(|address| node_admits(&table, *address)),
+            "the node holds one name's 32 addresses"
+        );
+        let past = Ipv4Addr::new(93, 184, 216, 100);
+        ask(node, 40004);
+        answer(node, 40004, &[past]);
+        assert!(
+            !node_admits(&table, past),
+            "a 33rd address for the name is not admitted"
+        );
+    }
+
+    /// Through the relay: a frame is decided at one
+    /// instant. The guest leg reads the kernel's clock once for each frame,
+    /// the dropped one included.
+    #[tokio::test]
+    async fn the_guest_leg_reads_the_kernels_clock_once_a_frame() {
+        let (registry, _table, _baseline) = one_row(Some(EgressPolicy {
+            allow_protocols: None,
+            allow_subnets: Some(vec!["0.0.0.0/0".to_string()]),
+            allow_dns_hosts: None,
+            deny_subnets: None,
+        }));
+        let mut h = gate_over(registry).await;
+        let before = h.table.clock_reads();
+        let stray = ipv4_frame([100, 64, 0, 77], 6, [93, 184, 216, 34], 443);
+        send_frame(&mut h.guest, &stray).await;
+        expect_silence(&mut h.switch).await;
+        for port in [443, 444, 445] {
+            let frame = ipv4_frame(LEASE, 6, [93, 184, 216, 34], port);
+            send_frame(&mut h.guest, &frame).await;
+            assert_eq!(
+                expect_frame(&mut h.switch).await,
+                frame,
+                "the box's frame passes"
+            );
+        }
+        assert_eq!(
+            h.table.clock_reads() - before,
+            4,
+            "four frames, four readings of the kernel's clock"
+        );
+    }
+
+    /// Through the relay, the other leg: a frame toward a guest is recorded
+    /// and its answer offered at one instant, the switch-to-guest leg reading
+    /// the kernel's clock once for each frame, delivered or dropped.
+    #[tokio::test]
+    async fn the_switch_leg_reads_the_kernels_clock_once_a_frame() {
+        let (registry, _table, _baseline) = one_row(None);
+        let mut h = gate_over(registry).await;
+        let before = h.table.clock_reads();
+        for port in [40000, 40001, 40002] {
+            let reply = answer_toward(
+                Ipv4Addr::from(LEASE),
+                port,
+                "example.org",
+                Ipv4Addr::new(203, 0, 113, 9),
+            );
+            send_frame(&mut h.switch, &reply).await;
+            assert_eq!(
+                expect_frame(&mut h.guest).await,
+                reply,
+                "the reply reaches the box"
+            );
+        }
+        assert_eq!(
+            h.table.clock_reads() - before,
+            3,
+            "three frames, three readings of the kernel's clock"
+        );
+    }
+
+    /// A frame asked of the kernel again, because the row at its source was
+    /// registered again between the decision and the read of the row, is
+    /// decided again at the same instant: the caller's one reading of the
+    /// kernel's clock is the only one the frame costs.
+    #[test]
+    fn a_frame_asked_again_is_decided_at_its_one_instant() {
+        let registry = Arc::new(BoxRegistry::new(SUBNET));
+        register_at_lease(&registry, false);
+        let table = registry.table();
+        let baseline = NodePlaneBaseline::built_in(SUBNET);
+        table.adopt_node_baseline(&baseline);
+        let frame = ipv4_frame(LEASE, 6, [93, 184, 216, 34], 443);
+        let again = Arc::clone(&registry);
+        let mut fired = false;
+        super::test_hooks::BETWEEN_READS.set(Some(Box::new(move |_: &BoxTable, _: [u8; 4]| {
+            if !fired {
+                fired = true;
+                register_at_lease(&again, true);
+            }
+        })));
+        let before = table.clock_reads();
+        let now = table.kernel_now();
+        let decided = super::guest_frame(&frame, &table, &baseline, now);
+        let reads = table.clock_reads() - before;
+        super::test_hooks::BETWEEN_READS.set(None);
+        let second = table.by_source(LEASE).expect("the new row is held");
+        assert_eq!(
+            decided.decided_for.row.as_ref().map(|row| row.generation()),
+            Some(second.generation()),
+            "the frame was asked again and decided for the new row"
+        );
+        assert_eq!(reads, 1, "one reading of the kernel's clock for the frame");
+    }
+
+    /// The address of the row [`register_open_row`] registers beside the
+    /// source under test.
+    const OPEN_ROW: [u8; 4] = [100, 64, 0, 10];
+
+    /// Registers a row at `addr` that reaches every address and names no DNS
+    /// host: a source whose frames pass whatever another source's tables
+    /// hold.
+    fn register_open_row(registry: &BoxRegistry, addr: [u8; 4]) {
+        registry.register(
+            BoxRegistration::new("open", Ipv4Addr::from(addr), Ipv4Addr::LOCALHOST)
+                .with_egress_policy(EgressPolicy {
+                    allow_protocols: None,
+                    allow_subnets: Some(vec!["0.0.0.0/0".to_string()]),
+                    allow_dns_hosts: None,
+                    deny_subnets: None,
+                }),
+        );
+    }
+
+    /// Runs `hold`, which panics while it holds one kernel table's lock, and
+    /// catches the panic: that lock is poisoned, and no other.
+    fn poison_while<T>(hold: impl FnOnce() -> T) {
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hold));
+        assert!(caught.is_err(), "the closure panicked");
+    }
+
+    /// Reads `switch` within [`DEADLINE`] and expects its end: the gate
+    /// closed the switch side with no byte of `what` written on.
+    async fn expect_switch_closed(switch: &mut UnixStream, what: &str) {
+        let mut probe = [0u8; 1];
+        match tokio::time::timeout(DEADLINE, switch.read(&mut probe)).await {
+            Ok(Ok(0)) => {}
+            Ok(Ok(n)) => panic!("{n} byte(s) of {what} reached the switch"),
+            Ok(Err(e)) => panic!("reading the switch end failed: {e}"),
+            Err(_) => panic!("the gate left the switch side hanging"),
+        }
+    }
+
+    /// A DNS query for `name` from `src` at `port` to the resolver.
+    fn query_from(src: Ipv4Addr, port: u16, name: &str) -> Vec<u8> {
+        dns_pins::tests::udp_payload_frame(
+            src,
+            port,
+            SUBNET.dns_server(),
+            53,
+            &dns_pins::tests::dns_query(name),
+        )
+    }
+
+    /// The resolver's answer naming `site` for `name`, toward `dst` at
+    /// `port`.
+    fn answer_toward(dst: Ipv4Addr, port: u16, name: &str, site: Ipv4Addr) -> Vec<u8> {
+        dns_pins::tests::udp_payload_frame(
+            SUBNET.dns_server(),
+            53,
+            dst,
+            port,
+            &dns_pins::tests::dns_response(name, &[site]),
+        )
+    }
+
+    /// Sends `dropped` from the guest, then `marker` from another source,
+    /// and expects the switch to read the marker first: `dropped` was not
+    /// written on, and the relay goes on.
+    async fn dropped_before(
+        h: &mut super::test_support::GateHarness,
+        dropped: &[u8],
+        marker: &[u8],
+    ) {
+        send_frame(&mut h.guest, dropped).await;
+        passes(
+            &mut h.guest,
+            &mut h.switch,
+            marker,
+            "the next frame on the switch is the other source's: the first was dropped",
+        )
+        .await;
+    }
+
+    /// Sends `dropped` from the switch, then `marker` toward another box,
+    /// and expects the guest to read the marker first: `dropped` was not
+    /// delivered, and the relay goes on.
+    async fn undelivered_before(
+        h: &mut super::test_support::GateHarness,
+        dropped: &[u8],
+        marker: &[u8],
+    ) {
+        send_frame(&mut h.switch, dropped).await;
+        delivered(&mut h.switch, &mut h.guest, marker).await;
+    }
+
+    /// Waits for the drop line of a frame from `src` that met a poisoned
+    /// lock, and checks that it is said under the internal rule.
+    async fn wait_for_poisoned_drop(log: &CaptureWriter, src: Ipv4Addr) {
+        let cause = InternalCause::Poisoned.as_str();
+        wait_for_log(log, cause).await;
+        let logged = log.contents();
+        let line = logged
+            .lines()
+            .find(|line| line.contains(cause))
+            .expect("the drop's line was written");
+        assert!(
+            line.contains("rule_matched=\"internal\"") && line.contains(&format!("source={src}")),
+            "the drop is said under the internal rule for its source: {line}"
+        );
+    }
+
+    /// A row whose kernel tables' lock was poisoned by a panic, through the
+    /// relay: its frame that passed on a DNS admission is dropped and said
+    /// under the internal rule; an answer to its question asked before is
+    /// not delivered and admits nothing; another row's frames pass both
+    /// ways, decided as before, on a relay that goes on.
+    #[tokio::test]
+    async fn a_rows_poisoned_tables_drop_its_frames_and_answers_and_another_row_passes() {
+        let registry = row_naming(&["example.com"]);
+        register_open_row(&registry, OPEN_ROW);
+        let mut h = gate_over(registry).await;
+        let site = Ipv4Addr::new(93, 184, 216, 34);
+        ask_through(&mut h, "example.com", 40000).await;
+        let answer = dns_pins::tests::dns_response("example.com", &[site]);
+        answer_through(&mut h, 40000, &answer).await;
+        let leaving = ipv4_frame(LEASE, 6, site.octets(), 443);
+        passes(
+            &mut h.guest,
+            &mut h.switch,
+            &leaving,
+            "the box's frame passes on its admission",
+        )
+        .await;
+        ask_through(&mut h, "example.com", 40001).await;
+
+        poison_while(|| {
+            h.table
+                .kernel_for_tests()
+                .with_row_pins(Ipv4Addr::from(LEASE), |_| {
+                    panic!("a panic while the row's tables' lock is held");
+                })
+        });
+
+        let other = ipv4_frame(OPEN_ROW, 6, [203, 0, 113, 7], 443);
+        dropped_before(&mut h, &leaving, &other).await;
+        wait_for_poisoned_drop(&h.log, Ipv4Addr::from(LEASE)).await;
+        let later = Ipv4Addr::new(93, 184, 216, 35);
+        let answer = answer_toward(Ipv4Addr::from(LEASE), 40001, "example.com", later);
+        let toward_other = ipv4_frame([203, 0, 113, 7], 17, OPEN_ROW, 40000);
+        undelivered_before(&mut h, &answer, &toward_other).await;
+        assert!(
+            !kernel_admits(&h, LEASE, later.octets()),
+            "the answer that was not delivered admits nothing"
+        );
+    }
+
+    /// The node's kernel tables' lock poisoned by a panic, through the
+    /// relay: the node's query that passed is dropped and said under the
+    /// internal rule; the cohort's frame that passed on its admission is
+    /// dropped, its reply records and notes being the node's; an answer to
+    /// the node's question is not delivered and admits nothing; a row's
+    /// frames pass both ways, decided as before, on a relay that goes on.
+    #[tokio::test]
+    async fn the_nodes_poisoned_tables_drop_the_nodes_and_the_cohorts_frames_and_a_row_passes() {
+        let (registry, _box_a, _policy) = two_members();
+        register_open_row(&registry, OPEN_ROW);
+        let mut h = gate_over(registry).await;
+        let node = SUBNET.daemon_ip();
+        let site = Ipv4Addr::new(203, 0, 113, 60);
+        let cohort_query = box_cohort_frame(query_from(node, 40000, "b.example.com"));
+        passes(
+            &mut h.guest,
+            &mut h.switch,
+            &cohort_query,
+            "the cohort's query passes",
+        )
+        .await;
+        let answer = answer_toward(node, 40000, "b.example.com", site);
+        delivered(&mut h.switch, &mut h.guest, &answer).await;
+        let cohort_frame = box_cohort_frame(ipv4_frame(node.octets(), 6, site.octets(), 443));
+        passes(
+            &mut h.guest,
+            &mut h.switch,
+            &cohort_frame,
+            "the cohort's frame passes on its admission",
+        )
+        .await;
+        let cache = crate::net::baseline::DAEMON_CACHE_ENDPOINT;
+        let node_query = query_from(node, 40001, cache);
+        passes(
+            &mut h.guest,
+            &mut h.switch,
+            &node_query,
+            "the node's query passes",
+        )
+        .await;
+
+        poison_while(|| {
+            h.table
+                .kernel_for_tests()
+                .with_tables_at(node.octets(), |_| {
+                    panic!("a panic while the node's tables' lock is held");
+                })
+        });
+
+        let other = ipv4_frame(OPEN_ROW, 6, [203, 0, 113, 7], 443);
+        dropped_before(&mut h, &node_query, &other).await;
+        wait_for_poisoned_drop(&h.log, node).await;
+        dropped_before(&mut h, &cohort_frame, &other).await;
+        let cache_site = Ipv4Addr::new(203, 0, 113, 10);
+        let answer = answer_toward(node, 40001, cache, cache_site);
+        let toward_other = ipv4_frame([203, 0, 113, 7], 17, OPEN_ROW, 40000);
+        undelivered_before(&mut h, &answer, &toward_other).await;
+        assert!(
+            !node_admits(&h.table, cache_site),
+            "the answer that was not delivered admits nothing"
+        );
+    }
+
+    /// The cohort's DNS table's lock poisoned by a panic, through the relay:
+    /// the cohort's frame that passed on its admission is dropped and said
+    /// under the internal rule; an answer to the cohort's question asked
+    /// before is delivered to the node's address, as with the lock sound,
+    /// and admits nothing for the cohort; the node's own query passes,
+    /// decided as before, on a relay that goes on.
+    #[tokio::test]
+    async fn the_cohorts_poisoned_dns_table_drops_its_frames_and_takes_no_answer_delivered_to_it() {
+        let (registry, _box_a, _policy) = two_members();
+        let mut h = gate_over(registry).await;
+        let node = SUBNET.daemon_ip();
+        let site = Ipv4Addr::new(203, 0, 113, 60);
+        let first_query = box_cohort_frame(query_from(node, 40000, "b.example.com"));
+        passes(
+            &mut h.guest,
+            &mut h.switch,
+            &first_query,
+            "the cohort's query passes",
+        )
+        .await;
+        let answer = answer_toward(node, 40000, "b.example.com", site);
+        delivered(&mut h.switch, &mut h.guest, &answer).await;
+        let cohort_frame = box_cohort_frame(ipv4_frame(node.octets(), 6, site.octets(), 443));
+        passes(
+            &mut h.guest,
+            &mut h.switch,
+            &cohort_frame,
+            "the cohort's frame passes on its admission",
+        )
+        .await;
+        let second_query = box_cohort_frame(query_from(node, 40001, "b.example.com"));
+        passes(
+            &mut h.guest,
+            &mut h.switch,
+            &second_query,
+            "the cohort's second query passes",
+        )
+        .await;
+        let node_query = query_from(node, 40002, crate::net::baseline::DAEMON_CACHE_ENDPOINT);
+        passes(
+            &mut h.guest,
+            &mut h.switch,
+            &node_query,
+            "the node's query passes",
+        )
+        .await;
+
+        poison_while(|| {
+            h.table.kernel_for_tests().with_cohort_pins(|_| {
+                panic!("a panic while the cohort's DNS table's lock is held");
+            })
+        });
+
+        dropped_before(&mut h, &cohort_frame, &node_query).await;
+        wait_for_poisoned_drop(&h.log, node).await;
+        let later = Ipv4Addr::new(203, 0, 113, 61);
+        // Delivery toward the node's address is decided on the node's
+        // tables, which are sound, and the cohort's DNS table takes no part
+        // in it: a UDP datagram at a port nothing publishes is passed with
+        // nothing recorded (netcore's `observe`). The cohort's table is
+        // reached only by the answer offered after delivery, which a
+        // poisoned lock skips.
+        let answer = answer_toward(node, 40001, "b.example.com", later);
+        delivered(&mut h.switch, &mut h.guest, &answer).await;
+        assert!(
+            !cohort_admits(&h.table, later),
+            "the delivered answer admits nothing for the cohort"
+        );
+    }
+
+    /// A row whose kernel tables' lock was poisoned by a panic records no
+    /// question, and an answer to the question it asked before is taken by
+    /// no table and admits nothing: the two calls the relay makes for a
+    /// question and an answer, made directly, since the relay drops the
+    /// frames carrying them before either call.
+    #[test]
+    fn a_rows_poisoned_tables_record_no_question_and_take_no_answer() {
+        let registry = row_naming(&["example.com"]);
+        let table = registry.table();
+        let resolver = SUBNET.dns_server();
+        let ask = |port: u16| {
+            table.kernel_question(
+                LEASE,
+                table.asked_now(LEASE),
+                false,
+                resolver.octets(),
+                "example.com",
+                0x522a,
+                port,
+                table.kernel_now(),
+            )
+        };
+        assert!(matches!(ask(40000), Ok(Some(_))), "the box asks its name");
+        poison_while(|| {
+            table
+                .kernel_for_tests()
+                .with_row_pins(Ipv4Addr::from(LEASE), |_| {
+                    panic!("a panic while the row's tables' lock is held");
+                })
+        });
+        assert!(
+            matches!(ask(40001), Err(crate::box_registry::NotRecorded::Poisoned)),
+            "the question is recorded nowhere"
+        );
+        let site = Ipv4Addr::new(93, 184, 216, 34);
+        let answered = table.kernel_answer_said(
+            std::net::SocketAddrV4::new(resolver, 53),
+            LEASE,
+            40000,
+            &dns_pins::tests::dns_response("example.com", &[site]),
+            table.kernel_now(),
+        );
+        assert!(answered.taken.is_empty(), "no table takes the answer");
+        assert!(
+            !kernel_admits_at(&table, LEASE, site),
+            "the answer's address is not admitted"
+        );
+    }
+
+    /// The node's kernel tables' lock poisoned by a panic: the node's
+    /// question is recorded nowhere, and an answer to the question it asked
+    /// before is taken by no table and admits nothing, the calls made as
+    /// the relay makes them.
+    #[test]
+    fn the_nodes_poisoned_tables_record_no_question_and_take_no_answer() {
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register_node_namespace(7654);
+        let table = registry.table();
+        table.adopt_node_baseline(&NodePlaneBaseline::built_in(SUBNET));
+        let node = SUBNET.daemon_ip().octets();
+        let resolver = SUBNET.dns_server();
+        let cache = crate::net::baseline::DAEMON_CACHE_ENDPOINT;
+        let ask = |port: u16| {
+            table.kernel_question(
+                node,
+                table.asked_now(node),
+                false,
+                resolver.octets(),
+                cache,
+                0x522a,
+                port,
+                table.kernel_now(),
+            )
+        };
+        assert!(
+            matches!(ask(40000), Ok(Some(_))),
+            "the node asks its baseline's name"
+        );
+        poison_while(|| {
+            table.kernel_for_tests().with_tables_at(node, |_| {
+                panic!("a panic while the node's tables' lock is held");
+            })
+        });
+        assert!(
+            matches!(ask(40001), Err(crate::box_registry::NotRecorded::Poisoned)),
+            "the question is recorded nowhere"
+        );
+        let site = Ipv4Addr::new(203, 0, 113, 10);
+        let answered = table.kernel_answer_said(
+            std::net::SocketAddrV4::new(resolver, 53),
+            node,
+            40000,
+            &dns_pins::tests::dns_response(cache, &[site]),
+            table.kernel_now(),
+        );
+        assert!(answered.taken.is_empty(), "no table takes the answer");
+        assert!(
+            !node_admits(&table, site),
+            "the answer's address is not admitted"
+        );
+    }
+
+    /// The cohort's DNS table's lock poisoned by a panic: the cohort's
+    /// question is recorded nowhere, the call made as the relay makes it.
+    #[test]
+    fn the_cohorts_poisoned_dns_table_records_no_question() {
+        let (registry, _box_a, _policy) = two_members();
+        let table = registry.table();
+        table.adopt_node_baseline(&NodePlaneBaseline::built_in(SUBNET));
+        let node = SUBNET.daemon_ip().octets();
+        let ask = |port: u16| {
+            table.kernel_question(
+                node,
+                table.asked_now(node),
+                true,
+                SUBNET.dns_server().octets(),
+                "b.example.com",
+                0x522a,
+                port,
+                table.kernel_now(),
+            )
+        };
+        assert!(
+            matches!(ask(40000), Ok(Some(_))),
+            "the cohort asks its member's name"
+        );
+        poison_while(|| {
+            table.kernel_for_tests().with_cohort_pins(|_| {
+                panic!("a panic while the cohort's DNS table's lock is held");
+            })
+        });
+        assert!(
+            matches!(ask(40001), Err(crate::box_registry::NotRecorded::Poisoned)),
+            "the question is recorded nowhere"
+        );
+    }
+
+    /// A configuration whose lock was poisoned by a panic records no
+    /// question, and an answer to the question asked before is taken by no
+    /// table and admits nothing, the calls made as the relay makes them.
+    #[test]
+    fn a_poisoned_configuration_records_no_question_and_takes_no_answer() {
+        let registry = row_naming(&["example.com"]);
+        let table = registry.table();
+        let resolver = SUBNET.dns_server();
+        let ask = |port: u16| {
+            table.kernel_question(
+                LEASE,
+                table.asked_now(LEASE),
+                false,
+                resolver.octets(),
+                "example.com",
+                0x522a,
+                port,
+                table.kernel_now(),
+            )
+        };
+        assert!(matches!(ask(40000), Ok(Some(_))), "the box asks its name");
+        assert!(
+            table.kernel_asks_names(LEASE, false),
+            "its question meets a table that holds names"
+        );
+        registry.poison_kernel_for_tests();
+        assert!(
+            !table.kernel_asks_names(LEASE, false),
+            "under a poisoned lock no line is said of a question"
+        );
+        assert!(
+            matches!(ask(40001), Err(crate::box_registry::NotRecorded::Poisoned)),
+            "the question is recorded nowhere"
+        );
+        let site = Ipv4Addr::new(93, 184, 216, 34);
+        let answered = table.kernel_answer_said(
+            std::net::SocketAddrV4::new(resolver, 53),
+            LEASE,
+            40000,
+            &dns_pins::tests::dns_response("example.com", &[site]),
+            table.kernel_now(),
+        );
+        assert!(answered.taken.is_empty(), "no table takes the answer");
+        assert!(
+            !kernel_admits_at(&table, LEASE, site),
+            "the answer's address is not admitted"
+        );
+    }
+
+    /// Whether the kernel's DNS table for the box at `src` admits `addr`
+    /// now, read whatever the state of its lock.
+    fn kernel_admits_at(table: &BoxTable, src: [u8; 4], addr: Ipv4Addr) -> bool {
+        let now = table.kernel_now();
+        table
+            .kernel_for_tests()
+            .with_tables_at(src, |t| t.pins.admitted_live(u32::from(addr), now))
+            .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod mirror_tests {
+    use std::net::Ipv4Addr;
+    use std::time::Instant;
+
+    use super::forward_revoke::TcpSegment;
+    use super::{PublishedForwards, egress};
+
+    const NODE: Ipv4Addr = Ipv4Addr::new(192, 168, 127, 2);
+    const LISTENER: Ipv4Addr = Ipv4Addr::new(127, 0, 64, 40);
+
+    /// A segment the switch's stack sends toward the node at `port`.
+    fn toward_node(port: u16, peer_port: u16) -> TcpSegment {
+        TcpSegment {
+            dst_mac: [2, 0, 0, 0, 0, 2],
+            src_mac: [2, 0, 0, 0, 0, 1],
+            src: [192, 168, 127, 254],
+            dst: NODE.octets(),
+            src_port: peer_port,
+            dst_port: port,
+            seq: 1000,
+            ack: 2000,
+            flags: egress::TCP_ACK,
+            advance: 0,
+        }
+    }
+
+    // NET-138: a mirrored bind is noted in the gate's ledger at the node's
+    // switch address, so the gate tracks its connections. Its unbind takes
+    // and resets the connections at that port, and no other port's.
+    #[tokio::test]
+    async fn mirror_unbind_resets_tracked_flows() {
+        let forwards = std::sync::Arc::new(PublishedForwards::new());
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let ledger = super::MirrorLedger {
+            forwards: std::sync::Arc::downgrade(&forwards),
+            kernel: crate::box_registry::KernelPorts::unattached(),
+            switch_sock: dir.path().join("no-switch.sock"),
+            runtime: tokio::runtime::Handle::current(),
+        };
+        assert_eq!(ledger.note_bind(LISTENER, 8080, NODE), Ok(true));
+        assert_eq!(ledger.note_bind(LISTENER, 8080, NODE), Ok(false));
+        assert_eq!(ledger.note_bind(LISTENER, 9090, NODE), Ok(true));
+        assert!(
+            forwards.inside_published(NODE.octets(), 8080),
+            "the gate admits the node's replies on a mirrored port"
+        );
+        assert!(
+            ledger
+                .note_bind(LISTENER, 8080, Ipv4Addr::new(192, 168, 127, 9))
+                .is_err(),
+            "a listener noted for the node is not another address's"
+        );
+
+        let now = Instant::now();
+        forwards
+            .flows
+            .observe_toward_box(&toward_node(8080, 50_001), now);
+        forwards
+            .flows
+            .observe_toward_box(&toward_node(8080, 50_002), now);
+        forwards
+            .flows
+            .observe_toward_box(&toward_node(9090, 50_003), now);
+
+        ledger.forget_bind(LISTENER, 8080, NODE);
+        assert!(!forwards.inside_published(NODE.octets(), 8080));
+        assert_eq!(
+            ledger.reset_port(NODE, 8080),
+            2,
+            "the unbind resets both connections at its port"
+        );
+        assert_eq!(ledger.reset_port(NODE, 8080), 0, "none is left at the port");
+        assert!(forwards.inside_published(NODE.octets(), 9090));
+        assert_eq!(
+            forwards.flows.take_at(NODE.octets()).len(),
+            1,
+            "the other port's connection is left"
+        );
+    }
+>>>>>>> 0016c8f (fix(minvmd): drop an allow-list box's DNS query for an unmatched name host-side (#3931))
 }
