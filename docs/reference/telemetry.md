@@ -145,7 +145,9 @@ out when:
 
 At most 16 labels are added, and at most 1 KiB of them as written in a
 record. The first label past 1 KiB ends the set. When a label is left out,
-`minvmd` logs one line with the counts at start. The labels count toward
+`minvmd` logs one line with the counts when the first guest connects, which
+is when it reads the labels; until then there is no such line, and
+`host_attr_bytes` reads 0. The labels count toward
 the VM's limit below, so keep them few and short: `host_attr_bytes` in the
 `guest telemetry door counts` line is what they add to every record.
 
