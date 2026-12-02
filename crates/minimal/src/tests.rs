@@ -25670,6 +25670,40 @@ async fn directory_export_leaves_out_git_dirs() {
     );
 }
 
+// BOX-235: a folder export that fails part way through its copy still
+// names each `.git` entry it left out, since it wrote some of its tree.
+#[tokio::test]
+async fn partly_copied_directory_export_names_left_out_git_dirs() {
+    let project = tempfile::tempdir().expect("a temp project dir");
+    let root = project.path();
+
+    let mut source = ExportBox::default()
+        .dir("/workbench/site")
+        .dir("/workbench/site/.git")
+        .file("/workbench/site/.git/config", b"config")
+        .file("/workbench/site/a.txt", b"written")
+        .file("/workbench/site/b.txt", b"fails part way");
+    source.fails = Some("/workbench/site/b.txt".to_owned());
+    let mut err = Vec::new();
+    let outcomes =
+        cmd::copy_exports(&mut source, &["site".to_owned()], root, "web", &mut err).await;
+
+    assert_eq!(std::fs::read(root.join("site/a.txt")).unwrap(), b"written");
+    assert!(!root.join("site/.git").exists());
+    assert!(!outcomes[0].copied);
+    let err = String::from_utf8(err).unwrap();
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 2, "{err}");
+    assert_eq!(
+        lines[0],
+        "Export site left out site/.git: an export never writes into a .git folder."
+    );
+    assert!(
+        lines[1].starts_with("Export site was not copied: "),
+        "{err}"
+    );
+}
+
 // BOX-236: an export whose destination, or a destination inside a folder
 // export, leads through a link in the project into a `.git` folder there,
 // in any letter case, writes nothing at all. Its line names its path, and

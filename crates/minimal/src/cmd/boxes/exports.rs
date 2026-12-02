@@ -512,9 +512,7 @@ where
         };
         let mut left_out = Vec::new();
         let reason = copy_one(source, path, project_root, &mut outcome, &mut left_out).await;
-        // An export that was not copied left nothing out, so only a copied
-        // one names what it left out.
-        for entry in left_out.iter().filter(|_| reason.is_none()) {
+        for entry in &left_out {
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "a line that stderr cannot take has nowhere else to go, as for the other lines here"
@@ -722,7 +720,6 @@ async fn copy_one<S: ExportSource>(
                 }
                 Err(ExportReadError::Failed(reason)) => return Some(NotCopied::Failed(reason)),
             };
-            left_out.extend(tree.left_out.iter().map(|entry| format!("{rel}/{entry}")));
             // Every source and every destination is checked before the
             // first write, so a refused export writes nothing.
             let srcs: Vec<String> = std::iter::once(src.clone())
@@ -739,6 +736,10 @@ async fn copy_one<S: ExportSource>(
             if let Some(refused) = check_dests(project_root, &dests) {
                 return Some(refused);
             }
+            // The copy starts here. A refused export wrote nothing and names
+            // nothing it left out; one that fails part way names them, since
+            // it wrote some of its tree (BOX-235).
+            left_out.extend(tree.left_out.iter().map(|entry| format!("{rel}/{entry}")));
             let mut failed = None;
             if let Err(e) = std::fs::create_dir_all(&dest) {
                 return Some(NotCopied::Failed(format!(
