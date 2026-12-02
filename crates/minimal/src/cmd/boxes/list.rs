@@ -295,6 +295,17 @@ pub(crate) fn box_list_scope(dir: &camino::Utf8Path) -> Result<paths::HostAbsPat
     paths::HostAbsPath::try_new(root).context("Invalid project root")
 }
 
+/// [`box_list_scope`], for a command that names its box and reads the
+/// project here only to compare it with the box's (BOX-199). It prints
+/// nothing: the file here is not the box's file, so its hints are not for
+/// this command (#3939).
+pub(crate) fn box_list_scope_quiet(
+    dir: &camino::Utf8Path,
+) -> Result<paths::HostAbsPath, anyhow::Error> {
+    let root = crate::resolve_upload_root_quiet(dir)?;
+    paths::HostAbsPath::try_new(root).context("Invalid project root")
+}
+
 /// The `ListBoxes` request for a listing scoped to `project_root`, or for
 /// every box on the host when it is `None`.
 pub(crate) fn list_boxes_request(
@@ -997,6 +1008,13 @@ ID                                    NAME          ENTRY  TYPE     PARENT      
             Some(scope)
         );
         assert_eq!(list_boxes_request(None).project_root, None);
+
+        // #3939: a command that names its box reads the project here with
+        // the quiet form, which finds the same root.
+        assert_eq!(
+            box_list_scope_quiet(&sub).unwrap(),
+            box_list_scope(&sub).unwrap()
+        );
 
         // A read of the stopped session box.
         let shown = ShowBoxResponse {
