@@ -1,16 +1,16 @@
-//! \`min uninstall\`: remove minimal from this machine the way it was
+//! `min uninstall`: remove minimal from this machine the way it was
 //! installed (gominimal/inbox#1179).
 //!
-//! The macOS package (receipt \`dev.minimal.min\`) installs for every user of
+//! The macOS package (receipt `dev.minimal.min`) installs for every user of
 //! the Mac, and macOS has no uninstall for a flat package, so the package
-//! ships its own: \`uninstall.sh\` under \`/Library/Application Support\`,
+//! ships its own: `uninstall.sh` under `/Library/Application Support`,
 //! where only root writes. This command asks, then runs that script with
-//! sudo by its absolute path. Nothing from \`PATH\` or \`/usr/local\` runs as
-//! root: a user can put files on \`PATH\`, and the package's own payload
-//! under \`/usr/local\` is what the script removes.
+//! sudo by its absolute path. Nothing from `PATH` or `/usr/local` runs as
+//! root: a user can put files on `PATH`, and the package's own payload
+//! under `/usr/local` is what the script removes.
 //!
 //! An install the install script made (curl, and every Linux install) is
-//! that script's to remove: the command prints its \`--uninstall\` line and
+//! that script's to remove: the command prints its `--uninstall` line and
 //! removes nothing. It makes no network call and runs no piped script.
 
 use std::io::Write;
@@ -22,15 +22,15 @@ use crate::{GlobalArgs, UninstallArgs};
 
 use super::Handoff;
 
-/// The package's identifier, as \`pkgutil\` knows its receipt.
+/// The package's identifier, as `pkgutil` knows its receipt.
 pub(crate) const PACKAGE_ID: &str = "dev.minimal.min";
 
 /// The package's uninstaller, which its postinstall puts where only root
 /// writes.
 pub(crate) const PACKAGE_UNINSTALLER: &str = "/Library/Application Support/minimal/uninstall.sh";
 
-/// \`pkgutil\` and \`sudo\` by absolute path: the base system's, never one a
-/// user put first on \`PATH\`.
+/// `pkgutil` and `sudo` by absolute path: the base system's, never one a
+/// user put first on `PATH`.
 const PKGUTIL: &str = "/usr/sbin/pkgutil";
 const SUDO: &str = "/usr/bin/sudo";
 
@@ -39,14 +39,14 @@ const SUDO: &str = "/usr/bin/sudo";
 pub(crate) const CURL_UNINSTALL: &str =
     "curl --proto \"=https\" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --uninstall";
 
-/// The refusal of \`min uninstall\` with nothing to answer its question:
-/// off a terminal, or under \`--no-input\`, without \`--yes\`. It ends the
-/// command with exit 2, as a refused \`min box prune\` does.
+/// The refusal of `min uninstall` with nothing to answer its question:
+/// off a terminal, or under `--no-input`, without `--yes`. It ends the
+/// command with exit 2, as a refused `min box prune` does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UninstallNeedsYes;
 
 impl UninstallNeedsYes {
-    /// The exit code \`min uninstall\` ends with on this refusal.
+    /// The exit code `min uninstall` ends with on this refusal.
     pub const EXIT_CODE: u8 = 2;
 }
 
@@ -61,19 +61,19 @@ impl std::fmt::Display for UninstallNeedsYes {
 
 impl std::error::Error for UninstallNeedsYes {}
 
-/// What \`min uninstall\` reads from and does to this machine, so a test can
-/// stand in for \`pkgutil\`, the file system, the terminal and \`sudo\`.
+/// What `min uninstall` reads from and does to this machine, so a test can
+/// stand in for `pkgutil`, the file system, the terminal and `sudo`.
 pub(crate) trait UninstallHost {
-    /// Whether \`pkgutil --pkg-info dev.minimal.min\` succeeds.
+    /// Whether `pkgutil --pkg-info dev.minimal.min` succeeds.
     fn has_package_receipt(&self) -> bool;
-    /// Why [\`PACKAGE_UNINSTALLER\`] is not safe to run as root, or \`None\`
-    /// when it is root's alone (see [\`root_only_problem\`]).
+    /// Why [`PACKAGE_UNINSTALLER`] is not safe to run as root, or `None`
+    /// when it is root's alone (see [`root_only_problem`]).
     fn uninstaller_problem(&self) -> Option<String>;
     /// Whether a terminal can answer a question.
     fn can_prompt(&self) -> bool;
-    /// Ask \`question\` on the terminal, default no.
+    /// Ask `question` on the terminal, default no.
     fn confirm(&mut self, question: &str) -> anyhow::Result<bool>;
-    /// Run \`argv\` and wait for it: its exit code, or \`None\` when a signal
+    /// Run `argv` and wait for it: its exit code, or `None` when a signal
     /// ended it.
     fn run(&mut self, argv: &[&str]) -> anyhow::Result<Option<i32>>;
 }
@@ -90,8 +90,8 @@ min uninstall removes the minimal package (dev.minimal.min) for every user of th
 Each user's own state under their home (~/.local/state/minimal, ~/.cache/minimal) stays.
 ";
 
-/// What \`min uninstall\` prints where there is no package: the install
-/// script made this install, and its \`--uninstall\` removes it.
+/// What `min uninstall` prints where there is no package: the install
+/// script made this install, and its `--uninstall` removes it.
 pub(crate) fn curl_pointer() -> String {
     format!(
         "This install is not the macOS package (no {PACKAGE_ID} receipt), so min uninstall \
@@ -100,24 +100,32 @@ pub(crate) fn curl_pointer() -> String {
     )
 }
 
-/// What an exit 1 from the removal means. The script exits 1 when macOS
-/// kept the service account; \`sudo\` exits 1 when it ran nothing.
+/// What an exit 1 from the removal means. sudo has already granted root
+/// (`sudo -v`), so the 1 is the script's: macOS kept the service account.
 pub(crate) fn exit_one_note() -> String {
     format!(
-        "min uninstall: the removal exited 1. If the line above names the service account \
-         _minimal, everything else is gone and the account stays: macOS deletes an account \
-         only for a session with Full Disk Access. Run the command that line names from a \
-         Terminal that has it, or push {PACKAGE_UNINSTALLER} as a root script through your \
-         MDM agent, which has it. If sudo printed the error, nothing was removed.\n"
+        "min uninstall: the removal exited 1: everything else is gone, and the service \
+         account _minimal stays, because macOS deletes an account only for a session with \
+         Full Disk Access. Run the command the line above names from a Terminal that has it, \
+         or push {PACKAGE_UNINSTALLER} as a root script through your MDM agent, which has it.\n"
+    )
+}
+
+/// What a failed `sudo -v` means: sudo granted no root, so nothing ran.
+pub(crate) fn sudo_refused_note(code: i32) -> String {
+    format!(
+        "min uninstall: sudo did not grant root (exit {code}): a wrong password, an account \
+         that is not an administrator, or, with no terminal, a password sudo could not ask \
+         for. Nothing was removed.\n"
     )
 }
 
 /// The question asked on a terminal before the removal.
 pub(crate) const QUESTION: &str = "Remove minimal for every user of this Mac?";
 
-/// \`min uninstall [--yes] [--dry-run]\` over \`host\`: prints to \`out\` and
-/// \`err\`, and returns the exit status the command ends with.
-/// [\`UninstallNeedsYes\`] is the error when nothing can answer the question.
+/// `min uninstall [--yes] [--dry-run]` over `host`: prints to `out` and
+/// `err`, and returns the exit status the command ends with.
+/// [`UninstallNeedsYes`] is the error when nothing can answer the question.
 pub(crate) fn uninstall_on(
     host: &mut dyn UninstallHost,
     args: &UninstallArgs,
@@ -139,12 +147,16 @@ pub(crate) fn uninstall_on(
         return Ok(1);
     }
     let interactive = !no_input && host.can_prompt();
-    // Off a terminal, sudo must not ask either: \`-n\` fails rather than
-    // waits on a prompt nothing answers.
-    let argv: Vec<&str> = if interactive {
-        vec![SUDO, PACKAGE_UNINSTALLER]
+    // Off a terminal, sudo must not ask either: `-n` fails rather than
+    // waits on a prompt nothing answers. `sudo -v` comes first, so a
+    // password sudo refuses is told apart from the script's own exit 1.
+    let (validate, argv): (Vec<&str>, Vec<&str>) = if interactive {
+        (vec![SUDO, "-v"], vec![SUDO, PACKAGE_UNINSTALLER])
     } else {
-        vec![SUDO, "-n", PACKAGE_UNINSTALLER]
+        (
+            vec![SUDO, "-n", "-v"],
+            vec![SUDO, "-n", PACKAGE_UNINSTALLER],
+        )
     };
     if args.dry_run {
         let sudo = if interactive {
@@ -171,6 +183,13 @@ pub(crate) fn uninstall_on(
         }
     }
     out.flush()?;
+    let granted = host.run(&validate)?.unwrap_or(1);
+    if granted != 0 {
+        err.write_all(sudo_refused_note(granted).as_bytes())?;
+        return Ok(granted);
+    }
+    // A sudoers with `timestamp_timeout=0` asks once more here; the
+    // credential is otherwise cached from the -v above.
     let code = host.run(&argv)?.unwrap_or(1);
     if code == 1 {
         err.write_all(exit_one_note().as_bytes())?;
@@ -178,7 +197,7 @@ pub(crate) fn uninstall_on(
     Ok(code)
 }
 
-/// The facts about one path that [\`root_only_problem\`] reads.
+/// The facts about one path that [`root_only_problem`] reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NodeFacts {
     pub is_symlink: bool,
@@ -188,10 +207,10 @@ pub(crate) struct NodeFacts {
     pub mode: u32,
 }
 
-/// Why \`path\` is not root's alone, or \`None\` when it is: a regular file,
+/// Why `path` is not root's alone, or `None` when it is: a regular file,
 /// not a link, owned by root and writable by neither group nor other, in
 /// directories that are each the same. A directory another user can write
-/// would let them put another file in its place. \`stat\` reads a path
+/// would let them put another file in its place. `stat` reads a path
 /// without following a link.
 pub(crate) fn root_only_problem(
     path: &Path,
@@ -238,7 +257,7 @@ pub(crate) fn root_only_problem(
     None
 }
 
-/// [\`NodeFacts\`] for \`path\` on this machine, not following a link.
+/// [`NodeFacts`] for `path` on this machine, not following a link.
 fn stat_node(path: &Path) -> std::io::Result<NodeFacts> {
     use std::os::unix::fs::MetadataExt as _;
     let meta = std::fs::symlink_metadata(path)?;
@@ -252,7 +271,7 @@ fn stat_node(path: &Path) -> std::io::Result<NodeFacts> {
     })
 }
 
-/// [\`UninstallHost\`] on this machine.
+/// [`UninstallHost`] on this machine.
 struct ThisHost;
 
 impl UninstallHost for ThisHost {
@@ -289,7 +308,7 @@ impl UninstallHost for ThisHost {
     }
 }
 
-/// \`min uninstall\`: see the module docs.
+/// `min uninstall`: see the module docs.
 pub fn cmd_uninstall(global: &GlobalArgs, args: UninstallArgs) -> anyhow::Result<()> {
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
@@ -315,6 +334,8 @@ mod tests {
         terminal: bool,
         answer: bool,
         exit: Option<i32>,
+        /// What `sudo -v` exits with.
+        validate: Option<i32>,
         asked: Vec<String>,
         ran: Vec<Vec<String>>,
     }
@@ -336,6 +357,9 @@ mod tests {
         fn run(&mut self, argv: &[&str]) -> anyhow::Result<Option<i32>> {
             self.ran
                 .push(argv.iter().map(|a| (*a).to_owned()).collect());
+            if argv.last() == Some(&"-v") {
+                return Ok(self.validate);
+            }
             Ok(self.exit)
         }
     }
@@ -345,6 +369,7 @@ mod tests {
             receipt: true,
             terminal,
             exit: Some(0),
+            validate: Some(0),
             ..Fake::default()
         }
     }
@@ -353,7 +378,7 @@ mod tests {
         UninstallArgs { yes, dry_run }
     }
 
-    /// Runs the command over \`host\`: its exit status (or error) and what it
+    /// Runs the command over `host`: its exit status (or error) and what it
     /// printed on stdout and stderr.
     fn run(
         host: &mut Fake,
@@ -410,7 +435,10 @@ mod tests {
         assert_eq!(host.asked, vec![QUESTION.to_owned()]);
         assert_eq!(
             host.ran,
-            vec![vec![SUDO.to_owned(), PACKAGE_UNINSTALLER.to_owned()]]
+            vec![
+                vec![SUDO.to_owned(), "-v".to_owned()],
+                vec![SUDO.to_owned(), PACKAGE_UNINSTALLER.to_owned()]
+            ]
         );
         assert_eq!(err, "");
     }
@@ -422,7 +450,7 @@ mod tests {
             ..package(true)
         };
         run(&mut host, &args(false, false), false).0.unwrap();
-        for arg in &host.ran[0] {
+        for arg in host.ran.iter().flatten() {
             if !arg.starts_with('-') {
                 assert!(arg.starts_with('/'), "{arg} is not an absolute path");
                 assert!(!arg.starts_with("/usr/local"), "{arg} is under /usr/local");
@@ -463,11 +491,14 @@ mod tests {
         assert!(host.asked.is_empty());
         assert_eq!(
             host.ran,
-            vec![vec![
-                SUDO.to_owned(),
-                "-n".to_owned(),
-                PACKAGE_UNINSTALLER.to_owned()
-            ]]
+            vec![
+                vec![SUDO.to_owned(), "-n".to_owned(), "-v".to_owned()],
+                vec![
+                    SUDO.to_owned(),
+                    "-n".to_owned(),
+                    PACKAGE_UNINSTALLER.to_owned()
+                ]
+            ]
         );
     }
 
@@ -476,7 +507,27 @@ mod tests {
         let mut host = package(true);
         run(&mut host, &args(true, false), false).0.unwrap();
         assert!(host.asked.is_empty());
-        assert_eq!(host.ran.len(), 1);
+        assert_eq!(host.ran.len(), 2);
+    }
+
+    #[test]
+    fn a_password_sudo_refuses_runs_nothing_and_says_so() {
+        for (terminal, validate, want) in [(true, Some(1), 1), (false, Some(1), 1), (true, None, 1)]
+        {
+            let mut host = Fake {
+                validate,
+                answer: true,
+                ..package(terminal)
+            };
+            let (code, _, err) = run(&mut host, &args(!terminal, false), false);
+            assert_eq!(code.unwrap(), want);
+            // Only `sudo -v` ran; the uninstaller never did.
+            assert_eq!(host.ran.len(), 1, "{:?}", host.ran);
+            assert_eq!(host.ran[0].last().map(String::as_str), Some("-v"));
+            assert!(err.contains("sudo did not grant root"), "{err}");
+            assert!(err.contains("Nothing was removed"), "{err}");
+            assert!(!err.contains("Full Disk Access"), "{err}");
+        }
     }
 
     #[test]
@@ -542,8 +593,8 @@ mod tests {
         }
     }
 
-    /// A machine whose \`PACKAGE_UNINSTALLER\` and its directories are root's
-    /// alone, but for the one path \`bad\` with the facts \`facts\`.
+    /// A machine whose `PACKAGE_UNINSTALLER` and its directories are root's
+    /// alone, but for the one path `bad` with the facts `facts`.
     fn stat_with(
         bad: &'static str,
         facts: std::io::Result<NodeFacts>,
