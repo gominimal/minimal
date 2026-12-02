@@ -2465,6 +2465,9 @@ pub struct SecretRmArgs {
     /// The store that holds the secret (default: the host keychain)
     #[arg(long)]
     pub store: Option<String>,
+    /// Remove the secret's rule in your config.toml too, without asking
+    #[arg(long, short)]
+    pub yes: bool,
 }
 
 /// Arguments for the hidden `min complete-session-str`.

@@ -909,6 +909,30 @@ Setting secrets
 - **BEP-053** WHEN `min secret rm <id> [--store <s>]` completes THE SYSTEM SHALL have removed the item from that store.
   tier:     T0
   verify:   cargo nextest run -p minimal secret_rm_removes_item
+  <!-- gominimal/arch#209 (638b24f): a rule that outlived its item would hand its registration to the next `set` of that identifier, so the rule `set` wrote goes with the item -->
+  - WHERE the user-level client configuration holds the `[secret-store-rules]` rule for `<id>` in the host store, WHEN `min secret rm <id>` completes THE SYSTEM SHALL have removed that rule with the item, and SHALL keep every other rule.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_rm_removes_its_rule_with_the_item
+  - IF `min secret rm` finds a rule to remove, `--yes` is absent and the terminal gives no confirmation, THEN THE SYSTEM SHALL refuse the command and change neither the item nor the rule.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_rm_removes_its_rule_with_the_item
+    <!-- Owner ruling, Karl, 2026-12-01 (not an arch#209 ruling): arch#209 asks for confirmation only before `set` replaces a rule. Karl ruled that `rm` asks before it removes a rule too, or takes `--yes`, and refuses off a terminal without `--yes`. -->
+  - IF another program changes the rule for `<id>` in the user-level client configuration after the confirmation and before `min secret rm` removes it THEN THE SYSTEM SHALL refuse the command and change neither the item nor the rule.
+    tier:   T0
+    verify: cargo nextest run -p minimal remove_store_rule_keeps_a_rule_changed_after_confirmation
+  - IF `min secret rm` removed a rule, the store refuses to remove the item and no program changed the user-level client configuration after the removal THEN THE SYSTEM SHALL put the rule back as it was.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_rm_puts_the_rule_back_when_the_item_stays
+  - IF `min secret rm` removed a rule, the store refuses to remove the item and another program changed the user-level client configuration after the removal THEN THE SYSTEM SHALL keep that file as it is, and say that the rule was not put back and that the user can add its table again when the file lacks it.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_rm_keeps_a_later_edit_when_the_item_stays
+  - IF `min secret rm` removed a rule and the store holds no item for `<id>` THEN THE SYSTEM SHALL keep the rule removed and say that it removed the rule and that the store held no such item.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_rm_removes_an_orphaned_rule
+    <!-- Owner ruling, Karl, 2026-12-01 (not an arch#209 ruling): a rule whose item is already gone goes after the same confirmation. Putting it back would leave a rule that no command removes. -->
+  - IF `min secret rm` removed a rule and the store cannot tell whether it removed the item THEN THE SYSTEM SHALL keep the rule removed and say that the item's state is unknown.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_rm_unsettled_keeps_the_rule_removed
 
 - **BEP-091** WHERE the host is Linux THE SYSTEM SHALL keep each item of the host's native store in the user's Secret Service, under its identifier, for `min secret set`, `min secret list` and `min secret rm` and for the proxy's read of a store reference.
   tier:     T0
