@@ -347,7 +347,7 @@ file or directory. A read-only mapping never creates its source: the path must a
 missing read-only source is an error naming the task and the patch declaration.
 
 Mapped paths must be absolute or start with `~/`, in which case the tilde is expanded to the user's
-home directory.
+home directory. A task the daemon runs takes only `~/` paths (see below).
 
 `mip run <task>` checks each entry against the `[patches]` section of your
 [user policy](./user-policy.md) before it builds the sandbox, and so does a `min run <task>` from
@@ -356,14 +356,19 @@ with `policy denied`. An ignored entry is left out, with a warning. An entry tha
 refuses the run and prints the `[patches] allow` snippet that would approve it, since `mip` does not
 prompt.
 
-`min task run <task>` checks the entries against the same section. An entry that no rule allows
-gets a prompt on a terminal. Without a terminal, or with `--no-input`, the run stops and prints the
-rules to add.
+A task the daemon runs (`min task run <task>`, or `min task run` / `min run` inside a box) may
+patch in only paths under `~/`, which expands to the box's own home. The daemon reads the task from
+the box's copy of `minimal.toml`, which anything in the box can edit, and holds no copy of your
+policy, so it does not mount host paths for a task. A task that declares any other entry, such as an
+absolute path, is refused before anything is read or mounted, with exit 3 and a message naming the
+task and the entry. Put a path from your machine in a [loadout](./loadouts.md) instead, where your
+`[patches]` policy judges it. A task a task's sandbox runs in turn with the in-sandbox
+`min run <task>` helper may declare no patches at all on the daemon, since `~/` there is not the
+box's home.
 
-In a task the daemon runs in the session layout, `~/` expands to the session home. The daemon
-mounts a mapping inside that home or the project tree at the matching path under `/home` or
-`/workbench`. It mounts the mapping on top of the read-write session mounts, so a read-only mapping
-stays read-only. It mounts any other absolute path at that same path.
+The daemon mounts a `~/` mapping inside the box's home or the project tree at the matching path
+under `/home` or `/workbench`. It mounts the mapping on top of the read-write session mounts, so a
+read-only mapping stays read-only.
 
 ### `inherit_cwd` - Use parent working directory instead of repository root
 
