@@ -706,7 +706,7 @@ pub struct TypedBoxListArgs {
 pub enum BoxListOutputFormat {
     /// One JSON array of box objects
     Json,
-    /// The table, with the PARENT, PROVIDER and HOST columns too
+    /// The table, with the PARENT and PROVIDER columns too
     Wide,
 }
 

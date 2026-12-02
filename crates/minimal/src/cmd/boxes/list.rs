@@ -381,10 +381,10 @@ pub(crate) fn render_box_list(
 /// the wide view that `-o wide` asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BoxListView {
-    /// `ID TYPE NAME ENTRY STATE ADDRESS EGRESS PROJECT`.
+    /// `ID TYPE NAME ENTRY STATE HOST ADDRESS EGRESS PROJECT`.
     Default,
-    /// The default columns, with `PARENT`, `PROVIDER` and `HOST` before
-    /// `PROJECT`, which stays last.
+    /// The default columns, with `PARENT` and `PROVIDER` before `PROJECT`,
+    /// which stays last.
     Wide,
 }
 
@@ -403,7 +403,7 @@ pub(crate) fn home() -> Option<camino::Utf8PathBuf> {
     std::env::home_dir().and_then(|home| camino::Utf8PathBuf::from_path_buf(home).ok())
 }
 
-/// The cells of one row, in the order [`BoxListView::Wide`] prints them.
+/// The cells of one row, which [`RowCells::cells`] orders for a view.
 struct RowCells {
     id: String,
     box_type: String,
@@ -470,11 +470,12 @@ impl RowCells {
             &self.name,
             &self.entry,
             &self.state,
+            &self.host,
             &self.address,
             &self.egress,
         ];
         if view == BoxListView::Wide {
-            cells.extend([self.parent.as_str(), &self.provider, &self.host]);
+            cells.extend([self.parent.as_str(), &self.provider]);
         }
         cells.push(&self.project);
         cells
@@ -483,9 +484,11 @@ impl RowCells {
 
 /// The header of a table in `view`.
 fn box_list_header(view: BoxListView) -> Vec<&'static str> {
-    let mut header = vec!["ID", "TYPE", "NAME", "ENTRY", "STATE", "ADDRESS", "EGRESS"];
+    let mut header = vec![
+        "ID", "TYPE", "NAME", "ENTRY", "STATE", "HOST", "ADDRESS", "EGRESS",
+    ];
     if view == BoxListView::Wide {
-        header.extend(["PARENT", "PROVIDER", "HOST"]);
+        header.extend(["PARENT", "PROVIDER"]);
     }
     header.push("PROJECT");
     header
@@ -1058,12 +1061,12 @@ mod tests {
         render_box_list(&mut out, &rows, true, BoxListView::Wide, None).unwrap();
         let text = String::from_utf8(out).unwrap();
         let expected = "\
-ID                                    TYPE     NAME          ENTRY  STATE                   ADDRESS  EGRESS  PARENT                                PROVIDER  HOST    PROJECT
-0199e0a0-0000-7000-8000-000000000001  session  kept-session  -      stopped (signal 15)     -        -       -                                     local     local0  /home/dev/proj
-0199e0a0-0000-7000-8000-000000000002  task     -             -      exited (exit 0)         -        -       0199e0a0-0000-7000-8000-000000000001  local     local0  /home/dev/proj
-0199e0a0-0000-7000-8000-000000000003  task     big-build     -      exited (oom, exit 137)  -        -       -                                     local     local0  /home/dev/proj
-0199e0b0-0000-7000-8000-000000000004  task     left-task     -      stopped                 -        -       -                                     local     local0  /home/dev/proj
-0199e0c0-0000-7000-8000-000000000005  session  live          -      running                 -        -       -                                     local     local0  -
+ID                                    TYPE     NAME          ENTRY  STATE                   HOST    ADDRESS  EGRESS  PARENT                                PROVIDER  PROJECT
+0199e0a0-0000-7000-8000-000000000001  session  kept-session  -      stopped (signal 15)     local0  -        -       -                                     local     /home/dev/proj
+0199e0a0-0000-7000-8000-000000000002  task     -             -      exited (exit 0)         local0  -        -       0199e0a0-0000-7000-8000-000000000001  local     /home/dev/proj
+0199e0a0-0000-7000-8000-000000000003  task     big-build     -      exited (oom, exit 137)  local0  -        -       -                                     local     /home/dev/proj
+0199e0b0-0000-7000-8000-000000000004  task     left-task     -      stopped                 local0  -        -       -                                     local     /home/dev/proj
+0199e0c0-0000-7000-8000-000000000005  session  live          -      running                 local0  -        -       -                                     local     -
 ";
         assert_eq!(text, expected);
 
@@ -1386,21 +1389,21 @@ Live execs:
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "\
-ID                                    TYPE     NAME   ENTRY  STATE            ADDRESS  EGRESS  PROJECT
-0199e0a0-0000-7000-8000-000000000001  session  dev    -      running          -        -       /home/dev/proj
-0199e0a0-0000-7000-8000-000000000002  task     build  -      exited (exit 0)  -        -       /home/dev/proj
+ID                                    TYPE     NAME   ENTRY  STATE            HOST                 ADDRESS  EGRESS  PROJECT
+0199e0a0-0000-7000-8000-000000000001  session  dev    -      running          local-minvmd0        -        -       /home/dev/proj
+0199e0a0-0000-7000-8000-000000000002  task     build  -      exited (exit 0)  alpha.local-minvmd0  -        -       /home/dev/proj
 "
         );
-        // `-o wide` adds PARENT, PROVIDER and HOST before PROJECT, which
-        // stays last (gominimal/minimal#3937).
+        // `-o wide` adds PARENT and PROVIDER before PROJECT, which stays
+        // last (gominimal/minimal#3937).
         let mut out = Vec::new();
         render_box_list(&mut out, &listed, true, BoxListView::Wide, None).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "\
-ID                                    TYPE     NAME   ENTRY  STATE            ADDRESS  EGRESS  PARENT  PROVIDER      HOST                 PROJECT
-0199e0a0-0000-7000-8000-000000000001  session  dev    -      running          -        -       -       local-minvmd  local-minvmd0        /home/dev/proj
-0199e0a0-0000-7000-8000-000000000002  task     build  -      exited (exit 0)  -        -       -       local-minvmd  alpha.local-minvmd0  /home/dev/proj
+ID                                    TYPE     NAME   ENTRY  STATE            HOST                 ADDRESS  EGRESS  PARENT  PROVIDER      PROJECT
+0199e0a0-0000-7000-8000-000000000001  session  dev    -      running          local-minvmd0        -        -       -       local-minvmd  /home/dev/proj
+0199e0a0-0000-7000-8000-000000000002  task     build  -      exited (exit 0)  alpha.local-minvmd0  -        -       -       local-minvmd  /home/dev/proj
 "
         );
 
@@ -1556,10 +1559,10 @@ Host:         local-minvmd0
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "\
-ID                                    TYPE     NAME       ENTRY    STATE    ADDRESS  EGRESS  PROJECT
-0199e0a0-0000-7000-8000-000000000001  task     proj-lint  lint     running  -        -       proj (/home/dev/proj)
-0199e0a0-0000-7000-8000-000000000002  session  mine       default  running  -        -       web (/home/dev/proj)
-0199e0a0-0000-7000-8000-000000000003  session  old        -        stopped  -        -       /home/dev/proj
+ID                                    TYPE     NAME       ENTRY    STATE    HOST    ADDRESS  EGRESS  PROJECT
+0199e0a0-0000-7000-8000-000000000001  task     proj-lint  lint     running  local0  -        -       proj (/home/dev/proj)
+0199e0a0-0000-7000-8000-000000000002  session  mine       default  running  local0  -        -       web (/home/dev/proj)
+0199e0a0-0000-7000-8000-000000000003  session  old        -        stopped  local0  -        -       /home/dev/proj
 "
         );
 
