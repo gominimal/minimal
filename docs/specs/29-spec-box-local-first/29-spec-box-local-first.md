@@ -348,9 +348,10 @@ After this ships, a developer on a stock install with no identity plane runs ses
   - WHERE a record was made before it carried a project name, an entry name or a name origin THE SYSTEM SHALL return a missing project name or entry name as absent and a missing name origin as `written` (BOX-228), in the listing and in BOX-159's read alike.
     tier:   T0
     verify: cargo nextest run -p minimald legacy_record_lists_and_reads_missing_name_fields_as_absent
-  - WHEN the daemon starts and finds a record with no project root THE SYSTEM SHALL set its project root to the project path the record carries and its project name to the name a create derives from that root when the request carries no project name, set a missing entry name to `default` for a session and, for a task, to the one task the project's `minimal.toml` declares whose name gives the record's `task-<task>-<hex>` name, write the record, and leave absent each field it cannot fill.
+  - WHEN the daemon starts and finds a record with no project root THE SYSTEM SHALL set its project root to the project path the record carries and its project name to the name a create derives from that root when the request carries no project name, set a missing entry name to `default` for a session and, for a task, to the one task the project's `minimal.toml` declares whose name gives the record's `task-<task>-<hex>` name, give a record with a name of that form the Box Type `task`, write the record, and leave absent each field it cannot fill.
     tier:   T0
     verify: cargo nextest run -p minimald upgrade_completes_record_of_box_from_0_7
+    <!-- A record this completes is one Minimal 0.7 made. It has no stored spec, so its Box Type alone would decide whether it has a terminal (BCLI-068, BOX-030). 0.7 kept a task box only as a box to attach to, so every such box keeps its terminal whatever its type. -->
   - WHERE a listing is scoped to a project THE SYSTEM SHALL return only the records whose project root, as BOX-001 records it, is that project's.
     tier:   T0
     verify: cargo nextest run -p minimald list_scoped_to_project_reads_project_root

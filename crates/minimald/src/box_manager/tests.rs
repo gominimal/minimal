@@ -9253,16 +9253,23 @@ async fn upgrade_completes_record_of_box_from_0_7() {
 
     let mngr = manager_over(state.path(), cache.path()).await;
     let project_name = boxes::box_name::project_name_of_dir(root.as_str());
-    for (id, entry) in [
-        (session, Some("default")),
-        (task, Some("check_all")),
-        (unmatched, None),
+    for (id, entry, box_type) in [
+        (session, Some("default"), boxes::SESSION_BOX_TYPE),
+        (task, Some("check_all"), boxes::TASK_BOX_TYPE),
+        (unmatched, None, boxes::TASK_BOX_TYPE),
     ] {
         let record = stored_record(&mngr, id).await;
         assert_eq!(record.project_root.as_ref(), Some(&root), "{record:?}");
         assert_eq!(record.project_name.as_deref(), Some(project_name.as_str()));
         assert_eq!(record.entry.as_deref(), entry, "{record:?}");
         assert!(record.created_before_0_8, "{record:?}");
+        // A 0.7 task box is typed `task`, and every 0.7 box keeps the
+        // terminal 0.7 gave it: it has no stored spec to say otherwise.
+        assert_eq!(record.box_type.as_deref(), Some(box_type), "{record:?}");
+        assert!(
+            crate::box_manager::record_has_pty(&record, None),
+            "{record:?}"
+        );
         assert_eq!(record.name_origin, boxes::NameOrigin::Written);
         let shown = mngr.show_box(id).await.unwrap().expect("retained");
         assert_eq!(shown.record.project_root.as_ref(), Some(&root));
