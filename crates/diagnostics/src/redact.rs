@@ -825,7 +825,7 @@ fn scrub_header(header: &str) -> Option<String> {
 /// length it had.
 fn original_len(text: &str) -> usize {
     const OPEN: &str = "<redacted:len=";
-    let mut len = 0;
+    let mut len: usize = 0;
     let mut rest = text;
     while let Some(at) = rest.find(OPEN) {
         len = len.saturating_add(at);
@@ -2805,8 +2805,10 @@ mod tests {
         assert_eq!(original_len(&near), usize::MAX);
         assert_eq!(original_len(&full), usize::MAX);
         for element in [near.as_str(), full.as_str()] {
-            let once = mask_argv(&["tool", element]);
-            let twice = mask_argv(&["tool", once[1].as_ref()]);
+            let first = ["tool", element];
+            let once = mask_argv(&first);
+            let again = ["tool", once[1].as_ref()];
+            let twice = mask_argv(&again);
             assert_eq!(once[1], twice[1], "{element}");
         }
     }
