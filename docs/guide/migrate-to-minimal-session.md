@@ -70,9 +70,20 @@ Release 0.8 moves three spellings that a 0.7 `minimal.toml` uses:
 - `[params]` becomes `[args]`.
 
 Release 0.8 still reads each older spelling, and prints a hint that names the
-change each time it reads one. Release 0.9.0 and later refuse each one with
-exit code 3. [Legacy tables](../reference/minimal-dot-toml.md#legacy) in the
-reference lists them.
+change each time it reads one. Release 0.9.0 and later refuse each one: `min`
+exits with code 3, and `mip` exits with code 1.
+[Legacy tables](../reference/minimal-dot-toml.md#legacy) in the reference
+lists them.
+
+`min add` writes `[session]` in this release, so a file can have both
+`[session]` and `[defaults.session]`. TOML refuses a file that declares a table
+twice, so do not rename `[session]` in that file. Move each of its keys into
+`[defaults.session]` instead:
+
+- For a list that both tables set, such as `packages`, keep the items of
+  `[session]` first, then the items of `[defaults.session]`, each item once.
+- For any other key that both tables set, keep the value in
+  `[defaults.session]`.
 
 A 0.7 file:
 
