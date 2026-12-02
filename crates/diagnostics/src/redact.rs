@@ -1763,9 +1763,9 @@ mod tests {
     /// A key after a multi-byte space is read from the next character: the
     /// scrub returns and masks the value. Every Unicode whitespace character
     /// is tried before a key and before a header name, together with
-    /// multi-byte text around it, each input with the output it must give.
-    /// Two more inputs put the space inside a quoted value and after a flag
-    /// with no `=`: for those the test says only what it checks.
+    /// multi-byte text around it, and between a sensitive flag and its
+    /// value, each input with the output it must give. One more input puts
+    /// the space inside a quoted value: for it the test says what it checks.
     #[test]
     fn scrub_reads_a_key_after_a_multi_byte_space() {
         assert_eq!(
@@ -1797,6 +1797,12 @@ mod tests {
                     format!("ü{space}{space}secret=x"),
                     format!("ü{space}{space}secret=<redacted:len=1>"),
                 ),
+                // A sensitive flag, the space and its value as the next
+                // word: the scrub splits words at any whitespace.
+                (
+                    format!("--token{space}x"),
+                    format!("--token{space}<redacted:len=1>"),
+                ),
             ] {
                 let once = scrub_secrets(&input);
                 assert_eq!(once, masked, "{input:?}");
@@ -1811,11 +1817,6 @@ mod tests {
                 "{quoted:?} gave {once:?}"
             );
             assert_eq!(scrub_secrets(&once), once, "{quoted:?}");
-            // A flag, the space and a word, with no `=`: checked only for a
-            // scrub that returns and that a second scrub does not change.
-            let flag = format!("--token{space}x");
-            let once = scrub_secrets(&flag);
-            assert_eq!(scrub_secrets(&once), once, "{flag:?}");
         }
     }
 
