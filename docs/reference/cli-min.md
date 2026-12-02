@@ -176,7 +176,7 @@ flags, except `--type`. The noun sets the type. `--all` lists the session
 boxes of every project. `--parent <BOX>` lists only the session boxes that
 are child boxes of that box. `-o json`, or
 `--output json`, writes the boxes as one JSON array, and `-o wide` adds the
-`PARENT` and `PROVIDER` columns. It does not take `--raw` or `--json`. Use `min ls`
+`PARENT`, `PROVIDER` and `HOST` columns. It does not take `--raw` or `--json`. Use `min ls`
 for those.
 
 ### `dash`
@@ -533,14 +533,13 @@ match both.
 | `NAME` | The box's name |
 | `ENTRY` | The entry of `minimal.toml` the box came from |
 | `STATE` | The box's state, and how a stopped or exited box ended |
-| `HOST` | The host the box runs on |
 | `ADDRESS` | The host loopback address where the box's ports answer |
 | `EGRESS` | What the box can reach, in the words `min box show <BOX> --network` uses |
 | `PROJECT` | The project's name and its root folder, such as `webapp (~/src/webapp)` |
 
 With `-o wide`, the table also shows `PARENT`, the box that created this one,
-and `PROVIDER`, the provider of its host. These columns come before `PROJECT`,
-which is always last. A value the box does not have shows `-`.
+and `PROVIDER` and `HOST`, where the box runs. These columns come before
+`PROJECT`, which is always last. A value the box does not have shows `-`.
 
 | Flag | Short | Description |
 |------|-------|-------------|
@@ -548,7 +547,7 @@ which is always last. A value the box does not have shows `-`.
 | `--type <TYPE>` | | List only the boxes of this type, such as `session` or `task` |
 | `--parent <BOX>` | | List only the child boxes of this box. Give the box's id, a prefix of the id or the name |
 | `--output json` | `-o` | Write the boxes as one JSON array, one object for each box, and nothing else. Each object carries `loopback_address`, `egress_posture` and `host_ip_enforcement`, or `null` where the host reports none |
-| `--output wide` | `-o` | Add the `PARENT` and `PROVIDER` columns |
+| `--output wide` | `-o` | Add the `PARENT`, `PROVIDER` and `HOST` columns |
 
 ### `box attach`
 
