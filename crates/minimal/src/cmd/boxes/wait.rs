@@ -568,7 +568,7 @@ pub async fn cmd_box_wait(global: &GlobalArgs, args: BoxWaitArgs) -> Result<(), 
             // The command's own project root, found from its folder as a
             // create finds it (BOX-199). With none, nothing is copied.
             let here = crate::attach::cwd_host_path(global)
-                .and_then(|cwd| box_list_scope(cwd.as_ref()))
+                .and_then(|cwd| box_list_scope_quiet(cwd.as_ref()))
                 .inspect_err(|e| tracing::info!("box wait: no project root here: {e:#}"))
                 .ok();
             let target = [args.target.clone()];

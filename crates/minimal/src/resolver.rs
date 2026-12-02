@@ -4119,9 +4119,11 @@ const MACOS_UNDO_WHAT: &str = "Remove what `min finalize-install` installed on t
 /// process on the host, not only the caller's VM, so the note covers one
 /// left behind too. Echoed inside single quotes, so it holds none.
 #[cfg(any(test, target_os = "macos"))]
-const MACOS_UNDO_VM_RUNNING_NOTE: &str = "note: the loopback IPs boxes use stay on lo0 while a \
-     VM is running; stop every VM (run min host stop <host> for each host that min host \
-     list shows as running, and end any minvmd process still running), then run min finalize-install --undo again";
+const MACOS_UNDO_VM_RUNNING_NOTE: &str = "note: a VM is running, so the loopback IPs boxes use \
+     stay on lo0. The other items come off without stopping a VM, and min finalize-install can \
+     install them again with the IPs in place. To remove the IPs as well, stop every VM (run min \
+     host stop <host> for each host that min host list shows as running, and end any minvmd \
+     process still running), then run min finalize-install --undo again";
 
 /// The lead-in sentence of the removal script on Linux.
 #[cfg(any(test, not(target_os = "macos")))]
@@ -7593,6 +7595,21 @@ exit 0
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stderr}\n{script}");
         assert!(stderr.contains(MACOS_UNDO_VM_RUNNING_NOTE), "{stderr}");
+        // #3939: the note asks for the VMs to stop only to take the IPs
+        // off, and says the other items need no VM stopped.
+        let note = MACOS_UNDO_VM_RUNNING_NOTE;
+        assert!(
+            note.starts_with(
+                "note: a VM is running, so the loopback IPs boxes use stay on lo0. The other \
+                 items come off without stopping a VM"
+            ),
+            "{note}"
+        );
+        let stop = note.find("stop every VM").expect("the note names the stop");
+        assert!(
+            note[..stop].ends_with("To remove the IPs as well, "),
+            "the stop is only for removing the IPs: {note}"
+        );
         assert!(
             !calls.exists(),
             "no alias comes off lo0 while a VM runs: {}",

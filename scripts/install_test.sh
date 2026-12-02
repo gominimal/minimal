@@ -1065,7 +1065,7 @@ EOF
     want_err "darwin: the remedy keeps the lo0 aliases while a VM is running" \
         grep -q "^ifconfig " "$remedy_calls"
     case "$_vm_err" in
-        *"the loopback IPs boxes use stay on lo0 while a VM is running"*) _vm_said=1 ;;
+        *"a VM is running, so the loopback IPs boxes use stay on lo0"*) _vm_said=1 ;;
         *) _vm_said=0 ;;
     esac
     check 1 "$_vm_said" "darwin: the remedy says the aliases stay while a VM is running"
