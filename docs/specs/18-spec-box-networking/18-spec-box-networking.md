@@ -1676,8 +1676,10 @@ NET-003 holds. https://github.com/gominimal/minimal/issues/3595 tracks that.
   not match, outside the box zone, beyond the resolver Minimal owns for the
   box, for every query that reaches that resolver.
   enforced by: the refusal at the resolver Minimal owns for the box. On a
-  VM-backed host the in-VM gate makes it, until minvmd's host-side DNS gate
-  can refuse a query itself. That residual and the native host-address box's
+  VM-backed host the in-VM gate makes it. For an own-address box that is
+  deny-all or declares `egress.allow_dns_hosts`, minvmd's host-side DNS gate
+  also drops such a query outside the VM. The queries of a host-address box
+  pass no host-side gate. That residual and the native host-address box's
   bypass are the two limits stated in the design reasoning.
   covered by: NET-141
 - **Invariant:** THE SYSTEM SHALL publish a dynamically requested port only
