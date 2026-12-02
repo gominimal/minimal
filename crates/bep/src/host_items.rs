@@ -45,7 +45,9 @@ static CLIENT_CONFIG: OnceLock<PathBuf> = OnceLock::new();
 /// runs, with the file that `--config-dir` resolves to. Later calls change
 /// nothing.
 pub fn set_client_config(path: PathBuf) {
-    let _ = CLIENT_CONFIG.set(path);
+    if CLIENT_CONFIG.set(path).is_err() {
+        tracing::debug!("the client configuration was named before, and stays");
+    }
 }
 
 fn client_config() -> Option<PathBuf> {

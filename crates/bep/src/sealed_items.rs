@@ -266,7 +266,7 @@ impl<T: TpmSeal> HostKeys<T> {
         static WARNED: std::sync::Once = std::sync::Once::new();
         let path = self.key_file();
         let bytes = Zeroizing::new(read_private(&path)?.ok_or_else(|| gone(&path))?);
-        let key: [u8; KEY_LEN] = bytes.as_slice().try_into().map_err(|_| {
+        let key: [u8; KEY_LEN] = bytes.as_slice().try_into().ok().ok_or_else(|| {
             Cause::Sealed(format!(
                 "{} is not a key of Minimal's sealed store",
                 path.display()
@@ -344,8 +344,9 @@ impl<T: TpmSeal> KeySource for HostKeys<T> {
             }
         };
         let file_chosen = sealed.is_none() && self.file_chosen()?;
-        let backend =
-            decide(None, sealed.is_some(), file_chosen).map_err(|_| self.refuse_new(&absent))?;
+        let Ok(backend) = decide(None, sealed.is_some(), file_chosen) else {
+            return Err(self.refuse_new(&absent));
+        };
         make_dir(&self.dir)?;
         let (path, bytes) = match (backend, &sealed) {
             (Backend::Tpm, Some(blob)) => (self.tpm_file(), blob.as_slice()),
@@ -482,7 +483,10 @@ impl<K: KeySource> SealedItems<K> {
             let Some(bytes) = read_private(&path)? else {
                 continue;
             };
-            let item: ItemFile = serde_json::from_slice(&bytes).map_err(|_| damaged(&path))?;
+            let item: ItemFile = serde_json::from_slice(&bytes).map_err(|err| {
+                tracing::debug!(file = %path.display(), error = %err, "a file of the sealed store is not an item");
+                damaged(&path)
+            })?;
             let named = path.file_name().and_then(|name| name.to_str());
             if item.version != 1 || named != Some(item_name(&item.attributes).as_str()) {
                 return Err(damaged(&path));
@@ -498,9 +502,13 @@ impl<K: KeySource> SealedItems<K> {
         let decode = |text: &str| {
             base64::engine::general_purpose::STANDARD
                 .decode(text)
-                .map_err(|_| damaged(path))
+                .ok()
+                .ok_or_else(|| damaged(path))
         };
-        let nonce: [u8; 12] = decode(&item.nonce)?.try_into().map_err(|_| damaged(path))?;
+        let nonce: [u8; 12] = decode(&item.nonce)?
+            .try_into()
+            .ok()
+            .ok_or_else(|| damaged(path))?;
         let sealed = decode(&item.sealed)?;
         cipher(key)
             .decrypt(
@@ -511,7 +519,8 @@ impl<K: KeySource> SealedItems<K> {
                 },
             )
             .map(Zeroizing::new)
-            .map_err(|_| {
+            .ok()
+            .ok_or_else(|| {
                 Cause::Sealed(format!(
                     "{} does not open under the key of Minimal's sealed store: the file was changed, or it was sealed under another key",
                     path.display()
@@ -553,7 +562,8 @@ impl<K: KeySource> Items for SealedItems<K> {
                     aad: &associated(label, &held),
                 },
             )
-            .map_err(|_| Cause::Sealed("the secret was not sealed".into()))?;
+            .ok()
+            .ok_or_else(|| Cause::Sealed("the secret was not sealed".into()))?;
         let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
         let path = self.dir.join(item_name(&held));
         let item = ItemFile {
@@ -711,6 +721,15 @@ fn read_private(path: &Path) -> Result<Option<Vec<u8>>, Cause> {
 /// A number that no other temporary file of this process carries.
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
+/// Removes a temporary file that a write leaves. A file that stays is as
+/// private as the file it was for, and no read uses it, so a failure is
+/// for the log alone.
+fn discard(tmp: &Path) {
+    if let Err(err) = fs::remove_file(tmp) {
+        tracing::debug!(file = %tmp.display(), error = %err, "a temporary file of the sealed store stays");
+    }
+}
+
 /// Writes `bytes` to a new file beside `path` that only its user can read.
 fn write_temporary(path: &Path, bytes: &[u8]) -> Result<PathBuf, Cause> {
     let mut name = path.as_os_str().to_owned();
@@ -732,7 +751,7 @@ fn write_temporary(path: &Path, bytes: &[u8]) -> Result<PathBuf, Cause> {
     match written {
         Ok(()) => Ok(tmp),
         Err(err) => {
-            let _ = fs::remove_file(&tmp);
+            discard(&tmp);
             Err(io_cause("write", path, &err))
         }
     }
@@ -743,7 +762,7 @@ fn write_temporary(path: &Path, bytes: &[u8]) -> Result<PathBuf, Cause> {
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), Cause> {
     let tmp = write_temporary(path, bytes)?;
     fs::rename(&tmp, path).map_err(|err| {
-        let _ = fs::remove_file(&tmp);
+        discard(&tmp);
         io_cause("write", path, &err)
     })
 }
@@ -754,7 +773,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<bool, Cause> {
     let tmp = write_temporary(path, bytes)?;
     // A hard link fails when the name is taken, where a rename replaces.
     let linked = fs::hard_link(&tmp, path);
-    let _ = fs::remove_file(&tmp);
+    discard(&tmp);
     match linked {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
@@ -795,19 +814,27 @@ pub(crate) mod testing {
 
     impl KeySource for MemoryKeys {
         fn held(&self) -> Result<Option<Backend>, Cause> {
-            Ok(self.key.lock().unwrap().map(|_| Backend::Tpm))
+            Ok(self
+                .key
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .map(|_| Backend::Tpm))
         }
 
         fn open(&self) -> Result<Option<(Key, Backend)>, Cause> {
             Ok(self
                 .key
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .map(|key| (Zeroizing::new(key), Backend::Tpm)))
         }
 
         fn open_or_create(&self) -> Result<(Key, Backend), Cause> {
-            let key = *self.key.lock().unwrap().get_or_insert([7u8; KEY_LEN]);
+            let key = *self
+                .key
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get_or_insert([7u8; KEY_LEN]);
             Ok((Zeroizing::new(key), Backend::Tpm))
         }
     }
@@ -852,7 +879,8 @@ pub(crate) mod testing {
             bytes
                 .try_into()
                 .map(Zeroizing::new)
-                .map_err(|_| TpmFailure::Failed("the blob is not a sealed key".into()))
+                .ok()
+                .ok_or_else(|| TpmFailure::Failed("the blob is not a sealed key".into()))
         }
     }
 }

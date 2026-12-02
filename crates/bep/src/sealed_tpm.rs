@@ -23,6 +23,10 @@
 use crate::sealed_items::{KEY_LEN, Key, TpmFailure, TpmSeal};
 
 /// The TPM device that a host's store uses.
+#[cfg_attr(
+    not(any(feature = "tpm-seal", test)),
+    expect(dead_code, reason = "only a build with `tpm-seal` asks the device")
+)]
 const DEVICE: &str = "/dev/tpmrm0";
 
 /// The TPM of this host.
@@ -47,7 +51,10 @@ impl HostTpm {
 
     /// Why this process has no TPM device to use, or `None` when it opens
     /// the device. A TCTI that is not the device is not checked here.
-    #[cfg_attr(not(feature = "tpm-seal"), allow(dead_code))]
+    #[cfg_attr(
+        not(feature = "tpm-seal"),
+        expect(dead_code, reason = "only a build with `tpm-seal` asks the device")
+    )]
     fn absent(&self) -> Option<TpmFailure> {
         if self.tcti != crate::tpm::DEVICE_TCTI {
             return None;
@@ -64,7 +71,10 @@ impl HostTpm {
 }
 
 /// The failure for a TPM device that did not open.
-#[cfg_attr(not(feature = "tpm-seal"), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "tpm-seal", test)),
+    expect(dead_code, reason = "only a build with `tpm-seal` asks the device")
+)]
 fn device_failure(err: &std::io::Error) -> TpmFailure {
     match err.kind() {
         std::io::ErrorKind::NotFound => {
