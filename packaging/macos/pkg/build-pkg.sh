@@ -32,7 +32,9 @@
 # services of an earlier install, postinstall does what `min finalize-install`
 # does for a user, with nobody logged in, and the box-name service under the
 # role account `_minimal`; uninstall.sh undoes all of it and removes the
-# receipt. The postinstall installs uninstall.sh, and the list of the
+# receipt. uninstall-postinstall is the one script of the uninstaller
+# package, minimal-uninstall-<version>.pkg, written beside the installer:
+# no payload, it runs uninstall.sh from the package itself. The postinstall installs uninstall.sh, and the list of the
 # payload's files, under /Library/Application Support/minimal. What the
 # postinstall requires of the service program's signature is written into
 # it here, when the package is built.
@@ -368,6 +370,31 @@ xattr -rc "$root" 2>/dev/null || true
 # uninstaller removes when a failed first install left no receipt.
 (cd "$root" && find . -mindepth 1 | sed 's|^\./||' | LC_ALL=C sort) >"$scripts/payload-files"
 
+# seal DISTRIBUTION OUT: the product archive OUT from DISTRIBUTION and the
+# components in $work, signed when --sign was given, then notarized,
+# stapled and assessed when --notarize was. The installer and the
+# uninstaller package go through the same steps.
+seal() {
+    if [ -n "$SIGN" ]; then
+        echo "==> productbuild $(basename "$2"), signed by $SIGN"
+        productbuild --quiet --distribution "$1" --package-path "$work" --timestamp --sign "$SIGN" "$2"
+        echo "==> pkgutil --check-signature"
+        pkgutil --check-signature "$2" || die "the signed package $(basename "$2") does not check out"
+    else
+        echo "==> productbuild $(basename "$2"), unsigned"
+        productbuild --quiet --distribution "$1" --package-path "$work" "$2"
+    fi
+    if [ -n "$NOTARIZE" ]; then
+        echo "==> notarytool submit $(basename "$2") (profile $NOTARIZE), waiting for Apple"
+        xcrun notarytool submit "$2" "${NOTARY_ARGS[@]}" --wait \
+            || die "notarization of $(basename "$2") did not succeed; xcrun notarytool log <id> ${NOTARY_ARGS[*]} says why"
+        echo "==> stapler staple"
+        xcrun stapler staple "$2" || die "stapling $(basename "$2") failed"
+        echo "==> spctl --assess --type install"
+        spctl --assess --type install -vv "$2" || die "Gatekeeper does not accept the notarized $(basename "$2")"
+    fi
+}
+
 # --- 4. The package ---------------------------------------------------------
 mkdir -p "$OUT"
 component="$work/minimal-component.pkg"
@@ -423,25 +450,39 @@ sed -i '' \
     <domains enable_localSystem=\"true\"/>\\
     <volume-check><allowed-os-versions><os-version min=\"$MIN_OS\"/></allowed-os-versions></volume-check>|" \
     "$distribution"
-if [ -n "$SIGN" ]; then
-    echo "==> productbuild, signed by $SIGN"
-    productbuild --quiet --distribution "$distribution" --package-path "$work" --timestamp --sign "$SIGN" "$pkg"
-    echo "==> pkgutil --check-signature"
-    pkgutil --check-signature "$pkg" || die "the signed package does not check out"
-else
-    echo "==> productbuild, unsigned"
-    productbuild --quiet --distribution "$distribution" --package-path "$work" "$pkg"
-fi
-if [ -n "$NOTARIZE" ]; then
-    echo "==> notarytool submit (profile $NOTARIZE), waiting for Apple"
-    xcrun notarytool submit "$pkg" "${NOTARY_ARGS[@]}" --wait \
-        || die "notarization did not succeed; xcrun notarytool log <id> ${NOTARY_ARGS[*]} says why"
-    echo "==> stapler staple"
-    xcrun stapler staple "$pkg" || die "stapling failed"
-    echo "==> spctl --assess --type install"
-    spctl --assess --type install -vv "$pkg" || die "Gatekeeper does not accept the notarized package"
-fi
+seal "$distribution" "$pkg"
 du -h "$pkg"
+
+# --- 4b. The uninstaller package ---------------------------------------------
+# macOS has no command that removes a package, and an MDM that can push a
+# package cannot always push a script. So removal ships as a package too:
+# no payload, one postinstall that runs this build's uninstall.sh from the
+# package itself (the installed copy may be gone) with this build's file
+# list beside it. Named and signed by the same rules as the installer.
+un_pkg="$OUT/minimal-uninstall-${pkg#"$OUT/minimal-"}"
+un_scripts="$work/uninstall-scripts"
+mkdir -p "$un_scripts"
+install -m 0755 "$SCRIPTS_SRC/uninstall-postinstall" "$un_scripts/postinstall"
+install -m 0755 "$SCRIPTS_SRC/uninstall.sh" "$un_scripts/uninstall.sh"
+install -m 0644 "$scripts/payload-files" "$un_scripts/payload-files"
+xattr -rc "$un_scripts" 2>/dev/null || true
+echo "==> pkgbuild $ID.uninstall $version (no payload)"
+pkgbuild --quiet --nopayload --identifier "$ID.uninstall" --version "$version" \
+    --scripts "$un_scripts" "$work/minimal-uninstall-component.pkg" 2> >(grep -v '^write: Permission denied$' >&2)
+un_distribution="$work/Distribution-uninstall"
+productbuild --quiet --synthesize --package "$work/minimal-uninstall-component.pkg" "$un_distribution"
+grep -q 'hostArchitectures="x86_64,arm64"' "$un_distribution" \
+    || die "the uninstaller's synthesized Distribution has no hostArchitectures to narrow (productbuild changed?)"
+# The local system only, as the installer; no minimum macOS: a Mac that
+# has the install can always be rid of it.
+sed -i '' \
+    -e 's/hostArchitectures="x86_64,arm64"/hostArchitectures="arm64" rootVolumeOnly="true"/' \
+    -e "s|<installer-gui-script minSpecVersion=\"1\">|&\\
+    <title>Remove Minimal</title>\\
+    <domains enable_localSystem=\"true\"/>|" \
+    "$un_distribution"
+seal "$un_distribution" "$un_pkg"
+du -h "$un_pkg"
 # --- 5. The disk image, for a download page ---------------------------------
 # One volume, one package at its top: nothing else for a person to
 # double-click. Read-only and compressed (UDZO), checksummed on attach.
@@ -479,3 +520,4 @@ echo "receipt $ID $version, release $VERSION, bundle $bundle_signing$( [ "$test_
 echo "install: sudo installer -pkg $pkg -target /"
 [ -z "$dmg" ] || echo "download page: $dmg (open it, double-click $(basename "$pkg"))"
 echo 'remove:  sudo "/Library/Application Support/minimal/uninstall.sh"'
+echo "         or, pushed by an MDM: sudo installer -pkg $un_pkg -target /"

@@ -84,6 +84,18 @@ What an MDM administrator should know:
   can delete the role account. It also forgets the receipt. With no Full
   Disk Access it removes everything but the account and exits 1; an MDM
   reports that as a failed policy, so push it through the agent.
+- **Removal as a package.** `build-pkg.sh` writes
+  `minimal-uninstall-<version>.pkg` beside the installer, for an MDM that
+  pushes packages and not scripts. It has no payload, and its one script
+  runs the same `uninstall.sh` from the package itself, so it works where
+  the installed copy was deleted, and after a first install that failed.
+  It leaves no receipt of its own. On a Mac with nothing of the package it
+  exits 0 and says so, so a policy scoped to a whole fleet does not fail
+  on the Macs that never had minimal. Installer runs a package's scripts
+  on behalf of whatever started it: started by something without Full
+  Disk Access (a LaunchDaemon, in the farm's test), it removes everything
+  but the role account and its group, and Installer reports "The install
+  failed" with exit 1.
 - **Background items.** The package installs three LaunchDaemons the old
   way, as files under `/Library/LaunchDaemons` (Apple's `SMAppService`
   needs an app that registers them and a user who approves, which a push
@@ -246,3 +258,4 @@ These come from the proposal's open questions.
   on any other way has no grant, and root over it cannot. The script then
   removes everything else and exits 1. Its message names the command for a
   session that can.
+  The uninstaller package runs the same script and so has the same limit.
