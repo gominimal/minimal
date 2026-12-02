@@ -903,10 +903,9 @@ async fn copy_one<S: ExportSource>(
                 )));
             }
             // Each write checks its destination again, on the project as it
-            // is then (BOX-236). The git folders were read once, above.
-            let recheck = |target: &std::path::PathBuf| match &real_root {
-                Some(root) => check_dests_against(root, &named, std::slice::from_ref(target)),
-                None => check_dests(project_root, std::slice::from_ref(target)),
+            // is then, its git folders read again too (BOX-236).
+            let recheck = |target: &std::path::PathBuf| {
+                check_dests(project_root, std::slice::from_ref(target))
             };
             for dir in &tree.dirs {
                 let target = dest.join(dir);

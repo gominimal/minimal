@@ -25868,6 +25868,7 @@ async fn git_dir_named_by_a_link_or_a_spaced_path_is_covered() {
         assert!(!root.join("not-yet").exists(), "{commondir}");
         assert!(!root.join("metadata/config").exists(), "{commondir}");
         let err = String::from_utf8(err).unwrap();
+        assert_eq!(err.lines().count(), 2, "{commondir}: {err}");
         for (line, path) in err.lines().zip(["not-yet/config", "metadata/config"]) {
             assert!(
                 line.starts_with(&format!(
