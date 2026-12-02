@@ -2278,8 +2278,23 @@ fn session_list_spellings_reach_box_list() {
         .unwrap()
         .command
     {
-        Some(Command::Ls(a)) => assert!(a.json && !a.raw),
+        Some(Command::Ls(a)) => {
+            assert_eq!(a.output(), Some(BoxListOutputFormat::Json));
+        }
         _ => panic!("expected `min ls`"),
+    }
+    // gominimal/minimal#3937: `min ls` takes `-o json|wide` as `min box list`
+    // does, and `--raw` is gone.
+    match Cli::try_parse_from(["min", "ls", "-o", "wide"])
+        .unwrap()
+        .command
+    {
+        Some(Command::Ls(a)) => assert_eq!(a.output(), Some(BoxListOutputFormat::Wide)),
+        _ => panic!("expected `min ls`"),
+    }
+    match Cli::try_parse_from(["min", "ls", "--raw"]) {
+        Err(raw) => assert_eq!(raw.kind(), clap::error::ErrorKind::UnknownArgument),
+        Ok(_) => panic!("--raw is gone"),
     }
 }
 
@@ -5866,9 +5881,11 @@ fn listed_names(listing: &VmListing) -> Vec<&str> {
         .collect()
 }
 
-/// NET-057: with two VMs running, `min ls` lists every VM's boxes and shows
-/// the VM each box lives on — one listing spanning both daemons, the VM per
-/// box filled in client-side (each daemon knows only its own).
+/// NET-057: with two VMs running, `min ls` reads every VM's listing, prints
+/// each VM's host rows named by that VM, and `min box list --all` names the
+/// host each box lives on: in `-o wide`, and always in the JSON (Karl's
+/// ruling on gominimal/minimal#3937). Each daemon knows only its own boxes,
+/// so the host is filled in client-side.
 #[tokio::test]
 async fn ls_shows_vm_per_box() {
     let (state, default_vm, alpha) = two_vms().await;
@@ -5921,31 +5938,9 @@ async fn ls_shows_vm_per_box() {
         }),
     ];
     let mut out = Vec::new();
-    format_ls_across_vms(
-        &mut out,
-        &LsArgs {
-            raw: false,
-            json: false,
-        },
-        &listings,
-        &surfaces,
-        &answerers,
-    )
-    .expect("rendering the two-VM listing");
+    format_ls_across_vms(&mut out, &listings, &surfaces, &answerers)
+        .expect("rendering the two-VM listing");
     let table = String::from_utf8(out).expect("the listing is UTF-8");
-    let row_of = |id: &boxes::SessionId| {
-        table
-            .lines()
-            .find(|l| l.contains(&id.to_string()))
-            .unwrap_or_else(|| panic!("a row for {id} in:\n{table}"))
-            .to_string()
-    };
-    assert!(
-        table.contains("VM  "),
-        "the table must carry a VM column:\n{table}"
-    );
-    assert!(row_of(&api).starts_with("default "), "got:\n{table}");
-    assert!(row_of(&web).starts_with("alpha "), "got:\n{table}");
     let surface_line_of = |vm: &str| {
         table
             .lines()
@@ -5997,24 +5992,11 @@ async fn ls_shows_vm_per_box() {
     // new format.
     let single = &listings[1..];
     let mut delegated = Vec::new();
-    format_ls_across_vms(
-        &mut delegated,
-        &LsArgs {
-            raw: false,
-            json: false,
-        },
-        single,
-        &surfaces[1..],
-        &answerers[1..],
-    )
-    .expect("rendering the single-VM listing");
+    format_ls_across_vms(&mut delegated, single, &surfaces[1..], &answerers[1..])
+        .expect("rendering the single-VM listing");
     let mut direct = Vec::new();
     format_ls(
         &mut direct,
-        &LsArgs {
-            raw: false,
-            json: false,
-        },
         &single[0].resp,
         surfaces[1].clone(),
         answerers[1].clone(),
@@ -6026,79 +6008,48 @@ async fn ls_shows_vm_per_box() {
         "one VM listed must render as the single-VM listing"
     );
 
-    // `--json` stays one object on a multi-VM host — the shape every
-    // consumer of `min ls --json` parses — with the VM inside each entry of
-    // the one `sessions` array, where a pipeline reads it: `.sessions` keeps
-    // working across VMs instead of breaking on a per-VM array. The
-    // machine modes never print the verdict, so they carry none.
-    let mut out = Vec::new();
-    format_ls_across_vms(
-        &mut out,
-        &LsArgs {
-            raw: false,
-            json: true,
-        },
-        &listings,
-        &[],
-        &[],
-    )
-    .expect("rendering the two-VM listing as JSON");
-    let listing: serde_json_lenient::Value =
-        serde_json_lenient::from_str(std::str::from_utf8(&out).expect("UTF-8"))
-            .expect("the multi-VM JSON listing is one object");
-    assert!(
-        !matches!(listing, serde_json_lenient::Value::Array(_)),
-        "the top level must stay an object, not one per VM: {listing}"
-    );
-    let sessions = listing["sessions"]
-        .as_array()
-        .unwrap_or_else(|| panic!("one sessions array spanning the VMs: {listing}"));
-    assert_eq!(
-        sessions.len(),
-        2,
-        "both VMs' boxes in the one array: {listing}"
-    );
-    let by_vm = |value: &serde_json_lenient::Value| -> (String, String) {
-        (
-            value["vm"]
-                .as_str()
-                .expect("each entry carries its VM")
-                .to_owned(),
-            value["name"]
-                .as_str()
-                .expect("each entry is a box")
-                .to_owned(),
-        )
+    // The boxes: `min box list --all` over both VMs names each box's host
+    // in `-o wide` and in the JSON.
+    let global = vm_globals(state.path(), None);
+    let mut err = Vec::new();
+    let listed = cmd::listed_boxes_on_hosts(local_hosts(&global).unwrap(), None, &mut err)
+        .await
+        .expect("listing the two VMs' boxes");
+    let host_of = |id: boxes::SessionId| {
+        listed
+            .iter()
+            .find(|listed| listed.record.box_id == id)
+            .unwrap_or_else(|| panic!("{id} is listed"))
+            .host
+            .clone()
     };
-    assert_eq!(
-        by_vm(&sessions[0]),
-        ("default".to_owned(), "api".to_owned()),
-        "the first box carries its VM: {listing}"
-    );
-    assert_eq!(
-        by_vm(&sessions[1]),
-        ("alpha".to_owned(), "web".to_owned()),
-        "the second box carries its VM: {listing}"
-    );
-    // The facts the single-VM object carried per daemon cannot sit at the
-    // top level once there are several VMs, so each VM keeps its own object
-    // under `vms`, named the same way.
-    let vms = listing["vms"]
-        .as_array()
-        .unwrap_or_else(|| panic!("one vms array naming each VM's own facts: {listing}"));
-    assert_eq!(
-        (
-            vms[0]["vm"].as_str(),
-            vms[0]["resource_pool"].is_object(),
-            vms.len()
-        ),
-        (Some("default"), true, 2),
-        "each VM's facts stay reachable per VM: {listing}"
-    );
+    assert_eq!(host_of(api), "local-minvmd0");
+    assert_eq!(host_of(web), "alpha.local-minvmd0");
+    let mut wide = Vec::new();
+    cmd::render_box_list(&mut wide, &listed, false, cmd::BoxListView::Wide, None).unwrap();
+    let wide = String::from_utf8(wide).unwrap();
     assert!(
-        vms.iter().all(|vm| vm.get("sessions").is_none()),
-        "the sessions live in the one array, not duplicated per VM: {listing}"
+        wide.lines()
+            .any(|line| line.starts_with(&web.to_string())
+                && line.contains("  alpha.local-minvmd0  ")),
+        "the wide row names the box's host:\n{wide}"
     );
+    let mut json = Vec::new();
+    cmd::render_box_list_json(&mut json, &listed).unwrap();
+    let json: serde_json_lenient::Value = serde_json_lenient::from_slice(&json).unwrap();
+    let hosts: Vec<(&str, &str)> = json
+        .as_array()
+        .expect("an array")
+        .iter()
+        .map(|object| {
+            (
+                object["name"].as_str().unwrap(),
+                object["host"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert!(hosts.contains(&("web", "alpha.local-minvmd0")), "{json}");
+    assert!(hosts.contains(&("api", "local-minvmd0")), "{json}");
 }
 
 /// The selected VM's socket can appear a beat after the listing starts: on
@@ -6615,17 +6566,7 @@ async fn walked_proxy_port_reported_at_start_and_in_ls() {
     // reaches it on — the real port, not the one the recipes assume. The
     // surface verdict is not this test's fact, so none is fed.
     let mut out = Vec::new();
-    format_ls_across_vms(
-        &mut out,
-        &LsArgs {
-            raw: false,
-            json: false,
-        },
-        &listings,
-        &[],
-        &[],
-    )
-    .expect("rendering the two-VM listing");
+    format_ls_across_vms(&mut out, &listings, &[], &[]).expect("rendering the two-VM listing");
     let ls = String::from_utf8(out).expect("the listing is UTF-8");
     let routing = |vm: &str| {
         ls.lines()
@@ -8410,19 +8351,19 @@ async fn colliding_box_id_refuses_creation() {
     );
 }
 
-/// The cell under `column` in the `min ls` row that contains `row_key`,
-/// read by the header's positions up to `next`, the column after it. A
-/// cell can hold spaces, so the row is not split on whitespace.
-fn ls_cell_at(text: &str, row_key: &str, column: &str, next: &str) -> String {
+/// The cell under `column` in the `min box list` row that contains
+/// `row_key`, read by the header's positions up to `next`, the column after
+/// it. A cell can hold spaces, so the row is not split on whitespace.
+fn box_list_cell(text: &str, row_key: &str, column: &str, next: &str) -> String {
     let header = text
         .lines()
-        .find(|l| l.contains("SESSION ID"))
+        .find(|l| l.starts_with("ID "))
         .unwrap_or_else(|| panic!("a header in:\n{text}"));
     let start = header.find(column).expect("the column in the header");
     let end = header.find(next).expect("the next column in the header");
     let row = text
         .lines()
-        .find(|l| l.contains(row_key) && !l.contains("SESSION ID"))
+        .find(|l| l.contains(row_key) && !l.starts_with("ID "))
         .unwrap_or_else(|| panic!("a row for {row_key} in:\n{text}"));
     row[start..end].trim().to_string()
 }
@@ -8495,10 +8436,6 @@ fn ls_shows_box_loopback_address_names_row_follows_any_fallback_box() {
         let mut out = Vec::new();
         format_ls(
             &mut out,
-            &LsArgs {
-                raw: false,
-                json: false,
-            },
             &resp,
             Some(crate::resolver::LiveSurface::Native),
             None,
@@ -8544,100 +8481,14 @@ fn ls_shows_box_loopback_address_names_row_follows_any_fallback_box() {
     );
 }
 
-/// T110: `min ls` shows each box's address in an ADDRESS column after NAME
-/// — its own address, the `127.0.0.1` fallback, or `-` when the daemon
-/// did not report one — and `--json` carries it per session as
-/// `loopback_address`, with no key for a box that reported none.
-#[test]
-fn ls_shows_box_loopback_address() {
-    let at = |address: std::net::Ipv4Addr| {
-        Some(minimald_rpc::BoxNetworkFacts {
-            loopback_address: Some(address),
-            egress_posture: None,
-            at_fallback: Some(address == std::net::Ipv4Addr::LOCALHOST),
-        })
-    };
-    let resp = listing_of(&[
-        ("own", at(std::net::Ipv4Addr::new(127, 0, 64, 2)), None),
-        ("fallback", at(std::net::Ipv4Addr::LOCALHOST), None),
-        ("unreported", None, None),
-    ]);
-    let render = |json: bool, listings: &[cmd::VmListing]| {
-        let mut out = Vec::new();
-        format_ls_across_vms(&mut out, &LsArgs { raw: false, json }, listings, &[], &[])
-            .expect("rendering the listing");
-        String::from_utf8(out).expect("the listing is UTF-8")
-    };
-    let one = [cmd::VmListing {
-        vm: "default".to_string(),
-        resp: resp.clone(),
-        control_sock: None,
-        running: true,
-    }];
-
-    let table = render(false, &one);
-    let header = table
-        .lines()
-        .find(|l| l.contains("SESSION ID"))
-        .expect("a header");
-    assert!(
-        header.find("NAME") < header.find("ADDRESS")
-            && header.find("ADDRESS") < header.find("STATUS"),
-        "ADDRESS sits after NAME: {header}"
-    );
-    let address = |name: &str| ls_cell_at(&table, name, "ADDRESS", "STATUS");
-    assert_eq!(address("own"), "127.0.64.2", "got:\n{table}");
-    assert_eq!(address("fallback"), "127.0.0.1", "got:\n{table}");
-    assert_eq!(address("unreported"), "-", "got:\n{table}");
-
-    let document: serde_json_lenient::Value =
-        serde_json_lenient::from_str(&render(true, &one)).expect("the listing is JSON");
-    let sessions = document["sessions"].as_array().expect("a sessions array");
-    assert_eq!(sessions[0]["loopback_address"], "127.0.64.2");
-    assert_eq!(sessions[1]["loopback_address"], "127.0.0.1");
-    assert!(
-        sessions[2].get("loopback_address").is_none(),
-        "an unreported address is no key, never an invented value: {document}"
-    );
-    assert!(
-        document.get("box_networks").is_none(),
-        "the facts ride on each session, not beside them: {document}"
-    );
-
-    // The multi-VM document carries the same field on each session.
-    let two = [
-        cmd::VmListing {
-            vm: "default".to_string(),
-            resp: resp.clone(),
-            control_sock: None,
-            running: true,
-        },
-        cmd::VmListing {
-            vm: "alpha".to_string(),
-            resp: listing_of(&[("other", at(std::net::Ipv4Addr::new(127, 0, 64, 9)), None)]),
-            control_sock: None,
-            running: true,
-        },
-    ];
-    let document: serde_json_lenient::Value =
-        serde_json_lenient::from_str(&render(true, &two)).expect("the listing is JSON");
-    let other = document["sessions"]
-        .as_array()
-        .expect("a sessions array")
-        .iter()
-        .find(|s| s["name"] == "other")
-        .expect("the alpha VM's box");
-    assert_eq!(other["loopback_address"], "127.0.64.9", "{document}");
-    assert_eq!(other["vm"], "alpha", "{document}");
-}
-
-/// T110: the EGRESS cell `min ls` prints for a box is the posture `min
-/// session policy` prints for the same box, in the same words: the named
+/// T110, NET-146: the EGRESS cell `min box list` prints for a box (and so
+/// `min ls`) is the posture `min session policy` prints for the same box, in
+/// the same words: the named
 /// verdict, `declared rules` for a section listed as rows, and the per-box
 /// enforcement note for a host-address box this host cannot decide per
 /// box.
 #[test]
-fn ls_egress_matches_session_policy() {
+fn box_list_egress_matches_session_policy() {
     use boxes::{EffectiveEgress, EgressPolicy, HostIpEnforcement, NetworkMode};
     let rules = EgressPolicy {
         allow_subnets: Some(vec!["10.0.0.0/8".to_string()]),
@@ -8674,38 +8525,38 @@ fn ls_egress_matches_session_policy() {
             "declared rules",
         ),
     ];
-    let resp = listing_of(
-        &cases
-            .iter()
-            .map(|(name, egress, network, enforcement, _)| {
-                (
-                    *name,
-                    Some(minimald_rpc::BoxNetworkFacts {
-                        loopback_address: None,
-                        egress_posture: Some(minimald_rpc::EgressPosture::of(egress, *network)),
-                        at_fallback: None,
-                    }),
-                    *enforcement,
-                )
-            })
-            .collect::<Vec<_>>(),
-    );
+    let listed: Vec<cmd::ListedBox> = cases
+        .iter()
+        .enumerate()
+        .map(|(n, (name, egress, network, enforcement, _))| {
+            let mut record: minimald_rpc::BoxListingEntry =
+                serde_json_lenient::from_value(serde_json_lenient::json!({
+                    "box_id": format!("00000000-0000-0000-0000-{:012}", n + 1),
+                    "name": name,
+                    "box_type": "session",
+                    "state": "running",
+                }))
+                .expect("a listing entry");
+            record.network = Some(minimald_rpc::BoxNetworkFacts {
+                loopback_address: None,
+                egress_posture: Some(minimald_rpc::EgressPosture::of(egress, *network)),
+                at_fallback: None,
+            });
+            record.host_ip_enforcement = *enforcement;
+            cmd::ListedBox {
+                provider: "local".to_string(),
+                host: "local0".to_string(),
+                record,
+            }
+        })
+        .collect();
     let mut out = Vec::new();
-    format_ls(
-        &mut out,
-        &LsArgs {
-            raw: false,
-            json: false,
-        },
-        &resp,
-        None,
-        None,
-    )
-    .expect("rendering the listing");
+    cmd::render_box_list(&mut out, &listed, false, cmd::BoxListView::Default, None)
+        .expect("rendering the listing");
     let table = String::from_utf8(out).expect("the listing is UTF-8");
 
     for (name, egress, network, enforcement, words) in cases {
-        let cell = ls_cell_at(&table, name, "EGRESS", "TITLE");
+        let cell = box_list_cell(&table, name, "EGRESS", "PROJECT");
         assert_eq!(cell, words, "{name}:\n{table}");
         let mut policy = Vec::new();
         format_policy(
@@ -9297,14 +9148,14 @@ async fn box_list_lists_boxes_on_stopped_vm() {
     );
 }
 
-/// NET-152: `min ls` lists a stopped VM's boxes from its persisted records:
-/// each row's STATUS reads `stopped` and its VM cell `alpha (stopped)`, the
-/// table rule runs under the VM column, and `--json` carries the boxes with
-/// `"status": "stopped"` and `"vm_running": false`.
+/// NET-152: the listing `min ls` reads for its header takes a stopped VM's
+/// boxes from its persisted records, each `stopped`, and a stopped VM with
+/// no box adds no listing. Its table is `min box list --all`'s, which
+/// `box_list_lists_boxes_on_stopped_vm` covers.
 #[tokio::test]
 async fn ls_lists_boxes_on_stopped_vm() {
     let (state, default_vm) = running_default_vm().await;
-    let api = create_box_on(&default_vm, "api").await;
+    create_box_on(&default_vm, "api").await;
     let beta = boxes::SessionId::mint();
     stopped_vm_with_boxes(state.path(), "alpha", &[("beta", beta)]);
     // A stopped VM with no boxes adds no listing.
@@ -9326,77 +9177,6 @@ async fn ls_lists_boxes_on_stopped_vm() {
         listings[1].resp.sessions[0].status,
         boxes::BoxState::Stopped
     );
-
-    let mut out = Vec::new();
-    format_ls_across_vms(
-        &mut out,
-        &LsArgs {
-            raw: false,
-            json: false,
-        },
-        &listings,
-        &[],
-        &[],
-    )
-    .expect("the table renders");
-    let table = String::from_utf8(out).expect("UTF-8");
-    let lines: Vec<&str> = table.lines().collect();
-    let header = lines
-        .iter()
-        .position(|line| line.starts_with("VM "))
-        .expect("the table header");
-    assert!(
-        lines[header + 1].starts_with("---------------  "),
-        "the rule runs under the VM column, as wide as its widest cell:\n{table}"
-    );
-    let beta_row = lines
-        .iter()
-        .find(|line| line.contains(&beta.to_string()))
-        .expect("alpha's box has a row");
-    assert!(
-        beta_row.starts_with("alpha (stopped)  "),
-        "the VM cell says the VM is stopped: {beta_row:?}"
-    );
-    assert!(
-        beta_row.split_whitespace().any(|cell| cell == "stopped"),
-        "STATUS reads stopped: {beta_row:?}"
-    );
-    let api_row = lines
-        .iter()
-        .find(|line| line.contains(&api.to_string()))
-        .expect("the running VM's box has a row");
-    assert!(
-        api_row.starts_with("default          "),
-        "a running VM's cell is its name alone, padded to the column: {api_row:?}"
-    );
-
-    let mut out = Vec::new();
-    format_ls_across_vms(
-        &mut out,
-        &LsArgs {
-            raw: false,
-            json: true,
-        },
-        &listings,
-        &[],
-        &[],
-    )
-    .expect("the JSON renders");
-    let document: serde_json_lenient::Value =
-        serde_json_lenient::from_slice(&out).expect("one JSON document");
-    let sessions = document["sessions"].as_array().expect("a sessions array");
-    let beta_entry = sessions
-        .iter()
-        .find(|entry| entry["name"] == "beta")
-        .expect("alpha's box is in the document");
-    assert_eq!(beta_entry["status"], "stopped");
-    assert_eq!(beta_entry["vm"], "alpha");
-    assert_eq!(beta_entry["vm_running"], false);
-    let api_entry = sessions
-        .iter()
-        .find(|entry| entry["name"] == "api")
-        .expect("the running VM's box is in the document");
-    assert_eq!(api_entry["vm_running"], true);
 }
 
 /// NET-152: an attach that fails once the relay holds the terminal ends
@@ -9578,17 +9358,16 @@ fn attach_error_stays_on_screen_after_the_unwind() {
 }
 
 /// NET-154: the HOSTNAME PROXY row names every host port the VM's proxy
-/// serves on, the preferred first, and `--json` carries them as
-/// `hostname_proxy_ports`. One served port prints the row it always did.
+/// serves on, the preferred first. One served port prints the row it always
+/// did.
 #[tokio::test]
 async fn ls_reports_every_proxy_port() {
     let mut resp = listing_of(&[("web", None, None)]);
     resp.hostname_proxy_port = Some(65264);
-    let render = |json: bool, ports: &[u16]| {
+    let render = |ports: &[u16]| {
         let mut out = Vec::new();
         cmd::format_ls_with_proxy_ports_on(
             &mut out,
-            &LsArgs { raw: false, json },
             &resp,
             None,
             None,
@@ -9608,36 +9387,17 @@ async fn ls_reports_every_proxy_port() {
     // One port: the row as it always was, read or not.
     let one = "HOSTNAME PROXY:  listening on 127.0.0.1:65264 as the HTTP proxy for \
                <box>.min.internal names";
-    assert_eq!(proxy_rows(&render(false, &[65264])), vec![one]);
-    assert_eq!(proxy_rows(&render(false, &[])), vec![one]);
+    assert_eq!(proxy_rows(&render(&[65264])), vec![one]);
+    assert_eq!(proxy_rows(&render(&[])), vec![one]);
 
     // Both ports serve: one row names both, the preferred first.
     assert_eq!(
-        proxy_rows(&render(false, &[7654, 65264])),
+        proxy_rows(&render(&[7654, 65264])),
         vec![
             "HOSTNAME PROXY:  listening on 127.0.0.1:7654 and 127.0.0.1:65264 as the HTTP \
              proxy for <box>.min.internal names"
         ]
     );
-
-    // The JSON field.
-    let json = |ports: &[u16]| -> serde_json_lenient::Value {
-        serde_json_lenient::from_str(&render(true, ports)).expect("the listing is JSON")
-    };
-    assert_eq!(
-        json(&[7654, 65264])["hostname_proxy_ports"],
-        serde_json_lenient::json!([7654, 65264])
-    );
-    assert_eq!(
-        json(&[65264])["hostname_proxy_ports"],
-        serde_json_lenient::json!([65264])
-    );
-    assert!(json(&[]).get("hostname_proxy_ports").is_none());
-
-    // The VM host daemon reports no ports while the proxy is down, so a
-    // down proxy reaches `--json` as an empty served list and names no port.
-    let down = json(&[]);
-    assert!(down.get("hostname_proxy_ports").is_none());
 
     // Two VMs: each VM's row names its own ports.
     let listing = |vm: &str, port: u16| cmd::VmListing {
@@ -9651,11 +9411,10 @@ async fn ls_reports_every_proxy_port() {
         running: true,
     };
     let listings = [listing("default", 65264), listing("other", 7700)];
-    let across = |json: bool| {
+    let across = || {
         let mut out = Vec::new();
         cmd::format_ls_across_vms_with_proxy_ports_on(
             &mut out,
-            &LsArgs { raw: false, json },
             &listings,
             &[],
             &[],
@@ -9666,7 +9425,7 @@ async fn ls_reports_every_proxy_port() {
         String::from_utf8(out).expect("the listing is UTF-8")
     };
     assert_eq!(
-        proxy_rows(&across(false)),
+        proxy_rows(&across()),
         vec![
             "HOSTNAME PROXY:  default  listening on 127.0.0.1:7654 and 127.0.0.1:65264 as \
              the HTTP proxy for <box>.min.internal names",
@@ -9674,17 +9433,6 @@ async fn ls_reports_every_proxy_port() {
              <box>.min.internal names",
         ]
     );
-    let doc: serde_json_lenient::Value =
-        serde_json_lenient::from_str(&across(true)).expect("the listing is JSON");
-    assert_eq!(
-        doc["vms"][0]["hostname_proxy_ports"],
-        serde_json_lenient::json!([7654, 65264])
-    );
-    assert_eq!(
-        doc["vms"][1]["hostname_proxy_ports"],
-        serde_json_lenient::json!([7700])
-    );
-
     // The read over the VM host daemon's control socket.
     let dir = tempfile::tempdir().expect("tempdir");
     let sock = dir.path().join("control.sock");
@@ -10936,10 +10684,6 @@ fn ls_native_routing_cause_on_proxy_row() {
         let mut out = Vec::new();
         cmd::format_ls_with_proxy_ports_on(
             &mut out,
-            &LsArgs {
-                raw: false,
-                json: false,
-            },
             resp,
             surface,
             None,
@@ -10979,24 +10723,6 @@ fn ls_native_routing_cause_on_proxy_row() {
     // A healthy daemon prints no cause row.
     resp.hostname_routing_unavailable = None;
     assert!(!render(&resp, None).contains("not serving"));
-
-    // `--json` and `--raw` carry no cause row.
-    resp.hostname_routing_unavailable = Some(reason.to_string());
-    for (raw, json) in [(true, false), (false, true)] {
-        let mut out = Vec::new();
-        cmd::format_ls_with_proxy_ports_on(
-            &mut out,
-            &LsArgs { raw, json },
-            &resp,
-            None,
-            None,
-            &[],
-            crate::resolver::HostInstall::default(),
-        )
-        .expect("rendering the listing");
-        let text = String::from_utf8(out).expect("the listing is UTF-8");
-        assert!(!text.contains("HOSTNAME PROXY:"), "machine output:\n{text}");
-    }
 }
 
 /// NET-020: at activate the daemon's cause rides the one `names:` line, in
@@ -15533,10 +15259,6 @@ fn ls_warning_clears_on_recovery_with_no_guest_port() {
         let mut out = Vec::new();
         cmd::format_ls_with_proxy_ports_on(
             &mut out,
-            &LsArgs {
-                raw: false,
-                json: false,
-            },
             &resp,
             Some(crate::resolver::LiveSurface::Proxy),
             Some(reply),
@@ -15604,10 +15326,6 @@ fn ls_warning_clears_on_recovery_with_no_guest_port() {
     let mut out = Vec::new();
     cmd::format_ls_across_vms_with_proxy_ports_on(
         &mut out,
-        &LsArgs {
-            raw: false,
-            json: false,
-        },
         &listings,
         &[
             Some(crate::resolver::LiveSurface::Proxy),

@@ -475,15 +475,15 @@ box that holds it returns to `running`. These terms follow the decision in
   verify:   just test-shell
   <!-- S7a/AC4; prose 36; ubiquitous -->
 
-- **NET-057** WHILE two VMs run THE SYSTEM SHALL show the VM per box in `min ls`.
+- **NET-057** WHILE two VMs run THE SYSTEM SHALL show the VM per box in `min box list -o wide` and in its machine-readable output.
   tier:     T0
   verify:   cargo nextest run -p minimal ls_shows_vm_per_box
-  <!-- S7b/AC1; prose 37; state-driven -->
+  <!-- S7b/AC1; prose 37; state-driven; the VM is the box's host, shown in the HOST column of `-o wide` and always as `host` in `-o json`. `min ls` shows the `min box list --all` table, so the same holds there (Karl's ruling on gominimal/minimal#3937, 2026-12-02). `min ls` also names each VM's host rows by that VM -->
 
-- **NET-152** THE SYSTEM SHALL list in `min ls` the boxes of every VM the user created, a stopped VM included, and mark each box on a stopped VM as stopped.
+- **NET-152** THE SYSTEM SHALL list in `min box list --all` the boxes of every VM the user created, a stopped VM included, and mark each box on a stopped VM as stopped.
   tier:     T0
-  verify:   cargo nextest run -p minimal ls_lists_boxes_on_stopped_vm
-  <!-- S7a, S7b; ubiquitous; a box whose VM is stopped still exists and still holds its name and files, so leaving it out of the listing hides state the user must act on to start or destroy it -->
+  verify:   cargo nextest run -p minimal box_list_lists_boxes_on_stopped_vm
+  <!-- S7a, S7b; ubiquitous; moved from `min ls` to `min box list --all`, whose table `min ls` shows (Karl's ruling B on gominimal/minimal#3937, 2026-12-02); a listing scoped to one project has no project root to match a stopped VM's records against, so it leaves them out; a box whose VM is stopped still exists and still holds its name and files, so leaving it out of the listing hides state the user must act on to start or destroy it -->
 
 - **NET-058** WHEN `min session attach`, `min box exec`, `min box show <box> --network`, `min box rm --force` or `min net forward` names a box THE SYSTEM SHALL resolve the VM that holds the box from the box name, without a global flag.
   tier:     T0

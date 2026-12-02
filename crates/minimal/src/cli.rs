@@ -2190,13 +2190,26 @@ pub struct AttachArgs {
 
 #[derive(Debug, Args)]
 pub struct LsArgs {
-    /// Output raw session IDs (one per line) for piping into scripts
-    #[arg(long)]
-    pub raw: bool,
-    /// Output the full session list as JSON (pretty-printed). Conflicts
-    /// with `--raw`.
-    #[arg(long, conflicts_with = "raw")]
+    /// Write the boxes as one JSON array, as `min box list --all -o json`
+    /// does. The same as `-o json`
+    #[arg(long, conflicts_with = "output")]
     pub json: bool,
+    /// `json` writes the boxes as one JSON array; `wide` adds the PARENT,
+    /// PROVIDER and HOST columns, as `min box list -o wide` does
+    #[arg(short = 'o', long = "output", value_enum)]
+    pub output: Option<BoxListOutputFormat>,
+}
+
+impl LsArgs {
+    /// The rendering asked for: `--json` is `-o json`.
+    #[must_use]
+    pub fn output(&self) -> Option<BoxListOutputFormat> {
+        if self.json {
+            Some(BoxListOutputFormat::Json)
+        } else {
+            self.output
+        }
+    }
 }
 
 #[derive(Debug, Args)]

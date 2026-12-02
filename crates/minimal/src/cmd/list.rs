@@ -606,9 +606,36 @@ async fn list_sessions_from(
     client.oneshot_rpc::<ListSessions>(()).await
 }
 
-/// List sessions via the `ListSessions` RPC.
+/// `min ls`: the shortcut for `min box list --all` (Karl's ruling on
+/// gominimal/minimal#3937). It prints this machine's host rows as a header,
+/// one set per VM, then the boxes of every project in `min box list`'s
+/// table. Under `--json` or `-o json` it writes the `min/v1/box` array that
+/// `min box list --all -o json` writes, and nothing else.
 pub async fn cmd_ls(global: &GlobalArgs, args: LsArgs) -> Result<(), anyhow::Error> {
     ensure_daemon(global)?;
+    ls_on(
+        global,
+        &args,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr(),
+    )
+    .await
+}
+
+/// [`cmd_ls`] once the daemon is up, writing to `out` and `err`, so tests
+/// read what it prints.
+pub async fn ls_on(
+    global: &GlobalArgs,
+    args: &LsArgs,
+    out: &mut impl std::io::Write,
+    err: &mut impl std::io::Write,
+) -> Result<(), anyhow::Error> {
+    let output = args.output();
+    if output == Some(BoxListOutputFormat::Json) {
+        let listed = crate::cmd::listed_boxes_on_hosts(local_hosts(global)?, None, err).await?;
+        crate::cmd::render_box_rows_json(out, &crate::cmd::box_rows(&listed))?;
+        return Ok(());
+    }
 
     let listings = ls_listings(global).await?;
 
@@ -625,9 +652,8 @@ pub async fn cmd_ls(global: &GlobalArgs, args: LsArgs) -> Result<(), anyhow::Err
     // host's own loopback; native DNS is live only when all three hold.
     // Nothing prints when a VM's daemon reports its answerer not bound —
     // the port lines below already tell that story. The detection runs
-    // only in the modes that can print the verdict: `--json` and `--raw`
-    // are machine-readable-only and never carry the line, so they pay no
-    // resolver read. The answerer is bound on every current daemon, so
+    // only for the table: `--json` and `-o json` return before it, so they
+    // pay no resolver read. The answerer is bound on every current daemon, so
     // every human-mode list does read the host — the line is this verb's
     // status, so it stays where the user looks for it — but at the list's
     // own deadline, not the session start's: the read runs under the same
@@ -651,13 +677,10 @@ pub async fn cmd_ls(global: &GlobalArgs, args: LsArgs) -> Result<(), anyhow::Err
     // A query at the port that read named. The status decides that VM's own verdict
     // and its own `DNS SERVICE` row — a VM whose minvmd holds the port
     // is named there, and a sibling registered with another daemon says
-    // who holds it, so no row speaks with another VM's state. Read in the
-    // modes that can print them, like the detection below it: `--json` and
-    // `--raw` are machine-readable-only and pay no host read, socket or
-    // query either one.
-    let vm_answerers: Vec<Option<minimald_rpc::AnswererStatusReply>> = if args.json || args.raw {
-        Vec::new()
-    } else {
+    // who holds it, so no row speaks with another VM's state. Read for the
+    // table only, like the detection below it: `--json` and `-o json` pay
+    // no host read, socket or query.
+    let vm_answerers: Vec<Option<minimald_rpc::AnswererStatusReply>> = {
         let mut read = Vec::with_capacity(listings.len());
         for listing in &listings {
             read.push(
@@ -666,9 +689,7 @@ pub async fn cmd_ls(global: &GlobalArgs, args: LsArgs) -> Result<(), anyhow::Err
         }
         read
     };
-    let mut surfaces = if args.json || args.raw {
-        Vec::new()
-    } else {
+    let mut surfaces = {
         crate::resolver::live_name_surfaces(
             listings
                 .iter()
@@ -703,9 +724,7 @@ pub async fn cmd_ls(global: &GlobalArgs, args: LsArgs) -> Result<(), anyhow::Err
     // no probe.
     // D3472: the `DNS SERVICE` row names Minimal's failing DNS service
     // from one read of its state for the whole listing, not one per row.
-    let host_install = if args.json || args.raw {
-        crate::resolver::HostInstall::default()
-    } else {
+    let host_install = {
         crate::resolver::HostInstall {
             dns_service: crate::resolver::dns_service_state_on_this_host(
                 vm_answerers.iter().flatten().map(|reply| &reply.answerer),
@@ -718,11 +737,11 @@ pub async fn cmd_ls(global: &GlobalArgs, args: LsArgs) -> Result<(), anyhow::Err
     // over that VM's own control socket, all VMs at once so a VM that does
     // not answer costs one read timeout in total. `None` is a VM that gave
     // no answer: no socket, a timeout, or a daemon without the read.
-    // `--raw` prints bare ids only, so it pays no read. A native host has
+    // A native host has
     // no VM host daemon, so it mirrors no port and pays no read either: the
     // fallback listing's control socket there is minimald's, which does not
     // serve this read. The count is a field on the `ListSessions` span.
-    let mirror_collisions: Vec<Option<Vec<u16>>> = if args.raw || !global.use_minvmd() {
+    let mirror_collisions: Vec<Option<Vec<u16>>> = if !global.use_minvmd() {
         Vec::new()
     } else {
         use tracing::Instrument as _;
@@ -743,19 +762,14 @@ pub async fn cmd_ls(global: &GlobalArgs, args: LsArgs) -> Result<(), anyhow::Err
     };
     // NET-154: every host port each VM's hostname proxy serves on, read
     // from that VM's own control socket. Two once a proxy that started on a
-    // substitute port took its preferred port back. `--json` carries them
-    // too, so only `--raw` skips the read.
+    // substitute port took its preferred port back.
     let mut vm_proxy_ports = Vec::with_capacity(listings.len());
-    if !args.raw {
-        for listing in &listings {
-            vm_proxy_ports.push(
-                crate::cmd::session::vm_host_proxy_ports_at(listing.control_sock.clone()).await,
-            );
-        }
+    for listing in &listings {
+        vm_proxy_ports
+            .push(crate::cmd::session::vm_host_proxy_ports_at(listing.control_sock.clone()).await);
     }
     format_ls_across_vms_with_mirrors_on(
-        &mut std::io::stdout(),
-        &args,
+        out,
         &listings,
         &surfaces,
         &vm_answerers,
@@ -763,13 +777,21 @@ pub async fn cmd_ls(global: &GlobalArgs, args: LsArgs) -> Result<(), anyhow::Err
         &mirror_collisions,
         host_install,
     )?;
+    // The boxes of every project, in `min box list`'s table (NET-146,
+    // NET-147, NET-152). A host that does not answer is named once, on
+    // stderr, by the listing.
+    let listed = crate::cmd::listed_boxes_on_hosts(local_hosts(global)?, None, err).await?;
+    crate::cmd::render_box_list(
+        out,
+        &listed,
+        false,
+        crate::cmd::BoxListView::of(output),
+        crate::cmd::home().as_deref(),
+    )?;
     // NET-129: after the table, one stderr line per port a box yields at a
-    // shared address. `--json` carries the same rows on each entry, so it
-    // prints none and stdout stays the parser's.
-    if !args.json {
-        for line in shared_port_collision_lines(&listings) {
-            eprintln!("{line}");
-        }
+    // shared address.
+    for line in shared_port_collision_lines(&listings) {
+        writeln!(err, "{line}")?;
     }
     Ok(())
 }
@@ -789,51 +811,11 @@ pub fn mirror_collision_row(vm: &str, ports: &[u16]) -> Option<String> {
     ))
 }
 
-/// Adds `mirror_collisions` to each VM's object in a `min ls --json`
-/// document: the top-level object for one listing, each `vms` entry, in
-/// listing order, for several. A VM that answered carries its list, `[]`
-/// when it reports none. A VM with no answer carries `null`. An empty
-/// `mirror_collisions` is a listing that made no read (a native host, which
-/// mirrors no port), and it adds no field, so `null` keeps its one meaning.
-fn insert_mirror_collisions(
-    json: &mut serde_json_lenient::Value,
-    listings: usize,
-    mirror_collisions: &[Option<Vec<u16>>],
-) {
-    if mirror_collisions.is_empty() {
-        return;
-    }
-    let ports_at = |index: usize| match mirror_collisions.get(index).cloned().flatten() {
-        Some(ports) => serde_json_lenient::Value::from(
-            ports
-                .into_iter()
-                .map(serde_json_lenient::Value::from)
-                .collect::<Vec<_>>(),
-        ),
-        None => serde_json_lenient::Value::Null,
-    };
-    if listings <= 1 {
-        if let serde_json_lenient::Value::Object(map) = json {
-            map.insert("mirror_collisions".to_string(), ports_at(0));
-        }
-        return;
-    }
-    if let Some(serde_json_lenient::Value::Array(vms)) = json.get_mut("vms") {
-        for (index, vm) in vms.iter_mut().enumerate() {
-            if let serde_json_lenient::Value::Object(map) = vm {
-                map.insert("mirror_collisions".to_string(), ports_at(index));
-            }
-        }
-    }
-}
-
 /// [`format_ls_across_vms_with_proxy_ports_on`] with each VM's collided
 /// mirror ports (T126),
-/// in listing order. The table ends with one `MIRROR PORTS` row per VM that
-/// reports any ([`mirror_collision_row`]), or per running VM host that gave
-/// no answer ([`mirror_collision_unread_row`]), and `--json` carries
-/// `mirror_collisions` per VM, `null` for a VM with no answer. `--raw`
-/// prints neither.
+/// in listing order. The header ends with one `MIRROR PORTS` row per VM
+/// that reports any ([`mirror_collision_row`]), or per running VM host that
+/// gave no answer ([`mirror_collision_unread_row`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "each slice is one read per VM, in listing order, and the renderer \
@@ -841,7 +823,6 @@ fn insert_mirror_collisions(
 )]
 pub fn format_ls_across_vms_with_mirrors_on(
     out: &mut impl std::io::Write,
-    args: &LsArgs,
     listings: &[VmListing],
     surfaces: &[Option<crate::resolver::LiveSurface>],
     vm_answerers: &[Option<minimald_rpc::AnswererStatusReply>],
@@ -849,37 +830,14 @@ pub fn format_ls_across_vms_with_mirrors_on(
     mirror_collisions: &[Option<Vec<u16>>],
     host: crate::resolver::HostInstall,
 ) -> Result<(), anyhow::Error> {
-    if args.json {
-        let mut rendered = Vec::new();
-        format_ls_across_vms_with_proxy_ports_on(
-            &mut rendered,
-            args,
-            listings,
-            surfaces,
-            vm_answerers,
-            vm_proxy_ports,
-            host,
-        )?;
-        let mut json: serde_json_lenient::Value = serde_json_lenient::from_slice(&rendered)
-            .context("Failed to read back the session list")?;
-        insert_mirror_collisions(&mut json, listings.len(), mirror_collisions);
-        let json = serde_json_lenient::to_string_pretty(&json)
-            .context("Failed to serialize session list")?;
-        writeln!(out, "{json}")?;
-        return Ok(());
-    }
     format_ls_across_vms_with_proxy_ports_on(
         out,
-        args,
         listings,
         surfaces,
         vm_answerers,
         vm_proxy_ports,
         host,
     )?;
-    if args.raw {
-        return Ok(());
-    }
     for (listing, ports) in listings.iter().zip(mirror_collisions) {
         let row = match ports {
             Some(ports) => mirror_collision_row(&listing.vm, ports),
@@ -959,9 +917,9 @@ pub fn hostname_proxy_vm(kind: paths::HostKind) -> Option<&'static str> {
     (kind == paths::HostKind::Minvmd).then(client::vm_name)
 }
 
-/// Format the session list for the given output mode. Split from
-/// [`cmd_ls`] so integration tests can capture output into a buffer
-/// instead of stdout.
+/// Format one daemon's host rows, the header `min ls` prints above the
+/// `min box list --all` table. Split from [`cmd_ls`] so tests can capture
+/// output into a buffer instead of stdout.
 ///
 /// `surface` is NET-018's verdict — which surface a box name resolves
 /// through on this host, as [`cmd_ls`] computed it from the one function
@@ -981,14 +939,12 @@ pub fn hostname_proxy_vm(kind: paths::HostKind) -> Option<&'static str> {
 /// renders through [`format_ls_on`] with this host's own facts.
 pub fn format_ls(
     out: &mut impl std::io::Write,
-    args: &LsArgs,
     resp: &minimald_rpc::ListSessionsResponse,
     surface: Option<crate::resolver::LiveSurface>,
     vm_answerer: Option<minimald_rpc::AnswererStatusReply>,
 ) -> Result<(), anyhow::Error> {
     format_ls_on(
         out,
-        args,
         resp,
         surface,
         vm_answerer,
@@ -1002,42 +958,28 @@ pub fn format_ls(
 /// session start's host line carries while anything is open.
 pub fn format_ls_on(
     out: &mut impl std::io::Write,
-    args: &LsArgs,
     resp: &minimald_rpc::ListSessionsResponse,
     surface: Option<crate::resolver::LiveSurface>,
     vm_answerer: Option<minimald_rpc::AnswererStatusReply>,
     host: crate::resolver::HostInstall,
 ) -> Result<(), anyhow::Error> {
-    format_ls_with_proxy_ports_on(out, args, resp, surface, vm_answerer, &[], host)
+    format_ls_with_proxy_ports_on(out, resp, surface, vm_answerer, &[], host)
 }
 
 /// [`format_ls_on`] with the host ports the VM's hostname proxy serves on
 /// (NET-154), as [`cmd_ls`] read them from the VM host daemon's control
 /// socket ([`crate::cmd::session::vm_host_proxy_ports_at`]). The
-/// `HOSTNAME PROXY` row names every one of them, and `--json` carries them
-/// as `hostname_proxy_ports`. An empty `proxy_ports` — no read, or a daemon
+/// `HOSTNAME PROXY` row names every one of them. An empty `proxy_ports` — no read, or a daemon
 /// that predates it — prints exactly what [`format_ls_on`] prints.
 pub(crate) fn format_ls_with_proxy_ports_on(
     out: &mut impl std::io::Write,
-    args: &LsArgs,
     resp: &minimald_rpc::ListSessionsResponse,
     surface: Option<crate::resolver::LiveSurface>,
     vm_answerer: Option<minimald_rpc::AnswererStatusReply>,
     proxy_ports: &[u16],
     host: crate::resolver::HostInstall,
 ) -> Result<(), anyhow::Error> {
-    if args.json {
-        let mut document = listing_json(resp)?;
-        insert_proxy_ports(&mut document, resp, proxy_ports);
-        let json = serde_json_lenient::to_string_pretty(&document)
-            .context("Failed to serialize session list")?;
-        writeln!(out, "{json}")?;
-        return Ok(());
-    }
-
-    if !args.raw
-        && let Some(pool) = &resp.resource_pool
-    {
+    if let Some(pool) = &resp.resource_pool {
         let session_count = resp.sessions.len();
         let core_label = if pool.cpu_cores == 1 { "core" } else { "cores" };
         let session_label = if session_count == 1 {
@@ -1064,9 +1006,8 @@ pub(crate) fn format_ls_with_proxy_ports_on(
     // OS-chosen ones, and the addresses are what the exports need —
     // especially on a machine running two daemons. Absent while the daemon
     // is still bringing a listener up, or from a daemon too old to carry the
-    // field: nothing to print for it then. `--raw` and `--json` stay
-    // machine-readable-only, so a port line never lands in a pipeline.
-    if !args.raw {
+    // field: nothing to print for it then.
+    {
         // A proxy-down sibling (T93) is the host-side verdict on the proxy:
         // the reported port is not named as serving beside it, and the
         // cause row below is this VM's one HOSTNAME PROXY row.
@@ -1137,8 +1078,7 @@ pub(crate) fn format_ls_with_proxy_ports_on(
         // carries while this host's install is unfinished (NET-122), so the
         // two verbs print the same pointer. `None` — the daemon's answerer
         // not bound — prints nothing: the two port lines above already tell
-        // that story. `--raw` and `--json` stay machine-readable-only, as
-        // for the ports.
+        // that story.
         if let Some(surface) = surface {
             writeln!(
                 out,
@@ -1164,56 +1104,6 @@ pub(crate) fn format_ls_with_proxy_ports_on(
         }
     }
 
-    if resp.sessions.is_empty() {
-        if !args.raw {
-            writeln!(out, "No active sessions.")?;
-        }
-        return Ok(());
-    }
-
-    if args.raw {
-        for entry in &resp.sessions {
-            writeln!(out, "{}", entry.id)?;
-        }
-        return Ok(());
-    }
-
-    // Format as a table. The columns mirror the fields `--json` exposes so
-    // the two surfaces present the same session attributes.
-    let rows: Vec<[String; 8]> = resp
-        .sessions
-        .iter()
-        .map(|entry| session_cells(entry, resp.box_networks.get(&entry.id)))
-        .collect();
-    let egress_width = egress_column_width(rows.iter());
-    writeln!(
-        out,
-        "{:<36}  {:<20}  {:<ADDRESS_COLUMN_WIDTH$}  {:<13}  {:<egress_width$}  {:<20}  {:<19}  PROJECT PATH",
-        "SESSION ID", "NAME", "ADDRESS", "STATUS", "EGRESS", "TITLE", "LAST ACTIVITY"
-    )?;
-    writeln!(
-        out,
-        "{:-<36}  {:-<20}  {:-<ADDRESS_COLUMN_WIDTH$}  {:-<13}  {:-<egress_width$}  {:-<20}  {:-<19}  {:-<24}",
-        "", "", "", "", "", "", "", ""
-    )?;
-
-    for [
-        id,
-        name,
-        address,
-        status,
-        egress,
-        title,
-        last_activity,
-        project_path,
-    ] in rows
-    {
-        writeln!(
-            out,
-            "{id:<36}  {name:<20}  {address:<ADDRESS_COLUMN_WIDTH$}  {status:<13}  {egress:<egress_width$}  {title:<20}  {last_activity:<19}  {project_path}"
-        )?;
-    }
-
     Ok(())
 }
 
@@ -1230,54 +1120,6 @@ fn boxes_at_own_address(resp: &minimald_rpc::ListSessionsResponse) -> bool {
         .map(|facts| facts.at_fallback)
         .collect();
     fallbacks.contains(&Some(false)) && !fallbacks.contains(&Some(true))
-}
-
-/// The width of the ADDRESS column: the longest IPv4 address.
-const ADDRESS_COLUMN_WIDTH: usize = 15;
-
-/// The width of the EGRESS column: its header, or the longest posture any
-/// row prints, so a posture with a per-box enforcement note keeps the
-/// columns after it aligned.
-fn egress_column_width<'a>(rows: impl Iterator<Item = &'a [String; 8]>) -> usize {
-    rows.map(|row| row[4].len())
-        .fold("EGRESS".len(), usize::max)
-}
-
-/// The `--json` document of one daemon's listing (T110): the reply as it
-/// came, except that each box's network facts move from the reply's map
-/// into that box's own entry, as `loopback_address` and `egress_posture`.
-/// A field the daemon did not report is left out of the entry.
-fn listing_json(
-    resp: &minimald_rpc::ListSessionsResponse,
-) -> Result<serde_json_lenient::Value, anyhow::Error> {
-    let mut document =
-        serde_json_lenient::to_value(resp).context("Failed to serialize session list")?;
-    if let Some(object) = document.as_object_mut() {
-        object.remove("box_networks");
-        if let Some(serde_json_lenient::Value::Array(entries)) = object.get_mut("sessions") {
-            for (entry, session) in entries.iter_mut().zip(&resp.sessions) {
-                let (Some(entry), Some(facts)) =
-                    (entry.as_object_mut(), resp.box_networks.get(&session.id))
-                else {
-                    continue;
-                };
-                if let Some(address) = facts.loopback_address {
-                    entry.insert(
-                        "loopback_address".to_string(),
-                        serde_json_lenient::Value::String(address.to_string()),
-                    );
-                }
-                if let Some(posture) = facts.egress_posture {
-                    entry.insert(
-                        "egress_posture".to_string(),
-                        serde_json_lenient::to_value(posture)
-                            .context("Failed to serialize session list")?,
-                    );
-                }
-            }
-        }
-    }
-    Ok(document)
 }
 
 /// The proxy port the guest reported, or else the first port the VM host
@@ -1318,110 +1160,18 @@ pub(crate) fn proxy_listening_clause(ports: &[u16]) -> String {
     )
 }
 
-/// Adds `hostname_proxy_ports` to one daemon's `--json` object (NET-154):
-/// every port the row names, the preferred first. Left out when `served` is
-/// empty, so a listing with no VM host read keeps the document it always had.
-/// The VM host daemon reports no ports while the proxy is down, so a down
-/// proxy leaves the field out through that empty list. This function reads
-/// no proxy-down verdict of its own.
-fn insert_proxy_ports(
-    document: &mut serde_json_lenient::Value,
-    resp: &minimald_rpc::ListSessionsResponse,
-    served: &[u16],
-) {
-    if served.is_empty() {
-        return;
-    }
-    let ports = hostname_proxy_row_ports(resp.hostname_proxy_port, served);
-    if ports.is_empty() {
-        return;
-    }
-    if let Some(object) = document.as_object_mut() {
-        object.insert(
-            "hostname_proxy_ports".to_string(),
-            serde_json_lenient::Value::Array(
-                ports
-                    .into_iter()
-                    .map(serde_json_lenient::Value::from)
-                    .collect(),
-            ),
-        );
-    }
-}
-
-/// The cells of one session row — id, name, address, status, egress, title,
-/// last activity, project path — shared by the single-VM table
-/// ([`format_ls`]) and the multi-VM one ([`format_ls_across_vms`]), so the
-/// two surfaces present the same session attributes.
-///
-/// The address cell is the host loopback address the box's ports answer
-/// at, and the egress cell is the box's posture in `min session policy`'s
-/// words ([`egress_posture_cell`]).
-/// Each shows `-` when the daemon did not report it (T110).
-fn session_cells(
-    entry: &minimald_rpc::ListSessionsEntry,
-    facts: Option<&minimald_rpc::BoxNetworkFacts>,
-) -> [String; 8] {
-    let id = entry.id.to_string();
-    let name = entry.name.as_deref().unwrap_or("-").to_string();
-    let address = facts
-        .and_then(|facts| facts.loopback_address)
-        .map_or_else(|| "-".to_string(), |address| address.to_string());
-    let status = status_label(entry.status).to_string();
-    let egress = egress_posture_cell(
-        facts.and_then(|facts| facts.egress_posture),
-        entry.host_ip_enforcement,
-    );
-    let project_path = entry
-        .project_path
-        .as_ref()
-        .map(paths::HostAbsPath::to_string)
-        .unwrap_or_else(|| "-".to_string());
-    let (title, last_activity) = match &entry.attrs {
-        Some(attrs) => {
-            let title = attrs
-                .title
-                .as_ref()
-                .map(|t| t.value.as_str())
-                .unwrap_or("-")
-                .to_string();
-            let last = attrs
-                .last_stdout
-                .or(attrs.last_stdin)
-                .map(|dt| {
-                    let local = dt.with_timezone(&chrono::Local);
-                    local.format("%Y-%m-%d %H:%M:%S").to_string()
-                })
-                .unwrap_or_else(|| "-".to_string());
-            (title, last)
-        }
-        None => ("-".to_string(), "-".to_string()),
-    };
-    [
-        id,
-        name,
-        address,
-        status,
-        egress,
-        title,
-        last_activity,
-        project_path,
-    ]
-}
-
 /// The width of the VM column in the multi-VM table: enough for the default
 /// VM's name plus a space, so the common host reads evenly.
 const VM_COLUMN_WIDTH: usize = 8;
 
-/// Format the listing across every VM [`ls_listings`] gathered (NET-057).
+/// Format the host rows of every VM [`ls_listings`] gathered.
 ///
-/// One VM listed is [`format_ls`] verbatim — the output every consumer of
-/// `min ls` has always read, `--json` included, with NET-018's name-surface
-/// verdict on the line `format_ls` prints when that VM's daemon reports its
-/// answerer bound (`surfaces` carries one verdict per listing, as
-/// [`cmd_ls`] computed them). More than one adds the VM per box: a VM
-/// column in the table, the VM inside each `--json` session entry, and
-/// each VM's routing facts (NET-026's discovery lines) prefixed with the
+/// This is the header `min ls` prints above the `min box list --all`
+/// table. One VM listed is [`format_ls`] verbatim, with NET-018's
+/// name-surface verdict on the line `format_ls` prints when that VM's
+/// daemon reports its answerer bound (`surfaces` carries one verdict per
+/// listing, as [`cmd_ls`] computed them). More than one prints each VM's
+/// routing facts (NET-026's discovery lines) prefixed with the
 /// VM they belong to, because on a two-VM host each VM's proxy publishes
 /// on a host port of its own (NET-059) — NET-018's verdict included, per
 /// VM: the host's resolver hook routes the zone to one VM's answerer, so
@@ -1432,22 +1182,20 @@ const VM_COLUMN_WIDTH: usize = 8;
 /// [`cmd_ls`] read each listed VM's own from that VM's control socket: that
 /// VM's `DNS SERVICE` line prints from it when the VM's own daemon reports
 /// no answerer, as [`format_ls`] does for a single VM. A shorter slice than
-/// the listings — a machine mode reads nothing, and a caller that computed
-/// nothing — leaves the VMs it does not cover with no line.
+/// the listings — a caller that computed nothing — leaves the VMs it does
+/// not cover with no line.
 ///
 /// The host's other install facts read as finished, as in [`format_ls`];
 /// [`cmd_ls`] renders through [`format_ls_across_vms_on`] with this host's
 /// own.
 pub fn format_ls_across_vms(
     out: &mut impl std::io::Write,
-    args: &LsArgs,
     listings: &[VmListing],
     surfaces: &[Option<crate::resolver::LiveSurface>],
     vm_answerers: &[Option<minimald_rpc::AnswererStatusReply>],
 ) -> Result<(), anyhow::Error> {
     format_ls_across_vms_on(
         out,
-        args,
         listings,
         surfaces,
         vm_answerers,
@@ -1460,13 +1208,12 @@ pub fn format_ls_across_vms(
 /// ends with the install clause while anything is open on this host.
 pub fn format_ls_across_vms_on(
     out: &mut impl std::io::Write,
-    args: &LsArgs,
     listings: &[VmListing],
     surfaces: &[Option<crate::resolver::LiveSurface>],
     vm_answerers: &[Option<minimald_rpc::AnswererStatusReply>],
     host: crate::resolver::HostInstall,
 ) -> Result<(), anyhow::Error> {
-    format_ls_across_vms_with_proxy_ports_on(out, args, listings, surfaces, vm_answerers, &[], host)
+    format_ls_across_vms_with_proxy_ports_on(out, listings, surfaces, vm_answerers, &[], host)
 }
 
 /// [`format_ls_across_vms_on`] with each listed VM's served proxy ports
@@ -1475,7 +1222,6 @@ pub fn format_ls_across_vms_on(
 /// reports, as [`format_ls_with_proxy_ports_on`] does for one VM.
 pub(crate) fn format_ls_across_vms_with_proxy_ports_on(
     out: &mut impl std::io::Write,
-    args: &LsArgs,
     listings: &[VmListing],
     surfaces: &[Option<crate::resolver::LiveSurface>],
     vm_answerers: &[Option<minimald_rpc::AnswererStatusReply>],
@@ -1484,17 +1230,15 @@ pub(crate) fn format_ls_across_vms_with_proxy_ports_on(
 ) -> Result<(), anyhow::Error> {
     let ports_at = |index: usize| vm_proxy_ports.get(index).map_or(&[][..], Vec::as_slice);
     // The verdict of the listing at `index`, `None` when the caller passed
-    // none for it — a machine mode never prints the line, and a direct
-    // caller may have computed nothing.
+    // none for it: a direct caller may have computed nothing.
     let surface_at = |index: usize| surfaces.get(index).cloned().flatten();
     // The host answerer's state for the listing at `index`, `None` when no
-    // read was made for that VM — a machine mode reads nothing, and a
-    // socket or daemon that did not answer keeps the same silence.
+    // read was made for that VM: a socket or daemon that did not answer
+    // keeps the same silence.
     let answerer_at = |index: usize| vm_answerers.get(index).cloned().flatten();
     if let [only] = listings {
         return format_ls_with_proxy_ports_on(
             out,
-            args,
             &only.resp,
             surface_at(0),
             answerer_at(0),
@@ -1507,7 +1251,6 @@ pub(crate) fn format_ls_across_vms_with_proxy_ports_on(
         // from a direct caller; render it as the empty listing it is.
         return format_ls_on(
             out,
-            args,
             &minimald_rpc::ListSessionsResponse {
                 resource_pool: None,
                 sessions: Vec::new(),
@@ -1525,59 +1268,7 @@ pub(crate) fn format_ls_across_vms_with_proxy_ports_on(
         );
     }
 
-    if args.json {
-        // One object, not one per VM: the top-level shape `min ls --json` has
-        // always printed, so a consumer parsing `.sessions` keeps working on a
-        // multi-VM host — it finds every VM's boxes in that one array, each
-        // entry carrying the VM it lives on (the attribution NET-057 adds to
-        // the table, on the surface a pipeline reads). The facts the
-        // single-VM object carries per daemon — resource pool, the routing
-        // ports, the build — cannot sit at the top level once there are
-        // several, so each VM keeps its own object under `vms`, named by
-        // `"vm"` the same way.
-        let mut sessions = Vec::new();
-        let mut vms = Vec::new();
-        for (index, listing) in listings.iter().enumerate() {
-            let mut reply = listing_json(&listing.resp)?;
-            insert_proxy_ports(&mut reply, &listing.resp, ports_at(index));
-            let mut object = match reply {
-                serde_json_lenient::Value::Object(map) => map,
-                other => anyhow::bail!("session list did not serialize to an object: {other}"),
-            };
-            let vm = serde_json_lenient::Value::String(listing.vm.clone());
-            // Whether the VM is up (NET-152): a stopped VM's boxes are listed
-            // from its persisted records, each entry and the VM's own object
-            // saying so.
-            let vm_running = serde_json_lenient::Value::Bool(listing.running);
-            // The sessions move into the one array with the VM inside each;
-            // the rest of the reply stays as that VM's own object.
-            let vm_sessions = object
-                .remove("sessions")
-                .unwrap_or(serde_json_lenient::Value::Array(Vec::new()));
-            if let serde_json_lenient::Value::Array(entries) = vm_sessions {
-                for mut entry in entries {
-                    if let serde_json_lenient::Value::Object(map) = &mut entry {
-                        map.insert("vm".to_string(), vm.clone());
-                        map.insert("vm_running".to_string(), vm_running.clone());
-                    }
-                    sessions.push(entry);
-                }
-            }
-            object.insert("vm".to_string(), vm);
-            object.insert("vm_running".to_string(), vm_running);
-            vms.push(serde_json_lenient::Value::Object(object));
-        }
-        let json = serde_json_lenient::json!({
-            "sessions": sessions,
-            "vms": vms,
-        });
-        let json = serde_json_lenient::to_string_pretty(&json)
-            .context("Failed to serialize session list")?;
-        writeln!(out, "{json}")?;
-        return Ok(());
-    }
-
-    if !args.raw {
+    {
         // Each VM's own facts, one line each, named by the VM they belong
         // to — the same words the single-VM listing prints for them.
         let mut facts = 0;
@@ -1689,8 +1380,7 @@ pub(crate) fn format_ls_across_vms_with_proxy_ports_on(
             // not bound, or a caller that computed nothing — prints
             // nothing: the port lines above already tell that story, and
             // the advisory the activation path prints (NET-122) says how to
-            // get from one surface to the other. `--raw` and `--json` stay
-            // machine-readable-only, as for the ports.
+            // get from one surface to the other.
             if let Some(surface) = surface {
                 writeln!(
                     out,
@@ -1713,83 +1403,6 @@ pub(crate) fn format_ls_across_vms_with_proxy_ports_on(
         if facts > 0 {
             writeln!(out)?;
         }
-    }
-
-    let any_sessions = listings
-        .iter()
-        .any(|listing| !listing.resp.sessions.is_empty());
-    if !any_sessions {
-        if !args.raw {
-            writeln!(out, "No active sessions.")?;
-        }
-        return Ok(());
-    }
-
-    if args.raw {
-        // Bare ids only — one per box, across every VM.
-        for listing in listings {
-            for entry in &listing.resp.sessions {
-                writeln!(out, "{}", entry.id)?;
-            }
-        }
-        return Ok(());
-    }
-
-    // Format as a table, the single-VM columns with the VM each box lives on
-    // leading them (NET-057: the listing shows the VM per box).
-    // A stopped VM's cell says so (NET-152), so its boxes read as on a VM
-    // that is down rather than as boxes that stopped on a running one.
-    let rows: Vec<(String, [String; 8])> = listings
-        .iter()
-        .flat_map(|listing| {
-            let vm = if listing.running {
-                listing.vm.clone()
-            } else {
-                format!("{} (stopped)", listing.vm)
-            };
-            listing.resp.sessions.iter().map(move |entry| {
-                (
-                    vm.clone(),
-                    session_cells(entry, listing.resp.box_networks.get(&entry.id)),
-                )
-            })
-        })
-        .collect();
-    let egress_width = egress_column_width(rows.iter().map(|(_, row)| row));
-    let vm_width = rows
-        .iter()
-        .map(|(vm, _)| vm.chars().count())
-        .max()
-        .unwrap_or(0)
-        .max(VM_COLUMN_WIDTH);
-    writeln!(
-        out,
-        "{:<vm_width$}  {:<36}  {:<20}  {:<ADDRESS_COLUMN_WIDTH$}  {:<13}  {:<egress_width$}  {:<20}  {:<19}  PROJECT PATH",
-        "VM", "SESSION ID", "NAME", "ADDRESS", "STATUS", "EGRESS", "TITLE", "LAST ACTIVITY",
-    )?;
-    writeln!(
-        out,
-        "{:-<vm_width$}  {:-<36}  {:-<20}  {:-<ADDRESS_COLUMN_WIDTH$}  {:-<13}  {:-<egress_width$}  {:-<20}  {:-<19}  {:-<24}",
-        "", "", "", "", "", "", "", "", "",
-    )?;
-    for (
-        vm,
-        [
-            id,
-            name,
-            address,
-            status,
-            egress,
-            title,
-            last_activity,
-            project_path,
-        ],
-    ) in rows
-    {
-        writeln!(
-            out,
-            "{vm:<vm_width$}  {id:<36}  {name:<20}  {address:<ADDRESS_COLUMN_WIDTH$}  {status:<13}  {egress:<egress_width$}  {title:<20}  {last_activity:<19}  {project_path}",
-        )?;
     }
 
     Ok(())
@@ -1920,16 +1533,10 @@ mod tests {
         }
     }
 
-    fn render(
-        json: bool,
-        raw: bool,
-        listings: &[super::VmListing],
-        ports: &[Option<Vec<u16>>],
-    ) -> String {
+    fn render(listings: &[super::VmListing], ports: &[Option<Vec<u16>>]) -> String {
         let mut out = Vec::new();
         super::format_ls_across_vms_with_mirrors_on(
             &mut out,
-            &crate::cli::LsArgs { raw, json },
             listings,
             &[],
             &[],
@@ -1942,12 +1549,11 @@ mod tests {
     }
 
     // T126 (NET-138): `min ls` prints one `MIRROR PORTS` row per VM that
-    // reports collided mirror ports, one sentence per port, and `--json`
-    // carries `mirror_collisions` per VM.
+    // reports collided mirror ports, one sentence per port.
     #[test]
     fn ls_shows_mirror_collisions() {
         let one = [listing("default")];
-        let table = render(false, false, &one, &[Some(vec![8080, 9090])]);
+        let table = render(&one, &[Some(vec![8080, 9090])]);
         assert!(
             table.lines().any(|line| line
                 == "MIRROR PORTS:  default  port 8080 is held by another program on this \
@@ -1955,15 +1561,14 @@ mod tests {
                     another program on this machine, so a host_ip box cannot open it here."),
             "the row names each port: {table}"
         );
-        assert!(!render(false, false, &one, &[Some(Vec::new())]).contains("MIRROR PORTS"));
-        assert!(!render(false, false, &one, &[None]).contains("MIRROR PORTS"));
-        assert!(!render(false, true, &one, &[Some(vec![8080])]).contains("MIRROR PORTS"));
+        assert!(!render(&one, &[Some(Vec::new())]).contains("MIRROR PORTS"));
+        assert!(!render(&one, &[None]).contains("MIRROR PORTS"));
 
         // A running VM host that gave no answer says so, and never looks
         // like a VM with no collisions. A stopped VM prints no row.
         let mut vm_host = listing("default");
         vm_host.control_sock = Some(std::path::PathBuf::from("/nonexistent/control.sock"));
-        let table = render(false, false, std::slice::from_ref(&vm_host), &[None]);
+        let table = render(std::slice::from_ref(&vm_host), &[None]);
         assert!(
             table.lines().any(|line| line
                 == "MIRROR PORTS:  default  the VM did not report which ports are held by \
@@ -1971,30 +1576,10 @@ mod tests {
             "an unread VM host is named: {table}"
         );
         vm_host.running = false;
-        assert!(!render(false, false, &[vm_host], &[None]).contains("MIRROR PORTS"));
-
-        let json: serde_json_lenient::Value =
-            serde_json_lenient::from_str(&render(true, false, &one, &[Some(vec![8080])]))
-                .expect("--json is JSON");
-        assert_eq!(json["mirror_collisions"], serde_json_lenient::json!([8080]));
-        // A VM that gave no answer carries `null`, never an empty list.
-        let json: serde_json_lenient::Value =
-            serde_json_lenient::from_str(&render(true, false, &one, &[None]))
-                .expect("--json is JSON");
-        assert!(
-            json["mirror_collisions"].is_null(),
-            "no answer is null: {json}"
-        );
-        // A native host makes no read, so `--json` carries no field.
-        let json: serde_json_lenient::Value =
-            serde_json_lenient::from_str(&render(true, false, &one, &[])).expect("--json is JSON");
-        assert!(
-            json.get("mirror_collisions").is_none(),
-            "no read, no field: {json}"
-        );
+        assert!(!render(&[vm_host], &[None]).contains("MIRROR PORTS"));
 
         let two = [listing("default"), listing("work")];
-        let table = render(false, false, &two, &[None, Some(vec![3000])]);
+        let table = render(&two, &[None, Some(vec![3000])]);
         let rows: Vec<&str> = table
             .lines()
             .filter(|line| line.starts_with("MIRROR PORTS:"))
@@ -2005,23 +1590,6 @@ mod tests {
                 "MIRROR PORTS:  work  port 3000 is held by another program on this machine, \
                  so a host_ip box cannot open it here."
             ]
-        );
-        let json: serde_json_lenient::Value = serde_json_lenient::from_str(&render(
-            true,
-            false,
-            &two,
-            &[Some(Vec::new()), Some(vec![3000])],
-        ))
-        .expect("--json is JSON");
-        assert_eq!(json["vms"][0]["vm"], "default");
-        assert_eq!(
-            json["vms"][0]["mirror_collisions"],
-            serde_json_lenient::json!([])
-        );
-        assert_eq!(json["vms"][1]["vm"], "work");
-        assert_eq!(
-            json["vms"][1]["mirror_collisions"],
-            serde_json_lenient::json!([3000])
         );
     }
 }
