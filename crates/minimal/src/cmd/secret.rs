@@ -937,36 +937,205 @@ fn injection(rule: &StoreRuleConfig) -> String {
 }
 
 /// `min secret rm`.
-pub fn cmd_secret_rm(_global: &GlobalArgs, args: SecretRmArgs) -> anyhow::Result<()> {
-    run_rm(&HostStore, &args, &mut std::io::stdout().lock())
+pub fn cmd_secret_rm(global: &GlobalArgs, args: SecretRmArgs) -> anyhow::Result<()> {
+    let path = crate::config::user_config_path(global);
+    let can_ask = !global.no_input && std::io::stdin().is_terminal();
+    let id = args.id.clone();
+    let mut confirm = |rule: &str| confirm_rule_removal(&id, rule);
+    run_rm_with_rule(
+        &HostStore,
+        &args,
+        &mut std::io::stdout().lock(),
+        Some(RmRuleTarget {
+            path: &path,
+            can_ask,
+            confirm: &mut confirm,
+            notice: &mut std::io::stderr(),
+        }),
+    )
 }
 
-/// `rm` against `store`.
+/// Show `rule` on stderr and ask on the terminal whether to remove the
+/// secret `id` and its rule. The answer defaults to no.
+fn confirm_rule_removal(id: &str, rule: &str) -> anyhow::Result<bool> {
+    eprintln!("{rule}");
+    inquire::Confirm::new(&format!("Remove the secret {id} and its rule?"))
+        .with_default(false)
+        .prompt()
+        .context("min secret rm did not read the answer from the terminal")
+}
+
+/// Where `rm` finds the rule it removes with the item, and how it asks.
+pub(crate) struct RmRuleTarget<'a> {
+    /// The user-level client configuration.
+    pub path: &'a Path,
+    /// Whether a terminal can answer the question.
+    pub can_ask: bool,
+    /// Show the rule and ask the person at the terminal. `true` removes it.
+    pub confirm: &'a mut dyn FnMut(&str) -> anyhow::Result<bool>,
+    /// Where `--yes` says which rule it removes.
+    pub notice: &'a mut dyn Write,
+}
+
+/// `rm` against `store`, with no rule file: [`run_rm_with_rule`] with no
+/// configuration.
+#[cfg(test)]
 pub(crate) fn run_rm(
     store: &dyn SecretStore,
     args: &SecretRmArgs,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    check_id(RM, &args.id)?;
+    run_rm_with_rule(store, args, out, None)
+}
+
+/// `rm` against `store`. With `target`, the item's rule in the user's
+/// configuration goes with it: the `[secret-store-rules.<id>]` rule for
+/// this store, the one `set` writes. The organization's rules are not in
+/// that file, so they stay. Removing the rule needs a confirmation at the
+/// terminal or `--yes`. The rule is removed first and put back when the
+/// item is not removed, so the two go together or not at all.
+pub(crate) fn run_rm_with_rule(
+    store: &dyn SecretStore,
+    args: &SecretRmArgs,
+    out: &mut dyn Write,
+    target: Option<RmRuleTarget<'_>>,
+) -> anyhow::Result<()> {
+    let id = &args.id;
+    check_id(RM, id)?;
     check_store(RM, args.store.as_deref())?;
-    let removed = store.remove(&args.id).map_err(|e| {
-        let message = if matches!(e, StoreError::ChangeUnsettled { .. }) {
-            format!("min secret rm cannot tell whether it removed {}", args.id)
-        } else {
-            format!("min secret rm did not remove {}", args.id)
-        };
-        anyhow::Error::new(e).context(message)
-    })?;
-    if !removed {
+    let snapshot = match target {
+        None => None,
+        Some(target) => remove_rule_for_rm(store, args, target)?,
+    };
+    let removed = store.remove(id);
+    // Review finding 4759543025: when the store cannot say whether the item
+    // went, the rule stays removed. A rule with no item would hand its
+    // registration to the next `set` of this name, and an item with no rule
+    // is only refused at its next use.
+    if let (Err(e @ StoreError::ChangeUnsettled { .. }), Some((path, _))) = (&removed, &snapshot) {
+        tracing::warn!(%id, error = %e, "secret-store rule kept removed: the item's state is unknown");
+        let detail = e.to_string();
         bail!(
-            "There is no secret named {} in {}. Run `min secret list` to see the stored names.",
-            args.id,
-            store.place()
+            "min secret rm cannot tell whether it removed {id}: {}. It removed the rule for \
+             {id} from {path}. Run `min secret list` to see whether {id} is still stored.",
+            detail.trim_end_matches('.'),
+            path = path.display()
         );
     }
-    tracing::info!(store = store.name(), id = %args.id, "secret removed");
-    writeln!(out, "Removed {} from {}.", args.id, store.place())?;
+    let removed = removed.map_err(|e| {
+        let message = if matches!(e, StoreError::ChangeUnsettled { .. }) {
+            format!("min secret rm cannot tell whether it removed {id}")
+        } else {
+            format!("min secret rm did not remove {id}")
+        };
+        anyhow::Error::new(e).context(message)
+    });
+    // Owner ruling (Karl, 2026-12-01): with the item already gone, the
+    // rule that outlived it goes too, after the same confirmation, and
+    // `rm` says so. Putting it back would leave a rule nothing removes.
+    if let (Ok(false), Some((path, _))) = (&removed, &snapshot) {
+        tracing::info!(%id, file = %path.display(), "orphaned secret-store rule removed");
+        writeln!(out, "There was no secret named {id} in {}.", store.place())?;
+        writeln!(out, "Removed the rule for {id} from {}.", path.display())?;
+        return Ok(());
+    }
+    let failure = match removed {
+        Ok(true) => None,
+        Ok(false) => Some(anyhow::anyhow!(
+            "There is no secret named {id} in {}. Run `min secret list` to see the stored names.",
+            store.place()
+        )),
+        Err(e) => Some(e),
+    };
+    if let Some(failure) = failure {
+        let Some((path, snapshot)) = &snapshot else {
+            return Err(failure);
+        };
+        let failure = format!("{failure:#}");
+        let failure = failure.trim_end_matches('.');
+        bail!(match crate::config::restore_config(snapshot) {
+            Ok(()) => {
+                tracing::info!(%id, file = %path.display(), "secret-store rule restored");
+                format!(
+                    "{failure}. The rule for {id} in {} is back as it was.",
+                    path.display()
+                )
+            }
+            Err(restore) => {
+                tracing::warn!(%id, error = %restore, "secret-store rule not restored");
+                format!(
+                    "{failure}. min secret rm removed the rule for {id} from {path}, and did not \
+                     put it back: {restore:#}. If {path} has no [secret-store-rules.{id}] table \
+                     now, add it again to keep the rule.",
+                    path = path.display()
+                )
+            }
+        });
+    }
+    tracing::info!(store = store.name(), %id, "secret removed");
+    writeln!(out, "Removed {id} from {}.", store.place())?;
+    if let Some((path, _)) = &snapshot {
+        writeln!(out, "Removed the rule for {id} from {}.", path.display())?;
+    }
     Ok(())
+}
+
+/// Removes the rule for `args.id` that `rm` takes with the item, after the
+/// confirmation, and returns what the removal changed. `None` when the file
+/// holds no rule for the item in this store.
+fn remove_rule_for_rm(
+    store: &dyn SecretStore,
+    args: &SecretRmArgs,
+    target: RmRuleTarget<'_>,
+) -> anyhow::Result<Option<(PathBuf, crate::config::ConfigSnapshot)>> {
+    let id = &args.id;
+    let path = target.path;
+    // Review finding 4759543046: a file `rm` cannot read may hold the item's
+    // rule, and removing the item alone would leave that rule behind, so
+    // `rm` refuses and names the file.
+    let (_, rules) = crate::config::read_config_parts(path).with_context(|| {
+        format!(
+            "min secret rm removed nothing: it did not read the rules in {path}, which can hold \
+             the rule for {id}. Fix {path}, and run the command again",
+            path = path.display()
+        )
+    })?;
+    let Some(rule) = rules.get(id) else {
+        return Ok(None);
+    };
+    // A rule for another store with the same identifier is not this
+    // item's rule.
+    if rule.store.as_deref().unwrap_or(NATIVE_STORE) != store.name() {
+        return Ok(None);
+    }
+    let shown = format!(
+        "{} has a secret-store rule for {id}:\n{}",
+        path.display(),
+        rule_lines(rule)
+    );
+    if args.yes {
+        writeln!(
+            target.notice,
+            "min secret rm removes the rule for {id} in {} with the secret.",
+            path.display()
+        )?;
+    } else if !target.can_ask {
+        bail!(
+            "min secret rm removed nothing: it cannot ask you to confirm removing the rule.\n\
+             {shown}\n\
+             Run the command again with --yes to remove the secret and its rule."
+        );
+    } else if !(target.confirm)(&shown)? {
+        bail!("min secret rm removed nothing: the secret {id} and its rule are unchanged.");
+    }
+    let snapshot = crate::config::remove_store_rule(path, id, rule).with_context(|| {
+        format!(
+            "min secret rm removed nothing: it did not remove the rule for {id} from {}",
+            path.display()
+        )
+    })?;
+    tracing::info!(%id, file = %path.display(), "secret-store rule removed");
+    Ok(snapshot.map(|snapshot| (path.to_path_buf(), snapshot)))
 }
 
 #[cfg(test)]
@@ -1444,6 +1613,7 @@ mod tests {
         let args = SecretRmArgs {
             id: "claude".into(),
             store: None,
+            yes: false,
         };
         let mut out = Vec::new();
         run_rm(&store, &args, &mut out).unwrap();
@@ -1483,6 +1653,7 @@ mod tests {
         let rm = SecretRmArgs {
             id: "claude".into(),
             store: Some("gatehouse".into()),
+            yes: false,
         };
         let text = format!("{:#}", run_rm(&store, &rm, &mut out).expect_err("refused"));
         assert!(text.starts_with("min secret rm refused"), "{text}");
@@ -1596,6 +1767,7 @@ sentry
         let args = SecretRmArgs {
             id: "claude".into(),
             store: None,
+            yes: false,
         };
         let mut out = Vec::new();
         run_rm(&store, &args, &mut out).unwrap();
@@ -1609,6 +1781,247 @@ sentry
             "There is no secret named claude in the keychain store. \
              Run `min secret list` to see the stored names."
         );
+    }
+
+    /// A config.toml with the rule `set` writes for `claude`, a rule for
+    /// another item, and a rule for `op` in another store.
+    const RM_RULES: &str = "[secret-store-rules.claude]\n\
+        authorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\n\n\
+        [secret-store-rules.other]\nauthorities = [\"api.example.com\"]\nheader = \"X-Key\"\n\n\
+        [secret-store-rules.op]\nstore = \"1password\"\n\
+        authorities = [\"api.openai.com\"]\nheader = \"Authorization\"\n";
+
+    fn rm_args(id: &str, yes: bool) -> SecretRmArgs {
+        SecretRmArgs {
+            id: id.into(),
+            store: None,
+            yes,
+        }
+    }
+
+    /// `rm` of `args` with the rule file at `path`, a terminal when
+    /// `can_ask`, and `answer` to the question. Returns the result, stdout,
+    /// the notice and the question shown, if any.
+    fn rm_with_rule(
+        store: &dyn SecretStore,
+        args: &SecretRmArgs,
+        path: &Path,
+        can_ask: bool,
+        answer: bool,
+    ) -> (anyhow::Result<()>, String, String, Option<String>) {
+        let mut out = Vec::new();
+        let mut notice = Vec::new();
+        let mut shown = None;
+        let mut confirm = |rule: &str| {
+            shown = Some(rule.to_owned());
+            Ok(answer)
+        };
+        let result = run_rm_with_rule(
+            store,
+            args,
+            &mut out,
+            Some(RmRuleTarget {
+                path,
+                can_ask,
+                confirm: &mut confirm,
+                notice: &mut notice,
+            }),
+        );
+        (
+            result,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(notice).unwrap(),
+            shown,
+        )
+    }
+
+    // gominimal/arch#209 (638b24f): `rm` removes the item and the rule
+    // `set` wrote for it, after a confirmation or with --yes. Off a
+    // terminal without --yes it changes nothing, and a rule for another
+    // item or another store stays.
+    #[test]
+    fn secret_rm_removes_its_rule_with_the_item() {
+        let (_dir, proxy) = proxy();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, RM_RULES).unwrap();
+        let store = MemorySecretStore::default();
+        set_from_stdin(&store, &["claude"], &proxy, "v").0.unwrap();
+
+        // No terminal and no --yes: refused, and nothing changes.
+        let (result, out, _, shown) =
+            rm_with_rule(&store, &rm_args("claude", false), &path, false, true);
+        let err = result.expect_err("refused");
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "min secret rm removed nothing: it cannot ask you to confirm removing the rule.\n\
+                 {} has a secret-store rule for claude:\n  authorities: api.anthropic.com\n  \
+                 injection:   header x-api-key\n  consent:     none\n\
+                 Run the command again with --yes to remove the secret and its rule.",
+                path.display()
+            )
+        );
+        assert!(out.is_empty() && shown.is_none());
+        assert!(store.value("claude").is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), RM_RULES);
+
+        // A no at the terminal: nothing changes.
+        let (result, _, _, shown) =
+            rm_with_rule(&store, &rm_args("claude", false), &path, true, false);
+        assert_eq!(
+            format!("{:#}", result.expect_err("declined")),
+            "min secret rm removed nothing: the secret claude and its rule are unchanged."
+        );
+        assert!(shown.unwrap().contains("authorities: api.anthropic.com"));
+        assert!(store.value("claude").is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), RM_RULES);
+
+        // A yes: the item and its rule go, and the other rules stay.
+        let (result, out, notice, _) =
+            rm_with_rule(&store, &rm_args("claude", false), &path, true, true);
+        result.unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "Removed claude from the keychain store.\nRemoved the rule for claude from {}.\n",
+                path.display()
+            )
+        );
+        assert!(notice.is_empty());
+        assert!(store.value("claude").is_none());
+        let rules = written_rules(&path);
+        assert!(!rules.contains_key("claude"));
+        assert!(rules.contains_key("other") && rules.contains_key("op"));
+
+        // --yes off a terminal: one notice line, and no question.
+        std::fs::write(&path, RM_RULES).unwrap();
+        set_from_stdin(&store, &["claude"], &proxy, "v").0.unwrap();
+        let (result, _, notice, shown) =
+            rm_with_rule(&store, &rm_args("claude", true), &path, false, false);
+        result.unwrap();
+        assert!(shown.is_none());
+        assert_eq!(
+            notice,
+            format!(
+                "min secret rm removes the rule for claude in {} with the secret.\n",
+                path.display()
+            )
+        );
+        assert!(store.value("claude").is_none());
+        assert!(!written_rules(&path).contains_key("claude"));
+
+        // A rule for another store is not this item's: no question, and it
+        // stays.
+        set_from_stdin(&store, &["op"], &proxy, "v").0.unwrap();
+        let (result, out, _, shown) =
+            rm_with_rule(&store, &rm_args("op", false), &path, false, false);
+        result.unwrap();
+        assert!(shown.is_none());
+        assert_eq!(out, "Removed op from the keychain store.\n");
+        assert!(written_rules(&path).contains_key("op"));
+    }
+
+    // When the store refuses to remove the item, the rule is put back, so
+    // the item keeps its rule.
+    #[test]
+    fn secret_rm_puts_the_rule_back_when_the_item_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, RM_RULES).unwrap();
+        let (result, out, _, _) = rm_with_rule(
+            &RefusingStore,
+            &rm_args("claude", true),
+            &path,
+            false,
+            false,
+        );
+        let message = format!("{:#}", result.expect_err("refused"));
+        assert!(
+            message.starts_with("min secret rm did not remove claude"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&format!(
+                "The rule for claude in {} is back as it was.",
+                path.display()
+            )),
+            "{message}"
+        );
+        assert!(out.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), RM_RULES);
+    }
+
+    // BEP-053: an edit made to the file after the rule went is kept, and
+    // the message says the rule is not back and how to keep it.
+    #[test]
+    fn secret_rm_keeps_a_later_edit_when_the_item_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, RM_RULES).unwrap();
+        let store = EditingStore(path.clone());
+        let (result, out, _, _) =
+            rm_with_rule(&store, &rm_args("claude", true), &path, false, false);
+        let message = format!("{:#}", result.expect_err("refused"));
+        assert!(message.contains("did not put it back"), "{message}");
+        assert!(
+            message.ends_with(&format!(
+                "If {} has no [secret-store-rules.claude] table now, add it again to keep the rule.",
+                path.display()
+            )),
+            "{message}"
+        );
+        assert!(out.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# edited\n");
+    }
+
+    // Owner ruling (Karl, 2026-12-01): with the item already gone, `rm`
+    // removes the rule that outlived it, after the same confirmation, and
+    // says so. Off a terminal without --yes it still changes nothing.
+    #[test]
+    fn secret_rm_removes_an_orphaned_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, RM_RULES).unwrap();
+        let store = MemorySecretStore::default();
+
+        let (result, out, _, _) =
+            rm_with_rule(&store, &rm_args("claude", false), &path, false, false);
+        assert!(result.is_err());
+        assert!(out.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), RM_RULES);
+
+        let (result, out, _, shown) =
+            rm_with_rule(&store, &rm_args("claude", false), &path, true, true);
+        result.unwrap();
+        assert!(shown.is_some(), "rm asks before it removes the rule");
+        assert_eq!(
+            out,
+            format!(
+                "There was no secret named claude in the keychain store.\n\
+                 Removed the rule for claude from {}.\n",
+                path.display()
+            )
+        );
+        let rules = written_rules(&path);
+        assert!(!rules.contains_key("claude"));
+        assert!(rules.contains_key("other"));
+    }
+
+    // With no rule for the item, `rm` asks nothing, off a terminal too.
+    #[test]
+    fn secret_rm_without_a_rule_asks_nothing() {
+        let (_dir, proxy) = proxy();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let store = MemorySecretStore::default();
+        set_from_stdin(&store, &["claude"], &proxy, "v").0.unwrap();
+        let (result, out, notice, shown) =
+            rm_with_rule(&store, &rm_args("claude", false), &path, false, false);
+        result.unwrap();
+        assert_eq!(out, "Removed claude from the keychain store.\n");
+        assert!(notice.is_empty() && shown.is_none());
+        assert!(!path.exists());
     }
 
     #[test]
@@ -2496,7 +2909,30 @@ attributes:
             Ok(Vec::new())
         }
         fn remove(&self, _: &str) -> Result<bool, StoreError> {
-            Ok(false)
+            Err(StoreError::Refused {
+                store: NATIVE_STORE,
+                action: "remove the item",
+                detail: "the keychain is locked".into(),
+            })
+        }
+    }
+
+    /// A store that refuses to remove the item after another program
+    /// edited the configuration at its path.
+    struct EditingStore(PathBuf);
+    impl SecretStore for EditingStore {
+        fn name(&self) -> &'static str {
+            NATIVE_STORE
+        }
+        fn set(&self, _: &str, _: &[u8], _: &Path) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn list(&self, _: &Path) -> Result<Vec<bep::store::ItemInfo>, StoreError> {
+            Ok(Vec::new())
+        }
+        fn remove(&self, _: &str) -> Result<bool, StoreError> {
+            std::fs::write(&self.0, "# edited\n").unwrap();
+            RefusingStore.remove("")
         }
     }
 
@@ -2522,6 +2958,37 @@ attributes:
                 detail: "Secret Service did not answer in 60 s".into(),
             }
         }
+    }
+
+    // Review finding 4759543025: when the store cannot say whether the item
+    // went, `rm` keeps the rule removed and says the item's state is
+    // unknown, so no rule outlives its item.
+    #[test]
+    fn secret_rm_unsettled_keeps_the_rule_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, RM_RULES).unwrap();
+        let (result, out, _, _) = rm_with_rule(
+            &UnansweredStore,
+            &rm_args("claude", true),
+            &path,
+            false,
+            false,
+        );
+        assert_eq!(
+            format!("{:#}", result.expect_err("unsettled")),
+            format!(
+                "min secret rm cannot tell whether it removed claude: Secret Service did not \
+                 answer in 60 s. Secret Service can still make the change, or it made a part of \
+                 it. Run the command again. It removed the rule for claude from {}. Run `min \
+                 secret list` to see whether claude is still stored.",
+                path.display()
+            )
+        );
+        assert!(out.is_empty());
+        let rules = written_rules(&path);
+        assert!(!rules.contains_key("claude"));
+        assert!(rules.contains_key("other"));
     }
 
     // A change that got no answer can still be made, so neither command
@@ -2554,6 +3021,7 @@ attributes:
         let args = SecretRmArgs {
             id: "claude".into(),
             store: None,
+            yes: false,
         };
         let mut out = Vec::new();
         assert_eq!(
