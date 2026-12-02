@@ -488,10 +488,13 @@ impl<'lc, SP: SourceProvider, LC: LayerCache> ChainLoader<'lc, SP, LC> {
         upstream: &Upstream,
         params: Option<HashMap<String, args::DiskArg>>,
     ) -> Result<Layer, Error> {
-        if let Some(scope) = &self.scope {
-            scope.check_link(&upstream.link)?;
-        }
-        let origin = upstream.link.as_spec_origin().unwrap();
+        // For a box, the link as the scope resolves it (`..` resolved by
+        // name), judged before anything at it is resolved or read.
+        let link = match &self.scope {
+            Some(scope) => scope.resolve_link(&upstream.link)?,
+            None => upstream.link.clone(),
+        };
+        let origin = link.as_spec_origin().unwrap();
         let src_path = self.resolve_source(&origin)?;
         let load_opts = LoadOptions {
             minimal_lib_path: self.minimal_lib_path.clone(),
@@ -1654,6 +1657,41 @@ mod tests {
         assert!(reason.contains("`..`"), "{reason}");
         let host = load_on_host(&mut SourceProviderFake(HashMap::new()), &ws).unwrap();
         assert_eq!(package_names(&host), vec!["outside-only", "mine"]);
+    }
+
+    /// The `.minimal/` layout names a directory beside it with `..`: one
+    /// that stays inside the workspace loads, one that climbs out of it is
+    /// refused.
+    #[test]
+    fn box_chain_resolves_dot_dot_from_the_dot_minimal_layout() {
+        let (_dir, ws, _) = workspace_beside_a_layer();
+        std::fs::create_dir_all(ws.join(".minimal")).unwrap();
+        std::fs::create_dir_all(ws.join("pkgs")).unwrap();
+        write_package(&ws.join("pkgs"), "vendored");
+        let mfile = ws.join(".minimal").join(MFILE_NAME);
+        std::fs::write(&mfile, "[upstream]\ndir = \"../pkgs\"\n").unwrap();
+
+        let graph = load_for_box(&mut SourceProviderFake(HashMap::new()), &ws).unwrap();
+        assert!(
+            package_names(&graph).contains(&"vendored".to_string()),
+            "{:?}",
+            package_names(&graph)
+        );
+
+        std::fs::write(&mfile, "[upstream]\ndir = \"../../outside\"\n").unwrap();
+        let (link, reason) =
+            assert_link_refused(load_for_box(&mut SourceProviderFake(HashMap::new()), &ws));
+        assert_eq!(
+            link,
+            std::path::Path::new(".minimal/../../outside")
+                .display()
+                .to_string()
+        );
+        assert!(reason.contains("`..`"), "{reason}");
+        // The negative control: on the host the same file loads the layer
+        // outside.
+        let host = load_on_host(&mut SourceProviderFake(HashMap::new()), &ws).unwrap();
+        assert!(package_names(&host).contains(&"outside-only".to_string()));
     }
 
     #[test]

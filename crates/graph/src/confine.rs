@@ -46,16 +46,26 @@ impl BoxScope {
     }
 
     /// Refuses `link` unless the box may follow it: a directory beneath the
-    /// workspace, reached through no `..` and no symlink, or a repository
+    /// workspace once its `..` is resolved by name, reached through no
+    /// symlink, or a repository
     /// by a network URL. The refusal names the link as the layer wrote it
     /// and why, and reads nothing at the place it names.
     pub fn check_link(&self, link: &LinkConfig) -> Result<(), Error> {
+        self.resolve_link(link).map(|_| ())
+    }
+
+    /// [`Self::check_link`], giving back the link the load follows: a
+    /// directory beneath the workspace with its `..` resolved by name
+    /// (`.minimal/../pkgs` is `pkgs`), and any other link as it is.
+    pub fn resolve_link(&self, link: &LinkConfig) -> Result<LinkConfig, Error> {
         if self.local_links == LocalLinks::Follow {
-            return Ok(());
+            return Ok(link.clone());
         }
         match link {
-            LinkConfig::Dir { dir } => self.check_dir(dir),
-            LinkConfig::Git { repo, .. } => check_remote(repo),
+            LinkConfig::Dir { dir } => Ok(LinkConfig::Dir {
+                dir: self.resolve_dir(dir)?.to_string_lossy().into_owned(),
+            }),
+            LinkConfig::Git { repo, .. } => check_remote(repo).map(|()| link.clone()),
         }
     }
 
@@ -71,7 +81,7 @@ impl BoxScope {
         }
     }
 
-    fn check_dir(&self, dir: &str) -> Result<(), Error> {
+    fn resolve_dir(&self, dir: &str) -> Result<PathBuf, Error> {
         let path = Path::new(dir);
         let refuse = |shown: &Path, reason: &str| Error::LinkRefused {
             link: shown.display().to_string(),
@@ -86,23 +96,32 @@ impl BoxScope {
                  project; move it into the project, or name the layer by its repository URL",
             ));
         };
-        if !rel
-            .components()
-            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-        {
-            return Err(refuse(
-                rel,
-                "it leaves the project through `..`, which a session does not follow; \
-                 name the directory by its path inside the project",
-            ));
+        // `..` is resolved by name, against the directories written before
+        // it, and may not climb above the workspace. Every directory of the
+        // result is then checked for a symlink, and the load reads the
+        // result, so no name the kernel resolves differently is followed.
+        let mut normal = PathBuf::new();
+        for component in rel.components() {
+            match component {
+                Component::Normal(name) => normal.push(name),
+                Component::CurDir => {}
+                Component::ParentDir if normal.pop() => {}
+                _ => {
+                    return Err(refuse(
+                        rel,
+                        "it leads out of the project through `..`, and a session follows an \
+                         upstream or sideload directory only inside the project",
+                    ));
+                }
+            }
         }
         let mut at = self.root.clone();
-        for component in rel.components() {
+        for component in normal.components() {
             at.push(component);
             match std::fs::symlink_metadata(&at) {
                 Ok(meta) if meta.file_type().is_symlink() => {
                     return Err(refuse(
-                        rel,
+                        &normal,
                         "a directory on its way is a symlink, which a session does not \
                          follow; replace the link with the directory itself",
                     ));
@@ -113,7 +132,10 @@ impl BoxScope {
                 Err(_) => break,
             }
         }
-        Ok(())
+        if normal.as_os_str().is_empty() {
+            return Ok(self.root.clone());
+        }
+        Ok(self.root.join(normal))
     }
 }
 
@@ -246,6 +268,59 @@ mod tests {
 
         assert_eq!(link, Path::new("..").join("pkgs").display().to_string());
         assert!(reason.contains("`..`"), "{reason}");
+    }
+
+    #[test]
+    fn dot_dot_that_stays_inside_the_workspace_is_resolved_by_name() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".minimal")).unwrap();
+        std::fs::create_dir_all(ws.path().join("pkgs")).unwrap();
+
+        let resolved = scope(ws.path())
+            .resolve_link(&dir(&ws.path().join(".minimal").join("..").join("pkgs")))
+            .unwrap();
+
+        assert_eq!(resolved, dir(&ws.path().join("pkgs")));
+        assert_eq!(
+            scope(ws.path()).resolve_link(&dir(ws.path())).unwrap(),
+            dir(ws.path()),
+            "the workspace itself resolves to itself"
+        );
+    }
+
+    #[test]
+    fn dot_dot_that_climbs_out_of_the_workspace_is_refused() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".minimal")).unwrap();
+        let written = Path::new(".minimal").join("..").join("..").join("outside");
+
+        let (link, reason) = refusal(
+            scope(ws.path())
+                .check_link(&dir(&ws.path().join(&written)))
+                .unwrap_err(),
+        );
+
+        assert_eq!(link, written.display().to_string());
+        assert!(reason.contains("`..`"), "{reason}");
+    }
+
+    /// The symlink check runs on the resolved path: `a/../pkgs` where
+    /// `pkgs` is a link out is refused.
+    #[test]
+    fn a_resolved_directory_that_is_a_symlink_is_refused() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("a")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), ws.path().join("pkgs")).unwrap();
+
+        let (link, reason) = refusal(
+            scope(ws.path())
+                .check_link(&dir(&ws.path().join("a").join("..").join("pkgs")))
+                .unwrap_err(),
+        );
+
+        assert_eq!(link, "pkgs");
+        assert!(reason.contains("symlink"), "{reason}");
     }
 
     #[test]
