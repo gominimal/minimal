@@ -632,6 +632,11 @@ After this ships, a developer on a stock install with no identity plane runs ses
   tier:     T0
   verify:   cargo nextest run -p minimald-rpc create_sends_expanded_spec_and_stores_it
 
+- **BOX-233** WHEN a box is created THE SYSTEM SHALL give the box the `network.mode`, `network.ingress` and `network.egress` of its expanded spec, from every layer that BOX-064 expands the entry from, a project Box Type's defaults included.
+  tier:     T0
+  verify:   cargo nextest run -p minimal project_egress_reads_the_type_chain_defaults
+  <!-- Before this, the create read only `[defaults]`, `[defaults.<type>]` and the entry for `network`, so a project Box Type's egress reached the spec and its projection (BOX-071) but not the box. A selected loadout sets no `network` key (BOX-167). -->
+
 - **BOX-179** WHEN an entry is expanded THE SYSTEM SHALL write into each table of the expanded spec's `lifecycle_hooks` a `declared_by` table naming who declared the hook: `{ kind = "loadout", name = "<loadout name>" }` for a hook that a selected loadout declares, and `{ kind = "project" }` with no host path for a hook that the project's `minimal.toml` declares in any of its layers (`[defaults]`, `[defaults.<type>]`, a project Box Type's defaults, or the entry), keeping one table for each declaration, so a hook that two declarers declare appears once for each.
   tier:     T0
   verify:   cargo nextest run -p mfile expanded_lifecycle_hooks_carry_declared_by
