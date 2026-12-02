@@ -3448,7 +3448,7 @@ mod tests {
                     node_id: NODE.into(),
                     store: GITHUB.id.into(),
                     id: instance,
-                    upstream: GITHUB.hosts.iter().map(|a| a.host.to_owned()).collect(),
+                    authorities: GITHUB.hosts.iter().map(|a| a.host.to_owned()).collect(),
                     inject: None,
                     iat: now - 10,
                     exp: now + 3600,

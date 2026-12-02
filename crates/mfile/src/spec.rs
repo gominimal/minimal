@@ -595,7 +595,7 @@ struct SpecDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     nesting: Option<StoredExport>,
     /// The `[secrets]` section of the expanded spec, kept whole, with the
-    /// `upstream` and `inject` the client's store rules wrote (BOX-071).
+    /// `authorities` and `inject` the client's store rules wrote (BOX-071).
     /// Absent when the spec sets none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     secrets: Option<StoredExport>,
@@ -2572,7 +2572,7 @@ mod tests {
             [sessions.dev]
             packages = ["git"]
             [sessions.dev.secret-store-rules.gh]
-            upstream = ["github.com"]
+            authorities = ["github.com"]
             [sessions.dev.loadout-file-rules]
             keep = ["b"]
             [sessions.dev.package-file-rules]
