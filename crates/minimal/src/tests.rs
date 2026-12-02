@@ -10216,6 +10216,8 @@ fn address_host(provider: &'static str, host: &str, selected: bool) -> LocalHost
 /// One box record for the box address tests.
 fn address_entry(id: &str, name: &str, state: &str) -> minimald_rpc::BoxListingEntry {
     minimald_rpc::BoxListingEntry {
+        title: None,
+        last_activity: None,
         network: None,
         host_ip_enforcement: None,
         box_id: boxes::SessionId::parse_str(id).expect("a valid box id"),
@@ -14835,6 +14837,8 @@ impl EventLines for FakeLines {
 
 fn fake_listed(id: boxes::BoxId, parent: Option<boxes::BoxId>) -> minimald_rpc::BoxListingEntry {
     minimald_rpc::BoxListingEntry {
+        title: None,
+        last_activity: None,
         network: None,
         host_ip_enforcement: None,
         box_id: id,

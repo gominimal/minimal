@@ -157,8 +157,8 @@ flags, except `--type`. The noun sets the type. `--all` lists the session
 boxes of every project. `--parent <BOX>` lists only the session boxes that
 are child boxes of that box. `-o json`, or
 `--output json`, writes the boxes as one JSON array, and `-o wide` adds the
-`PARENT`, `PROVIDER` and `HOST` columns. `min ls` lists the boxes of every
-type and project.
+`PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns. `min ls` lists the
+boxes of every type and project.
 
 ### `dash`
 
@@ -519,8 +519,9 @@ match both.
 | `PROJECT` | The project's name and its root folder, such as `webapp (~/src/webapp)` |
 
 With `-o wide`, the table also shows `PARENT`, the box that created this one,
-and `PROVIDER` and `HOST`, where the box runs. These columns come before
-`PROJECT`, which is always last. A value the box does not have shows `-`.
+`PROVIDER` and `HOST`, where the box runs, and `LAST ACTIVITY`, when the box's
+terminal last wrote output, or else last read input, in local time. These
+columns come before `PROJECT`, which is always last. A value the box does not have shows `-`.
 
 `EGRESS` is the box's egress posture:
 
@@ -541,8 +542,8 @@ daemon does not report a posture.
 | `--all` | | List the boxes of every project |
 | `--type <TYPE>` | | List only the boxes of this type, such as `session` or `task` |
 | `--parent <BOX>` | | List only the child boxes of this box. Give the box's id, a prefix of the id or the name |
-| `--output json` | `-o` | Write the boxes as one JSON array, one object for each box, and nothing else. Each object carries `loopback_address`, `egress_posture` and `host_ip_enforcement`, or `null` where the host reports none |
-| `--output wide` | `-o` | Add the `PARENT`, `PROVIDER` and `HOST` columns |
+| `--output json` | `-o` | Write the boxes as one JSON array, one object for each box, and nothing else. Each object carries `loopback_address`, `egress_posture`, `host_ip_enforcement`, `title` and `last_activity` (RFC 3339, UTC), or `null` where the host reports none |
+| `--output wide` | `-o` | Add the `PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns |
 
 ### `box attach`
 

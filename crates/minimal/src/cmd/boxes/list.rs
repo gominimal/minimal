@@ -443,8 +443,8 @@ pub(crate) fn render_box_list(
 pub(crate) enum BoxListView {
     /// `ID TYPE NAME ENTRY STATE ADDRESS EGRESS PROJECT`.
     Default,
-    /// The default columns, with `PARENT`, `PROVIDER` and `HOST` before
-    /// `PROJECT`, which stays last.
+    /// The default columns, with `PARENT`, `PROVIDER`, `HOST` and
+    /// `LAST ACTIVITY` before `PROJECT`, which stays last.
     Wide,
 }
 
@@ -475,6 +475,7 @@ struct RowCells {
     parent: String,
     provider: String,
     host: String,
+    last_activity: String,
     project: String,
 }
 
@@ -501,6 +502,7 @@ impl RowCells {
                     parent: entry.parent.map_or_else(none, |parent| parent.to_string()),
                     provider: listed.provider.clone(),
                     host: listed.host.clone(),
+                    last_activity: entry.last_activity.map_or_else(none, last_activity_cell),
                     project: project_cell(entry, home),
                 }
             }
@@ -518,6 +520,7 @@ impl RowCells {
                 parent: listed.record.box_id.to_string(),
                 provider: listed.provider.clone(),
                 host: listed.host.clone(),
+                last_activity: none(),
                 project: project_cell(&listed.record, home),
             },
         }
@@ -534,7 +537,12 @@ impl RowCells {
             &self.egress,
         ];
         if view == BoxListView::Wide {
-            cells.extend([self.parent.as_str(), &self.provider, &self.host]);
+            cells.extend([
+                self.parent.as_str(),
+                &self.provider,
+                &self.host,
+                &self.last_activity,
+            ]);
         }
         cells.push(&self.project);
         cells
@@ -545,7 +553,7 @@ impl RowCells {
 fn box_list_header(view: BoxListView) -> Vec<&'static str> {
     let mut header = vec!["ID", "TYPE", "NAME", "ENTRY", "STATE", "ADDRESS", "EGRESS"];
     if view == BoxListView::Wide {
-        header.extend(["PARENT", "PROVIDER", "HOST"]);
+        header.extend(["PARENT", "PROVIDER", "HOST", "LAST ACTIVITY"]);
     }
     header.push("PROJECT");
     header
@@ -591,6 +599,14 @@ pub(crate) fn render_box_rows(
         writeln!(out, "{}", line(row))?;
     }
     Ok(())
+}
+
+/// The LAST ACTIVITY cell: when the box's terminal last wrote output, else
+/// last read input, in local time, as `min ls` printed it.
+pub(crate) fn last_activity_cell(at: chrono::DateTime<chrono::Utc>) -> String {
+    at.with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
 }
 
 /// The PROJECT cell of a record and of its build boxes
@@ -648,6 +664,12 @@ pub(crate) fn box_json(listed: &ListedBox) -> serde_json_lenient::Value {
         "host_ip_enforcement": entry
             .host_ip_enforcement
             .and_then(|enforcement| serde_json_lenient::to_value(enforcement).ok()),
+        // The title the box's terminal set, and its last activity in RFC
+        // 3339 UTC, `null` where the host reported none.
+        "title": entry.title,
+        "last_activity": entry
+            .last_activity
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
     })
 }
 
@@ -750,6 +772,8 @@ mod tests {
 
     fn entry(id: &str, name: Option<&str>, box_type: &str, state: &str) -> BoxListingEntry {
         BoxListingEntry {
+            title: None,
+            last_activity: None,
             network: None,
             host_ip_enforcement: None,
             box_id: boxes::SessionId::parse_str(id).unwrap(),
@@ -1118,12 +1142,12 @@ mod tests {
         render_box_list(&mut out, &rows, true, BoxListView::Wide, None).unwrap();
         let text = String::from_utf8(out).unwrap();
         let expected = "\
-ID                                    TYPE     NAME          ENTRY  STATE                   ADDRESS  EGRESS  PARENT                                PROVIDER  HOST    PROJECT
-0199e0a0-0000-7000-8000-000000000001  session  kept-session  -      stopped (signal 15)     -        -       -                                     local     local0  /home/dev/proj
-0199e0a0-0000-7000-8000-000000000002  task     -             -      exited (exit 0)         -        -       0199e0a0-0000-7000-8000-000000000001  local     local0  /home/dev/proj
-0199e0a0-0000-7000-8000-000000000003  task     big-build     -      exited (oom, exit 137)  -        -       -                                     local     local0  /home/dev/proj
-0199e0b0-0000-7000-8000-000000000004  task     left-task     -      stopped                 -        -       -                                     local     local0  /home/dev/proj
-0199e0c0-0000-7000-8000-000000000005  session  live          -      running                 -        -       -                                     local     local0  -
+ID                                    TYPE     NAME          ENTRY  STATE                   ADDRESS  EGRESS  PARENT                                PROVIDER  HOST    LAST ACTIVITY  PROJECT
+0199e0a0-0000-7000-8000-000000000001  session  kept-session  -      stopped (signal 15)     -        -       -                                     local     local0  -              /home/dev/proj
+0199e0a0-0000-7000-8000-000000000002  task     -             -      exited (exit 0)         -        -       0199e0a0-0000-7000-8000-000000000001  local     local0  -              /home/dev/proj
+0199e0a0-0000-7000-8000-000000000003  task     big-build     -      exited (oom, exit 137)  -        -       -                                     local     local0  -              /home/dev/proj
+0199e0b0-0000-7000-8000-000000000004  task     left-task     -      stopped                 -        -       -                                     local     local0  -              /home/dev/proj
+0199e0c0-0000-7000-8000-000000000005  session  live          -      running                 -        -       -                                     local     local0  -              -
 ";
         assert_eq!(text, expected);
 
@@ -1376,6 +1400,11 @@ Live execs:
             at_fallback: Some(false),
         });
         host_address.host_ip_enforcement = Some(boxes::HostIpEnforcement::None);
+        let active = chrono::DateTime::parse_from_rfc3339("2026-12-02T21:30:05Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        host_address.last_activity = Some(active);
+        host_address.title = Some("vim notes.md".to_string());
         let mut none = entry(
             "0199e0a0-0000-7000-8000-000000000004",
             Some("off"),
@@ -1411,6 +1440,26 @@ Live execs:
             serde_json_lenient::to_value(boxes::HostIpEnforcement::None).unwrap()
         );
         assert_eq!(json[1]["loopback_address"], serde_json_lenient::Value::Null);
+        // gominimal/minimal#3937 (ruling E): the title and the last activity,
+        // in RFC 3339 UTC, and LAST ACTIVITY in `-o wide` in local time.
+        assert_eq!(json[0]["title"], "vim notes.md");
+        assert_eq!(json[0]["last_activity"], "2026-12-02T21:30:05Z");
+        assert_eq!(json[1]["last_activity"], serde_json_lenient::Value::Null);
+        let mut out = Vec::new();
+        render_box_list(&mut out, &listed, false, BoxListView::Wide, Some(home)).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let row = text.lines().nth(1).unwrap();
+        assert!(
+            row.contains(&format!("  {}  ", last_activity_cell(active))),
+            "{text}"
+        );
+        assert_eq!(
+            last_activity_cell(active),
+            active
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        );
     }
 
     #[test]
@@ -1451,16 +1500,16 @@ ID                                    TYPE     NAME   ENTRY  STATE            AD
 0199e0a0-0000-7000-8000-000000000002  task     build  -      exited (exit 0)  -        -       /home/dev/proj
 "
         );
-        // `-o wide` adds PARENT, PROVIDER and HOST before PROJECT, which
-        // stays last (gominimal/minimal#3937).
+        // `-o wide` adds PARENT, PROVIDER, HOST and LAST ACTIVITY before
+        // PROJECT, which stays last (gominimal/minimal#3937).
         let mut out = Vec::new();
         render_box_list(&mut out, &listed, true, BoxListView::Wide, None).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "\
-ID                                    TYPE     NAME   ENTRY  STATE            ADDRESS  EGRESS  PARENT  PROVIDER      HOST                 PROJECT
-0199e0a0-0000-7000-8000-000000000001  session  dev    -      running          -        -       -       local-minvmd  local-minvmd0        /home/dev/proj
-0199e0a0-0000-7000-8000-000000000002  task     build  -      exited (exit 0)  -        -       -       local-minvmd  alpha.local-minvmd0  /home/dev/proj
+ID                                    TYPE     NAME   ENTRY  STATE            ADDRESS  EGRESS  PARENT  PROVIDER      HOST                 LAST ACTIVITY  PROJECT
+0199e0a0-0000-7000-8000-000000000001  session  dev    -      running          -        -       -       local-minvmd  local-minvmd0        -              /home/dev/proj
+0199e0a0-0000-7000-8000-000000000002  task     build  -      exited (exit 0)  -        -       -       local-minvmd  alpha.local-minvmd0  -              /home/dev/proj
 "
         );
 
@@ -1494,6 +1543,8 @@ ID                                    TYPE     NAME   ENTRY  STATE            AD
                 "loopback_address": null,
                 "egress_posture": null,
                 "host_ip_enforcement": null,
+                "title": null,
+                "last_activity": null,
             })
         );
 
