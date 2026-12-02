@@ -1764,6 +1764,44 @@ mod tests {
         }
     }
 
+    // gominimal/arch#209 (merged): `min` checks every library entry when
+    // it is built. The rule `--service` writes for each stored-secret entry
+    // passes the checks a hand-written rule gets, and every host an entry
+    // lists is an exact name outside the fixed deny set.
+    #[test]
+    fn service_library_entries_pass_the_store_rule_checks() {
+        let module_hosts = crate::config::store_module_hosts();
+        let check = |id: &str, rule: StoreRuleConfig| {
+            let (_, refused) = boxes::core::bep::check_store_rules(
+                [(id.to_owned(), rule)].into(),
+                "the Service Library",
+                crate::config::store_deny_set(&module_hosts),
+            );
+            refused
+        };
+        // The check is not vacuous: a deep module's host is refused.
+        let module_host = module_hosts.first().expect("a module host");
+        assert!(!check("control", header_rule(module_host, "x-check", None)).is_empty());
+        for entry in boxes::core::services::SERVICE_LIBRARY {
+            if matches!(entry.secret, ServiceSecret::Store { .. }) {
+                let rule = service_rule(entry.name).expect("a stored-secret entry gives a rule");
+                let refused = check(entry.name, rule);
+                assert!(refused.is_empty(), "{}: {refused:?}", entry.name);
+            }
+            for host in entry.hosts {
+                assert!(
+                    !host.is_empty()
+                        && *host == host.to_ascii_lowercase()
+                        && !host.contains(['*', '?', '[', '{', '\\', '/', ':', ' ']),
+                    "{}: `{host}` is not an exact host name",
+                    entry.name
+                );
+                let refused = check(entry.name, header_rule(host, "x-check", None));
+                assert!(refused.is_empty(), "{}: {host}: {refused:?}", entry.name);
+            }
+        }
+    }
+
     // A deep-module entry of the library names a module that `min` has,
     // and takes that module's hosts, which `boxes` cannot read itself.
     #[test]
