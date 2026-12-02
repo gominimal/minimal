@@ -131,7 +131,7 @@ fn leads_into_git_dir(root: &std::path::Path, real: &std::path::Path) -> bool {
     real.strip_prefix(root).is_ok_and(|rest| {
         rest.components().any(|component| {
             matches!(component, std::path::Component::Normal(name)
-                if name.to_str().is_none_or(mfile::expand::is_git_dir_name))
+                if name.to_str().is_some_and(mfile::expand::is_git_dir_name))
         })
     })
 }
@@ -512,7 +512,9 @@ where
         };
         let mut left_out = Vec::new();
         let reason = copy_one(source, path, project_root, &mut outcome, &mut left_out).await;
-        for entry in &left_out {
+        // An export that was not copied left nothing out, so only a copied
+        // one names what it left out.
+        for entry in left_out.iter().filter(|_| reason.is_none()) {
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "a line that stderr cannot take has nowhere else to go, as for the other lines here"

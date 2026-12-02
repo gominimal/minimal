@@ -25673,7 +25673,8 @@ async fn directory_export_leaves_out_git_dirs() {
 // BOX-236: an export whose destination, or a destination inside a folder
 // export, leads through a link in the project into a `.git` folder there,
 // in any letter case, writes nothing at all. Its line names its path, and
-// the next export is copied. BOX-234: a stored path with a `.git`
+// the next export is copied, and a refused folder export names no entry
+// that it left out (BOX-235). BOX-234: a stored path with a `.git`
 // component is refused at the copy too.
 #[cfg(unix)]
 #[tokio::test]
@@ -25691,6 +25692,8 @@ async fn export_through_symlink_into_git_dir_writes_nothing() {
         .file("/workbench/hooks/pre-commit", b"hook")
         .dir("/workbench/site")
         .dir("/workbench/site/meta")
+        .dir("/workbench/site/.git")
+        .file("/workbench/site/.git/config", b"config")
         .file("/workbench/site/index.html", b"page")
         .file("/workbench/site/meta/config", b"config")
         .file("/workbench/repo", b"over the link itself")
