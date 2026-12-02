@@ -12667,7 +12667,7 @@ mod tests {
             let kept = super::revoke_box_forwards(
                 sock,
                 Arc::clone(&forwards),
-                ReplyTables::new(),
+                crate::box_registry::KernelPorts::unattached(),
                 withdrawal,
                 &TWO_QUICK_RETRIES,
             )
@@ -12748,7 +12748,13 @@ mod tests {
                         .expect("the waiting forward is claimed again"),
                 };
                 let switch = if *reaches_switch { &sock } else { &nothing };
-                bound = super::apply_waiting(switch, &forwards, &ReplyTables::new(), next).await;
+                bound = super::apply_waiting(
+                    switch,
+                    &forwards,
+                    &crate::box_registry::KernelPorts::unattached(),
+                    next,
+                )
+                .await;
                 assert!(
                     !bound || attempt + 1 == reaches.len(),
                     "only the last expose can settle the claim"
@@ -12792,7 +12798,15 @@ mod tests {
         let first = first
             .expect("the ledger has room")
             .expect("the waiting forward is claimed");
-        assert!(!super::apply_waiting(&nothing, &forwards, &ReplyTables::new(), first).await);
+        assert!(
+            !super::apply_waiting(
+                &nothing,
+                &forwards,
+                &crate::box_registry::KernelPorts::unattached(),
+                first
+            )
+            .await
+        );
         assert_eq!(
             forwards.address_of(SHARED),
             Some(WAITER),
@@ -12824,8 +12838,13 @@ mod tests {
         // The retry repeats the expose for the same claim, and binds it.
         static ANSWERS: [(&str, &str); 1] = [("200 OK", "")];
         let (server, mut asked) = forwarder_answering(&sock, &ANSWERS);
-        let still_owed =
-            super::hand_over_owed(&sock, &forwards, &ReplyTables::new(), vec![SHARED]).await;
+        let still_owed = super::hand_over_owed(
+            &sock,
+            &forwards,
+            &crate::box_registry::KernelPorts::unattached(),
+            vec![SHARED],
+        )
+        .await;
         server.abort();
         assert!(still_owed.is_empty(), "the retry bound it");
         let requests = asked_so_far(&mut asked);
@@ -12870,7 +12889,13 @@ mod tests {
                 .expect("the waiting forward is claimed");
             if unsent_first {
                 assert!(
-                    !super::apply_waiting(&nothing, &forwards, &ReplyTables::new(), claim).await
+                    !super::apply_waiting(
+                        &nothing,
+                        &forwards,
+                        &crate::box_registry::KernelPorts::unattached(),
+                        claim
+                    )
+                    .await
                 );
                 assert_eq!(
                     publish_shared(&forwards, WAITER, inside, box_id(2)),
@@ -12887,7 +12912,13 @@ mod tests {
                     Ok(admitted)
                 );
             }
-            let bound = super::apply_waiting(&sock, &forwards, &ReplyTables::new(), claim).await;
+            let bound = super::apply_waiting(
+                &sock,
+                &forwards,
+                &crate::box_registry::KernelPorts::unattached(),
+                claim,
+            )
+            .await;
             server.abort();
 
             assert_eq!(bound, settled, "unsent first {unsent_first}, port {inside}");
@@ -12944,7 +12975,13 @@ mod tests {
             match evidence {
                 Evidence::UnansweredExpose => {
                     assert!(
-                        !super::apply_waiting(&sock, &forwards, &ReplyTables::new(), claim).await
+                        !super::apply_waiting(
+                            &sock,
+                            &forwards,
+                            &crate::box_registry::KernelPorts::unattached(),
+                            claim
+                        )
+                        .await
                     );
                     claim = forwards
                         .claim_waiting(SHARED)
@@ -12960,7 +12997,14 @@ mod tests {
 
             // The waiting box's row is withdrawn while the expose is in flight.
             forwards.drop_waiting_at(WAITER);
-            let owed = super::unbind_pass(&sock, &forwards, &ReplyTables::new(), WAITER, 1).await;
+            let owed = super::unbind_pass(
+                &sock,
+                &forwards,
+                &crate::box_registry::KernelPorts::unattached(),
+                WAITER,
+                1,
+            )
+            .await;
             assert!(owed.is_empty());
             assert_eq!(
                 forwards.address_of(SHARED),
@@ -12969,7 +13013,13 @@ mod tests {
             );
 
             let settled = evidence != Evidence::Nothing;
-            let bound = super::apply_waiting(&sock, &forwards, &ReplyTables::new(), claim).await;
+            let bound = super::apply_waiting(
+                &sock,
+                &forwards,
+                &crate::box_registry::KernelPorts::unattached(),
+                claim,
+            )
+            .await;
             assert_eq!(bound, settled, "{evidence:?}");
             assert_eq!(
                 forwards.address_of(SHARED),
@@ -12984,7 +13034,14 @@ mod tests {
             assert_eq!(forwards.claim_waiting(SHARED), Ok(None));
 
             // The withdrawal's next pass unbinds what stayed attributed.
-            let owed = super::unbind_pass(&sock, &forwards, &ReplyTables::new(), WAITER, 2).await;
+            let owed = super::unbind_pass(
+                &sock,
+                &forwards,
+                &crate::box_registry::KernelPorts::unattached(),
+                WAITER,
+                2,
+            )
+            .await;
             server.abort();
             assert!(owed.is_empty());
             assert_eq!(forwards.address_of(SHARED), None);
@@ -13033,7 +13090,13 @@ mod tests {
             for _ in 0..taken_back {
                 forwards.note_unrelayed(SHARED, WAITER);
             }
-            let bound = super::apply_waiting(&sock, &forwards, &ReplyTables::new(), claim).await;
+            let bound = super::apply_waiting(
+                &sock,
+                &forwards,
+                &crate::box_registry::KernelPorts::unattached(),
+                claim,
+            )
+            .await;
             server.abort();
             assert_eq!(bound, settled, "{relayed} relayed, {taken_back} taken back");
             assert_eq!(forwards.address_of(SHARED), settled.then_some(WAITER));
@@ -13083,7 +13146,15 @@ mod tests {
                 Ok(super::Admitted::HeldClaimed)
             );
             // The switch refuses the gate's own expose.
-            assert!(!super::apply_waiting(&sock, &forwards, &ReplyTables::new(), claim).await);
+            assert!(
+                !super::apply_waiting(
+                    &sock,
+                    &forwards,
+                    &crate::box_registry::KernelPorts::unattached(),
+                    claim
+                )
+                .await
+            );
             assert_eq!(
                 forwards.address_of(SHARED),
                 None,
@@ -13105,7 +13176,13 @@ mod tests {
             }
             // Otherwise the first publish was bound, which its relay notes
             // nowhere. The switch answers the retry's expose as already bound.
-            let bound = super::apply_waiting(&sock, &forwards, &ReplyTables::new(), retry).await;
+            let bound = super::apply_waiting(
+                &sock,
+                &forwards,
+                &crate::box_registry::KernelPorts::unattached(),
+                retry,
+            )
+            .await;
             assert!(bound, "second publish {second_publish}");
             assert_eq!(
                 forwards.address_of(SHARED),
@@ -13117,7 +13194,14 @@ mod tests {
 
             // The waiting box's withdrawal unbinds it.
             forwards.drop_waiting_at(WAITER);
-            let owed = super::unbind_pass(&sock, &forwards, &ReplyTables::new(), WAITER, 1).await;
+            let owed = super::unbind_pass(
+                &sock,
+                &forwards,
+                &crate::box_registry::KernelPorts::unattached(),
+                WAITER,
+                1,
+            )
+            .await;
             server.abort();
             assert!(owed.is_empty());
             assert_eq!(forwards.address_of(SHARED), None);
