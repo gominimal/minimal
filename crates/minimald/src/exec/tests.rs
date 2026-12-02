@@ -6982,7 +6982,7 @@ fn an_exec_task_run_refuses_a_patch_outside_home() {
     let err = super::process::declared_task(&mut ctx, graph, "abs").unwrap_err();
     assert!(
         err.to_string()
-            .starts_with("task 'abs' declares `patch.dir` entry `/etc`, which is not under `~/`"),
+            .starts_with("refused task 'abs': its `patch.dir` entry `/etc` is not under `~/`"),
         "{err}"
     );
 

@@ -6584,10 +6584,9 @@ exit $rc
             "web",
             repo.path(),
         );
-        let refusal = "error: task 'abs' declares `patch.dir` entry `/etc`, which is not \
-                       under `~/`, so the task did not run. A task may patch in only paths \
-                       under `~/`, its box's own home. Put a path from the host in a \
-                       loadout instead";
+        let refusal = "error: refused task 'abs': its `patch.dir` entry `/etc` is not under \
+                       `~/`, the box's own home, and a task may patch in only paths there; put \
+                       a path from the host in a loadout instead";
         for (line, want) in [
             ("run%abs", vec![refusal.to_string()]),
             (
@@ -6625,7 +6624,7 @@ exit $rc
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(
             lines[0].starts_with(
-                "error: task 'plain' declares `patch.file` entry `/run/x.sock`, which is not \
+                "error: refused task 'plain': its `patch.file` entry `/run/x.sock` is not \
                  under `~/`"
             ),
             "{lines:?}"

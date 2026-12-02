@@ -46,9 +46,9 @@ pub(crate) fn refuse_patches_outside_home(
         return Ok(());
     };
     Err(format!(
-        "task '{task}' declares `{kind}` entry `{entry}`, which is not under `~/`, so the \
-         task did not run. A task may patch in only paths under `~/`, its box's own home. \
-         Put a path from the host in a loadout instead",
+        "refused task '{task}': its `{kind}` entry `{entry}` is not under `~/`, the box's \
+         own home, and a task may patch in only paths there; put a path from the host in a \
+         loadout instead",
         task = task_name.escape_debug(),
         kind = kind(is_file),
         entry = entry.escape_debug(),
@@ -76,9 +76,9 @@ impl mctx::TaskPatchGate for NestedTaskPatchGate {
                 ignored: Vec::new(),
             }),
             Some((entry, is_file)) => Err(mctx::Error::Other(anyhow::anyhow!(
-                "task '{task}' declares `{kind}` entry `{entry}`, so it did not run: a task run \
-                 from inside another task may not patch anything in. Run it with \
-                 `min task run {task}`",
+                "refused task '{task}': its `{kind}` entry `{entry}` cannot be patched in, since \
+                 a task run from inside another task may patch in nothing; run it with \
+                 `min task run {task}` instead",
                 task = task_name.escape_debug(),
                 kind = kind(is_file),
                 entry = entry.escape_debug(),
@@ -158,9 +158,9 @@ mod tests {
             refuse_patches_outside_home("peek", &patches(&["~/ok", "/etc"], &[])).unwrap_err();
         assert_eq!(
             err,
-            "task 'peek' declares `patch.dir` entry `/etc`, which is not under `~/`, so the \
-             task did not run. A task may patch in only paths under `~/`, its box's own home. \
-             Put a path from the host in a loadout instead"
+            "refused task 'peek': its `patch.dir` entry `/etc` is not under `~/`, the box's \
+             own home, and a task may patch in only paths there; put a path from the host in a \
+             loadout instead"
         );
         let err = refuse_patches_outside_home("peek", &patches(&[], &["/run/x.sock"])).unwrap_err();
         assert!(err.contains("`patch.file` entry `/run/x.sock`"), "{err}");
@@ -213,7 +213,7 @@ mod tests {
                 Some(entry) => {
                     let err = gated.unwrap_err().to_string();
                     assert!(err.contains(&format!("entry `{entry}`")), "{name}: {err}");
-                    assert!(err.contains("may not patch anything in"), "{name}: {err}");
+                    assert!(err.contains("may patch in nothing"), "{name}: {err}");
                 }
                 None => assert!(gated.is_ok(), "{name}"),
             }
