@@ -1402,10 +1402,11 @@ teardown() {
   [ -n "$RETIRED_SEED_DIR" ] && rm -rf "$RETIRED_SEED_DIR"
   [ -n "$GRANT_SEED_DIR" ] && rm -rf "$GRANT_SEED_DIR"
   # The store-reference proof's Keychain item is in the developer's real
-  # Keychain, not under $WORK. Its rule is in $XDG_CONFIG_HOME, which the
-  # `rm -rf "$WORK"` below removes. `min secret rm` uses only the host store
-  # and starts no daemon, so it runs after the stop above.
-  [ -n "$SR_ID" ] && mnl secret rm "$SR_ID" </dev/null >/dev/null 2>&1
+  # Keychain, not under $WORK. `min secret rm --yes` removes it and its rule
+  # in $XDG_CONFIG_HOME, which the `rm -rf "$WORK"` below removes anyway.
+  # It uses only the host store and starts no daemon, so it runs after the
+  # stop above.
+  [ -n "$SR_ID" ] && mnl secret rm --yes "$SR_ID" </dev/null >/dev/null 2>&1
   [ -n "$PROXY_ENV_SEED_DIR" ] && rm -rf "$PROXY_ENV_SEED_DIR"
   # The round-three walk's planted audit segment: a proxy start refuses a
   # log that holds it, so a run that died with it in place must not keep it.
@@ -15087,7 +15088,7 @@ proof_bep_first_slice_end_to_end() {
 # A host-store secret by reference, end to end (BEP-032, BEP-033, BEP-050,
 # BEP-079, BEP-063, BEP-038, BEP-042). With the Box Egress Proxy running:
 #   1. `min secret set` stores a fresh random value under a fresh identifier
-#      from standard input, and writes its rule from --upstream and --header
+#      from standard input, and writes its rule from --authority and --header
 #      to the user-level config.toml. It prints the identifier, never the
 #      value, and `min secret list` names the identifier and no value.
 #   2. A box spec references the identifier as a broker grant scope.
@@ -15164,7 +15165,7 @@ proof_bep_store_reference_end_to_end() {
   SR_SID="" SR_ID="$sr_id"
   sr_cleanup() {
     [ -n "$SR_SID" ] && mnl box rm --force "$SR_SID" >/dev/null 2>&1
-    [ -n "$SR_ID" ] && mnl secret rm "$SR_ID" </dev/null >/dev/null 2>&1
+    [ -n "$SR_ID" ] && mnl secret rm --yes "$SR_ID" </dev/null >/dev/null 2>&1
     [ -n "$GRANT_SEED_DIR" ] && rm -rf "${GRANT_SEED_DIR:?}"
     GRANT_SEED_DIR=""
     return 0
@@ -15185,8 +15186,8 @@ proof_bep_store_reference_end_to_end() {
   # 1. `min secret set`, with the value on standard input and the rule from
   # the flags (BEP-050, BEP-079), then `min secret list` (BEP-052).
   if ! sr_out="$(printf '%s' "$sr_value" | mnl secret set "$sr_id" \
-    --upstream "$sr_host" --header "$sr_header" --yes 2>"$WORK/$sr_case.set.err")"; then
-    echo "::error::'min secret set $sr_id --upstream $sr_host --header $sr_header' failed"
+    --authority "$sr_host" --header "$sr_header" --yes 2>"$WORK/$sr_case.set.err")"; then
+    echo "::error::'min secret set $sr_id --authority $sr_host --header $sr_header' failed"
     grep -vF -- "$sr_value" "$WORK/$sr_case.set.err" 2>/dev/null || true
     sr_fail
   fi
@@ -15213,8 +15214,8 @@ proof_bep_store_reference_end_to_end() {
     echo "::error::'min secret list' printed the stored value"
     sr_fail
   fi
-  if ! printf '%s\n' "$sr_out" | grep -F -A2 -- "$sr_id" | grep -qE -- "^ +upstream: +$sr_host\$"; then
-    echo "::error::'min secret list' has no row for $sr_id with the upstream $sr_host"
+  if ! printf '%s\n' "$sr_out" | grep -F -A2 -- "$sr_id" | grep -qE -- "^ +authorities: +$sr_host\$"; then
+    echo "::error::'min secret list' has no row for $sr_id with the authority $sr_host"
     echo "--- min secret list ---"; printf '%s\n' "$sr_out"
     sr_fail
   fi
@@ -15250,12 +15251,12 @@ proof_bep_store_reference_end_to_end() {
     sr_fail
   fi
   sr_spec="$(printf '%s\n' "$sr_spec" | tr -d '\r')"
-  if ! printf '%s\n' "$sr_spec" | grep -Eq -- "^store  $sr_id  E2E_STORE_KEY  upstream .*$sr_host"; then
-    echo "::error::'min box spec' has no line 'store  $sr_id  E2E_STORE_KEY  upstream $sr_host'"
+  if ! printf '%s\n' "$sr_spec" | grep -Eq -- "^store  $sr_id  E2E_STORE_KEY  authorities .*$sr_host"; then
+    echo "::error::'min box spec' has no line 'store  $sr_id  E2E_STORE_KEY  authorities $sr_host'"
     echo "--- min box spec ---"; printf '%s\n' "$sr_spec"
     sr_fail
   fi
-  echo "min box spec: store $sr_id for E2E_STORE_KEY, upstream $sr_host"
+  echo "min box spec: store $sr_id for E2E_STORE_KEY, authorities $sr_host"
 
   # 3. The box, headless, with egress to the upstream only (BEP-036).
   sr_out="$(cd "$GRANT_SEED_DIR" && mnl session start --detach --no-input --name "$sr_name" \
@@ -16587,7 +16588,7 @@ proof_bep_dns_steering_through_the_box_zone_resolver() {
   bz_cleanup() {
     [ -n "$BZ_STORE_SID" ] && mnl box rm --force "$BZ_STORE_SID" >/dev/null 2>&1
     [ -n "$BZ_GIT_SID" ] && mnl box rm --force "$BZ_GIT_SID" >/dev/null 2>&1
-    [ -n "$BZ_ID" ] && mnl secret rm "$BZ_ID" </dev/null >/dev/null 2>&1
+    [ -n "$BZ_ID" ] && mnl secret rm --yes "$BZ_ID" </dev/null >/dev/null 2>&1
     BZ_STORE_SID="" BZ_GIT_SID="" BZ_ID=""
     [ -n "$GRANT_SEED_DIR" ] && rm -rf "${GRANT_SEED_DIR:?}"
     GRANT_SEED_DIR=""
@@ -16722,8 +16723,8 @@ print(rcode, an, addr)' "$dq_b64"
     bz_value="mne2e$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
     BZ_ID="$bz_id"
     if ! printf '%s' "$bz_value" | mnl secret set "$bz_id" \
-      --upstream "$bz_host" --header "$bz_header" --yes >/dev/null 2>"$WORK/$bz_case.set.err"; then
-      echo "::error::'min secret set $bz_id --upstream $bz_host --header $bz_header' failed"
+      --authority "$bz_host" --header "$bz_header" --yes >/dev/null 2>"$WORK/$bz_case.set.err"; then
+      echo "::error::'min secret set $bz_id --authority $bz_host --header $bz_header' failed"
       grep -vF -- "$bz_value" "$WORK/$bz_case.set.err" 2>/dev/null || true
       bz_fail
     fi
@@ -18756,7 +18757,7 @@ proof_bep_r3_widened_store_rule_without_restart() {
   fi
 
   mkdir -p "$(dirname "$wr_config")"
-  printf '\n[secret-store-rules.%s]\nupstream = ["%s"]\nheader = "Authorization"\nprefix = "Bearer "\n' \
+  printf '\n[secret-store-rules.%s]\nauthorities = ["%s"]\nheader = "Authorization"\nprefix = "Bearer "\n' \
     "$R3_STORE_RULE_ID" "$R3_STORE_HOST" >>"$wr_config"
   echo "added [secret-store-rules.$R3_STORE_RULE_ID] for $R3_STORE_HOST to $wr_config"
 
@@ -18797,7 +18798,7 @@ proof_bep_r3_config_dir_rule_reaches_bep_serve() {
   mkdir "$cd_dir/minimal"
   [ -f "$XDG_CONFIG_HOME/minimal/config.toml" ] \
     && cp "$XDG_CONFIG_HOME/minimal/config.toml" "$cd_dir/minimal/config.toml"
-  printf '\n[secret-store-rules.%s]\nupstream = ["%s"]\nheader = "Authorization"\nprefix = "Bearer "\n' \
+  printf '\n[secret-store-rules.%s]\nauthorities = ["%s"]\nheader = "Authorization"\nprefix = "Bearer "\n' \
     "$cd_id" "$R3_STORE_HOST" >>"$cd_dir/minimal/config.toml"
   GRANT_SEED_DIR="$(hook_mktemp /tmp/mnlconfigdirseed.XXXXXX)"
   {

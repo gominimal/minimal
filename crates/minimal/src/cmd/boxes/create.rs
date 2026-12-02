@@ -1964,9 +1964,10 @@ fn bare_entry(
     }
 }
 
-/// The project's [`ProjectEgress`]. The layers are `[defaults]`,
-/// `[defaults.session]` and the session entry, and a later layer replaces an
-/// earlier one. The entry is `[sessions.default]` when the file declares it,
+/// The project's [`ProjectEgress`]. The layers are the defaults of each
+/// type in the session entry's type chain, `[defaults]`,
+/// `[defaults.<type>]` and the session entry, as its full expansion has
+/// them, and a later layer replaces an earlier one. The entry is `[sessions.default]` when the file declares it,
 /// or else the one `[sessions.<name>]` entry when the file declares exactly
 /// one. With no session entry, the implicit default entry applies. Only the
 /// `network` keys of the layers are read, so a key this read does not own
@@ -2181,8 +2182,11 @@ fn refuse_unapplied_task_network(
     .into())
 }
 
-/// The egress of `entry` in the parsed `file`: its `[defaults]`,
-/// `[defaults.<type>]` and entry layers, read as [`project_egress`] says.
+/// The egress of `entry` in the parsed `file`, read as [`project_egress`]
+/// says. The layers are the ones the entry's full expansion
+/// ([`box_entry`]) has for `network`: the defaults of each type in the
+/// entry's type chain, `[defaults]`, `[defaults.<type>]` and the entry. A
+/// selected loadout sets no `network` key (BOX-167), so none is read here.
 pub(crate) fn entry_egress(
     file: &toml::Table,
     entry: mfile::entry::BoxEntry,
@@ -2198,13 +2202,26 @@ pub(crate) fn entry_egress(
         .and_then(toml::Value::as_table)
         .cloned()
         .unwrap_or_default();
+    // A project type's `[defaults.<type>]` is that type's table, as the
+    // full expansion reads it, and not a key of `[defaults]`.
+    let project_types: std::collections::BTreeSet<String> = file
+        .get("box_types")
+        .and_then(toml::Value::as_table)
+        .map(|types| types.keys().cloned().collect())
+        .unwrap_or_default();
     let mut layers = mfile::expand::Layers::default().with_file_defaults(
         &defaults,
         entry.box_type.as_deref(),
-        &std::collections::BTreeSet::new(),
+        &project_types,
     );
     layers.defaults = network_of(&layers.defaults);
     layers.defaults_type = network_of(&layers.defaults_type);
+    let (type_defaults, _) = entry_type_layers(file, &entry);
+    layers.type_defaults = type_defaults
+        .into_iter()
+        .map(|(name, table)| (name, network_of(&table)))
+        .filter(|(_, table)| !table.is_empty())
+        .collect();
     let entry = mfile::entry::BoxEntry {
         body: network_of(&entry.body),
         ..entry
@@ -2216,10 +2233,12 @@ pub(crate) fn entry_egress(
     } else if !layers.defaults_type.is_empty() {
         format!(
             "[defaults.{}]",
-            entry.box_type.as_deref().unwrap_or_default()
+            type_words(entry.box_type.as_deref().unwrap_or_default())
         )
     } else if !layers.defaults.is_empty() {
         "[defaults]".to_owned()
+    } else if let Some((name, _)) = layers.type_defaults.last() {
+        format!("[box_types.{}.defaults]", type_words(name))
     } else {
         return Ok(ProjectEgress::default());
     };
@@ -2308,11 +2327,23 @@ fn network_layer_words(
         Layer::Entry => Some(format!("[{}.{}]", entry.table.key(), entry.name)),
         Layer::DefaultsType => Some(format!(
             "[defaults.{}]",
-            entry.box_type.as_deref().unwrap_or_default()
+            type_words(entry.box_type.as_deref().unwrap_or_default())
         )),
         Layer::Defaults => Some("[defaults]".to_owned()),
+        // A built-in type sets no `network` key, so the type is a project's.
+        Layer::TypeDefaults => origin
+            .box_type
+            .as_deref()
+            .map(|name| format!("[box_types.{}.defaults]", type_words(name))),
         _ => None,
     }
+}
+
+/// A Box Type name as a network refusal names its table. A project type's
+/// name is any TOML key, so its control characters are escaped, as
+/// `min type list` escapes them.
+fn type_words(name: &str) -> std::borrow::Cow<'_, str> {
+    crate::cmd::box_audit::printable(name)
 }
 
 /// One `network.ingress` item of a `minimal.toml`, as `box.toml` writes it:
@@ -2548,7 +2579,7 @@ pub(crate) fn session_box_expansion(
 
 /// [`session_box_expansion`], with the client's `[secret-store-rules]`
 /// read through `global` for an entry with a store reference, so the
-/// expanded spec's `[secrets]` carry each rule's `upstream` and `inject`
+/// expanded spec's `[secrets]` carry each rule's `authorities` and `inject`
 /// (BOX-071). With no `global`, no rule is read.
 ///
 /// # Errors
@@ -3031,7 +3062,7 @@ fn credentialed_upstream_for(
     })
 }
 
-/// Puts the upstream authorities of each rule in `accepted` into the
+/// Puts the authorities of each rule in `accepted` into the
 /// declaration of `policy`, beside its grants, once each, in order (BEP-062).
 /// A policy with no declaration, or no accepted rule, is left as it is, so
 /// a box with no store reference carries no authorities.
@@ -3039,7 +3070,7 @@ fn put_store_upstreams(policy: &mut boxes::BoxPolicy, accepted: &boxes::core::be
     let Some(declaration) = policy.credentialed_upstream.as_mut() else {
         return;
     };
-    for authority in accepted.values().flat_map(|rule| rule.upstream.iter()) {
+    for authority in accepted.values().flat_map(|rule| rule.authorities.iter()) {
         if !declaration.store_upstreams.contains(authority) {
             declaration.store_upstreams.push(authority.clone());
         }
@@ -3155,7 +3186,7 @@ pub(crate) fn creation_host(
 /// # Errors
 ///
 /// [`boxes::core::bep::ActivationRefused`] for a reference to the GitHub
-/// sign-in item or a rule upstream outside the egress (BEP-034, BEP-036),
+/// sign-in item or a rule authority outside the egress (BEP-034, BEP-036),
 /// and [`GrantNotDelivered`] for a reference to a host store this host
 /// cannot use, a reference with no rule, one its rule denies (BEP-035), or
 /// one to an item the host store does not hold (BEP-092). Each ends the run
@@ -3359,7 +3390,11 @@ fn accept_store_references_in(
             }
         }
         for (item, grants, rule) in &to_ask {
-            let upstream: Vec<String> = rule.upstream.iter().map(|host| printable(host)).collect();
+            let authorities: Vec<String> = rule
+                .authorities
+                .iter()
+                .map(|host| printable(host))
+                .collect();
             let names: Vec<String> = grants.iter().map(|grant| printable(grant)).collect();
             let (subject, verbs) = if names.len() == 1 {
                 (format!("The secret {}", names[0]), ("reads", "sends"))
@@ -3375,7 +3410,7 @@ fn accept_store_references_in(
                 verbs.0,
                 printable(item),
                 verbs.1,
-                upstream.join(", ")
+                authorities.join(", ")
             );
             if !ask(&question)? {
                 checked.push(format!("{item}: declined"));
@@ -3935,7 +3970,7 @@ fn store_grants(
 /// The authorities to register with the proxy as the box's declared egress
 /// (BEP-022). A box whose egress admits every name lists none, so a GitHub
 /// grant registers the module's hosts for it, and each store grant registers
-/// its rule's upstream authorities (BEP-036), or the proxy would refuse them.
+/// its rule's authorities (BEP-036), or the proxy would refuse them.
 /// A store authority keeps its port, since the proxy reads a bare host as
 /// port 443 and compares the whole authority.
 fn proxy_egress(
@@ -3956,7 +3991,7 @@ fn proxy_egress(
         .map(|authority| authority.host.to_string());
     let stores = store_grants
         .iter()
-        .flat_map(|store| store.rule.upstream.iter())
+        .flat_map(|store| store.rule.authorities.iter())
         .map(|authority| authority.to_ascii_lowercase());
     let mut hosts: Vec<String> = Vec::new();
     for host in github.chain(stores) {
@@ -4244,7 +4279,7 @@ pub(crate) fn put_spec(
 /// Puts `spec` on the create request with the `[secrets]`, `env_vars` and
 /// `patches` of `expanded`, the entry's expanded spec, and sets the client's projection digest of
 /// the spec it sends (BOX-068, BOX-071). Each store reference in
-/// `expanded` already carries the `upstream` and `inject` that the client's
+/// `expanded` already carries the `authorities` and `inject` that the client's
 /// store rules wrote, so the digest binds the secret grants, and the daemon
 /// reads the same grants from the spec it receives.
 ///
@@ -4632,7 +4667,7 @@ pub(crate) fn stamp_session_spec(
 ///
 /// The spec carries the expanded `[secrets]`, `env_vars` and `patches`.
 /// With `global`, each store
-/// reference carries the `upstream` and `inject` of the client's store rule
+/// reference carries the `authorities` and `inject` of the client's store rule
 /// for it (BOX-071), and the client digest binds them.
 ///
 /// # Errors
@@ -6850,7 +6885,7 @@ mod tests {
         std::fs::create_dir_all(config.path().join("minimal")).unwrap();
         std::fs::write(
             config.path().join("minimal/config.toml"),
-            "[secret-store-rules.npm-token]\nupstream = [\"registry.npmjs.org\"]\n\
+            "[secret-store-rules.npm-token]\nauthorities = [\"registry.npmjs.org\"]\n\
              header = \"Authorization\"\nprefix = \"Bearer \"\n",
         )
         .unwrap();
@@ -6874,7 +6909,7 @@ mod tests {
         assert_eq!(grant["source"], "store", "{wire}");
         assert_eq!(grant["id"], "npm-token", "{wire}");
         assert_eq!(
-            grant["upstream"],
+            grant["authorities"],
             serde_json_lenient::json!(["registry.npmjs.org"]),
             "the client's store rule reaches the sent spec: {wire}"
         );
@@ -6895,7 +6930,7 @@ mod tests {
         let unruled_wire = unruled.spec.clone().expect("the spec is on the request");
         assert!(
             unruled_wire["secrets"]["NPM_TOKEN"]
-                .get("upstream")
+                .get("authorities")
                 .is_none(),
             "{unruled_wire}"
         );
@@ -7409,7 +7444,7 @@ mod tests {
     }
 
     /// BEP-022, BEP-036: a `host_ip` box with no `egress` section and one
-    /// store rule registers that rule's upstream authorities with the proxy,
+    /// store rule registers that rule's authorities with the proxy,
     /// each with its port. An `own_ip` box and a box with a section register
     /// what they list.
     #[test]
@@ -7419,7 +7454,7 @@ mod tests {
             rule: bep::handle::StoreRule {
                 store: "native".into(),
                 id: "example-key".into(),
-                upstream: vec!["API.example.com".into(), "api.example.com:8443".into()],
+                authorities: vec!["API.example.com".into(), "api.example.com:8443".into()],
                 inject: bep::handle::Inject::Header {
                     name: "Authorization".into(),
                     prefix: None,
@@ -7866,7 +7901,7 @@ mod tests {
             "openai-key".into(),
             boxes::core::bep::StoreRuleConfig {
                 store: None,
-                upstream: vec!["api.openai.com".into()],
+                authorities: vec!["api.openai.com".into()],
                 header: Some("Authorization".into()),
                 prefix: Some("Bearer ".into()),
                 basic_auth: None,
@@ -8025,7 +8060,7 @@ mod tests {
             );
         }
         // A reference with no rule is refused for the rule first: the rule
-        // is what `min secret set` with `--upstream` writes beside the item.
+        // is what `min secret set` with `--authority` writes beside the item.
         let err = accept(&store, &boxes::core::bep::StoreRules::new()).expect_err("no rule");
         assert!(matches!(
             err.downcast_ref::<GrantNotDelivered>(),
@@ -8249,7 +8284,7 @@ mod tests {
         // A second accepted rule that names the same authority adds it once.
         let mut twice = store_rule(None);
         let mut other = twice["openai-key"].clone();
-        other.upstream = vec!["api.openai.com".into(), "api.example.com:8443".into()];
+        other.authorities = vec!["api.openai.com".into(), "api.example.com:8443".into()];
         twice.insert("other-key".into(), other);
         put_store_upstreams(&mut policy, &twice);
         assert_eq!(
@@ -8535,12 +8570,12 @@ mod tests {
     }
 
     /// BEP-036: a `host_ip` box with no egress section admits every name, so
-    /// the creation accepts a rule's upstream there, as the GitHub check
+    /// the creation accepts a rule's authorities there, as the GitHub check
     /// does. An `own_ip` box with no egress section still refuses it.
     #[test]
     fn store_grant_on_host_ip_box_with_no_egress_is_accepted() {
         let mut rules = store_rule(None);
-        rules.get_mut("openai-key").expect("rule").upstream = vec!["api.example.com".into()];
+        rules.get_mut("openai-key").expect("rule").authorities = vec!["api.example.com".into()];
         let accepted = accept_store_references(
             &store_grant(),
             boxes::NetworkMode::HostNet,
@@ -8654,7 +8689,7 @@ mod tests {
         two.insert("ZZ_TOKEN".into(), store_reference("other-key"));
         let mut ask_then_deny = ask.clone();
         let mut denied = deny["openai-key"].clone();
-        denied.upstream = vec!["api.openai.com".into()];
+        denied.authorities = vec!["api.openai.com".into()];
         ask_then_deny.insert("other-key".into(), denied);
         let err = accept_store_references(
             &two,
@@ -9123,7 +9158,7 @@ mod tests {
                        scopes = [\"github:user-token\"]\n\
                        [defaults.network.egress]\n\
                        allow_dns_hosts = [\"example.com\"]\n";
-        let rule = "[secret-store-rules.openai-key]\nupstream = [\"api.openai.com\"]\n\
+        let rule = "[secret-store-rules.openai-key]\nauthorities = [\"api.openai.com\"]\n\
                     header = \"Authorization\"\nprefix = \"Bearer \"\n";
         let cases: [(&str, &[&str], bool, &str); 3] = [
             (off, &[], false, "proxy_env"),
@@ -9439,6 +9474,159 @@ mod tests {
             &crate::EgressArgs::default(),
         )
         .expect("a host_ip box keeps its egress");
+    }
+
+    /// BOX-064 and gominimal/arch#188 decide which layer's `network` key a
+    /// create takes: a derived type's defaults over its parent's,
+    /// `[defaults]` over every type's defaults, and a later
+    /// `mode = "none"` clears the egress it inherits.
+    #[test]
+    fn project_egress_type_chain_layer_order() {
+        let chain = "[box_types.base]\nextends = \"session\"\n\n\
+                     [box_types.base.defaults.network]\nmode = \"own_ip\"\n\n\
+                     [box_types.base.defaults.network.egress]\n\
+                     allow_dns_hosts = [\"base.example\"]\n\n\
+                     [box_types.dev]\nextends = \"base\"\n\n\
+                     [box_types.dev.defaults.network.egress]\n\
+                     allow_dns_hosts = [\"dev.example\"]\n\n\
+                     [boxes.x]\ntype = \"dev\"\n";
+        let hosts = |project: &ProjectEgress| {
+            project
+                .policy
+                .as_ref()
+                .and_then(|policy| policy.allow_dns_hosts.clone())
+        };
+
+        // The derived type's egress replaces its parent's. The mode, which
+        // only the parent sets, carries over.
+        let derived = project_egress_from(chain.as_bytes(), Some("x")).expect("the file loads");
+        assert_eq!(hosts(&derived), Some(vec!["dev.example".to_owned()]));
+        assert_eq!(derived.layer.as_deref(), Some("[box_types.dev.defaults]"));
+        assert_eq!(derived.mode, Some(boxes::NetworkMode::OwnIp));
+        assert_eq!(
+            derived.mode_layer.as_deref(),
+            Some("[box_types.base.defaults]")
+        );
+
+        // `[defaults]` replaces every type's egress.
+        let defaults = project_egress_from(
+            format!("[defaults.network.egress]\nallow_dns_hosts = [\"all.example\"]\n\n{chain}")
+                .as_bytes(),
+            Some("x"),
+        )
+        .expect("the file loads");
+        assert_eq!(hosts(&defaults), Some(vec!["all.example".to_owned()]));
+        assert_eq!(defaults.layer.as_deref(), Some("[defaults]"));
+        assert_eq!(
+            defaults.mode_layer.as_deref(),
+            Some("[box_types.base.defaults]")
+        );
+
+        // A later `mode = "none"` clears the egress the types give.
+        let none = project_egress_from(
+            format!("{chain}\n[boxes.x.network]\nmode = \"none\"\n").as_bytes(),
+            Some("x"),
+        )
+        .expect("the file loads");
+        assert_eq!(none.policy, None);
+        assert_eq!(none.mode, Some(boxes::NetworkMode::NoNet));
+        assert_eq!(none.mode_layer.as_deref(), Some("[boxes.x]"));
+
+        // A project type's name is any TOML key, so its table names the
+        // type with each control character escaped.
+        let hostile = project_egress_from(
+            b"[box_types.\"dev\\u001b[31m\"]\nextends = \"session\"\n\n\
+              [box_types.\"dev\\u001b[31m\".defaults.network.egress]\n\
+              allow_dns_hosts = [\"t.example\"]\n\n\
+              [defaults.\"dev\\u001b[31m\".network]\nmode = \"own_ip\"\n\n\
+              [boxes.x]\ntype = \"dev\\u001b[31m\"\n",
+            Some("x"),
+        )
+        .expect("the file loads");
+        assert_eq!(
+            hostile.layer.as_deref(),
+            Some("[box_types.dev\\u{1b}[31m.defaults]")
+        );
+        assert_eq!(
+            hostile.mode_layer.as_deref(),
+            Some("[defaults.dev\\u{1b}[31m]")
+        );
+    }
+
+    /// A create reads the network its entry's full expansion has: a
+    /// project Box Type's `defaults` and `[defaults.<type>]` give the box
+    /// their egress, the entry replaces them, and the policy equals the
+    /// `network.egress` of the expanded spec that the create sends.
+    #[test]
+    fn project_egress_reads_the_type_chain_defaults() {
+        let typed = "[box_types.devbox]\nextends = \"session\"\n\n\
+                     [box_types.devbox.defaults.network]\nmode = \"host_ip\"\n\n\
+                     [box_types.devbox.defaults.network.egress]\n\
+                     allow_dns_hosts = [\"t.example\"]\n\n\
+                     [boxes.dev]\ntype = \"devbox\"\n";
+        let project = project_egress_from(typed.as_bytes(), Some("dev")).expect("the file loads");
+        assert_eq!(
+            project.policy.and_then(|policy| policy.allow_dns_hosts),
+            Some(vec!["t.example".to_owned()])
+        );
+        assert_eq!(project.mode, Some(boxes::NetworkMode::HostNet));
+        assert_eq!(
+            project.layer.as_deref(),
+            Some("[box_types.devbox.defaults]")
+        );
+        assert_eq!(
+            project.mode_layer.as_deref(),
+            Some("[box_types.devbox.defaults]")
+        );
+
+        // `[defaults.<type>]` of a project type is that type's table.
+        let by_defaults = project_egress_from(
+            b"[box_types.devbox]\nextends = \"session\"\n\n\
+              [defaults.devbox.network.egress]\nallow_dns_hosts = [\"d.example\"]\n\n\
+              [boxes.dev]\ntype = \"devbox\"\n",
+            Some("dev"),
+        )
+        .expect("the file loads");
+        assert_eq!(
+            by_defaults.policy.and_then(|policy| policy.allow_dns_hosts),
+            Some(vec!["d.example".to_owned()])
+        );
+        assert_eq!(by_defaults.layer.as_deref(), Some("[defaults.devbox]"));
+
+        // The entry's own egress replaces the type's.
+        let replaced = project_egress_from(
+            format!("{typed}\n[boxes.dev.network.egress]\nallow_dns_hosts = [\"e.example\"]\n")
+                .as_bytes(),
+            Some("dev"),
+        )
+        .expect("the file loads");
+        assert_eq!(
+            replaced.policy.and_then(|policy| policy.allow_dns_hosts),
+            Some(vec!["e.example".to_owned()])
+        );
+        assert_eq!(replaced.layer.as_deref(), Some("[boxes.dev]"));
+        assert_eq!(
+            replaced.mode_layer.as_deref(),
+            Some("[box_types.devbox.defaults]")
+        );
+
+        // The policy is the egress of the expansion the create sends.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(mfile::MFILE_NAME), typed).unwrap();
+        let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
+        let expanded = session_box_expansion(root, Some("dev"), true, &SelectedLoadouts::default())
+            .expect("the entry expands")
+            .expect("the project has a file");
+        let sent: boxes::EgressPolicy = expanded.spec["network"]["egress"]
+            .clone()
+            .try_into()
+            .expect("an egress table");
+        assert_eq!(
+            project_egress(root, Some("dev"))
+                .expect("the file loads")
+                .policy,
+            Some(sent)
+        );
     }
 
     /// NET-060: the egress keys a project's `minimal.toml` declares become

@@ -365,7 +365,7 @@ pub struct Layers {
     /// [`inherited_var_names`] gives.
     pub host_vars: BTreeMap<String, String>,
     /// The client's `[secret-store-rules]`, by item identifier. Expansion
-    /// writes a rule's `upstream` and `inject` into each `source =
+    /// writes a rule's `authorities` and `inject` into each `source =
     /// "store"` reference to its item (BOX-071). The client fills this
     /// from its own configuration, never from the project file.
     pub store_rules: BTreeMap<String, StoreRule>,
@@ -399,9 +399,9 @@ impl LoadoutLayer {
 /// it into a store reference.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StoreRule {
-    /// The upstream authorities the item's value is sent to, each `host`
-    /// or `host:port`. Written as the reference's `upstream` list.
-    pub upstream: Vec<String>,
+    /// The authorities the item's value is sent to, each `host` or
+    /// `host:port`. Written as the reference's `authorities` list.
+    pub authorities: Vec<String>,
     /// How the value is injected: the rule's `header`, `prefix` and
     /// `basic_auth`, as the rule sets them. Written as the reference's
     /// `inject`.
@@ -409,7 +409,7 @@ pub struct StoreRule {
 }
 
 /// Writes each store reference's authorities into the spec (BOX-071). A
-/// `[secrets]` entry with `source = "store"` takes the `upstream` and
+/// `[secrets]` entry with `source = "store"` takes the `authorities` and
 /// `inject` of the rule for its `id`. [`refuse_store_authorities`] already
 /// refused a layer that sets either, so only the client's rules set them.
 /// A reference with no rule for its item has neither.
@@ -429,12 +429,12 @@ fn write_store_authorities(spec: &mut toml::Table, rules: &BTreeMap<String, Stor
             continue;
         };
         let authorities = rule
-            .upstream
+            .authorities
             .iter()
             .cloned()
             .map(toml::Value::String)
             .collect();
-        grant.insert("upstream".to_owned(), toml::Value::Array(authorities));
+        grant.insert("authorities".to_owned(), toml::Value::Array(authorities));
         grant.insert("inject".to_owned(), toml::Value::Table(rule.inject.clone()));
     }
 }
@@ -640,9 +640,34 @@ pub fn export_path_in_project(path: &str) -> bool {
     below_root
 }
 
+/// Whether `name` is `.git` as a client's filesystem may read it: in any
+/// letter case, and with the code points that macOS HFS+ ignores in a
+/// name taken out (BOX-234). An export never writes into such a folder.
+#[must_use]
+pub fn is_git_dir_name(name: &str) -> bool {
+    let folded: String = name.chars().filter(|c| !is_hfs_ignorable(*c)).collect();
+    folded.eq_ignore_ascii_case(".git")
+}
+
+/// The code points that HFS+ leaves out when it compares two names, as git
+/// lists them for the same check (`is_hfs_dotgit`).
+fn is_hfs_ignorable(c: char) -> bool {
+    matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
+}
+
+/// Whether an export path has a component named `.git`, in any letter
+/// case (BOX-234).
+#[must_use]
+pub fn export_path_has_git_dir(path: &str) -> bool {
+    std::path::Path::new(path).components().any(|component| {
+        matches!(component, std::path::Component::Normal(name)
+            if name.to_str().is_some_and(is_git_dir_name))
+    })
+}
+
 /// Refuses a `[[file_exports]]` path that is absolute, has a `..`
-/// component, or names the project root itself (BOX-189), so the box is
-/// never created. Exits 3.
+/// component, or names the project root itself (BOX-189), or that has a
+/// `.git` component (BOX-234), so the box is never created. Exits 3.
 fn check_file_exports(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
     let Some(items) = expansion
         .spec
@@ -659,7 +684,8 @@ fn check_file_exports(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Err
         let Some(path) = file_export_path(item) else {
             continue;
         };
-        if !export_path_in_project(path) {
+        let outside = !export_path_in_project(path);
+        if outside || export_path_has_git_dir(path) {
             let origin = origins.and_then(|o| o.get(i)).or_else(|| {
                 expansion
                     .report
@@ -667,17 +693,21 @@ fn check_file_exports(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Err
                     .get("file_exports")
                     .and_then(ValueOrigin::first)
             });
-            return Err(Error::ExportOutsideProject {
-                path: path.to_owned(),
-                layer: layer_words(entry, origin),
+            let path = path.to_owned();
+            let layer = layer_words(entry, origin);
+            return Err(if outside {
+                Error::ExportOutsideProject { path, layer }
+            } else {
+                Error::ExportIntoGitDir { path, layer }
             });
         }
     }
     Ok(())
 }
 
-/// Refuses a `source = "store"` reference that a layer gives an
-/// `upstream` or `inject` (BOX-071). Only the client's
+/// Refuses a `source = "store"` reference that a layer gives
+/// `authorities` or `inject` (BOX-071), or the retired name `upstream`,
+/// which nothing reads any more. Only the client's
 /// `[secret-store-rules]` set them. The error names the secret, the key
 /// and the first layer, in layer order, that sets it. Exits 3.
 fn refuse_store_authorities(
@@ -692,7 +722,7 @@ fn refuse_store_authorities(
         if grant.get("source").and_then(toml::Value::as_str) != Some("store") {
             continue;
         }
-        for key in ["upstream", "inject"] {
+        for key in ["authorities", "inject", "upstream"] {
             let setter = ordered.iter().find(|(_, layer)| {
                 layer
                     .get("secrets")
@@ -4858,7 +4888,7 @@ mod tests {
         BTreeMap::from([(
             "npm-token".to_owned(),
             StoreRule {
-                upstream: hosts.iter().map(|h| (*h).to_owned()).collect(),
+                authorities: hosts.iter().map(|h| (*h).to_owned()).collect(),
                 inject: table("header = \"Authorization\"\nprefix = \"Bearer \"\n"),
             },
         )])
@@ -4869,7 +4899,7 @@ mod tests {
         source = "store"
         store = "keychain"
         id = "npm-token"
-        upstream = ["project.example"]
+        authorities = ["project.example"]
 
         [sessions.dev.secrets.OTHER]
         source = "store"
@@ -4878,38 +4908,39 @@ mod tests {
         inject = { header = "X-Project" }
 
         [sessions.dev.secret-store-rules.npm-token]
-        upstream = ["project.example"]
+        authorities = ["project.example"]
     "#;
 
-    /// [`STORE_FILE`] without the `upstream` and `inject` that the project
+    /// [`STORE_FILE`] without the `authorities` and `inject` that the project
     /// cannot set.
     fn store_file_clean() -> String {
         STORE_FILE
-            .replace("        upstream = [\"project.example\"]\n\n", "\n")
+            .replace("        authorities = [\"project.example\"]\n\n", "\n")
             .replace("        inject = { header = \"X-Project\" }\n", "")
     }
 
-    // BOX-071: expansion writes each store reference's `upstream` and
-    // `inject` from the client's `[secret-store-rules]`, never from the
+    // BOX-071: expansion writes each store reference's `authorities`
+    // and `inject` from the client's `[secret-store-rules]`, never from the
     // project file, so the projection's `secret_grants` carry them.
     #[test]
-    fn store_reference_upstream_and_inject_written_into_spec() {
-        // A project that sets a store reference's `upstream` or `inject`
-        // is refused, and the error names the secret and the key.
+    fn store_reference_authorities_and_inject_written_into_spec() {
+        // A project that sets a store reference's `authorities` or
+        // `inject` is refused, and the error names the secret and the key.
         let entries = read_entries(STORE_FILE.as_bytes()).expect("entries read");
         let dev = entries.iter().find(|e| e.name == "dev").expect("dev");
         let layers = Layers {
             store_rules: npm_rule(&["registry.npmjs.org"]),
             ..Layers::default()
         };
-        let err = expand(dev, &layers).expect_err("the project sets upstream");
+        let err = expand(dev, &layers).expect_err("the project sets authorities");
         assert!(
             matches!(&err, Error::InvalidSpecKey { key, problem: SpecKeyProblem::Unknown, .. }
-                if key == "secrets.NPM.upstream"),
+                if key == "secrets.NPM.authorities"),
             "{err:?}"
         );
         assert_eq!(err.exit_code(), Some(3));
-        let only_inject = STORE_FILE.replace("        upstream = [\"project.example\"]\n\n", "\n");
+        let only_inject =
+            STORE_FILE.replace("        authorities = [\"project.example\"]\n\n", "\n");
         let entries = read_entries(only_inject.as_bytes()).expect("entries read");
         let dev = entries.iter().find(|e| e.name == "dev").expect("dev");
         let err = expand(dev, &layers).expect_err("the project sets inject");
@@ -4918,12 +4949,25 @@ mod tests {
             "{err:?}"
         );
         assert!(err.to_string().contains("`secrets.OTHER.inject`"), "{err}");
+        // The retired name `upstream` is refused too, not kept unread.
+        let retired = store_file_clean().replace(
+            "        id = \"npm-token\"\n",
+            "        id = \"npm-token\"\n        upstream = [\"project.example\"]\n",
+        );
+        let entries = read_entries(retired.as_bytes()).expect("entries read");
+        let dev = entries.iter().find(|e| e.name == "dev").expect("dev");
+        let err = expand(dev, &layers).expect_err("the project sets upstream");
+        assert!(
+            matches!(&err, Error::InvalidSpecKey { key, .. } if key == "secrets.NPM.upstream"),
+            "{err:?}"
+        );
+        assert_eq!(err.exit_code(), Some(3));
 
         let file = store_file_clean();
         let (e, digest) = expand_projected(&file, "dev", "", npm_rule(&["registry.npmjs.org"]));
         let npm = e.spec["secrets"]["NPM"].as_table().expect("the reference");
         assert_eq!(
-            npm["upstream"],
+            npm["authorities"],
             toml::Value::Array(vec![toml::Value::String("registry.npmjs.org".to_owned())]),
             "the client's rule, as a list of authorities"
         );
@@ -4935,7 +4979,7 @@ mod tests {
         let other = e.spec["secrets"]["OTHER"]
             .as_table()
             .expect("the reference");
-        assert!(other.get("upstream").is_none(), "{other:?}");
+        assert!(other.get("authorities").is_none(), "{other:?}");
         assert!(
             other.get("inject").is_none(),
             "the project never sets it: {other:?}"
@@ -5173,6 +5217,51 @@ mod tests {
                 (e.spec_bytes().expect("writes"), e.projection(&resolved).digest())
             };
             prop_assert_eq!(run(HostFacts::Unenrolled), run(HostFacts::Enrolled));
+        }
+    }
+
+    // BOX-234: an export path with a `.git` component, in any letter
+    // case or with a code point that HFS+ ignores in it, fails the expansion with exit 3, quoting the path. A name that
+    // only starts or ends with `.git` expands.
+    #[test]
+    fn export_path_into_git_dir_refused_exit3() {
+        for bad in [
+            ".git",
+            ".git/hooks/pre-commit",
+            "sub/.GIT/config",
+            "a/.Git",
+            "./.git/",
+            ".g\u{200c}it/config",
+            "\u{feff}.GIT/hooks",
+        ] {
+            let file = format!(
+                "[tasks.build]\nexec = \"make\"\n[[tasks.build.file_exports]]\npath = '{bad}'\n"
+            );
+            let err = expand_in(&file, "build", Layers::default())
+                .expect_err("an export into a .git folder is refused");
+            assert!(
+                matches!(&err, Error::ExportIntoGitDir { path, .. } if path == bad),
+                "{bad}: {err:?}"
+            );
+            assert_eq!(err.exit_code(), Some(3), "{bad}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "`[tasks.build]` in minimal.toml exports `{bad}`, which is \
+                     inside a .git folder. An export never writes into a .git \
+                     folder. Give the path of a file or folder outside every \
+                     .git folder."
+                )
+            );
+        }
+        for good in [".gitignore", "out/.github", "x.git", ".git-cache/a"] {
+            let file = format!(
+                "[tasks.build]\nexec = \"make\"\n[[tasks.build.file_exports]]\npath = {good:?}\n"
+            );
+            assert!(
+                expand_in(&file, "build", Layers::default()).is_ok(),
+                "{good} expands"
+            );
         }
     }
 

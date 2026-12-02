@@ -26,7 +26,7 @@ use russh::{Channel as RuChannel, server::Msg};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use diagnostics::redact::{ArgvScrubber, masked_process_env, redact_json, scrub_secrets};
+use diagnostics::redact::{mask_argv, masked_process_env, redact_json, scrub_secrets};
 use diagnostics::{BundleSink, BundleWriter, LOG_TAIL_CAP, Redaction};
 
 use crate::ChannelConfig;
@@ -700,8 +700,9 @@ async fn sessions<W: BundleSink>(
         // the record says where the box is, the events say how it got
         // there. An event's `data` can carry user data, such as a box name,
         // an exit reason or an exec's argv, so each line is redacted like
-        // the record, its strings are scrubbed like a log line, and the
-        // file is tail-capped like a log. An absent file is a box created
+        // the record, its argv is masked like a process's and its other
+        // strings are scrubbed like a log line (spec 10 R6.7), and the file
+        // is tail-capped like a log. An absent file is a box created
         // before events were written.
         let events = format!("sessions/{short}/{}", boxes::events::EVENTS_FILE);
         match read_events_tail(&entry.path().join(boxes::events::EVENTS_FILE)).await {
@@ -900,24 +901,18 @@ fn redact_event_lines(bytes: &[u8]) -> (Vec<u8>, bool) {
     (out, scrubbed)
 }
 
-/// Scrubs every string in an event as a log line is scrubbed
-/// ([`scrub_secrets`]), and says whether any changed. Key names do not find
-/// a credential inside a value: an exec event's `argv` is a list of strings
-/// the client sent, and an argument can be a header, a URL or a token.
+/// Masks the strings of an event for a bundle (spec 10 R6.7), and says
+/// whether any changed. Key names do not find a credential inside a value:
+/// an exec event's `argv` is a list of strings the client sent, and an
+/// argument can be a secret of any shape.
 ///
-/// The strings of a list are scrubbed as the elements of an argv, with an
-/// [`ArgvScrubber`], the rule the process table of a bundle uses too: the
-/// string after a sensitive flag (`--token`, then its value) is masked
-/// whole, and an assignment or a header under a sensitive name
-/// (`-password=two words`, `X-Api-Key: v`) keeps its name and loses its
-/// whole value. A list item that is not a string breaks the argv: the
-/// string after it starts a new one.
-///
-/// The flag and assignment rules read a name as
-/// [`diagnostics::redact::is_sensitive_key`] does, by the parts it holds. A
-/// flag such as `--keyring` or `--author` is therefore masked too, with its
-/// value: the bundle loses that argument and keeps no secret, the same
-/// choice the key redaction makes for a record's members.
+/// A list whose items are all strings is an argv, and is masked by
+/// [`mask_argv`], the rule the process table of a bundle uses too (spec 10
+/// R5.6): the command, flag names, `--` and a few small values are kept,
+/// and every other element becomes a placeholder of its length. Any other
+/// string is free text and is scrubbed as a log line is
+/// ([`scrub_secrets`], R5.8); a list that holds anything but strings is no
+/// argv, and each of its items is scrubbed as a value of its own kind.
 fn scrub_event_strings(value: &mut serde_json_lenient::Value) -> bool {
     use serde_json_lenient::Value;
     use std::borrow::Cow;
@@ -929,25 +924,29 @@ fn scrub_event_strings(value: &mut serde_json_lenient::Value) -> bool {
             }
             Cow::Borrowed(_) => false,
         },
-        Value::Array(items) => {
+        Value::Array(items) if !items.is_empty() && items.iter().all(Value::is_string) => {
+            let masked: Vec<Option<String>> = {
+                let argv: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+                mask_argv(&argv)
+                    .into_iter()
+                    .map(|element| match element {
+                        Cow::Owned(masked) => Some(masked),
+                        Cow::Borrowed(_) => None,
+                    })
+                    .collect()
+            };
             let mut changed = false;
-            let mut scrubber = ArgvScrubber::default();
-            for item in items.iter_mut() {
-                match item {
-                    Value::String(text) => {
-                        if let Cow::Owned(clean) = scrubber.scrub_next(text) {
-                            *text = clean;
-                            changed = true;
-                        }
-                    }
-                    other => {
-                        changed |= scrub_event_strings(other);
-                        scrubber = ArgvScrubber::default();
-                    }
+            for (item, masked) in items.iter_mut().zip(masked) {
+                if let Some(masked) = masked {
+                    *item = Value::String(masked);
+                    changed = true;
                 }
             }
             changed
         }
+        Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |acc, item| scrub_event_strings(item) | acc),
         Value::Object(map) => {
             let mut changed = false;
             for (_, child) in map.iter_mut() {
@@ -1777,6 +1776,20 @@ mod tests {
             serde_json_lenient::json!(["sh", "-c", "echo ghp_argvShellExample0123 >/dev/null"]),
         );
         file.write_all(&event.to_line().unwrap()).unwrap();
+        // The case the list of secret shapes cannot close: a secret with no
+        // prefix and no sensitive name in front of it, as a value, as
+        // `-pSECRET` and after `--`.
+        event.data.insert(
+            boxes::events::exec_data::ARGV.to_owned(),
+            serde_json_lenient::json!([
+                "deploy",
+                "unknownShapedSecret0",
+                "-punknownShapedSecret1",
+                "--",
+                "--unknownshapedsecret2",
+            ]),
+        );
+        file.write_all(&event.to_line().unwrap()).unwrap();
         drop(file);
 
         let files = fetch_bundle(&server).await;
@@ -1794,6 +1807,9 @@ mod tests {
             "battery",
             "staple",
             "ghp_argvShellExample0123",
+            "unknownShapedSecret0",
+            "unknownShapedSecret1",
+            "unknownshapedsecret2",
         ] {
             assert!(
                 !bundled.contains(secret),
@@ -1803,7 +1819,7 @@ mod tests {
         let lines: Vec<&str> = bundled.lines().collect();
         assert_eq!(
             lines.len(),
-            3,
+            4,
             "one bundled line per events line: {bundled}"
         );
         let curl: serde_json_lenient::Value = serde_json_lenient::from_str(lines[1]).unwrap();
@@ -1814,10 +1830,22 @@ mod tests {
         assert_eq!(argv[1], "-H");
         assert_eq!(argv[3], "--token");
         assert_eq!(argv[6], "--db-password=<redacted:len=28>");
-        assert_eq!(argv[7], "https://example.test/");
+        assert_eq!(argv[7], "<redacted:len=21>", "a URL is a value");
         let shell: serde_json_lenient::Value = serde_json_lenient::from_str(lines[2]).unwrap();
         assert_eq!(shell["data"]["argv"][0], "sh");
         assert_eq!(shell["data"]["argv"][1], "-c");
+        assert_eq!(shell["data"]["argv"][2], "<redacted:len=40>");
+        let deploy: serde_json_lenient::Value = serde_json_lenient::from_str(lines[3]).unwrap();
+        assert_eq!(
+            deploy["data"]["argv"],
+            serde_json_lenient::json!([
+                "deploy",
+                "<redacted:len=20>",
+                "-p<redacted:len=20>",
+                "--",
+                "<redacted:len=22>",
+            ])
+        );
 
         let manifest = files
             .iter()
@@ -1894,7 +1922,7 @@ mod tests {
         let lines: Vec<&str> = bundled.lines().collect();
         assert_eq!(lines.len(), 1, "only the tail's whole lines: {bundled}");
         let exec: serde_json_lenient::Value = serde_json_lenient::from_str(lines[0]).unwrap();
-        assert_eq!(exec["data"]["argv"][1], "-password=<redacted:len=28>");
+        assert_eq!(exec["data"]["argv"][1], "-p<redacted:len=36>");
 
         let manifest = files
             .iter()
@@ -1915,29 +1943,28 @@ mod tests {
         assert_eq!(entry["redaction"], "tail-capped-scrubbed");
     }
 
-    /// The scrub of an event's strings changes nothing in an event with no
-    /// credential, and says so, so its file stays recorded as redacted by
-    /// key.
+    /// The mask of an event's strings changes nothing in an event whose argv
+    /// holds only kept shapes, and says so, so its file stays recorded as
+    /// redacted by key.
     #[test]
     fn scrub_event_strings_leaves_a_clean_event_alone() {
         let mut event = serde_json_lenient::json!({
             "type": "exec_started",
-            "data": {"argv": ["make", "test", "--jobs", "4", "task-runner"], "pty": false},
+            "data": {"argv": ["make", "--jobs", "4", "-k", "--", "on"], "pty": false},
         });
         let before = event.clone();
         assert!(!scrub_event_strings(&mut event));
         assert_eq!(event, before);
     }
 
-    /// An argument that is one assignment under a sensitive name loses its
-    /// whole value, spaces included, and keeps its name, whatever form the
-    /// name has: two dashes, one dash, a `-D` property, a dotted key, or a
-    /// variable inside a flag's value. A shell line or a header with a
-    /// sensitive word before an `=` is not taken for an assignment: it goes
-    /// to the log scrub, which finds the credential in it. An already masked
-    /// value is left as it is, and a value that only starts like one is not.
+    /// An argv is masked by default (spec 10 R5.6): an assignment keeps its
+    /// flag name and loses its whole value, spaces included; a value of any
+    /// other shape (a pair, a shell line, a dotted key) is masked whole; a
+    /// one-dash element keeps only its `-X`. An already masked value is left
+    /// as it is, and a value that only starts like one records its own
+    /// length.
     #[test]
-    fn scrub_event_strings_masks_the_whole_value_of_a_sensitive_assignment() {
+    fn scrub_event_strings_masks_every_value_of_an_argv() {
         let mut event = serde_json_lenient::json!({
             "data": {"argv": [
                 "tool",
@@ -1956,48 +1983,42 @@ mod tests {
         assert!(scrub_event_strings(&mut event));
         let argv = event["data"]["argv"].as_array().unwrap();
         assert_eq!(argv.len(), 11, "the argv keeps its length: {argv:?}");
+        assert_eq!(argv[0], "tool");
         assert_eq!(argv[1], "--password=<redacted:len=28>");
-        assert_eq!(argv[2], "API_TOKEN=<redacted:len=3>");
+        assert_eq!(argv[2], "<redacted:len=13>");
         assert_eq!(argv[3], "--jobs=4");
-        let shell = argv[4].as_str().unwrap();
-        assert!(!shell.contains("ghp_shellLineExample0123"), "{shell}");
-        assert!(shell.starts_with("curl -H "), "{shell}");
+        assert_eq!(argv[4], "<redacted:len=82>");
         assert_eq!(argv[5], "--secret=<redacted:len=3>");
-        assert_eq!(argv[6], "-password=<redacted:len=28>");
-        assert_eq!(argv[7], "-Dpassword=<redacted:len=3>");
-        assert_eq!(argv[8], "db.password=<redacted:len=3>");
-        assert_eq!(argv[9], "--env=API_TOKEN=<redacted:len=3>");
+        assert_eq!(argv[6], "-p<redacted:len=36>");
+        assert_eq!(argv[7], "-D<redacted:len=12>");
+        assert_eq!(argv[8], "<redacted:len=15>");
+        assert_eq!(argv[9], "--env=<redacted:len=13>");
         assert_eq!(argv[10], "--password=<redacted:len=8>");
     }
 
-    /// A URL is not an assignment, whatever word stands before an `=`: its
-    /// user name can hold `token` or `auth`. It goes to the log scrub, which
-    /// masks the userinfo.
+    /// A URL in an argv is a value: it is masked whole, its userinfo with
+    /// it, whatever word stands before an `=` in it.
     #[test]
-    fn scrub_event_strings_sends_a_url_to_the_log_scrub() {
+    fn scrub_event_strings_masks_a_url_whole() {
         let mut event = serde_json_lenient::json!({
             "data": {"argv": [
                 "git",
                 "clone",
                 "https://x-access-token:userinfoPassword0123@example.test/o/r.git?ref=main",
-                "https://oauth2:anotherPassword4567@example.test/o/r.git?a=b",
             ]},
         });
         assert!(scrub_event_strings(&mut event));
         let argv = event["data"]["argv"].as_array().unwrap();
-        let first = argv[2].as_str().unwrap();
-        assert!(!first.contains("userinfoPassword0123"), "{first}");
-        assert!(first.ends_with("@example.test/o/r.git?ref=main"), "{first}");
-        let second = argv[3].as_str().unwrap();
-        assert!(!second.contains("anotherPassword4567"), "{second}");
-        assert!(second.ends_with("@example.test/o/r.git?a=b"), "{second}");
+        assert_eq!(argv[0], "git");
+        assert_eq!(argv[1], "<redacted:len=5>");
+        assert_eq!(argv[2], "<redacted:len=73>");
     }
 
-    /// The value after a sensitive flag is masked whole, after two dashes
-    /// and after one. A long flag right after a sensitive flag is not taken
-    /// for its value, and a flag with no following string masks nothing.
+    /// The value after a flag is masked whole, after two dashes and after
+    /// one; a one-dash long name keeps only its `-X`. A long flag right after
+    /// another is kept, and a flag with no following string masks nothing.
     #[test]
-    fn scrub_event_strings_masks_the_value_after_a_sensitive_flag() {
+    fn scrub_event_strings_masks_the_value_after_a_flag() {
         let mut event = serde_json_lenient::json!({
             "data": {"argv": [
                 "tool",
@@ -2016,11 +2037,33 @@ mod tests {
         assert_eq!(argv[1], "--api-key");
         assert_eq!(argv[2], "<redacted:len=3>");
         assert_eq!(argv[3], "--verbose");
-        assert_eq!(argv[4], "-token");
+        assert_eq!(argv[4], "-t<redacted:len=4>");
         assert_eq!(argv[5], "<redacted:len=5>");
         assert_eq!(argv[6], "--token");
         assert_eq!(argv[7], "--verbose");
         assert_eq!(argv[8], "--token");
+    }
+
+    /// A string outside an argv is free text (spec 10 R5.8): the list scrub
+    /// masks a known shape in it and leaves the rest. A list that holds
+    /// anything but strings is no argv: its strings are free text too.
+    #[test]
+    fn scrub_event_strings_scrubs_other_strings_as_free_text() {
+        let mut event = serde_json_lenient::json!({
+            "type": "exited",
+            "data": {
+                "reason": "killed --token abc123 by the user",
+                "mixed": ["kept-name", 1, "--token", "abc123"],
+            },
+        });
+        assert!(scrub_event_strings(&mut event));
+        assert_eq!(
+            event["data"]["reason"],
+            "killed --token <redacted:len=6> by the user"
+        );
+        assert_eq!(event["data"]["mixed"][0], "kept-name");
+        assert_eq!(event["data"]["mixed"][1], 1);
+        assert_eq!(event["type"], "exited");
     }
 
     /// An unreadable `sessions/` is a fact about the bundle, not an empty
@@ -2272,6 +2315,69 @@ mod tests {
             contents.contains("curl -H 'Authorization: Bearer"),
             "non-credential parts must survive, got: {contents}"
         );
+    }
+
+    /// The daemon's exec record reaches a bundle masked by the argv rule
+    /// (spec 10 R5.9): a secret of no known shape given as a value, as
+    /// `-pSECRET` and after `--`, in the `command` of an `exec request`
+    /// record and of a record inside the `exec` span, does not travel in the
+    /// log tail, and the rest of the record does.
+    #[tokio::test]
+    async fn diag_bundle_masks_the_exec_record_in_a_log_tail() {
+        let server = TestServer::new().await;
+        let state_dir = server.state.minimal_state_dir().await;
+        let log_dir = state_dir.as_utf8_path().as_std_path().join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let command = minimald_rpc::exec::ExecRequest::Argv(
+            [
+                "deploy",
+                "unknownShapedSecret3",
+                "-punknownShapedSecret4",
+                "--",
+                "--unknownshapedsecret5",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        )
+        .encode();
+        let request = serde_json_lenient::json!({
+            "timestamp": "2026-07-15T00:00:00Z",
+            "level": "INFO",
+            "fields": {"message": "exec request", "command": command},
+        });
+        let inside = serde_json_lenient::json!({
+            "timestamp": "2026-07-15T00:00:01Z",
+            "level": "INFO",
+            "fields": {"message": "exec started"},
+            "command": command,
+        });
+        std::fs::write(
+            log_dir.join("minimald.log.2026-07-15"),
+            format!("{request}\n{inside}\n"),
+        )
+        .unwrap();
+
+        let files = fetch_bundle(&server).await;
+        let contents = String::from_utf8_lossy(&files["logs/minimald.log.2026-07-15"]);
+        for secret in [
+            "unknownShapedSecret3",
+            "unknownShapedSecret4",
+            "unknownshapedsecret5",
+        ] {
+            assert!(
+                !contents.contains(secret),
+                "{secret} travels in the log tail: {contents}"
+            );
+        }
+        let masked = r#"min://argv ["deploy","<redacted:len=20>","-p<redacted:len=20>","--","<redacted:len=22>"]"#;
+        let lines: Vec<serde_json_lenient::Value> = contents
+            .lines()
+            .map(|line| serde_json_lenient::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{contents}");
+        assert_eq!(lines[0]["fields"]["command"], masked);
+        assert_eq!(lines[0]["fields"]["message"], "exec request");
+        assert_eq!(lines[1]["command"], masked);
     }
 
     /// NET-046's log keeps reading across a rotation: once the decision log

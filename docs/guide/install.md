@@ -219,12 +219,19 @@ boxes that you made on 0.8 are lost when you go back.
    curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --version <0.7.x>
    ```
 
+   Each channel serves the installer of the release that is on it. The check
+   below is in the installer from 0.8.0 on. On a 0.8 development build, run
+   this step from `unstable` in place of `stable`.
+
    Over 0.8 state, the installer stops before it downloads or changes
    anything. It prints how to stop the 0.8 hosts: `min host list`, then
    `min host stop <host>` for each host that is not stopped. Then one line
    renames the 0.8 state aside, and renames the newest copy beside it into its
    place. When more than one copy is there, the
-   installer says how many others there are.
+   installer says how many others there are. The installer also stops after
+   an `--uninstall` of 0.8 when an installer from 0.8.0 on did that install
+   or that uninstall. Either one leaves a file named `state-version` in the
+   state directory, and that file says that 0.8 wrote the state.
 
 3. Run the stop commands that the installer printed, with each host name in
    place of `<host>`. Then check which copy its last line names. That line renames the 0.8 state aside, and renames the
@@ -234,7 +241,51 @@ boxes that you made on 0.8 are lost when you go back.
    line before it. That line only moves the 0.8 state aside. Then run the
    install command from step 2 again.
 
+#### Get your 0.8 boxes back after a 0.7 install
+
+An installer from before 0.8.0 does not stop a 0.7 install after an
+`--uninstall` of 0.8 on macOS. Then 0.7 starts on the 0.8 state, and
+`min ls` does not show your boxes. 0.7 removes the 0.8 boxes from its list of boxes,
+but their files stay in the state directory. An install of 0.8 finds them
+again. Do not create or remove a box on 0.7 before you do these steps.
+
+1. Stop the 0.7 daemon. When sessions are active, use `min stop --force`:
+
+   ```shell
+   min stop
+   ```
+
+2. Copy the state directory before you change anything. Follow steps 2 and
+   3 of the copy steps above, with `copy="$HOME/minimal-state-0.8"`.
+
+3. Install the 0.8 build that you had, from the channel that you installed
+   it from. For a development build, that channel is `unstable`:
+
+   ```shell
+   curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/unstable | sh
+   ```
+
+4. Replace the DNS service with the one from this release:
+
+   ```shell
+   min finalize-install
+   ```
+
+5. List the boxes. They show as stopped:
+
+   ```shell
+   min box list --all
+   ```
+
+When the list is empty, do not create a box. Run `min bug --upload`, and send
+the link that it prints to the Minimal team.
+
 ## Uninstall
+
+Run the uninstall from the channel that you installed from. Each channel
+serves the installer of the release that is on it, and an installer from 0.7
+cannot stop a 0.8 daemon. For a development build, use `unstable` in place
+of `stable`.
 
 ```shell
 curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --uninstall

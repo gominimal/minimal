@@ -5038,10 +5038,292 @@ case_refuses_0_7_over_0_8_state() {
     check "install: refused to install Minimal 0.7.3 over the box state in ~/xdg-state/minimal." \
         "$(grep '^install: refused' "$OUT")" "rd13: the refusal says what was refused (R2.6)"
     check "$h_before" "$(hash_file "$HRL/bin/min")" "rd13: the refusal replaces nothing (R2.6)"
-    # A hash-named install whose `min` reports 0.7 is 0.7 state.
-    printf '0.7.3\n' >"$HRL/minver.client"
-    run rd13_seven "$HRL" --version 0.7.3
+    # A hash-named install whose `min` reports 0.7 is 0.7 state. It is
+    # seeded on its own: a hash install of a 0.7 build leaves no state
+    # version marker, and the one above left a 0.8 marker (#3911).
+    HRM="$root/rd13s"; mkdir -p "$HRM"
+    printf '0.7.3\n' >"$HRM/minver.client"
+    run rd13s_seed "$HRM" --version 9b763dd5
+    check 0 "$rc" "rd13: a hash-named 0.7 install exits 0"
+    want_err "rd13: a hash-named 0.7 install leaves no marker (R2.6)" \
+        test -e "$HRM/xdg-state/minimal/state-version"
+    write_min_stub "$HRM/bin/min"
+    run rd13_seven "$HRM" --version 0.7.3
     check 0 "$rc" "rd13: 0.7.3 over a hash-named 0.7 install installs (R2.6)"
+}
+
+case_refuses_0_7_after_uninstall() {
+    # #3911: --uninstall removes install.toml and min, and with the VM
+    # provider the box index is inside the VM's data volume. The marker an
+    # install of 0.8 or later leaves in the box state directory is not in
+    # the install record, so it outlives the uninstall and the R2.6 guard
+    # still refuses 0.7 over that state.
+    seed_0_8_versions
+    HUA="$root/ru1"; mkdir -p "$HUA"
+    run ru1_seed "$HUA" --version 0.8.0
+    check 0 "$rc" "ru1: a 0.8.0 install exits 0"
+    check 0.8.0 "$(cat "$HUA/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru1: the install leaves the state's version marker (R2.6)"
+    want_err "ru1: the marker is not in the install record (R2.6)" \
+        grep -q 'state-version' "$HUA/xdg-state/minimal/installed"
+    # Box state as the VM provider keeps it: no index on the host.
+    mkdir -p "$HUA/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUA/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru1_uninstall "$HUA" --uninstall
+    check 0 "$rc" "ru1: the uninstall exits 0"
+    want_err "ru1: the uninstall removed min" test -e "$HUA/bin/min"
+    want_err "ru1: the uninstall removed install.toml" test -e "$HUA/xdg-state/minimal/install.toml"
+    want_ok "ru1: the uninstall keeps the marker beside box state (R2.6)" \
+        test -f "$HUA/xdg-state/minimal/state-version"
+    reset_dl
+    run ru1 "$HUA" --version 0.7.3
+    check 1 "$rc" "ru1: 0.7.3 after an uninstall of 0.8.0 is refused (R2.6)"
+    check 0 "$(downloads)" "ru1: the refusal downloads nothing (R2.6)"
+    want_err "ru1: the refusal installs nothing (R2.6)" test -e "$HUA/bin/min"
+    check "install: refused to install Minimal 0.7.3 over the box state in ~/xdg-state/minimal." \
+        "$(grep '^install: refused' "$OUT")" "ru1: the refusal says what was refused (R2.6)"
+    want_ok "ru1: the box state is untouched (R2.6)" \
+        test -f "$HUA/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    # Installing 0.8 again is not refused, and the marker stays.
+    run ru1_again "$HUA" --version 0.8.0
+    check 0 "$rc" "ru1: 0.8.0 over its own state installs (R2.6)"
+
+    # A nightly installed by its commit hash: the marker takes the version
+    # the installed min reports.
+    HUB="$root/ru2"; mkdir -p "$HUB"
+    printf '0.8.0-dev.748.gf0ccb306\n' >"$HUB/minver.client"
+    run ru2_seed "$HUB" --version 9b763dd5
+    check 0 "$rc" "ru2: a hash-named 0.8 install exits 0"
+    check 0.8.0 "$(cat "$HUB/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru2: the marker names the version min reports (R2.6)"
+    mkdir -p "$HUB/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUB/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru2_uninstall "$HUB" --uninstall
+    check 0 "$rc" "ru2: the uninstall exits 0"
+    reset_dl
+    run ru2 "$HUB" --version 0.7.3
+    check 1 "$rc" "ru2: 0.7.3 after an uninstall of a hash-named 0.8 is refused (R2.6)"
+    check 0 "$(downloads)" "ru2: the refusal downloads nothing (R2.6)"
+
+    # A 0.8 install from before the marker has none. The uninstall reads the
+    # version from install.toml, or from the `min` on disk for a hash key,
+    # and writes the marker before it removes them.
+    HUD="$root/ru4"; mkdir -p "$HUD"
+    run ru4_seed "$HUD" --version 0.8.0
+    check 0 "$rc" "ru4: a 0.8.0 install exits 0"
+    rm -f "$HUD/xdg-state/minimal/state-version"
+    mkdir -p "$HUD/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUD/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru4_uninstall "$HUD" --uninstall
+    check 0 "$rc" "ru4: the uninstall of a marker-less 0.8.0 exits 0"
+    check 0.8.0 "$(cat "$HUD/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru4: the uninstall writes the marker from install.toml (R2.6)"
+    reset_dl
+    run ru4 "$HUD" --version 0.7.3
+    check 1 "$rc" "ru4: 0.7.3 after that uninstall is refused (R2.6)"
+    check 0 "$(downloads)" "ru4: the refusal downloads nothing (R2.6)"
+
+    HUE="$root/ru5"; mkdir -p "$HUE"
+    printf '0.8.0-dev.748.gf0ccb306\n' >"$HUE/minver.client"
+    run ru5_seed "$HUE" --version 9b763dd5
+    check 0 "$rc" "ru5: a hash-named 0.8 install exits 0"
+    rm -f "$HUE/xdg-state/minimal/state-version"
+    mkdir -p "$HUE/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUE/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru5_uninstall "$HUE" --uninstall
+    check 0 "$rc" "ru5: the uninstall of a marker-less hash-named 0.8 exits 0"
+    check 0.8.0 "$(cat "$HUE/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru5: the uninstall writes the marker from the min on disk (R2.6)"
+    reset_dl
+    run ru5 "$HUE" --version 0.7.3
+    check 1 "$rc" "ru5: 0.7.3 after that uninstall is refused (R2.6)"
+
+    # A relative XDG_STATE_HOME puts install.toml outside the box state. The
+    # uninstall reads the key where the installer wrote it, so a marker-less
+    # install whose `min` is already gone still gets its marker.
+    HUG="$root/ru7"; mkdir -p "$HUG/cwd"
+    _ru_cwd="$(pwd)"
+    cd "$HUG/cwd"
+    STATE_HOME=rel-state run ru7_seed "$HUG" --version 0.8.0
+    check 0 "$rc" "ru7: a 0.8.0 install with a relative XDG_STATE_HOME exits 0"
+    want_ok "ru7: install.toml is outside the box state" test -f "$HUG/cwd/rel-state/minimal/install.toml"
+    rm -f "$HUG/.local/state/minimal/state-version" "$HUG/bin/min"
+    mkdir -p "$HUG/.local/state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUG/.local/state/minimal/providers/local-minvmd0/data-vol.raw"
+    STATE_HOME=rel-state run ru7_uninstall "$HUG" --uninstall
+    check 0 "$rc" "ru7: the uninstall exits 0"
+    check 0.8.0 "$(cat "$HUG/.local/state/minimal/state-version" 2>/dev/null)" \
+        "ru7: the marker comes from install.toml outside the box state (R2.6)"
+    cd "$_ru_cwd"
+
+    # An upgrade that stopped after it replaced `min` can leave install.toml
+    # naming 0.7. The uninstall asks `min` then too.
+    HUH="$root/ru8"; mkdir -p "$HUH"
+    printf '0.8.0\n' >"$HUH/minver.client"
+    run ru8_seed "$HUH" --version 0.8.0
+    check 0 "$rc" "ru8: a 0.8.0 install exits 0"
+    rm -f "$HUH/xdg-state/minimal/state-version"
+    sed 's/^key = .*/key = "0.7.3"/' "$HUH/xdg-state/minimal/install.toml" >"$HUH/install.toml.tmp"
+    mv "$HUH/install.toml.tmp" "$HUH/xdg-state/minimal/install.toml"
+    mkdir -p "$HUH/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUH/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru8_uninstall "$HUH" --uninstall --force
+    check 0 "$rc" "ru8: the uninstall exits 0"
+    check 0.8.0 "$(cat "$HUH/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru8: a 0.7 key with a 0.8 min still gets the marker (R2.6)"
+    reset_dl
+    run ru8 "$HUH" --version 0.7.3
+    check 1 "$rc" "ru8: 0.7.3 after that uninstall is refused (R2.6)"
+
+    # 0.7 state that carries a 0.8 marker: an uninstall kept it, and an
+    # installer from before the marker check then put 0.7 on it. The upgrade
+    # to 0.8 saves a copy of that state, without the marker, so the restore
+    # that the 0.7 refusal prints is not refused again.
+    HUI="$root/ru9"; mkdir -p "$HUI"
+    stage_0_7_upgrade "$HUI" ru9
+    printf '0.8.0\n' >"$HUI/xdg-state/minimal/state-version"
+    run ru9_up "$HUI" --version 0.8.0
+    check 0 "$rc" "ru9: the upgrade to 0.8.0 exits 0"
+    want_ok "ru9: the upgrade saved a copy (R5.7)" test -d "$HUI/xdg-state/minimal.0.7.3"
+    want_err "ru9: the saved 0.7 copy has no 0.8 marker (R2.6, R5.7)" \
+        test -e "$HUI/xdg-state/minimal.0.7.3/state-version"
+    run ru9_back "$HUI" --version 0.7.3
+    check 1 "$rc" "ru9: 0.7.3 over the 0.8 state is refused (R2.6)"
+    _ru_restore="$(awk '/^      mv .*&&/ {sub(/^      /, ""); l=$0} END {print l}' "$OUT")"
+    want_ok "ru9: the printed restore runs (R2.6)" sh -c "$_ru_restore"
+    run ru9_restored "$HUI" --version 0.7.3
+    check 0 "$rc" "ru9: 0.7.3 installs over the restored copy (R2.6)"
+
+    # A marker that cannot be written ends the uninstall before anything is
+    # stopped or removed, so install.toml and min still say 0.8. The write
+    # target is a directory here, which no write can replace.
+    HUJ="$root/ru10"; mkdir -p "$HUJ"
+    run ru10_seed "$HUJ" --version 0.8.0
+    check 0 "$rc" "ru10: a 0.8.0 install exits 0"
+    rm -f "$HUJ/xdg-state/minimal/state-version"
+    mkdir -p "$HUJ/xdg-state/minimal/state-version.tmp" "$HUJ/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUJ/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    rm -f "$HUJ/stop.calls"
+    run ru10_uninstall "$HUJ" --uninstall
+    check 1 "$rc" "ru10: an unwritable marker ends the uninstall (R2.6)"
+    want_ok "ru10: it names the file it could not write (R2.6)" \
+        grep -qxF "uninstall: could not write ~/xdg-state/minimal/state-version." "$OUT"
+    want_ok "ru10: it says what to do (R2.6)" \
+        grep -qxF "Free some space or fix the permissions of ~/xdg-state/minimal, then run the uninstall again." "$OUT"
+    want_ok "ru10: min stays (R2.6)" test -e "$HUJ/bin/min"
+    want_ok "ru10: install.toml stays (R2.6)" test -f "$HUJ/xdg-state/minimal/install.toml"
+    want_err "ru10: no daemon stop ran (R2.6)" test -e "$HUJ/stop.calls"
+    rmdir "$HUJ/xdg-state/minimal/state-version.tmp"
+    run ru10_retry "$HUJ" --uninstall
+    check 0 "$rc" "ru10: the uninstall runs once the marker can be written (R2.6)"
+    check 0.8.0 "$(cat "$HUJ/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru10: the retry writes the marker (R2.6)"
+
+    # A dry run writes nothing.
+    HUF="$root/ru6"; mkdir -p "$HUF"
+    run ru6_seed "$HUF" --version 0.8.0
+    rm -f "$HUF/xdg-state/minimal/state-version"
+    run ru6_dry "$HUF" --uninstall --dry-run
+    check 0 "$rc" "ru6: the dry run exits 0"
+    want_err "ru6: a dry run writes no marker (R2.6)" test -e "$HUF/xdg-state/minimal/state-version"
+
+    # With no box state beside it the marker guards nothing: the uninstall
+    # removes it, the emptied state directory is pruned, and 0.7.3 installs.
+    HUC="$root/ru3"; mkdir -p "$HUC"
+    run ru3_seed "$HUC" --version 0.8.0
+    check 0 "$rc" "ru3: a 0.8.0 install exits 0"
+    run ru3_uninstall "$HUC" --uninstall
+    check 0 "$rc" "ru3: the uninstall exits 0"
+    want_err "ru3: a marker alone is removed with the state dir (R2.6, R8.1)" \
+        test -d "$HUC/xdg-state/minimal"
+    run ru3 "$HUC" --version 0.7.3
+    check 0 "$rc" "ru3: 0.7.3 over no box state installs (R2.6)"
+
+    # A 0.7 install writes no marker.
+    want_err "ru3: a 0.7.3 install leaves no marker (R2.6)" \
+        test -e "$HUC/xdg-state/minimal/state-version"
+}
+
+case_shim_links_removed() {
+    # R9.5 — the pre-rewrite installer linked `minimal` and `minctl` in the
+    # bin dir into ~/.minimal/shim/. Install and uninstall remove such a link
+    # only while it points there; a link to anywhere else is the user's.
+    HSL="$root/hsl"; mkdir -p "$HSL/bin"
+    ln -s "$HSL/.minimal/shim/bin/minimal" "$HSL/bin/minimal"
+    ln -s /usr/bin/true "$HSL/bin/minctl"
+    run sl_install "$HSL"
+    check 0 "$rc" "sl: install with shim links exits 0"
+    want_err "sl: dangling shim link to minimal removed on install (R9.5)" test -L "$HSL/bin/minimal"
+    want_ok "sl: removal announced (R9.5)" grep -qE "old minimal link +removed" "$OUT"
+    want_ok "sl: minctl linked elsewhere is kept (R9.5)" test -L "$HSL/bin/minctl"
+    check /usr/bin/true "$(readlink "$HSL/bin/minctl")" "sl: kept link keeps its target (R9.5)"
+    want_err "sl: nothing announced for the kept link (R9.5)" grep -q "old minctl link" "$OUT"
+    run sl_rerun "$HSL"
+    check 0 "$rc" "sl: rerun exits 0"
+    want_err "sl: rerun announces no removal (R9.5)" grep -q "old minimal link" "$OUT"
+
+    # Uninstall: --dry-run announces and keeps the link, the real run removes it.
+    ln -s "$HSL/.minimal/shim/bin/minimal" "$HSL/bin/minimal"
+    run sl_uninstall_dry "$HSL" --uninstall --dry-run
+    check 0 "$rc" "sl: uninstall --dry-run exits 0"
+    want_ok "sl: dry run announces the shim link (R9.5)" grep -qE "old minimal link +would remove" "$OUT"
+    want_ok "sl: dry run keeps the shim link (R9.5)" test -L "$HSL/bin/minimal"
+    run sl_uninstall "$HSL" --uninstall
+    check 0 "$rc" "sl: uninstall exits 0"
+    want_err "sl: uninstall removes the shim link (R9.5)" test -L "$HSL/bin/minimal"
+    want_ok "sl: uninstall announces the removal (R9.5)" grep -qE "old minimal link +removed" "$OUT"
+    want_ok "sl: uninstall keeps minctl linked elsewhere (R9.5)" test -L "$HSL/bin/minctl"
+
+    # A relative target is read from the bin dir, and `..` is folded before
+    # the match: a link that only spells the shim path but leaves it is kept.
+    HSR="$root/hsr"; mkdir -p "$HSR/bin"
+    ln -s ../.minimal/shim/bin/minimal "$HSR/bin/minimal"
+    ln -s "$HSR/.minimal/shim/../../outside/minctl" "$HSR/bin/minctl"
+    run sl_relative "$HSR"
+    check 0 "$rc" "sl: install with a relative shim link exits 0"
+    want_err "sl: relative link into the shim removed (R9.5)" test -L "$HSR/bin/minimal"
+    want_ok "sl: link that leaves the shim through .. is kept (R9.5)" test -L "$HSR/bin/minctl"
+    want_err "sl: nothing announced for the escaping link (R9.5)" grep -q "old minctl link" "$OUT"
+
+    # $HOME spelled through a symlink: a link that names the physical home
+    # still points into the shim.
+    # The target is built from the physical path: $root itself can sit
+    # under a symlinked ancestor (macOS /var -> /private/var).
+    mkdir -p "$root/hsp-real/bin"
+    ln -s "$root/hsp-real" "$root/hsp"
+    _hsp_phys="$(cd "$root/hsp-real" && pwd -P)"
+    ln -s "$_hsp_phys/.minimal/shim/bin/minimal" "$root/hsp-real/bin/minimal"
+    run sl_physical "$root/hsp"
+    check 0 "$rc" "sl: install with HOME behind a symlink exits 0"
+    want_err "sl: link naming the physical home removed (R9.5)" test -L "$root/hsp-real/bin/minimal"
+
+    # A bin dir that is itself a symlink: a relative target climbs from where
+    # the bin dir really is. Read from the spelled path, ../.minimal/shim
+    # would land in this home's shim; read physically, it lands outside it,
+    # so the link is kept.
+    HSB="$root/hsb"; mkdir -p "$HSB" "$root/hsb-elsewhere/tools/bin"
+    ln -s "$root/hsb-elsewhere/tools/bin" "$HSB/bin"
+    ln -s ../.minimal/shim/bin/minimal "$root/hsb-elsewhere/tools/bin/minimal"
+    run sl_symlinked_bin "$HSB"
+    check 0 "$rc" "sl: install with a symlinked bin dir exits 0"
+    want_ok "sl: relative link read from the physical bin dir is kept (R9.5)" \
+        test -L "$root/hsb-elsewhere/tools/bin/minimal"
+
+    # Uninstall with no install record still handles the links: they are in
+    # no record. A run with no such link stays the plain no-op.
+    HSN="$root/hsn"; mkdir -p "$HSN/bin"
+    ln -s "$HSN/.minimal/shim/bin/minimal" "$HSN/bin/minimal"
+    run sl_norecord_dry "$HSN" --uninstall --dry-run
+    check 0 "$rc" "sl: no-record uninstall --dry-run exits 0"
+    want_ok "sl: no-record dry run announces the link (R9.5)" grep -qE "old minimal link +would remove" "$OUT"
+    want_ok "sl: no-record dry run keeps the link (R9.5)" test -L "$HSN/bin/minimal"
+    run sl_norecord "$HSN" --uninstall
+    check 0 "$rc" "sl: no-record uninstall exits 0"
+    want_err "sl: no-record uninstall removes the link (R9.5)" test -L "$HSN/bin/minimal"
+    want_ok "sl: no-record uninstall says nothing else is left (R9.5)" \
+        grep -q "so nothing else to uninstall" "$OUT"
+    run sl_norecord_again "$HSN" --uninstall
+    want_ok "sl: with the link gone it is the plain no-op (R7.2)" grep -q "nothing to uninstall (no install record" "$OUT"
 }
 
 # --- Case dispatch -----------------------------------------------------------
@@ -5081,6 +5363,8 @@ case_for() {
         state_archive_on_upgrade_from_0_7)  case_state_archive_on_upgrade_from_0_7 ;;
         state_archive_refuses_short_space)  case_state_archive_refuses_short_space ;;
         refuses_0_7_over_0_8_state)         case_refuses_0_7_over_0_8_state ;;
+        refuses_0_7_after_uninstall)        case_refuses_0_7_after_uninstall ;;
+        shim_links_removed)                 case_shim_links_removed ;;
         *)
             echo "install_test: unknown case '$1' (known cases listed in the dispatch)" >&2
             exit 2
@@ -5101,7 +5385,9 @@ case "${1:-}" in
             host_classifier_tree_installed answerer_source_installed \
             linux_amd64_manifest_ships_vm_stack linux_arm64_manifest_ships_vm_stack \
             bep_installs_beside_minvmd state_archive_on_upgrade_from_0_7 \
-            state_archive_refuses_short_space refuses_0_7_over_0_8_state; do
+            state_archive_refuses_short_space refuses_0_7_over_0_8_state \
+            refuses_0_7_after_uninstall \
+            shim_links_removed; do
             case_for "$_c"
         done
         ;;
