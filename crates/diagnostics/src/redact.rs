@@ -828,7 +828,7 @@ fn original_len(text: &str) -> usize {
     let mut len = 0;
     let mut rest = text;
     while let Some(at) = rest.find(OPEN) {
-        len += at;
+        len = len.saturating_add(at);
         let after = &rest[at + OPEN.len()..];
         let digits = after.bytes().take_while(u8::is_ascii_digit).count();
         match (
@@ -836,16 +836,16 @@ fn original_len(text: &str) -> usize {
             after[..digits].parse::<usize>(),
         ) {
             (true, Ok(recorded)) => {
-                len += recorded;
+                len = len.saturating_add(recorded);
                 rest = &after[digits + 1..];
             }
             _ => {
-                len += OPEN.len();
+                len = len.saturating_add(OPEN.len());
                 rest = after;
             }
         }
     }
-    len + rest.len()
+    len.saturating_add(rest.len())
 }
 
 /// `<redacted:len=N>` for `text`, N the length [`original_len`] records.
@@ -2795,6 +2795,22 @@ mod tests {
     /// `hunter2` survives only in the two residual positions (never here,
     /// as the corpus has no lowercase flag holding it and the command
     /// position is tested on its own).
+    /// A recorded length near `usize::MAX` saturates the sum rather than
+    /// overflowing it: a placeholder records at most `usize::MAX`, and a mask
+    /// applied twice still equals one applied once.
+    #[test]
+    fn original_len_saturates_at_usize_max() {
+        let near = format!("-1<redacted:len={}>", usize::MAX - 1);
+        let full = format!("min://task/run deploy <redacted:len={}>", usize::MAX);
+        assert_eq!(original_len(&near), usize::MAX);
+        assert_eq!(original_len(&full), usize::MAX);
+        for element in [near.as_str(), full.as_str()] {
+            let once = mask_argv(&["tool", element]);
+            let twice = mask_argv(&["tool", once[1].as_ref()]);
+            assert_eq!(once[1], twice[1], "{element}");
+        }
+    }
+
     #[test]
     fn mask_argv_keeps_the_length_and_is_idempotent() {
         let n = ARGV_CORPUS.len();
