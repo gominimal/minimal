@@ -20,7 +20,9 @@
 //! identifier. Its value is bytes of any kind. Secret Service has no access control per program, so every
 //! program of the user reads an unlocked item, the proxy included. A store
 //! reference still names the store [`NATIVE_STORE`], so one project file names
-//! the same store on both hosts.
+//! the same store on both hosts. A Linux host with no Secret Service keeps
+//! each item in a private file ([`file_items`](crate::file_items)), which
+//! protects nothing at rest.
 //!
 //! Other hosts have no native store. [`HostStore`] there refuses every
 //! operation, and says so.
@@ -30,7 +32,8 @@
 //! the next request (BEP-054), and a deleted or disabled item refuses it
 //! (BEP-045).
 //!
-//! No function here writes a value to a file or to a log.
+//! No function here writes a value to a log. Only the private files of a
+//! Linux host with no Secret Service hold a value on disk.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -440,6 +443,18 @@ pub trait SecretStore {
     /// The store as a message names it, such as "the keychain store".
     fn place(&self) -> String {
         format!("the {} store", self.name())
+    }
+
+    /// The directory of the private file that holds the item under `id`,
+    /// when a file holds it and not the store that [`place`](Self::place)
+    /// names. `None` for an item in that store, and when no item is held.
+    /// Reads no value.
+    ///
+    /// # Errors
+    ///
+    /// When the store refuses the lookup.
+    fn file_dir(&self, _id: &str) -> Result<Option<std::path::PathBuf>, StoreError> {
+        Ok(None)
     }
 
     /// Whether an item's access control names one program, the proxy, as
@@ -977,8 +992,10 @@ fn add_checked(
 }
 
 /// The native store of this host: the macOS Keychain through
-/// `/usr/bin/security` on macOS, and Secret Service on Linux. Other hosts
-/// refuse every operation.
+/// `/usr/bin/security` on macOS, and Secret Service on Linux. A Linux host
+/// with no Secret Service keeps each value in a private file
+/// ([`file_items`](crate::file_items)), which protects nothing at rest.
+/// Other hosts refuse every operation.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HostStore;
 
@@ -1018,6 +1035,11 @@ impl SecretStore for HostStore {
         } else {
             format!("the {NATIVE_STORE} store")
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "secret-service"))]
+    fn file_dir(&self, id: &str) -> Result<Option<std::path::PathBuf>, StoreError> {
+        host::file_dir(id)
     }
 
     fn binds_program(&self) -> bool {
@@ -1499,13 +1521,18 @@ impl ValueReader for UnansweredHostStore {
 #[cfg(all(target_os = "linux", feature = "secret-service"))]
 mod host {
     use super::{ItemInfo, ReadError, SERVICE, StoreError, valid_id};
-    use crate::secret_items::{Cause, Items, SessionItems, TIMEOUT};
-    use std::path::Path;
+    use crate::file_items::FileItems;
+    use crate::host_items::HostItems;
+    use crate::secret_items::{Cause, Items, TIMEOUT};
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
     use zeroize::Zeroizing;
 
     /// The store's name in a refusal.
     const STORE: &str = "Secret Service";
+
+    /// The name of the private files in a refusal.
+    const FILES: &str = "private file";
 
     /// The attribute that holds the identifier. The `service` attribute
     /// holds [`SERVICE`].
@@ -1616,6 +1643,17 @@ mod host {
         }
     }
 
+    impl<S: Items> SecretItems<HostItems<S, FileItems>> {
+        /// The directory of the private files, when one of them holds the
+        /// item under `id`. Reads no value.
+        pub(super) fn file_dir(&self, id: &str) -> Result<Option<PathBuf>, StoreError> {
+            check_id(id)?;
+            self.items
+                .file_dir_of(&[("service", SERVICE), (ID, id)])
+                .map_err(|cause| failure("find the secret", cause))
+        }
+    }
+
     fn check_id(id: &str) -> Result<(), StoreError> {
         if valid_id(id) {
             Ok(())
@@ -1642,6 +1680,11 @@ mod host {
             Cause::NoAnswer(_) => StoreError::Unanswered {
                 detail: cause.to_string(),
             },
+            Cause::Files(detail) => StoreError::Refused {
+                store: FILES,
+                action,
+                detail,
+            },
             cause => refused(action, cause.to_string()),
         }
     }
@@ -1658,19 +1701,26 @@ mod host {
         }
     }
 
-    fn items() -> SecretItems<SessionItems> {
-        SecretItems::new(SessionItems::within(TIMEOUT))
+    fn items() -> SecretItems<HostItems> {
+        SecretItems::new(HostItems::within(TIMEOUT))
     }
 
     pub(super) fn read(id: &str) -> Result<Zeroizing<Vec<u8>>, ReadError> {
-        SecretItems::new(SessionItems::within(READ_TIMEOUT)).read(id)
+        SecretItems::new(HostItems::within(READ_TIMEOUT)).read(id)
+    }
+
+    pub(super) fn file_dir(id: &str) -> Result<Option<PathBuf>, StoreError> {
+        items().file_dir(id)
     }
 
     /// [`read`] in a session whose bus address nothing listens on.
     #[cfg(test)]
     pub(super) fn read_unreachable(id: &str) -> Result<Zeroizing<Vec<u8>>, ReadError> {
-        SecretItems::new(SessionItems::within(READ_TIMEOUT).at("unix:path=/nonexistent/bus"))
-            .read(id)
+        SecretItems::new(
+            crate::secret_items::SessionItems::within(READ_TIMEOUT)
+                .at("unix:path=/nonexistent/bus"),
+        )
+        .read(id)
     }
 
     /// [`read`] when Secret Service gives no answer in [`READ_TIMEOUT`].
@@ -2777,6 +2827,82 @@ access: 1 entries
         assert_eq!(
             err.to_string(),
             "Secret Service removed 1 of 2 matching items, and then: a matching item is locked. Secret Service can still make the change, or it made a part of it. Run the command again."
+        );
+    }
+
+    // A Linux host with no Secret Service keeps each value in a private
+    // file: set, list, read, replace and remove answer as they do with
+    // Secret Service, and the store names the directory of the file. A
+    // refusal of a file names the private files and not Secret Service.
+    #[cfg(all(target_os = "linux", feature = "secret-service"))]
+    #[test]
+    fn linux_native_store_is_private_files_with_no_secret_service() {
+        use crate::file_items::FileItems;
+        use crate::host_items::HostItems;
+        use crate::secret_items::{Cause, MemoryItems};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("minimal/secrets");
+        let service = MemoryItems::default();
+        let store = host::SecretItems::new(HostItems::over(service.clone(), FileItems::at(&dir)));
+
+        // With Secret Service, no file is named and none is made.
+        store.set(SERVICE, "claude", b"sk-ant-one").unwrap();
+        assert_eq!(store.file_dir("claude").unwrap(), None);
+        assert_eq!(store.file_dir("absent").unwrap(), None);
+        assert!(!dir.exists());
+
+        for cause in [
+            Cause::Unreachable("no session bus answered: no such file".into()),
+            Cause::NoProvider("ServiceUnknown".into()),
+        ] {
+            service.set_failure(Some(cause));
+            store.check_available().expect("the private files answer");
+            assert!(store.list().unwrap().is_empty());
+            assert!(matches!(store.read("linear"), Err(ReadError::Deleted(_))));
+            store.set(SERVICE, "linear", b"lin-one").unwrap();
+            store.set(SERVICE, "linear", b"lin-two").unwrap();
+            assert_eq!(store.file_dir("linear").unwrap().as_deref(), Some(&*dir));
+            assert_eq!(store.read("linear").unwrap().as_slice(), b"lin-two");
+            assert!(store.holds("linear").unwrap());
+            assert_eq!(
+                store.list().unwrap(),
+                vec![ItemInfo {
+                    id: "linear".into(),
+                    proxy_access: true
+                }]
+            );
+            assert!(store.remove("linear").unwrap());
+            assert!(!store.remove("linear").unwrap(), "no item the second time");
+            assert_eq!(store.file_dir("linear").unwrap(), None);
+        }
+
+        // A Secret Service that is back lists its own items and the files'.
+        store.set(SERVICE, "linear", b"lin-two").unwrap();
+        service.set_failure(None);
+        let ids: Vec<String> = store.list().unwrap().into_iter().map(|i| i.id).collect();
+        assert_eq!(ids, ["claude", "linear"]);
+        assert_eq!(store.file_dir("claude").unwrap(), None);
+        assert_eq!(store.file_dir("linear").unwrap().as_deref(), Some(&*dir));
+
+        // A locked keyring sends nothing to a file.
+        service.set_locked(true);
+        assert!(matches!(
+            store.set(SERVICE, "openai", b"v"),
+            Err(StoreError::KeyringLocked { .. })
+        ));
+        assert_eq!(store.file_dir("openai").unwrap(), None);
+        service.set_locked(false);
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = store.read("linear").expect_err("refused");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "the private file store refused to read the secret: other users can read or write {dir} (mode 0755). Run `chmod 700 {dir}`, then run the command again",
+                dir = dir.display()
+            )
         );
     }
 }

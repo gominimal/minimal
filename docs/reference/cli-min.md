@@ -1135,8 +1135,37 @@ min login [--device]
 
 Signs in to GitHub and keeps the sign-in in the host keychain. It opens
 GitHub in your browser. With `--device`, or in a build with no browser
-sign-in, it prints a code to enter at github.com. The token stays in the host
-keychain and is never written to a file.
+sign-in, it prints a code to enter at github.com. The host keychain is the
+macOS Keychain on macOS and Secret Service on Linux. The token stays there
+and is not written to a file, with one exception on Linux.
+
+On Linux, a session with no usable Secret Service keeps the sign-in in a
+private file. Such a session has no D-Bus session bus, or its bus has no
+Secret Service. A Secret Service with no default collection counts too. An
+SSH session, a VM and a CI runner are often such sessions. `min auth login` then
+says that it saved the sign-in to a private file, and names the directory:
+`$XDG_DATA_HOME/minimal/secrets`, or `~/.local/share/minimal/secrets`.
+`min secret set` saves its value the same way and says so too.
+
+The private file does not protect a value at rest. The directory has mode
+0700 and each file has mode 0600, which keeps out the other users of the
+machine. Whoever reads the disk, or a backup of the home directory, reads
+the sign-in and each secret saved there. `min` refuses a directory or a file
+that another user owns, or that the group or other users can read or write.
+
+Only a missing Secret Service sends a value to a file. With a locked
+keyring, or a Secret Service that does not answer, the command fails and
+writes nothing.
+
+`min auth status` says when the sign-in is in a private file, and
+`min secret list` shows a `saved in` line for each secret that is in one. A
+value in a private file is still found after a Secret Service appears. The
+next `min auth login`, or `min secret set` of the same name, saves to Secret
+Service and removes the file. `min auth logout` and `min secret rm` remove
+from both.
+
+The Box Egress Proxy's own keys never go to a private file. On a Linux host
+with no usable TPM and no Secret Service, the proxy does not start.
 
 The browser sign-in ends on a page that states the outcome. After a sign-in,
 `min auth login` names the accounts that have an installation of the Minimal

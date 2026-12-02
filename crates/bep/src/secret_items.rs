@@ -6,6 +6,9 @@
 //! ([`store`](crate::store)), and the client's signing key in `min`.
 //! [`SessionItems`] is the user's Secret Service on the session bus.
 //! [`MemoryItems`] holds items in memory, for tests.
+//! [`FileItems`](crate::file_items::FileItems) holds items in private files,
+//! and [`HostItems`](crate::host_items::HostItems) uses it on a host with no
+//! Secret Service. The proxy's keys stay in Secret Service alone.
 //!
 //! No call unlocks a keyring or shows a prompt. A search returns the paths
 //! of locked and unlocked items apart, a secret is read from an unlocked
@@ -50,6 +53,12 @@ pub enum Cause {
     /// known: the answer to it did not arrive, or a later step of the
     /// change failed after an earlier one was made.
     Unsettled(String),
+    /// Secret Service answers, and it has no default collection to store an
+    /// item in.
+    NoCollection(String),
+    /// A private file, or the directory of them, was refused or failed
+    /// ([`FileItems`](crate::file_items::FileItems)).
+    Files(String),
     /// Anything else.
     Other(String),
 }
@@ -76,6 +85,8 @@ impl std::fmt::Display for Cause {
             | Self::Unreachable(detail)
             | Self::NoProvider(detail)
             | Self::Unsettled(detail)
+            | Self::NoCollection(detail)
+            | Self::Files(detail)
             | Self::Other(detail) => f.write_str(detail),
             Self::NoAnswer(timeout) => {
                 write!(
@@ -239,7 +250,9 @@ impl Items for SessionItems {
         let attributes = owned(attributes);
         self.run(async |ss| {
             let collection = ss.get_default_collection().await.map_err(|err| match err {
-                Error::NoResult => Cause::Other("Secret Service has no default collection".into()),
+                Error::NoResult => {
+                    Cause::NoCollection("Secret Service has no default collection".into())
+                }
                 err => sort(err),
             })?;
             // `CreateItem` on a locked collection answers with a prompt to

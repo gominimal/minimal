@@ -244,7 +244,7 @@ fn host_delete() -> anyhow::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn host_delete() -> anyhow::Result<()> {
-    host_delete_in(&bep::secret_items::SessionItems::new())
+    host_delete_in(&bep::host_items::HostItems::new())
 }
 
 #[cfg(target_os = "linux")]
@@ -408,12 +408,14 @@ pub(crate) async fn run_login(
             let signed = read_sign_in(&http, login.endpoints, token).await?;
             let (stored, _) = save(login, flow, signed.token, &signed.account)?;
             report(out, err, &stored.metadata.account, &signed.installs)?;
+            report_file(login.keychain, err)?;
             Ok(stored)
         }
         Flow::Browser => {
             let mut browser = Browser::open(login.endpoints, login.open_browser, err).await?;
             let (stored, installs, access) = browser.sign_in(&http, login).await?;
             report(out, err, &stored.metadata.account, &installs)?;
+            report_file(login.keychain, err)?;
             // Only an empty list shows that no installation exists. After a
             // failed read the App may already be installed.
             if installs.none() {
@@ -527,6 +529,26 @@ fn report(
     Ok(())
 }
 
+/// After a sign-in, say on `err` that it was saved to a private file, when
+/// it was. A write that a keychain takes leaves no file, so a file that
+/// holds the sign-in now is where this sign-in went.
+fn report_file(keychain: &dyn Keychain, err: &mut (dyn Write + Send)) -> anyhow::Result<()> {
+    match keychain.file_dir() {
+        Ok(Some(dir)) => writeln!(
+            err,
+            "This session has no usable Secret Service, so the sign-in was saved to a private file in {}.",
+            dir.display()
+        )?,
+        Ok(None) => {}
+        // The sign-in is saved, so a lookup that failed after it does not
+        // fail the command.
+        Err(error) => {
+            tracing::warn!(%error, "could not tell where the sign-in is saved");
+        }
+    }
+    Ok(())
+}
+
 /// The sentence that names where boxes reach repositories. `accounts` is
 /// already joined, as plain text or as HTML.
 fn reach_sentence(accounts: &str) -> String {
@@ -627,6 +649,13 @@ fn write_sign_in(keychain: &dyn Keychain, now: u64, out: &mut dyn Write) -> anyh
             "The GitHub sign-in for {account} expired at {}. Run `min auth login` to sign in again.",
             format_time(meta.refresh_expires_at)
         )?,
+    }
+    if let Some(dir) = keychain.file_dir()? {
+        writeln!(
+            out,
+            "The sign-in is saved in a private file in {}.",
+            dir.display()
+        )?;
     }
     Ok(())
 }
@@ -3093,6 +3122,70 @@ mod tests {
                 .filter(|r| r.starts_with("GET /user/installations"))
                 .count(),
             1
+        );
+    }
+
+    /// A keychain whose sign-in is in a private file, as on a Linux host
+    /// with no Secret Service.
+    struct InFile(MemoryKeychain);
+
+    const FILE_DIR: &str = "/home/octocat/.local/share/minimal/secrets";
+
+    impl Keychain for InFile {
+        fn metadata(&self) -> Result<Option<Metadata>, signin::SignInError> {
+            self.0.metadata()
+        }
+        fn material(&self) -> Result<Option<Material>, signin::SignInError> {
+            self.0.material()
+        }
+        fn write(&self, meta: &Metadata, material: &Material) -> Result<(), signin::SignInError> {
+            self.0.write(meta, material)
+        }
+        fn file_dir(&self) -> Result<Option<std::path::PathBuf>, signin::SignInError> {
+            Ok(self.0.metadata()?.map(|_| FILE_DIR.into()))
+        }
+    }
+
+    // A sign-in that is in a private file is reported as in one, by
+    // `min auth login` and by `min auth status`. A sign-in in a keychain
+    // adds no line.
+    #[test]
+    fn auth_login_and_status_name_the_private_file() {
+        let now = 1_792_411_200;
+        let in_file = InFile(held(now + 8 * 3600, now + 180 * 86_400));
+
+        let mut err = Vec::new();
+        report_file(&in_file, &mut err).unwrap();
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "This session has no usable Secret Service, so the sign-in was saved to a private file in /home/octocat/.local/share/minimal/secrets.\n"
+        );
+        let mut out = Vec::new();
+        write_status(&in_file, None, now, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Signed in to GitHub as octocat. The token expires at 2026-10-19 20:00 UTC.\n\
+             The sign-in is saved in a private file in /home/octocat/.local/share/minimal/secrets.\n"
+        );
+
+        // Not signed in: no file is named.
+        let mut out = Vec::new();
+        write_status(&InFile(MemoryKeychain::default()), None, now, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Not signed in to GitHub. Run `min auth login` to sign in.\n"
+        );
+
+        // A sign-in in a keychain: neither command adds a line.
+        let keychain = held(now + 8 * 3600, now + 180 * 86_400);
+        let mut err = Vec::new();
+        report_file(&keychain, &mut err).unwrap();
+        assert!(err.is_empty());
+        let mut out = Vec::new();
+        write_status(&keychain, None, now, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Signed in to GitHub as octocat. The token expires at 2026-10-19 20:00 UTC.\n"
         );
     }
 

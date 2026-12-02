@@ -23,7 +23,9 @@
 //! - Linux: Secret Service holds two items. The item under [`SERVICE`]
 //!   holds the secret, with the instance identifier. A second item under
 //!   [`META_SERVICE`] holds the encoded metadata as its secret and no
-//!   token. A lookup of [`META_SERVICE`] reads the metadata only.
+//!   token. A lookup of [`META_SERVICE`] reads the metadata only. A host
+//!   with no Secret Service holds the two items in private files
+//!   ([`file_items`](crate::file_items)).
 //!
 //! The instance identifier names one sign-in. A sign-in while no item is
 //! held, or a sign-in to a different account, gets a new identifier. A
@@ -353,11 +355,26 @@ pub trait Keychain {
             _ => Ok(Updated::Gone),
         }
     }
+
+    /// The directory of the private file that holds the sign-in, when a
+    /// file holds it and no keychain does. `None` for a sign-in in a
+    /// keychain, and when no sign-in is held. Reads no token.
+    ///
+    /// # Errors
+    ///
+    /// When the keychain refuses the lookup.
+    fn file_dir(&self) -> Result<Option<std::path::PathBuf>, SignInError> {
+        Ok(None)
+    }
 }
 
 impl<T: Keychain + ?Sized> Keychain for Arc<T> {
     fn metadata(&self) -> Result<Option<Metadata>, SignInError> {
         (**self).metadata()
+    }
+
+    fn file_dir(&self) -> Result<Option<std::path::PathBuf>, SignInError> {
+        (**self).file_dir()
     }
 
     fn material(&self) -> Result<Option<Material>, SignInError> {
@@ -791,7 +808,9 @@ fn decode_captured(stdout: &mut Vec<u8>) -> Result<Material, SignInError> {
 
 /// The host keychain of this machine: the login keychain through
 /// `/usr/bin/security` on macOS, and Secret Service on Linux. Both keep the
-/// material out of every file this program writes.
+/// material out of every file this program writes. A Linux host with no
+/// Secret Service keeps the sign-in in a private file
+/// ([`file_items`](crate::file_items)), which protects nothing at rest.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HostKeychain;
 
@@ -831,6 +850,11 @@ impl Keychain for HostKeychain {
             }
             _ => Ok(Updated::Gone),
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "secret-service"))]
+    fn file_dir(&self) -> Result<Option<std::path::PathBuf>, SignInError> {
+        host::file_dir()
     }
 }
 
@@ -1013,7 +1037,8 @@ mod host {
 #[cfg(all(target_os = "linux", feature = "secret-service"))]
 mod host {
     use super::{LABEL, META_SERVICE, Material, SERVICE, SignInError, decode_captured};
-    use crate::secret_items::{Cause, Items, SessionItems};
+    use crate::host_items::HostItems;
+    use crate::secret_items::{Cause, Items};
 
     /// The label of the item under [`META_SERVICE`].
     const META_LABEL: &str = "Minimal GitHub sign-in details";
@@ -1025,15 +1050,23 @@ mod host {
     const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
     pub(super) fn metadata() -> Result<Option<String>, SignInError> {
-        metadata_in(&SessionItems::within(READ_TIMEOUT))
+        metadata_in(&HostItems::within(READ_TIMEOUT))
     }
 
     pub(super) fn material() -> Result<Option<Material>, SignInError> {
-        material_in(&SessionItems::within(READ_TIMEOUT))
+        material_in(&HostItems::within(READ_TIMEOUT))
     }
 
     pub(super) fn write(metadata: &str, secret: &str) -> Result<(), SignInError> {
-        write_in(&SessionItems::new(), metadata, secret)
+        write_in(&HostItems::new(), metadata, secret)
+    }
+
+    /// The directory of the private files, when one of them holds the
+    /// item under [`META_SERVICE`].
+    pub(super) fn file_dir() -> Result<Option<std::path::PathBuf>, SignInError> {
+        HostItems::within(READ_TIMEOUT)
+            .file_dir_of(&[("service", META_SERVICE)])
+            .map_err(|cause| refused("read the sign-in", &cause))
     }
 
     /// Read the metadata from the item under [`META_SERVICE`]. That item's
@@ -1187,5 +1220,45 @@ mod tests {
             host::metadata_in(&items).unwrap_err().to_string(),
             "the host keychain refused to read the sign-in: Secret Service did not answer in 60 s"
         );
+    }
+
+    // On a host with no Secret Service, the two items of the sign-in are
+    // two private files, and they read and replace as the items of Secret
+    // Service do.
+    #[cfg(all(target_os = "linux", feature = "secret-service"))]
+    #[test]
+    fn the_linux_sign_in_is_two_private_files_with_no_secret_service() {
+        use crate::file_items::FileItems;
+        use crate::host_items::HostItems;
+        use crate::secret_items::{Cause, Items as _, MemoryItems};
+
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("minimal/secrets");
+        let service = MemoryItems::default();
+        service.set_failure(Some(Cause::NoProvider("ServiceUnknown".into())));
+        let items = HostItems::over(service.clone(), FileItems::at(&dir));
+        let meta = [("service", META_SERVICE)];
+        assert_eq!(host::metadata_in(&items).unwrap(), None);
+        assert_eq!(items.file_dir_of(&meta).unwrap(), None);
+
+        let instance = "0123456789abcdef0123456789abcdef";
+        host::write_in(&items, "old", &format!("v1 {instance} old-token refresh")).unwrap();
+        host::write_in(&items, "meta", &format!("v1 {instance} token refresh")).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(host::metadata_in(&items).unwrap().as_deref(), Some("meta"));
+        assert_eq!(
+            host::material_in(&items).unwrap().unwrap().access_token,
+            "token"
+        );
+        assert_eq!(items.file_dir_of(&meta).unwrap().as_deref(), Some(&*dir));
+
+        // A sign-in with Secret Service back goes to it, and leaves no file.
+        service.set_failure(None);
+        host::write_in(&items, "new", &format!("v1 {instance} new-token refresh")).unwrap();
+        assert_eq!(service.len(), 2);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        assert_eq!(items.file_dir_of(&meta).unwrap(), None);
+        assert_eq!(host::metadata_in(&items).unwrap().as_deref(), Some("new"));
+        assert_eq!(items.clear(&meta).unwrap(), 1);
     }
 }

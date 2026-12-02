@@ -139,7 +139,33 @@ pub fn cmd_secret_set(global: &GlobalArgs, args: SecretSetArgs) -> anyhow::Resul
             notice: &mut std::io::stderr(),
             control: control.as_deref(),
         }),
-    )
+    )?;
+    report_file(&HostStore, &id, &mut std::io::stderr())
+}
+
+/// After `set`, say on `notice` that the value was saved to a private
+/// file, when it was. A write that the store takes leaves no file, so a
+/// file that holds the item now is where this value went.
+fn report_file(store: &dyn SecretStore, id: &str, notice: &mut dyn Write) -> anyhow::Result<()> {
+    match store.file_dir(id) {
+        Ok(Some(dir)) => writeln!(
+            notice,
+            "This session has no usable Secret Service, so {id} was saved to {}.",
+            file_place(&dir)
+        )?,
+        Ok(None) => {}
+        // The value is stored, so a lookup that failed after it does not
+        // fail the command.
+        Err(error) => {
+            tracing::warn!(%id, %error, "could not tell where the secret is saved");
+        }
+    }
+    Ok(())
+}
+
+/// The private files in `dir`, as a message names the place of one item.
+fn file_place(dir: &Path) -> String {
+    format!("a private file in {}", dir.display())
 }
 
 /// Show `change` on stderr and ask on the terminal whether to replace the
@@ -908,6 +934,12 @@ pub(crate) fn run_list(
         };
         writeln!(out, "{}", item.id)?;
         writeln!(out, "  store:                 {}", store.name())?;
+        let file_dir = store
+            .file_dir(&item.id)
+            .context("min secret list did not read the store")?;
+        if let Some(dir) = file_dir {
+            writeln!(out, "  saved in:              {}", file_place(&dir))?;
+        }
         writeln!(out, "  authorities:           {authorities}")?;
         writeln!(out, "  injection:             {injection}")?;
         writeln!(out, "  consent:               {consent}")?;
@@ -1003,6 +1035,11 @@ pub(crate) fn run_rm_with_rule(
     let id = &args.id;
     check_id(RM, id)?;
     check_store(RM, args.store.as_deref())?;
+    // Asked before any change, so the last line names where the item was.
+    let place = store
+        .file_dir(id)
+        .with_context(|| format!("min secret rm did not remove {id}"))?
+        .map_or_else(|| store.place(), |dir| file_place(&dir));
     let snapshot = match target {
         None => None,
         Some(target) => remove_rule_for_rm(store, args, target)?,
@@ -1073,7 +1110,7 @@ pub(crate) fn run_rm_with_rule(
         });
     }
     tracing::info!(store = store.name(), %id, "secret removed");
-    writeln!(out, "Removed {id} from {}.", store.place())?;
+    writeln!(out, "Removed {id} from {place}.")?;
     if let Some((path, _)) = &snapshot {
         writeln!(out, "Removed the rule for {id} from {}.", path.display())?;
     }
@@ -1565,6 +1602,94 @@ mod tests {
         fn binds_program(&self) -> bool {
             false
         }
+    }
+
+    /// A [`UserWideStore`] whose item `linear` is in a private file, as on
+    /// a Linux host that had no Secret Service when `linear` was set.
+    #[derive(Default)]
+    struct PartlyInFiles(UserWideStore);
+    impl SecretStore for PartlyInFiles {
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+        fn set(&self, id: &str, value: &[u8], proxy: &Path) -> Result<(), StoreError> {
+            self.0.set(id, value, proxy)
+        }
+        fn list(&self, proxy: &Path) -> Result<Vec<bep::store::ItemInfo>, StoreError> {
+            self.0.list(proxy)
+        }
+        fn remove(&self, id: &str) -> Result<bool, StoreError> {
+            self.0.remove(id)
+        }
+        fn place(&self) -> String {
+            self.0.place()
+        }
+        fn file_dir(&self, id: &str) -> Result<Option<PathBuf>, StoreError> {
+            let in_file = id == "linear" && self.0.holds(id)?;
+            Ok(in_file.then(|| PathBuf::from("/home/u/.local/share/minimal/secrets")))
+        }
+        fn binds_program(&self) -> bool {
+            false
+        }
+    }
+
+    // An item that is in a private file is reported as in one: by `set` on
+    // its notice, by `list` on a line of the item, and by `rm` in the line
+    // that says where the item was. An item in Secret Service is reported
+    // as before.
+    #[test]
+    fn secret_commands_name_the_private_file_of_an_item() {
+        let store = PartlyInFiles::default();
+        for id in ["claude", "linear"] {
+            store.set(id, b"v", Path::new("")).unwrap();
+        }
+
+        let mut notice = Vec::new();
+        report_file(&store, "linear", &mut notice).unwrap();
+        assert_eq!(
+            String::from_utf8(notice).unwrap(),
+            "This session has no usable Secret Service, so linear was saved to a private file in /home/u/.local/share/minimal/secrets.\n"
+        );
+        let mut notice = Vec::new();
+        report_file(&store, "claude", &mut notice).unwrap();
+        assert!(notice.is_empty());
+
+        let mut out = Vec::new();
+        run_list(
+            &store,
+            &StoreRules::new(),
+            Ok(Path::new("/opt/minimal/bep")),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "claude
+  store:                 keychain
+  authorities:           none (no [secret-store-rules] rule)
+  injection:             none
+  consent:               none
+  proxy reads it freely: yes, as every program you run can
+
+linear
+  store:                 keychain
+  saved in:              a private file in /home/u/.local/share/minimal/secrets
+  authorities:           none (no [secret-store-rules] rule)
+  injection:             none
+  consent:               none
+  proxy reads it freely: yes, as every program you run can
+"
+        );
+
+        let mut out = Vec::new();
+        run_rm(&store, &rm_args("linear", false), &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Removed linear from a private file in /home/u/.local/share/minimal/secrets.\n"
+        );
+        let mut out = Vec::new();
+        run_rm(&store, &rm_args("claude", false), &mut out).unwrap();
+        assert_eq!(out, b"Removed claude from Secret Service.\n");
     }
 
     // On Linux the store names no program, so `set` needs no proxy path,
