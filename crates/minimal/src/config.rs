@@ -232,11 +232,18 @@ fn write_target_outside(path: &Path, organization: &Path) -> Result<PathBuf, any
         }
         _ => path.to_path_buf(),
     };
-    let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
+    // A file that does not exist yet is resolved by its directory, so a
+    // directory that links to the organization's is caught before the
+    // write creates the file there.
+    let resolved = |path: &Path| {
+        std::fs::canonicalize(path).unwrap_or_else(|_| match (path.parent(), path.file_name()) {
+            (Some(dir), Some(name)) => {
+                std::fs::canonicalize(dir).map_or_else(|_| path.to_path_buf(), |dir| dir.join(name))
+            }
+            _ => path.to_path_buf(),
+        })
     };
-    if same(&file, organization) {
+    if resolved(&file) == resolved(organization) {
         anyhow::bail!(
             "`{}` is the organization configuration {}, and min secret changes only your own \
              rules. Make `{}` a file of your own, and run the command again",
@@ -679,6 +686,26 @@ mod tests {
             std::fs::canonicalize(&mine).unwrap()
         );
         assert_eq!(std::fs::read_to_string(&organization).unwrap(), "# org\n");
+
+        // A user directory that links to the organization's directory, with
+        // no organization file yet, is refused before the file is created;
+        // a missing file in a directory of the user's own is not.
+        let org_dir = dir.path().join("etc-minimal");
+        std::fs::create_dir(&org_dir).unwrap();
+        let user_dir = dir.path().join("user-minimal");
+        std::os::unix::fs::symlink(&org_dir, &user_dir).unwrap();
+        let err = write_target_outside(&user_dir.join("config.toml"), &org_dir.join("config.toml"))
+            .expect_err("refused");
+        assert!(
+            format!("{err:#}").contains("organization configuration"),
+            "{err:#}"
+        );
+        assert!(!org_dir.join("config.toml").exists());
+        let own = dir.path().join("own");
+        std::fs::create_dir(&own).unwrap();
+        assert!(
+            write_target_outside(&own.join("config.toml"), &org_dir.join("config.toml")).is_ok()
+        );
     }
 
     // `min secret rm`: the last rule goes with its table, other settings
