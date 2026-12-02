@@ -38,7 +38,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   <!-- the architecture's "The project name": a listing shows the project name as the box's project. Karl's ruling 2026-12-02 (gominimal/minimal#3937): the columns `min ls` showed join this table, and `min ls` delegates to `min box list --all`. TYPE follows ID. The project is the last column and reads `<name> (<root>)`, with the home directory written as `~`, so the path `min ls` showed stays. Parent, provider and host move to `-o wide`. The address and the posture are NET-147's and NET-146's. The list shows no name origin, for space -->
   tier:     T0
   verify:   cargo nextest run -p minimal box_list_prints_columns_and_schema
-  - WHEN `min box list` or `min box show` writes a `"schema": "min/v1/box"` object THE SYSTEM SHALL include `loopback_address`, `egress_posture` and `host_ip_enforcement` as the host reports them for the box, and `null` for each one the host does not report.
+  - WHEN `min box list` writes a `"schema": "min/v1/box"` object THE SYSTEM SHALL include `loopback_address`, `egress_posture` and `host_ip_enforcement` as the host reports them for the box, and `null` for each one the host does not report.
     <!-- event-driven; gominimal/minimal#3937. The names are the ones `min ls --json` used, so a script that read them there reads them here. A daemon that predates the fields reports none, so all three are `null` -->
     tier:   T0
     verify: cargo nextest run -p minimal box_list_shows_project_address_and_egress

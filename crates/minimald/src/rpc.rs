@@ -1869,8 +1869,6 @@ async fn serve_preview_prune(
         .await
 }
 
-/// `ListBoxes`: every retained box record on this host, in any state,
-/// optionally scoped to one project root (BOX-158).
 /// Fills each entry's address, egress posture and enforcement from
 /// [`box_network_views`], so `min box list` and `min box show` show what
 /// `ListSessions` shows (gominimal/minimal#3937).
@@ -1889,6 +1887,8 @@ async fn fill_box_networks(
     }
 }
 
+/// `ListBoxes`: every retained box record on this host, in any state,
+/// optionally scoped to one project root (BOX-158).
 async fn serve_list_boxes(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
     minimald_rpc::ListBoxes
         .handle_channel(c, async |req: minimald_rpc::ListBoxesRequest| {
