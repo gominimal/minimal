@@ -16,7 +16,10 @@ several checkouts to run several at once. Nothing is run in the tree this script
 
 The run directory gets the cut's copies.tsv before anything runs, which is what binds the run to its cut for
 controls.py --judge-kani, and KANI-VERSION.txt, what cargo kani says its version is. An output file that
-exists is never overwritten: a run is made in a fresh directory.
+exists is never overwritten: a run is made in a fresh directory. A run directory is continued only by the same
+cut and the same cargo kani; another is refused. A checkout is named once (two paths to one tree are refused),
+and a control whose harnesses would share an output file is refused. A run that outlives --time is killed with
+every process it started.
 
 This script judges nothing. controls.py --judge-kani RUN --cut-dir CUT reads the outputs into a run file, and
 controls.py --check binds it.
@@ -26,6 +29,7 @@ import hashlib
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tomllib
@@ -61,6 +65,14 @@ def log_name(harness):
     return re.sub(r"[^A-Za-z0-9]+", "_", harness) + ".txt"
 
 
+def stop(process):
+    """Kills the process group a run leads (started with start_new_session), every process in it."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 def one(checkout, tree, job, cut, run, command, seconds, memory):
     """Runs one harness on one copy in checkout. Returns (control, harness, what happened)."""
     control, directory, harness, features = job
@@ -89,14 +101,23 @@ def one(checkout, tree, job, cut, run, command, seconds, memory):
         if memory and shutil.which("systemd-run"):
             run_it = ["systemd-run", "--user", "--scope", "--quiet", "-p", "MemoryMax=" + memory,
                       "-p", "MemorySwapMax=0"] + run_it
+        # In a session of its own, so that a run that outlives --time is ended whole: cargo, the compiler and the
+        # verifier under it (systemd-run --scope runs the command in its own process, so it leads the group too), and
+        # all of it gone before the checkout's files are put back or the next job starts in it.
+        process = subprocess.Popen(run_it, cwd=os.path.join(checkout, "crates", "netcore"), stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
         try:
-            done = subprocess.run(run_it, cwd=os.path.join(checkout, "crates", "netcore"), capture_output=True,
-                                  text=True, timeout=seconds, check=False)
-            text, ended = done.stdout + done.stderr, "exit %d" % done.returncode
-        except subprocess.TimeoutExpired as late:
-            text = "".join(part.decode(errors="replace") if isinstance(part, bytes) else part or ""
-                           for part in (late.stdout, late.stderr))
+            stdout, stderr = process.communicate(timeout=seconds)
+            ended = "exit %d" % process.returncode
+        except subprocess.TimeoutExpired:
+            stop(process)
+            stdout, stderr = process.communicate()
             ended = "stopped after %d s" % seconds
+        except BaseException:
+            stop(process)
+            process.communicate()
+            raise
+        text = (stdout or "") + (stderr or "")
         os.makedirs(os.path.dirname(out), exist_ok=True)
         with open(out, "x", encoding="utf-8") as file:
             file.write(text + "\n# kani_controls.py: %s\n" % ended)
@@ -114,6 +135,19 @@ def main():
             sys.exit(__doc__)
     cut, run = os.path.abspath(given["--cut-dir"][0]), os.path.abspath(given["--run-dir"][0])
     checkouts = [os.path.abspath(path) for path in given["--checkout"]]
+    # Two queues in one working tree would put copies over each other's files, and put back each other's edits:
+    # a checkout is named once, by whatever path, its crates/netcore/src being the same directory.
+    seen = {}
+    for checkout in checkouts:
+        src = os.path.join(checkout, "crates", "netcore", "src")
+        if not os.path.isdir(src):
+            sys.exit("kani_controls.py: %s has no crates/netcore/src; nothing run" % checkout)
+        status = os.stat(src)
+        key = (status.st_dev, status.st_ino)
+        if key in seen:
+            sys.exit("kani_controls.py: --checkout %s and --checkout %s are one working tree (%s); nothing run"
+                     % (seen[key], checkout, os.path.realpath(src)))
+        seen[key] = checkout
     only = set(given["--only"][0].split(",")) if "--only" in given else None
     seconds = int(given.get("--time", ["900"])[0])
     memory = given.get("--memory", [""])[0]
@@ -140,6 +174,12 @@ def main():
             jobs.append((control, directory, harness, features))
     if not jobs:
         sys.exit("kani_controls.py: no live control of the cut names a Kani harness; nothing run")
+    outputs = {}
+    for control, directory, harness, _ in jobs:
+        other = outputs.setdefault((directory, log_name(harness)), harness)
+        if other != harness:
+            sys.exit("kani_controls.py: %s names %s and %s, whose outputs would be one file, %s; nothing run"
+                     % (control, other, harness, log_name(harness)))
     os.makedirs(run, exist_ok=True)
     bound = os.path.join(run, "copies.tsv")
     if os.path.exists(bound):
@@ -150,8 +190,19 @@ def main():
         with open(bound, "w", encoding="utf-8") as file:
             file.write(copies_text)
     version = subprocess.run(command + ["--version"], capture_output=True, text=True, check=False)
-    with open(os.path.join(run, "KANI-VERSION.txt"), "w", encoding="utf-8") as file:
-        file.write(((version.stdout + version.stderr).strip().split("\n") or ["unknown"])[0] + "\n")
+    said = ((version.stdout + version.stderr).strip().split("\n") or ["unknown"])[0] + "\n"
+    # The outputs already in the directory are kept and skipped, so the version they were made with stays the
+    # one the directory names: a continuation by another Kani is refused, not written over it.
+    kept = os.path.join(run, "KANI-VERSION.txt")
+    if os.path.exists(kept):
+        with open(kept, encoding="utf-8", errors="replace") as file:
+            before = file.read()
+        if before != said:
+            sys.exit("kani_controls.py: %s says %r; cargo kani now says %r: a run is made in a fresh directory"
+                     % (kept, before.strip(), said.strip()))
+    else:
+        with open(kept, "w", encoding="utf-8") as file:
+            file.write(said)
     queues = [jobs[index::len(checkouts)] for index in range(len(checkouts))]
 
     def drain(index):

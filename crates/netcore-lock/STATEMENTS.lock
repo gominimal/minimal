@@ -9206,15 +9206,15 @@ axioms/REGISTRY.md:| Id | What became of it |
   the script, but for the other crates' counts: bff194a0dd54953ba8c123ca636a310affc070061cf1a7939afdeb893f13b9ce
 
 ==== the recorded runs of the controls (results/ beside this script; sha256 of each file)
-  e13ccd1ab59333adc58b428ed3434b32f552552c35985ad6057e482fd7ca7496  results/README.md
+  37fa29e5d4348d1f422db0be5aedd66ecfdbc932efa32ff7af4e6be20cd905ae  results/README.md
   4ceca5c2ae6301cb16dddda379de2a292722809c477892f8f834bb3dd613e97e  results/cost.md
   a14bc382cad79b6870640a3a7dcb3dc970f5d50172697afb711c015739e7e843  results/kani-1.tsv
   eab7cd60a1aef1f4ef9970ebe1fed331efe9326d6bbbb42fc61d110487fbeb71  results/run-5.tsv
 
 ==== the gates themselves (sha256; a change here is reviewed in the script's own diff)
-  6f83b05bb1a0a14388240a36755d6528de7b0e5f7f36cf2d19df7428bc6916e6  statements.py
-  299e59df08ef0e4f4dbe7ad036ccd9bd4665433d1a49f867acdc69fd6a19aebe  statements_selftest.py
+  7f95ba5d43d27c21364f730826d6434cb1b0d53d5af868a95664b2c7f6d4026e  statements.py
+  f6922a477682fe42a4d716789c606397934313497cf76ece09baaefb44224170  statements_selftest.py
   742ea1defee94aabb531786826a9434ef0f3e065e954be1f9265315983ce5393  view.py
-  1ca11913d04ba52aa1fef3ec35479f31ee458bf67f41c66dac2a93b96866cdbf  controls.py
+  19b752f78153fbca8a5cae8b5b9673b08844058046990aa1a7b43a540c225869  controls.py
   9da03cf5b93ca2968a522a968aab640dac151b55cea1ce162fdb3e94e166539a  scan.py
   4f15198bbd142a9650d426b967539e41df7a78dbff2055d9583dbe819b00fe76  coverage-by-statement.py

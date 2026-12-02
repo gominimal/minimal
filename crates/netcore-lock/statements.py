@@ -77,6 +77,7 @@ import difflib
 import hashlib
 import os
 import re
+import shlex
 import subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -96,7 +97,8 @@ OTHER_COUNT = re.compile(r"expect (?!netcore )[a-z][a-z0-9_-]* [0-9]+")
 # and `command -v verus` is not a run. Every other run must carry NO_CHEATING, the mode in which Verus itself
 # refuses assume, admit, external_body and their kin in any spelling (FORBIDDEN below is not relied on for them).
 # The script's digest changes when the flag goes, but as one sha256 line; this refuses its absence by name.
-VERUS_RUN = re.compile(r"(?<![\w./-])verus\s+(?!--version(?:\s|$))-")
+# A run by a path (`./verus`, `/opt/verus/verus`) is a run as well; a longer name (`cargo-verus`, `verus_x`) is not.
+VERUS_RUN = re.compile(r"(?<![\w-])verus\s+(?!--version(?:\s|$))-")
 NO_CHEATING = "--no-cheating"
 
 # Every file under the crate, and how the lock holds it. A file that matches no line is refused.
@@ -236,6 +238,27 @@ def verus_runs(script):
     if held:
         commands.append(held)
     return [command for command in commands if VERUS_RUN.search(command)]
+
+
+def verus_arguments(command):
+    """For each run of Verus in `command` (a command verus_runs gives), its words as the shell splits them: from
+    the word that names Verus to the end of that command (`;`, `&`, `|`, a parenthesis) or a comment; None for
+    one whose text does not split (an open quote). A flag in a comment, or in the next command, is not Verus's."""
+    runs = []
+    for found in VERUS_RUN.finditer(command):
+        lexer = shlex.shlex(command[found.start():], posix=True, punctuation_chars=";&|()")
+        lexer.whitespace_split = True
+        lexer.commenters = ""  # the shell starts a comment only at a word's start; shlex would at any `#`
+        words = []
+        try:
+            for word in lexer:
+                if set(word) <= set(";&|()") or word.startswith("#"):
+                    break
+                words.append(word)
+        except ValueError:
+            words = None
+        runs.append(words)
+    return runs
 
 
 def read(relative, also=""):
@@ -1137,7 +1160,7 @@ def lock_text():
         if not runs:
             refused.append(f"{VERUS_SCRIPT}: no command of the script runs verus")
         for run in runs:
-            if NO_CHEATING not in run.split():
+            if any(words is None or NO_CHEATING not in words[1:] for words in verus_arguments(run)):
                 refused.append(f"{VERUS_SCRIPT}: a run of verus without `{NO_CHEATING}`: {' '.join(run.split())[:120]}")
         ours = [line for line in script if COUNT_LINE.fullmatch(line)]
         if len(ours) != 1 or any("netcore" in line and line.lstrip().startswith("expect ") and line not in ours for line in script):

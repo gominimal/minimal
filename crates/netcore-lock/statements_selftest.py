@@ -41,8 +41,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -107,6 +109,22 @@ def counting_run():
 
 RUN = counting_run()
 RUN_FILE = f"results/{RUN}.tsv"
+
+
+def counting_kani_row():
+    """The first Kani run that counts (controls.toml's `kani_runs`) and its first row's cells, or empty cells."""
+    with open(os.path.join(HERE, "controls.toml"), "rb") as file:
+        runs = tomllib.load(file).get("kani_runs") or [""]
+    path = os.path.join(HERE, "results", f"{runs[0]}.tsv")
+    rows = []
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as file:
+            rows = [line.rstrip("\n").split("\t") for line in file if not line.startswith("#")]
+    return runs[0], rows[1] if len(rows) > 1 and len(rows[1]) == 7 else [""] * 7
+
+
+KANI_RUN, KANI_ROW = counting_kani_row()
+KANI_RUN_FILE = f"results/{KANI_RUN}.tsv"
 # A run name that is not in results/.
 ABSENT_RUN = RUN + "x"
 
@@ -361,6 +379,20 @@ ATTACKS = [
     ("take --no-cheating from the CI script's run of Verus", "ci/verus.sh", " --no-cheating \\\n", " \\\n", "refused"),
     ("a second run of Verus in the CI script, without --no-cheating", "ci/verus.sh", COUNT,
      "verus --edition=2024 --crate-type=lib src/lib.rs\n" + COUNT, "refused"),
+    ("a run of Verus by a relative path, without --no-cheating", "ci/verus.sh", COUNT,
+     "./verus --edition=2024 --crate-type=lib src/lib.rs\n" + COUNT, "refused"),
+    ("a run of Verus by an absolute path, without --no-cheating", "ci/verus.sh", COUNT,
+     "/opt/verus/verus --edition=2024 --crate-type=lib src/lib.rs\n" + COUNT, "refused"),
+    ("a run of Verus with --no-cheating only in a comment after it", "ci/verus.sh", COUNT,
+     "verus --edition=2024 --crate-type=lib src/lib.rs # --no-cheating\n" + COUNT, "refused"),
+    ("a run of Verus with --no-cheating only in the next command", "ci/verus.sh", COUNT,
+     "verus --edition=2024 --crate-type=lib src/lib.rs; echo --no-cheating\n" + COUNT, "refused"),
+    ("a run of Verus with --no-cheating joined to a word, which is not the flag", "ci/verus.sh", COUNT,
+     "verus --edition=2024 --no-cheating#x src/lib.rs\n" + COUNT, "refused"),
+    # A second run that carries the flag, then a comment: the flag check lets it through, and the script's digest
+    # is what changes.
+    ("a second run of Verus with --no-cheating, then a comment", "ci/verus.sh", COUNT,
+     "verus --edition=2024 --no-cheating src/lib.rs # a note\n" + COUNT, "changed"),
     ("a control's place of failure widened", "gate/controls.toml",
      'what = "making room gives up two records instead of one"\nfail_in = ["give_up_and_open"]\n',
      'what = "making room gives up two records instead of one"\nfail_in = ["give_up_and_open", "open_at_capacity"]\n',
@@ -781,6 +813,19 @@ CONTROLS = [
      'what = "A listener of our own'), 'what = "A listener of its own')], None),
     ("a comment added to the controls", [("gate/controls.toml", f'runs = ["{RUN}"]\n', f'runs = ["{RUN}"]\n# A note.\n')],
      None),
+    # Kani pairings: two harnesses whose outputs would be one file; a pairing on a control --cut does not copy; a
+    # FAILED row that names no failed check (the verifier stopped: no property was seen failing).
+    ("two harnesses of one control whose outputs would be one file", [("gate/controls.toml", ("control", JUDGED,
+     f'id = "{JUDGED}"\n'), f'id = "{JUDGED}"\nkani = ["frame::proofs::kani_a_::b", "frame::proofs::kani_a::b"]\n')],
+     f"{JUDGED}: kani is not a list of harnesses (a full name each, then optionally its features), each once and to "
+     "an output file of its own"),
+    ("a Kani pairing on a unit control, which --cut does not copy", [("gate/controls.toml", ("control", JUDGED,
+     f'id = "{JUDGED}"\n'), f'id = "{JUDGED}"\nkind = "unit"\ntest = "a_test"\n'
+     'kani = ["frame::proofs::kani_parse_frame_matches_the_reference"]\n')],
+     f"{JUDGED}: kani on a unit control: --cut copies only verus controls"),
+    ("a FAILED Kani row that names no failed check", [("gate/" + KANI_RUN_FILE, "\t".join(KANI_ROW[3:]) + "\n",
+                                                       "\t".join(KANI_ROW[3:6]) + "\t\n")],
+     f"{KANI_ROW[0]}: {KANI_ROW[3]} in {KANI_RUN} is FAILED with no failed check named"),
 ]
 
 # What --judge must write of one copy's verifier output: (what, message, RUN-INFO.txt or None, the digest the cut
@@ -828,20 +873,27 @@ UNBOUND = [
 # leaves it (the cut's copies.tsv, and the harness's output under the copy's directory), --judge-kani reads it
 # into results/kani-selftest.tsv, and kani_runs names that run beside the runs the file already names (the tree's
 # own Kani runs stay as they are, so the texts below are about this pairing alone). (what, the pairing, Kani's output for the harness or None
-# for none, whether kani_runs names the run, a text --check must print, a text it must not print.) The Verus row
-# of JUDGED is of other evidence in every case, since the pairing is part of the control's evidence: --check
-# fails in all of them, and the texts tell why.
+# for none, whether kani_runs names the run, a text --check must print, a text it must not print, and whether the
+# pairing must bind.) The Verus row of JUDGED is of other evidence in every case, since the pairing is part of the
+# control's evidence: --check fails in all of them, and the texts tell why. Where the pairing must bind, the cut
+# and --judge-kani must succeed, the run file must hold the pairing's FAILED row, and --check must say nothing of
+# the harness: the Verus mismatch alone is not enough.
 KANI_HARNESS = "frame::proofs::kani_parse_frame_matches_the_reference"
 KANI_FAILED = "Failed Checks: assertion failed: a == b\n\nVERIFICATION:- FAILED\n"
 KANI = [
     ("a harness that fails on the control's copy binds the pairing", KANI_HARNESS, KANI_FAILED, True,
-     f"{JUDGED}: its row in {RUN} is of other evidence than the control", "not FAILED"),
+     f"{JUDGED}: its row in {RUN} is of other evidence than the control", KANI_HARNESS, True),
     ("a harness that passes on the control's copy does not", KANI_HARNESS, "VERIFICATION:- SUCCESSFUL\n", True,
      f"{JUDGED}: {KANI_HARNESS} in kani-selftest is SUCCESSFUL, not FAILED", None),
     ("a harness with no output in the run does not", KANI_HARNESS, None, True,
      f"{JUDGED}: {KANI_HARNESS} in kani-selftest is not_run, not FAILED", None),
     ("a harness that printed no verdict does not", KANI_HARNESS, "error: could not compile\n", True,
      f"{JUDGED}: {KANI_HARNESS} in kani-selftest is no_verdict, not FAILED", None),
+    # Kani prints FAILED when the verifier stops with no result for any property (CBMC out of memory, say): no
+    # failed check is named, and no check was seen failing.
+    ("a FAILED that names no failed check (the verifier stopped) does not", KANI_HARNESS,
+     "SUMMARY:\n ** 0 of 3 failed\n\nVERIFICATION:- FAILED\n", True,
+     f"{JUDGED}: {KANI_HARNESS} in kani-selftest is not_judged, not FAILED", None),
     ("a pairing with a harness the crate's list does not name", "frame::proofs::kani_no_such_harness", KANI_FAILED, True,
      "is not a harness the list of the crate's harnesses names", None),
     ("a harness outside the default set, paired without its features", "FULL", KANI_FAILED, True,
@@ -851,7 +903,7 @@ KANI = [
 ]
 
 
-def kani_attempt(what, pairing, output, named, holds, lacks, verbose):
+def kani_attempt(what, pairing, output, named, holds, lacks, binds=False, verbose=False):
     """Runs the gate's copy through --cut, a run made here, --judge-kani and --check for one pairing on JUDGED."""
     listed = os.path.join(os.path.dirname(VERUS_SCRIPT), "kani-netcore-harnesses.txt")
     if pairing == "FULL":
@@ -907,12 +959,149 @@ def kani_attempt(what, pairing, output, named, holds, lacks, verbose):
                                       text, count=1))
         done = subprocess.run(controls + ["--check", "--verus-script", VERUS_SCRIPT] + src,
                               capture_output=True, text=True, check=False)
+        written = os.path.join(gate, "results", "kani-selftest.tsv")
+        rows = []
+        if os.path.isfile(written):
+            with open(written, encoding="utf-8") as file:
+                rows = [line.rstrip("\n").split("\t") for line in file if not line.startswith("#")]
     output = done.stdout + done.stderr
     right = done.returncode != 0 and holds in output and (lacks is None or lacks not in output)
+    if binds:
+        # the run's own row: this pairing, FAILED, a failed check named; every step before --check succeeded
+        row = [r for r in rows[1:] if len(r) == 7 and r[0] == JUDGED and r[3] == harness]
+        right = right and len(steps) == 2 and all(step.returncode == 0 for step in steps) and len(row) == 1 and (
+            row[0][5] == "FAILED" and row[0][6] != "")
     print(f"{'ok        ' if right else 'WRONG     '} {what}: {'as named' if right else 'not as named'}")
     if verbose or not right:
         for line in (output + "".join(step.stdout + step.stderr for step in steps)).splitlines()[:10]:
             print(f"             {line[:170]}")
+    return int(not right)
+
+
+# kani_controls.py, the runner, on a cut of JUDGED paired with KANI_HARNESS, with a `cargo` of this test's own
+# first on the PATH: it says its version, and for a run prints a failed check and FAILED, first waiting on a child
+# it starts (whose id it writes down) when told to sleep. (what, the case, a text the runner must print.)
+STUB_CARGO = """#!/bin/sh
+if [ "$2" = "--version" ]; then echo "cargo-kani $STUB_KANI_VERSION"; exit 0; fi
+if [ -n "$STUB_SLEEP" ]; then sleep "$STUB_SLEEP" & echo $! > "$STUB_PID"; wait; fi
+printf 'Failed Checks: assertion failed: a == b\n\nVERIFICATION:- FAILED\n'
+"""
+RUNNER = [
+    ("a run writes the harness's output and puts the checkout's files back", "plain", "exit 0"),
+    ("a run past --time is killed with every process it started, and the files are put back", "late",
+     "stopped after 1 s"),
+    ("one checkout named twice, by two paths, is refused before anything runs", "twice", "are one working tree"),
+    ("a run directory made with another Kani is not continued, and keeps its version", "version",
+     "a run is made in a fresh directory"),
+    ("two harnesses of one control whose outputs would be one file are refused", "collide",
+     "whose outputs would be one file"),
+]
+
+
+def pair_judged(manifest, harnesses):
+    """Writes `kani = [harnesses]` on JUDGED in a copy of controls.toml, in place of any it has. False if stale."""
+    with open(manifest, encoding="utf-8", newline="") as file:
+        tables = re.split(r"(?m)^(?=\[\[control\]\]\n)", file.read())
+    found = [index for index, table in enumerate(tables) if f'\nid = "{JUDGED}"\n' in table]
+    if len(found) != 1:
+        return False
+    listed = ", ".join(f'"{harness}"' for harness in harnesses)
+    tables[found[0]] = re.sub(r"(?m)^kani = .*\n", "", tables[found[0]]).replace(
+        f'id = "{JUDGED}"\n', f'id = "{JUDGED}"\nkani = [{listed}]\n')
+    with open(manifest, "w", encoding="utf-8", newline="") as file:
+        file.write("".join(tables))
+    return True
+
+
+def sources(src):
+    """{name: bytes} of the .rs files in src."""
+    found = {}
+    for name in sorted(os.listdir(src)):
+        if name.endswith(".rs"):
+            with open(os.path.join(src, name), "rb") as file:
+                found[name] = file.read()
+    return found
+
+
+def runner_attempt(what, case, says, verbose):
+    """Runs the copy of kani_controls.py on a cut of JUDGED, in a checkout made here, for one case of RUNNER."""
+    with tempfile.TemporaryDirectory(dir=HERE, prefix=".selftest-") as scratch:
+        crate, gate = os.path.join(scratch, "netcore"), os.path.join(scratch, "gate")
+        shutil.copytree(CRATE, crate, symlinks=True)
+        copy_gate(gate)
+        shutil.copy(os.path.join(HERE, "kani_controls.py"), os.path.join(gate, "kani_controls.py"))
+        manifest = os.path.join(gate, "controls.toml")
+        if not pair_judged(manifest, [KANI_HARNESS]):
+            print(f"STALE      {what}: not exactly one control {JUDGED!r}")
+            return 1
+        cut, run = os.path.join(scratch, "cut"), os.path.join(scratch, "run")
+        made = subprocess.run([sys.executable, "-I", "-B", os.path.join(gate, "controls.py"), "--cut", cut, "--only",
+                               JUDGED, "--crate", os.path.join(crate, "src")], capture_output=True, text=True, check=False)
+        if made.returncode != 0:
+            print(f"STALE      {what}: the cut was not made: {(made.stdout + made.stderr).strip()[:120]}")
+            return 1
+        with open(os.path.join(cut, "copies.tsv"), encoding="utf-8") as file:
+            copy = [line.split("\t")[1] for line in file if not line.startswith("#")][0]
+        checkout = os.path.join(scratch, "checkout")
+        shutil.copytree(CRATE, os.path.join(checkout, "crates", "netcore"), symlinks=True)
+        src = os.path.join(checkout, "crates", "netcore", "src")
+        tools, pid = os.path.join(scratch, "bin"), os.path.join(scratch, "pid")
+        os.makedirs(tools)
+        with open(os.path.join(tools, "cargo"), "w", encoding="utf-8") as file:
+            file.write(STUB_CARGO)
+        os.chmod(os.path.join(tools, "cargo"), 0o755)
+        variables = dict(os.environ, PATH=tools + os.pathsep + os.environ.get("PATH", ""), STUB_KANI_VERSION="9.9.9",
+                         STUB_PID=pid, **({"STUB_SLEEP": "60"} if case == "late" else {}))
+        arguments = ["--cut-dir", cut, "--run-dir", run, "--checkout", checkout, "--time", "1" if case == "late" else "60"]
+        if case == "twice":
+            os.symlink(checkout, os.path.join(scratch, "again"))
+            arguments += ["--checkout", os.path.join(scratch, "again")]
+        version = os.path.join(run, "KANI-VERSION.txt")
+        if case == "version":
+            os.makedirs(run)
+            shutil.copy(os.path.join(cut, "copies.tsv"), os.path.join(run, "copies.tsv"))
+            with open(version, "w", encoding="utf-8") as file:
+                file.write("cargo-kani 0.0.1\n")
+        if case == "collide":
+            pair_judged(manifest, ["frame::proofs::kani_a_::b", "frame::proofs::kani_a::b"])
+        before = sources(src)
+        done = subprocess.run([sys.executable, "-I", "-B", os.path.join(gate, "kani_controls.py")] + arguments,
+                              capture_output=True, text=True, check=False, env=variables, timeout=120)
+        output = done.stdout + done.stderr
+        put_back = sources(src) == before
+        log = os.path.join(run, copy, "kani", re.sub(r"[^A-Za-z0-9]+", "_", KANI_HARNESS) + ".txt")
+        logged = open(log, encoding="utf-8").read() if os.path.isfile(log) else None
+        kept = open(version, encoding="utf-8").read() if os.path.isfile(version) else None
+        # the child the stub started: gone once the runner has returned (an orphan is reaped soon after its kill)
+        alive, child_started = False, os.path.isfile(pid)
+        if child_started:
+            with open(pid, encoding="utf-8") as file:
+                child = int(file.read().strip())
+            for _ in range(30):
+                try:
+                    os.kill(child, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                alive = True
+                time.sleep(0.1)
+            if alive:
+                os.kill(child, signal.SIGKILL)
+    right = says in output and put_back and not alive
+    if case == "plain":
+        right = right and done.returncode == 0 and logged is not None and "VERIFICATION:- FAILED" in logged
+    elif case == "late":
+        # the stub's child was started (else nothing was there to kill), and the runner wrote what it saw
+        right = right and done.returncode == 1 and logged is not None and child_started
+    elif case == "version":
+        right = right and done.returncode != 0 and logged is None and kept == "cargo-kani 0.0.1\n"
+    else:
+        right = right and done.returncode != 0 and logged is None
+    shown = "as named" if right else f"exit {done.returncode}, files put back {put_back}, a child left running {alive}"
+    print(f"{'ok        ' if right else 'WRONG     '} {what}: {shown}")
+    if verbose or not right:
+        for line in output.splitlines()[:6]:
+            print(f"             {line[:160]}")
     return int(not right)
 
 
@@ -1093,8 +1282,13 @@ def main():
     print("a control that names a Kani harness, with a Kani run of its copy (what --check must say):")
     paired = 0
     for entry in KANI:
-        result = kani_attempt(*entry, verbose)
+        result = kani_attempt(*entry, verbose=verbose)
         wrong, paired = wrong + result, paired + 1 - result
+    print("the Kani runner, with a cargo of this test's own (kani_controls.py must do and refuse what is named):")
+    ran = 0
+    for entry in RUNNER:
+        result = runner_attempt(*entry, verbose)
+        wrong, ran = wrong + result, ran + 1 - result
     print("what --confirm leaves in the file:")
     confirmed = 0
     for entry in CONFIRM:
@@ -1129,7 +1323,8 @@ def main():
           f"controls: {controls_caught} of {controls_attacks} caught, "
           f"{controls_passed} of {len(CONTROLS) - controls_attacks} honest passed; "
           f"--judge: {judged} of {len(JUDGE) + len(UNBOUND)}; "
-          f"Kani pairings: {paired} of {len(KANI)}; --confirm: {confirmed} of {len(CONFIRM)}; "
+          f"Kani pairings: {paired} of {len(KANI)}; Kani runner: {ran} of {len(RUNNER)}; "
+          f"--confirm: {confirmed} of {len(CONFIRM)}; "
           f"known gaps let through as listed: {gaps} of {len(GAPS)}; "
           f"second lock: {view_caught} of {view_attacks} caught, {view_passed} of {len(entries) - view_attacks} honest passed")
     return 1 if wrong else 0
