@@ -215,13 +215,37 @@ pub struct ConfigSnapshot {
 
 /// The file a write to `path` changes: the target when `path` is a
 /// symlink, so the rename keeps the link. A dangling link stays `path`.
-fn write_target(path: &Path) -> PathBuf {
-    match std::fs::symlink_metadata(path) {
+///
+/// # Errors
+///
+/// A file that is the organization configuration, by a symlink or by its
+/// own path: `min secret` changes only the user's rules.
+fn write_target(path: &Path) -> Result<PathBuf, anyhow::Error> {
+    write_target_outside(path, Path::new(ORGANIZATION_CONFIG_PATH))
+}
+
+/// [`write_target`], with the organization configuration at `organization`.
+fn write_target_outside(path: &Path, organization: &Path) -> Result<PathBuf, anyhow::Error> {
+    let file = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
         }
         _ => path.to_path_buf(),
+    };
+    let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    if same(&file, organization) {
+        anyhow::bail!(
+            "`{}` is the organization configuration {}, and min secret changes only your own \
+             rules. Make `{}` a file of your own, and run the command again",
+            path.display(),
+            organization.display(),
+            path.display()
+        );
     }
+    Ok(file)
 }
 
 /// Write `rule` as the `[secret-store-rules.<id>]` rule of the client
@@ -239,7 +263,7 @@ pub fn write_store_rule(
     id: &str,
     rule: &boxes::core::bep::StoreRuleConfig,
 ) -> Result<ConfigSnapshot, anyhow::Error> {
-    let file = write_target(path);
+    let file = write_target(path)?;
     let before = match std::fs::read(&file) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -300,7 +324,7 @@ pub fn remove_store_rule(
     id: &str,
     confirmed: &boxes::core::bep::StoreRuleConfig,
 ) -> Result<Option<ConfigSnapshot>, anyhow::Error> {
-    let file = write_target(path);
+    let file = write_target(path)?;
     let before = match std::fs::read(&file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -628,6 +652,33 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "# mine\n");
+    }
+
+    // A user configuration that is the organization's file, by a symlink
+    // or by its own path, is never written; an ordinary symlink is.
+    #[test]
+    fn write_target_refuses_the_organization_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let organization = dir.path().join("org.toml");
+        std::fs::write(&organization, "# org\n").unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&organization, &link).unwrap();
+        for path in [&link, &organization] {
+            let err = write_target_outside(path, &organization).expect_err("refused");
+            assert!(
+                format!("{err:#}").contains("organization configuration"),
+                "{err:#}"
+            );
+        }
+        let mine = dir.path().join("mine.toml");
+        std::fs::write(&mine, "# mine\n").unwrap();
+        let other = dir.path().join("other-link.toml");
+        std::os::unix::fs::symlink(&mine, &other).unwrap();
+        assert_eq!(
+            write_target_outside(&other, &organization).unwrap(),
+            std::fs::canonicalize(&mine).unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&organization).unwrap(), "# org\n");
     }
 
     // `min secret rm`: the last rule goes with its table, other settings

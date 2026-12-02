@@ -1153,7 +1153,8 @@ and prints the same prompts.
 ### `secret set`, `secret list` and `secret rm`
 
 ```
-min secret set <ID> [--authority <HOST[:PORT]>]... [--header <NAME> [--prefix <TEXT>] | --basic-auth <FIELD>] [--yes]
+min secret set <ID>
+min secret set <ID> --authority <HOST[:PORT]>... (--header <NAME> [--prefix <TEXT>] | --basic-auth <FIELD>) [--yes]
 min secret set <ID> --service <NAME> [--yes]
 min secret list
 min secret rm <ID> [--yes]
@@ -1184,11 +1185,15 @@ does not change it. The entries are:
 | `linear-api-key` | `api.linear.app` | `Authorization: <value>` |
 | `sentry-auth-token` | `sentry.io`, `us.sentry.io`, `de.sentry.io` | `Authorization: Bearer <value>` |
 
-The library also has `github`, whose secret is your GitHub sign-in.
+The library also has `github`, whose secret is your GitHub sign-in and whose
+hosts are those of the GitHub module.
 `min secret set` refuses `--service github` and names `min auth login`. It
 refuses an unknown name and lists the services. Both refusals come before the
 command reads the value. `--service` replaces `--preset`, which is now a usage error that names
-`--service`.
+`--service`. For the old `anthropic` preset it names `--service anthropic-auth-token`, which
+writes the same rule. For any other preset it lists the services. The old `cloudflare`, `linear`
+and `sentry` presets sent the value to an MCP host. Each service sends it to the provider's API
+host.
 
 When a rule for `<ID>` exists with other fields, `min secret set` shows the
 current and the new fields and replaces the rule only when you answer yes.

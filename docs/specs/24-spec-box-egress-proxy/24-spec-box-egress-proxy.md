@@ -969,7 +969,7 @@ Setting secrets
   tier:     T0
   verify:   cargo nextest run -p bep replaced_secret_is_injected_on_next_request
 
-- **BEP-079** WHEN `min secret set <id>` is run with `--authority <authority>` and an injection form, `--header <name>` with an optional `--prefix <text>` or `--basic-auth <field>`, or with `--service <name>` THE SYSTEM SHALL write the `[secret-store-rules]` rule for `<id>` with those fields and no consent `action` to the user-level client configuration, replacing any rule for `<id>` there.
+- **BEP-079** WHEN `min secret set <id>` is run with `--authority <authority>` and an injection form, `--header <name>` with an optional `--prefix <text>` or `--basic-auth <field>`, or with `--service <name>` THE SYSTEM SHALL write the `[secret-store-rules]` rule for `<id>` with those fields to the user-level client configuration, and SHALL give a rule it writes where none was there no consent `action`.
   tier:     T0
   verify:   cargo nextest run -p minimal secret_set_writes_user_level_store_rule
   <!-- the rule is client-owned (BEP-037), so the verb writes the one file the operator owns; consent stays a hand-set field -->
@@ -1003,6 +1003,9 @@ Setting secrets
   - WHERE the command carries `--yes` THE SYSTEM SHALL replace a rule whose fields differ without asking.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_yes_replaces_rule_without_asking
+  - WHEN `min secret set <id>` replaces a rule for `<id>`, on confirmation or with `--yes`, THE SYSTEM SHALL keep that rule's consent `action` and its `store`.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_set_yes_replaces_rule_without_asking_keeps_consent_and_store
   - IF storing the item or writing the rule fails THEN THE SYSTEM SHALL restore the other to its state before the command and report which step failed.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_partial_failure_restores_both

@@ -40,25 +40,18 @@ pub enum ServiceSecret {
 pub struct Service {
     /// The name `--service` and `uses` take.
     pub name: &'static str,
-    /// The hosts the service needs.
+    /// The hosts the service needs. A deep-module entry lists none here:
+    /// its hosts are the module's (`bep::module`), and the entry never
+    /// restates them (gominimal/arch#209).
     pub hosts: &'static [&'static str],
     /// The service's secret form.
     pub secret: ServiceSecret,
 }
 
-/// The GitHub module's host set, as `bep::module::GITHUB` holds it. A test
-/// in `min`, which sees both crates, keeps the two the same.
-pub const GITHUB_HOSTS: &[&str] = &[
-    "github.com",
-    "api.github.com",
-    "uploads.github.com",
-    "codeload.github.com",
-];
-
 /// The library, in name order. Each stored-secret entry is named for its
 /// provider and the form of its credential, and gives the API hosts that
 /// the clients of the credential's environment variable call. GitHub's
-/// entry is the GitHub module's. Karl's owner ruling of 2026-12-01 set
+/// entry is the GitHub module, with the module's hosts. Karl's owner ruling of 2026-12-01 set
 /// this roster, after gominimal/arch#209 started it from the five presets
 /// of the 0.8 development line.
 pub const SERVICE_LIBRARY: &[Service] = &[
@@ -91,7 +84,8 @@ pub const SERVICE_LIBRARY: &[Service] = &[
     },
     Service {
         name: "github",
-        hosts: GITHUB_HOSTS,
+        // The GitHub module's hosts.
+        hosts: &[],
         secret: ServiceSecret::Module { module: "github" },
     },
     Service {
@@ -138,7 +132,8 @@ mod tests {
     use super::*;
 
     // The library is in name order, with unique names, and a stored
-    // secret is sent only to hosts its entry admits.
+    // secret is sent only to hosts its entry admits. A deep-module entry
+    // takes its hosts from the module, and every other entry lists its own.
     #[test]
     fn service_library_is_ordered_and_consistent() {
         let names = service_names();
@@ -147,7 +142,8 @@ mod tests {
         sorted.dedup();
         assert_eq!(names, sorted);
         for entry in SERVICE_LIBRARY {
-            assert!(!entry.hosts.is_empty(), "{}", entry.name);
+            let module = matches!(entry.secret, ServiceSecret::Module { .. });
+            assert_eq!(entry.hosts.is_empty(), module, "{}", entry.name);
             if let ServiceSecret::Store { authorities, .. } = entry.secret {
                 assert!(!authorities.is_empty(), "{}", entry.name);
                 for authority in authorities {

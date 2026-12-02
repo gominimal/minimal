@@ -2411,13 +2411,34 @@ pub enum SecretCommand {
 }
 
 /// The parser of the retired `--preset`: it refuses every value, naming
-/// `--service`, so clap exits 2.
-/// A bare `--preset` names `--service` with a placeholder.
+/// `--service`, so clap exits 2. A preset whose rule a service gives as it
+/// was, under the same name or another, names that service. Any other
+/// value, and a bare `--preset`, lists the services instead: the old
+/// `cloudflare`, `linear` and `sentry` presets sent the secret to an MCP
+/// host, and no service does.
 fn refuse_preset(name: &str) -> Result<String, String> {
-    let name = if name.is_empty() { "<name>" } else { name };
-    Err(format!(
-        "--preset is replaced by --service. Run the command again with --service {name}"
-    ))
+    use boxes::core::services;
+    let same = match name {
+        "anthropic" => Some("anthropic-auth-token"),
+        other => services::service(other).map(|service| service.name),
+    };
+    Err(match same {
+        Some(service) => format!(
+            "--preset is replaced by --service. Run the command again with --service {service}"
+        ),
+        None => {
+            let names = services::service_names().join(", ");
+            let missing = if name.is_empty() {
+                String::new()
+            } else {
+                format!(", and there is no service named {name}")
+            };
+            format!(
+                "--preset is replaced by --service{missing}. Run the command again with \
+                 --service <name>, where <name> is one of: {names}"
+            )
+        }
+    })
 }
 
 #[derive(Debug, Args)]

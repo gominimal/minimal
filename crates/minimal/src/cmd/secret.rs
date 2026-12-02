@@ -933,10 +933,16 @@ fn service_mark(id: &str, rule: Option<&StoreRuleConfig>) -> Option<String> {
     let Some(rule) = rule else {
         return Some(format!("{id}, with no rule"));
     };
-    let within = rule
-        .authorities
-        .iter()
-        .all(|a| authorities.contains(&a.as_str()))
+    // An authority is compared as the proxy reads it: the host in any case
+    // and with no trailing dot, and port 443 where none is written.
+    let key = |authority: &str| {
+        bep::handle::parse_authority(authority)
+            .map(|parsed| (parsed.host.trim_end_matches('.').to_owned(), parsed.port))
+    };
+    let within = !rule.authorities.is_empty()
+        && rule.authorities.iter().all(|a| {
+            key(a).is_some_and(|a| authorities.iter().any(|e| key(e).as_ref() == Some(&a)))
+        })
         // A header name matches in any case, as HTTP compares it.
         && rule
             .header
@@ -1723,18 +1729,56 @@ mod tests {
         );
     }
 
-    // The library's GitHub hosts are the GitHub module's, which `boxes`
-    // cannot read itself.
+    // The service row compares an authority as the proxy reads it, and a
+    // rule with no authority is not within the service.
     #[test]
-    fn service_library_github_hosts_are_the_module_hosts() {
-        let module: Vec<&str> = bep::module::GITHUB.hosts.iter().map(|a| a.host).collect();
-        assert_eq!(module, boxes::core::services::GITHUB_HOSTS);
-        assert!(
-            bep::module::GITHUB
-                .hosts
-                .iter()
-                .all(|a| a.port == bep::module::HTTPS_PORT)
-        );
+    fn service_mark_compares_authorities_as_the_proxy_reads_them() {
+        let rule = |authorities: &[&str]| StoreRuleConfig {
+            store: None,
+            authorities: authorities.iter().map(|a| (*a).to_owned()).collect(),
+            header: Some("X-API-KEY".into()),
+            prefix: None,
+            basic_auth: None,
+            action: None,
+        };
+        let within = "anthropic-api-key, and its rule sends the secret only to the service's \
+                      hosts, in the service's header";
+        for authorities in [
+            &["api.anthropic.com"][..],
+            &["API.Anthropic.com"],
+            &["api.anthropic.com."],
+            &["api.anthropic.com:443"],
+        ] {
+            assert_eq!(
+                service_mark("anthropic-api-key", Some(&rule(authorities))).as_deref(),
+                Some(within),
+                "{authorities:?}"
+            );
+        }
+        for authorities in [&[][..], &["api.anthropic.com:8443"], &["evil.example"]] {
+            assert_ne!(
+                service_mark("anthropic-api-key", Some(&rule(authorities))).as_deref(),
+                Some(within),
+                "{authorities:?}"
+            );
+        }
+    }
+
+    // A deep-module entry of the library names a module that `min` has,
+    // and takes that module's hosts, which `boxes` cannot read itself.
+    #[test]
+    fn service_library_module_entries_name_a_module() {
+        let modules = [bep::module::GITHUB];
+        for entry in boxes::core::services::SERVICE_LIBRARY {
+            if let ServiceSecret::Module { module } = entry.secret {
+                assert!(
+                    modules.iter().any(|known| known.id == module),
+                    "{}: no module {module}",
+                    entry.name
+                );
+                assert!(entry.hosts.is_empty(), "{}", entry.name);
+            }
+        }
     }
 
     #[test]
@@ -2699,18 +2743,38 @@ attributes:
             ),
             "{err}"
         );
-        // A bare `--preset` names `--service` too, with a placeholder.
-        let Err(err) = crate::Cli::try_parse_from(["min", "secret", "set", "claude", "--preset"])
-        else {
-            panic!("a bare --preset is retired");
-        };
-        assert_eq!(err.exit_code(), 2);
-        assert!(
-            err.to_string().contains(
-                "--preset is replaced by --service. Run the command again with --service <name>"
+        // The old `anthropic` preset is the `anthropic-auth-token` service.
+        // A preset no service matches, and a bare `--preset`, list the
+        // services rather than name one that does not exist.
+        let names = services::service_names().join(", ");
+        for (argv, want) in [
+            (
+                &["min", "secret", "set", "claude", "--preset", "anthropic"][..],
+                "--preset is replaced by --service. Run the command again with \
+                 --service anthropic-auth-token"
+                    .to_owned(),
             ),
-            "{err}"
-        );
+            (
+                &["min", "secret", "set", "claude", "--preset", "linear"],
+                format!(
+                    "--preset is replaced by --service, and there is no service named linear. \
+                     Run the command again with --service <name>, where <name> is one of: {names}"
+                ),
+            ),
+            (
+                &["min", "secret", "set", "claude", "--preset"],
+                format!(
+                    "--preset is replaced by --service. Run the command again with \
+                     --service <name>, where <name> is one of: {names}"
+                ),
+            ),
+        ] {
+            let Err(err) = crate::Cli::try_parse_from(argv) else {
+                panic!("{argv:?}: --preset is retired");
+            };
+            assert_eq!(err.exit_code(), 2, "{argv:?}");
+            assert!(err.to_string().contains(&want), "{argv:?}: {err}");
+        }
     }
 
     #[test]
@@ -2942,7 +3006,7 @@ attributes:
             std::fs::write(&path, EXISTING).unwrap();
             let (result, out) = set_with_rule(
                 &store,
-                &["claude", "--service", "anthropic-api-key", flag],
+                &["claude", "--service", "anthropic-auth-token", flag],
                 &proxy,
                 source,
                 &path,
@@ -2951,12 +3015,14 @@ attributes:
             result.unwrap();
             assert_eq!(out, "claude\n");
             let rules = written_rules(&path);
-            // The hand-set `ask` stays (review finding 4371881769).
+            // The rule changes from `x-api-key` to a Bearer `Authorization`
+            // with no prompt, and the hand-set `ask` stays (review finding
+            // 4371881769).
             assert_eq!(
                 rules.get("claude"),
                 Some(&StoreRuleConfig {
                     action: Some(StoreAction::Ask),
-                    ..header_rule("api.anthropic.com", "x-api-key", None)
+                    ..header_rule("api.anthropic.com", "Authorization", Some("Bearer "))
                 })
             );
             assert!(rules.contains_key("other"));
