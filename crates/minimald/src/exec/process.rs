@@ -480,6 +480,32 @@ fn shell_word(s: &str) -> String {
         format!("'{}'", s.replace('\'', r#"'\''"#))
     }
 }
+
+/// Task `name` as the box's `minimal.toml` declares it, with the graph to
+/// build its environment from.
+///
+/// The box's copy of the file is one anything in the box can edit, and no
+/// policy judged the task's patches, so a task with a patch entry that is not
+/// under `~/`, the box's own home, is refused here, before anything is read
+/// or mounted (inbox#602).
+///
+/// # Errors
+///
+/// When the task cannot be read, there is no such task, or it is refused.
+pub(super) fn declared_task(
+    ctx: &mut mctx::Context,
+    graph: graph::Graph,
+    name: &str,
+) -> io::Result<(mfile::Task, graph::Graph)> {
+    let (task, graph) = ctx
+        .task(graph, name)
+        .map_err(|e| io::Error::other(e.to_string()))?
+        .ok_or_else(|| io::Error::other(format!("No such task: {name}")))?;
+    crate::task_patches::refuse_patches_outside_home(name, &task.patch)
+        .map_err(io::Error::other)?;
+    Ok((task, graph))
+}
+
 /// Producer side of [`TaskExec::exec`]. Inlined in one async fn so that
 /// `env` lives on a single stack frame across every spawn — that frame
 /// is alive for the whole life of this tokio task, which in turn is
@@ -543,10 +569,7 @@ pub(super) async fn task_producer(
         .await
         .map_err(io::Error::other)?;
         let graph = graph_result.map_err(io::Error::other)?;
-        let (mut task, mut graph) = ctx
-            .task(graph, &exec.task)
-            .map_err(|e| io::Error::other(e.to_string()))?
-            .ok_or_else(|| io::Error::other(format!("No such task: {}", exec.task)))?;
+        let (mut task, mut graph) = declared_task(&mut ctx, graph, &exec.task)?;
         // Parse the client's args against the task's declared schema. This
         // is where the schema is first available: the dispatch arm only has
         // the raw argv off the wire. An empty argv still parses, applying

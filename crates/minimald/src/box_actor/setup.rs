@@ -1154,7 +1154,8 @@ impl BoxActor {
     ///
     /// [`Config`]: mctx::Config
     pub(super) fn workspace_config(&self, wsp: &DaemonAbsPath) -> Result<mctx::Config, String> {
-        ConfigBuilder::new()
+        // A nested `run <task>` from a task's sandbox is gated (inbox#602).
+        crate::task_patches::config_builder()
             .with_repo_dir(wsp.as_utf8_path())
             .with_cache_dir(self.minimal_cache_dir.as_utf8_path())
             .with_state_dir(self.minimal_state_dir.as_utf8_path())
