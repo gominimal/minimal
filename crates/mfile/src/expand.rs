@@ -640,9 +640,27 @@ pub fn export_path_in_project(path: &str) -> bool {
     below_root
 }
 
+/// Whether `name` is `.git` in any letter case, the name of a folder
+/// that an export never writes into (BOX-233). A client's filesystem may
+/// fold case, so `.GIT` can be the same folder.
+#[must_use]
+pub fn is_git_dir_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".git")
+}
+
+/// Whether an export path has a component named `.git`, in any letter
+/// case (BOX-233).
+#[must_use]
+pub fn export_path_has_git_dir(path: &str) -> bool {
+    std::path::Path::new(path).components().any(|component| {
+        matches!(component, std::path::Component::Normal(name)
+            if name.to_str().is_some_and(is_git_dir_name))
+    })
+}
+
 /// Refuses a `[[file_exports]]` path that is absolute, has a `..`
-/// component, or names the project root itself (BOX-189), so the box is
-/// never created. Exits 3.
+/// component, or names the project root itself (BOX-189), or that has a
+/// `.git` component (BOX-233), so the box is never created. Exits 3.
 fn check_file_exports(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
     let Some(items) = expansion
         .spec
@@ -659,7 +677,8 @@ fn check_file_exports(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Err
         let Some(path) = file_export_path(item) else {
             continue;
         };
-        if !export_path_in_project(path) {
+        let outside = !export_path_in_project(path);
+        if outside || export_path_has_git_dir(path) {
             let origin = origins.and_then(|o| o.get(i)).or_else(|| {
                 expansion
                     .report
@@ -667,9 +686,12 @@ fn check_file_exports(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Err
                     .get("file_exports")
                     .and_then(ValueOrigin::first)
             });
-            return Err(Error::ExportOutsideProject {
-                path: path.to_owned(),
-                layer: layer_words(entry, origin),
+            let path = path.to_owned();
+            let layer = layer_words(entry, origin);
+            return Err(if outside {
+                Error::ExportOutsideProject { path, layer }
+            } else {
+                Error::ExportIntoGitDir { path, layer }
             });
         }
     }
@@ -5188,6 +5210,49 @@ mod tests {
                 (e.spec_bytes().expect("writes"), e.projection(&resolved).digest())
             };
             prop_assert_eq!(run(HostFacts::Unenrolled), run(HostFacts::Enrolled));
+        }
+    }
+
+    // BOX-233: an export path with a `.git` component, in any letter
+    // case, fails the expansion with exit 3, quoting the path. A name that
+    // only starts or ends with `.git` expands.
+    #[test]
+    fn export_path_into_git_dir_refused_exit3() {
+        for bad in [
+            ".git",
+            ".git/hooks/pre-commit",
+            "sub/.GIT/config",
+            "a/.Git",
+            "./.git/",
+        ] {
+            let file = format!(
+                "[tasks.build]\nexec = \"make\"\n[[tasks.build.file_exports]]\npath = {bad:?}\n"
+            );
+            let err = expand_in(&file, "build", Layers::default())
+                .expect_err("an export into a .git folder is refused");
+            assert!(
+                matches!(&err, Error::ExportIntoGitDir { path, .. } if path == bad),
+                "{bad}: {err:?}"
+            );
+            assert_eq!(err.exit_code(), Some(3), "{bad}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "`[tasks.build]` in minimal.toml exports `{bad}`, which is \
+                     inside a .git folder. An export never writes into a .git \
+                     folder. Give the path of a file or folder outside every \
+                     .git folder."
+                )
+            );
+        }
+        for good in [".gitignore", "out/.github", "x.git", ".git-cache/a"] {
+            let file = format!(
+                "[tasks.build]\nexec = \"make\"\n[[tasks.build.file_exports]]\npath = {good:?}\n"
+            );
+            assert!(
+                expand_in(&file, "build", Layers::default()).is_ok(),
+                "{good} expands"
+            );
         }
     }
 

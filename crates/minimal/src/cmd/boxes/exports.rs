@@ -125,8 +125,19 @@ fn resolve_dest(path: &std::path::Path, links: u8) -> Option<std::path::PathBuf>
     None
 }
 
+/// Whether `real`, a resolved path under the resolved project root
+/// `root`, is at or below a folder named `.git` there (BOX-235).
+fn leads_into_git_dir(root: &std::path::Path, real: &std::path::Path) -> bool {
+    real.strip_prefix(root).is_ok_and(|rest| {
+        rest.components().any(|component| {
+            matches!(component, std::path::Component::Normal(name)
+                if name.to_str().is_none_or(mfile::expand::is_git_dir_name))
+        })
+    })
+}
+
 /// Checks that each of `dests` reaches a path inside `project_root` after
-/// links (BOX-192). `Some` is why the export is not copied.
+/// links (BOX-192), and not one in a `.git` folder there (BOX-235). `Some` is why the export is not copied.
 fn check_dests(project_root: &std::path::Path, dests: &[std::path::PathBuf]) -> Option<NotCopied> {
     let root = match std::fs::canonicalize(project_root) {
         Ok(root) => root,
@@ -139,7 +150,16 @@ fn check_dests(project_root: &std::path::Path, dests: &[std::path::PathBuf]) -> 
     };
     for dest in dests {
         match resolve_dest(dest, 40) {
-            Some(real) if real.starts_with(&root) && real != root => {}
+            Some(real) if real.starts_with(&root) && real != root => {
+                if leads_into_git_dir(&root, &real) {
+                    tracing::info!(
+                        dest = %dest.display(),
+                        resolved = %real.display(),
+                        "a file export destination leads into a .git folder"
+                    );
+                    return Some(NotCopied::LeadsIntoGitDir);
+                }
+            }
             Some(real) => {
                 tracing::info!(
                     dest = %dest.display(),
@@ -260,9 +280,10 @@ pub(crate) fn stored_export_paths(spec: &serde_json_lenient::Value) -> Vec<Strin
 
 /// `path` with its `.` components and its trailing `/` taken out, as the
 /// parts below the project root, or `None` for a path that the expansion
-/// refuses (BOX-189).
+/// refuses (BOX-189, BOX-233).
 fn export_parts(path: &str) -> Option<Vec<String>> {
-    if !mfile::expand::export_path_in_project(path) {
+    if !mfile::expand::export_path_in_project(path) || mfile::expand::export_path_has_git_dir(path)
+    {
         return None;
     }
     let parts = std::path::Path::new(path)
@@ -281,12 +302,17 @@ fn export_parts(path: &str) -> Option<Vec<String>> {
 struct ExportTree {
     dirs: Vec<String>,
     files: Vec<String>,
+    /// Each entry named `.git` that the walk left out, with all that is
+    /// below it (BOX-234).
+    left_out: Vec<String>,
 }
 
 /// Reads the whole tree below the folder `root` in the box before anything
 /// is written. Each path to a folder is read, so a link to a sibling folder
 /// copies that folder under both names (BOX-187). A link back to a folder on
-/// the current path, an ancestor, is not followed, so a loop ends.
+/// the current path, an ancestor, is not followed, so a loop ends. An entry
+/// named `.git`, in any letter case, is left out with all below it
+/// (BOX-234).
 async fn read_tree<S: ExportSource>(
     source: &mut S,
     root: &str,
@@ -311,11 +337,16 @@ async fn read_tree<S: ExportSource>(
             if name == "." || name == ".." || name.contains('/') {
                 continue;
             }
+            let is_git = mfile::expand::is_git_dir_name(&name);
             let child = if rel.is_empty() {
                 name
             } else {
                 format!("{rel}/{name}")
             };
+            if is_git {
+                tree.left_out.push(child);
+                continue;
+            }
             match kind {
                 ExportKind::File => tree.files.push(child),
                 ExportKind::Dir => {
@@ -479,7 +510,15 @@ where
             copied: false,
             files: Vec::new(),
         };
-        let reason = copy_one(source, path, project_root, &mut outcome).await;
+        let mut left_out = Vec::new();
+        let reason = copy_one(source, path, project_root, &mut outcome, &mut left_out).await;
+        for entry in &left_out {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "a line that stderr cannot take has nowhere else to go, as for the other lines here"
+            )]
+            let _ = writeln!(err, "{}", git_dir_left_out_line(path, entry));
+        }
         match &reason {
             None => outcome.copied = true,
             Some(line) => {
@@ -549,6 +588,12 @@ where
     outcomes
 }
 
+/// The stderr line for an entry named `.git` that a folder export left
+/// out (BOX-234). `entry` is its path under the project root.
+pub(crate) fn git_dir_left_out_line(path: &str, entry: &str) -> String {
+    format!("Export {path} left out {entry}: an export never writes into a .git folder.")
+}
+
 /// The stderr line for an export whose report the box's host did not
 /// confirm (BOX-200).
 pub(crate) fn report_lost_line(path: &str, label: &str) -> String {
@@ -584,6 +629,9 @@ enum NotCopied {
     /// A destination leads through a link outside the project folder
     /// (BOX-192).
     LeadsOutsideProject,
+    /// The path, or a destination through a link, is in a `.git` folder
+    /// in the project (BOX-233, BOX-235).
+    LeadsIntoGitDir,
     /// A source in the box leads through a link outside `/workbench`
     /// (BOX-196).
     LeadsOutsideBox,
@@ -601,6 +649,7 @@ impl NotCopied {
             NotCopied::Outside | NotCopied::LeadsOutsideProject => {
                 "it leads outside the project folder"
             }
+            NotCopied::LeadsIntoGitDir => "it leads into a .git folder",
             NotCopied::LeadsOutsideBox => "it leads outside the box's copy of the project",
             NotCopied::NotFound => "it was not found in the box",
             NotCopied::Failed(reason) => reason.as_str(),
@@ -615,7 +664,11 @@ async fn copy_one<S: ExportSource>(
     path: &str,
     project_root: &std::path::Path,
     outcome: &mut ExportOutcome,
+    left_out: &mut Vec<String>,
 ) -> Option<NotCopied> {
+    if mfile::expand::export_path_has_git_dir(path) {
+        return Some(NotCopied::LeadsIntoGitDir);
+    }
     let Some(parts) = export_parts(path) else {
         return Some(NotCopied::Outside);
     };
@@ -667,6 +720,7 @@ async fn copy_one<S: ExportSource>(
                 }
                 Err(ExportReadError::Failed(reason)) => return Some(NotCopied::Failed(reason)),
             };
+            left_out.extend(tree.left_out.iter().map(|entry| format!("{rel}/{entry}")));
             // Every source and every destination is checked before the
             // first write, so a refused export writes nothing.
             let srcs: Vec<String> = std::iter::once(src.clone())

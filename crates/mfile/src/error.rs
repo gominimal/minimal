@@ -136,6 +136,13 @@ pub enum Error {
         path: String,
         layer: String,
     },
+    /// A `[[file_exports]]` path has a component named `.git`, in any
+    /// letter case (BOX-233). Carries the path and the layer that set it,
+    /// as the message names it. Exits 3.
+    ExportIntoGitDir {
+        path: String,
+        layer: String,
+    },
     /// `[project] name` is not a DNS label (BOX-216). Carries the value as
     /// written. The name is never converted. Exits 3.
     InvalidProjectName {
@@ -239,6 +246,7 @@ impl Error {
             | Error::RetiredVarKey { .. }
             | Error::InvalidVarName { .. }
             | Error::ExportOutsideProject { .. }
+            | Error::ExportIntoGitDir { .. }
             | Error::InvalidProjectName { .. } => Some(3),
             _ => None,
         }
@@ -551,6 +559,12 @@ impl fmt::Display for Error {
                  that holds minimal.toml or names that folder itself. Give \
                  the path of a file or folder inside that folder."
             ),
+            Error::ExportIntoGitDir { path, layer } => write!(
+                f,
+                "{layer} exports `{path}`, which is inside a .git folder. \
+                 An export never writes into a .git folder. Give the path of \
+                 a file or folder outside every .git folder."
+            ),
             Error::InvalidProjectName { value } => write!(
                 f,
                 "[project] name = {value:?} in minimal.toml is not a DNS label. \
@@ -591,6 +605,7 @@ impl std::error::Error for Error {
             Error::RetiredVarKey { .. } => None,
             Error::InvalidVarName { .. } => None,
             Error::ExportOutsideProject { .. } => None,
+            Error::ExportIntoGitDir { .. } => None,
             Error::InvalidProjectName { .. } => None,
         }
     }
