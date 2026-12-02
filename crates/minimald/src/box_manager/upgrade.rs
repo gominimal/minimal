@@ -4,8 +4,10 @@
 //! creation: `project_root`, `project_name`, `entry` and `box_type`. The
 //! daemon start fills the first three from what the record does carry, and
 //! writes the record once, so the listing, the read and an attach see the
-//! same values. A record that already has a project root is never touched,
-//! so a second start changes nothing.
+//! same values. A record that already has a project root is left alone,
+//! so a second start changes nothing, except that a completed record with
+//! no entry has its entry tried again: the project's `minimal.toml` may not
+//! have been readable at the first start.
 //!
 //! The pass also sets `created_before_0_8`, which `min box show` and
 //! `min box spec` read to say that the box has no stored spec.
@@ -28,7 +30,8 @@ const V07_NAME_COMPONENT_MAX: usize = 48;
 
 /// Fills the project root, the project name and the entry of a record that
 /// has no project root. Answers whether it changed the record. A record
-/// with a project root is left as it is.
+/// with a project root is left as it is, except for one this pass completed
+/// on an earlier start with no entry: its entry is tried again.
 ///
 /// The project root is the record's `project_path`. The project name is
 /// the one a create derives from that root when the client sends no name.
@@ -37,8 +40,21 @@ const V07_NAME_COMPONENT_MAX: usize = 48;
 /// the box's `task-<stem>-<hex>` name. Any field that cannot be filled
 /// stays absent: no failure here stops the daemon's start.
 pub(crate) fn complete_upgraded_record(record: &mut Record) -> bool {
-    if record.project_root.is_some() {
-        return false;
+    if let Some(root) = &record.project_root {
+        // A record this pass completed on an earlier start, whose entry it
+        // could not fill then: the project's `minimal.toml` may be readable
+        // now. Only the entry is retried, and nothing changes when it still
+        // cannot be filled.
+        if !record.created_before_0_8 || record.entry.is_some() {
+            return false;
+        }
+        let root = root.clone();
+        let entry = upgraded_entry(record, || {
+            read_project_file(root.as_utf8_path().as_std_path())
+        });
+        let filled = entry.is_some();
+        record.entry = entry;
+        return filled;
     }
     let root = record.project_path.clone();
     if record.project_name.is_none() {
@@ -302,5 +318,36 @@ mod tests {
         assert!(!complete_upgraded_record(&mut rooted));
         assert_eq!(rooted, before);
         assert!(!rooted.created_before_0_8);
+    }
+
+    /// A task box whose project's `minimal.toml` could not be read at the
+    /// first start keeps its root and name, and its entry is tried again on
+    /// a later start, once the file can be read.
+    #[test]
+    fn an_entry_not_filled_at_the_first_start_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap().to_string();
+        let mut record = v07_record("task-check-all-9c1e", &root);
+
+        assert!(complete_upgraded_record(&mut record));
+        assert_eq!(
+            record.project_root.as_ref().map(ToString::to_string),
+            Some(root.clone())
+        );
+        assert_eq!(record.entry, None, "no minimal.toml yet");
+
+        // Still unreadable: nothing changes, so nothing is written.
+        let before = record.clone();
+        assert!(!complete_upgraded_record(&mut record));
+        assert_eq!(record, before);
+
+        std::fs::write(
+            dir.path().join(mfile::MFILE_NAME),
+            "[tasks.check_all]\ncommand = \"true\"\n",
+        )
+        .unwrap();
+        assert!(complete_upgraded_record(&mut record));
+        assert_eq!(record.entry.as_deref(), Some("check_all"));
+        assert!(!complete_upgraded_record(&mut record), "filled once");
     }
 }

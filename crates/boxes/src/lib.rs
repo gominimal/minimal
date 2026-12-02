@@ -1343,6 +1343,10 @@ impl fmt::Debug for SealedDelivery {
 
 /// The on-disk row/record pertaining to a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is a separate stored fact with its own serde default, not a state machine"
+)]
 pub struct Record {
     /// The record's key: the id the store files this record under, and
     /// the id every event and reply names the box by. On a VM guest it is
