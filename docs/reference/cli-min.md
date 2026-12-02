@@ -1191,7 +1191,8 @@ hosts are those of the GitHub module.
 refuses an unknown name and lists the services. Both refusals come before the
 command reads the value. `--service` replaces `--preset`, which is now a usage error that names
 `--service`. For the old `anthropic` preset it names `--service anthropic-auth-token`, which
-writes the same rule. For any other preset it lists the services. The old `cloudflare`, `linear`
+writes the same rule. For `github` it names `min auth login`. For any other preset it lists the
+services that hold a stored secret. The old `cloudflare`, `linear`
 and `sentry` presets sent the value to an MCP host. Each service sends it to the provider's API
 host.
 

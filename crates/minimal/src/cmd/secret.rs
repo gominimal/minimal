@@ -2746,8 +2746,20 @@ attributes:
         // The old `anthropic` preset is the `anthropic-auth-token` service.
         // A preset no service matches, and a bare `--preset`, list the
         // services rather than name one that does not exist.
-        let names = services::service_names().join(", ");
+        let names = services::SERVICE_LIBRARY
+            .iter()
+            .filter(|service| matches!(service.secret, ServiceSecret::Store { .. }))
+            .map(|service| service.name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert!(!names.contains("github"), "{names}");
         for (argv, want) in [
+            (
+                &["min", "secret", "set", "claude", "--preset", "github"][..],
+                "--preset is replaced by --service, and github is a sign-in, not a stored \
+                 secret. Run `min auth login` to sign in"
+                    .to_owned(),
+            ),
             (
                 &["min", "secret", "set", "claude", "--preset", "anthropic"][..],
                 "--preset is replaced by --service. Run the command again with \

@@ -2411,34 +2411,47 @@ pub enum SecretCommand {
 }
 
 /// The parser of the retired `--preset`: it refuses every value, naming
-/// `--service`, so clap exits 2. A preset whose rule a service gives as it
-/// was, under the same name or another, names that service. Any other
-/// value, and a bare `--preset`, lists the services instead: the old
-/// `cloudflare`, `linear` and `sentry` presets sent the secret to an MCP
-/// host, and no service does.
+/// `--service`, so clap exits 2. A preset whose rule a stored-secret service
+/// gives as it was, under the same name or another, names that service. A
+/// sign-in service names `min auth login`, as `--service` does. Any other
+/// value, and a bare `--preset`, lists the stored-secret services instead:
+/// the old `cloudflare`, `linear` and `sentry` presets sent the secret to
+/// an MCP host, and no service does.
 fn refuse_preset(name: &str) -> Result<String, String> {
-    use boxes::core::services;
-    let same = match name {
-        "anthropic" => Some("anthropic-auth-token"),
-        other => services::service(other).map(|service| service.name),
+    use boxes::core::services::{self, ServiceSecret};
+    let lookup = if name == "anthropic" {
+        "anthropic-auth-token"
+    } else {
+        name
     };
-    Err(match same {
-        Some(service) => format!(
-            "--preset is replaced by --service. Run the command again with --service {service}"
-        ),
-        None => {
-            let names = services::service_names().join(", ");
-            let missing = if name.is_empty() {
-                String::new()
-            } else {
-                format!(", and there is no service named {name}")
-            };
-            format!(
-                "--preset is replaced by --service{missing}. Run the command again with \
+    Err(
+        match services::service(lookup).map(|service| service.secret) {
+            Some(ServiceSecret::Store { .. }) => format!(
+                "--preset is replaced by --service. Run the command again with --service {lookup}"
+            ),
+            Some(ServiceSecret::Module { .. }) => format!(
+                "--preset is replaced by --service, and {lookup} is a sign-in, not a stored secret. \
+             Run `min auth login` to sign in"
+            ),
+            Some(ServiceSecret::None) | None => {
+                let names = services::SERVICE_LIBRARY
+                    .iter()
+                    .filter(|service| matches!(service.secret, ServiceSecret::Store { .. }))
+                    .map(|service| service.name)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let missing = if name.is_empty() {
+                    String::new()
+                } else {
+                    format!(", and there is no service named {name}")
+                };
+                format!(
+                    "--preset is replaced by --service{missing}. Run the command again with \
                  --service <name>, where <name> is one of: {names}"
-            )
-        }
-    })
+                )
+            }
+        },
+    )
 }
 
 #[derive(Debug, Args)]
