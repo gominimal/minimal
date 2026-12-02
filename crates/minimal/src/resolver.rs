@@ -11192,6 +11192,20 @@ resolvectl domain minzone0 '~min.internal'
             );
             assert!(verified(step).reinstall_offered(), "{log_check}");
 
+            // A copy that answers the version probe with nothing reads as a
+            // protocol mismatch too.
+            let silent = root_owned_answerer_facts(None);
+            let step = answerer_step_over_with_log(&silent, daemon, Some(log_check.clone()));
+            assert_eq!(
+                step,
+                AnswererStep::ProtocolMismatch {
+                    installed: None,
+                    daemon
+                },
+                "{log_check}"
+            );
+            assert!(verified(step).reinstall_offered(), "{log_check}");
+
             let differs = AnswererFacts {
                 installed_sha256: Some("a".repeat(64)),
                 shipped_sha256: Some("b".repeat(64)),
@@ -11220,7 +11234,21 @@ resolvectl domain minzone0 '~min.internal'
         assert_eq!(
             current,
             AnswererStep::CustodyFailed {
-                failed_check: no_log
+                failed_check: no_log.clone()
+            }
+        );
+
+        // A current copy that fails both a log check and another custody
+        // check names the other check.
+        let mut misnamed = root_owned_answerer_facts(Some(daemon));
+        misnamed.unit_program = Some("/usr/local/bin/minzoned".to_string());
+        assert_eq!(
+            answerer_step_over_with_log(&misnamed, daemon, Some(no_log)),
+            AnswererStep::CustodyFailed {
+                failed_check: format!(
+                    "its unit names /usr/local/bin/minzoned, not the root-owned \
+                     {ANSWERER_PROGRAM_PATH}"
+                )
             }
         );
 
