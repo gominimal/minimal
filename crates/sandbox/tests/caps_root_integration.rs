@@ -44,6 +44,13 @@
 //!   were made as kernel uid 0, so the opens work only because the launch
 //!   gives the box uid its standard streams before the credentials drop.
 //!
+//! * `boxes_leave_a_regular_file_stream_as_it_is` — a box whose stdin, then
+//!   stdout, is a `0600` regular file of the daemon's, and a launch that fails
+//!   with both: the file keeps its owner and mode each time, as the launch
+//!   gives the box uid only pipes, sockets and pty slaves. A box still writes
+//!   such a file through the descriptor it inherits, and a pipe and a pty
+//!   slave still open again as `/dev/stdout`.
+//!
 //! These proofs launch a real box, which needs the unprivileged user namespace
 //! every sandbox starts by unsharing. A host that would deny it (stock Ubuntu
 //! 24.04 restricts it for unconfined processes) cannot run them at all, so they
@@ -1001,6 +1008,379 @@ async fn boxes_reopen_their_standard_streams_by_path() {
     assert_eq!(
         err, "err\n",
         "the line written through /dev/stderr must arrive on the stderr pipe"
+    );
+}
+
+/// C source for a static probe that writes one line to each stream its
+/// arguments name: `fd<N>` writes through the inherited descriptor `N`, and
+/// any other argument is a path the probe opens again (`/dev/stdout`) and
+/// writes through. A refused open or write is said on the inherited stderr
+/// with the errno, and fails the probe.
+const STDIO_PROBE_C: &str = r#"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static int write_line(int fd, const char *text) {
+    size_t len = strlen(text);
+    ssize_t written = write(fd, text, len);
+    return written < 0 ? errno : (size_t)written == len ? 0 : EIO;
+}
+
+int main(int argc, char **argv) {
+    int failed = 0;
+    for (int i = 1; i < argc; i++) {
+        int err;
+        if (strncmp(argv[i], "fd", 2) == 0) {
+            err = write_line(atoi(argv[i] + 2), "inherited\n");
+        } else {
+            int fd = open(argv[i], O_WRONLY | O_CLOEXEC);
+            if (fd < 0) {
+                err = errno;
+            } else {
+                err = write_line(fd, "reopened\n");
+                close(fd);
+            }
+        }
+        if (err != 0) {
+            dprintf(2, "%s: errno %d\n", argv[i], err);
+            failed = 1;
+        }
+    }
+    return failed;
+}
+"#;
+
+/// What one launch of the stdio probe came to.
+struct StdioLaunch {
+    /// `Ok(success)` for a box that ran to its end, `Err` with the reason
+    /// for a launch that failed before there was a child to wait for.
+    ended: Result<bool, String>,
+    /// The probe's stdout, when the launch made it a pipe.
+    out: String,
+    /// The probe's stderr, always a pipe.
+    err: String,
+}
+
+/// Launches `program` with `args` in a fresh open box whose rootfs holds the
+/// stdio probe at `/usr/bin/probe`, with `stdin` as its stdin, `stdout` as its
+/// stdout (a pipe the launch makes when `None`) and a pipe as its stderr, and
+/// waits for it.
+async fn launch_stdio_probe(
+    program: &str,
+    args: &[&str],
+    stdin: std::fs::File,
+    stdout: Option<std::fs::File>,
+) -> StdioLaunch {
+    let base_dir = base_dir();
+    let no_base_dir = format!("base temp dir under {}", base_dir.display());
+    let base = tempfile::tempdir_in(&base_dir).expect(&no_base_dir);
+    let probe = compile_probe(base.path(), "stdio_probe", STDIO_PROBE_C);
+    let source = base.path().join("rootfs-src");
+    probe_rootfs(&source, &probe);
+
+    // The name the socket room in `BELOW_BASE` is sized for.
+    let config = Config::new("cap-probe")
+        .with_rootfs(std::iter::once(SandboxMapped::Dir(source)))
+        .with_dns(false)
+        .with_plan(NetPlan::host());
+    let no_sandbox_dir = format!("sandbox temp dir under {}", base_dir.display());
+    let sandbox_base = tempfile::tempdir_in(&base_dir).expect(&no_sandbox_dir);
+    let mut sandbox = config
+        .build(sandbox_base.path().join("sandbox"), ())
+        .await
+        .expect("building the box");
+    let plan = sandbox.built_in_plan();
+    let container = sandbox
+        .new_container(&plan)
+        .expect("building the box's container");
+
+    let mut command = sandbox
+        .command(
+            &container,
+            program,
+            args.iter().copied(),
+            std::iter::empty::<(&str, &str)>(),
+        )
+        .expect("building the probe command");
+    command.stdin(hakoniwa::Stdio::from(stdin));
+    match stdout {
+        Some(file) => command.stdout(hakoniwa::Stdio::from(file)),
+        None => command.stdout(hakoniwa::Stdio::MakePipe),
+    };
+    command.stderr(hakoniwa::Stdio::MakePipe);
+    let spawned = command.spawn();
+    // The command holds this test's copies of the streams it was given: a pty
+    // master reads to its end only once every copy of the slave is closed.
+    drop(command);
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(e) => {
+            return StdioLaunch {
+                ended: Err(format!("{e:?}")),
+                out: String::new(),
+                err: String::new(),
+            };
+        }
+    };
+
+    let read_all = |pipe: Box<dyn std::io::Read + Send>| {
+        tokio::task::spawn_blocking(move || {
+            let mut buf = Vec::new();
+            std::io::BufReader::new(pipe)
+                .read_to_end(&mut buf)
+                .expect("reading a pipe of the probe's");
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take().expect("the probe's stderr pipe");
+    let (out, err) = tokio::time::timeout(Duration::from_secs(30), async {
+        let out = stdout.map(|pipe| read_all(Box::new(pipe)));
+        let err = read_all(Box::new(stderr));
+        let out = match out {
+            Some(out) => out.await.expect("spawn_blocking join"),
+            None => String::new(),
+        };
+        (out, err.await.expect("spawn_blocking join"))
+    })
+    .await
+    .expect("the probe in the box did not finish writing in time");
+    let status = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || child.wait()),
+    )
+    .await
+    .expect("waiting for the probe in the box timed out")
+    .expect("spawn_blocking join");
+    StdioLaunch {
+        ended: status
+            .map(|status| status.success())
+            .map_err(|e| format!("{e:?}")),
+        out,
+        err,
+    }
+}
+
+/// The owner and permission bits of the file at `path`.
+fn owner_and_mode(path: &Path) -> (u32, u32) {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path).expect("reading the stream file's metadata");
+    (meta.uid(), meta.mode() & 0o7777)
+}
+
+/// A regular file given to a box as its stdin or stdout keeps its owner and
+/// mode, through a launch that runs and one that fails: the launch gives the
+/// box uid only the streams the daemon makes for one box (a pipe, a socket, a
+/// pty slave), and a redirected file, root-owned and `0600` under a root
+/// daemon, is not one of them. A change of its owner would outlast the box.
+/// The box still writes the file through the descriptor it inherits. A pipe and
+/// a pty slave, still given, open again as `/dev/stdout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boxes_leave_a_regular_file_stream_as_it_is() {
+    if let Some(reason) = sandbox::user_namespaces_restriction() {
+        eprintln!(
+            "skipping boxes_leave_a_regular_file_stream_as_it_is: this host denies \
+             the unprivileged user namespace every sandbox starts by unsharing: \
+             {reason}"
+        );
+        return;
+    }
+    announce_to_the_runner("boxes_leave_a_regular_file_stream_as_it_is");
+
+    let daemon_uid = nix::unistd::geteuid().as_raw();
+    let base_dir = base_dir();
+    let no_base_dir = format!("base temp dir under {}", base_dir.display());
+    let files = tempfile::tempdir_in(&base_dir).expect(&no_base_dir);
+    // A file of the daemon's own, 0600: root's under a root daemon, the case
+    // the proof is for.
+    let stream_file = files.path().join("stream");
+    let open_stream = |write: bool| {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::File::options()
+            .read(!write)
+            .write(write)
+            .create(write)
+            .truncate(false)
+            .mode(0o600)
+            .open(&stream_file)
+            .expect("opening the stream file")
+    };
+    let null = || {
+        std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .expect("opening /dev/null")
+    };
+    drop(open_stream(true));
+    std::fs::set_permissions(
+        &stream_file,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .expect("making the stream file 0600");
+    let before = owner_and_mode(&stream_file);
+    assert_eq!(before, (daemon_uid, 0o600), "the stream file as made");
+
+    // As stdin. The probe writes and re-opens its stdout pipe, so the run
+    // fails only on the launch itself.
+    let as_stdin = launch_stdio_probe(
+        "/usr/bin/probe",
+        &["fd1", "/dev/stdout"],
+        open_stream(false),
+        None,
+    )
+    .await;
+    assert_eq!(
+        as_stdin.ended,
+        Ok(true),
+        "a box with a regular file as stdin must run: stderr {:?}",
+        as_stdin.err
+    );
+    assert_eq!(
+        as_stdin.out, "inherited\nreopened\n",
+        "the stdout pipe's lines"
+    );
+    assert_eq!(
+        owner_and_mode(&stream_file),
+        before,
+        "a regular file given as a box's stdin must keep its owner and mode"
+    );
+
+    // As stdout. The box writes it through the descriptor it inherits; it does
+    // not open it again by path, which the file's owner and mode may refuse.
+    let as_stdout =
+        launch_stdio_probe("/usr/bin/probe", &["fd1"], null(), Some(open_stream(true))).await;
+    assert_eq!(
+        as_stdout.ended,
+        Ok(true),
+        "a box with a regular file as stdout must run and write it: stderr {:?}",
+        as_stdout.err
+    );
+    assert_eq!(
+        std::fs::read_to_string(&stream_file).expect("reading the stream file"),
+        "inherited\n",
+        "the line written through the inherited stdout must land in the file"
+    );
+    assert_eq!(
+        owner_and_mode(&stream_file),
+        before,
+        "a regular file given as a box's stdout must keep its owner and mode"
+    );
+
+    // With a launch that fails: the stream handover runs before the exec, so
+    // a change made there would stay with no box left to own the file.
+    let failed = launch_stdio_probe(
+        "/usr/bin/absent",
+        &[],
+        open_stream(false),
+        Some(open_stream(true)),
+    )
+    .await;
+    assert_ne!(
+        failed.ended,
+        Ok(true),
+        "the launch of a program the rootfs lacks must fail"
+    );
+    assert_eq!(
+        owner_and_mode(&stream_file),
+        before,
+        "a regular file given to a box whose launch fails must keep its owner and mode"
+    );
+
+    // A pty slave is still given and opens again as /dev/stdout. The daemon's
+    // ptys come from the guest's devpts, mounted without `gid=`, so a slave
+    // carries the daemon's group; a host devpts gives it `tty`, which the
+    // box's gid map leaves out (the handover is then refused with `EPERM`),
+    // so this proof sets the group the guest would.
+    let (master, slave) = {
+        let mut master: libc::c_int = -1;
+        let mut slave: libc::c_int = -1;
+        // SAFETY: openpty writes two descriptors into the two out-params; the
+        // name, termios and winsize pointers may be null.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty: {}", std::io::Error::last_os_error());
+        use std::os::fd::FromRawFd as _;
+        // SAFETY: openpty succeeded, so both descriptors are open and ours.
+        unsafe {
+            (
+                std::fs::File::from_raw_fd(master),
+                std::fs::File::from_raw_fd(slave),
+            )
+        }
+    };
+    if daemon_uid == 0 {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: fchown on a descriptor this test holds, with the owner left
+        // as it is (`(uid_t)-1`).
+        let rc = unsafe { libc::fchown(slave.as_raw_fd(), libc::uid_t::MAX, libc::getegid()) };
+        assert_eq!(
+            rc,
+            0,
+            "giving the pty slave the daemon's group, as the guest's devpts does: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let reader = tokio::task::spawn_blocking(move || {
+        let mut master = master;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 256];
+        loop {
+            match master.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                // The master reads EIO once every copy of the slave is closed.
+                Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+                Err(e) => panic!("reading the pty master: {e}"),
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let on_pty = launch_stdio_probe(
+        "/usr/bin/probe",
+        &["fd1", "/dev/stdout"],
+        null(),
+        Some(slave),
+    )
+    .await;
+    assert_eq!(
+        on_pty.ended,
+        Ok(true),
+        "a box whose stdout is a pty slave must open it again as /dev/stdout: \
+         stderr {:?}",
+        on_pty.err
+    );
+    let pty_out = tokio::time::timeout(Duration::from_secs(10), reader)
+        .await
+        .expect("the pty master did not read to its end in time")
+        .expect("spawn_blocking join");
+    assert!(
+        pty_out.contains("inherited") && pty_out.contains("reopened"),
+        "both lines written to the pty must arrive on its master: {pty_out:?}"
+    );
+
+    // A pipe is still given and opens again as /dev/stdout.
+    let on_pipe = launch_stdio_probe("/usr/bin/probe", &["/dev/stdout"], null(), None).await;
+    assert_eq!(
+        on_pipe.ended,
+        Ok(true),
+        "a box whose stdout is a pipe must open it again as /dev/stdout: stderr {:?}",
+        on_pipe.err
+    );
+    assert_eq!(
+        on_pipe.out, "reopened\n",
+        "the line written through /dev/stdout"
     );
 }
 

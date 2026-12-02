@@ -2193,12 +2193,17 @@ pub unsafe fn assume_box_credentials() -> std::io::Result<()> {
 /// `EINVAL`. The group is left as it is: a terminal's group is the `tty`
 /// group, and owning the file is all a re-open needs.
 ///
-/// A stream is given only when it is a kind the daemon hands a box as the
-/// box's own: a pipe, a socket, a regular file or a pty slave. Any other
-/// device is left alone: `/dev/null` (the held network's stdio, a detached
-/// exec's stdin) is the machine's one null device, and a console the daemon
-/// itself inherited is not the box's to own. The box still uses such a
-/// stream through the descriptor it inherits. See
+/// A stream is given only when it is a kind the daemon makes for one box and
+/// for nothing else: a pipe, a socket or a Unix 98 pty slave (see
+/// [`stream_handover_for`]). Everything else is left alone. A regular file is
+/// never given: it may be a file the daemon or a caller redirected a box's
+/// stdin or stdout to, such as a root-owned log, and a change of its owner
+/// would outlast the box. The box can still read or write such a file through
+/// the descriptor it inherits, which was opened before the switch; only
+/// opening it again by path (`/dev/stdout`) may be refused, which is
+/// accepted. `/dev/null` (the held network's stdio, a detached exec's stdin)
+/// is the machine's one null device, and a console the daemon itself
+/// inherited is not the box's to own. See
 /// [`give_stream_to_box_user`] for the errors that leave a stream as it is.
 ///
 /// # Errors
@@ -2221,7 +2226,7 @@ enum StreamHandover {
     Given,
     /// The uid owned it already.
     AlreadyOwned,
-    /// Not a pipe, socket, regular file or pty slave (`/dev/null`, a
+    /// Not a pipe, socket or pty slave (a regular file, `/dev/null`, a
     /// console), so left as it is.
     LeftAlone,
     /// The descriptor is not open (`EBADF` from `fstat`): nothing to give.
@@ -2229,6 +2234,40 @@ enum StreamHandover {
     /// The kernel refused the change with an errno that says it cannot be made
     /// here (`EPERM`, `EROFS`); the stream is left as it is.
     Refused,
+}
+
+/// Whether a stream of this file type (`st_mode`) and device (`st_rdev`) is
+/// one a box owns: [`StreamHandover::Given`] for a pipe (`S_IFIFO`), a socket
+/// (`S_IFSOCK`) or a Unix 98 pty slave, the kinds the daemon makes for one box
+/// alone, and [`StreamHandover::LeftAlone`] for every other kind.
+///
+/// A regular file (`S_IFREG`) is always left alone. It is not made for the box:
+/// a box's stdin or stdout can be a file the daemon or a caller redirected,
+/// root-owned and `0600`, and `fchown` would hand it to the box kernel uid
+/// for good, past the box's end and a failed launch alike. The box keeps
+/// reading or writing it through the descriptor it inherits, opened before
+/// the credentials drop; only an open by path (`/dev/stdout`,
+/// `/proc/self/fd/1`) may be refused with `EACCES`, which is the accepted
+/// cost. Directories, block devices and character devices other than a pty
+/// slave (`/dev/null`, a console) are left alone for the same reason.
+///
+/// Async-signal-safe: arithmetic on its arguments only.
+#[cfg(target_os = "linux")]
+fn stream_handover_for(mode: libc::mode_t, rdev: libc::dev_t) -> StreamHandover {
+    // The Unix 98 pty slave majors: `UNIX98_PTY_SLAVE_MAJOR` (136) and the
+    // seven after it (`UNIX98_PTY_MAJOR_COUNT`, `include/uapi/linux/major.h`).
+    const PTY_SLAVE_MAJORS: std::ops::RangeInclusive<libc::c_uint> = 136..=143;
+
+    let the_boxs = match mode & libc::S_IFMT {
+        libc::S_IFIFO | libc::S_IFSOCK => true,
+        libc::S_IFCHR => PTY_SLAVE_MAJORS.contains(&libc::major(rdev)),
+        _ => false,
+    };
+    if the_boxs {
+        StreamHandover::Given
+    } else {
+        StreamHandover::LeftAlone
+    }
 }
 
 /// Gives `uid` (an id of the caller's user namespace) ownership of the file
@@ -2251,10 +2290,6 @@ enum StreamHandover {
 /// allocation.
 #[cfg(target_os = "linux")]
 fn give_stream_to_box_user(fd: libc::c_int, uid: libc::uid_t) -> std::io::Result<StreamHandover> {
-    // The Unix 98 pty slave majors: `UNIX98_PTY_SLAVE_MAJOR` (136) and the
-    // seven after it (`UNIX98_PTY_MAJOR_COUNT`, `include/uapi/linux/major.h`).
-    const PTY_SLAVE_MAJORS: std::ops::RangeInclusive<libc::c_uint> = 136..=143;
-
     // SAFETY: `stat` is a plain C struct, for which all zeroes is a valid
     // value; `fstat` overwrites it.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -2269,12 +2304,7 @@ fn give_stream_to_box_user(fd: libc::c_int, uid: libc::uid_t) -> std::io::Result
     if st.st_uid == uid {
         return Ok(StreamHandover::AlreadyOwned);
     }
-    let the_boxs = match st.st_mode & libc::S_IFMT {
-        libc::S_IFIFO | libc::S_IFSOCK | libc::S_IFREG => true,
-        libc::S_IFCHR => PTY_SLAVE_MAJORS.contains(&libc::major(st.st_rdev)),
-        _ => false,
-    };
-    if !the_boxs {
+    if stream_handover_for(st.st_mode, st.st_rdev) == StreamHandover::LeftAlone {
         return Ok(StreamHandover::LeftAlone);
     }
     // SAFETY: fchown on a descriptor this process holds, with the group left
@@ -5538,6 +5568,80 @@ mod tests {
                 .expect("the handover of a closed descriptor"),
             StreamHandover::Closed,
         );
+    }
+
+    /// The classifier gives a box only the stream kinds the daemon makes for
+    /// one box: a pipe, a socket, a Unix 98 pty slave. A regular file is left
+    /// alone, as are `/dev/null`, a console and a directory: changing their
+    /// owner would outlast the box.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stdio_handover_classifier_gives_streams_and_leaves_regular_files() {
+        let null = libc::makedev(1, 3);
+        let pty_slave = libc::makedev(136, 4);
+        let console = libc::makedev(5, 1);
+        for (what, mode, rdev, expected) in [
+            (
+                "a regular file",
+                libc::S_IFREG | 0o600,
+                0,
+                StreamHandover::LeftAlone,
+            ),
+            ("a fifo", libc::S_IFIFO | 0o600, 0, StreamHandover::Given),
+            ("a socket", libc::S_IFSOCK | 0o777, 0, StreamHandover::Given),
+            (
+                "a pty slave",
+                libc::S_IFCHR | 0o620,
+                pty_slave,
+                StreamHandover::Given,
+            ),
+            (
+                "/dev/null",
+                libc::S_IFCHR | 0o666,
+                null,
+                StreamHandover::LeftAlone,
+            ),
+            (
+                "/dev/console",
+                libc::S_IFCHR | 0o600,
+                console,
+                StreamHandover::LeftAlone,
+            ),
+            (
+                "a directory",
+                libc::S_IFDIR | 0o700,
+                0,
+                StreamHandover::LeftAlone,
+            ),
+            (
+                "a block device",
+                libc::S_IFBLK | 0o660,
+                libc::makedev(8, 0),
+                StreamHandover::LeftAlone,
+            ),
+        ] {
+            assert_eq!(stream_handover_for(mode, rdev), expected, "{what}");
+        }
+    }
+
+    /// A regular file passed as a box's stream keeps its owner whoever asks:
+    /// it may be a file a caller redirected, and the change would outlast the
+    /// box.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stdio_handover_leaves_a_regular_file_alone() {
+        use std::os::fd::AsRawFd as _;
+
+        let file = tempfile::tempfile().expect("making a temp file");
+        let fd = file.as_raw_fd();
+        let owner = fd_owner(fd);
+        let other = config::BOX_KERNEL_UID;
+        assert_ne!(owner, other, "the test needs a uid the file's owner is not");
+        assert_eq!(
+            give_stream_to_box_user(fd, other).expect("the handover of a regular file"),
+            StreamHandover::LeftAlone,
+        );
+        assert_eq!(fd_owner(fd), owner, "the regular file kept its owner");
     }
 
     /// A pipe is a stream the box owns: one the uid owns already is left as it
