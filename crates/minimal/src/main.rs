@@ -748,7 +748,7 @@ fn machine_output_mode(cli: &minimal::Cli) -> bool {
         // `min/v1/error` object (BCLI-001).
         Some(minimal::Command::Box(minimal::BoxArgs {
             command: minimal::BoxCommand::List(args),
-        })) => args.output.is_some(),
+        })) => args.output == Some(minimal::BoxListOutputFormat::Json),
         // BCLI-016: a `min box events -o jsonl` failure is one
         // `min/v1/error` object too.
         Some(minimal::Command::Box(minimal::BoxArgs {

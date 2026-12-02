@@ -167,7 +167,7 @@ the CLI and scripts read its `--raw` output. It is not an alias of
 ### `session list` (alias: `min session ls`)
 
 ```
-min session list [--all] [--parent <BOX>] [-o json]
+min session list [--all] [--parent <BOX>] [-o json|wide]
 ```
 
 Lists the session boxes of the current project, in any state. It is
@@ -175,7 +175,8 @@ Lists the session boxes of the current project, in any state. It is
 flags, except `--type`. The noun sets the type. `--all` lists the session
 boxes of every project. `--parent <BOX>` lists only the session boxes that
 are child boxes of that box. `-o json`, or
-`--output json`, writes the boxes as one JSON array. It does not take `--raw` or `--json`. Use `min ls`
+`--output json`, writes the boxes as one JSON array, and `-o wide` adds the
+`PARENT`, `PROVIDER` and `HOST` columns. It does not take `--raw` or `--json`. Use `min ls`
 for those.
 
 ### `dash`
@@ -419,7 +420,7 @@ after `--`. To run a task of another project, give `-C <DIR>`.
 ### `task list`, `task logs`, `task stop` and `task rm`
 
 ```
-min task list [--all] [--parent <BOX>] [-o|--output json]
+min task list [--all] [--parent <BOX>] [-o|--output json|wide]
 min task logs [-f|--follow] [--raw] <BOX>
 min task stop [--force | --exec <EXEC_ID>] <BOX>
 min task rm [--force] <BOX>
@@ -518,20 +519,35 @@ entry's first argument. An argument that has the name of a flag goes after
 ### `box list`
 
 ```
-min box list [--all] [--type <TYPE>] [--parent <BOX>] [-o json]
+min box list [--all] [--type <TYPE>] [--parent <BOX>] [-o json|wide]
 ```
 
-Lists the boxes of the current project, in any state. Each row shows the
-box's id, name, type, parent, project and state, how a stopped or exited box
-ended, and the provider and host the box runs on. `--type` and `--parent`
-keep only the boxes that match. When you give both, a box must match both.
+Lists the boxes of the current project, in any state. `--type` and
+`--parent` keep only the boxes that match. When you give both, a box must
+match both.
+
+| Column | Shows |
+|--------|-------|
+| `ID` | The box's id |
+| `TYPE` | The box's type, such as `session` or `task` |
+| `NAME` | The box's name |
+| `ENTRY` | The entry of `minimal.toml` the box came from |
+| `STATE` | The box's state, and how a stopped or exited box ended |
+| `ADDRESS` | The host loopback address where the box's ports answer |
+| `EGRESS` | What the box can reach, in the words `min box show <BOX> --network` uses |
+| `PROJECT` | The project's name and its root folder, such as `webapp (~/src/webapp)` |
+
+With `-o wide`, the table also shows `PARENT`, the box that created this one,
+and `PROVIDER` and `HOST`, where the box runs. These columns come before
+`PROJECT`, which is always last. A value the box does not have shows `-`.
 
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--all` | | List the boxes of every project |
 | `--type <TYPE>` | | List only the boxes of this type, such as `session` or `task` |
 | `--parent <BOX>` | | List only the child boxes of this box. Give the box's id, a prefix of the id or the name |
-| `--output json` | `-o` | Write the boxes as one JSON array, one object for each box, and nothing else |
+| `--output json` | `-o` | Write the boxes as one JSON array, one object for each box, and nothing else. Each object carries `loopback_address`, `egress_posture` and `host_ip_enforcement`, or `null` where the host reports none |
+| `--output wide` | `-o` | Add the `PARENT`, `PROVIDER` and `HOST` columns |
 
 ### `box attach`
 

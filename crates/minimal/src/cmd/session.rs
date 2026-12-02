@@ -394,7 +394,7 @@ pub(crate) async fn typed_box_list_on_hosts(
     let mut out = out;
     match output {
         Some(BoxListOutputFormat::Json) => render_box_list_json(&mut out, &listed)?,
-        None if listed.is_empty() && parent.is_some() => {
+        _ if listed.is_empty() && parent.is_some() => {
             writeln!(
                 out,
                 "{}",
@@ -406,14 +406,20 @@ pub(crate) async fn typed_box_list_on_hosts(
                 )
             )?;
         }
-        None if listed.is_empty() => {
+        _ if listed.is_empty() => {
             writeln!(
                 out,
                 "{}",
                 empty_typed_list(box_type, project_root.is_some())
             )?;
         }
-        None => render_box_list(&mut out, &listed, project_root.is_some())?,
+        _ => render_box_list(
+            &mut out,
+            &listed,
+            project_root.is_some(),
+            BoxListView::of(output),
+            crate::cmd::home().as_deref(),
+        )?,
     }
     Ok(())
 }
@@ -575,6 +581,8 @@ mod tests {
     #[test]
     fn a_typed_listing_leaves_out_build_boxes() {
         let entry = |box_type: &str| minimald_rpc::BoxListingEntry {
+            network: None,
+            host_ip_enforcement: None,
             build_boxes: vec![minimald_rpc::RunningBuildBox {
                 package: "claude-code".to_string(),
                 egress: None,

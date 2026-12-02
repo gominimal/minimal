@@ -3513,6 +3513,17 @@ pub struct BoxListingEntry {
     /// The build boxes running for this box now (NET-171).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build_boxes: Vec<RunningBuildBox>,
+    /// The box's address and egress posture, the facts [`ListSessions`]
+    /// reports for it in `box_networks` (T110). `None` from a daemon that
+    /// predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<BoxNetworkFacts>,
+    /// The egress enforcement shown beside the posture (NET-079), as
+    /// [`ListSessionsEntry::host_ip_enforcement`] gives it. `None` for a box
+    /// that is not a host-address box, and from a daemon that predates the
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ip_enforcement: Option<HostIpEnforcement>,
 }
 
 /// A build box running for a box (NET-171). It keeps no record (BOX-210), so
@@ -4881,6 +4892,8 @@ mod box_listing_tests {
 
     fn entry(state: &str) -> BoxListingEntry {
         BoxListingEntry {
+            network: None,
+            host_ip_enforcement: None,
             box_id: SessionId::mint(),
             name: Some("web".to_string()),
             box_type: Some("session".to_string()),

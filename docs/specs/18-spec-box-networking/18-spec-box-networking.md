@@ -182,10 +182,10 @@ box that holds it returns to `running`. These terms follow the decision in
     verify: cargo nextest run -p minvmd released_address_is_not_reused_within_the_answer_ttl
     <!-- design §7.1; event-driven; allocation runs through the answerer's authenticated channel from `.2` upward within the reserved range, and co-resident nodes never self-assign; a client that resolved the released name can still connect for the answer's 15 s positive TTL, so an early reuse would hand that connection to a different box; this hold is one of two on the address: NET-138's withdrawal path holds it too, from the row's withdrawal until the host has unbound every forward the withdrawn box published there, and refuses a registration at it meanwhile, so the allocator hands out an address only after both holds have cleared, whichever clears later -->
 
-- **NET-147** THE SYSTEM SHALL show each published box's host loopback address in `min ls` and in its machine-readable output.
+- **NET-147** THE SYSTEM SHALL show each published box's host loopback address in `min box list` and in its machine-readable output.
   tier:     T0
-  verify:   cargo nextest run -p minimal ls_shows_box_loopback_address
-  <!-- S1b-2a/AC1; ubiquitous; the address is the one NET-010 assigns, or the `127.0.0.1` fallback of NET-123 where the range is absent, so the listing names where the box's ports actually answer; a host-address box shows its node's address (NET-129) -->
+  verify:   cargo nextest run -p minimal box_list_shows_project_address_and_egress
+  <!-- S1b-2a/AC1; ubiquitous; moved from `min ls` to `min box list`, which `min ls` delegates to (gominimal/minimal#3937, Karl's ruling 2026-12-02); the address is the one NET-010 assigns, or the `127.0.0.1` fallback of NET-123 where the range is absent, so the listing names where the box's ports actually answer; a host-address box shows its node's address (NET-129) -->
 
 - **NET-144** IF a box's declared ingress port cannot be bound on the host when the box is activated THEN THE SYSTEM SHALL fail the activation before it reports the box active, name the port and what holds it, and create no box.
   tier:     T0
@@ -517,10 +517,10 @@ box that holds it returns to `running`. These terms follow the decision in
   verify:   cargo nextest run -p minimal policy_shows_effective_egress
   <!-- S8a/AC1; prose 39; ubiquitous -->
 
-- **NET-146** THE SYSTEM SHALL show in `min ls`, for every box, the effective egress posture that `min box show <box> --network` shows for that box.
+- **NET-146** THE SYSTEM SHALL show in `min box list`, for every box, the effective egress posture that `min box show <box> --network` shows for that box.
   tier:     T0
-  verify:   cargo nextest run -p minimal ls_egress_matches_session_policy
-  <!-- S8a/AC1, S9a; ubiquitous; the posture is the named default, deny-all, or declared rules, in the words `min box show <box> --network` uses; the listing never shows an internal enforcement value in their place, and never a blank for a box whose egress is decided; where a host-address box runs with its rules unenforced (NET-079), the listing says so in the same words as `min box show <box> --network` -->
+  verify:   cargo nextest run -p minimald list_sessions_reports_box_address_and_posture
+  <!-- S8a/AC1, S9a; ubiquitous; moved from `min ls` to `min box list`, which `min ls` delegates to (gominimal/minimal#3937, Karl's ruling 2026-12-02); the daemon fills each `ListBoxes` entry from the same facts `ListSessions` reports, and the test checks that they agree with the effective policy; the posture is the named default, deny-all, or declared rules, in the words `min box show <box> --network` uses; the listing never shows an internal enforcement value in their place, and never a blank for a box whose egress is decided; where a host-address box runs with its rules unenforced (NET-079), the listing says so in the same words as `min box show <box> --network` -->
 
 - **NET-062** WHILE a box runs with an own address, IF it opens a connection to a destination its egress rules do not allow THEN THE SYSTEM SHALL drop the connection without resetting it.
   tier:     T2

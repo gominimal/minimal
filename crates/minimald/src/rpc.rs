@@ -154,44 +154,11 @@ async fn serve_list_sessions(
             // is the same silence the other surfaces read as "not a
             // host-address session", so one unreadable record fails no
             // listing.
-            let in_microvm = s.in_microvm().await;
-            let fact = crate::box_runtime::host_ip_enforcement_fact();
-            let opt_out = s.deny_all_opt_out().await;
-            let records = futures::future::join_all(infos.iter().map(|i| async {
-                mngr.get_record(BoxKeyPredicate::Id(i.id))
-                    .await
-                    .ok()
-                    .flatten()
-            }))
-            .await;
-            let enforcement: Vec<_> = records
-                .iter()
-                .map(|record| {
-                    record.as_ref().map(|record| {
-                        crate::box_runtime::displayed_host_ip_enforcement(
-                            in_microvm,
-                            record.network,
-                            classifier::verdict_of(record.policy.egress.as_ref()),
-                            &fact,
-                            record.host_ip_enforcement,
-                        )
-                    })
-                })
-                .collect();
-            // T110: each box's address and egress posture, from its record
-            // and the hostname registry. A box with no fact for a field
-            // leaves it `None`, so the listing shows `-` rather than an
-            // invented value.
-            let box_networks: std::collections::BTreeMap<_, _> = infos
-                .iter()
-                .zip(&records)
-                .map(|(i, record)| {
-                    (
-                        i.id,
-                        box_network_facts(&mngr, i.id, record.as_ref(), opt_out, in_microvm),
-                    )
-                })
-                .collect();
+            let ids: Vec<SessionId> = infos.iter().map(|i| i.id).collect();
+            let (enforcement, facts): (Vec<_>, Vec<_>) =
+                box_network_views(&s, &mngr, &ids).await.into_iter().unzip();
+            let box_networks: std::collections::BTreeMap<_, _> =
+                ids.iter().copied().zip(facts).collect();
             tracing::info!(
                 boxes = infos.len(),
                 with_address = box_networks
@@ -229,7 +196,7 @@ async fn serve_list_sessions(
                         project_path: Some(i.project_path),
                         status: i.status,
                         git: None,
-                        host_ip_enforcement: host_ip_enforcement.flatten(),
+                        host_ip_enforcement,
                         attrs: i.attrs.map(|a| minimald_rpc::RunningSessionAttrs {
                             last_stdout: a.stdout_last.map(|i| i.into()),
                             last_stdin: a.stdin_last.map(|i| i.into()),
@@ -251,6 +218,59 @@ async fn serve_list_sessions(
             })
         })
         .await
+}
+
+/// What a listing shows of each box in `ids`, in order: the egress
+/// enforcement beside its posture (NET-079), and its address and egress
+/// posture (T110). The enforcement is the box's own launch record, what the
+/// launch that produced this box decided about it, lowered by the daemon's
+/// one classifier fact and never raised above it. A box launched unenforced
+/// stays `none` for its life, whatever a later launch of another box
+/// decided; only a host-address box that has not launched yet shows the
+/// fact alone. [`crate::box_runtime::displayed_host_ip_enforcement`] shares
+/// the launch's own refusal gate, so a box the classifier refuses shows
+/// nothing here exactly as its launch refused it. The facts come from the
+/// record and the hostname registry, and a box with no fact for a field
+/// leaves it `None`, so a listing shows `-` rather than an invented value.
+/// A record that fails to read gives no enforcement and no posture:
+/// nothing said is the same silence the other surfaces read as "not a
+/// host-address box", so one unreadable record fails no listing.
+/// `ListSessions`, `ListBoxes` and `ShowBox` all read it, so the three
+/// replies agree (gominimal/minimal#3937).
+async fn box_network_views(
+    s: &ServerStateHandle,
+    mngr: &crate::box_manager::BoxManagerHandle,
+    ids: &[SessionId],
+) -> Vec<(
+    Option<minimald_rpc::HostIpEnforcement>,
+    minimald_rpc::BoxNetworkFacts,
+)> {
+    let in_microvm = s.in_microvm().await;
+    let fact = crate::box_runtime::host_ip_enforcement_fact();
+    let opt_out = s.deny_all_opt_out().await;
+    let records = futures::future::join_all(ids.iter().map(|id| async {
+        mngr.get_record(BoxKeyPredicate::Id(*id))
+            .await
+            .ok()
+            .flatten()
+    }))
+    .await;
+    ids.iter()
+        .zip(&records)
+        .map(|(id, record)| {
+            let enforcement = record.as_ref().and_then(|record| {
+                crate::box_runtime::displayed_host_ip_enforcement(
+                    in_microvm,
+                    record.network,
+                    classifier::verdict_of(record.policy.egress.as_ref()),
+                    &fact,
+                    record.host_ip_enforcement,
+                )
+            });
+            let facts = box_network_facts(mngr, *id, record.as_ref(), opt_out, in_microvm);
+            (enforcement, facts)
+        })
+        .collect()
 }
 
 /// The address a host-address box reports in the listing (T110): the
@@ -1851,12 +1871,33 @@ async fn serve_preview_prune(
 
 /// `ListBoxes`: every retained box record on this host, in any state,
 /// optionally scoped to one project root (BOX-158).
+/// Fills each entry's address, egress posture and enforcement from
+/// [`box_network_views`], so `min box list` and `min box show` show what
+/// `ListSessions` shows (gominimal/minimal#3937).
+async fn fill_box_networks(
+    s: &ServerStateHandle,
+    mngr: &crate::box_manager::BoxManagerHandle,
+    entries: &mut [minimald_rpc::BoxListingEntry],
+) {
+    let ids: Vec<SessionId> = entries.iter().map(|entry| entry.box_id).collect();
+    for (entry, (enforcement, facts)) in entries
+        .iter_mut()
+        .zip(box_network_views(s, mngr, &ids).await)
+    {
+        entry.host_ip_enforcement = enforcement;
+        entry.network = Some(facts);
+    }
+}
+
 async fn serve_list_boxes(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
     minimald_rpc::ListBoxes
         .handle_channel(c, async |req: minimald_rpc::ListBoxesRequest| {
             let mngr = s.sessions_manager().await;
             Ok(match mngr.list_boxes(req.project_root.as_ref()).await {
-                Ok(boxes) => Errorable::Ok(minimald_rpc::ListBoxesResponse { boxes }),
+                Ok(mut boxes) => {
+                    fill_box_networks(&s, &mngr, &mut boxes).await;
+                    Errorable::Ok(minimald_rpc::ListBoxesResponse { boxes })
+                }
                 Err(e) => Errorable::Err {
                     error: format!("The box records could not be read: {e}"),
                 },
@@ -1949,7 +1990,10 @@ async fn serve_show_box(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), C
         .handle_channel(c, async |req: minimald_rpc::ShowBoxRequest| {
             let mngr = s.sessions_manager().await;
             Ok(match mngr.show_box(req.id).await {
-                Ok(Some(reply)) => Errorable::Ok(reply),
+                Ok(Some(mut reply)) => {
+                    fill_box_networks(&s, &mngr, std::slice::from_mut(&mut reply.record)).await;
+                    Errorable::Ok(reply)
+                }
                 Ok(None) => Errorable::Err {
                     error: format!(
                         "{} `{}`",
