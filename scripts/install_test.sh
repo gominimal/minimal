@@ -3034,6 +3034,28 @@ case_uninstall() {
     want_ok "purge: --yes still lists the trees (R8.2)" grep -qxF "      ~/xdg-state/minimal" "$OUT"
     want_err "purge: --yes removes the state tree (R8.2)" test -e "$HP2/xdg-state/minimal"
 
+    # A purge root with a line break in it would read back as two paths, and
+    # the first here is outside the minimal-owned tree. --purge refuses
+    # before it asks or stops anything, and removes nothing.
+    HP2N="$root/hp2n"; mkdir -p "$HP2N"
+    run p2n_install "$HP2N"
+    check 0 "$rc" "purge: seed install for the line-break case exits 0"
+    mkdir -p "$HP2N/keep" "$HP2N/cache/minimal"
+    printf 'not ours\n' >"$HP2N/keep/file"
+    CACHE_HOME="$(printf '%s/keep\n%s/cache' "$HP2N" "$HP2N")"
+    run p2n_yes "$HP2N" --uninstall --purge --yes
+    CACHE_HOME=
+    check 1 "$rc" "purge: a root with a line break is refused (R8.2)"
+    want_ok "purge: the refusal names the directory (R8.2)" \
+        grep -qxF "uninstall: the path of the Minimal cache directory has a line break in it, so --purge cannot list it safely." "$OUT"
+    want_ok "purge: the refusal names the variables (R8.2)" \
+        grep -qxF "Set XDG_CACHE_HOME and HOME to paths without a line break, then run the uninstall again." "$OUT"
+    want_ok "purge: the line-break refusal says nothing was removed (R8.2)" \
+        grep -q "aborted: nothing was removed" "$OUT"
+    want_ok "purge: the line-break refusal keeps the other directory (R8.2)" test -f "$HP2N/keep/file"
+    want_ok "purge: the line-break refusal keeps min (R8.2)" test -e "$HP2N/bin/min"
+    want_ok "purge: the line-break refusal keeps the state tree (R8.2)" test -d "$HP2N/xdg-state/minimal"
+
     # A dry run asks nothing and removes nothing.
     HP3="$root/hp3"; mkdir -p "$HP3"
     run p3_install "$HP3"

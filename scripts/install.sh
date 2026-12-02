@@ -718,13 +718,24 @@ maybe_remove_finalize_install() {
 # purge_trees — the minimal-owned data, state and cache trees that exist,
 # one per line: each where the installer resolves it and where the runtime
 # writes it, and only an absolute .../minimal path (R8.2). The --purge walk
-# in do_uninstall removes these.
+# in do_uninstall removes these. A path with a line break in it would read
+# back as two paths, and the second can be outside the minimal-owned tree,
+# so it fails the list (non-zero) and says which directory it is.
 purge_trees() {
     for _pt in data state cache; do
         _pt_inst="$(resolve_prefix "$_pt")"
         _pt_run="$(runtime_dir "$_pt")"
         [ "$_pt_run" != "$_pt_inst" ] || _pt_run=
         for _pt_d in "$_pt_inst" "$_pt_run"; do
+            case "$_pt_d" in
+                *"
+"*)
+                    _pt_var="XDG_$(printf '%s' "$_pt" | tr '[:lower:]' '[:upper:]')_HOME"
+                    say "uninstall: the path of the Minimal $_pt directory has a line break in it, so --purge cannot list it safely."
+                    say "Set $_pt_var and HOME to paths without a line break, then run the uninstall again."
+                    return 1
+                    ;;
+            esac
             case "$_pt_d" in
                 /*/minimal) ;;
                 *) continue ;;
@@ -901,7 +912,7 @@ do_uninstall() {
     # the purge below deletes exactly it.
     purge_list=
     if [ "$uninstall_purge" -eq 1 ]; then
-        purge_list="$(purge_trees)"
+        purge_list="$(purge_trees)" || die "aborted: nothing was removed"
     fi
     if [ "$uninstall_purge" -eq 1 ] && [ "$dry_run" -eq 0 ]; then
         confirm_purge "$purge_list" || die "aborted: nothing was removed"
