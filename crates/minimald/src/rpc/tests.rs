@@ -5032,18 +5032,29 @@ async fn list_sessions_reports_box_address_and_posture() {
         minimald_rpc::Errorable::Err { error } => panic!("ListBoxes failed: {error}"),
     };
     for id in [own_id, host_id, none_id] {
-        let enforcement = listed
+        let session = listed
             .sessions
             .iter()
             .find(|entry| entry.id == id)
-            .unwrap_or_else(|| panic!("{id} in ListSessions"))
-            .host_ip_enforcement;
+            .unwrap_or_else(|| panic!("{id} in ListSessions"));
+        let enforcement = session.host_ip_enforcement;
+        let title = session
+            .attrs
+            .as_ref()
+            .and_then(|attrs| attrs.title.as_ref())
+            .map(|title| title.value.clone());
+        let last_activity = session
+            .attrs
+            .as_ref()
+            .and_then(|attrs| attrs.last_stdout.or(attrs.last_stdin));
         let entry = boxes
             .iter()
             .find(|entry| entry.box_id == id)
             .unwrap_or_else(|| panic!("{id} in ListBoxes"));
         assert_eq!(entry.network, Some(facts(id)), "ListBoxes: {id}");
         assert_eq!(entry.host_ip_enforcement, enforcement, "ListBoxes: {id}");
+        assert_eq!(entry.title, title, "ListBoxes: {id}");
+        assert_eq!(entry.last_activity, last_activity, "ListBoxes: {id}");
         let shown = match client
             .call::<minimald_rpc::ShowBox>(&minimald_rpc::ShowBoxRequest { id })
             .await
@@ -5053,6 +5064,8 @@ async fn list_sessions_reports_box_address_and_posture() {
         };
         assert_eq!(shown.network, Some(facts(id)), "ShowBox: {id}");
         assert_eq!(shown.host_ip_enforcement, enforcement, "ShowBox: {id}");
+        assert_eq!(shown.title, title, "ShowBox: {id}");
+        assert_eq!(shown.last_activity, last_activity, "ShowBox: {id}");
     }
 
     // The posture agrees with the reply `min session policy` reads.
