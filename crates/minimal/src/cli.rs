@@ -405,8 +405,9 @@ pub enum BoxCommand {
     /// lists the boxes of every project
     List(BoxListArgs),
     /// Show one box: its id, name, type, parent, project, state, how it
-    /// ended, its address, egress and ports, whether its spec is stored, the
-    /// identity it runs under, and its provider and host. `--network` shows
+    /// ended, when it was created, its last activity and title, its address,
+    /// egress and ports, whether its spec is stored, the identity it runs
+    /// under, and its provider and host. `--network` shows
     /// the box's effective network policy in its place
     ///
     /// `Name origin` says where the box's name came from: `written` for a

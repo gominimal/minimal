@@ -732,7 +732,8 @@ min box show --network [-o json] <BOX>
 ```
 
 Shows one box: its id, name, type, parent, project and state, how it ended,
-its address and egress, its ports, whether the host stores its spec, the
+when it was created, its last activity and its title, its address and egress,
+its ports, whether the host stores its spec, the
 identity it runs under, and its provider and host. `Project` reads as in
 [`box list`](#box-list). `Ports` lists the ports the box declared, then the
 ports it published at runtime, marked `(runtime)`. `Spec` names

@@ -94,6 +94,17 @@ pub async fn cmd_box_show(global: &GlobalArgs, args: BoxShowArgs) -> Result<(), 
     Ok(())
 }
 
+/// When box `id` was created: the time a UUIDv7 id holds (Karl's ruling E
+/// on gominimal/minimal#3937). `None` for an id of another version.
+pub(crate) fn box_created(id: boxes::SessionId) -> Option<chrono::DateTime<chrono::Utc>> {
+    let uuid: &uuid::Uuid = id.as_ref();
+    if uuid.get_version_num() != 7 {
+        return None;
+    }
+    let (secs, nanos) = uuid.get_timestamp()?.to_unix();
+    chrono::DateTime::from_timestamp(i64::try_from(secs).ok()?, nanos)
+}
+
 /// What `min box show` reads beside the record (gominimal/minimal#3937):
 /// the box's ports and whether the host stores its spec. A read that fails
 /// leaves its part `None`, and the text shows `-` for it.
@@ -249,6 +260,11 @@ pub(crate) struct ShownBoxDoc {
     /// Whether the host stores the box's spec, which `min box spec <BOX>`
     /// prints. `null` when the host did not answer.
     spec_stored: Option<bool>,
+    /// When the box was created, from its id, and its last terminal
+    /// activity, both RFC 3339 UTC, and its terminal's title (ruling E).
+    created: Option<String>,
+    last_activity: Option<String>,
+    title: Option<String>,
     execs: Vec<ShownExecDoc>,
 }
 
@@ -315,6 +331,12 @@ pub(crate) fn shown_box_doc_with(
         ports: details.ports.clone(),
         runtime_ports_unread: details.runtime_unread,
         spec_stored: details.spec_stored,
+        created: box_created(record.box_id)
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        last_activity: record
+            .last_activity
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        title: record.title.clone(),
         schema: ObjectType::Box.schema(),
         id: record.box_id.to_string(),
         name: record.name.clone(),
@@ -780,6 +802,18 @@ pub(crate) fn render_box_show_with(
         // only for a stopped or exited box, and `-` means it did not.
         lines.push(("Disk", or_none(shown.disk_bytes.map(format_disk))));
     }
+    // gominimal/minimal#3937 (ruling E): when the box was created, from
+    // its id, and its terminal's last activity and title, in local time as
+    // `min box list -o wide` shows the activity.
+    lines.push((
+        "Created",
+        or_none(box_created(record.box_id).map(super::list::last_activity_cell)),
+    ));
+    lines.push((
+        "Last activity",
+        or_none(record.last_activity.map(super::list::last_activity_cell)),
+    ));
+    lines.push(("Title", or_none(record.title.clone())));
     // gominimal/minimal#3937: where the box answers, what it may reach,
     // its ports, and whether `min box spec` can show its stored spec.
     let network = record.network.as_ref();
@@ -810,9 +844,16 @@ pub(crate) fn render_box_show_with(
     lines.push(("Identity", identity.to_string()));
     lines.push(("Provider", provider.to_string()));
     lines.push(("Host", host.to_string()));
+    // The values line up after the longest label and its colon.
+    let width = lines
+        .iter()
+        .map(|(label, _)| label.len())
+        .max()
+        .unwrap_or(0)
+        + 1;
     for (label, value) in lines {
         let label = format!("{label}:");
-        writeln!(out, "{label:<13} {value}")?;
+        writeln!(out, "{label:<width$} {value}")?;
     }
     // BCLI-067: one row for each live exec, with its id, whether it holds a
     // terminal, and its command.
@@ -1044,6 +1085,12 @@ mod build_box_tests {
             egress_posture: Some(minimald_rpc::EgressPosture::DeclaredRules),
             at_fallback: Some(false),
         });
+        let active = chrono::DateTime::parse_from_rfc3339("2026-12-02T21:30:05Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        record.last_activity = Some(active);
+        record.title = Some("vim notes.md".to_string());
+        let created = box_created(record.box_id).expect("a UUIDv7 id");
         let shown: minimald_rpc::ShowBoxResponse = serde_json_lenient::from_value(
             serde_json_lenient::json!({ "record": record, "identity": { "kind": "none" } }),
         )
@@ -1077,13 +1124,24 @@ mod build_box_tests {
         };
         let text = render(&details);
         for line in [
-            "Project:      webapp (~/src/webapp)\n",
-            "Address:      127.0.64.2\n",
-            "Egress:       declared rules\n",
-            "Ports:        tcp :3000 → :3000, tcp 127.0.64.2:8080 → :8080 (runtime)\n",
-            "Spec:         stored; run `min box spec 0199e0a0-0000-7000-8000-000000000001` to see it\n",
+            "Project:       webapp (~/src/webapp)\n".to_string(),
+            format!(
+                "Created:       {}\n",
+                super::super::list::last_activity_cell(created)
+            ),
+            format!(
+                "Last activity: {}\n",
+                super::super::list::last_activity_cell(active)
+            ),
+            "Title:         vim notes.md\n".to_string(),
+            "Address:       127.0.64.2\n".to_string(),
+            "Egress:        declared rules\n".to_string(),
+            "Ports:         tcp :3000 → :3000, tcp 127.0.64.2:8080 → :8080 (runtime)\n"
+                .to_string(),
+            "Spec:          stored; run `min box spec 0199e0a0-0000-7000-8000-000000000001` to see it\n"
+                .to_string(),
         ] {
-            assert!(text.contains(line), "{line:?} in:\n{text}");
+            assert!(text.contains(line.as_str()), "{line:?} in:\n{text}");
         }
         // A box with no ports says none, and one whose runtime ports could
         // not be read says so after the declared ones. A host that gave no
@@ -1093,8 +1151,8 @@ mod build_box_tests {
             runtime_unread: false,
             spec_stored: Some(false),
         });
-        assert!(text.contains("Ports:        none\n"), "{text}");
-        assert!(text.contains("Spec:         none stored\n"), "{text}");
+        assert!(text.contains("Ports:         none\n"), "{text}");
+        assert!(text.contains("Spec:          none stored\n"), "{text}");
         let text = render(&ShowDetails {
             ports: Some(vec![port(":3000", 3000, false)]),
             runtime_unread: true,
@@ -1102,12 +1160,12 @@ mod build_box_tests {
         });
         assert!(
             text.contains(
-                "Ports:        tcp :3000 → :3000 (the ports published at runtime could not be read)\n"
+                "Ports:         tcp :3000 → :3000 (the ports published at runtime could not be read)\n"
             ),
             "{text}"
         );
-        assert!(text.contains("Spec:         -\n"), "{text}");
-        assert!(render(&ShowDetails::default()).contains("Ports:        -\n"));
+        assert!(text.contains("Spec:          -\n"), "{text}");
+        assert!(render(&ShowDetails::default()).contains("Ports:         -\n"));
 
         // The document carries the same facts.
         let doc =
@@ -1117,6 +1175,14 @@ mod build_box_tests {
         assert_eq!(doc["spec_stored"], true);
         assert_eq!(doc["ports"][1]["host"], "127.0.64.2:8080");
         assert_eq!(doc["ports"][1]["runtime"], true);
+        assert_eq!(
+            doc["created"],
+            created.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        );
+        assert_eq!(doc["last_activity"], "2026-12-02T21:30:05Z");
+        assert_eq!(doc["title"], "vim notes.md");
+        // A UUIDv7 id holds its creation time: 0x0199e0a00000 ms.
+        assert_eq!(created.timestamp_millis(), 0x0199_e0a0_0000);
     }
 }
 
