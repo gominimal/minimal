@@ -278,6 +278,23 @@ pub enum SignInError {
         /// What the keychain said.
         detail: String,
     },
+    /// This process reached no D-Bus session bus, so it cannot tell whether
+    /// the host has a Secret Service.
+    #[error(
+        "`min auth login` keeps the sign-in in Secret Service on Linux, and this process reached no D-Bus session bus: {detail}. Run the command again in a login session where DBUS_SESSION_BUS_ADDRESS names a running session bus."
+    )]
+    NoSessionBus {
+        /// Why no bus answered.
+        detail: String,
+    },
+    /// The session bus answers, and no Secret Service is on it.
+    #[error(
+        "`min auth login` keeps the sign-in in Secret Service on Linux, and the D-Bus session bus has no Secret Service: {detail}. Install a Secret Service provider such as GNOME Keyring (the `gnome-keyring` package), and run the command again in a login session that starts it."
+    )]
+    NoSecretService {
+        /// What the bus said.
+        detail: String,
+    },
     /// The item is present but a field does not parse.
     #[error(
         "The GitHub sign-in in the host keychain is damaged ({0}). Run `min auth login` to replace it."
@@ -1074,9 +1091,12 @@ mod host {
         let store = |label, service, secret: &str| {
             items
                 .store(label, &[("service", service)], secret.as_bytes())
-                .map_err(|cause| SignInError::Keychain {
-                    action: "write the sign-in",
-                    detail: cause.with_next_step(),
+                .map_err(|cause| match absent(&cause) {
+                    Some(err) => err,
+                    None => SignInError::Keychain {
+                        action: "write the sign-in",
+                        detail: cause.with_next_step(),
+                    },
                 })
         };
         store(LABEL, SERVICE, secret)?;
@@ -1084,9 +1104,24 @@ mod host {
     }
 
     fn refused(action: &'static str, cause: &Cause) -> SignInError {
-        SignInError::Keychain {
+        absent(cause).unwrap_or_else(|| SignInError::Keychain {
             action,
             detail: cause.to_string(),
+        })
+    }
+
+    /// The error for a cause that means no Secret Service was reached. The
+    /// store refused nothing then, so the message names what is absent and
+    /// what to do, as `min secret` does.
+    fn absent(cause: &Cause) -> Option<SignInError> {
+        match cause {
+            Cause::Unreachable(detail) => Some(SignInError::NoSessionBus {
+                detail: detail.clone(),
+            }),
+            Cause::NoProvider(detail) => Some(SignInError::NoSecretService {
+                detail: detail.clone(),
+            }),
+            _ => None,
         }
     }
 }
@@ -1186,6 +1221,26 @@ mod tests {
         assert_eq!(
             host::metadata_in(&items).unwrap_err().to_string(),
             "the host keychain refused to read the sign-in: Secret Service did not answer in 60 s"
+        );
+
+        // No Secret Service, or no session bus, is not a refusal. A read
+        // and a write both name what is absent and what to do.
+        items.set_failure(Some(Cause::NoProvider("ServiceUnknown".into())));
+        let no_service = "`min auth login` keeps the sign-in in Secret Service on Linux, and the D-Bus session bus has no Secret Service: ServiceUnknown. Install a Secret Service provider such as GNOME Keyring (the `gnome-keyring` package), and run the command again in a login session that starts it.";
+        assert_eq!(
+            host::metadata_in(&items).unwrap_err().to_string(),
+            no_service
+        );
+        assert_eq!(
+            host::write_in(&items, "meta", "secret")
+                .unwrap_err()
+                .to_string(),
+            no_service
+        );
+        items.set_failure(Some(Cause::Unreachable("no such file".into())));
+        assert_eq!(
+            host::material_in(&items).unwrap_err().to_string(),
+            "`min auth login` keeps the sign-in in Secret Service on Linux, and this process reached no D-Bus session bus: no such file. Run the command again in a login session where DBUS_SESSION_BUS_ADDRESS names a running session bus."
         );
     }
 }
