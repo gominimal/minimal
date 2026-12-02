@@ -134,7 +134,8 @@ record from your machine. The guest never receives them. A label is left
 out when:
 
 - its key is in `minimal.*`, or is one the guest's own records set
-  (`service.*`, `os.type`, `host.arch`, `process.pid`);
+  (`service.name`, `service.instance.id`, `service.version`, `os.type`,
+  `host.arch`, `process.pid`);
 - its key has a character other than a letter, a digit, `.`, `_` or `-`,
   or is longer than 128 bytes;
 - its value has a character other than printable ASCII, or is longer than
