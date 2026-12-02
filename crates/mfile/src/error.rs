@@ -137,7 +137,7 @@ pub enum Error {
         layer: String,
     },
     /// A `[[file_exports]]` path has a component named `.git`, in any
-    /// letter case (BOX-233). Carries the path and the layer that set it,
+    /// letter case (BOX-234). Carries the path and the layer that set it,
     /// as the message names it. Exits 3.
     ExportIntoGitDir {
         path: String,

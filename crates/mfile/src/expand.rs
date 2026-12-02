@@ -641,7 +641,7 @@ pub fn export_path_in_project(path: &str) -> bool {
 }
 
 /// Whether `name` is `.git` in any letter case, the name of a folder
-/// that an export never writes into (BOX-233). A client's filesystem may
+/// that an export never writes into (BOX-234). A client's filesystem may
 /// fold case, so `.GIT` can be the same folder.
 #[must_use]
 pub fn is_git_dir_name(name: &str) -> bool {
@@ -649,7 +649,7 @@ pub fn is_git_dir_name(name: &str) -> bool {
 }
 
 /// Whether an export path has a component named `.git`, in any letter
-/// case (BOX-233).
+/// case (BOX-234).
 #[must_use]
 pub fn export_path_has_git_dir(path: &str) -> bool {
     std::path::Path::new(path).components().any(|component| {
@@ -660,7 +660,7 @@ pub fn export_path_has_git_dir(path: &str) -> bool {
 
 /// Refuses a `[[file_exports]]` path that is absolute, has a `..`
 /// component, or names the project root itself (BOX-189), or that has a
-/// `.git` component (BOX-233), so the box is never created. Exits 3.
+/// `.git` component (BOX-234), so the box is never created. Exits 3.
 fn check_file_exports(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
     let Some(items) = expansion
         .spec
@@ -5213,7 +5213,7 @@ mod tests {
         }
     }
 
-    // BOX-233: an export path with a `.git` component, in any letter
+    // BOX-234: an export path with a `.git` component, in any letter
     // case, fails the expansion with exit 3, quoting the path. A name that
     // only starts or ends with `.git` expands.
     #[test]

@@ -25609,7 +25609,7 @@ async fn export_through_escaping_symlink_writes_nothing() {
     );
 }
 
-// BOX-234: a folder export leaves out every entry named `.git`, in any
+// BOX-235: a folder export leaves out every entry named `.git`, in any
 // letter case, with all below it, says so on stderr for each, and copies
 // the rest. The export still counts as copied.
 #[tokio::test]
@@ -25670,10 +25670,10 @@ async fn directory_export_leaves_out_git_dirs() {
     );
 }
 
-// BOX-235: an export whose destination, or a destination inside a folder
+// BOX-236: an export whose destination, or a destination inside a folder
 // export, leads through a link in the project into a `.git` folder there,
 // in any letter case, writes nothing at all. Its line names its path, and
-// the next export is copied. BOX-233: a stored path with a `.git`
+// the next export is copied. BOX-234: a stored path with a `.git`
 // component is refused at the copy too.
 #[cfg(unix)]
 #[tokio::test]

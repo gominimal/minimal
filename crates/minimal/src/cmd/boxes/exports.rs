@@ -126,7 +126,7 @@ fn resolve_dest(path: &std::path::Path, links: u8) -> Option<std::path::PathBuf>
 }
 
 /// Whether `real`, a resolved path under the resolved project root
-/// `root`, is at or below a folder named `.git` there (BOX-235).
+/// `root`, is at or below a folder named `.git` there (BOX-236).
 fn leads_into_git_dir(root: &std::path::Path, real: &std::path::Path) -> bool {
     real.strip_prefix(root).is_ok_and(|rest| {
         rest.components().any(|component| {
@@ -137,7 +137,7 @@ fn leads_into_git_dir(root: &std::path::Path, real: &std::path::Path) -> bool {
 }
 
 /// Checks that each of `dests` reaches a path inside `project_root` after
-/// links (BOX-192), and not one in a `.git` folder there (BOX-235). `Some` is why the export is not copied.
+/// links (BOX-192), and not one in a `.git` folder there (BOX-236). `Some` is why the export is not copied.
 fn check_dests(project_root: &std::path::Path, dests: &[std::path::PathBuf]) -> Option<NotCopied> {
     let root = match std::fs::canonicalize(project_root) {
         Ok(root) => root,
@@ -280,7 +280,7 @@ pub(crate) fn stored_export_paths(spec: &serde_json_lenient::Value) -> Vec<Strin
 
 /// `path` with its `.` components and its trailing `/` taken out, as the
 /// parts below the project root, or `None` for a path that the expansion
-/// refuses (BOX-189, BOX-233).
+/// refuses (BOX-189, BOX-234).
 fn export_parts(path: &str) -> Option<Vec<String>> {
     if !mfile::expand::export_path_in_project(path) || mfile::expand::export_path_has_git_dir(path)
     {
@@ -303,7 +303,7 @@ struct ExportTree {
     dirs: Vec<String>,
     files: Vec<String>,
     /// Each entry named `.git` that the walk left out, with all that is
-    /// below it (BOX-234).
+    /// below it (BOX-235).
     left_out: Vec<String>,
 }
 
@@ -312,7 +312,7 @@ struct ExportTree {
 /// copies that folder under both names (BOX-187). A link back to a folder on
 /// the current path, an ancestor, is not followed, so a loop ends. An entry
 /// named `.git`, in any letter case, is left out with all below it
-/// (BOX-234).
+/// (BOX-235).
 async fn read_tree<S: ExportSource>(
     source: &mut S,
     root: &str,
@@ -589,7 +589,7 @@ where
 }
 
 /// The stderr line for an entry named `.git` that a folder export left
-/// out (BOX-234). `entry` is its path under the project root.
+/// out (BOX-235). `entry` is its path under the project root.
 pub(crate) fn git_dir_left_out_line(path: &str, entry: &str) -> String {
     format!("Export {path} left out {entry}: an export never writes into a .git folder.")
 }
@@ -630,7 +630,7 @@ enum NotCopied {
     /// (BOX-192).
     LeadsOutsideProject,
     /// The path, or a destination through a link, is in a `.git` folder
-    /// in the project (BOX-233, BOX-235).
+    /// in the project (BOX-234, BOX-236).
     LeadsIntoGitDir,
     /// A source in the box leads through a link outside `/workbench`
     /// (BOX-196).
