@@ -177,6 +177,27 @@ is not `X.Y` (a nightly named by its commit hash) is placed from the
 fetch and before any component is replaced. A version that cannot be placed
 is not refused.
 
+The state is also from 0.8 or later when the file `state-version` in the
+state directory names a version from 0.8 on. After each install of 0.8 or
+later, the installer writes that version into the file. The version is the
+one this run placed. For a commit hash, it is the version the installed
+`min` reports. The file is not in the install record, so `--uninstall` keeps
+it while the state directory holds anything else. An uninstall removes
+`install.toml` and `min`. On the VM provider, the box index is inside the
+VM's volume. So after an uninstall, this file is the only sign of 0.8 state.
+With nothing else in the state directory, the uninstall removes the file,
+and R8.1 prunes the directory. An install from before this rule has no
+file. When the file is missing, the uninstall reads the version from
+`install.toml`. When that key does not name 0.8 or later, it asks the `min`
+on disk. An upgrade that stopped after it replaced `min` can leave a key that
+names 0.7. The uninstall writes the file before it stops a daemon or
+removes a file. When it cannot write the file, it ends with exit 1. It names
+the file and says to free space or fix the permissions of the state
+directory, and it stops and removes nothing. A dry run does not write it. An R5.7 copy of 0.7 state does not keep the file. The
+state can carry it when an uninstall kept it and an older installer then
+put 0.7 on that state. A copy that kept it makes the installer refuse the
+restore that the refusal prints.
+
 **Proof artifacts**:
 
 - **Test**: Passing `../evil` (or an empty string) as the target argument exits
@@ -209,6 +230,27 @@ is not refused.
   to 0.8.0, the printed restore moves the copy beside the target back, and the
   link points at the restored state. A copy beside the link is copied back to
   the target with `cp -Rp`, and the link stays.
+- **Test** (R2.6, `case_refuses_0_7_after_uninstall`): an install of 0.8.0
+  writes `state-version` with 0.8.0, outside the install record. With VM box
+  state beside it, `--uninstall` removes `min` and `install.toml` and keeps
+  the marker. Then the installer refuses `--version 0.7.3` before any
+  download. The refused run installs nothing, and the box state stays as it
+  was. Then 0.8.0 installs again. A hash-named install whose `min` reports
+  0.8 writes the reported version, and the installer refuses 0.7.3 after
+  its uninstall. With no box state, the uninstall removes the marker and
+  prunes the state directory. Then 0.7.3 installs, and it does not write a
+  marker.
+  An uninstall of a 0.8.0 install without the marker writes it from
+  `install.toml`, and of a hash-named one from the `min` on disk. With a
+  key that names 0.7 and a `min` that reports 0.8, it writes the marker from
+  `min`.
+  0.7.3 state that carries a 0.8 marker upgrades to 0.8.0, and the saved
+  copy has no marker. The installer then refuses 0.7.3, the printed restore
+  runs, and 0.7.3 installs.
+  When the uninstall cannot write the marker, it exits 1 and names the file.
+  It keeps `min` and `install.toml`, and it stops no daemon. Once the write
+  can succeed, the uninstall runs and writes the marker. The
+  installer then refuses 0.7.3. A dry run does not write the marker.
 
 ### Unit 3 - Manifest format and field extraction
 
