@@ -31,9 +31,10 @@
 //! The kernel passes every UDP query to the resolver from a row that
 //! declared `egress.allow_dns_hosts`, whatever it names. The gate narrows
 //! that host-side after the kernel's answer ([`unmatched_question`]): such a
-//! query passes only when it is a standard query whose every question names
-//! a declared name, matched as the pins match it ([`normalized`]), or is for
-//! a box-zone name, the zone rule the kernel applies to a deny-all row.
+//! query passes only when it is a standard query whose every question is in
+//! class IN and names a declared name, matched as the pins match it
+//! ([`normalized`]), or a box-zone name, the zone rule the kernel applies to
+//! a deny-all row.
 //! Anything else is dropped before the switch, silently toward the guest
 //! and with a rate-limited line naming the box and the name. The in-VM gate
 //! answers the same names NXDOMAIN first, as the precision copy. No theorem
@@ -189,11 +190,11 @@ const DNS_HEADER: usize = 12;
 /// * is written on the wire as plain labels, exactly as the library read
 ///   it, with no compression pointer, so the switch's resolver cannot read
 ///   another name in the same bytes;
+/// * is in class IN, whatever its type;
 /// * names a declared name, compared as the DNS pins compare it (in ASCII
-///   form, case-insensitive, the root dot ignored), whatever its
-///   type and class, or is a question in class IN for a name below the box
-///   zone's apex, which is lowercase, whatever its type: the zone rule the
-///   kernel applies to a deny-all row.
+///   form, case-insensitive, the root dot ignored), or a name below the box
+///   zone's apex, which is lowercase: the zone rule the kernel applies to a
+///   deny-all row.
 ///
 /// Every question is read, so a passing name in front carries no other name
 /// past the check. `payload` is `None` when the frame carries no whole
@@ -225,8 +226,9 @@ pub(crate) fn unmatched_question(
             .as_ref()
             .is_some_and(|wire| payload.get(at..at + wire.len()) == Some(wire.as_slice()));
         let passes = plain
+            && question.query_class() == DNSClass::IN
             && (declared.iter().any(|host| normalized(host) == name)
-                || (question.query_class() == DNSClass::IN && names_in_zone(question.name())));
+                || names_in_zone(question.name()));
         if !passes {
             return Some((name, Some(question.query_type())));
         }
@@ -657,9 +659,9 @@ pub(crate) mod tests {
     }
 
     /// NET-141's narrowing of an allow-list row's queries, read alone: what
-    /// passes is a standard query whose every question names a declared
-    /// name (in any case, the root dot ignored, of any type) or is for a
-    /// box-zone name in class IN (of any type). Anything else names the
+    /// passes is a standard query whose every question is in class IN (of
+    /// any type) and names a declared name (in any case, the root dot
+    /// ignored) or a box-zone name. Anything else names the
     /// first question that failed, or a placeholder for a datagram with no
     /// question to name.
     #[test]
@@ -721,13 +723,16 @@ pub(crate) mod tests {
             "a question written as a pointer is dropped"
         );
 
-        let mut class_chaos = dns_query_of(&[(qname("web.min.internal."), RecordType::A)]);
-        let at = class_chaos.len() - 1;
-        class_chaos[at] = 3;
-        assert!(
-            decide(&class_chaos).is_some(),
-            "a zone name in another class is dropped"
-        );
+        for name in ["web.min.internal.", "example.com."] {
+            let mut class_chaos = dns_query_of(&[(qname(name), RecordType::A)]);
+            let at = class_chaos.len() - 1;
+            class_chaos[at] = 3;
+            assert_eq!(
+                decide(&class_chaos),
+                Some((normalized(name), Some(RecordType::A))),
+                "a lookup of {name} in another class is dropped"
+            );
+        }
 
         for (payload, placeholder) in [
             (vec![0xde, 0xad, 0xbe, 0xef, 0x00], "<unparseable>"),

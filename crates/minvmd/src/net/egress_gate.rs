@@ -477,9 +477,10 @@ const DENY_ALL_DNS_RULE: &str = "egress-deny-all-dns-query";
 
 /// The rule name for a DNS query to the resolver the host drops rather than
 /// write on to the switch (NET-141, decided host-side for own-address rows)
-/// from a row that declared `egress.allow_dns_hosts`: a UDP query naming
-/// anything the list does not match other than a box-zone name, or anything
-/// that is not a readable standard query
+/// from a row that declared `egress.allow_dns_hosts`: a UDP query with a
+/// question outside class IN, or naming anything the list does not match
+/// other than a box-zone name, or anything that is not a readable standard
+/// query
 /// ([`dns_pins::unmatched_question`]), and every TCP segment to the
 /// resolver's port. The kernel passes these frames; the gate drops them
 /// after its answer ([`resolver_narrowing`]).
@@ -5870,8 +5871,8 @@ fn guest_frame(
 ///   ([`GateDrop::ResolverTcp`]). A box sends a query over TCP only after a
 ///   truncated UDP answer, and for such a row that lookup is not served.
 /// * A UDP datagram from a row that declared `allow_dns_hosts` is dropped
-///   unless every question names a declared name or a box-zone name
-///   ([`dns_pins::unmatched_question`], [`GateDrop::UnmatchedDnsName`]). A
+///   unless every question is in class IN and names a declared name or a
+///   box-zone name ([`dns_pins::unmatched_question`], [`GateDrop::UnmatchedDnsName`]). A
 ///   deny-all row's UDP queries are the kernel's to decide, and are left to
 ///   it.
 ///
@@ -6916,8 +6917,8 @@ enum GateDrop {
     },
     /// A UDP datagram to the resolver's port from a row that declared
     /// `egress.allow_dns_hosts`, which the kernel passed, that is not a
-    /// standard query whose every question names a declared name or a
-    /// box-zone name ([`UNMATCHED_NAME_DNS_RULE`]). Decided after the
+    /// standard query whose every question is in class IN and names a
+    /// declared name or a box-zone name ([`UNMATCHED_NAME_DNS_RULE`]). Decided after the
     /// kernel's answer ([`resolver_narrowing`]).
     UnmatchedDnsName {
         /// The source address the frame wore.
@@ -18436,9 +18437,10 @@ mod tests {
 
     /// NET-141 for an own-address row that declares DNS hosts, decided
     /// host-side after the kernel's answer: a UDP datagram to the resolver
-    /// passes only as a standard query whose every question names a declared
-    /// name (in any case, the root dot ignored, of any type) or a box-zone
-    /// name (of any type, as the kernel passes a deny-all row's). A name the
+    /// passes only as a standard query whose every question is in class IN
+    /// and names a declared name (in any case, the root dot ignored, of any
+    /// type) or a box-zone name (of any type, as the kernel passes a
+    /// deny-all row's). A name the
     /// list does not match, an unmatched name behind a passing one, and a
     /// datagram that is not a readable standard query are dropped under the
     /// unmatched-name rule. A query to another address at port 53 is left to
