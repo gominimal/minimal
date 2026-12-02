@@ -197,6 +197,24 @@ async fn manager() -> (TempDir, TempDir, BoxManagerHandle) {
 /// test can stand a second one up over the first's store — the way
 /// a daemon restart sees a session it never started.
 async fn manager_over(state: &std::path::Path, cache: &std::path::Path) -> BoxManagerHandle {
+    manager_over_with(state, cache, graph::LocalLinks::Refuse).await
+}
+
+/// A manager whose boxes follow a link to a repository on this machine,
+/// as no daemon does today (inbox#1258): for a test whose upstream must
+/// resolve offline.
+async fn manager_following_local_links() -> (TempDir, TempDir, BoxManagerHandle) {
+    let state = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    let mngr = manager_over_with(state.path(), cache.path(), graph::LocalLinks::Follow).await;
+    (state, cache, mngr)
+}
+
+async fn manager_over_with(
+    state: &std::path::Path,
+    cache: &std::path::Path,
+    local_links: graph::LocalLinks,
+) -> BoxManagerHandle {
     let state = state.to_path_buf();
     let cache = cache.to_path_buf();
     // These tests never start an `OwnIp` launch (they use the mock
@@ -212,6 +230,7 @@ async fn manager_over(state: &std::path::Path, cache: &std::path::Path) -> BoxMa
         .with_cache_dir(&cache)
         .with_state_dir(&state)
         .with_daemon_id("test".to_string())
+        .with_box_local_links(local_links)
         .build()
         .unwrap();
     let daemon_ctx = Arc::new(mctx::DaemonContext::init(mctx_config).unwrap());
@@ -2095,7 +2114,7 @@ async fn finalize_refusal_names_the_upstream_pin() {
     let (upstream, commit) = local_upstream_repo();
     let repo = upstream.path().to_str().unwrap().to_owned();
     for fallback in [false, true] {
-        let (_state, _cache, mngr) = manager().await;
+        let (_state, _cache, mngr) = manager_following_local_links().await;
         let id = mngr.create_session(sample_config(), None).await.unwrap();
         seed_workspace_package(&mngr, id, "pkg-ok").await;
         seed_workspace_mfile(
@@ -2140,6 +2159,59 @@ async fn finalize_refusal_names_the_upstream_pin() {
         );
         assert_ne!(status_of(&mngr, id).await, boxes::BoxState::Active);
     }
+}
+
+/// inbox#1258: a box whose `[upstream]` names a repository on this
+/// machine is refused at compose, before anything clones it, and the
+/// refusal says why; nothing is cloned into the daemon's checkouts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compose_refuses_an_upstream_repository_on_this_machine() {
+    let (upstream, commit) = local_upstream_repo();
+    let repo = upstream.path().to_str().unwrap().to_owned();
+    let (state, cache, mngr) = manager().await;
+    let id = mngr.create_session(sample_config(), None).await.unwrap();
+    seed_workspace_package(&mngr, id, "pkg-ok").await;
+    seed_workspace_mfile(
+        &mngr,
+        id,
+        &format!(
+            "[upstream]\nrepo = \"{repo}\"\nlocked_commit = \"{commit}\"\n\n\
+             [session]\npackages = [\"pkg-ok\"]\n"
+        ),
+    )
+    .await;
+    let handle = session(&mngr, id).await;
+
+    let Err(err) = handle.configure_loadout(WireContribution::default()).await else {
+        panic!("a repository on this machine must not be cloned for a box");
+    };
+
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&repo) && msg.contains("repository on this machine"),
+        "the refusal names the link and why, got {msg:?}"
+    );
+    // The daemon's checkouts live under its state or cache directory.
+    let mut names = walk_names(state.path());
+    names.extend(walk_names(cache.path()));
+    assert!(
+        !names.iter().any(|n| n == "HEAD"),
+        "nothing was cloned for the box: {names:?}"
+    );
+}
+
+/// Every file and directory name under `dir`, recursively.
+fn walk_names(dir: &std::path::Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            out.push(entry.file_name().to_string_lossy().into_owned());
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                out.extend(walk_names(&entry.path()));
+            }
+        }
+    }
+    out
 }
 
 async fn status_of(mngr: &BoxManagerHandle, id: SessionId) -> boxes::BoxState {

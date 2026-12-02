@@ -20,6 +20,9 @@ pub struct ProjectSetup {
     stdlib_dir: PathBuf,
     mfile: Option<mfile::File>,
     repo_dir: PathBuf,
+    /// The workspace of the box this environment works for, if any: its
+    /// links are judged as a box's are (inbox#1258).
+    within: Option<PathBuf>,
 }
 
 impl ProjectSetup {
@@ -37,7 +40,9 @@ impl ProjectSetup {
     /// initializes on the box's behalf: a `minimal.toml` already there is
     /// read beneath `root` ([`MFileSearchStrategy::Within`]).
     pub fn for_init_within(config: Config, root: PathBuf) -> Result<Self, Error> {
-        Self::for_init_with(config, MFileSearchStrategy::Within(root))
+        let mut setup = Self::for_init_with(config, MFileSearchStrategy::Within(root.clone()))?;
+        setup.within = Some(root);
+        Ok(setup)
     }
 
     fn for_init_with(config: Config, strategy: MFileSearchStrategy) -> Result<Self, Error> {
@@ -54,6 +59,7 @@ impl ProjectSetup {
             stdlib_dir,
             mfile,
             repo_dir,
+            within: None,
         })
     }
 
@@ -64,6 +70,7 @@ impl ProjectSetup {
         stdlib_dir: PathBuf,
         mfile: mfile::File,
         repo_dir: PathBuf,
+        within: Option<PathBuf>,
     ) -> Self {
         Self {
             config,
@@ -71,7 +78,34 @@ impl ProjectSetup {
             stdlib_dir,
             mfile: Some(mfile),
             repo_dir,
+            within,
         }
+    }
+
+    /// The box this environment works for, if any.
+    fn box_scope(&self) -> Option<graph::BoxScope> {
+        self.within
+            .clone()
+            .map(|root| graph::BoxScope::new(root, self.config.box_local_links()))
+    }
+
+    /// Refuses, for a box, a remote that names a repository on this machine
+    /// before anything clones or fetches it.
+    fn check_remote(&self, repo: &str) -> Result<(), op::Error> {
+        let Some(scope) = self.box_scope() else {
+            return Ok(());
+        };
+        let link = LinkConfig::Git {
+            repo: repo.to_string(),
+            branch: None,
+            locked_commit: None,
+        };
+        scope.check_link(&link).map_err(|e| match e {
+            graph::Error::LinkRefused { link, reason } => op::Error::Other(anyhow::anyhow!(
+                "the upstream or sideload '{link}' is refused: {reason}"
+            )),
+            other => op::Error::Other(anyhow::anyhow!("{other:?}")),
+        })
     }
 }
 
@@ -97,6 +131,7 @@ impl op::ProjectEnv for ProjectSetup {
     }
 
     fn checkout_branch(&mut self, repo: &str, branch: &str) -> Result<String, op::Error> {
+        self.check_remote(repo)?;
         self.vcs
             .checkout_of(repo, GitRef::Branch(branch.to_string()))
             .map(|(_dir, rev)| rev)
@@ -110,19 +145,31 @@ impl op::ProjectEnv for ProjectSetup {
     }
 
     fn update_checkout(&mut self, remote: &str) -> Result<(), op::Error> {
+        self.check_remote(remote)?;
         self.vcs
             .update_remote(remote)
             .map_err(|e| op::Error::Other(anyhow::Error::from(e)))
     }
 
     fn graph_from_chain(&mut self, link: LinkConfig, target: Target) -> Result<Graph, op::Error> {
-        Graph::new_from_chain(
-            self.vcs.clone(),
-            &mut graph::LayerCacheDir(self.config.layer_cache_dir()),
-            link,
-            self.stdlib_dir.clone(),
-            target,
-        )
+        let mut layer_cache = graph::LayerCacheDir(self.config.layer_cache_dir());
+        match self.box_scope() {
+            Some(scope) => Graph::new_from_chain_within(
+                self.vcs.clone(),
+                &mut layer_cache,
+                link,
+                self.stdlib_dir.clone(),
+                target,
+                scope,
+            ),
+            None => Graph::new_from_chain(
+                self.vcs.clone(),
+                &mut layer_cache,
+                link,
+                self.stdlib_dir.clone(),
+                target,
+            ),
+        }
         .map_err(|e| op::Error::Other(anyhow::anyhow!("loading package graph: {e:?}")))
     }
 

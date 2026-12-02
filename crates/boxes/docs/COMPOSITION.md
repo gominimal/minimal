@@ -145,7 +145,12 @@ chain: for each `[upstream]` link the graph loader's
 `SourceProvider` (a `checkouts::ManagerHandle`) resolves the layer
 to a filesystem path — a git upstream is cloned into the daemon's
 own checkouts dir (`~/.local/state/minimal/vcs/…`), a
-`LinkConfig::Dir` upstream is read at its absolute path.
+`LinkConfig::Dir` upstream is read at its path. The graph is loaded on
+the box's behalf: a `dir` link must name a directory inside the
+workspace (no `..`, no symlink on the way), a `repo` that names a
+repository on the daemon's machine (a path, `file://`, a remote
+helper) is refused, and every layer's `minimal.toml` is read beneath
+the workspace or the checkout it comes from (inbox#1258).
 Package/stack/profile definitions typically come from those
 upstream layers, not from the uploaded workspace; a project that
 defines its *own* local `packages/`, `stacks/`, or `profiles/`
