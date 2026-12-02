@@ -78,7 +78,7 @@ pub(crate) fn question_of(datagram: &[u8]) -> Option<(String, u16)> {
     let id = u16::from_be_bytes([*datagram.first()?, *datagram.get(1)?]);
     let message = Message::from_vec(datagram).ok()?;
     let question = message.queries.first()?;
-    Some((normalized(&question.name().to_lowercase().to_string()), id))
+    Some((question_name(question.name()), id))
 }
 
 /// A DNS wire name in the form the row's declared names are matched in:
@@ -87,6 +87,14 @@ pub(crate) fn question_of(datagram: &[u8]) -> Option<(String, u16)> {
 pub(crate) fn normalized(name: &str) -> String {
     let lowered = name.to_ascii_lowercase();
     lowered.strip_suffix('.').unwrap_or(&lowered).to_string()
+}
+
+/// A question's `name` in the form declared names are matched in: its ASCII
+/// spelling, which keeps an internationalized label in the `xn--` form a
+/// declared name is written in, then [`normalized`]. The library's printed
+/// form shows such a label in Unicode, which no declared name equals.
+fn question_name(name: &Name) -> String {
+    normalized(&name.to_ascii())
 }
 
 /// Whether `name` is inside the box zone: at least one label below the apex,
@@ -157,7 +165,7 @@ pub(crate) fn deny_all_question(payload: Option<&[u8]>) -> (String, Option<Recor
         .find(|question| !names_in_zone(question.name()));
     match outside.or_else(|| message.queries.first()) {
         Some(question) => (
-            normalized(&question.name().to_lowercase().to_string()),
+            question_name(question.name()),
             Some(question.query_type()),
             outside.is_some(),
         ),
@@ -181,8 +189,8 @@ const DNS_HEADER: usize = 12;
 /// * is written on the wire as plain labels, exactly as the library read
 ///   it, with no compression pointer, so the switch's resolver cannot read
 ///   another name in the same bytes;
-/// * names a declared name, compared as the DNS pins compare it
-///   ([`normalized`]: case-insensitive, the root dot ignored), whatever its
+/// * names a declared name, compared as the DNS pins compare it (in ASCII
+///   form, case-insensitive, the root dot ignored), whatever its
 ///   type and class, or is a question in class IN for a name below the box
 ///   zone's apex, which is lowercase, whatever its type: the zone rule the
 ///   kernel applies to a deny-all row.
@@ -211,7 +219,7 @@ pub(crate) fn unmatched_question(
     }
     let mut at = DNS_HEADER;
     for question in &message.queries {
-        let name = normalized(&question.name().to_lowercase().to_string());
+        let name = question_name(question.name());
         let wire = question.to_bytes().ok();
         let plain = wire
             .as_ref()
@@ -244,7 +252,9 @@ pub(crate) mod tests {
     use hickory_proto::rr::{Name, RData, Record, RecordType};
     use switch::SwitchSubnet;
 
-    use super::{IPPROTO_TCP, deny_all_line, normalized, unmatched_question};
+    use super::{
+        IPPROTO_TCP, deny_all_line, deny_all_question, normalized, question_of, unmatched_question,
+    };
     use crate::box_registry::{BoxRegistration, BoxRegistry};
 
     /// IPv4 protocol number for UDP, for the frames the builders below write.
@@ -737,6 +747,41 @@ pub(crate) mod tests {
             unmatched_question(&declared, None),
             Some(("<not a whole datagram>".to_string(), None)),
             "no whole datagram is dropped"
+        );
+    }
+
+    /// A question's name is read in its ASCII form, an internationalized
+    /// label kept as `xn--`, the only form a declared name is accepted in.
+    /// The library prints such a label in Unicode, which no declared name
+    /// equals. The narrowing, the pins' reading and the deny-all line all
+    /// read the name this way.
+    #[test]
+    fn a_declared_punycode_name_matches_a_question_for_it() {
+        let declared = ["xn--bcher-kva.example".to_string()];
+        let query = dns_query_of(&[(qname("xn--bcher-kva.example."), RecordType::A)]);
+        assert_eq!(
+            unmatched_question(&declared, Some(&query)),
+            None,
+            "a lookup of the declared punycode name passes"
+        );
+        let upper = dns_query_of(&[(
+            Name::from_ascii("XN--BCHER-KVA.Example.").expect("query name parses"),
+            RecordType::A,
+        )]);
+        assert_eq!(
+            unmatched_question(&declared, Some(&upper)),
+            None,
+            "the punycode name matches in any case"
+        );
+        assert_eq!(
+            question_of(&query),
+            Some(("xn--bcher-kva.example".to_string(), 0x522a)),
+            "the pins read the question's name in its punycode form"
+        );
+        assert_eq!(
+            deny_all_question(Some(&query)).0,
+            "xn--bcher-kva.example",
+            "the deny-all line names the punycode form"
         );
     }
 
