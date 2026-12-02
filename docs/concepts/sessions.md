@@ -289,7 +289,8 @@ command in its place.
 | `min session run` | `min task run <task>`, which runs a task in a box of its own |
 | `min task run --path <dir>` | `min -C <dir> task run <task>` |
 | `min stop` | `min host stop <host>`. `min host list` prints the host names |
-| `min box start --new`, `min session start --new` | `min session start`, which makes a new box of an entry whose box name Minimal derives. For an entry that writes its name, give `--name <name>` |
+| `min box start --new` | `min box start <entry>`, which makes a new box when Minimal derives the box name. For an entry that writes its name, add `--name <name>` |
+| `min session start --new` | `min session start <entry>`, which makes a new box when Minimal derives the box name. For an entry that writes its name, add `--name <name>` |
 
 `min` reads the provider name `local-minimald` as `local`. After such a
 command ends, `min` prints a hint that names `local`. Release 0.9 removes

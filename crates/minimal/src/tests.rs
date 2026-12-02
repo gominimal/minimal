@@ -907,8 +907,28 @@ fn removed_spellings_name_their_replacement() {
             &["tasks", "run", "--path=sub", "build"],
             "`min -C <DIR> task run <TASK>`",
         ),
-        (&["box", "start", "web", "--new"], "give `--name <NAME>`"),
-        (&["session", "start", "--new"], "give `--name <NAME>`"),
+        (
+            &["box", "start", "web", "--new"],
+            "run `min box start <ENTRY>`",
+        ),
+        (
+            &["session", "start", "--new"],
+            "run `min session start <ENTRY>`",
+        ),
+        // A global option and its value, before or after the noun, are
+        // never read as the command.
+        (
+            &["session", "-C", "/tmp", "activate"],
+            "`min session start`",
+        ),
+        (
+            &["-C", "activate", "session", "activate"],
+            "`min session start`",
+        ),
+        (
+            &["task", "-C", "/tmp", "run", "--path", "sub", "build"],
+            "`min -C <DIR> task run <TASK>`",
+        ),
     ];
     for (words, replacement) in cases {
         for noun in ["session", "sessions"] {
@@ -931,6 +951,10 @@ fn removed_spellings_name_their_replacement() {
         &["min", "net", "stop"],
         &["min", "box", "activate"],
         &["min", "task", "start", "--path", "x"],
+        // A directory named like a noun is the value of `-C`.
+        &["min", "-C", "session", "activate"],
+        // Words that are a positional value are not the command.
+        &["min", "box", "rename", "task", "run", "--path", "x"],
     ] {
         let rendered = hint(argv);
         assert!(!rendered.contains("was removed"), "{argv:?}: {rendered}");
