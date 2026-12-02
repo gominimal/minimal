@@ -44,6 +44,42 @@ fn kani_workflow_filter_names_bep_crate() {
     );
 }
 
+/// The lane proves the harnesses `scripts/kani-harnesses.txt` names, so the
+/// filter names that file and every crate in it: a pull request that changes
+/// the list, or only one listed crate, runs the lane.
+#[test]
+fn kani_workflow_filter_names_the_harness_list_and_its_crates() {
+    let (path, filter_lines) = kani_filter_lines();
+    let workflow =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    assert!(
+        workflow
+            .lines()
+            .any(|l| l.trim() == "- \"scripts/kani-harnesses.txt\""),
+        "the kani path filter in {} does not name scripts/kani-harnesses.txt",
+        path.display()
+    );
+    let list = repo_root().join("scripts/kani-harnesses.txt");
+    let listed =
+        std::fs::read_to_string(&list).unwrap_or_else(|e| panic!("read {}: {e}", list.display()));
+    let mut crates: Vec<&str> = listed
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    crates.sort_unstable();
+    crates.dedup();
+    assert!(!crates.is_empty(), "{} names no crate", list.display());
+    for name in crates {
+        let want = format!("- \"crates/{name}/**\"");
+        assert!(
+            filter_lines.contains(&want),
+            "the kani path filter in {} does not name crates/{name}/**; found: {filter_lines:?}",
+            path.display()
+        );
+    }
+}
+
 /// The telemetry crate and the VM host daemon carry Kani harnesses of their
 /// own (the switches' opt-in and endpoint rules and the spool prune plan;
 /// the guest boot line's token writer and budget). The lane's runner,
@@ -51,16 +87,10 @@ fn kani_workflow_filter_names_bep_crate() {
 /// `scripts/kani-harnesses.txt` names for each crate, so none can go green
 /// by never being run.
 ///
-/// This count is checked only when the lane runs. The workflow's path
-/// filter does not name `crates/mlog/**` or `crates/minvmd/**`, so a pull
-/// request that changes only one of their harnesses merges without a proof
-/// run, and the lane finds the break on the next push to `main`. It runs on
-/// a pull request only when `scripts/kani.sh`, `Cargo.toml`, `Cargo.lock` or
-/// a listed crate changes. Workflows are frozen for this series: adding the
-/// two crates to the filter is a workflow change a maintainer owns, tracked
-/// in minimal#2075, and this test then gains a filter check like
-/// `kani_workflow_filter_names_bep_crate`. Spec: TEL-001, TEL-002, TEL-004,
-/// TEL-017 (their Kani proofs).
+/// The list is checked against Kani's own only when the lane runs; that a
+/// pull request touching either crate runs it is
+/// `kani_workflow_filter_names_the_harness_list_and_its_crates`. Spec:
+/// TEL-001, TEL-002, TEL-004, TEL-017 (their Kani proofs).
 #[test]
 fn kani_runner_proves_the_telemetry_crates() {
     let path = repo_root().join("scripts/kani.sh");
