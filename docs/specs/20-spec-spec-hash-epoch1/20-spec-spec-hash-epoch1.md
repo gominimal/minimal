@@ -353,9 +353,12 @@ build-infra operator. Release manager.
     harness: kani_index_file_one_epoch_or_refused, exhaustive over files of
       two records with symbolic flags (one epoch accepted; two known epochs
       refused; an unknown epoch refused at the flags field), unwind 3 (the
-      two-record loop). The index reader's existing one-record harness
-      `nonzero_flags_always_rejected` (`crates/rcache/src/index_file.rs`)
-      becomes `unknown_epoch_always_rejected` and covers the per-record half
+      two-record loop). Two of the index reader's existing one-record
+      harnesses in `crates/rcache/src/index_file.rs` change with it:
+      `nonzero_flags_always_rejected` becomes `unknown_epoch_always_rejected`
+      and covers the per-record half, and `read_record_never_panics`, which
+      today decodes a record only when all four flag bytes are zero, admits
+      a known epoch in place of zero
 
 - **EPOCH-010** THE SYSTEM SHALL exclude a spec's `tests` from its canonical
   form.
