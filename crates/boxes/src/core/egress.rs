@@ -4535,12 +4535,14 @@ mod kani_proofs {
         assert_eq!(split.admitted.len(), expected);
         assert_eq!(split.refused.len(), answers.len() - expected);
         for address in &split.admitted {
+            kani::cover!(true);
             assert!(
                 admissible(*address),
                 "the admitted set holds an address the oracle denies"
             );
         }
         for (address, _) in &split.refused {
+            kani::cover!(true);
             assert!(!admissible(*address), "an admissible answer was refused");
         }
     }
