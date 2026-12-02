@@ -47,8 +47,9 @@ fn kani_workflow_filter_names_bep_crate() {
 /// The telemetry crate and the VM host daemon carry Kani harnesses of their
 /// own (the switches' opt-in and endpoint rules and the spool prune plan;
 /// the guest boot line's token writer and budget). The lane's runner,
-/// `scripts/kani.sh`, must prove them with a harness count, so none can go
-/// green by never being run.
+/// `scripts/kani.sh`, must prove them against the harnesses
+/// `scripts/kani-harnesses.txt` names for each crate, so none can go green
+/// by never being run.
 ///
 /// This count is checked only when the lane runs. The workflow's path
 /// filter does not name `crates/mlog/**` or `crates/minvmd/**`, so a pull
@@ -65,23 +66,30 @@ fn kani_runner_proves_the_telemetry_crates() {
     let path = repo_root().join("scripts/kani.sh");
     let runner =
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    let expects: Vec<&str> = runner
+    let lane: Vec<&str> = runner
         .lines()
         .map(str::trim)
-        .filter(|l| l.starts_with("expect "))
+        .filter(|l| l.starts_with("for crate in "))
         .collect();
+    let list_path = repo_root().join("scripts/kani-harnesses.txt");
+    let list = std::fs::read_to_string(&list_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", list_path.display()));
     for crate_name in ["mlog", "minvmd"] {
         assert!(
-            expects.iter().any(|l| {
-                let mut words = l.split_whitespace();
-                words.next() == Some("expect")
-                    && words.next() == Some(crate_name)
-                    && words
-                        .next()
-                        .is_some_and(|n| n.parse::<u32>().is_ok_and(|n| n > 0))
-            }),
-            "{} does not expect a positive harness count for {crate_name}; found: {expects:?}",
+            lane.iter()
+                .any(|l| l.split_whitespace().any(|w| w == crate_name)),
+            "{}'s default lane does not run {crate_name}; found: {lane:?}",
             path.display()
+        );
+        let listed = list
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter(|l| l.split_whitespace().next() == Some(crate_name))
+            .count();
+        assert!(
+            listed > 0,
+            "{} names no harness of {crate_name}",
+            list_path.display()
         );
     }
 }
