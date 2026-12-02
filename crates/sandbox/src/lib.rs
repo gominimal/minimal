@@ -3153,6 +3153,15 @@ impl<C: Channel> Sandbox<C> {
                 &mut container,
             )?;
         }
+        // Under a root daemon a file's mount point inside the rootfs's
+        // idmapped binds is made by the daemon before the launch, as a file
+        // mapping's is below (`precreate_mount_target`): hakoniwa would make
+        // it as the namespace's root, which those binds do not map.
+        if box_kernel_ids {
+            for (_, target) in &self.config.read_only_files {
+                self.precreate_mount_target(&owned_binds, target, true)?;
+            }
+        }
 
         if self.needs_bin_symlink()? && !bound_host_path("/bin") {
             container.symlink("/usr/bin", "/bin");
