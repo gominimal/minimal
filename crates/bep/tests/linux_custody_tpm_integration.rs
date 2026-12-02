@@ -47,9 +47,13 @@ use tempfile::TempDir;
 /// A TCTI with no TPM behind it.
 const NO_TPM: &str = "device:/nonexistent/tpmrm0";
 
-/// The refusal that `bep` prints when neither the TPM nor Secret Service
-/// can hold a key.
-const NO_STORE: &str = "The proxy did not start: this host has no usable TPM and no unlocked Secret Service keyring, so the proxy has nowhere to keep its keys.";
+/// How the refusal starts that `bep` prints when no TPM holds a key, the
+/// host has no Secret Service, and Minimal's sealed store has no key it
+/// may use.
+const NO_STORE: &str = "The proxy did not start. Secret Service is not available: ";
+
+/// The setting that the refusal names.
+const SETTING: &str = "set `unprotected_key_file = true` under `[secrets]` in ";
 
 /// One host for `bep`: a home directory, and a `PATH` that holds the TPM
 /// wrappers, and a session bus address that nothing listens on.
@@ -432,7 +436,9 @@ fn bep_without_a_tpm_or_keyring_refuses_start() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "bep started:\n{stderr}");
     assert!(
-        stderr.lines().any(|line| line == NO_STORE),
+        stderr
+            .lines()
+            .any(|line| line.starts_with(NO_STORE) && line.contains(SETTING)),
         "no refusal line in:\n{stderr}"
     );
     assert!(

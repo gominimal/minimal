@@ -190,6 +190,16 @@ pub enum KeyError {
         /// Why Secret Service did not generate it.
         secret_service: String,
     },
+    /// On Linux, the host has no Secret Service, and Minimal's sealed store
+    /// has no key it may use for the proxy's key. `refusal` is the whole
+    /// refusal for the person, with the setting that chooses a store.
+    #[error("no store may keep the proxy's {role} key: {refusal}")]
+    NoPlace {
+        /// The role of the key.
+        role: Role,
+        /// Why no store is usable, and the setting that chooses one.
+        refusal: String,
+    },
 }
 
 /// A key store that the proxy cannot read, so a key the proxy looks for can
@@ -622,6 +632,10 @@ pub enum StartError {
     /// On Linux, neither the TPM nor Secret Service generated a key
     /// (BEP-088).
     NoStore(Role),
+    /// On Linux, the host has no Secret Service, and Minimal's sealed store
+    /// has no key it may use. The text is the refusal, which names the
+    /// setting that chooses a store.
+    NoPlace(String),
     /// No key store the proxy can read holds these keys, and a store that
     /// can hold them did not answer. The keys can be there (BEP-089).
     Kept {
@@ -685,6 +699,14 @@ impl StartError {
                     "neither the TPM nor Secret Service made a proxy key"
                 );
                 Self::NoStore(role)
+            }
+            KeyError::NoPlace { role, refusal } => {
+                tracing::error!(
+                    role = %role,
+                    refusal = %refusal,
+                    "no store may keep a proxy key"
+                );
+                Self::NoPlace(refusal)
             }
             err => Self::Store(err),
         }
@@ -783,6 +805,7 @@ impl fmt::Display for StartError {
             Self::NoStore(_) => f.write_str(
                 "The proxy did not start: this host has no usable TPM and no unlocked Secret Service keyring, so the proxy has nowhere to keep its keys.",
             ),
+            Self::NoPlace(refusal) => write!(f, "The proxy did not start. {refusal}."),
             Self::Kept {
                 refused,
                 missing,
@@ -902,7 +925,8 @@ pub fn load_with<S: KeyStore>(
                     | KeyError::Unreachable { .. }
                     | KeyError::TpmKept { .. }
                     | KeyError::TpmLost { .. }
-                    | KeyError::NoStore { .. }),
+                    | KeyError::NoStore { .. }
+                    | KeyError::NoPlace { .. }),
                 ) => {
                     return Err(StartError::from_store(err));
                 }
@@ -923,7 +947,8 @@ pub fn load_with<S: KeyStore>(
                 | KeyError::Unreachable { .. }
                 | KeyError::TpmKept { .. }
                 | KeyError::TpmLost { .. }
-                | KeyError::NoStore { .. }),
+                | KeyError::NoStore { .. }
+                | KeyError::NoPlace { .. }),
             ) => {
                 return Err(StartError::from_store(err));
             }

@@ -6,6 +6,9 @@
 //! ([`store`](crate::store)), and the client's signing key in `min`.
 //! [`SessionItems`] is the user's Secret Service on the session bus.
 //! [`MemoryItems`] holds items in memory, for tests.
+//! [`HostItems`](crate::host_items::HostItems) is what a command uses: the
+//! user's Secret Service, and Minimal's sealed store
+//! ([`sealed_items`](crate::sealed_items)) on a host that has none.
 //!
 //! No call unlocks a keyring or shows a prompt. A search returns the paths
 //! of locked and unlocked items apart, a secret is read from an unlocked
@@ -40,6 +43,16 @@ pub enum Cause {
     Unreachable(String),
     /// The session bus answers, and no Secret Service is on it.
     NoProvider(String),
+    /// Secret Service answers, and it has no default collection to take a
+    /// new item. Only [`store`](Items::store) ends this way.
+    NoCollection(String),
+    /// This host has no Secret Service, and Minimal's sealed store has no
+    /// key it may use. The text is the whole refusal, for the person: why
+    /// no store is usable, and the setting that chooses one.
+    NoStore(String),
+    /// Minimal's sealed store failed: a file of it is damaged or belongs to
+    /// another user, or the TPM did not unseal its key.
+    Sealed(String),
     /// Secret Service did not answer in this time. No prompt is ever
     /// waiting, so the provider is stuck. A [`store`](Items::store) or a
     /// [`clear`](Items::clear) that ends this way sends nothing more, but
@@ -75,6 +88,9 @@ impl std::fmt::Display for Cause {
             Self::Locked(detail)
             | Self::Unreachable(detail)
             | Self::NoProvider(detail)
+            | Self::NoCollection(detail)
+            | Self::NoStore(detail)
+            | Self::Sealed(detail)
             | Self::Unsettled(detail)
             | Self::Other(detail) => f.write_str(detail),
             Self::NoAnswer(timeout) => {
@@ -85,6 +101,49 @@ impl std::fmt::Display for Cause {
                 )
             }
         }
+    }
+}
+
+/// The store that holds an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// The user's Secret Service.
+    SecretService,
+    /// Minimal's sealed store, whose key the TPM seals.
+    SealedTpm,
+    /// Minimal's sealed store, whose key is in a file that nothing
+    /// protects.
+    SealedFile,
+}
+
+impl Place {
+    /// The name in a log line and in the proxy's published identity.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::SecretService => "secret-service",
+            Self::SealedTpm => "sealed-tpm",
+            Self::SealedFile => "sealed-file",
+        }
+    }
+
+    /// The place with this [`name`](Self::name).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::SecretService, Self::SealedTpm, Self::SealedFile]
+            .into_iter()
+            .find(|place| place.name() == name)
+    }
+}
+
+/// The place as a message for a person names it, after "in" or "from".
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SecretService => "Secret Service",
+            Self::SealedTpm => "the Minimal sealed store, under a key that the TPM seals",
+            Self::SealedFile => "the Minimal sealed store, under a key in an unprotected file",
+        })
     }
 }
 
@@ -131,6 +190,22 @@ pub trait Items {
         attributes: &[(&str, &str)],
         key: &str,
     ) -> Result<Vec<String>, Cause>;
+
+    /// The store that holds the item under `attributes`, the one a
+    /// [`lookup`](Items::lookup) reads, or `None` when no item matches.
+    /// Reads no secret. Secret Service, unless the items are in another
+    /// store.
+    ///
+    /// # Errors
+    ///
+    /// When the store does not answer the search.
+    fn place(&self, attributes: &[(&str, &str)]) -> Result<Option<Place>, Cause> {
+        let Some((key, _)) = attributes.first() else {
+            return Ok(None);
+        };
+        let held = self.attribute_values(attributes, key)?;
+        Ok((!held.is_empty()).then_some(Place::SecretService))
+    }
 }
 
 /// The user's Secret Service, on the session bus. Each call makes its own
@@ -239,7 +314,9 @@ impl Items for SessionItems {
         let attributes = owned(attributes);
         self.run(async |ss| {
             let collection = ss.get_default_collection().await.map_err(|err| match err {
-                Error::NoResult => Cause::Other("Secret Service has no default collection".into()),
+                Error::NoResult => {
+                    Cause::NoCollection("Secret Service has no default collection".into())
+                }
                 err => sort(err),
             })?;
             // `CreateItem` on a locked collection answers with a prompt to

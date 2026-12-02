@@ -303,6 +303,11 @@ pub enum SignInError {
     /// The account name is not a GitHub login.
     #[error("GitHub returned an account name that is not a GitHub login")]
     Account,
+    /// A Linux host with no Secret Service, where Minimal's sealed store
+    /// has no key it may use. The text is the refusal, which names the
+    /// setting that chooses a store.
+    #[error("Minimal has no place to keep the GitHub sign-in. {0}.")]
+    NoPlace(String),
 }
 
 /// The host keychain, as the sign-in item uses it. One sign-in, two parts.
@@ -328,6 +333,17 @@ pub trait Keychain {
     ///
     /// When the keychain refuses the write.
     fn write(&self, metadata: &Metadata, material: &Material) -> Result<(), SignInError>;
+
+    /// The store that holds the item, as a message names it after "in",
+    /// on a host where the item can be in one of several stores. `None`
+    /// when no item is held, and for a keychain that is one store.
+    ///
+    /// # Errors
+    ///
+    /// When the keychain refuses the read.
+    fn place(&self) -> Result<Option<String>, SignInError> {
+        Ok(None)
+    }
 
     /// Replace both parts of the held item in place, and create no item
     /// (BEP-069). The write happens only while the held item is the
@@ -820,6 +836,17 @@ impl Keychain for HostKeychain {
         Ok(())
     }
 
+    fn place(&self) -> Result<Option<String>, SignInError> {
+        #[cfg(all(target_os = "linux", feature = "secret-service"))]
+        {
+            host::place()
+        }
+        #[cfg(not(all(target_os = "linux", feature = "secret-service")))]
+        {
+            Ok(None)
+        }
+    }
+
     fn update(&self, metadata: &Metadata, material: &Material) -> Result<Updated, SignInError> {
         // BEP-069: the check and the write happen under the item lock, so a
         // logout that holds it for its delete cannot fall between them.
@@ -831,6 +858,25 @@ impl Keychain for HostKeychain {
             }
             _ => Ok(Updated::Gone),
         }
+    }
+}
+
+/// Checks that this host has a store to keep a sign-in in, before a person
+/// signs in. Only a Linux host can have none: one with no Secret Service,
+/// where Minimal's sealed store has no key it may use.
+///
+/// # Errors
+///
+/// [`SignInError::NoPlace`] with the refusal, and any error of a Secret
+/// Service that answers.
+pub fn check_host_keychain() -> Result<(), SignInError> {
+    #[cfg(all(target_os = "linux", feature = "secret-service"))]
+    {
+        host::check_writable()
+    }
+    #[cfg(not(all(target_os = "linux", feature = "secret-service")))]
+    {
+        Ok(())
     }
 }
 
@@ -1013,7 +1059,8 @@ mod host {
 #[cfg(all(target_os = "linux", feature = "secret-service"))]
 mod host {
     use super::{LABEL, META_SERVICE, Material, SERVICE, SignInError, decode_captured};
-    use crate::secret_items::{Cause, Items, SessionItems};
+    use crate::host_items::HostItems;
+    use crate::secret_items::{Cause, Items};
 
     /// The label of the item under [`META_SERVICE`].
     const META_LABEL: &str = "Minimal GitHub sign-in details";
@@ -1025,15 +1072,29 @@ mod host {
     const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
     pub(super) fn metadata() -> Result<Option<String>, SignInError> {
-        metadata_in(&SessionItems::within(READ_TIMEOUT))
+        metadata_in(&HostItems::within(READ_TIMEOUT))
     }
 
     pub(super) fn material() -> Result<Option<Material>, SignInError> {
-        material_in(&SessionItems::within(READ_TIMEOUT))
+        material_in(&HostItems::within(READ_TIMEOUT))
     }
 
     pub(super) fn write(metadata: &str, secret: &str) -> Result<(), SignInError> {
-        write_in(&SessionItems::new(), metadata, secret)
+        write_in(&HostItems::new(), metadata, secret)
+    }
+
+    /// The store that holds the sign-in, as a message names it after "in".
+    pub(super) fn place() -> Result<Option<String>, SignInError> {
+        HostItems::within(READ_TIMEOUT)
+            .place(&[("service", META_SERVICE)])
+            .map(|place| place.map(|place| place.to_string()))
+            .map_err(|cause| refused("read the sign-in", &cause))
+    }
+
+    pub(super) fn check_writable() -> Result<(), SignInError> {
+        HostItems::new()
+            .ready()
+            .map_err(|cause| refused("write the sign-in", &cause))
     }
 
     /// Read the metadata from the item under [`META_SERVICE`]. That item's
@@ -1074,9 +1135,12 @@ mod host {
         let store = |label, service, secret: &str| {
             items
                 .store(label, &[("service", service)], secret.as_bytes())
-                .map_err(|cause| SignInError::Keychain {
-                    action: "write the sign-in",
-                    detail: cause.with_next_step(),
+                .map_err(|cause| match cause {
+                    Cause::NoStore(refusal) => SignInError::NoPlace(refusal),
+                    cause => SignInError::Keychain {
+                        action: "write the sign-in",
+                        detail: cause.with_next_step(),
+                    },
                 })
         };
         store(LABEL, SERVICE, secret)?;
@@ -1084,9 +1148,12 @@ mod host {
     }
 
     fn refused(action: &'static str, cause: &Cause) -> SignInError {
-        SignInError::Keychain {
-            action,
-            detail: cause.to_string(),
+        match cause {
+            Cause::NoStore(refusal) => SignInError::NoPlace(refusal.clone()),
+            cause => SignInError::Keychain {
+                action,
+                detail: cause.to_string(),
+            },
         }
     }
 }

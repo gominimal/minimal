@@ -3,8 +3,13 @@
 //! `bep_on_linux_with_no_store_prints_the_refusal` starts `bep` with no TPM
 //! tools on `PATH` and a session bus address that nothing listens on, as on
 //! a headless host without a TPM. The start must print the refusal that
-//! says the host has no usable TPM and no keyring, exit non-zero, and
+//! names the setting for Minimal's sealed store, exit non-zero, and
 //! publish no identity file.
+//!
+//! `bep_with_the_unprotected_key_file_chosen_keeps_its_keys_in_the_sealed_store`
+//! starts `bep` on the same host with `unprotected_key_file = true`, twice.
+//! Both starts must publish the same keys, each named as a key of the
+//! sealed store under a key in a file.
 //!
 //! `bep_with_no_bus_address_uses_the_bus_in_the_runtime_dir` starts `bep`
 //! with no bus address in its environment, and checks where it looks.
@@ -14,9 +19,13 @@
 use std::fs;
 use std::process::Command;
 
-/// The refusal that `bep` prints when neither the TPM nor Secret Service
-/// can hold a key.
-const NO_STORE: &str = "The proxy did not start: this host has no usable TPM and no unlocked Secret Service keyring, so the proxy has nowhere to keep its keys.";
+/// How the refusal starts that `bep` prints when no TPM holds a key, the
+/// host has no Secret Service, and Minimal's sealed store has no key it
+/// may use.
+const NO_STORE: &str = "The proxy did not start. Secret Service is not available: ";
+
+/// The setting that the refusal names.
+const SETTING: &str = "set `unprotected_key_file = true` under `[secrets]` in ";
 
 // BEP-088
 #[test]
@@ -45,7 +54,9 @@ fn bep_on_linux_with_no_store_prints_the_refusal() {
 
     assert!(!out.status.success(), "bep started:\n{stderr}");
     assert!(
-        stderr.lines().any(|line| line == NO_STORE),
+        stderr
+            .lines()
+            .any(|line| line.starts_with(NO_STORE) && line.contains(SETTING)),
         "no refusal line in:\n{stderr}"
     );
     assert!(
@@ -56,6 +67,73 @@ fn bep_on_linux_with_no_store_prints_the_refusal() {
         !home.join(".minimal/bep/identity.json").exists(),
         "bep published an identity:\n{stderr}"
     );
+}
+
+#[test]
+fn bep_with_the_unprotected_key_file_chosen_keeps_its_keys_in_the_sealed_store() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    let config = dir.path().join("config");
+    let bin = dir.path().join("bin");
+    for d in [&home, &config.join("minimal"), &bin] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+    fs::write(
+        config.join("minimal/config.toml"),
+        "[secrets]\nunprotected_key_file = true\n",
+    )
+    .expect("write config");
+    let start = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_bep"))
+            .env_clear()
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &config)
+            .env("PATH", &bin)
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
+            .env("RUST_LOG", "info")
+            .output()
+            .expect("run bep");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        eprintln!("bep exit: {:?}\nbep stderr:\n{stderr}", out.status.code());
+        assert!(out.status.success(), "bep did not start:\n{stderr}");
+        let identity = bep::publish::Identity::read(&home.join(".minimal/bep/identity.json"))
+            .expect("the published identity");
+        let keys: Vec<_> = [identity.sealing, identity.root, identity.signing]
+            .into_iter()
+            .map(|key| key.expect("a published key"))
+            .collect();
+        (keys, stderr)
+    };
+
+    let (made, stderr) = start();
+    for key in &made {
+        assert_eq!(key.store.as_deref(), Some("sealed-file"));
+    }
+    // Each use of the key in the file is in the log.
+    assert!(
+        stderr.contains("nothing protects its secrets at rest"),
+        "no warning in:\n{stderr}"
+    );
+    let secrets = home.join(".local/share/minimal/secrets");
+    let mode =
+        |path: &std::path::Path| fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
+    assert_eq!(mode(&secrets), 0o700);
+    for entry in fs::read_dir(&secrets).expect("read the sealed store") {
+        assert_eq!(mode(&entry.expect("entry").path()), 0o600);
+    }
+    assert!(secrets.join("unprotected.key").is_file());
+
+    // A second start reads the same keys back.
+    let (kept, _) = start();
+    for (kept, made) in kept.iter().zip(&made) {
+        assert!(
+            kept.same_key(made),
+            "the second start published another key"
+        );
+        assert_eq!(kept.store.as_deref(), Some("sealed-file"));
+    }
 }
 
 // A proxy that inherits no `DBUS_SESSION_BUS_ADDRESS`, as one that a daemon

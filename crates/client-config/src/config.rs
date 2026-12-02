@@ -119,6 +119,13 @@ pub struct SecretsConfig {
     /// configuration only, never from a project.
     #[serde(default)]
     pub acknowledge_full_breadth_unenrolled: bool,
+    /// When true, a Linux host with no Secret Service and no usable TPM
+    /// keeps the key of Minimal's sealed store in a file, in the clear,
+    /// beside the secrets it seals. Nothing then protects those secrets
+    /// from whoever reads the user's files. Without it, such a host
+    /// refuses to store a secret. Read from the user configuration only.
+    #[serde(default)]
+    pub unprotected_key_file: bool,
 }
 
 /// The `[loadouts]` section.

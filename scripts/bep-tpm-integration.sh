@@ -10,6 +10,9 @@
 #     `tpm2_getcap` on PATH (Debian and Ubuntu: `apt-get install swtpm
 #     swtpm-tools tpm2-tools libtss2-dev`).
 #
+# It then runs the sealed store's TPM proofs (scripts/bep-tpm-seal.sh), which
+# build `bep` with the `tpm-seal` feature and start an swtpm of their own.
+#
 # The CI lane ci-linux-native runs this script; `just test-tpm` runs it here.
 set -euo pipefail
 
@@ -63,3 +66,5 @@ fi
 # --no-tests=fail reds the run if the convention ever matches nothing.
 cargo nextest run -p bep --locked --profile ci \
     --run-ignored all --no-tests=fail -E 'binary(/_tpm_integration$/)'
+
+scripts/bep-tpm-seal.sh

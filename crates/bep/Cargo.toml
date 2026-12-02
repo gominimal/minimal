@@ -1,6 +1,6 @@
 [package]
 name = "bep"
-description = "Box Egress Proxy: credential modules and the sealed envelope a box carries in place of a credential."
+description = "Box Egress Proxy: credential modules, the sealed envelope a box carries in place of a credential, and the host's secret items (Secret Service, or Minimal's sealed store on a Linux host with none)."
 rust-version.workspace = true
 version = "0.0.1"
 edition.workspace = true
@@ -21,6 +21,13 @@ default = ["secret-service"]
 # workspace build or test) links the client. `just secret-service-links`
 # checks the single-package case.
 secret-service = ["dep:secret-service", "dep:zbus", "dep:zruntime"]
+# The TPM that seals the key of Minimal's sealed store (`sealed_tpm`),
+# through `tss-esapi`. Off by default: `tss-esapi` links the system's
+# `tpm2-tss` libraries (Debian and Ubuntu: `libtss2-dev`), which the musl
+# cross image and the static release build do not have. A build without it
+# has the sealed store with its file backend alone. `just test-tpm-seal` builds
+# and proves it against a software TPM.
+tpm-seal = ["secret-service", "dep:tss-esapi"]
 
 [[bin]]
 name = "bep"
@@ -35,6 +42,11 @@ required-features = ["secret-service"]
 [[test]]
 name = "linux_custody_tpm_integration"
 required-features = ["secret-service"]
+
+# The sealed store against a real TPM, through `tss-esapi`.
+[[test]]
+name = "sealed_store_tpm_integration"
+required-features = ["tpm-seal"]
 
 [dependencies]
 aes-gcm.workspace = true
@@ -76,6 +88,9 @@ libc.workspace = true
 secret-service = { version = "6.0.0", optional = true, default-features = false, features = ["rt-default", "crypto-rust"] }
 zbus = { version = "6", optional = true, default-features = false, features = ["default-rt"] }
 zruntime = { version = "0.2", optional = true, default-features = false, features = ["helper"] }
+# The TPM of the sealed store (`sealed_tpm`). It links the system's
+# `tpm2-tss` libraries, so it is in the `tpm-seal` feature alone.
+tss-esapi = { version = "7.7.0", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"

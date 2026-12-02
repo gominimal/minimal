@@ -908,6 +908,11 @@ pub(crate) fn run_list(
         };
         writeln!(out, "{}", item.id)?;
         writeln!(out, "  store:                 {}", store.name())?;
+        // On a host where an item can be in one of several stores, name
+        // the one that holds this item.
+        if let Some(place) = store.item_place(&item.id) {
+            writeln!(out, "  kept in:               {place}")?;
+        }
         writeln!(out, "  authorities:           {authorities}")?;
         writeln!(out, "  injection:             {injection}")?;
         writeln!(out, "  consent:               {consent}")?;
@@ -1007,6 +1012,8 @@ pub(crate) fn run_rm_with_rule(
         None => None,
         Some(target) => remove_rule_for_rm(store, args, target)?,
     };
+    // Read before the removal: afterwards no store holds the item.
+    let place = store.item_place(id).unwrap_or_else(|| store.place());
     let removed = store.remove(id);
     // Review finding 4759543025: when the store cannot say whether the item
     // went, the rule stays removed. A rule with no item would hand its
@@ -1073,7 +1080,7 @@ pub(crate) fn run_rm_with_rule(
         });
     }
     tracing::info!(store = store.name(), %id, "secret removed");
-    writeln!(out, "Removed {id} from {}.", store.place())?;
+    writeln!(out, "Removed {id} from {place}.")?;
     if let Some((path, _)) = &snapshot {
         writeln!(out, "Removed the rule for {id} from {}.", path.display())?;
     }
@@ -1627,6 +1634,77 @@ mod tests {
         let mut out = Vec::new();
         run_list(&store, &StoreRules::new(), Err(&missing), &mut out).unwrap();
         assert_eq!(out, b"No secrets in Secret Service.\n");
+    }
+
+    /// A host where an item can be in one of two stores, as a Linux host
+    /// with no Secret Service is: each item names the store that holds it.
+    #[derive(Default)]
+    struct TwoPlaceStore(UserWideStore);
+    impl SecretStore for TwoPlaceStore {
+        fn name(&self) -> &'static str {
+            NATIVE_STORE
+        }
+        fn set(&self, id: &str, value: &[u8], proxy: &Path) -> Result<(), StoreError> {
+            self.0.set(id, value, proxy)
+        }
+        fn list(&self, proxy: &Path) -> Result<Vec<bep::store::ItemInfo>, StoreError> {
+            self.0.list(proxy)
+        }
+        fn remove(&self, id: &str) -> Result<bool, StoreError> {
+            self.0.remove(id)
+        }
+        fn place(&self) -> String {
+            "the Minimal sealed store".to_owned()
+        }
+        fn item_place(&self, id: &str) -> Option<String> {
+            self.0
+                .0
+                .value(id)
+                .map(|_| "the Minimal sealed store, under a key in an unprotected file".to_owned())
+        }
+        fn binds_program(&self) -> bool {
+            false
+        }
+    }
+
+    // `list` and `rm` name the store that holds the item, and never a
+    // store that it is not in.
+    #[test]
+    fn secret_list_and_rm_name_the_store_that_holds_the_item() {
+        let store = TwoPlaceStore::default();
+        store
+            .set("claude", b"sk-ant-secret", Path::new(""))
+            .unwrap();
+        let proxy = anyhow::anyhow!("no proxy");
+
+        let mut out = Vec::new();
+        run_list(&store, &StoreRules::new(), Err(&proxy), &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "claude
+  store:                 keychain
+  kept in:               the Minimal sealed store, under a key in an unprotected file
+  authorities:           none (no [secret-store-rules] rule)
+  injection:             none
+  consent:               none
+  proxy reads it freely: yes, as every program you run can
+"
+        );
+
+        let args = SecretRmArgs {
+            id: "claude".into(),
+            store: None,
+            yes: false,
+        };
+        let mut out = Vec::new();
+        run_rm(&store, &args, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Removed claude from the Minimal sealed store, under a key in an unprotected file.\n"
+        );
+        let mut out = Vec::new();
+        run_list(&store, &StoreRules::new(), Err(&proxy), &mut out).unwrap();
+        assert_eq!(out, b"No secrets in the Minimal sealed store.\n");
     }
 
     #[test]

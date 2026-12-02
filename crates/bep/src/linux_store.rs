@@ -1,5 +1,7 @@
 //! The proxy's key store on Linux (BEP-088, BEP-089): the TPM and Secret
-//! Service together.
+//! Service together. On a host with no Secret Service, Minimal's sealed
+//! store ([`host_items`](crate::host_items)) stands where this module says
+//! Secret Service, and each key names the store that holds it.
 //!
 //! The store looks up each role in every store, because a role can be in
 //! either one. It generates a missing key in the TPM where the TPM creates
@@ -17,6 +19,7 @@ use zeroize::Zeroizing;
 use crate::ca::CaKey;
 use crate::keys::{HeldKey, KeyError, KeyStore, Role, Slot, StoreReach, UnreadStore, missing_in};
 use crate::seal::ProxyPublicKey;
+use crate::secret_items::Place;
 use crate::secret_service::{SecretService, SecretServiceKey};
 use crate::tpm::{TpmKey, TpmStore};
 
@@ -68,8 +71,20 @@ impl<T: HeldKey, S: HeldKey> HeldKey for LinuxKey<T, S> {
 
     fn store(&self) -> Option<&'static str> {
         // The inherent `store` names the variant, so a test key inside a
-        // variant still reports the store that variant stands for.
-        Some(LinuxKey::store(self))
+        // variant still reports the store that variant stands for. A
+        // software key in Minimal's sealed store names that store itself.
+        match self {
+            Self::SecretService(key) => key
+                .store()
+                .filter(|store| {
+                    matches!(
+                        Place::from_name(store),
+                        Some(Place::SealedTpm | Place::SealedFile)
+                    )
+                })
+                .or(Some(SECRET_SERVICE)),
+            Self::Tpm(_) => Some(TPM),
+        }
     }
 
     fn agree(&self, peer: &ProxyPublicKey) -> Result<Zeroizing<Vec<u8>>, KeyError> {
@@ -245,6 +260,12 @@ impl<T: KeyStore, S: KeyStore> KeyStore for LinuxStore<T, S> {
                     "chose the key store for a new proxy key, because the TPM did not make it"
                 );
                 Ok(LinuxKey::SecretService(key))
+            }
+            // The host has no Secret Service, and the sealed store named
+            // the setting that chooses where its key goes.
+            Err(err @ KeyError::NoPlace { .. }) => {
+                tracing::warn!(role = %role, tpm = %tpm, "the TPM did not make a proxy key");
+                Err(err)
             }
             Err(secret_service) => Err(KeyError::NoStore {
                 role,

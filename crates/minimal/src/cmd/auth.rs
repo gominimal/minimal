@@ -115,6 +115,9 @@ pub(crate) fn choose_flow(device: bool, client_secret: Option<&str>) -> Flow {
 
 /// `min auth login [--device]`.
 pub async fn cmd_auth_login(_global: &GlobalArgs, args: AuthLoginArgs) -> anyhow::Result<()> {
+    // Asked before the sign-in starts, so nobody signs in at GitHub for a
+    // token that this host then has no place to keep.
+    signin::check_host_keychain()?;
     let login = Login {
         keychain: &HostKeychain,
         endpoints: &Endpoints::github(),
@@ -244,7 +247,7 @@ fn host_delete() -> anyhow::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn host_delete() -> anyhow::Result<()> {
-    host_delete_in(&bep::secret_items::SessionItems::new())
+    host_delete_in(&bep::host_items::HostItems::new())
 }
 
 #[cfg(target_os = "linux")]
@@ -562,8 +565,11 @@ pub(crate) fn write_status(
     write_software_keys(identity, out)
 }
 
-/// One line for each proxy key that Secret Service holds (BEP-090). A key
-/// in the TPM or the keychain prints nothing. So does a missing identity
+/// One line for each proxy key that a program running as the user can
+/// copy (BEP-090): a software key in Secret Service or, on a Linux host
+/// with none, in Minimal's sealed store. The line names the store that the
+/// proxy published for the key. A key in the TPM or the keychain prints
+/// nothing. So does a missing identity
 /// file, because then no proxy published its keys here. Any other failure
 /// to read the file prints why, so silence never stands for safe custody.
 fn write_software_keys(
@@ -590,13 +596,20 @@ fn write_software_keys(
         ("signing", &identity.signing),
     ];
     for (role, key) in keys {
-        if key
+        #[cfg(target_os = "linux")]
+        let place = key
+            .as_ref()
+            .and_then(bep::publish::PublishedKey::software_place)
+            .map(|place| place.to_string());
+        #[cfg(not(target_os = "linux"))]
+        let place = key
             .as_ref()
             .is_some_and(bep::publish::PublishedKey::in_secret_service)
-        {
+            .then(|| "Secret Service".to_owned());
+        if let Some(place) = place {
             writeln!(
                 out,
-                "The proxy's {role} key is a software key in Secret Service. A program running as your user can copy it."
+                "The proxy's {role} key is a software key in {place}. A program running as your user can copy it."
             )?;
         }
     }
@@ -627,6 +640,11 @@ fn write_sign_in(keychain: &dyn Keychain, now: u64, out: &mut dyn Write) -> anyh
             "The GitHub sign-in for {account} expired at {}. Run `min auth login` to sign in again.",
             format_time(meta.refresh_expires_at)
         )?,
+    }
+    // On a host where the sign-in can be in one of several stores, name
+    // the one that holds it.
+    if let Some(place) = keychain.place()? {
+        writeln!(out, "The sign-in is kept in {place}.")?;
     }
     Ok(())
 }
@@ -2919,6 +2937,55 @@ mod tests {
         assert!(!out.contains(ACCESS) && !out.contains(REFRESH));
     }
 
+    /// A keychain that names the store that holds the sign-in, as the
+    /// host keychain does on Linux.
+    struct Placed(MemoryKeychain);
+
+    impl Keychain for Placed {
+        fn metadata(&self) -> Result<Option<Metadata>, signin::SignInError> {
+            self.0.metadata()
+        }
+        fn material(&self) -> Result<Option<Material>, signin::SignInError> {
+            self.0.material()
+        }
+        fn write(
+            &self,
+            metadata: &Metadata,
+            material: &Material,
+        ) -> Result<(), signin::SignInError> {
+            self.0.write(metadata, material)
+        }
+        fn place(&self) -> Result<Option<String>, signin::SignInError> {
+            Ok(self
+                .0
+                .metadata()?
+                .map(|_| "the Minimal sealed store, under a key that the TPM seals".to_owned()))
+        }
+    }
+
+    // The status names the store that holds the sign-in, where the host
+    // can keep it in one of several.
+    #[test]
+    fn auth_status_names_the_store_that_holds_the_sign_in() {
+        let now = 1_792_411_200;
+        let keychain = Placed(held(now + 8 * 3600, now + 180 * 86_400));
+        let mut out = Vec::new();
+        write_status(&keychain, None, now, &mut out).expect("status");
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            "Signed in to GitHub as octocat. The token expires at 2026-10-19 20:00 UTC.\n\
+             The sign-in is kept in the Minimal sealed store, under a key that the TPM seals.\n"
+        );
+
+        let none = Placed(MemoryKeychain::default());
+        let mut out = Vec::new();
+        write_status(&none, None, now, &mut out).expect("status");
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            "Not signed in to GitHub. Run `min auth login` to sign in.\n"
+        );
+    }
+
     // BEP-090: each proxy key in Secret Service is named after the sign-in
     // line. A key in the TPM or the keychain prints nothing.
     #[test]
@@ -2961,6 +3028,26 @@ mod tests {
                  The proxy's signing key is a software key in Secret Service. A program running as your user can copy it.\n"
             )
         );
+
+        // On a Linux host with no Secret Service the software keys are in
+        // Minimal's sealed store, and the line names it with its key.
+        #[cfg(target_os = "linux")]
+        {
+            let sealed = Identity {
+                sealing: key(Some("sealed-file")),
+                root: key(Some("sealed-tpm")),
+                signing: key(Some("tpm")),
+                ..Identity::default()
+            };
+            assert_eq!(
+                report(&sealed),
+                format!(
+                    "{sign_in}\
+                     The proxy's sealing key is a software key in the Minimal sealed store, under a key in an unprotected file. A program running as your user can copy it.\n\
+                     The proxy's root key is a software key in the Minimal sealed store, under a key that the TPM seals. A program running as your user can copy it.\n"
+                )
+            );
+        }
 
         // Keys in the TPM, the keychain, or an identity file from an older
         // `bep` that names no store, print nothing.

@@ -154,6 +154,11 @@ async fn run() -> ExitCode {
     // Never waits, never fails the command.
     minimal::update_check::before_command(&cli.global_args, &cli.command);
 
+    // Minimal's sealed store reads one setting from the client
+    // configuration, so it reads the file that `--config-dir` names.
+    #[cfg(target_os = "linux")]
+    bep::host_items::set_client_config(minimal::config::user_config_path(&cli.global_args));
+
     let result = minimal::run(cli).await;
     // Flush exported telemetry (bounded; a no-op when export is off). What
     // the bound cuts off is in the spool already.
