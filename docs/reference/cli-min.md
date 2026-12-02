@@ -1112,6 +1112,46 @@ The default is yes. It does not ask on a host that needs nothing. If you
 decline, or there is no terminal, it prints
 ``run `min finalize-install` when you're ready``.
 
+### `uninstall`
+
+```
+min uninstall [--yes] [--dry-run]
+```
+
+Removes minimal from this machine the way it was installed.
+
+On a Mac with the minimal package (`pkgutil --pkg-info dev.minimal.min`
+succeeds), it lists what the removal takes away for every user of the Mac:
+the package's files under `/usr/local`, the box-name service with its
+launchd jobs, log, resolver file and loopback addresses, the service account
+`_minimal` and its group, and the receipt. Each user's own state under their
+home stays. On a terminal it asks `Remove minimal for every user of this
+Mac? [y/N]`, then runs `sudo "/Library/Application Support/minimal/uninstall.sh"`
+by that absolute path, so sudo asks for an administrator's password. The
+command exits with the removal's status. Exit 1 after the removal ran means
+macOS kept the service account: deleting an account needs Full Disk Access,
+even as root. Everything else is gone. Run the command the removal printed
+from a Terminal that has Full Disk Access, or push the uninstaller through
+your MDM agent. Before it runs anything as root, the command checks that the
+uninstaller and each directory above it belong to root and that no group or
+other user can write them, and refuses with exit 1 when one does not.
+
+With no terminal, or with `--no-input`, it refuses with exit 2 unless
+`--yes` is given, and then runs `sudo -n`, which fails rather than asks
+when sudo needs a password.
+
+On any other install (the install script, on macOS or Linux), it removes
+nothing. It prints the install script's own removal command and exits 0:
+
+```shell
+curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --uninstall
+```
+
+| Flag | Effect |
+| --- | --- |
+| `-y`, `--yes` | Remove without asking first. |
+| `--dry-run` | Say what the removal would remove and the command it would run, and remove nothing. |
+
 ### `host stop`
 
 ```

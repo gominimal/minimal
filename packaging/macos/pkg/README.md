@@ -83,7 +83,13 @@ What an MDM administrator should know:
   a root script through the MDM agent, which holds Full Disk Access and so
   can delete the role account. It also forgets the receipt. With no Full
   Disk Access it removes everything but the account and exits 1; an MDM
-  reports that as a failed policy, so push it through the agent.
+  reports that as a failed policy, so push it through the agent. A person
+  at the Mac runs `min uninstall`: it says what goes for every user, asks
+  `[y/N]`, and runs the same script with sudo by that absolute path (no
+  uninstall script is on `PATH`, and root runs nothing from `/usr/local`).
+  It refuses when the script or a directory above it is not root's alone,
+  and passes the script's exit status through. `--dry-run` says what it
+  would do; off a terminal it needs `--yes`.
 - **Removal as a package.** `build-pkg.sh` writes
   `minimal-uninstall-<version>.pkg` beside the installer, for an MDM that
   pushes packages and not scripts. It has no payload, and its one script

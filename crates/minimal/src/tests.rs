@@ -2131,6 +2131,23 @@ fn provider_local_minimald_is_the_host_backend() {
     assert!(!cli.global_args.use_minvmd());
 }
 
+/// `min uninstall [--yes] [--dry-run]` parses, `-y` included.
+#[test]
+fn uninstall_parses_its_flags() {
+    use clap::Parser as _;
+    for (argv, yes, dry_run) in [
+        (&["min", "uninstall"][..], false, false),
+        (&["min", "uninstall", "--yes"], true, false),
+        (&["min", "uninstall", "-y", "--dry-run"], true, true),
+    ] {
+        let cli = Cli::try_parse_from(argv).unwrap();
+        let Some(Command::Uninstall(args)) = &cli.command else {
+            panic!("{argv:?} parses to uninstall");
+        };
+        assert_eq!((args.yes, args.dry_run), (yes, dry_run), "{argv:?}");
+    }
+}
+
 #[test]
 fn finalize_install_parses_its_flags() {
     use clap::Parser as _;
@@ -28620,6 +28637,11 @@ fn exit_code_table_refusal_codes() {
             USAGE,
         ),
         ("prune off a terminal", PruneNeedsYes::EXIT_CODE, USAGE),
+        (
+            "uninstall off a terminal",
+            UninstallNeedsYes::EXIT_CODE,
+            USAGE,
+        ),
         ("network flag refused", NetworkFlagRefusal::EXIT_CODE, USAGE),
         (
             "session entry undecided",

@@ -366,6 +366,10 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if e.downcast_ref::<minimal::PruneNeedsYes>().is_some() {
         return minimal::PruneNeedsYes::EXIT_CODE;
     }
+    // `min uninstall` of the macOS package off a terminal without `--yes`.
+    if e.downcast_ref::<minimal::UninstallNeedsYes>().is_some() {
+        return minimal::UninstallNeedsYes::EXIT_CODE;
+    }
     // BCLI-029: a start off a terminal of an entry with a terminal.
     if e.downcast_ref::<minimal::StartNeedsTerminal>().is_some() {
         return minimal::StartNeedsTerminal::EXIT_CODE;
@@ -1830,6 +1834,23 @@ mod tests {
         };
         let e = anyhow::Error::new(refused).context("activating the session");
         assert_eq!(failure_exit_code(&e), 3);
+    }
+
+    /// `min uninstall` of the macOS package off a terminal without `--yes`
+    /// ends with exit 2, as a refused prune does, and the text names `--yes`.
+    #[test]
+    fn uninstall_off_tty_needs_yes_exits_2() {
+        let e = anyhow::Error::new(minimal::UninstallNeedsYes);
+        assert_eq!(failure_exit_code(&e), 2);
+        let mut stderr = Vec::new();
+        let code = answer_failure(&e, false, false, None, &mut stderr);
+        assert_eq!(code, ExitCode::from(2));
+        assert!(
+            String::from_utf8(stderr)
+                .unwrap()
+                .contains("Pass --yes to confirm"),
+            "the refusal names --yes"
+        );
     }
 
     /// BCLI-005: `min box prune` off a terminal without `--yes` ends with

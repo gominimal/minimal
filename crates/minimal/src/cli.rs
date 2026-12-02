@@ -98,6 +98,8 @@ pub enum Command {
     Type(TypeArgs),
     /// Finish the install on this host: every privileged step it still needs, in one run (`--show` names them, `--show --script` prints the script, `--undo` removes them)
     FinalizeInstall(FinalizeInstallArgs),
+    /// Remove minimal from this machine: the macOS package for every user of the Mac (it says what goes, asks, and runs the package's uninstaller with sudo); for an install-script install, print the command that removes it
+    Uninstall(UninstallArgs),
     /// Print important directories and file paths for debugging
     Dirs,
     /// Check this host for problems: today, that no record of the audit log
@@ -2249,6 +2251,17 @@ pub struct FinalizeInstallArgs {
         conflicts_with = "undo"
     )]
     pub ct_mark_mask: Option<u32>,
+}
+
+// gominimal/inbox#1179: `min uninstall [--yes] [--dry-run]`.
+#[derive(Debug, Args)]
+pub struct UninstallArgs {
+    /// Remove without asking first. With no terminal, or with --no-input, the removal needs it
+    #[arg(long, short)]
+    pub yes: bool,
+    /// Say what the removal would remove and run, and remove nothing
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args)]
