@@ -3524,6 +3524,16 @@ pub struct BoxListingEntry {
     /// field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_ip_enforcement: Option<HostIpEnforcement>,
+    /// The title the box's terminal set, from the live attributes
+    /// [`ListSessions`] reports (gominimal/minimal#3937). `None` for a box
+    /// that set none or has no terminal, and from a daemon that predates the
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// When the box's terminal last wrote output, else when it last read
+    /// input, from the same live attributes. `None` when neither is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity: Option<chrono::DateTime<Utc>>,
 }
 
 /// A build box running for a box (NET-171). It keeps no record (BOX-210), so
@@ -4892,6 +4902,8 @@ mod box_listing_tests {
 
     fn entry(state: &str) -> BoxListingEntry {
         BoxListingEntry {
+            title: None,
+            last_activity: None,
             network: None,
             host_ip_enforcement: None,
             box_id: SessionId::mint(),

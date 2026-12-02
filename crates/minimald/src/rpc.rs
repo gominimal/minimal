@@ -1870,7 +1870,8 @@ async fn serve_preview_prune(
 }
 
 /// Fills each entry's address, egress posture and enforcement from
-/// [`box_network_views`], so `min box list` and `min box show` show what
+/// [`box_network_views`], and its title and last activity from the live
+/// attributes, so `min box list` and `min box show` show what
 /// `ListSessions` shows (gominimal/minimal#3937).
 async fn fill_box_networks(
     s: &ServerStateHandle,
@@ -1884,6 +1885,24 @@ async fn fill_box_networks(
     {
         entry.host_ip_enforcement = enforcement;
         entry.network = Some(facts);
+    }
+    // The title and the last terminal activity, from the live attributes
+    // `ListSessions` reports. A listing that fails leaves them unreported.
+    let attrs: std::collections::HashMap<SessionId, _> = match mngr.list().await {
+        Ok(infos) => infos
+            .into_iter()
+            .filter_map(|info| info.attrs.map(|attrs| (info.id, attrs)))
+            .collect(),
+        Err(e) => {
+            tracing::debug!("no live attributes for the box listing: {e}");
+            Default::default()
+        }
+    };
+    for entry in entries.iter_mut() {
+        if let Some(attrs) = attrs.get(&entry.box_id) {
+            entry.title = attrs.title.as_ref().map(|(value, _)| value.clone());
+            entry.last_activity = attrs.stdout_last.or(attrs.stdin_last).map(Into::into);
+        }
     }
 }
 

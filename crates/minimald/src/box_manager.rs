@@ -1435,6 +1435,8 @@ fn box_listing_entry(
         ),
     };
     minimald_rpc::BoxListingEntry {
+        title: None,
+        last_activity: None,
         network: None,
         host_ip_enforcement: None,
         box_id: record.box_id.unwrap_or(record.id),

@@ -3415,6 +3415,8 @@ async fn show_returns_record_state_identity_and_live_execs() {
     assert_eq!(
         shown.record,
         minimald_rpc::BoxListingEntry {
+            title: None,
+            last_activity: None,
             network: None,
             host_ip_enforcement: None,
             box_id: id,

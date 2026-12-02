@@ -581,6 +581,8 @@ mod tests {
     #[test]
     fn a_typed_listing_leaves_out_build_boxes() {
         let entry = |box_type: &str| minimald_rpc::BoxListingEntry {
+            title: None,
+            last_activity: None,
             network: None,
             host_ip_enforcement: None,
             build_boxes: vec![minimald_rpc::RunningBuildBox {
