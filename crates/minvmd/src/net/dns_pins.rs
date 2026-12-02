@@ -750,6 +750,42 @@ pub(crate) mod tests {
         );
     }
 
+    /// A query for a declared name that carries an EDNS OPT record with a
+    /// cookie option, as `dig` sends it, passes: the additional section is
+    /// not a question, and the questions in front of it are plain labels.
+    #[test]
+    fn a_declared_name_query_with_an_edns_cookie_passes() {
+        let declared = ["example.com".to_string()];
+        let mut query = vec![
+            0x52, 0x2a, // id
+            0x01, 0x20, // RD and AD set, as dig sends
+            0x00, 0x01, // one question
+            0x00, 0x00, 0x00, 0x00, // no answer or authority
+            0x00, 0x01, // one additional record: the OPT
+        ];
+        query.extend_from_slice(b"\x07example\x03com\x00");
+        query.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // type A, class IN
+        query.extend_from_slice(&[
+            0x00, // the root name
+            0x00, 0x29, // type OPT
+            0x04, 0xd0, // UDP payload size 1232
+            0x00, 0x00, 0x00, 0x00, // extended rcode, version, flags
+            0x00, 0x0c, // rdata length
+            0x00, 0x0a, 0x00, 0x08, // option COOKIE, eight bytes
+            0x1f, 0x2e, 0x3d, 0x4c, 0x5b, 0x6a, 0x79, 0x88, // client cookie
+        ]);
+        let message = Message::from_vec(&query).expect("the query parses");
+        assert!(
+            message.edns.is_some(),
+            "the library reads the OPT record as EDNS"
+        );
+        assert_eq!(
+            unmatched_question(&declared, Some(&query)),
+            None,
+            "a declared name with an EDNS cookie passes"
+        );
+    }
+
     /// A question's name is read in its ASCII form, an internationalized
     /// label kept as `xn--`, the only form a declared name is accepted in.
     /// The library prints such a label in Unicode, which no declared name
