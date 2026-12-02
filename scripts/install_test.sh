@@ -2701,7 +2701,7 @@ case_uninstall() {
     run u5_plain "$HU5" --uninstall
     want_ok "plain uninstall leaves the build cache (R8.2)" test -f "$stray"
     run u5_reinstall "$HU5"
-    run u5_purge "$HU5" --uninstall --purge
+    run u5_purge "$HU5" --uninstall --purge --yes
     check 0 "$rc" "uninstall --purge exits 0"
     want_err "purge removes the cache tree (R8.2)" test -e "$HU5/xdg-cache/minimal"
     want_err "purge removes the data tree (R8.2)" test -e "$HU5/xdg-data/minimal"
@@ -2726,7 +2726,7 @@ case_uninstall() {
     want_ok "darwin: dry-run names the platform cache tree" \
         grep -qF "would purge $HU5D/Library/Caches/minimal" "$OUT"
     want_ok "darwin: dry-run keeps the platform cache tree" test -f "$mac_stray"
-    run u5d_purge "$HU5D" --uninstall --purge
+    run u5d_purge "$HU5D" --uninstall --purge --yes
     check 0 "$rc" "darwin: uninstall --purge exits 0"
     want_err "darwin: purge removes ~/Library/Caches/minimal (R8.2)" \
         test -e "$HU5D/Library/Caches/minimal"
@@ -2748,7 +2748,7 @@ case_uninstall() {
     _u5r_cwd="$(pwd)"
     cd "$HU5R" || exit 1
     CACHE_HOME=rel-cache
-    run u5r_purge "$HU5R" --uninstall --purge
+    run u5r_purge "$HU5R" --uninstall --purge --yes
     CACHE_HOME=
     cd "$_u5r_cwd" || exit 1
     check 0 "$rc" "relative XDG_CACHE_HOME: uninstall --purge exits 0"
@@ -2984,6 +2984,110 @@ case_uninstall() {
     want_err "an unreachable daemon is not asked about" grep -q "Continue?" "$OUT"
     want_err "no version probe fires without a server line" \
         grep -q "stopping a daemon still running" "$OUT"
+
+    # #3912 / R8.2 — --purge deletes every box with the state tree, so it
+    # lists the trees and asks on the terminal. Without a terminal it refuses
+    # unless --yes answers. A refusal or a "no" removes nothing.
+    HP1="$root/hp1"; mkdir -p "$HP1"
+    run p1_install "$HP1"
+    check 0 "$rc" "purge: seed install exits 0"
+    mkdir -p "$HP1/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HP1/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run p1_notty "$HP1" --uninstall --purge
+    check 1 "$rc" "purge: no terminal and no --yes is refused (R8.2)"
+    want_ok "purge: the refusal names --yes (R8.2)" \
+        grep -qxF "there is no terminal to confirm on; run again with --yes to delete them." "$OUT"
+    want_ok "purge: the refusal says nothing was removed (R8.2)" grep -q "aborted: nothing was removed" "$OUT"
+    want_ok "purge: it says it deletes every box (R8.2)" \
+        grep -qxF -- "--purge deletes every box and its files, and these directories:" "$OUT"
+    want_ok "purge: it lists the state tree (R8.2)" grep -qxF "      ~/xdg-state/minimal" "$OUT"
+    want_ok "purge: a refusal keeps min (R8.2)" test -e "$HP1/bin/min"
+    want_ok "purge: a refusal keeps the box state (R8.2)" \
+        test -f "$HP1/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+
+    printf 'n\n' >"$root/tty-purge-n"
+    TTY_FILE="$root/tty-purge-n"
+    run p1_no "$HP1" --uninstall --purge
+    TTY_FILE=
+    check 1 "$rc" "purge: answering no aborts (R8.2)"
+    want_ok "purge: it asks (R8.2)" grep -qF "Delete every box and these directories? [y/N]" "$OUT"
+    want_ok "purge: a no keeps the box state (R8.2)" \
+        test -f "$HP1/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    want_ok "purge: a no keeps min (R8.2)" test -e "$HP1/bin/min"
+
+    printf 'y\n' >"$root/tty-purge-y"
+    TTY_FILE="$root/tty-purge-y"
+    run p1_yes "$HP1" --uninstall --purge
+    TTY_FILE=
+    check 0 "$rc" "purge: answering yes purges (R8.2)"
+    want_err "purge: the state tree is gone (R8.2)" test -e "$HP1/xdg-state/minimal"
+    want_ok "purge: each removed tree is printed (R8.2)" grep -qxF "  purged ~/xdg-state/minimal" "$OUT"
+    _p1_listed="$(sed -n 's/^      \(~.*\)$/\1/p' "$OUT" | sort)"
+    _p1_purged="$(sed -n 's/^  purged //p' "$OUT" | sort)"
+    check "$_p1_listed" "$_p1_purged" "purge: it deletes exactly the trees it listed (R8.2)"
+
+    HP2="$root/hp2"; mkdir -p "$HP2"
+    run p2_install "$HP2"
+    run p2_yes "$HP2" --uninstall --purge --yes
+    check 0 "$rc" "purge: --yes purges without a terminal (R8.2)"
+    want_err "purge: --yes asks nothing (R8.2)" grep -q "Delete every box" "$OUT"
+    want_ok "purge: --yes still lists the trees (R8.2)" grep -qxF "      ~/xdg-state/minimal" "$OUT"
+    want_err "purge: --yes removes the state tree (R8.2)" test -e "$HP2/xdg-state/minimal"
+
+    # A purge root with a line break in it would read back as two paths, and
+    # the first here is outside the minimal-owned tree. --purge refuses
+    # before it asks or stops anything, and removes nothing.
+    HP2N="$root/hp2n"; mkdir -p "$HP2N"
+    run p2n_install "$HP2N"
+    check 0 "$rc" "purge: seed install for the line-break case exits 0"
+    mkdir -p "$HP2N/keep" "$HP2N/cache/minimal"
+    printf 'not ours\n' >"$HP2N/keep/file"
+    CACHE_HOME="$(printf '%s/keep\n%s/cache' "$HP2N" "$HP2N")"
+    run p2n_yes "$HP2N" --uninstall --purge --yes
+    CACHE_HOME=
+    check 1 "$rc" "purge: a root with a line break is refused (R8.2)"
+    want_ok "purge: the refusal names the directory (R8.2)" \
+        grep -qxF "uninstall: the path of the Minimal cache directory has a line break in it, so --purge cannot list it safely." "$OUT"
+    want_ok "purge: the refusal names the variables (R8.2)" \
+        grep -qxF "Set XDG_CACHE_HOME and HOME to paths without a line break, then run the uninstall again." "$OUT"
+    want_ok "purge: the line-break refusal says nothing was removed (R8.2)" \
+        grep -q "aborted: nothing was removed" "$OUT"
+    want_ok "purge: the line-break refusal keeps the other directory (R8.2)" test -f "$HP2N/keep/file"
+    want_ok "purge: the line-break refusal keeps min (R8.2)" test -e "$HP2N/bin/min"
+    want_ok "purge: the line-break refusal keeps the state tree (R8.2)" test -d "$HP2N/xdg-state/minimal"
+
+    # A dry run asks nothing and removes nothing.
+    HP3="$root/hp3"; mkdir -p "$HP3"
+    run p3_install "$HP3"
+    run p3_dry "$HP3" --uninstall --purge --dry-run
+    check 0 "$rc" "purge: a dry run exits 0 without --yes (R8.3)"
+    want_err "purge: a dry run asks nothing (R8.3)" grep -q "Delete every box" "$OUT"
+    want_ok "purge: a dry run keeps the state tree (R8.3)" test -d "$HP3/xdg-state/minimal"
+
+    # A plain uninstall that has to end live sessions says the boxes are
+    # kept before it asks. A --purge run does not say it.
+    HP4="$root/hp4"; mkdir -p "$HP4"
+    run p4_install "$HP4"
+    write_min_stub "$HP4/bin/min"
+    : >"$HP4/sessions.live"
+    printf 'y\n' >"$root/tty-p4"
+    TTY_FILE="$root/tty-p4"
+    run p4_plain "$HP4" --uninstall
+    TTY_FILE=
+    check 0 "$rc" "plain uninstall over live sessions exits 0 when confirmed"
+    want_ok "the stop question says the boxes are kept (R8.2)" \
+        grep -qxF "The uninstall keeps your boxes and their files. Only --purge deletes them." "$OUT"
+    want_ok "the stop question still asks (R5.5)" grep -q "Continue?" "$OUT"
+
+    HP5="$root/hp5"; mkdir -p "$HP5"
+    run p5_install "$HP5"
+    write_min_stub "$HP5/bin/min"
+    : >"$HP5/sessions.live"
+    printf 'y\ny\n' >"$root/tty-p5"
+    TTY_FILE="$root/tty-p5"
+    run p5_purge "$HP5" --uninstall --purge --yes
+    TTY_FILE=
+    want_err "a purge never says the boxes are kept (R8.2)" grep -q "keeps your boxes" "$OUT"
 }
 
 case_gvproxy_rename_migration() {

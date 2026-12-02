@@ -36,7 +36,8 @@
 # stops the running daemon first — asking on the terminal when that daemon
 # has active sessions, exactly as an upgrade does — and accepts --force
 # (remove modified files too), --force-stop (stop live sessions without
-# asking), --purge (also delete the minimal data/state/cache trees), and
+# asking), --purge (also delete the minimal data/state/cache trees, which
+# hold every box: it asks first), --yes (answer that question yes), and
 # --dry-run.
 #
 # After the files are placed, the installer wires up shell integration:
@@ -250,6 +251,7 @@ MODE=install
 state_marker=state-version
 uninstall_force=0
 uninstall_purge=0
+uninstall_yes=0
 dry_run=0
 # Install mode's escape hatch for the active-sessions prompt, settable by
 # flag or environment because `curl … | sh` makes argv awkward. Deliberately NOT
@@ -276,9 +278,10 @@ if [ "${1-}" = "--uninstall" ]; then
         case "$1" in
             --force)      uninstall_force=1 ;;
             --purge)      uninstall_purge=1 ;;
+            -y|--yes)     uninstall_yes=1 ;;
             --force-stop) force_stop=1 ;;
             -n|--dry-run) dry_run=1 ;;
-            *)            die "unknown uninstall option '$1' (allowed: --force, --force-stop, --purge, --dry-run)" ;;
+            *)            die "unknown uninstall option '$1' (allowed: --force, --force-stop, --purge, --yes, --dry-run)" ;;
         esac
         shift
     done
@@ -712,6 +715,67 @@ maybe_remove_finalize_install() {
 
 # --- Uninstall (walk the install record and undo it) -----------------------
 
+# purge_trees — the minimal-owned data, state and cache trees that exist,
+# one per line: each where the installer resolves it and where the runtime
+# writes it, and only an absolute .../minimal path (R8.2). The --purge walk
+# in do_uninstall removes these. A path with a line break in it would read
+# back as two paths, and the second can be outside the minimal-owned tree,
+# so it fails the list (non-zero) and says which directory it is.
+purge_trees() {
+    for _pt in data state cache; do
+        _pt_inst="$(resolve_prefix "$_pt")"
+        _pt_run="$(runtime_dir "$_pt")"
+        [ "$_pt_run" != "$_pt_inst" ] || _pt_run=
+        for _pt_d in "$_pt_inst" "$_pt_run"; do
+            case "$_pt_d" in
+                *"
+"*)
+                    _pt_var="XDG_$(printf '%s' "$_pt" | tr '[:lower:]' '[:upper:]')_HOME"
+                    say "uninstall: the path of the Minimal $_pt directory has a line break in it, so --purge cannot list it safely."
+                    say "Set $_pt_var and HOME to paths without a line break, then run the uninstall again."
+                    return 1
+                    ;;
+            esac
+            case "$_pt_d" in
+                /*/minimal) ;;
+                *) continue ;;
+            esac
+            [ -d "$_pt_d" ] && printf '%s\n' "$_pt_d"
+        done
+    done
+    return 0
+}
+
+# confirm_purge <trees> — --purge deletes every box and its files with the
+# state tree, so it says which trees go and asks on the terminal (R8.2).
+# <trees> is the list do_uninstall deletes, one per line, so what it shows
+# and what goes cannot drift. --yes answers yes. With no terminal and no
+# --yes it refuses, and the caller aborts before anything is removed.
+# Returns non-zero when the purge must not run. Nothing to delete asks
+# nothing.
+confirm_purge() {
+    _cp_trees="$1"
+    [ -n "$_cp_trees" ] || return 0
+    say ""
+    say "--purge deletes every box and its files, and these directories:"
+    printf '%s\n' "$_cp_trees" | while IFS= read -r _cp_d; do
+        say "      $(tilde "$_cp_d")"
+    done
+    [ "$uninstall_yes" -eq 0 ] || return 0
+    _tty="${MINIMAL_OVERRIDE_TTY:-/dev/tty}"
+    if ! (exec <"$_tty") 2>/dev/null; then
+        say "there is no terminal to confirm on; run again with --yes to delete them."
+        return 1
+    fi
+    printf 'Delete every box and these directories? [y/N] ' >&2
+    _ans=
+    read -r _ans <"$_tty" || _ans=
+    case "$_ans" in
+        [Yy]*) return 0 ;;
+        *)     return 1 ;;
+    esac
+}
+
 # --- Versions on the 0.8 line ---------------------------------------------
 
 # Defined before uninstall mode, which reads them too (state_version_of).
@@ -841,6 +905,18 @@ do_uninstall() {
     fi
     say ""
     [ "$dry_run" -eq 1 ] && say "uninstall: dry run — nothing will be removed"
+
+    # --purge deletes every box, so it asks first, before anything stops or
+    # moves (R8.2). A refusal here leaves the install as it was.
+    # The trees --purge deletes, taken once: the question shows this list and
+    # the purge below deletes exactly it.
+    purge_list=
+    if [ "$uninstall_purge" -eq 1 ]; then
+        purge_list="$(purge_trees)" || die "aborted: nothing was removed"
+    fi
+    if [ "$uninstall_purge" -eq 1 ] && [ "$dry_run" -eq 0 ]; then
+        confirm_purge "$purge_list" || die "aborted: nothing was removed"
+    fi
 
     # A 0.8 install from before the state version marker (R2.6) has none.
     # install.toml and `min` are still on disk here, so the state's version
@@ -1020,30 +1096,22 @@ do_uninstall() {
     fi
 
     # --purge additionally deletes the minimal-owned trees wholesale (build
-    # cache included); they live at fixed .../minimal paths the tool owns. It
-    # never removes files outside those roots. Each tree is purged both where
-    # the installer resolves it and where the runtime writes it (runtime_dir):
-    # on macOS the runtime's cache is ~/Library/Caches/minimal, not the
-    # installer's XDG path. Only an absolute .../minimal path is purged, so a
-    # relative XDG value never resolves against the current directory.
-    if [ "$uninstall_purge" -eq 1 ]; then
-        for p in data state cache; do
-            _pg_inst="$(resolve_prefix "$p")"
-            _pg_run="$(runtime_dir "$p")"
-            [ "$_pg_run" != "$_pg_inst" ] || _pg_run=
-            for d in "$_pg_inst" "$_pg_run"; do
-                case "$d" in
-                    /*/minimal) ;;
-                    *) continue ;;
-                esac
-                [ -d "$d" ] || continue
-                if [ "$dry_run" -eq 1 ]; then
-                    say "  would purge $d"
-                else
-                    rm -rf "$d"
-                fi
-            done
-        done
+    # cache included): exactly $purge_list, the list the question showed
+    # (purge_trees says which trees and why). It never removes files outside
+    # those roots.
+    if [ "$uninstall_purge" -eq 1 ] && [ -n "$purge_list" ]; then
+        # One path per line, read literally: no field splitting or globbing.
+        while IFS= read -r d; do
+            [ -n "$d" ] && [ -d "$d" ] || continue
+            if [ "$dry_run" -eq 1 ]; then
+                say "  would purge $d"
+            else
+                rm -rf "$d"
+                say "  purged $(tilde "$d")"
+            fi
+        done <<PURGE_LIST
+$purge_list
+PURGE_LIST
     fi
 
     # The box state's version marker (R2.6) stays while the state holds
@@ -1243,6 +1311,11 @@ confirm_force_stop() {
             say "(or MINIMAL_INSTALL_FORCE_STOP=1) to stop those sessions anyway."
         fi
         return 1
+    fi
+    # In a plain uninstall the boxes stop and stay: say so, because the
+    # question reads like a deletion (R8.2).
+    if [ "$MODE" = uninstall ] && [ "$uninstall_purge" -eq 0 ]; then
+        say "The uninstall keeps your boxes and their files. Only --purge deletes them."
     fi
     printf 'Stopping the daemon ends %s. Continue? [y/N] ' "$_ends" >&2
     _ans=
