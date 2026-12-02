@@ -8,15 +8,15 @@ In Minimal, your dev shell is a **session**, which is a long-lived, isolated dev
 
 ## Launch a shell
 
-From your project directory, activate a session and attach to it in one step:
+From your project directory, start a session and attach to it in one step:
 
 ```shell
-$ min session activate --attach .
+$ min session start
 ```
 
-This creates a session for the project and drops you into its interactive shell. The path argument defaults to the current directory, so `min session activate --attach` on its own works too.
+This creates a session for the project and drops you into its interactive shell. Pass `--detach` to create the session without attaching, and `min session start <entry>` to start another session entry of the project.
 
-Activation uploads your project files into the session's workspace, so the shell starts with a copy of your project. Edits you make inside stay in the session. To bring them back to the host, use `git push min://<session>`. Committing inside the session and pulling from it also works.
+Activation uploads your project files into the session's workspace, so the shell starts with a copy of your project. Edits you make inside stay in the session. To bring them back to the host, commit inside the session and run `git pull min://<session>` on the host. A `git fetch min://<session>` only downloads the commits, and you merge them after. `git push min://<session>` sends host commits into the session.
 
 ## What is in the session?
 
@@ -46,7 +46,7 @@ To add a package mid-session, run `min add` from inside the running session. You
 $ min add nano
 ```
 
-This installs the tool into the running session and records it in `minimal.toml`, so the next activation gets it too. See the [`min` in-sandbox commands](../reference/sandbox-operations.md#add) for the full helper reference.
+This installs the tool into the running session and adds it to the session's copy of `minimal.toml`. To give later sessions the tool, bring that change back to the host, or run `min add --session <package>` on the host. See the [`min` in-sandbox commands](../reference/sandbox-operations.md#add) for the full helper reference.
 
 ### Access host files
 
@@ -75,10 +75,10 @@ AWS_PROFILE = { inherit = true }
 
 A string value like `EDITOR = "nano"` defines a fixed variable. Using `{ inherit = true }` passes through the value from your host environment, which is useful for credentials or configuration that varies per developer.
 
-Inheriting this way is mandatory, not opportunistic. If `AWS_PROFILE` is not set in your host environment, activation fails rather than starting the session without it:
+Inheriting this way is mandatory, not opportunistic. If `AWS_PROFILE` is not set in your host environment, activation fails rather than starting the session without it. The error ends with this cause:
 
 ```
-error: Composition gating failed: could not resolve pending var `AWS_PROFILE`: environment variable not found
+cause: could not resolve pending var `AWS_PROFILE`: environment variable not found
 ```
 
 Since the project commits `minimal.toml`, that applies to everyone on the project. Write `{ inherit = true, default = "..." }` instead when the variable is truly optional. A loadout sets its variables in its own `[env_vars]` table. It takes the opposite view of the same spelling and only warns. See [Where `{ inherit = true }` differs](../reference/minimal-dot-toml.md#inherit-divergence).
@@ -94,12 +94,12 @@ on_activate = { type = "inline", value = "cargo fetch >/dev/null 2>&1 || true" }
 
 ## Session lifecycle
 
-Exit the shell to detach. The session keeps running in the background. To reattach, list, or remove sessions:
+Press `ctrl-]` and then `d` to detach. The session keeps running in the background. When you exit the shell, `min` offers to keep the session or delete it. When files changed, it also offers to save them to an archive before the delete. To reattach, list, or remove sessions:
 
 ```shell
 $ min session attach            # reattach to a session (resolves from the current directory)
 $ min ls                        # list sessions
-$ min session destroy <session> # terminate a session by name or id (or --all)
+$ min box rm --force <box>       # stop and remove a session by name or id
 ```
 
 For running one-shot commands in their own sandbox rather than an interactive session, see [Tasks](./tasks.md).

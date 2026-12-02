@@ -768,7 +768,7 @@ impl BepRefusal {
             Self::SignInRequired { .. } | Self::UnenrolledNode { .. } => "secrets",
             Self::StoreReferenceToSignIn { .. } => "secrets.id",
             Self::StoreHostsOutsideEgress { .. } => {
-                "secrets.store, secrets.id, egress.allow_dns_hosts, config [secret-store-rules] upstream"
+                "secrets.store, secrets.id, egress.allow_dns_hosts, config [secret-store-rules] authorities"
             }
             Self::BrokerScopeNotGithub { .. } => "secrets.source, secrets.scopes",
         }
@@ -1342,11 +1342,13 @@ pub fn store_references(secrets: &SecretGrants) -> impl Iterator<Item = StoreRef
 
 /// Every reason to refuse the store references in `secrets`, in grant name
 /// order (BEP-034, BEP-036). A reference to the GitHub sign-in item is
-/// refused. So is a reference whose rule registers an upstream host that
-/// `egress` does not admit.
+/// refused. So is a reference whose rule registers an authority whose host
+/// `egress` does not admit. A box that [`egress_admits_every_name`] says
+/// reaches every name admits every host, as the GitHub check does.
 #[must_use]
 pub fn store_refusals(
     secrets: &SecretGrants,
+    network: NetworkMode,
     egress: Option<&EgressPolicy>,
     rules: &StoreRules,
     deny: StoreDenySet<'_>,
@@ -1355,6 +1357,7 @@ pub fn store_refusals(
         .and_then(|egress| egress.allow_dns_hosts.as_ref())
         .map(|hosts| hosts.iter().map(|h| normalize_host(h)).collect())
         .unwrap_or_default();
+    let admits_every_name = egress_admits_every_name(network, egress);
     let mut out = Vec::new();
     for reference in store_references(secrets) {
         if deny.is_sign_in_item(reference.id) {
@@ -1366,11 +1369,14 @@ pub fn store_refusals(
             });
             continue;
         }
+        if admits_every_name {
+            continue;
+        }
         let Some(rule) = reference.rule(rules) else {
             continue;
         };
         let mut missing: Vec<String> = Vec::new();
-        for host in rule.upstream_hosts() {
+        for host in rule.authority_hosts() {
             if !allowed.contains(&host) && !missing.contains(&host) {
                 missing.push(host);
             }
@@ -1394,11 +1400,12 @@ pub fn store_refusals(
 /// [`store_refusals`].
 pub fn check_store_references(
     secrets: &SecretGrants,
+    network: NetworkMode,
     egress: Option<&EgressPolicy>,
     rules: &StoreRules,
     deny: StoreDenySet<'_>,
 ) -> Result<(), ActivationRefused> {
-    let refusals = store_refusals(secrets, egress, rules, deny);
+    let refusals = store_refusals(secrets, network, egress, rules, deny);
     if refusals.is_empty() {
         return Ok(());
     }
@@ -2717,7 +2724,7 @@ mod tests {
     fn rule(upstream: &[&str]) -> StoreRuleConfig {
         StoreRuleConfig {
             store: Some("keychain".into()),
-            upstream: upstream.iter().map(ToString::to_string).collect(),
+            authorities: upstream.iter().map(ToString::to_string).collect(),
             header: Some("Authorization".into()),
             prefix: Some("Bearer ".into()),
             basic_auth: None,
@@ -2743,32 +2750,32 @@ mod tests {
     fn store_rule_in_deny_set_is_refused() {
         let rules = rules_from(indoc::indoc! {r#"
             [secret-store-rules.anthropic]
-            upstream = ["api.anthropic.com"]
+            authorities = ["api.anthropic.com"]
             header = "Authorization"
             prefix = "Bearer "
 
             [secret-store-rules.gh]
-            upstream = ["API.GitHub.com.:443"]
+            authorities = ["API.GitHub.com.:443"]
             header = "Authorization"
 
             [secret-store-rules.cache]
-            upstream = ["cache.minimal.dev"]
+            authorities = ["cache.minimal.dev"]
             header = "Authorization"
 
             [secret-store-rules.host]
-            upstream = ["example.com"]
+            authorities = ["example.com"]
             header = "Host"
 
             [secret-store-rules.proxy]
-            upstream = ["example.com"]
+            authorities = ["example.com"]
             header = "proxy-authorization"
 
             [secret-store-rules.cookie]
-            upstream = ["example.com"]
+            authorities = ["example.com"]
             header = "Cookie"
 
             [secret-store-rules.both]
-            upstream = ["example.com"]
+            authorities = ["example.com"]
             header = "x-api-key"
             basic_auth = "password"
         "#});
@@ -2959,7 +2966,7 @@ mod tests {
             assert_eq!(
                 refused.first().map(|r| &r.reason),
                 Some(&StoreRuleRefusal::Malformed {
-                    field: "upstream",
+                    field: "authorities",
                     value: upstream.into()
                 }),
                 "{upstream:?} must be refused"
@@ -3046,8 +3053,14 @@ mod tests {
             "TOKEN".to_string(),
             store_grant("keychain", "dev.minimal.github-sign-in"),
         )]);
-        let err = check_store_references(&secrets, None, &StoreRules::new(), deny())
-            .expect_err("a reference to the sign-in item is refused");
+        let err = check_store_references(
+            &secrets,
+            NetworkMode::OwnIp,
+            None,
+            &StoreRules::new(),
+            deny(),
+        )
+        .expect_err("a reference to the sign-in item is refused");
         assert_eq!(err.exit_code(), REFUSAL_EXIT_CODE);
         assert_eq!(
             err.refusals,
@@ -3074,7 +3087,7 @@ mod tests {
         r.action = Some(StoreAction::Deny);
         assert_eq!(store_consent(&r, true), StoreConsent::Deny);
         let parsed = rules_from(
-            "[secret-store-rules.a]\nupstream = [\"x.example\"]\nheader = \"x-api-key\"\naction = \"ask\"\n",
+            "[secret-store-rules.a]\nauthorities = [\"x.example\"]\nheader = \"x-api-key\"\naction = \"ask\"\n",
         );
         assert_eq!(store_consent(&parsed["a"], false), StoreConsent::Deny);
     }
@@ -3088,6 +3101,47 @@ mod tests {
         assert!(PROJECT_STORE_RULES_IGNORED.contains("[secret-store-rules]"));
         assert!(PROJECT_STORE_RULES_IGNORED.contains("is ignored"));
         assert!(PROJECT_STORE_RULES_IGNORED.contains("config.toml"));
+    }
+
+    /// BEP-036: with no egress section, a `host_ip` box admits every
+    /// registered upstream host, as the GitHub check does (BEP-008). A box
+    /// in any other mode admits none of them. The sign-in item is refused
+    /// in every mode.
+    #[test]
+    fn store_reference_with_rule_and_no_egress() {
+        let rules = StoreRules::from([("claude".to_string(), rule(&["api.example.com"]))]);
+        let secrets =
+            SecretGrants::from([("CLAUDE".to_string(), store_grant("keychain", "claude"))]);
+        assert!(
+            check_store_references(&secrets, NetworkMode::HostNet, None, &rules, deny()).is_ok()
+        );
+        for network in [NetworkMode::OwnIp, NetworkMode::NoNet] {
+            let err = check_store_references(&secrets, network, None, &rules, deny())
+                .expect_err("a box with no egress section admits no name");
+            assert_eq!(err.exit_code(), REFUSAL_EXIT_CODE);
+            assert_eq!(
+                err.refusals,
+                vec![BepRefusal::StoreHostsOutsideEgress {
+                    grant: "CLAUDE".into(),
+                    missing: vec!["api.example.com".into()],
+                }],
+                "{network:?}"
+            );
+        }
+        let sign_in = SecretGrants::from([(
+            "TOKEN".to_string(),
+            store_grant("keychain", "dev.minimal.github-sign-in"),
+        )]);
+        for network in [NetworkMode::HostNet, NetworkMode::OwnIp, NetworkMode::NoNet] {
+            let refusals = store_refusals(&sign_in, network, None, &rules, deny());
+            assert!(
+                matches!(
+                    refusals.as_slice(),
+                    [BepRefusal::StoreReferenceToSignIn { .. }]
+                ),
+                "{network:?}: {refusals:?}"
+            );
+        }
     }
 
     const STORE_HOSTS: &[&str] = &["api.anthropic.com", "mcp.linear.app", "mcp.sentry.dev"];
@@ -3123,7 +3177,8 @@ mod tests {
                 .filter(|h| !allowed.contains(h))
                 .map(|h| (*h).to_string())
                 .collect();
-            match check_store_references(&secrets, Some(&egress), &rules, deny()) {
+            // An egress section decides by what it lists, on a host_ip box too.
+            match check_store_references(&secrets, NetworkMode::HostNet, Some(&egress), &rules, deny()) {
                 Ok(()) => prop_assert!(missing.is_empty()),
                 Err(err) => {
                     prop_assert_eq!(err.exit_code(), REFUSAL_EXIT_CODE);
@@ -3138,7 +3193,9 @@ mod tests {
             }
             // A reference with no rule registers nothing to check.
             let other = SecretGrants::from([("X".to_string(), store_grant("keychain", "other"))]);
-            prop_assert!(check_store_references(&other, None, &rules, deny()).is_ok());
+            prop_assert!(
+                check_store_references(&other, NetworkMode::OwnIp, None, &rules, deny()).is_ok()
+            );
         }
     }
 }

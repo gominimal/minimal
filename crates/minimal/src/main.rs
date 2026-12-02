@@ -63,9 +63,8 @@ async fn run() -> ExitCode {
 
     // Publish `--vm` before any path resolution, so the socket, the state dir,
     // and any autospawn all name the same VM (NET-052).
-    if let Err(e) = cli.global_args.publish_vm_name() {
-        eprintln!("error: {e:#}");
-        return ExitCode::FAILURE;
+    if let Some(code) = answer_vm_name(&cli.global_args, &mut std::io::stderr()) {
+        return code;
     }
 
     // OTel export (opt-in: MINIMAL_TELEMETRY=1 plus an OTLP endpoint; see
@@ -170,6 +169,27 @@ async fn run() -> ExitCode {
     }
     ExitCode::SUCCESS
 }
+
+/// Publish `--vm` before the command runs. A name the naming rule refuses
+/// is a usage error, so it ends with exit 2, as a command line `min` cannot
+/// parse does (BCLI-034). The text is unchanged. `None` means the run goes
+/// on.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "a closed stderr has no reader left to tell; the exit status is \
+              the failure's answer either way"
+)]
+fn answer_vm_name(
+    global_args: &minimal::GlobalArgs,
+    stderr: &mut dyn std::io::Write,
+) -> Option<ExitCode> {
+    let e = global_args.publish_vm_name().err()?;
+    let _ = writeln!(stderr, "error: {e:#}");
+    Some(ExitCode::from(USAGE_EXIT_CODE))
+}
+
+/// The exit code of a usage error in the architecture's exit-code table.
+const USAGE_EXIT_CODE: u8 = 2;
 
 /// How a failed run ends: the exit code, and what goes to `stderr`. The run's
 /// stdout is not a parameter, so a failure writes nothing there.
@@ -332,9 +352,10 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if e.downcast_ref::<minimal::task::TaskFileInvalid>().is_some() {
         return minimal::task::TaskFileInvalid::EXIT_CODE;
     }
-    // BCLI-058: `min box rename` to a name BOX-010 refuses.
-    if e.downcast_ref::<minimal::BoxRenameRefusal>().is_some() {
-        return minimal::BoxRenameRefusal::EXIT_CODE;
+    // BCLI-058: `min box rename` to a name BOX-010 refuses: 3 for a name
+    // that breaks a naming rule (BOX-007), 2 for a name another box has.
+    if let Some(refusal) = e.downcast_ref::<minimal::BoxRenameRefusal>() {
+        return refusal.exit_code();
     }
     // BCLI-074: `min box restart` refused, such as for a box that runs to
     // completion (exit 2). The refusal carries its own code, never 0.
@@ -842,6 +863,7 @@ mod tests {
         let cmd = Some(Command::Task(minimal::TaskArgs {
             command: minimal::TaskCommand::Run(minimal::TaskRunArgs {
                 task: "build".to_string(),
+                name: None,
                 network: None,
                 egress: minimal::EgressArgs::default(),
                 other: minimal::BoxOverrideArgs::default(),
@@ -1199,7 +1221,12 @@ mod tests {
             let cli = minimal::Cli {
                 global_args: minimal::GlobalArgs::default(),
                 command: Some(Command::Box(minimal::BoxArgs {
-                    command: minimal::BoxCommand::List(minimal::BoxListArgs { all: false, output }),
+                    command: minimal::BoxCommand::List(minimal::BoxListArgs {
+                        all: false,
+                        box_type: None,
+                        parent: None,
+                        output,
+                    }),
                 })),
             };
             assert_eq!(machine_output_mode(&cli), machine);
@@ -1439,7 +1466,6 @@ mod tests {
                 2,
             ),
             (StartEntryRefusal::DefaultBlocked { box_type: None }, 2),
-            (StartEntryRefusal::NameUnsupported { entry: entry() }, 2),
             (StartEntryRefusal::TaskNotInTasks { entry: entry() }, 2),
             (
                 StartEntryRefusal::UnsupportedType {
@@ -1980,6 +2006,164 @@ mod tests {
         assert!(!printed.contains("Cannot show the spec"), "{printed}");
     }
 
+    /// A variable that a selected loadout sets to another value than the
+    /// entry does refuses the start with exit 3. The refusal names the two
+    /// layers, as the expansion's labels name them, and not that the
+    /// project's `minimal.toml` does not load (#3852).
+    #[test]
+    fn loadout_var_conflict_does_not_say_the_project_file_does_not_load() {
+        let conflict = || mfile::Error::LoadoutVarConflict {
+            name: "EDITOR".to_owned(),
+            first: "`[sessions.default]` in minimal.toml".to_owned(),
+            second: "the loadout `mine`".to_owned(),
+        };
+        let want = "The variable `EDITOR` has two different values. `[sessions.default]` \
+                    in minimal.toml sets one value, and the loadout `mine` sets the other.";
+        for (e, lead) in [
+            (
+                anyhow::Error::new(minimal::ProjectFileInvalid { error: conflict() }),
+                "Cannot start the box: ",
+            ),
+            (
+                anyhow::Error::new(minimal::SpecFileInvalid { error: conflict() }),
+                "Cannot show the spec: ",
+            ),
+        ] {
+            let mut stderr = Vec::new();
+            let code = answer_failure(&e, false, false, None, &mut stderr);
+            let printed = String::from_utf8(stderr).unwrap();
+            assert_eq!(code, ExitCode::from(3), "{printed}");
+            assert!(printed.contains(&format!("{lead}{want}")), "{printed}");
+            assert!(!printed.contains("does not load"), "{printed}");
+        }
+    }
+
+    /// Every refusal that `is_in_project_file` places outside the project's
+    /// file prints with no project-file lead, on the create and on `min box
+    /// spec`, and exits 3. Each case is a variant and a layer the predicate
+    /// answers false for (#3852).
+    #[test]
+    fn refusals_outside_the_project_file_print_no_project_file_lead() {
+        let var_key = |key: &str, table: Option<&str>, file: &str| mfile::Error::RetiredVarKey {
+            key: key.to_owned(),
+            table: table.map(str::to_owned),
+            file: file.to_owned(),
+            in_project_file: false,
+        };
+        let var_name = |table: Option<&str>, file: &str| mfile::Error::InvalidVarName {
+            name: "my.var".to_owned(),
+            table: table.map(str::to_owned),
+            file: file.to_owned(),
+            in_project_file: false,
+        };
+        type Make = Box<dyn Fn() -> mfile::Error>;
+        let cases: Vec<(&str, Make)> = vec![
+            (
+                "a loadout that sets loadout_mode",
+                Box::new(|| mfile::Error::LoadoutSetsLoadoutMode {
+                    loadout: Some("mine".to_owned()),
+                }),
+            ),
+            (
+                "--loadout on a sealed box",
+                Box::new(|| mfile::Error::NamedLoadoutOnSealedBox {
+                    loadouts: vec!["mine".to_owned()],
+                    layer: None,
+                    entry: "[sessions.default]".to_owned(),
+                    held_by: None,
+                }),
+            ),
+            (
+                "a loadout variable clash",
+                Box::new(|| mfile::Error::LoadoutVarConflict {
+                    name: "EDITOR".to_owned(),
+                    first: "`[sessions.default]` in minimal.toml".to_owned(),
+                    second: "the loadout `mine`".to_owned(),
+                }),
+            ),
+            (
+                "a retired key in a loadout file",
+                Box::new(move || var_key("vars", None, "the loadout file /tmp/l.toml")),
+            ),
+            (
+                "a misnamed variable in a loadout file",
+                Box::new(move || var_name(None, "the loadout file /tmp/l.toml")),
+            ),
+            (
+                "a retired key in a built-in box type",
+                Box::new(move || var_key("vars", None, "the built-in `session` box type")),
+            ),
+            (
+                "a misnamed variable from a command-line flag",
+                Box::new(move || var_name(None, "a command-line flag")),
+            ),
+            (
+                "a spec key a loadout sets",
+                Box::new(|| mfile::Error::InvalidSpecKey {
+                    key: "pty_enabled".to_owned(),
+                    layer: "the loadout `mine`".to_owned(),
+                    problem: mfile::SpecKeyProblem::Unknown,
+                    in_project_file: false,
+                }),
+            ),
+        ];
+        for (what, make) in cases {
+            let error = make();
+            assert!(!error.is_in_project_file(), "{what}: {error:?}");
+            for (wrapped, lead) in [
+                (
+                    anyhow::Error::new(minimal::ProjectFileInvalid { error: make() }),
+                    "Cannot start the box: ",
+                ),
+                (
+                    anyhow::Error::new(minimal::SpecFileInvalid { error: make() }),
+                    "Cannot show the spec: ",
+                ),
+            ] {
+                let mut stderr = Vec::new();
+                let code = answer_failure(&wrapped, false, false, None, &mut stderr);
+                let printed = String::from_utf8(stderr).unwrap();
+                assert_eq!(code, ExitCode::from(3), "{what}: {printed}");
+                assert!(
+                    printed.contains(&format!("{lead}{error}")),
+                    "{what}: {printed}"
+                );
+                assert!(!printed.contains("does not load"), "{what}: {printed}");
+            }
+        }
+    }
+
+    /// A retired variable key refuses with the project-file lead when
+    /// `minimal.toml` sets it, and without it when a loadout file does.
+    #[test]
+    fn retired_var_key_says_the_project_file_does_not_load_only_for_minimal_toml() {
+        let printed = |file: &str, in_project_file| {
+            let error = mfile::Error::RetiredVarKey {
+                key: "vars".to_owned(),
+                table: None,
+                file: file.to_owned(),
+                in_project_file,
+            };
+            let e = anyhow::Error::new(minimal::ProjectFileInvalid { error });
+            let mut stderr = Vec::new();
+            answer_failure(&e, false, false, None, &mut stderr);
+            String::from_utf8(stderr).unwrap()
+        };
+        let project = printed("minimal.toml", true);
+        assert!(
+            project.contains("Cannot start the box: the project's minimal.toml does not load: "),
+            "{project}"
+        );
+        let loadout = printed("the loadout file /tmp/l.toml", false);
+        assert!(
+            loadout.contains(
+                "Cannot start the box: the loadout file /tmp/l.toml sets `vars` at its top level."
+            ),
+            "{loadout}"
+        );
+        assert!(!loadout.contains("does not load"), "{loadout}");
+    }
+
     /// `min box spec` of a project whose `minimal.toml` does not load says
     /// that the spec cannot show, not that the box cannot start, and the
     /// run ends with exit 3.
@@ -2033,5 +2217,129 @@ mod tests {
 
         let other = anyhow::anyhow!("something else");
         assert!(!is_broken_pipe(&other));
+    }
+
+    /// BCLI-034: each error kind ends with the exit code the exit-code
+    /// table gives it, and the machine-mode object names the same kind.
+    /// The [proposed] rows (8, `insufficient_resources`, and 5's provider
+    /// quota) are outside the requirement, so they are not pinned here.
+    #[test]
+    fn exit_code_table() {
+        let address = |s: &str| s.to_owned();
+        let daemon = |code: &str, exit_code: u8| {
+            anyhow::Error::new(minimal::DaemonCreateRefusal {
+                message: "Cannot create the box.".to_string(),
+                code: Some(code.to_string()),
+                exit_code,
+                hint: String::new(),
+            })
+        };
+        let rows: Vec<(anyhow::Error, &str, u8)> = vec![
+            (
+                anyhow::Error::from(minimal::BoxAddressRefusal::Ambiguous {
+                    name: address("web"),
+                    candidates: Vec::new(),
+                }),
+                "ambiguous",
+                2,
+            ),
+            (
+                anyhow::Error::from(minimal::BoxAddressRefusal::NotFound {
+                    address: address("web"),
+                }),
+                "not_found",
+                4,
+            ),
+            (
+                minimal_client::box_registration::HostUnreachable::error("no answer"),
+                "host_unreachable",
+                7,
+            ),
+            // `min box` on a host that is not running, and on one that did
+            // not answer its probe, as `address.rs` types them.
+            (
+                minimal_client::box_registration::HostUnreachable::error(
+                    "Host local-minvmd0 is not running.",
+                ),
+                "host_unreachable",
+                7,
+            ),
+            (
+                minimal_client::box_registration::HostUnreachable::over(
+                    anyhow::anyhow!("connect to daemon at /x/ssh.sock: refused"),
+                    "Could not reach host local-minvmd0.",
+                ),
+                "host_unreachable",
+                7,
+            ),
+            (
+                daemon(boxes::core::bep::GITHUB_SIGN_IN_REQUIRED, 3),
+                "github_sign_in_required",
+                3,
+            ),
+            (
+                daemon(boxes::core::bep::GATEHOUSE_UNENROLLED_NODE, 5),
+                "gatehouse_unenrolled_node",
+                5,
+            ),
+            (
+                anyhow::Error::new(minimal::BoxTimedOut::ended("web")),
+                "timeout",
+                124,
+            ),
+            (
+                anyhow::Error::new(minimal::BoxExecTimedOut::exec("web", 30)),
+                "timeout",
+                124,
+            ),
+            (
+                anyhow::Error::new(minimal::BoxTimedOut::waited(
+                    Some("web"),
+                    "0190a3c4-0000-7000-8000-000000000000",
+                    "30s",
+                )),
+                "wait_timeout",
+                124,
+            ),
+            (
+                anyhow::Error::new(std::io::Error::other("no space left on device"))
+                    .context(minimal::OutputWriteError),
+                "output_failed",
+                1,
+            ),
+            (anyhow::anyhow!("something else"), "unspecified", 1),
+        ];
+        for (err, kind, exit) in rows {
+            assert_eq!(failure_exit_code(&err), exit, "{err:#}");
+            let MachineModeAnswer::Object(failure) = machine_mode_answer(&err) else {
+                panic!("a failure is an error object: {err:#}");
+            };
+            assert_eq!(failure.code(), kind, "{err:#}");
+            // Both output modes end with the same code.
+            for machine in [false, true] {
+                assert_eq!(
+                    answer_failure(&err, machine, false, None, &mut Vec::new()),
+                    ExitCode::from(exit),
+                    "{err:#}"
+                );
+            }
+        }
+    }
+
+    /// BCLI-034: a `--vm` name the naming rule refuses is a usage error. It
+    /// ends with 2 before the command runs, and keeps its text.
+    #[test]
+    fn exit_code_table_invalid_vm_name_is_usage() {
+        let cli = minimal::Cli::try_parse_from(["min", "--vm=-bad", "version"])
+            .expect("the flag parses, and the name is checked after");
+        let mut stderr = Vec::new();
+        assert_eq!(
+            answer_vm_name(&cli.global_args, &mut stderr),
+            Some(ExitCode::from(2))
+        );
+        let text = String::from_utf8(stderr).unwrap();
+        assert!(text.starts_with("error: --vm: "), "{text}");
+        let cli = minimal::Cli::try_parse_from(["min", "version"]).unwrap();
+        assert_eq!(answer_vm_name(&cli.global_args, &mut Vec::new()), None);
     }
 }

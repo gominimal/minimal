@@ -86,8 +86,44 @@ impl ControlChannel {
     /// switch directly, and the unbind is its own job.
     #[must_use]
     pub fn host_unbinds_declared_forwards(&self) -> bool {
+        #[cfg(test)]
+        if let Self::Unix(sock) = self
+            && VM_HOST_GATE_SEAM
+                .lock()
+                .expect("the vm host gate seam lock poisoned")
+                .contains(sock)
+        {
+            return true;
+        }
         matches!(self, Self::Vsock { .. })
     }
+}
+
+/// The switch control sockets a test serves as a VM host's gated forwarder:
+/// the harness reaches its switch over a unix socket, and a channel there
+/// reads as native unless its socket is seeded here
+/// ([`seed_vm_host_gate_for_tests`]).
+#[cfg(test)]
+static VM_HOST_GATE_SEAM: std::sync::LazyLock<Mutex<HashSet<std::path::PathBuf>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Makes the unix control channel at `control_socket` read as a VM host's
+/// (tests only), so a box on that switch takes the VM-backed paths.
+#[cfg(test)]
+pub(crate) fn seed_vm_host_gate_for_tests(control_socket: &std::path::Path) {
+    VM_HOST_GATE_SEAM
+        .lock()
+        .expect("the vm host gate seam lock poisoned")
+        .insert(control_socket.to_path_buf());
+}
+
+/// Clears what [`seed_vm_host_gate_for_tests`] seeded (tests only).
+#[cfg(test)]
+pub(crate) fn clear_vm_host_gate_for_tests(control_socket: &std::path::Path) {
+    VM_HOST_GATE_SEAM
+        .lock()
+        .expect("the vm host gate seam lock poisoned")
+        .remove(control_socket);
 }
 
 /// gvproxy's wire spelling of an [`IpProto`] in a forwarder request.
@@ -534,9 +570,32 @@ pub async fn bind_declared_at_publish(
     yielded: &[super::dns::SharedPortCollision],
     holder_of: &(dyn Fn(u16) -> minimald_rpc::PortHolder + Sync),
 ) -> io::Result<Vec<PortForwarder>> {
-    apply_declared(
+    bind_declared_on(
         control,
         control.host_unbinds_declared_forwards(),
+        published,
+        switch_address,
+        ingress,
+        yielded,
+        holder_of,
+    )
+    .await
+}
+
+/// [`bind_declared_at_publish`], with `host_holds_listeners` given by the
+/// caller, so a test can drive the activation bind over a unix socket.
+async fn bind_declared_on(
+    control: &ControlChannel,
+    host_holds_listeners: bool,
+    published: Ipv4Addr,
+    switch_address: Ipv4Addr,
+    ingress: &IngressPolicy,
+    yielded: &[super::dns::SharedPortCollision],
+    holder_of: &(dyn Fn(u16) -> minimald_rpc::PortHolder + Sync),
+) -> io::Result<Vec<PortForwarder>> {
+    apply_declared(
+        control,
+        host_holds_listeners,
         published,
         switch_address,
         ingress,
@@ -1788,9 +1847,10 @@ async fn post_json_reply_within<T: Serialize>(
     // closing the connection. On the KVM libkrun `add_vsock_port2(listen=false)`
     // shuttle, a server-initiated close drops the still-buffered response bytes as
     // it propagates to the guest (the guest reads an immediate EOF → 0 bytes →
-    // `malformed gvproxy status line: ""`, even though the forward *was* applied —
-    // G-N8). Keeping the connection open lets the response drain to the guest,
-    // which then reads exactly `Content-Length` bytes and closes from its side.
+    // "the control connection closed before any answer came back", even though
+    // the forward *was* applied — G-N8). Keeping the connection open lets the
+    // response drain to the guest, which then reads exactly `Content-Length`
+    // bytes and closes from its side.
     request.extend_from_slice(format!("POST {path} HTTP/1.1\r\n").as_bytes());
     request.extend_from_slice(b"Host: localhost\r\n");
     request.extend_from_slice(b"Content-Type: application/json\r\n");
@@ -1908,8 +1968,16 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         }
         let n = stream.read(&mut buf).await?;
         if n == 0 {
-            // EOF before headers completed — the empty-reply symptom the
-            // keep-alive framing is meant to avoid; surface it as-is.
+            // EOF before any byte of an answer: the far end closed without
+            // answering. On a VM host that is also how the host's egress
+            // gate refuses a request it does not admit.
+            if response.is_empty() {
+                return Err(io::Error::other(
+                    "the control connection closed before any answer came back",
+                ));
+            }
+            // EOF after part of the head: the caller reads what came and
+            // names the malformed status line or headers.
             return Ok(response);
         }
         response.extend_from_slice(&buf[..n]);
@@ -2812,6 +2880,32 @@ mod tests {
         assert_eq!(parse_status_code(&resp).unwrap(), 200);
         assert_eq!(body_after_headers(&resp), b"WEB_OK");
         drop(server.await.unwrap());
+    }
+
+    /// A peer that takes the request and closes without a byte of answer, as
+    /// the VM host's egress gate does for a request it refuses, is said as
+    /// that: not as a malformed empty status line.
+    #[tokio::test]
+    async fn exchange_says_the_connection_closed_before_an_answer() {
+        let (client, mut server) = tokio::io::duplex(1024);
+        let server = crate::traced::spawn(async move {
+            let mut buf = [0u8; 256];
+            let _ = server.read(&mut buf).await.unwrap();
+            drop(server);
+        });
+
+        let err = exchange(
+            client,
+            b"POST /services/dns/add HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await
+        .expect_err("a close with no answer is an error");
+        server.await.unwrap();
+
+        assert_eq!(
+            err.to_string(),
+            "the control connection closed before any answer came back"
+        );
     }
 
     // ---- NET-123's forwarder-conducted range probe -----------------------
@@ -3969,8 +4063,8 @@ mod tests {
 
         use super::super::{
             ControlChannel, IngressPolicy, PORT_HELD_BINDS, PORT_HELD_RETRY, PortMapping,
-            apply_declared, apply_ingress, host_ports_in_use, is_address_in_use, port_held_by,
-            port_in_use_refusal,
+            apply_declared, apply_ingress, bind_declared_on, host_ports_in_use, is_address_in_use,
+            port_held_by, port_in_use_refusal,
         };
         use super::forwarder_probe::read_request;
 
@@ -4131,6 +4225,70 @@ mod tests {
                 asked[0].contains("\"local\":\"127.0.64.9:18999\"")
                     && asked[0].contains("\"remote\":\"100.64.128.10:80\""),
                 "the bind names the published address and the handed switch address: {asked:?}"
+            );
+        }
+
+        /// NET-121 on a VM-backed host: the activation's bind entry
+        /// ([`bind_declared_at_publish`], driven through its seam) binds the
+        /// declared forward toward the handed switch address. The box's
+        /// later attach posts the same expose. The switch answers that the
+        /// listener is already bound, because the forward the activation
+        /// bound still holds the port, and the attach takes it as the box's
+        /// own. So a later attach does not fail on the port. The
+        /// finalize's choice of this entry on a VM-backed host is proved by
+        /// `a_vm_backed_activation_binds_declared_forwards_before_active` in
+        /// `box_actor/tests.rs`.
+        #[tokio::test]
+        async fn declared_ingress_bound_at_activation() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let sock = dir.path().join("gvproxy.sock");
+            let forwarder = forwarder_answering_in_turn(
+                sock.clone(),
+                vec![(200, ""), (500, "proxy already running\n")],
+            );
+            let control = ControlChannel::Unix(sock);
+            let holder_of = |_| minimald_rpc::PortHolder::Host;
+            let activated = bind_declared_on(
+                &control,
+                true,
+                PUBLISHED,
+                LEASE,
+                &ingress(&[18080]),
+                &[],
+                &holder_of,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("the activation must bind the port: {e}"));
+            assert_eq!(activated.len(), 1, "the activation binds the forward");
+            assert_eq!(activated[0].local(), "127.0.64.9:18080");
+            let attached = apply_declared(
+                &control,
+                true,
+                PUBLISHED,
+                LEASE,
+                &ingress(&[18080]),
+                None,
+                &[],
+                &holder_of,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("the attach must take the bound forward: {e}"));
+            assert_eq!(attached.len(), 1, "the attach tracks the forward");
+            assert_eq!(attached[0].local(), "127.0.64.9:18080");
+            let asked = forwarder.await.expect("the fake forwarder ran");
+            assert_eq!(
+                asked.len(),
+                2,
+                "one expose per round, no rollback: {asked:?}"
+            );
+            assert!(
+                asked[0].contains("\"local\":\"127.0.64.9:18080\"")
+                    && asked[0].contains("\"remote\":\"100.64.128.10:80\""),
+                "the activation binds the published address toward the switch: {asked:?}"
+            );
+            assert_eq!(
+                asked[0], asked[1],
+                "the attach asks for the forward the activation bound"
             );
         }
 

@@ -70,6 +70,14 @@ use boxes::{DynamicIngress, EgressPolicy, IpProto};
 use switch::SwitchSubnet;
 
 use crate::bep_attach::BoxId;
+use crate::net::host_exposures::HostExposure;
+use crate::net::kernel_config::{
+    Diverged, KernelConfig, MemberFacts, Poisoned, RowFacts, RowShape, Unrecorded, recordable,
+    unpoisoned,
+};
+use netcore::frame::Facts;
+use netcore::ingress::Heard;
+use netcore::split::IngressFor;
 
 /// The per-row cap on runtime-admitted ports (NET-138): the row's
 /// runtime-published set answers to this bound, so a report storm cannot
@@ -187,6 +195,17 @@ pub const HOST_IP_IDS_FILE: &str = "box-host-ip-ids.json";
 /// The persisted `host_ip` ids' format version. A file of any other
 /// version is set aside and reloads no id, like one that does not parse.
 const HOST_IP_IDS_FILE_VERSION: u32 = 1;
+
+/// The file the registry persists the kind of each build row's creation
+/// to ([`BuildRow`]), by box id, beside [`REGISTRY_FILE`]. A file of its
+/// own, for the same reason as [`HELD_NAMES_FILE`]: a daemon that predates
+/// build rows still reads the registry file, and reads a build row's
+/// creation there as an ordinary box's.
+pub const BUILD_ROWS_FILE: &str = "box-build-rows.json";
+
+/// The persisted build rows' format version. A file of any other version
+/// is set aside and reloads no build row, like one that does not parse.
+const BUILD_ROWS_FILE_VERSION: u32 = 1;
 
 /// The file the registry persists each held `host_ip` box's declared egress
 /// policy and credentialed lane to ([`BoxRegistry::admit_host_ip_box`]),
@@ -504,6 +523,19 @@ pub struct BoxRecord {
     /// The task addresses filed with this box ([`Self::task_row_of`]):
     /// empty for a task row, and for a box that registered none.
     task_addrs: Vec<Ipv4Addr>,
+    /// This record's own number ([`record_generation`]): no other record
+    /// built in this process has it. The network kernel's configuration
+    /// keeps it for the row it holds at the address, so the gate can tell
+    /// whether the row it reads is the one the kernel decided for.
+    /// Bookkeeping: not compared.
+    generation: u64,
+}
+
+/// A number no record built before it in this process has, for
+/// [`BoxRecord::generation`].
+fn record_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// A row's liveness as the host reads it at its end of the box's
@@ -530,6 +562,10 @@ pub struct BoxRecord {
 struct RowLiveness {
     carriers: usize,
     detached_since: Option<Instant>,
+    /// The row is a host-address box's build row (NET-169): no box attaches
+    /// to it between builds, so no detach grace ends it. The box's retirement
+    /// does ([`BoxRegistry::withdraw_build_row`]).
+    stays_detached: bool,
     /// When its creator reinstated the row, while no relay has carried it
     /// since ([`RESUME_ATTACH_BOUND`]). Never set on a row that stood when
     /// it was resumed.
@@ -632,6 +668,13 @@ impl BoxRecord {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::from(name);
     }
 
+    /// This record's own number: equal for two reads exactly when both read
+    /// this record.
+    #[must_use]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Whether a frame of the box ever crossed the gate under this row
     /// ([`BoxTable::carry`]).
     #[must_use]
@@ -658,6 +701,9 @@ impl BoxRecord {
             return None;
         }
         let liveness = self.liveness();
+        if liveness.stays_detached {
+            return None;
+        }
         let past = |since: Option<Instant>, bound| {
             since.filter(|since| now.saturating_duration_since(*since) >= bound)
         };
@@ -666,6 +712,14 @@ impl BoxRecord {
                 .then(|| past(liveness.resumed_since, RESUME_ATTACH_BOUND).map(|_| now))
                 .flatten()
         })
+    }
+
+    /// Holds the row as a build row (NET-169): no detach grace and no resume
+    /// bound ends it.
+    fn hold_as_build_row(&self) {
+        let mut liveness = self.liveness();
+        liveness.stays_detached = true;
+        liveness.resumed_since = None;
     }
 
     fn liveness(&self) -> MutexGuard<'_, RowLiveness> {
@@ -817,8 +871,8 @@ impl BoxRecord {
     /// guest's reports fill ([`RowRuntime`]) is not read. A row with no
     /// egress declaration (the node namespace's among them, which carries
     /// every host-address box's frames) is never deny-all. The host-side
-    /// gate reads this to drop a deny-all box's DNS queries for names
-    /// outside the box zone ([`crate::net::dns_pins::deny_all_refusal`]).
+    /// gate's DNS refusal for a row that names nothing is the network
+    /// kernel's (`Arm::RowDns`), which reads the row's declaration itself.
     #[must_use]
     pub fn is_deny_all(&self) -> bool {
         self.deny_all
@@ -1061,6 +1115,21 @@ pub struct ClientBoxSpec {
     pub dynamic_allowed_range: Option<(u16, u16)>,
 }
 
+/// What a build row is for (NET-165, NET-169). A build row is not a box: no
+/// listing shows it, and no detach grace ends it. The kind persists in
+/// [`BUILD_ROWS_FILE`], so a row reloaded after a restart is still known as
+/// one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildRow {
+    /// The row a host-address box's own builds attach under. The box's
+    /// retirement withdraws it ([`BoxRegistry::withdraw_build_row`]).
+    Requester,
+    /// The row of one build grant. Its grant lives only in this process, so
+    /// a reload retires the row ([`BoxRegistry::persisting_to`]).
+    Grant,
+}
+
 /// One client box's creation as the registry keeps it past its row and
 /// persists it ([`BoxRegistry::persisting_to`]): the declaration its
 /// creator registered — never a fact the guest reported (NET-138) — with
@@ -1100,6 +1169,10 @@ struct Creation {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     task_addresses: Vec<Ipv4Addr>,
     standing: bool,
+    /// The kind of build row the creation is, when it is one. It persists
+    /// in [`BUILD_ROWS_FILE`], never in the registry file.
+    #[serde(skip)]
+    build_row: Option<BuildRow>,
 }
 
 impl Creation {
@@ -1122,6 +1195,7 @@ impl Creation {
             dynamic_allowed_range: spec.dynamic_allowed_range,
             task_addresses,
             standing: true,
+            build_row: None,
         }
     }
 
@@ -1215,6 +1289,23 @@ struct HostIpIdsFile {
     credentialed: Vec<boxes::BoxId>,
 }
 
+/// The persisted build rows ([`BUILD_ROWS_FILE`]): its format version,
+/// then each build row's box id and kind.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuildRowsFile {
+    version: u32,
+    build_rows: Vec<BuildRowEntry>,
+}
+
+/// One build row in [`BuildRowsFile`].
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuildRowEntry {
+    box_id: minimald_rpc::BoxId,
+    kind: BuildRow,
+}
+
 /// The persisted `host_ip` rules ([`HOST_IP_RULES_FILE`]): its format
 /// version, then one entry per box whose rules are held.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -1238,13 +1329,13 @@ struct HostIpRulesEntry {
 
 /// Writes `file` to `path` the one way any of the registry's persisted
 /// files — the box registry ([`REGISTRY_FILE`]), its held names
-/// ([`HELD_NAMES_FILE`]) and its `host_ip` ids ([`HOST_IP_IDS_FILE`]) — is
-/// ever written: to a sibling temporary file
+/// ([`HELD_NAMES_FILE`]), its `host_ip` ids ([`HOST_IP_IDS_FILE`]) and its
+/// build rows ([`BUILD_ROWS_FILE`]) — is ever written: to a sibling temporary file
 /// created afresh with mode 0600 — what they hold names this user's boxes
 /// and sessions, which is no other user's to read — synced, then renamed
 /// over `path`, and the directory synced, so a crash at any point leaves
 /// either the old file or the new one, whole, and never a partial one.
-fn write_registry_file(
+pub(crate) fn write_registry_file(
     path: &std::path::Path,
     file: &impl serde::Serialize,
 ) -> std::io::Result<()> {
@@ -1325,7 +1416,10 @@ pub struct PersistedBox {
 /// cannot be read, that does not parse, or that is of another version than
 /// [`REGISTRY_FILE_VERSION`] reads as no boxes, and it is never written,
 /// renamed or set aside. The daemon that owns the file decides what to do
-/// with it on its next start. Each box id is listed once, in file order.
+/// with it on its next start. Each box id is listed once, in file order. A
+/// build row ([`BuildRow`]) is not a box and is not listed: the ids in
+/// [`BUILD_ROWS_FILE`] are left out, and a build rows file that cannot be
+/// used leaves nothing out.
 #[must_use]
 pub fn persisted_box_names(state_dir: &std::path::Path) -> Vec<PersistedBox> {
     #[derive(serde::Deserialize)]
@@ -1343,9 +1437,18 @@ pub fn persisted_box_names(state_dir: &std::path::Path) -> Vec<PersistedBox> {
     let Ok(file) = serde_json_lenient::from_slice::<RegistryFile>(&bytes) else {
         return Vec::new();
     };
+    let build_rows: std::collections::HashSet<minimald_rpc::BoxId> =
+        std::fs::read(state_dir.join(BUILD_ROWS_FILE))
+            .ok()
+            .and_then(|bytes| serde_json_lenient::from_slice::<BuildRowsFile>(&bytes).ok())
+            .filter(|file| file.version == BUILD_ROWS_FILE_VERSION)
+            .map(|file| file.build_rows.into_iter().map(|row| row.box_id).collect())
+            .unwrap_or_default();
     let mut seen = std::collections::HashSet::new();
     file.boxes
         .into_iter()
+        // A build row is not a box (NET-169): no listing shows it.
+        .filter(|creation| !build_rows.contains(&creation.box_id))
         .filter(|creation| seen.insert(creation.box_id))
         .map(|creation| PersistedBox {
             name: creation.name,
@@ -1508,6 +1611,67 @@ fn read_host_ip_ids_file(path: &std::path::Path) -> HostIpIds {
         ),
     }
     HostIpIds::default()
+}
+
+/// The build rows last written at `path`, for [`BoxRegistry::persist`] to
+/// keep until the registry file no longer holds them: none when the file is
+/// missing or unusable. It never sets a file aside; a start already has
+/// ([`read_build_rows_file`]).
+fn read_build_rows_quietly(path: &std::path::Path) -> Vec<BuildRowEntry> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json_lenient::from_slice::<BuildRowsFile>(&bytes).ok())
+        .filter(|file| file.version == BUILD_ROWS_FILE_VERSION)
+        .map(|file| file.build_rows)
+        .unwrap_or_default()
+}
+
+/// Reads the build rows persisted at `path`, each box id's kind: none when
+/// there is no file yet. A file that cannot be read, does not parse, or is
+/// of another version than [`BUILD_ROWS_FILE_VERSION`] reloads no build row
+/// and is renamed aside under the same `.unusable-<unix seconds>` suffix,
+/// said as an error line. Its build rows then reload as ordinary boxes.
+fn read_build_rows_file(path: &std::path::Path) -> BTreeMap<BoxId, BuildRow> {
+    let why = match std::fs::read(path) {
+        Ok(bytes) => match serde_json_lenient::from_slice::<BuildRowsFile>(&bytes) {
+            Ok(file) if file.version == BUILD_ROWS_FILE_VERSION => {
+                return file
+                    .build_rows
+                    .into_iter()
+                    .map(|row| (row.box_id.to_bytes(), row.kind))
+                    .collect();
+            }
+            Ok(file) => format!(
+                "version {}, this build reads {BUILD_ROWS_FILE_VERSION}",
+                file.version
+            ),
+            Err(error) => error.to_string(),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+        Err(error) => error.to_string(),
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(format!(".unusable-{stamp}"));
+    let aside = std::path::PathBuf::from(aside);
+    match std::fs::rename(path, &aside) {
+        Ok(()) => tracing::error!(
+            path = %path.display(),
+            aside = %aside.display(),
+            why,
+            "the persisted build rows are unusable; they are set aside and reload as boxes"
+        ),
+        Err(error) => tracing::error!(
+            path = %path.display(),
+            why,
+            %error,
+            "the persisted build rows are unusable and could not be set aside; \
+             they reload as boxes and the next change writes over them"
+        ),
+    }
+    BTreeMap::new()
 }
 
 /// Reads the `host_ip` rules persisted at `path`: none when there is no
@@ -1965,6 +2129,116 @@ pub enum AllocationError {
         /// one the refusal reports back to the asking client.
         held: String,
     },
+    /// The network kernel holds no row at the address: it is neither one
+    /// the plan leases nor the node's. The registration is refused before
+    /// any row changes, so the registry and the kernel's configuration
+    /// never differ.
+    #[error("the network gate cannot hold a box at address {addr}")]
+    KernelRefusedAddress {
+        /// The address the kernel cannot hold.
+        addr: Ipv4Addr,
+    },
+    /// The box declares more DNS hosts than the network kernel's tables
+    /// hold room for. The registration is refused before any row changes.
+    #[error(
+        "the network gate cannot hold a box declaring {names} DNS hosts; it holds at most {most}"
+    )]
+    KernelRefusedNames {
+        /// How many DNS hosts the box declares.
+        names: usize,
+        /// The most a box may declare.
+        most: usize,
+    },
+}
+
+/// Follows the registry's removal of the row at `addr` in the network
+/// kernel's configuration, leaving the first change it cannot follow in
+/// `diverged`.
+fn drop_kernel_row(kernel: &mut KernelConfig, addr: Ipv4Addr, diverged: &mut Option<Diverged>) {
+    if let Err(cause) = kernel.drop_row(addr) {
+        diverged.get_or_insert(cause);
+    }
+}
+
+/// Warns, once for the registration or admit that calls it, that the
+/// host-side egress gate does not enforce the entries of `policy`'s allowed
+/// and denied subnets it leaves out (an IPv6 block, a prefix past 32, an
+/// entry that cannot be read), naming the box by `name`, or by `session`
+/// for a `host_ip` box. Nothing is refused and nothing enforced changes: the
+/// rest of the policy is enforced as declared. When what is left names
+/// nothing the gate enforces, read as the kernel reads the row
+/// ([`crate::net::kernel_config::names_nothing`]), the line says the box
+/// reaches only the box zone's names, and only then.
+fn warn_unenforced_subnets(
+    policy: Option<&EgressPolicy>,
+    name: Option<&str>,
+    session: Option<boxes::SessionId>,
+    laned: bool,
+) {
+    let (allowed, denied) = crate::net::kernel_config::unenforced_subnets(policy);
+    if allowed.is_empty() && denied.is_empty() {
+        return;
+    }
+    let subject = name.map_or_else(
+        || session.map(|id| id.to_string()).unwrap_or_default(),
+        str::to_string,
+    );
+    let host_address = session.is_some();
+    if crate::net::kernel_config::names_nothing(policy, laned, host_address, &subject) {
+        tracing::warn!(
+            namespace = name,
+            session = session.map(tracing::field::display),
+            unenforced_allowed = ?allowed,
+            unenforced_denied = ?denied,
+            "the host-side egress gate does not enforce these declared subnets: it enforces IPv4 \
+             blocks of prefix at most 32; the rest of the egress policy is enforced as declared; \
+             with no other subnet and no DNS host declared, the box reaches only names in the box \
+             zone through the resolver",
+        );
+    } else {
+        tracing::warn!(
+            namespace = name,
+            session = session.map(tracing::field::display),
+            unenforced_allowed = ?allowed,
+            unenforced_denied = ?denied,
+            "the host-side egress gate does not enforce these declared subnets: it enforces IPv4 \
+             blocks of prefix at most 32; the rest of the egress policy is enforced as declared",
+        );
+    }
+}
+
+/// Rebuilds the network kernel's configuration from `rows`, inside the write
+/// section that found it different from them (`cause`), so no frame is
+/// decided by a configuration the registry does not hold.
+fn rebuild_kernel(kernel: &mut KernelConfig, rows: &Rows, cause: Diverged) {
+    let shapes: Vec<(Ipv4Addr, Arc<str>, bool, bool, u64)> = rows
+        .values()
+        .map(|row| {
+            (
+                row.switch_addr,
+                row.name(),
+                row.credentialed_upstream,
+                row.is_task_row(),
+                row.generation,
+            )
+        })
+        .collect();
+    kernel.rebuild(
+        shapes
+            .iter()
+            .map(|(addr, name, laned, task_row, generation)| {
+                (
+                    *addr,
+                    RowShape {
+                        name,
+                        laned: *laned,
+                        task_row: *task_row,
+                        generation: *generation,
+                    },
+                )
+            }),
+        cause,
+    );
 }
 
 /// One box name's registration bookkeeping: how many registrations of it
@@ -3284,6 +3558,8 @@ pub struct BoxRegistry {
     /// this registry persists at all: the supervisor's does, in its VM's
     /// state dir; a test's need not.
     persisted_at: Option<Arc<std::path::PathBuf>>,
+    /// The box tables and the open grants of build boxes (NET-165).
+    build_grants: crate::build_grants::BuildGrants,
     /// Serializes the persisted file's writes, so the last write to land
     /// is of the newest creations, whichever handle wrote it.
     persist_turn: Arc<Mutex<()>>,
@@ -3305,6 +3581,20 @@ pub struct BoxRegistry {
     /// binder notes its binds in it ([`BoxTable::attach_mirror_ledger`]).
     /// `None` until a gate starts. Shared by every clone and every table.
     mirror_ledger: MirrorLedgerSlot,
+    /// The network kernel's configuration, kept in step with the rows and
+    /// the resident `host_ip` boxes: each write section that changes either
+    /// makes the matching change here before it ends, holding this lock
+    /// inside the row lock or the resident set's lock, never the other way
+    /// round. Shared by every clone.
+    kernel: Arc<RwLock<KernelConfig>>,
+    /// The instant the kernel's clock counts from: one clock for the gate
+    /// this registry decides for, shared by every clone and table.
+    kernel_epoch: Instant,
+    /// Test builds only: how many times the kernel's clock was read, shared
+    /// by every clone and table (for the check that a frame is decided at
+    /// one reading).
+    #[cfg(test)]
+    clock_reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Where the running egress gate leaves its ledger for the node mirror's
@@ -3741,11 +4031,16 @@ impl Clone for BoxRegistry {
             egress_deny_all_opt_out: self.egress_deny_all_opt_out,
             creations: Arc::clone(&self.creations),
             persisted_at: self.persisted_at.clone(),
+            build_grants: self.build_grants.clone(),
             persist_turn: Arc::clone(&self.persist_turn),
             row_epoch: Arc::clone(&self.row_epoch),
             proxy_control: self.proxy_control.clone(),
             node_mirror: Arc::clone(&self.node_mirror),
             mirror_ledger: Arc::clone(&self.mirror_ledger),
+            kernel: Arc::clone(&self.kernel),
+            kernel_epoch: self.kernel_epoch,
+            #[cfg(test)]
+            clock_reads: Arc::clone(&self.clock_reads),
         }
     }
 }
@@ -3791,11 +4086,21 @@ impl BoxRegistry {
             egress_deny_all_opt_out: false,
             creations: Arc::new(Mutex::new(Creations::default())),
             persisted_at: None,
+            build_grants: crate::build_grants::BuildGrants::default(),
             persist_turn: Arc::new(Mutex::new(())),
             row_epoch: Arc::new(AtomicU64::new(0)),
             proxy_control: None,
             node_mirror: Arc::new(NodeMirror::new(subnet.daemon_ip())),
             mirror_ledger: Arc::new(RwLock::new(None)),
+            // Every prefix a switch subnet holds is a block the kernel plans
+            // (`every_switch_subnet_is_a_block_the_kernel_plans`).
+            kernel: Arc::new(RwLock::new(
+                KernelConfig::new(subnet)
+                    .expect("every switch subnet is a block the network kernel plans"),
+            )),
+            kernel_epoch: Instant::now(),
+            #[cfg(test)]
+            clock_reads: Arc::default(),
         }
     }
 
@@ -3970,7 +4275,11 @@ impl BoxRegistry {
     /// starts, and the row is withdrawn once the bound passes unless the
     /// box's shuttle carries a frame from its address again. A resume
     /// does not extend that bound; once the row has gone, its creator's
-    /// resume reinstates it ([`Self::resume_client_box`]). A
+    /// resume reinstates it ([`Self::resume_client_box`]). A requester build
+    /// row's creation is reinstated the same way, held until its box retires
+    /// ([`BuildRow`]). A build grant's creation is not reloaded at all: its
+    /// grant ended with the previous process. Which creations are build
+    /// rows, and of which kind, reloads from [`BUILD_ROWS_FILE`]. A
     /// dormant creation stays dormant. The hand-out book takes every
     /// creation's switch and task addresses, dormant ones' included, so a
     /// fresh book hands none of them to a new box; their quarantine is not
@@ -4001,6 +4310,9 @@ impl BoxRegistry {
     /// its release does not keep its name answering NODATA for good.
     #[must_use]
     pub fn persisting_to(mut self, path: std::path::PathBuf) -> Self {
+        self.build_grants = self
+            .build_grants
+            .persisting_to(path.with_file_name(crate::build_grants::BUILD_TABLES_FILE));
         let Some(loaded) = read_registry_file(&path) else {
             return self;
         };
@@ -4023,6 +4335,7 @@ impl BoxRegistry {
             );
             *self.host_ip_id_set() = reloaded;
         }
+        let build_rows = read_build_rows_file(&path.with_file_name(BUILD_ROWS_FILE));
         {
             // A host_ip box's rules come back set aside: they admit nothing
             // until a reconcile finds the guest runs the box again
@@ -4057,6 +4370,26 @@ impl BoxRegistry {
         let mut loaded = loaded;
         loaded.sort_by_key(|creation| !creation.standing);
         for mut creation in loaded {
+            creation.build_row = build_rows.get(&creation.id()).copied();
+            // A grant's row outlives its grant only in the file: the grant,
+            // its deadline and its withdrawal lived in the previous process.
+            // Its creation is not reloaded, so no row admits its egress, and
+            // the write below drops it. No fetch outlives that process: a
+            // registry reloads only once this supervisor holds the alive
+            // lock, which the previous VM's VMM held until it exited, so no
+            // guest that ran the fetch is still running. The addresses still
+            // go back to the book in quarantine, as a withdrawn row's do.
+            if creation.build_row == Some(BuildRow::Grant) {
+                if self.take_creation_addrs(&creation, now).is_ok() {
+                    self.give_back_creation_addrs(&creation);
+                }
+                tracing::info!(
+                    row = %creation.name,
+                    "retired a build grant's row left from before this start; its grant \
+                     ended with the previous process, and its addresses are quarantined"
+                );
+                continue;
+            }
             let key = canonical_box_name(&creation.name);
             // A second creation under a name is a superseded one (BOX-004)
             // when it is dormant: it is kept, resumable by its box id. Two
@@ -4134,6 +4467,10 @@ impl BoxRegistry {
         match self.try_register_since(registration, None, None) {
             Ok(record) => {
                 record.liveness().resumed_since = Some(now);
+                // A build row awaits no frame: its box's retirement ends it.
+                if creation.build_row.is_some() {
+                    record.hold_as_build_row();
+                }
                 tracing::info!(
                     box = %record.name(),
                     switch_addr = %record.switch_addr(),
@@ -4221,12 +4558,70 @@ impl BoxRegistry {
             version: REGISTRY_FILE_VERSION,
             boxes: self.creations().all().cloned().collect(),
         };
+        // A crash between two writes must never leave a build row the
+        // registry file holds without its kind: it would reload as a box.
+        // So the build rows file first gains the new rows and keeps the ones
+        // already written, the registry file follows, and only once that
+        // write landed does the build rows file drop the rows it no longer
+        // holds. A kind the registry file does not hold reloads nothing.
+        let rows_path = path.with_file_name(BUILD_ROWS_FILE);
+        let mut rows = BuildRowsFile {
+            version: BUILD_ROWS_FILE_VERSION,
+            build_rows: file
+                .boxes
+                .iter()
+                .filter_map(|creation| {
+                    creation.build_row.map(|kind| BuildRowEntry {
+                        box_id: creation.box_id,
+                        kind,
+                    })
+                })
+                .collect(),
+        };
+        let held = rows.build_rows.len();
+        let leaving: Vec<BuildRowEntry> = read_build_rows_quietly(&rows_path)
+            .into_iter()
+            .filter(|written| {
+                rows.build_rows
+                    .iter()
+                    .all(|row| row.box_id != written.box_id)
+            })
+            .collect();
+        rows.build_rows.extend(leaving);
+        let write_rows = |rows: &BuildRowsFile| {
+            let written = write_registry_file(&rows_path, rows);
+            if let Err(error) = &written {
+                tracing::warn!(
+                    path = %rows_path.display(),
+                    %error,
+                    "could not persist the build rows"
+                );
+            }
+            written.is_ok()
+        };
+        // Without the kinds on disk, a registry file that gained a build row
+        // would reload it as a box. The registry file stays as it was.
+        if !write_rows(&rows) {
+            tracing::warn!(
+                path = %path.display(),
+                "did not persist the box registry, because the build rows could not be \
+                 persisted; its rows since the last write will not survive this process"
+            );
+            return;
+        }
         if let Err(error) = write_registry_file(path, &file) {
             tracing::warn!(
                 path = %path.display(),
                 %error,
                 "could not persist the box registry; its rows will not survive this process"
             );
+            return;
+        }
+        if rows.build_rows.len() > held {
+            rows.build_rows.truncate(held);
+            // A failure leaves kinds the registry file no longer holds,
+            // which reload nothing.
+            write_rows(&rows);
         }
     }
 
@@ -4629,6 +5024,7 @@ impl BoxRegistry {
                     runtime_ports: Mutex::new(RowRuntime::default()),
                     egress_allow_list: egress_allow_list.clone(),
                     attributed: AtomicBool::new(false),
+                    generation: record_generation(),
                     liveness: Mutex::new(RowLiveness::default()),
                     task_row_of: Some(registration.switch_addr),
                     task_addrs: Vec::new(),
@@ -4665,6 +5061,7 @@ impl BoxRegistry {
             runtime_ports: Mutex::new(RowRuntime::default()),
             egress_allow_list,
             attributed: AtomicBool::new(false),
+            generation: record_generation(),
             // Awaiting its box's first frame: no grace runs until a relay
             // that carried the row has ended, or the row was reloaded
             // rather than registered ([`Self::persisting_to`]).
@@ -4719,6 +5116,49 @@ impl BoxRegistry {
             drop(rows);
             return Err(AllocationError::WithdrawnWhileAllocating);
         }
+        // Inside the row lock, so the rows and the network kernel's
+        // configuration change in the one section. An address the registry
+        // holds is restated there; a free one is registered, and one the
+        // kernel cannot hold is refused before anything changes.
+        let held: Vec<bool> = std::iter::once(&record)
+            .chain(&task_rows)
+            .map(|row| rows.contains_key(&row.switch_addr.octets()))
+            .collect();
+        let refused = {
+            let kernel = self
+                .kernel
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::iter::once(&record)
+                .chain(&task_rows)
+                .zip(&held)
+                .find(|(row, taken)| !**taken && !kernel.may_hold(row.switch_addr))
+                .map(|(row, _)| row.switch_addr)
+        };
+        if let Some(addr) = refused {
+            drop(rows);
+            tracing::warn!(
+                box = %record.name(),
+                %addr,
+                "refused a box registration at an address the network kernel cannot hold"
+            );
+            return Err(AllocationError::KernelRefusedAddress { addr });
+        }
+        // The same for the box's tables: a declaration whose DNS table the
+        // kernel cannot make is refused before anything changes.
+        let names = crate::net::kernel_config::dns_names(registration.egress.as_ref()).len();
+        let most = crate::net::kernel_config::most_declared_names();
+        if names > most {
+            drop(rows);
+            tracing::warn!(
+                box = %record.name(),
+                names,
+                most,
+                "refused a box registration declaring more DNS hosts than the network kernel's \
+                 tables hold room for"
+            );
+            return Err(AllocationError::KernelRefusedNames { names, most });
+        }
         if let Some(attachments) = &self.attachments
             && record.switch_addr != self.subnet.daemon_ip()
         {
@@ -4734,6 +5174,16 @@ impl BoxRegistry {
         for task in &task_rows {
             rows.insert(task.switch_addr.octets(), Arc::clone(task));
         }
+        let mut kernel = self.kernel_config();
+        self.keep_kernel_rows(
+            &mut kernel,
+            &rows,
+            &record,
+            &task_rows,
+            registration.egress.as_ref(),
+            &held,
+        );
+        drop(kernel);
         // Under the write that published the rows: a relay that reads the
         // new epoch finds them ([`BoxTable::carry`]).
         self.row_epoch.fetch_add(1, Ordering::Release);
@@ -4778,16 +5228,90 @@ impl BoxRegistry {
         Ok(record)
     }
 
+    /// The network kernel's configuration, for a write section to change.
+    /// Taken inside the row lock or the resident set's lock, never with
+    /// either taken after it. Write sections take it even when it is
+    /// poisoned: they decide nothing, and keep the configuration following
+    /// the registry; a frame is never decided under a poisoned lock.
+    fn kernel_config(&self) -> std::sync::RwLockWriteGuard<'_, KernelConfig> {
+        self.kernel
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Follows the insert of `record` and its `task_rows` in the network
+    /// kernel's configuration, under the row lock that inserted them: each
+    /// address the registry held before the insert (`held`, the box's first)
+    /// is restated, each other one registered, every row with `policy`. The
+    /// node's row also gives the alias the hostname proxy's ports. A change
+    /// the configuration cannot follow rebuilds it from `rows`.
+    fn keep_kernel_rows(
+        &self,
+        kernel: &mut KernelConfig,
+        rows: &Rows,
+        record: &BoxRecord,
+        task_rows: &[Arc<BoxRecord>],
+        policy: Option<&EgressPolicy>,
+        held: &[bool],
+    ) {
+        let name = record.name();
+        // Said once for each policy a box's address takes: at its
+        // registration, and again only when a re-registration changes it.
+        if kernel.row_policy(record.switch_addr).as_ref() != Some(&policy.cloned()) {
+            warn_unenforced_subnets(policy, Some(&name), None, record.credentialed_upstream);
+        }
+        for row in std::iter::once(record).chain(task_rows.iter().map(Arc::as_ref)) {
+            kernel.note_policy(row.switch_addr, policy);
+        }
+        let own = RowFacts {
+            name: &name,
+            policy,
+            laned: record.credentialed_upstream,
+            task_row: false,
+            generation: record.generation,
+        };
+        let task = RowFacts {
+            laned: false,
+            task_row: true,
+            ..own
+        };
+        let mut kept = Ok(());
+        for (row, &occupied) in std::iter::once(record)
+            .chain(task_rows.iter().map(Arc::as_ref))
+            .zip(held)
+        {
+            let shape = if row.is_task_row() { task } else { own };
+            let facts = RowFacts {
+                generation: row.generation,
+                ..shape
+            };
+            kept = kernel.keep_row(row.switch_addr, &facts, occupied);
+            if kept.is_err() {
+                break;
+            }
+        }
+        if record.switch_addr == self.subnet.daemon_ip() {
+            kernel.set_hostname_proxy(record.admitted_ports());
+        }
+        if let Err(cause) = kept {
+            rebuild_kernel(kernel, rows, cause);
+        }
+    }
+
     /// Removes the task rows filed with `record` ([`BoxRecord::task_row_of`])
     /// from `rows`, under the write of the row lock that removed `record`,
     /// and takes each one's revocation hold under the same lock: a task row
     /// is withdrawn with its box, on every path that removes the box
     /// (NET-138). A row at a task address that is not this box's task row
     /// is left alone. Hand the result to [`Self::retire_task_rows`] once
-    /// the lock is dropped.
+    /// the lock is dropped. Every row removed here leaves the network
+    /// kernel's configuration too; the first change it cannot follow is
+    /// left in `diverged`, for the caller to rebuild by.
     fn remove_task_rows(
         &self,
         rows: &mut Rows,
+        kernel: &mut KernelConfig,
+        diverged: &mut Option<Diverged>,
         record: &BoxRecord,
     ) -> Vec<(Arc<BoxRecord>, Option<RowWithdrawal>)> {
         let mut removed = Vec::new();
@@ -4795,7 +5319,11 @@ impl BoxRegistry {
             let ours = rows.get(&addr.octets()).is_some_and(|task| {
                 task.task_row_of == Some(record.switch_addr) && task.box_id == record.box_id
             });
-            if let Some(task) = rows.remove(&addr.octets()).filter(|_| ours) {
+            let taken = rows.remove(&addr.octets());
+            if taken.is_some() {
+                drop_kernel_row(kernel, *addr, diverged);
+            }
+            if let Some(task) = taken.filter(|_| ours) {
                 let withdrawal = self.begin_revocation(&task);
                 removed.push((task, withdrawal));
             }
@@ -4885,12 +5413,26 @@ impl BoxRegistry {
         self.retire_proxy_attachment(switch_addr, box_ended);
         let removed = rows.remove(&switch_addr.octets());
         let mut rowless = false;
-        let mut task_rows = Vec::new();
+        let mut box_row = None;
         if let Some(record) = removed.as_deref().filter(|record| !record.is_task_row()) {
             self.bump_withdrawal_generation(&record.name());
             rowless = self.creation_rowless(record);
-            task_rows = self.remove_task_rows(&mut rows, record);
+            box_row = Some(record);
         }
+        // The kernel's lock is the innermost: taken after the row lock's
+        // other inner locks are released.
+        let mut kernel = self.kernel_config();
+        let mut diverged = None;
+        if removed.is_some() {
+            drop_kernel_row(&mut kernel, switch_addr, &mut diverged);
+        }
+        let task_rows = box_row
+            .map(|record| self.remove_task_rows(&mut rows, &mut kernel, &mut diverged, record))
+            .unwrap_or_default();
+        if let Some(cause) = diverged {
+            rebuild_kernel(&mut kernel, &rows, cause);
+        }
+        drop(kernel);
         // The hold is taken under the same lock the row leaves under, so no
         // registration can land at the address in between.
         let withdrawal = removed
@@ -5019,19 +5561,25 @@ impl BoxRegistry {
     /// are best-effort: the draw stops while the book is at
     /// [`TASK_SLOT_FLOOR`], and the box registers with however many it got,
     /// which the row's [`BoxRecord::task_addrs`] says.
+    ///
+    /// `build_row` names the kind of build row the registration is, if it is
+    /// one ([`BuildRow`]): its creation records the kind, and no detach grace
+    /// ends its row.
     pub fn register_client_box_since(
         &self,
         spec: ClientBoxSpec,
         loopback_addr: Ipv4Addr,
         task_slots: u8,
         generation: u64,
+        build_row: Option<BuildRow>,
     ) -> Result<Arc<BoxRecord>, AllocationError> {
-        self.register_client_box_as(
+        self.register_client_box_of_kind(
             spec,
             loopback_addr,
             task_slots,
             crate::bep_attach::mint_box_id(),
             Some(generation),
+            build_row,
         )
     }
 
@@ -5221,6 +5769,20 @@ impl BoxRegistry {
         id: BoxId,
         generation: Option<u64>,
     ) -> Result<Arc<BoxRecord>, AllocationError> {
+        self.register_client_box_of_kind(spec, loopback_addr, task_slots, id, generation, None)
+    }
+
+    /// [`Self::register_client_box_as`] for a registration that is a build
+    /// row of the kind `build_row`, when it is one ([`BuildRow`]).
+    fn register_client_box_of_kind(
+        &self,
+        spec: ClientBoxSpec,
+        loopback_addr: Ipv4Addr,
+        task_slots: u8,
+        id: BoxId,
+        generation: Option<u64>,
+        build_row: Option<BuildRow>,
+    ) -> Result<Arc<BoxRecord>, AllocationError> {
         // One id names one box (BEP-070): the check runs before any
         // address is spent, so a refused registration leaves nothing
         // behind — no row, no share, no attachment, no spent address.
@@ -5303,14 +5865,43 @@ impl BoxRegistry {
                  than it asked for"
             );
         }
-        let creation = Creation::new(&spec, switch_addr, loopback_addr, task_addrs.clone(), id);
+        let creation = Creation {
+            build_row,
+            ..Creation::new(&spec, switch_addr, loopback_addr, task_addrs.clone(), id)
+        };
+        // A requester row's admit is counted before its creation is visible,
+        // so a reconcile that sees the creation also sees it newer than any
+        // list read before it ([`Self::requester_rows_without_a_box`]).
+        let requester_key =
+            (build_row == Some(BuildRow::Requester)).then(|| canonical_box_name(&spec.name));
+        if let Some(key) = &requester_key {
+            let mut resident = self
+                .host_ip_boxes
+                .write()
+                .expect("the resident host_ip boxes' lock is never held across a panic");
+            resident.admits += 1;
+            let admit = resident.admits;
+            resident.requester_rows_at.insert(key.clone(), admit);
+        }
         let registration =
             self.client_registration(spec, switch_addr, loopback_addr, task_addrs.clone(), id);
         // A refusal after the draw publishes no row, so no frame of the box
         // was ever attributed: the addresses go straight back, with no
         // quarantine, and the refusal spends nothing.
         self.try_register_since(registration, generation, Some(creation))
+            .inspect(|record| {
+                if build_row.is_some() {
+                    record.hold_as_build_row();
+                }
+            })
             .inspect_err(|_| {
+                if let Some(key) = &requester_key {
+                    self.host_ip_boxes
+                        .write()
+                        .expect("the resident host_ip boxes' lock is never held across a panic")
+                        .requester_rows_at
+                        .remove(key);
+                }
                 for &addr in std::iter::once(&switch_addr).chain(&task_addrs) {
                     self.give_back_switch_addr(addr, false, id);
                 }
@@ -5382,6 +5973,30 @@ impl BoxRegistry {
         let loopback_addr = take_next(&self.next_loopback_addr, first, last)
             .ok_or(AllocationError::LoopbackExhausted)?;
         self.register_client_box_at(spec, loopback_addr)
+    }
+
+    /// [`Self::register_client_box`] for a build row of the kind `kind`
+    /// ([`BuildRow`]), as the control socket registers one.
+    #[cfg(test)]
+    pub(crate) fn register_build_row(
+        &self,
+        spec: ClientBoxSpec,
+        kind: BuildRow,
+    ) -> Result<Arc<BoxRecord>, AllocationError> {
+        let slice = self
+            .loopback_slice
+            .ok_or(AllocationError::UnplannedSubnet(self.subnet))?;
+        let (first, last) = box_loopback_run(slice);
+        let loopback_addr = take_next(&self.next_loopback_addr, first, last)
+            .ok_or(AllocationError::LoopbackExhausted)?;
+        self.register_client_box_of_kind(
+            spec,
+            loopback_addr,
+            0,
+            crate::bep_attach::mint_box_id(),
+            None,
+            Some(kind),
+        )
     }
 
     /// [`Self::register_client_box`] with `task_slots` task addresses filed
@@ -5520,6 +6135,67 @@ impl BoxRegistry {
             .values()
             .find(|record| canonical_box_name(&record.name()) == asked)
             .map(|record| record.name().to_string())
+    }
+
+    /// The box tables and the open grants of build boxes (NET-165).
+    pub fn build_grants(&self) -> &crate::build_grants::BuildGrants {
+        &self.build_grants
+    }
+
+    /// Withdraws the row a host-address box's builds attach under, with its
+    /// task rows, when the box retires (NET-169). Only a row registered as a
+    /// build row is one: an ordinary box under the same name is left alone.
+    /// A requester build row's dormant creation ends the same way, and its
+    /// addresses go back. With neither, the withdrawal still counts, under
+    /// the row lock, so a registration of the name in flight cannot land
+    /// after it. Returns the name the row was held under and its switch
+    /// address, when one was withdrawn, for the release of its published
+    /// address.
+    pub fn withdraw_build_row(&self, name: &str) -> Option<(String, Ipv4Addr)> {
+        let (switch_addr, loopback_addr, box_id) = {
+            let rows = self
+                .rows
+                .write()
+                .expect("the row lock is never held across a panic, so it cannot be poisoned");
+            let asked = canonical_box_name(name);
+            let live = rows
+                .values()
+                .filter(|record| {
+                    !record.is_task_row()
+                        && record.liveness().stays_detached
+                        && canonical_box_name(&record.name()) == asked
+                })
+                .max_by_key(|record| record.box_id())
+                .map(|record| (record.switch_addr, record.loopback_addr, record.box_id));
+            let found = live.or_else(|| {
+                self.creations()
+                    .all()
+                    .filter(|creation| {
+                        !creation.standing
+                            && creation.build_row == Some(BuildRow::Requester)
+                            && canonical_box_name(&creation.name) == asked
+                    })
+                    .max_by_key(|creation| creation.id())
+                    .map(|creation| {
+                        (
+                            creation.switch_address,
+                            creation.loopback_address,
+                            creation.id(),
+                        )
+                    })
+            });
+            if found.is_none() {
+                self.bump_withdrawal_generation(name);
+            }
+            found
+        }?;
+        match self.withdraw_client_box_held(name, switch_addr, loopback_addr, Some(box_id)) {
+            Ok((_, held)) => Some((held, switch_addr)),
+            Err(error) => {
+                tracing::warn!(box = %name, ?error, "could not withdraw a box's build row");
+                None
+            }
+        }
     }
 
     /// Withdraws the client box's row when the pair `(name, switch_addr,
@@ -5723,10 +6399,21 @@ impl BoxRegistry {
                 .is_some_and(|creation| creation.id() == record.box_id)
                 && creations.remove(&key).is_some()
         });
+        // The kernel's lock is the innermost: taken after the creations' lock
+        // is released.
+        let mut kernel = self.kernel_config();
+        let mut diverged = None;
+        if removed.is_some() {
+            drop_kernel_row(&mut kernel, switch_addr, &mut diverged);
+        }
         let task_rows = removed
             .as_deref()
-            .map(|record| self.remove_task_rows(&mut rows, record))
+            .map(|record| self.remove_task_rows(&mut rows, &mut kernel, &mut diverged, record))
             .unwrap_or_default();
+        if let Some(cause) = diverged {
+            rebuild_kernel(&mut kernel, &rows, cause);
+        }
+        drop(kernel);
         let withdrawal = removed
             .as_deref()
             .and_then(|record| self.begin_revocation(record));
@@ -5891,6 +6578,8 @@ impl BoxRegistry {
         }
         drop(creations);
         if let Some(record) = &row {
+            let mut kernel = self.kernel_config();
+            let mut renamed = kernel.rename_row(record.switch_addr, new_name);
             record.rename(new_name);
             for addr in &record.task_addrs {
                 if let Some(task) = rows.get(&addr.octets())
@@ -5898,7 +6587,11 @@ impl BoxRegistry {
                     && task.box_id == record.box_id
                 {
                     task.rename(new_name);
+                    renamed = renamed.and_then(|()| kernel.rename_row(*addr, new_name));
                 }
+            }
+            if let Err(cause) = renamed {
+                rebuild_kernel(&mut kernel, &rows, cause);
             }
         }
         drop(rows);
@@ -6109,12 +6802,16 @@ impl BoxRegistry {
             creation.task_addresses.clone(),
             creation.id(),
         );
+        let build_row = creation.build_row;
         let standing = Creation {
             standing: true,
             ..creation
         };
         let record = self.try_register_since(registration, Some(generation), Some(standing))?;
         record.liveness().resumed_since = Some(now);
+        if build_row.is_some() {
+            record.hold_as_build_row();
+        }
         tracing::info!(
             box = %record.name(),
             switch_addr = %record.switch_addr(),
@@ -6918,6 +7615,10 @@ impl BoxRegistry {
             revoking: Arc::clone(&self.revoking),
             row_epoch: Arc::clone(&self.row_epoch),
             mirror_ledger: Arc::clone(&self.mirror_ledger),
+            kernel: Arc::clone(&self.kernel),
+            kernel_epoch: self.kernel_epoch,
+            #[cfg(test)]
+            clock_reads: Arc::clone(&self.clock_reads),
         }
     }
 
@@ -7019,7 +7720,27 @@ impl BoxRegistry {
         // the session: the client's are the ones it holds now.
         resident.dormant.remove(&session_id);
         let newly_resident = resident.boxes.insert(session_id, Arc::new(rules)).is_none();
+        // Under the resident set's lock, so the kernel's members follow the
+        // set in order. An admit that repeats the rules held returned above,
+        // so the warning is said once for each policy a box is admitted with.
+        let policy = self.host_ip_policy(declared);
+        warn_unenforced_subnets(
+            policy.as_ref(),
+            None,
+            Some(session_id),
+            credentialed_upstream,
+        );
+        // The members and the record's generation change in one write of
+        // the configuration ([`KernelConfig::keep_member`]).
         resident.cohort = HostIpBoxes::cohort_record(&resident.boxes, self.subnet);
+        self.kernel_config().keep_member(
+            session_id,
+            &MemberFacts {
+                policy: policy.as_ref(),
+                laned: credentialed_upstream,
+            },
+            resident.cohort.as_ref().map(|cohort| cohort.generation),
+        );
         let count = resident.boxes.len();
         // Under the resident set's lock, so the mirror's flag follows the
         // set in order (NET-138).
@@ -7068,16 +7789,7 @@ impl BoxRegistry {
         declared: Option<EgressPolicy>,
         credentialed_upstream: bool,
     ) -> HostIpBoxRules {
-        let policy = match boxes::effective_egress(
-            declared.as_ref(),
-            boxes::NetworkMode::HostNet,
-            self.egress_default_phase,
-            self.egress_deny_all_opt_out,
-        ) {
-            boxes::EffectiveEgress::Declared(policy) => Some(policy),
-            boxes::EffectiveEgress::DenyAll => Some(EgressPolicy::deny_all()),
-            boxes::EffectiveEgress::AllowAll => None,
-        };
+        let policy = self.host_ip_policy(declared.as_ref());
         let node = self.subnet.daemon_ip().octets();
         let resolver = self.subnet.dns_server().octets();
         HostIpBoxRules {
@@ -7092,6 +7804,218 @@ impl BoxRegistry {
                 .as_ref()
                 .and_then(|policy| policy.allow_subnets.clone()),
             declared,
+        }
+    }
+
+    /// The network kernel's configuration built from scratch from this
+    /// registry's rows and resident `host_ip` boxes, by the builders a
+    /// registration uses, each row with the policy the live configuration
+    /// kept for its address: what the live configuration is compared with.
+    /// The policy comes from the live holder, so one noted wrongly is wrong
+    /// on both sides of [`Self::assert_kernel_in_step`]; NC7's test covers
+    /// it, deciding frames against the registry's own compiled rules.
+    #[cfg(test)]
+    pub(crate) fn kernel_from_registry(&self) -> KernelConfig {
+        let rows: Vec<(Ipv4Addr, Arc<str>, bool, bool, u64)> = self
+            .rows
+            .read()
+            .expect("the row lock is never held across a panic")
+            .values()
+            .map(|row| {
+                (
+                    row.switch_addr,
+                    row.name(),
+                    row.credentialed_upstream,
+                    row.is_task_row(),
+                    row.generation,
+                )
+            })
+            .collect();
+        let members: Vec<(boxes::SessionId, Option<EgressPolicy>, bool)> = self
+            .host_ip_boxes
+            .read()
+            .expect("the resident host_ip boxes' lock is never held across a panic")
+            .boxes
+            .iter()
+            .map(|(session, rules)| {
+                (
+                    *session,
+                    self.host_ip_policy(rules.declared.as_ref()),
+                    rules.credentialed_upstream,
+                )
+            })
+            .collect();
+        let policies: Vec<Option<EgressPolicy>> = {
+            let live = self
+                .kernel
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            rows.iter()
+                .map(|(addr, ..)| {
+                    live.row_policy(*addr)
+                        .expect("the live configuration keeps a policy for every row")
+                })
+                .collect()
+        };
+        KernelConfig::from_parts(
+            self.subnet,
+            rows.iter().zip(&policies).map(
+                |((addr, name, laned, task_row, generation), policy)| {
+                    (
+                        *addr,
+                        RowFacts {
+                            name,
+                            policy: policy.as_ref(),
+                            laned: *laned,
+                            task_row: *task_row,
+                            generation: *generation,
+                        },
+                    )
+                },
+            ),
+            members.iter().map(|(session, policy, laned)| {
+                (
+                    *session,
+                    MemberFacts {
+                        policy: policy.as_ref(),
+                        laned: *laned,
+                    },
+                )
+            }),
+        )
+        .expect("every row the registry holds is one the kernel holds")
+    }
+
+    /// The network kernel's configuration, to read.
+    #[cfg(test)]
+    pub(crate) fn kernel_for_tests(&self) -> std::sync::RwLockReadGuard<'_, KernelConfig> {
+        self.kernel
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Gives out every name number the network kernel's configuration holds
+    /// ([`KernelConfig::exhaust_names_for_tests`]).
+    #[cfg(test)]
+    pub(crate) fn kernel_exhaust_names_for_tests(&self) {
+        self.kernel_config().exhaust_names_for_tests();
+    }
+
+    /// Poisons the network kernel configuration's lock: a panic while its
+    /// write guard is held, caught here.
+    #[cfg(test)]
+    pub(crate) fn poison_kernel_for_tests(&self) {
+        let kernel = Arc::clone(&self.kernel);
+        let caught = std::panic::catch_unwind(move || {
+            let _held = kernel
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            panic!("a panic while the configuration's write lock is held");
+        });
+        assert!(caught.is_err(), "the closure panicked");
+        assert!(
+            self.kernel.is_poisoned(),
+            "the configuration's lock is poisoned"
+        );
+    }
+
+    /// Panics unless the network kernel's configuration never differed from
+    /// the registry and holds what a configuration built from scratch from
+    /// the registry holds.
+    #[cfg(test)]
+    pub(crate) fn assert_kernel_in_step(&self) {
+        let rebuilt = self.kernel_from_registry();
+        // The node row's ports, read before the configuration's lock is
+        // taken, which is never held above a registry lock.
+        let node_ports: Vec<u16> = self
+            .rows
+            .read()
+            .expect("the row lock is never held across a panic")
+            .get(&self.subnet.daemon_ip().octets())
+            .map(|node| node.admitted_ports().to_vec())
+            .unwrap_or_default();
+        // The resident host_ip boxes' record's generation, read under their
+        // own lock before the configuration's lock is taken.
+        let cohort = self
+            .host_ip_boxes
+            .read()
+            .expect("the resident host_ip boxes' lock is never held across a panic")
+            .cohort
+            .as_ref()
+            .map(|cohort| cohort.generation);
+        let live = self
+            .kernel
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            live.divergences(),
+            0,
+            "the kernel's configuration never differed from the registry"
+        );
+        live.assert_in_step_with(&rebuilt);
+        assert_eq!(
+            live.cohort_generation(),
+            cohort,
+            "the kernel keeps the generation of the resident host_ip boxes' record"
+        );
+        // The alias's exposures and baseline ports are compared with the
+        // holder's own inputs, which no registry holds: this checks the
+        // hostname-proxy part, taken from the node row the registry holds,
+        // and the exposures rest on the test that writes an exposure file
+        // and reads the kernel's arm.
+        live.assert_alias_built_from(&node_ports);
+        live.assert_tables_held();
+    }
+
+    /// A `host_ip` box's policy from its client's declared one, filled under
+    /// this registry's egress default the way the guest daemon fills it:
+    /// what its rules are compiled from, and what the network kernel's
+    /// member is built from. `None` is the allow-all the default leaves.
+    fn host_ip_policy(&self, declared: Option<&EgressPolicy>) -> Option<EgressPolicy> {
+        match boxes::effective_egress(
+            declared,
+            boxes::NetworkMode::HostNet,
+            self.egress_default_phase,
+            self.egress_deny_all_opt_out,
+        ) {
+            boxes::EffectiveEgress::Declared(policy) => Some(policy),
+            boxes::EffectiveEgress::DenyAll => Some(EgressPolicy::deny_all()),
+            boxes::EffectiveEgress::AllowAll => None,
+        }
+    }
+
+    /// The egress the build row of the `host_ip` box `session_id` registers
+    /// with (NET-169): the policy its creator declared when this host
+    /// admitted it, under this host's egress default. `None` when this host
+    /// holds no rules for the box, resident or set aside, or when they admit
+    /// nothing.
+    #[must_use]
+    pub fn host_ip_build_row_egress(&self, session_id: boxes::SessionId) -> Option<EgressPolicy> {
+        let held = self
+            .host_ip_boxes
+            .read()
+            .expect("the resident host_ip boxes' lock is never held across a panic");
+        let rules = held
+            .boxes
+            .get(&session_id)
+            .or_else(|| held.dormant.get(&session_id))?;
+        match boxes::effective_egress(
+            rules.declared.as_ref(),
+            boxes::NetworkMode::HostNet,
+            self.egress_default_phase,
+            self.egress_deny_all_opt_out,
+        ) {
+            boxes::EffectiveEgress::DenyAll => None,
+            boxes::EffectiveEgress::Declared(policy) if policy.admits_nothing() => None,
+            boxes::EffectiveEgress::Declared(policy) => Some(policy),
+            // The box's own rules allow everything. An internet grant is
+            // narrower than that (NET-168), so it is not this row's.
+            boxes::EffectiveEgress::AllowAll => Some(EgressPolicy {
+                allow_subnets: Some(vec!["0.0.0.0/0".to_string()]),
+                allow_dns_hosts: Some(Vec::new()),
+                allow_protocols: None,
+                deny_subnets: None,
+            }),
         }
     }
 
@@ -7126,6 +8050,10 @@ impl BoxRegistry {
             .is_some_and(HostIpBoxRules::declares_credentialed_upstream);
         if removed {
             resident.cohort = HostIpBoxes::cohort_record(&resident.boxes, self.subnet);
+            self.kernel_config().drop_member(
+                session_id,
+                resident.cohort.as_ref().map(|cohort| cohort.generation),
+            );
         }
         let count = resident.boxes.len();
         if removed {
@@ -7263,6 +8191,13 @@ impl BoxRegistry {
             .collect();
         for session in gone {
             if let Some(rules) = resident.boxes.remove(&session) {
+                // Each step's members and the record after it change in one
+                // write of the configuration ([`KernelConfig::drop_member`]).
+                resident.cohort = HostIpBoxes::cohort_record(&resident.boxes, self.subnet);
+                self.kernel_config().drop_member(
+                    session,
+                    resident.cohort.as_ref().map(|cohort| cohort.generation),
+                );
                 // A box the guest no longer lists is destroyed there: no
                 // resume can bring it back, so nothing is set aside.
                 if guest.contains_key(&session) {
@@ -7281,7 +8216,18 @@ impl BoxRegistry {
             .collect();
         for session in back {
             if let Some(rules) = resident.dormant.remove(&session) {
+                let policy = self.host_ip_policy(rules.declared.as_ref());
+                let laned = rules.credentialed_upstream;
                 resident.boxes.insert(session, rules);
+                resident.cohort = HostIpBoxes::cohort_record(&resident.boxes, self.subnet);
+                self.kernel_config().keep_member(
+                    session,
+                    &MemberFacts {
+                        policy: policy.as_ref(),
+                        laned,
+                    },
+                    resident.cohort.as_ref().map(|cohort| cohort.generation),
+                );
                 outcome.admitted.push(session);
             }
         }
@@ -7377,7 +8323,8 @@ impl BoxRegistry {
             }
             return outcome;
         }
-        resident.cohort = HostIpBoxes::cohort_record(&resident.boxes, self.subnet);
+        // The record is the one the last step above made: every dropped or
+        // readmitted box changed it, with the members, in one write.
         let count = resident.boxes.len();
         // Under the resident set's lock, so the mirror's flag follows the
         // set in order (NET-138).
@@ -7456,19 +8403,80 @@ impl BoxRegistry {
     }
 
     /// Whether any `host_ip` box's rules are held, resident or set aside,
-    /// or any credentialed id waits for its box's destroy to revoke it: a
-    /// reconcile has nothing to do while this is `false`.
+    /// any credentialed id waits for its box's destroy to revoke it, or any
+    /// requester build row waits for its box's end: a reconcile has nothing
+    /// to do while this is `false`.
     #[must_use]
     pub fn holds_host_ip_boxes(&self) -> bool {
-        let resident = self
-            .host_ip_boxes
-            .read()
-            .expect("the resident host_ip boxes' lock is never held across a panic");
-        if !resident.boxes.is_empty() || !resident.dormant.is_empty() {
-            return true;
+        {
+            let resident = self
+                .host_ip_boxes
+                .read()
+                .expect("the resident host_ip boxes' lock is never held across a panic");
+            if !resident.boxes.is_empty() || !resident.dormant.is_empty() {
+                return true;
+            }
+            // The ids' lock after the resident set's, as on the register path.
+            if !self.host_ip_id_set().credentialed.is_empty() {
+                return true;
+            }
         }
-        // The ids' lock after the resident set's, as on the register path.
-        !self.host_ip_id_set().credentialed.is_empty()
+        self.creations()
+            .all()
+            .any(|creation| creation.build_row == Some(BuildRow::Requester))
+    }
+
+    /// The requester build rows whose box the in-VM daemon no longer lists,
+    /// by name (NET-169). A requester row stands until its box's
+    /// retirement ([`Self::withdraw_build_row`]), and a creator that never
+    /// retires the box would leave it for good. A box the guest's list
+    /// leaves out was destroyed there, so its row is one to withdraw.
+    ///
+    /// `guest` is the in-VM daemon's session list, read after `mark`
+    /// ([`Self::host_ip_admit_mark`]). A box the list names, in any state,
+    /// keeps its row. So does a row registered after the mark: the list can
+    /// predate its box. A row reloaded at a start has no mark, and the
+    /// first list read after the start decides it.
+    ///
+    /// The guest controls its list, so a false absence can end a row whose
+    /// box still runs. That only takes network away from the box's builds,
+    /// as a false absence takes a `host_ip` box's own rules away
+    /// ([`Self::reconcile_host_ip_boxes`]).
+    #[must_use]
+    pub fn requester_rows_without_a_box(
+        &self,
+        guest: &BTreeMap<boxes::SessionId, boxes::BoxState>,
+        mark: HostIpAdmitMark,
+    ) -> Vec<String> {
+        let rows: BTreeMap<String, String> = self
+            .creations()
+            .all()
+            .filter(|creation| creation.build_row == Some(BuildRow::Requester))
+            .map(|creation| (canonical_box_name(&creation.name), creation.name.clone()))
+            .collect();
+        let listed: BTreeSet<String> = guest
+            .keys()
+            .map(|session| canonical_box_name(&minimald_rpc::requester_build_row_name(*session)))
+            .collect();
+        let mut resident = self
+            .host_ip_boxes
+            .write()
+            .expect("the resident host_ip boxes' lock is never held across a panic");
+        // An admit newer than the mark can be a registration whose creation
+        // is not visible yet: it stays.
+        resident
+            .requester_rows_at
+            .retain(|name, admit| rows.contains_key(name) || *admit > mark.0);
+        rows.into_iter()
+            .filter(|(key, _)| !listed.contains(key))
+            .filter(|(key, _)| {
+                resident
+                    .requester_rows_at
+                    .get(key)
+                    .is_none_or(|admit| *admit <= mark.0)
+            })
+            .map(|(_, name)| name)
+            .collect()
     }
 
     /// Sets the binder the node's mirror binds with ([`MirrorBinder`]):
@@ -8591,6 +9599,11 @@ struct HostIpBoxes {
     /// The admit count at each held box's last client admit, resident or
     /// set aside.
     admitted_at: BTreeMap<boxes::SessionId, u64>,
+    /// The admit count at each requester build row's registration, by the
+    /// row's canonical name ([`BoxRegistry::requester_rows_without_a_box`]).
+    /// A registration counts as an admit, so a session list read before it
+    /// never ends its row.
+    requester_rows_at: BTreeMap<String, u64>,
     /// The record the host-side DNS admission table pins the resident
     /// boxes' declared names under: every resident box's DNS hosts and
     /// allowed subnets, keyed to the node's own address. `None` when no
@@ -8651,6 +9664,7 @@ impl HostIpBoxes {
             runtime_ports: Mutex::new(RowRuntime::default()),
             egress_allow_list: allow_subnets,
             attributed: AtomicBool::new(false),
+            generation: record_generation(),
             liveness: Mutex::new(RowLiveness::default()),
             task_row_of: None,
             task_addrs: Vec::new(),
@@ -8776,9 +9790,347 @@ pub struct BoxTable {
     revoking: Arc<Revoking>,
     row_epoch: Arc<AtomicU64>,
     mirror_ledger: MirrorLedgerSlot,
+    /// The network kernel's configuration the registry keeps, shared.
+    kernel: Arc<RwLock<KernelConfig>>,
+    /// The instant the kernel's clock counts from ([`Self::kernel_now`]).
+    kernel_epoch: Instant,
+    /// Test builds only: the registry's count of the kernel's clock
+    /// readings ([`Self::clock_reads`]).
+    #[cfg(test)]
+    clock_reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// The registry records a kernel decision for a guest's frame was made for
+/// ([`BoxTable::decide_egress`]), by generation ([`BoxRecord::generation`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AskedFor {
+    /// The record of the row at the frame's source; `None` when no row
+    /// holds it, or the bytes are no frame.
+    pub(crate) row: Option<u64>,
+    /// The resident `host_ip` boxes' record; `None` while there is none.
+    pub(crate) cohort: Option<u64>,
+}
+
+/// Why [`BoxTable::kernel_question`] did not record a question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotRecorded {
+    /// The DNS table the question is routed to is not the one of the
+    /// registry records the frame was decided for: the record there is
+    /// another one.
+    NotDecidedFor,
+    /// The configuration's lock or the table's was poisoned by a panic.
+    Poisoned,
+}
+
+/// The network kernel's reply tables, reached to end a port's records
+/// where a publication is retracted. It holds the configuration alone, so
+/// a holder the table itself keeps (the mirror ledger) makes no cycle.
+#[derive(Clone)]
+pub(crate) struct KernelPorts {
+    kernel: Arc<RwLock<KernelConfig>>,
+}
+
+impl KernelPorts {
+    /// Ends the kernel's reply records of the box at `addr` at its port
+    /// `port` over `proto` ([`KernelConfig::end_port_at`]), under the
+    /// configuration's read lock with the box's tables locked inside it.
+    pub(crate) fn end_port(&self, addr: [u8; 4], proto: u8, port: u16) {
+        self.kernel
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .end_port_at(addr, proto, port);
+    }
+
+    /// A configuration of its own, for a test that drives the retraction
+    /// paths with tables of their own.
+    #[cfg(test)]
+    pub(crate) fn unattached() -> Self {
+        BoxRegistry::new(switch::DEFAULT_SUBNET)
+            .table()
+            .kernel_ports()
+    }
 }
 
 impl BoxTable {
+    /// The kernel's reply tables, for ending a port's records where a
+    /// publication is retracted.
+    pub(crate) fn kernel_ports(&self) -> KernelPorts {
+        KernelPorts {
+            kernel: Arc::clone(&self.kernel),
+        }
+    }
+
+    /// How many times the kernel's clock was read for this registry's gates,
+    /// for the check that a frame is decided at one reading.
+    #[cfg(test)]
+    pub(crate) fn clock_reads(&self) -> usize {
+        self.clock_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The network kernel's configuration, to read.
+    #[cfg(test)]
+    pub(crate) fn kernel_for_tests(&self) -> std::sync::RwLockReadGuard<'_, KernelConfig> {
+        self.kernel
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Retires the DNS entry alone, in the kernel's tables: the
+    /// row's DNS table replaced by an empty one, its reply records and notes
+    /// kept ([`KernelConfig::retire_row_pins`]). A relay's end empties all
+    /// three.
+    #[cfg(test)]
+    pub(crate) fn kernel_retire_dns_for_tests(&self, addr: Ipv4Addr) {
+        self.kernel
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retire_row_pins(addr);
+    }
+
+    /// Shrinks the kernel's reply table of the row at `addr` to `cap`
+    /// records ([`KernelConfig::shrink_reply_cap`]), for a test that reaches
+    /// the cap with few records.
+    #[cfg(test)]
+    pub(crate) fn kernel_shrink_reply_cap_for_tests(&self, addr: [u8; 4], cap: usize) {
+        self.kernel
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .shrink_reply_cap(addr, cap);
+    }
+
+    /// Shrinks the kernel's refusal-note table of the row at `addr` to `cap`
+    /// notes, `per_client` from one client
+    /// ([`KernelConfig::shrink_notes_cap`]).
+    #[cfg(test)]
+    pub(crate) fn kernel_shrink_notes_cap_for_tests(
+        &self,
+        addr: [u8; 4],
+        cap: usize,
+        per_client: usize,
+    ) {
+        self.kernel
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .shrink_notes_cap(addr, cap, per_client);
+    }
+
+    /// Shrinks the kernel's DNS flow table of the row at `addr` to `cap`
+    /// flows ([`KernelConfig::shrink_dns_flow_cap`]).
+    #[cfg(test)]
+    pub(crate) fn kernel_shrink_dns_flow_cap_for_tests(&self, addr: [u8; 4], cap: usize) {
+        self.kernel
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .shrink_dns_flow_cap(addr, cap);
+    }
+
+    /// The kernel's clock: milliseconds since the registry was made, one
+    /// clock for the gate. Read once for a frame, before any lock, and handed
+    /// to every kernel call for that frame.
+    pub(crate) fn kernel_now(&self) -> netcore::time::Instant {
+        #[cfg(test)]
+        self.clock_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        netcore::time::Instant {
+            ms: u64::try_from(self.kernel_epoch.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+
+    /// Records a frame toward a guest in the kernel's tables of the box it
+    /// is for, under the configuration's
+    /// read lock with that box's tables locked inside it. Decides nothing,
+    /// and records nothing past a poisoned lock ([`recordable`]).
+    #[cfg(test)]
+    pub(crate) fn kernel_toward_guest(
+        &self,
+        bytes: &[u8],
+        published: bool,
+        now: netcore::time::Instant,
+    ) -> Option<netcore::ingress::Seen> {
+        recordable(self.kernel.read())?.record_toward_guest(bytes, published, now)
+    }
+
+    /// [`Self::kernel_toward_guest`], with what the lines about the frame
+    /// read and whether its destination has tables
+    /// ([`crate::net::kernel_config::Toward`]): what the relay acts on, as
+    /// the kernel's tables decide delivery toward a guest.
+    /// [`Unrecorded`] when the configuration's lock or the box's tables' was
+    /// poisoned, or the frame is for a row that has no tables: nothing is
+    /// recorded, and the frame is not delivered.
+    pub(crate) fn kernel_ingress(
+        &self,
+        bytes: &[u8],
+        published: bool,
+        now: netcore::time::Instant,
+    ) -> Result<crate::net::kernel_config::Toward, Unrecorded> {
+        unpoisoned(self.kernel.read())?.record_toward_guest_said(bytes, published, now)
+    }
+
+    /// Whether a question from `src` meets a DNS table of the kernel's that
+    /// holds names ([`crate::net::kernel_config::KernelConfig::asks_names`]);
+    /// `false` when the configuration's lock was poisoned, so no line is said
+    /// of it.
+    pub(crate) fn kernel_asks_names(&self, src: [u8; 4], marked: bool) -> bool {
+        unpoisoned(self.kernel.read()).is_ok_and(|kernel| kernel.asks_names(src, marked))
+    }
+
+    /// Records a DNS question a guest sent in the kernel's DNS table its
+    /// source is routed to, when that table is the one of the registry
+    /// records the frame was decided for (`asked`,
+    /// [`KernelConfig::asks_for`]), under the same read lock: a question is
+    /// never recorded in the table of another row at the address, and that
+    /// refusal is [`NotRecorded::NotDecidedFor`]. Decides nothing.
+    /// [`NotRecorded::Poisoned`] when the configuration's lock or the table's
+    /// was poisoned: nothing is recorded.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the source, the records it was decided for, its mark, where the question went, \
+                  its name, id and port, and the instant are each one of the question's facts"
+    )]
+    pub(crate) fn kernel_question(
+        &self,
+        src: [u8; 4],
+        asked: AskedFor,
+        marked: bool,
+        dst: [u8; 4],
+        name: &str,
+        txid: u16,
+        port: u16,
+        now: netcore::time::Instant,
+    ) -> Result<Option<netcore::pins::Asked>, NotRecorded> {
+        let kernel = unpoisoned(self.kernel.read()).map_err(|Poisoned| NotRecorded::Poisoned)?;
+        if !kernel.asks_for(src, marked, asked) {
+            return Err(NotRecorded::NotDecidedFor);
+        }
+        kernel
+            .try_record_question(src, marked, dst, name, txid, port, now)
+            .map_err(|Poisoned| NotRecorded::Poisoned)
+    }
+
+    /// The registry records the kernel's configuration holds now for a frame
+    /// from `src` ([`AskedFor`]): for a test that records a question as the
+    /// relay does, outside a decision.
+    #[cfg(test)]
+    pub(crate) fn asked_now(&self, src: [u8; 4]) -> AskedFor {
+        let kernel = self
+            .kernel
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        AskedFor {
+            row: kernel.generation_at(src),
+            cohort: kernel.cohort_generation(),
+        }
+    }
+
+    /// Offers a DNS answer delivered toward `dst` to the kernel's DNS tables,
+    /// with what the lines about it read
+    /// ([`crate::net::kernel_config::Answered`]): the gate says the DNS lines
+    /// from it. Decides nothing about the frame. Past a poisoned lock
+    /// ([`recordable`]) no table is offered the answer, and no line is said.
+    pub(crate) fn kernel_answer_said(
+        &self,
+        from: std::net::SocketAddrV4,
+        dst: [u8; 4],
+        port: u16,
+        datagram: &[u8],
+        now: netcore::time::Instant,
+    ) -> crate::net::kernel_config::Answered {
+        let Some(kernel) = recordable(self.kernel.read()) else {
+            return crate::net::kernel_config::Answered {
+                tables: false,
+                unread: None,
+                cut: false,
+                taken: Vec::new(),
+                row_generation: None,
+                cohort_generation: None,
+            };
+        };
+        kernel.record_answer_said(from, dst, port, datagram, now)
+    }
+
+    /// The kernel's whole decision for a frame a guest sent
+    /// ([`KernelConfig::decide_egress`]), with the registry records it was
+    /// made for ([`AskedFor`]), under the configuration's read lock with the
+    /// box's tables locked inside it: `None` for a frame to the host alias
+    /// when the configuration does not hold the exposure list `open` the
+    /// frame read, for the caller to hand it over and ask again. Nothing is
+    /// copied out under the lock but the decision, so no registry lock is
+    /// ever taken under it. [`Poisoned`] when the configuration's lock or a
+    /// table lock the decision takes was poisoned: nothing is decided.
+    pub(crate) fn decide_egress(
+        &self,
+        frame: &[u8],
+        open: Option<&Arc<[HostExposure]>>,
+        now: netcore::time::Instant,
+    ) -> Result<Option<crate::net::kernel_config::Decided>, Poisoned> {
+        unpoisoned(self.kernel.read())?.decide_egress(frame, open, now)
+    }
+
+    /// The kernel's answer for the bytes of a frame toward a guest: what it
+    /// heard, whose tables the frame belongs to, and the facts it read. The
+    /// configuration's read lock is held only around the kernel's call.
+    /// [`Poisoned`] when the lock is poisoned: nothing is answered.
+    pub(crate) fn ingress_first(
+        &self,
+        frame: &[u8],
+    ) -> Result<(Heard, IngressFor, Facts), Poisoned> {
+        Ok(unpoisoned(self.kernel.read())?
+            .config()
+            .ingress_first(frame))
+    }
+
+    /// Gives the network kernel's configuration the node-plane baseline:
+    /// whether it is in force, the blocks its endpoints name and its ports at
+    /// the alias, taking the configuration's lock alone.
+    pub(crate) fn adopt_node_baseline(&self, baseline: &crate::net::NodePlaneBaseline) {
+        let endpoints = baseline
+            .entries()
+            .iter()
+            .flat_map(|entry| entry.endpoints().iter().map(String::as_str));
+        let named = baseline.named_endpoints();
+        let labels: Vec<(String, String)> = named
+            .iter()
+            .map(|(name, categories)| {
+                let label = categories
+                    .iter()
+                    .map(|category| category.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                (name.clone(), label)
+            })
+            .collect();
+        let mut kernel = self
+            .kernel
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kernel.adopt_baseline(
+            baseline.phase() == crate::net::NodeBaselinePhase::InForce,
+            endpoints,
+            named.into_iter().map(|(name, _)| name).collect(),
+            baseline.alias_ports(),
+        );
+        kernel.set_node_labels(labels);
+    }
+
+    /// Gives the network kernel's configuration the host exposures the
+    /// frame path read from the exposure table (`open`, with Minimal's own
+    /// listeners' ports left out). Called where the frame path reads the
+    /// table, with no registry lock held: the configuration's lock is taken
+    /// alone, for reading to see whether `open` is the list already given,
+    /// and for writing only when it is not. Whether the configuration
+    /// changed. A poisoned lock is left as it is (`false`): the frame that
+    /// asks again meets it and is dropped ([`Self::decide_egress`]).
+    pub(crate) fn push_exposures(&self, open: &Arc<[HostExposure]>) -> bool {
+        let Ok(kernel) = unpoisoned(self.kernel.read()) else {
+            return false;
+        };
+        if kernel.holds_exposures(open) {
+            return false;
+        }
+        drop(kernel);
+        unpoisoned(self.kernel.write()).is_ok_and(|mut kernel| kernel.set_exposures(open))
+    }
+
     /// Leaves the egress gate's publish ledger for the node mirror's binder
     /// (NET-138). The gate calls it when it starts, and a later gate's
     /// ledger replaces an earlier one's.
@@ -8864,11 +10216,23 @@ impl BoxTable {
     /// landed where none stood when the relay first attributed the source
     /// — so a live relay always counts as one carrier of the row its box's
     /// frames are decided by. A frame of a source the relay marked, while
-    /// no row has landed since, costs one atomic read.
-    pub fn carry(&self, src: [u8; 4], relay: &mut RelayCarry) {
+    /// no row has landed since, costs one atomic read. `generation` is the
+    /// record the frame was decided for ([`BoxRecord::generation`]): when
+    /// the row at `src` is another, nothing is marked.
+    pub fn carry(&self, src: [u8; 4], generation: u64, relay: &mut RelayCarry) {
         let epoch = self.row_epoch.load(Ordering::Acquire);
         let seen = relay.marked.iter().any(|(addr, _)| *addr == src);
         if seen && epoch == relay.epoch {
+            return;
+        }
+        let rows = self
+            .rows
+            .read()
+            .expect("the row lock is never held across a panic, so it cannot be poisoned");
+        if rows
+            .get(&src)
+            .is_none_or(|record| record.generation != generation)
+        {
             return;
         }
         let stale = epoch != relay.epoch;
@@ -8876,10 +10240,6 @@ impl BoxTable {
         if !seen {
             relay.marked.push((src, std::sync::Weak::new()));
         }
-        let rows = self
-            .rows
-            .read()
-            .expect("the row lock is never held across a panic, so it cannot be poisoned");
         for (addr, marked) in &mut relay.marked {
             if !stale && *addr != src {
                 continue;
@@ -9072,6 +10432,34 @@ impl BoxTable {
         self.subnet
     }
 
+    /// Makes the kernel tables of each address the ending relay carried
+    /// empty again, when the row there is still the one it carried (the same
+    /// box id): the relay's end is the end of a box's records. A row
+    /// withdrawn since has no tables, and one registered since began empty.
+    /// Under the read of the row lock, the configuration's write taken alone
+    /// beneath it; no table is read.
+    fn empty_carried_tables(&self, sources: &WithdrawalReport) {
+        let rows = self
+            .rows
+            .read()
+            .expect("the row lock is never held across a panic, so it cannot be poisoned");
+        let carried: Vec<Ipv4Addr> = sources
+            .iter()
+            .filter(|(addr, box_id)| rows.get(addr).is_some_and(|row| row.box_id == *box_id))
+            .map(|(addr, _)| Ipv4Addr::from(*addr))
+            .collect();
+        if carried.is_empty() {
+            return;
+        }
+        let mut kernel = self
+            .kernel
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for addr in carried {
+            kernel.empty_tables_at(addr);
+        }
+    }
+
     /// Files a withdrawal report: `sources` are the switch addresses whose
     /// relayed traffic the calling connection carried, each with the box id
     /// [`Self::carry`] filed for it, and the connection is at
@@ -9089,6 +10477,7 @@ impl BoxTable {
         if sources.is_empty() {
             return;
         }
+        self.empty_carried_tables(&sources);
         if let Err(_disconnected) = self.withdrawal_reports.send(sources) {
             // Every receiver is gone: the drainer was never started or the
             // host is shutting down. Nothing to withdraw for, nowhere to
@@ -10193,6 +11582,305 @@ mod tests {
             vec![(web.switch_addr(), false)],
             "the switch address is back in the book, inside its quarantine"
         );
+    }
+
+    /// NET-169: a host-address box's build row outlives the relays that
+    /// carry its builds, so the box's next build still has it. The box's
+    /// retirement withdraws it, with its task rows.
+    #[test]
+    fn a_build_row_stays_detached_until_its_box_retires() {
+        let registry = BoxRegistry::new(SUBNET);
+        registry.spawn_withdrawal_drainer(|_| {});
+        let row = registry
+            .register_build_row(client_spec("build-1"), BuildRow::Requester)
+            .expect("the plan has an address for the box");
+        relay_carried_and_ended(&registry, &[&row]);
+        wait_until(|| row.is_detached(), "the row detaches at its relay's end");
+
+        registry.advance_clock(DETACH_GRACE);
+        assert!(registry.withdraw_expired_detached().is_empty());
+        assert!(registry.row_by_name("build-1").is_some());
+
+        assert!(registry.withdraw_build_row("build-1").is_some());
+        assert!(registry.row_by_name("build-1").is_none());
+        assert!(registry.withdraw_build_row("build-1").is_none());
+    }
+
+    /// NET-169: a box's retirement withdraws only a build row. An ordinary
+    /// box under the build row's name stays.
+    #[test]
+    fn a_retirement_leaves_an_ordinary_box_under_the_build_rows_name() {
+        let registry = BoxRegistry::new(SUBNET);
+        registry
+            .register_client_box(client_spec("build-1"))
+            .expect("the plan has an address for the box");
+        assert!(registry.withdraw_build_row("build-1").is_none());
+        assert!(registry.row_by_name("build-1").is_some());
+    }
+
+    /// NET-169: a retirement that finds no build row still counts as a
+    /// withdrawal, so a registration of the row in flight cannot land after
+    /// it.
+    #[test]
+    fn a_retirement_refuses_a_build_row_registration_in_flight() {
+        let registry = BoxRegistry::new(SUBNET);
+        let claim = registry.begin_registration("build-1");
+        assert!(registry.withdraw_build_row("build-1").is_none());
+        assert!(
+            registry
+                .register_client_box_since(
+                    client_spec("build-1"),
+                    Ipv4Addr::LOCALHOST,
+                    0,
+                    claim.generation(),
+                    Some(BuildRow::Requester),
+                )
+                .is_err(),
+            "the registration began before the retirement"
+        );
+    }
+
+    /// NET-169: a build row is not a box. A VM's persisted records list its
+    /// boxes and no build row, of either kind.
+    #[test]
+    fn a_build_row_never_appears_in_the_listing() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let registry = persisted_registry(&dir);
+        let web = registry
+            .register_client_box(client_spec("web"))
+            .expect("the plan has an address for the box");
+        registry
+            .register_build_row(client_spec("build-web"), BuildRow::Requester)
+            .expect("the plan has an address for the requester row");
+        registry
+            .register_build_row(client_spec("build-web-1"), BuildRow::Grant)
+            .expect("the plan has an address for the grant row");
+        drop(registry);
+
+        assert_eq!(
+            persisted_box_names(dir.path()),
+            vec![PersistedBox {
+                name: "web".to_string(),
+                id: minimald_rpc::BoxId::from_bytes(web.box_id()),
+            }],
+        );
+    }
+
+    /// NET-169: the kind of a build row persists in its own file, never in
+    /// the registry file, which a daemon that predates build rows reads and
+    /// would set aside whole for a field it does not know.
+    #[test]
+    fn the_registry_file_never_holds_a_build_row_kind() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let registry = persisted_registry(&dir);
+        let requester = registry
+            .register_build_row(client_spec("build-web"), BuildRow::Requester)
+            .expect("the plan has an address for the requester row");
+        let grant = registry
+            .register_build_row(client_spec("build-web-1"), BuildRow::Grant)
+            .expect("the plan has an address for the grant row");
+        drop(registry);
+
+        let file = std::fs::read_to_string(dir.path().join(REGISTRY_FILE))
+            .expect("the registry file reads");
+        assert!(file.contains("build-web-1"), "both creations persist");
+        assert!(!file.contains("build_row"), "{file}");
+        let rows: BuildRowsFile = serde_json_lenient::from_slice(
+            &std::fs::read(dir.path().join(BUILD_ROWS_FILE)).expect("the build rows file reads"),
+        )
+        .expect("the build rows file parses");
+        let kinds: BTreeMap<BoxId, BuildRow> = rows
+            .build_rows
+            .into_iter()
+            .map(|row| (row.box_id.to_bytes(), row.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            BTreeMap::from([
+                (requester.box_id(), BuildRow::Requester),
+                (grant.box_id(), BuildRow::Grant),
+            ])
+        );
+    }
+
+    /// NET-165, NET-169: a restart keeps a requester build row as one, so no
+    /// resume bound ends it and its box's retirement still withdraws it. A
+    /// grant's row is not reloaded: its grant ended with the previous
+    /// process, so no row stands for it and its switch address is free.
+    #[test]
+    fn a_restart_keeps_a_requester_row_and_retires_a_grant_row() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let before = persisted_registry(&dir);
+        before
+            .register_build_row(client_spec("build-web"), BuildRow::Requester)
+            .expect("the plan has an address for the requester row");
+        let grant = before
+            .register_build_row(client_spec("build-web-1"), BuildRow::Grant)
+            .expect("the plan has an address for the grant row");
+        drop(before);
+
+        let after = persisted_registry(&dir);
+        assert!(after.row_by_name("build-web-1").is_none(), "no grant row");
+        assert_eq!(after.live_switch_addrs(), 1, "only the requester row's");
+        assert!(
+            after
+                .returned_switch_addrs()
+                .contains(&(grant.switch_addr(), false)),
+            "the grant row's address is quarantined: {:?}",
+            after.returned_switch_addrs()
+        );
+        let next = after
+            .register_client_box(client_spec("api"))
+            .expect("the plan has an address for another box");
+        assert_ne!(
+            next.switch_addr(),
+            grant.switch_addr(),
+            "a fetch from before the restart can still send from the grant row's address"
+        );
+
+        after.advance_clock(RESUME_ATTACH_BOUND);
+        assert!(after.withdraw_expired_detached().is_empty());
+        assert!(
+            after.row_by_name("build-web").is_some(),
+            "no resume bound ends a requester row"
+        );
+        assert!(after.withdraw_build_row("build-web").is_some());
+        assert!(after.row_by_name("build-web").is_none());
+        drop(after);
+        assert!(
+            persisted_registry(&dir).row_by_name("build-web").is_none(),
+            "the retirement ended its creation too"
+        );
+    }
+
+    /// NET-169: a build row's kind outlives its creation in the registry
+    /// file. The registry write fails after the grant ends, as a crash
+    /// between the two writes would leave it, and the restart still knows
+    /// the creation the registry file holds as a grant's, so it never
+    /// reloads as a box. Once the registry write lands, the kind goes too.
+    #[test]
+    fn a_failed_registry_write_never_reloads_a_build_row_as_a_box() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let before = persisted_registry(&dir);
+        before
+            .register_build_row(client_spec("build-web-1"), BuildRow::Grant)
+            .expect("the plan has an address for the grant row");
+        // The registry write cannot replace its temporary file.
+        let blocker = dir.path().join(REGISTRY_FILE).with_extension("json.tmp");
+        std::fs::create_dir(&blocker).expect("block the registry write");
+        assert!(before.withdraw_build_row("build-web-1").is_some());
+        drop(before);
+        std::fs::remove_dir(&blocker).expect("unblock the registry write");
+        let registry = std::fs::read_to_string(dir.path().join(REGISTRY_FILE))
+            .expect("the registry file reads");
+        assert!(registry.contains("build-web-1"), "the creation stays");
+
+        let after = persisted_registry(&dir);
+        assert!(after.row_by_name("build-web-1").is_none(), "no row stands");
+        assert!(persisted_box_names(dir.path()).is_empty(), "no box listed");
+        drop(after);
+        let registry = std::fs::read_to_string(dir.path().join(REGISTRY_FILE))
+            .expect("the registry file reads");
+        assert!(!registry.contains("build-web-1"), "the reload dropped it");
+        let rows: BuildRowsFile = serde_json_lenient::from_slice(
+            &std::fs::read(dir.path().join(BUILD_ROWS_FILE)).expect("the build rows file reads"),
+        )
+        .expect("the build rows file parses");
+        assert!(rows.build_rows.is_empty(), "{rows:?}");
+    }
+
+    /// NET-169: a requester build row's dormant creation ends at its box's
+    /// retirement, and its switch address goes back.
+    #[test]
+    fn a_retirement_ends_a_dormant_requester_creation() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let row = persisted_registry(&dir)
+            .register_build_row(client_spec("build-web"), BuildRow::Requester)
+            .expect("the plan has an address for the requester row");
+        // The creation as a reload that could not publish its row leaves it.
+        let path = dir.path().join(REGISTRY_FILE);
+        let file = std::fs::read_to_string(&path).expect("the registry file");
+        let dormant = file.replace("\"standing\": true", "\"standing\": false");
+        assert_ne!(dormant, file, "the creation stood");
+        std::fs::write(&path, dormant).expect("write the dormant creation");
+
+        let after = persisted_registry(&dir);
+        assert!(after.row_by_name("build-web").is_none(), "it is dormant");
+        assert_eq!(after.live_switch_addrs(), 1, "its address stays held");
+        assert_eq!(
+            after.withdraw_build_row("build-web"),
+            Some(("build-web".to_string(), row.switch_addr()))
+        );
+        assert_eq!(after.live_switch_addrs(), 0, "its address went back");
+        assert!(after.withdraw_build_row("build-web").is_none(), "it ended");
+    }
+
+    /// NET-169: a requester row whose box the guest no longer lists is one
+    /// to withdraw. A box the guest lists, in any state, keeps its row, and
+    /// so does a row registered after the list's mark.
+    #[test]
+    fn a_requester_row_ends_once_the_guest_no_longer_lists_its_box() {
+        let registry = BoxRegistry::new(SUBNET);
+        let (gone, stopped) = (boxes::SessionId::mint(), boxes::SessionId::mint());
+        let gone_row = minimald_rpc::requester_build_row_name(gone);
+        let stopped_row = minimald_rpc::requester_build_row_name(stopped);
+        for row in [&gone_row, &stopped_row] {
+            registry
+                .register_build_row(client_spec(row), BuildRow::Requester)
+                .expect("the plan has an address for the requester row");
+        }
+        registry
+            .register_build_row(client_spec("build-grant-1"), BuildRow::Grant)
+            .expect("the plan has an address for the grant row");
+        registry
+            .register_client_box(client_spec("web"))
+            .expect("the plan has an address for the box");
+        assert!(registry.holds_host_ip_boxes(), "a requester row waits");
+
+        let guest = BTreeMap::from([(stopped, boxes::BoxState::Stopped)]);
+        let mark = registry.host_ip_admit_mark();
+        assert_eq!(
+            registry.requester_rows_without_a_box(&guest, mark),
+            vec![gone_row.clone()]
+        );
+
+        let late = boxes::SessionId::mint();
+        let late_row = minimald_rpc::requester_build_row_name(late);
+        registry
+            .register_build_row(client_spec(&late_row), BuildRow::Requester)
+            .expect("the plan has an address for the requester row");
+        assert_eq!(
+            registry.requester_rows_without_a_box(&guest, mark),
+            vec![gone_row.clone()],
+            "a list read before the late row's registration leaves it"
+        );
+        assert!(registry.withdraw_build_row(&gone_row).is_some());
+        assert_eq!(
+            registry.requester_rows_without_a_box(&guest, registry.host_ip_admit_mark()),
+            vec![late_row],
+            "a list read after it decides it"
+        );
+    }
+
+    /// NET-169: a requester row reloaded at a start has no mark, so the
+    /// first list read after the start decides it.
+    #[test]
+    fn a_reloaded_requester_row_ends_on_the_first_list_without_its_box() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let row = minimald_rpc::requester_build_row_name(boxes::SessionId::mint());
+        persisted_registry(&dir)
+            .register_build_row(client_spec(&row), BuildRow::Requester)
+            .expect("the plan has an address for the requester row");
+
+        let after = persisted_registry(&dir);
+        assert!(after.holds_host_ip_boxes(), "the reloaded row waits");
+        let mark = after.host_ip_admit_mark();
+        assert_eq!(
+            after.requester_rows_without_a_box(&BTreeMap::new(), mark),
+            vec![row.clone()]
+        );
+        assert!(after.withdraw_build_row(&row).is_some());
+        assert!(!after.holds_host_ip_boxes(), "nothing waits any more");
     }
 
     /// The registry a test persists at `dir`, under its default plan.
@@ -11404,7 +13092,7 @@ mod tests {
         // A task row is carried without its box's own row being marked:
         // the carrier count on the box row stays zero.
         let mut relay = RelayCarry::default();
-        table.carry(task.switch_addr().octets(), &mut relay);
+        table.carry(task.switch_addr().octets(), task.generation(), &mut relay);
         registry.advance_clock(RESUME_ATTACH_BOUND * 2);
         let_the_drainer_sweep();
         assert!(
@@ -11430,7 +13118,7 @@ mod tests {
         let table = registry.table();
         let src = web.switch_addr().octets();
         let mut relay = RelayCarry::default();
-        table.carry(src, &mut relay);
+        table.carry(src, web.generation(), &mut relay);
         // The row goes from under the live relay.
         assert!(registry.withdraw(web.switch_addr()).is_some());
 
@@ -11448,7 +13136,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&resumed, &web), "a new row at the address");
         assert!(!resumed.was_attributed(), "not yet carried");
 
-        table.carry(src, &mut relay);
+        table.carry(src, resumed.generation(), &mut relay);
         assert!(
             resumed.was_attributed(),
             "the relay's next frame attributes the reinstated row"
@@ -11464,6 +13152,27 @@ mod tests {
             || resumed.is_detached(),
             "the relay's end detaches the reinstated row",
         );
+    }
+
+    /// A frame decided for a row that was registered again at its address
+    /// before the relay marks it marks nothing: the row there is another
+    /// record. The frame decided for the row there marks it.
+    #[test]
+    fn carry_marks_only_the_row_the_frame_was_decided_for() {
+        let registry = BoxRegistry::new(SUBNET);
+        let at = Ipv4Addr::new(100, 64, 0, 9);
+        let first = registry.register(BoxRegistration::new("web", at, Ipv4Addr::LOCALHOST));
+        let again = registry.register(BoxRegistration::new("web", at, Ipv4Addr::LOCALHOST));
+        assert!(!Arc::ptr_eq(&first, &again), "a new record at the address");
+        let table = registry.table();
+        let mut relay = RelayCarry::default();
+        table.carry(at.octets(), first.generation(), &mut relay);
+        assert!(
+            !again.was_attributed(),
+            "a frame decided for the first record does not mark the second"
+        );
+        table.carry(at.octets(), again.generation(), &mut relay);
+        assert!(again.was_attributed(), "the frame decided for it marks it");
     }
 
     /// The task rows filed with `web`, as the gate resolves them by source.
@@ -11913,7 +13622,7 @@ mod tests {
         let loopback = old.loopback_addr();
         let waiting = registry.clone();
         let registering = std::thread::spawn(move || {
-            waiting.register_client_box_since(client_spec("web"), loopback, 0, generation)
+            waiting.register_client_box_since(client_spec("web"), loopback, 0, generation, None)
         });
         std::thread::sleep(Duration::from_millis(200));
         // A withdrawal under the name lands while the registration waits,
@@ -15692,5 +17401,1047 @@ mod tests {
             registry.holds_host_ip_id(id),
             "the id stays for the collision check"
         );
+    }
+
+    /// The network kernel's configuration, to read.
+    fn kernel_of(registry: &BoxRegistry) -> std::sync::RwLockReadGuard<'_, KernelConfig> {
+        registry.kernel.read().unwrap()
+    }
+
+    /// The index of the kernel's row at `addr`, when one is registered.
+    fn kernel_index(registry: &BoxRegistry, addr: Ipv4Addr) -> Option<usize> {
+        kernel_of(registry)
+            .config()
+            .sources
+            .index_of(u32::from(addr))
+    }
+
+    /// The kernel's name number of the row at `addr`, and the numbers of
+    /// the box names it lists.
+    fn kernel_names(registry: &BoxRegistry, addr: Ipv4Addr) -> (u32, Vec<u32>) {
+        let kernel = kernel_of(registry);
+        let index = kernel.config().sources.index_of(u32::from(addr)).unwrap();
+        let decl = &kernel.config().decls[index];
+        (decl.name_id, decl.names_boxes.clone())
+    }
+
+    /// Every row a registration adds and a withdrawal removes, task rows
+    /// included, is the network kernel's row too, built from the policy the
+    /// row was registered with, and the kernel's configuration never
+    /// differs from the registry.
+    #[test]
+    fn the_kernel_follows_every_row_a_registration_and_a_withdrawal_change() {
+        let registry = BoxRegistry::new(SUBNET);
+        registry.assert_kernel_in_step();
+        let web = Ipv4Addr::new(100, 64, 0, 9);
+        let tasks = [Ipv4Addr::new(100, 64, 0, 20), Ipv4Addr::new(100, 64, 0, 21)];
+        registry.register(
+            BoxRegistration::new("web", web, Ipv4Addr::LOCALHOST)
+                .with_task_addresses(tasks)
+                .with_egress_policy(EgressPolicy {
+                    allow_protocols: Some(vec![IpProto::Tcp]),
+                    allow_subnets: Some(vec!["10.0.0.0/8".to_string()]),
+                    allow_dns_hosts: Some(vec![
+                        "db.min.internal".to_string(),
+                        "host.min.internal".to_string(),
+                    ]),
+                    deny_subnets: Some(vec!["10.1.0.0/16".to_string()]),
+                }),
+        );
+        registry.assert_kernel_in_step();
+        let db = Ipv4Addr::new(100, 64, 0, 10);
+        registry.register(BoxRegistration::new("db", db, Ipv4Addr::LOCALHOST));
+        registry.register_node_namespace(7654);
+        registry.assert_kernel_in_step();
+        assert_eq!(kernel_of(&registry).config().sources.len(), 5);
+        let (db_name, _) = kernel_names(&registry, db);
+        assert_eq!(
+            kernel_names(&registry, web).1,
+            vec![db_name],
+            "the listed box has the listing's number"
+        );
+
+        assert!(registry.withdraw(web).is_some());
+        registry.assert_kernel_in_step();
+        assert_eq!(kernel_index(&registry, web), None);
+        for task in tasks {
+            assert_eq!(
+                kernel_index(&registry, task),
+                None,
+                "a task row leaves with its box"
+            );
+        }
+        assert_eq!(kernel_of(&registry).config().sources.len(), 2);
+    }
+
+    /// A registration at an address a row holds restates the kernel's row
+    /// in place: the node's port redraw keeps every other row's index, and
+    /// the alias holds the new hostname proxy port in place of the old.
+    #[test]
+    fn a_restate_keeps_every_other_rows_index() {
+        let registry = BoxRegistry::new(SUBNET);
+        let rows = [Ipv4Addr::new(100, 64, 0, 9), Ipv4Addr::new(100, 64, 0, 10)];
+        registry.register(BoxRegistration::new("a", rows[0], Ipv4Addr::LOCALHOST));
+        registry.register_node_namespace(7654);
+        registry.register(BoxRegistration::new("b", rows[1], Ipv4Addr::LOCALHOST));
+        let node = SUBNET.daemon_ip();
+        let before: Vec<Option<usize>> = [rows[0], node, rows[1]]
+            .into_iter()
+            .map(|addr| kernel_index(&registry, addr))
+            .collect();
+        let held = |port| netcore::alias::Holder { proto: None, port };
+        assert!(
+            kernel_of(&registry)
+                .config()
+                .alias
+                .held
+                .contains(&held(7654))
+        );
+
+        registry.register_node_namespace(7655);
+        registry.assert_kernel_in_step();
+        let after: Vec<Option<usize>> = [rows[0], node, rows[1]]
+            .into_iter()
+            .map(|addr| kernel_index(&registry, addr))
+            .collect();
+        assert_eq!(after, before, "no row's index moved");
+        let kernel = kernel_of(&registry);
+        let alias = &kernel.config().alias.held;
+        assert!(alias.contains(&held(7655)));
+        assert!(!alias.contains(&held(7654)));
+    }
+
+    /// `kernel_config::names_nothing`, which decides the warning's clause,
+    /// says what the kernel's own arm says. Over a table of policies, for a
+    /// row and for a resident `host_ip` box, it is true exactly when the
+    /// kernel refuses an off-zone A query from that row (`RowDns`), or from
+    /// the cohort (`CohortDns`), to the resolver, asked through the
+    /// configuration the registry keeps. Each entry also states the value
+    /// expected by reading, so a failure says which side moved. A row's
+    /// policy reaches the kernel as declared; a member's as the egress
+    /// default fills it, where an absent list becomes an empty one.
+    #[test]
+    fn names_nothing_is_true_exactly_when_the_kernel_refuses_an_off_zone_query() {
+        use crate::net::kernel_config::{ZONE_APEX_WIRE, names_nothing};
+        use netcore::split::{Arm, First};
+
+        let strings = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let policy = |subnets: Option<&[&str]>, hosts: Option<&[&str]>| EgressPolicy {
+            allow_subnets: subnets.map(strings),
+            allow_dns_hosts: hosts.map(strings),
+            allow_protocols: None,
+            deny_subnets: None,
+        };
+        // (what, declared policy, laned, expected for a row, for a member)
+        let table: Vec<(&str, Option<EgressPolicy>, bool, bool, bool)> = vec![
+            ("no policy", None, false, false, false),
+            (
+                "every list absent",
+                Some(EgressPolicy::default()),
+                false,
+                false,
+                true,
+            ),
+            (
+                "both lists empty",
+                Some(EgressPolicy::deny_all()),
+                false,
+                true,
+                true,
+            ),
+            (
+                "no subnet, the DNS-host list absent",
+                Some(policy(Some(&[]), None)),
+                false,
+                true,
+                true,
+            ),
+            (
+                "::/0 alone",
+                Some(policy(Some(&["::/0"]), None)),
+                false,
+                true,
+                true,
+            ),
+            (
+                "::/0 beside an IPv4 block",
+                Some(policy(Some(&["::/0", "10.0.0.0/8"]), None)),
+                false,
+                false,
+                false,
+            ),
+            (
+                "a DNS host named",
+                Some(policy(Some(&[]), Some(&["example.org"]))),
+                false,
+                false,
+                false,
+            ),
+            (
+                "a lane, naming nothing",
+                Some(EgressPolicy::deny_all()),
+                true,
+                true,
+                true,
+            ),
+            (
+                "a lane, naming a DNS host",
+                Some(policy(Some(&[]), Some(&["example.org"]))),
+                true,
+                false,
+                false,
+            ),
+        ];
+        let query_from = |src: Ipv4Addr| {
+            crate::net::dns_pins::tests::udp_payload_frame(
+                src,
+                40000,
+                SUBNET.dns_server(),
+                53,
+                &crate::net::dns_pins::tests::dns_query("example.org."),
+            )
+        };
+        let arm_of = |registry: &BoxRegistry, frame: &[u8]| match registry
+            .kernel_for_tests()
+            .config()
+            .egress_first(frame, ZONE_APEX_WIRE)
+        {
+            First::Frame { arm, .. } => arm,
+            other => panic!("the query is a whole frame: {other:?}"),
+        };
+        for (what, declared, laned, row_expected, member_expected) in table {
+            // A row at a lease.
+            let registry = BoxRegistry::new(SUBNET);
+            let lease = Ipv4Addr::new(100, 64, 0, 9);
+            let mut registration = BoxRegistration::new("probe", lease, Ipv4Addr::LOCALHOST);
+            if let Some(declared) = declared.clone() {
+                registration = registration.with_egress_policy(declared);
+            }
+            if laned {
+                registration =
+                    registration.with_credentialed_upstream(boxes::CredentialedUpstream::default());
+            }
+            registry.register(registration);
+            let held = registry.kernel_for_tests().row_policy(lease).flatten();
+            let said = names_nothing(held.as_ref(), laned, false, "probe");
+            let refused = matches!(arm_of(&registry, &query_from(lease)), Arm::RowDns(_));
+            assert_eq!(said, row_expected, "{what}, a row: names_nothing");
+            assert_eq!(refused, row_expected, "{what}, a row: the kernel's arm");
+
+            // A resident host_ip box, its frames the node address's, marked.
+            let registry = BoxRegistry::new(SUBNET);
+            registry.register_node_namespace(7654);
+            registry
+                .table()
+                .adopt_node_baseline(&crate::net::NodePlaneBaseline::built_in(SUBNET));
+            let member = boxes::SessionId::from_bytes([0x51; 16]);
+            assert!(registry.admit_host_ip_box_with_lane(member, declared.as_ref(), laned));
+            let filled = registry.host_ip_policy(declared.as_ref());
+            let said = names_nothing(filled.as_ref(), laned, true, &member.to_string());
+            let marked = crate::net::egress_gate::test_support::box_cohort_frame(query_from(
+                SUBNET.daemon_ip(),
+            ));
+            let refused = matches!(arm_of(&registry, &marked), Arm::CohortDns);
+            assert_eq!(said, member_expected, "{what}, a member: names_nothing");
+            assert_eq!(
+                refused, member_expected,
+                "{what}, a member: the kernel's arm"
+            );
+        }
+    }
+
+    /// A registration whose allowed subnets hold an entry the gate does not
+    /// enforce (`::/0`) writes one warn line naming the box and the entry;
+    /// re-registering the row with the same policy does not write it again,
+    /// and nothing is refused. Beside an enforced IPv4 block the line says
+    /// nothing more; with `::/0` alone and no DNS host, it also says the box
+    /// reaches only names in the box zone.
+    #[test]
+    fn an_unenforced_subnet_is_said_once_at_registration() {
+        const ONLY_ZONE: &str = "the box reaches only names in the box zone through the resolver";
+        let (log, _guard) = crate::net::egress_gate::test_support::capture_log();
+        let registry = BoxRegistry::new(SUBNET);
+        let registration = |name: &str, last: u8, subnets: &[&str]| {
+            BoxRegistration::new(name, Ipv4Addr::new(100, 64, 0, last), Ipv4Addr::LOCALHOST)
+                .with_egress_policy(EgressPolicy {
+                    allow_subnets: Some(subnets.iter().map(ToString::to_string).collect()),
+                    allow_dns_hosts: None,
+                    allow_protocols: None,
+                    deny_subnets: None,
+                })
+        };
+        registry.register(registration("sixes", 9, &["::/0", "10.0.0.0/8"]));
+        registry.register(registration("sixes", 9, &["::/0", "10.0.0.0/8"]));
+        registry.register(registration("only-six", 10, &["::/0"]));
+        let logged = log.contents();
+        let lines: Vec<&str> = logged
+            .lines()
+            .filter(|line| line.contains("does not enforce these declared subnets"))
+            .collect();
+        assert_eq!(lines.len(), 2, "one line for each policy: {logged}");
+        let beside = lines
+            .iter()
+            .find(|line| line.contains("namespace=\"sixes\""))
+            .expect("the line for the box beside an IPv4 block");
+        assert!(
+            beside.contains("::/0")
+                && !beside.contains("10.0.0.0/8")
+                && !beside.contains(ONLY_ZONE),
+            "the line names the unenforced entry alone, and nothing more: {beside}"
+        );
+        let alone = lines
+            .iter()
+            .find(|line| line.contains("namespace=\"only-six\""))
+            .expect("the line for the box with ::/0 alone");
+        assert!(
+            alone.contains("::/0") && alone.contains(ONLY_ZONE),
+            "the line says what the box reaches: {alone}"
+        );
+        let table = registry.table();
+        assert!(
+            table.by_source([100, 64, 0, 9]).is_some()
+                && table.by_source([100, 64, 0, 10]).is_some(),
+            "nothing is refused"
+        );
+    }
+
+    /// A question written into the DNS table of the row at `addr`, as the
+    /// gate will write one, and whether the table still holds it.
+    fn ask_at(registry: &BoxRegistry, addr: Ipv4Addr) {
+        let asked = registry.kernel_for_tests().with_row_pins(addr, |pins| {
+            pins.ask(7, 0x522a, 40000, netcore::time::Instant { ms: 1 })
+        });
+        assert!(asked.is_some(), "the row at {addr} has tables");
+    }
+
+    fn asked_at(registry: &BoxRegistry, addr: Ipv4Addr) -> bool {
+        registry
+            .kernel_for_tests()
+            .with_row_pins(addr, |pins| {
+                pins.asked_live(7, 0x522a, 40000, netcore::time::Instant { ms: 2 })
+            })
+            .unwrap_or(false)
+    }
+
+    /// A box's kernel tables exist exactly while a row holds its address:
+    /// made empty at its registration, made empty again when it is
+    /// registered again, and gone with its withdrawal; the node's and the
+    /// cohort's stand beside them, owned as the configuration's spelling
+    /// says.
+    #[test]
+    fn a_rows_tables_exist_exactly_while_a_row_holds_its_address() {
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register_node_namespace(7654);
+        let web = Ipv4Addr::new(100, 64, 0, 9);
+        registry.register(BoxRegistration::new("web", web, Ipv4Addr::LOCALHOST));
+        assert!(registry.admit_host_ip_box(boxes::SessionId::from_bytes([0x61; 16]), None));
+        registry.assert_kernel_in_step();
+
+        ask_at(&registry, web);
+        assert!(asked_at(&registry, web), "the question is held");
+        registry.register(BoxRegistration::new("web", web, Ipv4Addr::LOCALHOST));
+        registry.assert_kernel_in_step();
+        assert!(
+            !asked_at(&registry, web),
+            "a row registered again starts empty"
+        );
+
+        ask_at(&registry, web);
+        assert!(registry.withdraw(web).is_some());
+        registry.assert_kernel_in_step();
+        assert!(
+            registry
+                .kernel_for_tests()
+                .with_row_pins(web, |_| ())
+                .is_none(),
+            "a withdrawn row has no tables"
+        );
+        registry.register(BoxRegistration::new("web", web, Ipv4Addr::LOCALHOST));
+        registry.assert_kernel_in_step();
+        assert!(
+            !asked_at(&registry, web),
+            "the next registration starts empty"
+        );
+    }
+
+    /// The end of a relay makes the tables of each row it carried empty
+    /// again, when the row there is still the one it carried; a row whose
+    /// box id differs keeps its tables.
+    #[test]
+    fn a_relays_end_empties_the_tables_of_the_rows_it_carried() {
+        let registry = BoxRegistry::new(SUBNET);
+        let web = Ipv4Addr::new(100, 64, 0, 9);
+        let db = Ipv4Addr::new(100, 64, 0, 10);
+        let carried = registry.register(BoxRegistration::new("web", web, Ipv4Addr::LOCALHOST));
+        registry.register(BoxRegistration::new("db", db, Ipv4Addr::LOCALHOST));
+        ask_at(&registry, web);
+        ask_at(&registry, db);
+        registry.table().report_withdrawals(vec![
+            (web.octets(), carried.box_id()),
+            (db.octets(), carried.box_id()),
+        ]);
+        assert!(
+            !asked_at(&registry, web),
+            "the carried row's tables are empty again"
+        );
+        assert!(
+            asked_at(&registry, db),
+            "a row of another box keeps its tables"
+        );
+        registry.assert_kernel_in_step();
+    }
+
+    /// A box may declare as many DNS hosts as its DNS table holds a name's
+    /// quota of admissions for, and no more: the table's own maximum
+    /// decides. The registration past it is refused with nothing changed.
+    #[test]
+    fn a_box_declares_at_most_the_dns_hosts_its_tables_hold() {
+        let most = crate::net::kernel_config::most_declared_names();
+        assert_eq!(most, 1023, "32,767 admissions at 32 a name");
+        let declaring = |name: &str, last: u8, count: usize| {
+            BoxRegistration::new(name, Ipv4Addr::new(100, 64, 0, last), Ipv4Addr::LOCALHOST)
+                .with_egress_policy(EgressPolicy {
+                    allow_subnets: Some(vec![]),
+                    allow_dns_hosts: Some(
+                        (0..count).map(|i| format!("h{i}.example.org")).collect(),
+                    ),
+                    allow_protocols: None,
+                    deny_subnets: None,
+                })
+        };
+        let registry = BoxRegistry::new(SUBNET);
+        assert!(registry.try_register(declaring("held", 9, most)).is_ok());
+        registry.assert_kernel_in_step();
+        assert_eq!(
+            registry
+                .try_register(declaring("refused", 10, most + 1))
+                .map(|record| record.switch_addr()),
+            Err(AllocationError::KernelRefusedNames {
+                names: most + 1,
+                most
+            })
+        );
+        assert!(
+            registry.table().by_source([100, 64, 0, 10]).is_none(),
+            "the refused registration changed nothing"
+        );
+        registry.assert_kernel_in_step();
+    }
+
+    /// A registration at an address the kernel cannot hold, the box's own
+    /// or a task row's, is refused before any row changes.
+    #[test]
+    fn a_registration_the_kernel_cannot_hold_changes_nothing() {
+        let registry = BoxRegistry::new(SUBNET);
+        let gateway = SUBNET.gateway();
+        assert_eq!(
+            registry
+                .try_register(BoxRegistration::new("gw", gateway, Ipv4Addr::LOCALHOST))
+                .map(|record| record.switch_addr()),
+            Err(AllocationError::KernelRefusedAddress { addr: gateway })
+        );
+        let proxy = SUBNET.box_egress_proxy_address();
+        let web = Ipv4Addr::new(100, 64, 0, 9);
+        assert_eq!(
+            registry
+                .try_register(
+                    BoxRegistration::new("web", web, Ipv4Addr::LOCALHOST)
+                        .with_task_addresses([proxy]),
+                )
+                .map(|record| record.switch_addr()),
+            Err(AllocationError::KernelRefusedAddress { addr: proxy })
+        );
+        assert!(registry.table().is_empty(), "no row was published");
+        registry.assert_kernel_in_step();
+        assert_eq!(kernel_of(&registry).config().sources.len(), 0);
+    }
+
+    /// A rename moves the kernel's row to the new name's number: a box that
+    /// lists the new name before the rename matches the renamed box after
+    /// it, and the configuration never differs from the registry.
+    #[test]
+    fn a_rename_gives_the_kernels_row_the_new_names_number() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let registry = persisted_registry(&dir);
+        let web = registry
+            .register_client_box(client_spec("web"))
+            .expect("the plan has an address for the box");
+        let api = registry
+            .register_client_box(ClientBoxSpec {
+                egress: Some(EgressPolicy {
+                    allow_dns_hosts: Some(vec!["front.min.internal".to_string()]),
+                    ..EgressPolicy::deny_all()
+                }),
+                ..client_spec("api")
+            })
+            .expect("the plan has an address for the box");
+        registry.assert_kernel_in_step();
+        let front = kernel_names(&registry, api.switch_addr()).1[0];
+        assert_ne!(kernel_names(&registry, web.switch_addr()).0, front);
+
+        assert_eq!(
+            registry.rename_client_box(
+                "front",
+                web.switch_addr(),
+                web.loopback_addr(),
+                web.box_id()
+            ),
+            Ok(Some("web".to_string()))
+        );
+        registry.assert_kernel_in_step();
+        assert_eq!(
+            kernel_names(&registry, web.switch_addr()).0,
+            front,
+            "the renamed box has the number its name was listed by"
+        );
+    }
+
+    /// The resident `host_ip` boxes are the kernel's members, in session
+    /// order, through an admit, a reconcile that sets one aside and brings
+    /// it back, and a retire.
+    #[test]
+    fn the_kernels_members_follow_admit_reconcile_and_retire() {
+        let registry = BoxRegistry::new(SUBNET);
+        let first = boxes::SessionId::from_bytes([1; 16]);
+        let second = boxes::SessionId::from_bytes([2; 16]);
+        let names = EgressPolicy {
+            allow_dns_hosts: Some(vec!["github.com".to_string()]),
+            ..EgressPolicy::deny_all()
+        };
+        assert!(registry.admit_host_ip_box(second, Some(&names)));
+        assert!(registry.admit_host_ip_box_with_lane(first, None, true));
+        registry.assert_kernel_in_step();
+        {
+            let kernel = kernel_of(&registry);
+            let members = &kernel.config().members;
+            assert_eq!(members.len(), 2);
+            assert!(members[0].rules.get().laned, "the first session's member");
+            assert!(members[1].resolves_names, "the second session's member");
+        }
+
+        let guest = BTreeMap::from([
+            (first, boxes::BoxState::Active),
+            (second, boxes::BoxState::Stopped),
+        ]);
+        let outcome = registry.reconcile_host_ip_boxes(
+            &guest,
+            registry.host_ip_admit_mark(),
+            HostIpReconcileTrigger::BoxEvent,
+        );
+        assert_eq!(outcome.dropped, vec![second]);
+        registry.assert_kernel_in_step();
+        assert_eq!(kernel_of(&registry).config().members.len(), 1);
+
+        let guest = BTreeMap::from([
+            (first, boxes::BoxState::Active),
+            (second, boxes::BoxState::Active),
+        ]);
+        let outcome = registry.reconcile_host_ip_boxes(
+            &guest,
+            registry.host_ip_admit_mark(),
+            HostIpReconcileTrigger::BoxEvent,
+        );
+        assert_eq!(outcome.admitted, vec![second]);
+        registry.assert_kernel_in_step();
+        assert_eq!(kernel_of(&registry).config().members.len(), 2);
+
+        assert!(registry.retire_host_ip_box(first, HostIpBoxEnd::Stopped));
+        registry.assert_kernel_in_step();
+        let kernel = kernel_of(&registry);
+        assert_eq!(kernel.config().members.len(), 1);
+        assert!(kernel.config().members[0].resolves_names);
+    }
+
+    /// After every change of the resident `host_ip` boxes (an admit, a
+    /// reconcile's drop and its readmit, a retire), the configuration holds
+    /// the generation of the record the registry holds for them, set in the
+    /// write that changed the members: a new record each time the set
+    /// changes, and none once no resident box declares a DNS host. The
+    /// moment between the two changes cannot be observed, because no call
+    /// runs between them: the test reads the state after each operation.
+    #[test]
+    fn the_kernels_cohort_generation_is_the_registrys_record_after_each_member_change() {
+        let registry = BoxRegistry::new(SUBNET);
+        let first = boxes::SessionId::from_bytes([1; 16]);
+        let second = boxes::SessionId::from_bytes([2; 16]);
+        let names = EgressPolicy {
+            allow_dns_hosts: Some(vec!["github.com".to_string()]),
+            ..EgressPolicy::deny_all()
+        };
+        let held = |registry: &BoxRegistry| {
+            let record = registry
+                .table()
+                .host_ip_cohort()
+                .map(|cohort| cohort.generation());
+            assert_eq!(
+                kernel_of(registry).cohort_generation(),
+                record,
+                "the configuration holds the generation of the registry's record"
+            );
+            record
+        };
+        let mut seen = Vec::new();
+
+        assert!(registry.admit_host_ip_box(second, Some(&names)));
+        seen.push(held(&registry).expect("a box that declares a DNS host makes a record"));
+        assert!(registry.admit_host_ip_box_with_lane(first, None, true));
+        seen.push(held(&registry).expect("the record is made again for the new set"));
+
+        let stopped = BTreeMap::from([
+            (first, boxes::BoxState::Active),
+            (second, boxes::BoxState::Stopped),
+        ]);
+        let outcome = registry.reconcile_host_ip_boxes(
+            &stopped,
+            registry.host_ip_admit_mark(),
+            HostIpReconcileTrigger::BoxEvent,
+        );
+        assert_eq!(outcome.dropped, vec![second]);
+        assert_eq!(held(&registry), None, "no resident box declares a DNS host");
+
+        let running = BTreeMap::from([
+            (first, boxes::BoxState::Active),
+            (second, boxes::BoxState::Active),
+        ]);
+        let outcome = registry.reconcile_host_ip_boxes(
+            &running,
+            registry.host_ip_admit_mark(),
+            HostIpReconcileTrigger::BoxEvent,
+        );
+        assert_eq!(outcome.admitted, vec![second]);
+        seen.push(held(&registry).expect("the readmitted box declares a DNS host"));
+
+        assert!(registry.retire_host_ip_box(first, HostIpBoxEnd::Stopped));
+        seen.push(held(&registry).expect("the box left declares a DNS host"));
+        assert!(registry.retire_host_ip_box(second, HostIpBoxEnd::Stopped));
+        assert_eq!(held(&registry), None, "no box is resident");
+
+        let distinct: std::collections::BTreeSet<u64> = seen.iter().copied().collect();
+        assert_eq!(
+            distinct.len(),
+            seen.len(),
+            "each change made a new record: {seen:?}"
+        );
+        registry.assert_kernel_in_step();
+    }
+
+    /// The destination the changing member's rules admit and the resident
+    /// one's do not.
+    const REACHED: [u8; 4] = [198, 51, 100, 9];
+
+    /// The world the cohort generation tests decide in: a registry with the
+    /// node namespace and the built-in baseline, a resident member that
+    /// names `b.example.com` and admits nothing, the changing member's
+    /// session and its rules `reach` (TCP to 198.51.100.0/24), and `first`,
+    /// the generation of the resident boxes' record while the changing
+    /// member is absent.
+    struct CohortWorld {
+        registry: BoxRegistry,
+        changing: boxes::SessionId,
+        reach: EgressPolicy,
+        first: u64,
+    }
+
+    /// Builds the [`CohortWorld`] each cohort generation test starts from.
+    fn cohort_world() -> CohortWorld {
+        let registry = BoxRegistry::new(SUBNET);
+        registry.register_node_namespace(7654);
+        let names = EgressPolicy {
+            allow_dns_hosts: Some(vec!["b.example.com".to_string()]),
+            ..EgressPolicy::deny_all()
+        };
+        let resident = boxes::SessionId::from_bytes([0xb1; 16]);
+        assert!(registry.admit_host_ip_box(resident, Some(&names)));
+        let table = registry.table();
+        table.adopt_node_baseline(&crate::net::NodePlaneBaseline::built_in(SUBNET));
+        let first = table
+            .host_ip_cohort()
+            .expect("the resident member declares a DNS host")
+            .generation();
+        CohortWorld {
+            registry,
+            changing: boxes::SessionId::from_bytes([0xa1; 16]),
+            reach: EgressPolicy {
+                allow_protocols: Some(vec![IpProto::Tcp]),
+                allow_subnets: Some(vec!["198.51.100.0/24".to_string()]),
+                allow_dns_hosts: None,
+                deny_subnets: None,
+            },
+            first,
+        }
+    }
+
+    /// The cohort's frame to [`REACHED`], decided once: the generation the
+    /// decision reports, and whether a member's rules admitted it.
+    fn cohort_decision(table: &BoxTable) -> (Option<u64>, bool) {
+        use netcore::cohort::{CohortArm, CohortJudged};
+        use netcore::finish::Outcome;
+        let frame = crate::net::egress_gate::test_support::box_cohort_frame(ipv4_frame(
+            SUBNET.daemon_ip().octets(),
+            6,
+            REACHED,
+            443,
+        ));
+        let decided = table
+            .decide_egress(&frame, None, table.kernel_now())
+            .expect("no lock is poisoned")
+            .expect("a frame to no alias needs no exposure list");
+        let admitted = matches!(
+            decided.outcome,
+            Some(Outcome::Cohort(CohortJudged::Cohort(CohortArm::Member)))
+        );
+        (decided.asked.cohort, admitted)
+    }
+
+    /// Whether `decision` pairs a generation with a verdict other than the
+    /// one of the members `made` says that generation was written with.
+    fn mispaired(made: &BTreeMap<u64, bool>, decision: (Option<u64>, bool)) -> bool {
+        let (generation, admitted) = decision;
+        generation.and_then(|held| made.get(&held)) != Some(&admitted)
+    }
+
+    /// A thread that makes one cohort decision each time it is asked
+    /// ([`Reader::decide`]) and none otherwise: the asking thread picks the
+    /// moment, and waits for the answer, so where a decision falls does not
+    /// depend on the scheduler.
+    struct Reader {
+        ask: std::sync::mpsc::Sender<()>,
+        replies: std::sync::mpsc::Receiver<(Option<u64>, bool)>,
+        thread: std::thread::JoinHandle<()>,
+    }
+
+    impl Reader {
+        fn spawn(table: BoxTable) -> Self {
+            let (ask, requests) = std::sync::mpsc::channel::<()>();
+            let (reply, replies) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                for () in requests {
+                    if reply.send(cohort_decision(&table)).is_err() {
+                        return;
+                    }
+                }
+            });
+            Self {
+                ask,
+                replies,
+                thread,
+            }
+        }
+
+        /// One decision, made on the reader's thread now.
+        fn decide(&self) -> (Option<u64>, bool) {
+            self.ask.send(()).expect("the reader is running");
+            self.replies.recv().expect("the reader answers")
+        }
+
+        fn finish(self) {
+            drop(self.ask);
+            self.thread.join().expect("the reader thread");
+        }
+    }
+
+    /// Admits the changing member when `present`, and retires it otherwise,
+    /// through the registry: the members and the record's generation in its
+    /// one write section of the configuration. The generation after it.
+    fn change_by_registry(world: &CohortWorld, present: bool) -> u64 {
+        if present {
+            assert!(
+                world
+                    .registry
+                    .admit_host_ip_box(world.changing, Some(&world.reach))
+            );
+        } else {
+            assert!(
+                world
+                    .registry
+                    .retire_host_ip_box(world.changing, HostIpBoxEnd::Stopped)
+            );
+        }
+        world
+            .registry
+            .table()
+            .host_ip_cohort()
+            .expect("the resident member declares a DNS host")
+            .generation()
+    }
+
+    /// The control's change: the changing member admitted (`present`) or
+    /// dropped in one write section with the generation from before, `gap`
+    /// run with no lock held, then the new generation in a second write
+    /// section. The new generation, and what `gap` returned.
+    fn change_apart<T>(world: &CohortWorld, present: bool, gap: impl FnOnce() -> T) -> (u64, T) {
+        let before = kernel_of(&world.registry).cohort_generation();
+        {
+            let mut kernel = world.registry.kernel_config();
+            if present {
+                let facts = MemberFacts {
+                    policy: Some(&world.reach),
+                    laned: false,
+                };
+                kernel.keep_member(world.changing, &facts, before);
+            } else {
+                kernel.drop_member(world.changing, before);
+            }
+        }
+        let in_gap = gap();
+        let generation = record_generation();
+        // A session no member has: the call writes the generation alone.
+        world
+            .registry
+            .kernel_config()
+            .drop_member(boxes::SessionId::from_bytes([0xee; 16]), Some(generation));
+        (generation, in_gap)
+    }
+
+    /// The resident `host_ip` boxes' members and their record's generation
+    /// change in one write of the kernel's configuration
+    /// ([`KernelConfig::keep_member`], [`KernelConfig::drop_member`]): a
+    /// decision made on another thread before the first change and after
+    /// each admit and retire through the registry reports the generation of
+    /// the record after that change, with the verdict of the members it was
+    /// written with. The registry's change is one write section, so there is
+    /// no point inside it where a decision could be let in: the control below
+    /// shows the check sees a mismatch where such a point exists, and the
+    /// concurrent test after it decides during the changes too.
+    #[test]
+    fn a_cohort_decision_after_each_registry_change_pairs_its_generation_with_its_members() {
+        let world = cohort_world();
+        let reader = Reader::spawn(world.registry.table());
+        assert_eq!(
+            reader.decide(),
+            (Some(world.first), false),
+            "with the changing member absent nothing admits the destination"
+        );
+        for _ in 0..5 {
+            for present in [true, false] {
+                let generation = change_by_registry(&world, present);
+                assert_eq!(
+                    reader.decide(),
+                    (Some(generation), present),
+                    "the decision after the change reports its generation and its members"
+                );
+            }
+        }
+        reader.finish();
+    }
+
+    /// The control, observed on every change: with the generation written in
+    /// a second write section after the members, a decision made between the
+    /// two sections reports the generation from before with the verdict of the
+    /// new members, and the check finds it mispaired; the decision after the
+    /// second section is paired again.
+    #[test]
+    fn a_decision_between_the_members_and_a_generation_written_apart_is_mispaired() {
+        let world = cohort_world();
+        let reader = Reader::spawn(world.registry.table());
+        let mut made = BTreeMap::from([(world.first, false)]);
+        let mut before = world.first;
+        for _ in 0..5 {
+            for present in [true, false] {
+                let (generation, in_gap) = change_apart(&world, present, || reader.decide());
+                assert_eq!(
+                    in_gap,
+                    (Some(before), present),
+                    "between the sections the new members are read under the old generation"
+                );
+                assert!(mispaired(&made, in_gap), "the check finds it mispaired");
+                made.insert(generation, present);
+                let after = reader.decide();
+                assert_eq!(after, (Some(generation), present));
+                assert!(!mispaired(&made, after), "after both sections it is paired");
+                before = generation;
+            }
+        }
+        reader.finish();
+    }
+
+    /// The same through the registry with decisions made during the changes:
+    /// a thread decides in a loop while this one admits and retires the
+    /// changing member twenty times each, over three runs. Every decision,
+    /// wherever it fell, reports a generation with the verdict of the members
+    /// it was written with. The check holds for every interleaving, so the
+    /// test does not fail by the scheduler; whether a run would catch a
+    /// generation written apart does depend on where its decisions fall, and
+    /// the test above is the one that shows the check catches it.
+    #[test]
+    fn a_cohort_decision_made_during_registry_changes_pairs_its_generation_with_its_members() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Barrier};
+        for run in 0..3 {
+            let world = cohort_world();
+            let mut made = BTreeMap::from([(world.first, false)]);
+            let stop = Arc::new(AtomicBool::new(false));
+            let start = Arc::new(Barrier::new(2));
+            let deciding = {
+                let (stop, start) = (Arc::clone(&stop), Arc::clone(&start));
+                let table = world.registry.table();
+                std::thread::spawn(move || {
+                    let mut seen = std::collections::BTreeSet::new();
+                    start.wait();
+                    while !stop.load(Ordering::Relaxed) {
+                        seen.insert(cohort_decision(&table));
+                    }
+                    seen
+                })
+            };
+            start.wait();
+            for _ in 0..20 {
+                for present in [true, false] {
+                    made.insert(change_by_registry(&world, present), present);
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            let seen = deciding.join().expect("the deciding thread");
+            let wrong: Vec<_> = seen
+                .into_iter()
+                .filter(|decision| mispaired(&made, *decision))
+                .collect();
+            assert!(
+                wrong.is_empty(),
+                "run {run}: decisions pairing a generation with other members' verdict: {wrong:?}"
+            );
+        }
+    }
+
+    /// Every address the switch-address book can hand out, for every prefix
+    /// a switch subnet accepts at a few bases, is one the network kernel may
+    /// hold, and so is the node's: a row the registry registers at a drawn
+    /// address is never refused by the kernel. Every address of the run is
+    /// walked for prefixes 20 through 29; for wider blocks, the run's two
+    /// ends and about sixty-four addresses between them.
+    #[test]
+    fn every_address_the_book_hands_out_is_one_the_kernel_holds() {
+        let bases = [
+            Ipv4Addr::new(10, 0, 0, 0),
+            Ipv4Addr::new(100, 64, 0, 0),
+            Ipv4Addr::new(192, 168, 0, 0),
+        ];
+        for prefix in 8..=29 {
+            for base in bases {
+                let subnet = SwitchSubnet::new(base, prefix).unwrap();
+                let kernel = KernelConfig::new(subnet).unwrap();
+                let (first, last) = hand_out_run(subnet);
+                assert!(first <= last, "{subnet}: the book hands something out");
+                let addrs: Vec<u32> = if prefix >= 20 {
+                    (first..=last).collect()
+                } else {
+                    let step = usize::try_from(((last - first) / 64).max(1)).unwrap();
+                    (first..=last).step_by(step).chain([last]).collect()
+                };
+                for addr in addrs {
+                    let addr = Ipv4Addr::from(addr);
+                    assert!(kernel.may_hold(addr), "{subnet}: the book's {addr}");
+                }
+                assert!(kernel.may_hold(subnet.daemon_ip()), "{subnet}: the node");
+            }
+        }
+    }
+
+    /// A whole TCP SYN from `src` to `dst`, as a guest sends it: an IPv4
+    /// header with its total length and a whole TCP header.
+    fn whole_syn(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {
+        let mut frame = vec![0x52, 0x54, 0, 0, 0, 1, 0x52, 0x54, 0, 0, 0, 2, 0x08, 0x00];
+        frame.extend_from_slice(&[0x45, 0, 0, 40, 0, 0, 0, 0, 64, 6, 0, 0]);
+        frame.extend_from_slice(&src.octets());
+        frame.extend_from_slice(&dst.octets());
+        frame.extend_from_slice(&40000u16.to_be_bytes());
+        frame.extend_from_slice(&443u16.to_be_bytes());
+        frame.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0x50, 0x02, 0xff, 0xff, 0, 0, 0, 0]);
+        frame
+    }
+
+    /// A row registered at the book's top address, and at one in the middle
+    /// of its run, is routed as that row by the kernel's configuration: a
+    /// frame it sends is decided by that row's arm, and a frame toward it is
+    /// that row's, not the node's or the cohort's, with the node's baseline
+    /// in force. Covered on the default subnet and on a /24 carved from it.
+    #[test]
+    fn a_row_at_a_book_address_is_routed_as_that_row() {
+        use netcore::split::{Arm, First, IngressFor};
+
+        const APEX: &[u8] = b"\x03min\x08internal\x00";
+        let public = Ipv4Addr::new(203, 0, 113, 7);
+        let slice = SwitchSubnet::new(Ipv4Addr::new(100, 64, 7, 0), 24).unwrap();
+        for subnet in [SUBNET, slice] {
+            let registry = BoxRegistry::new(subnet);
+            registry.register_node_namespace(7654);
+            registry
+                .kernel_config()
+                .adopt_baseline(true, std::iter::empty(), Vec::new(), &[]);
+            let (first, last) = hand_out_run(subnet);
+            for addr in [last, first + (last - first) / 2] {
+                let addr = Ipv4Addr::from(addr);
+                registry.register(BoxRegistration::new(
+                    format!("at-{addr}"),
+                    addr,
+                    Ipv4Addr::LOCALHOST,
+                ));
+                registry.assert_kernel_in_step();
+                let kernel = kernel_of(&registry);
+                let config = kernel.config();
+                let index = config
+                    .sources
+                    .index_of(u32::from(addr))
+                    .expect("the row is registered");
+                let sent = config.egress_first(&whole_syn(addr, public), APEX);
+                assert!(
+                    matches!(
+                        sent,
+                        First::Frame {
+                            arm: Arm::Row(i, _) | Arm::RowDns(i),
+                            ..
+                        } if i == index
+                    ),
+                    "{subnet}: a frame from {addr} is its row's, got {sent:?}"
+                );
+                let (_, toward, _) = config.ingress_first(&whole_syn(public, addr));
+                assert_eq!(
+                    toward,
+                    IngressFor::Row(index),
+                    "{subnet}: a frame toward {addr} is its row's"
+                );
+            }
+        }
+    }
+
+    /// The node-plane baseline reaches the kernel's configuration once:
+    /// whether it is in force, and its ports at the alias.
+    #[test]
+    fn the_kernel_takes_the_node_baseline() {
+        let registry = BoxRegistry::new(SUBNET);
+        let blocks = |baseline: &crate::net::NodePlaneBaseline| {
+            baseline.rules().allow_subnets().map_or(0, <[_]>::len)
+        };
+        let baseline = crate::net::NodePlaneBaseline::built_in(SUBNET);
+        registry.table().adopt_node_baseline(&baseline);
+        registry.assert_kernel_in_step();
+        {
+            let kernel = kernel_of(&registry);
+            assert_eq!(
+                kernel.config().sources.node_in_force(),
+                baseline.phase() == crate::net::NodeBaselinePhase::InForce
+            );
+            assert_eq!(
+                kernel.config().alias.node_ports.len(),
+                baseline.alias_ports().len()
+            );
+            assert_eq!(
+                kernel.config().baseline.len(),
+                blocks(&baseline),
+                "every block of the built-in baseline arrives"
+            );
+        }
+        // Blocks beside a host name and a bare address: every block arrives,
+        // the name and the address do not, as the baseline's own rules hold
+        // neither.
+        let mixed = crate::net::NodePlaneBaseline::built_in(SUBNET).with_registry(vec![
+            "10.0.0.0/8".to_string(),
+            "github.com".to_string(),
+            "10.9.8.7".to_string(),
+            "192.168.1.0/24".to_string(),
+        ]);
+        registry.table().adopt_node_baseline(&mixed);
+        assert_eq!(blocks(&mixed), 2);
+        assert_eq!(kernel_of(&registry).config().baseline.len(), blocks(&mixed));
     }
 }

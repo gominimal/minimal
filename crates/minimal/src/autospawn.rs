@@ -66,6 +66,11 @@ const BOOT_NARRATION: &str = "Starting the Minimal VM (first run only, ~1 min)â€
 /// refusal.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn boot_failure_error(stderr: &str) -> io::Error {
+    // A newer build wrote the box state: the refusal is the whole error.
+    // A retry meets the same refusal, so no retry advice follows it.
+    if let Some(refusal) = state_refusal(stderr) {
+        return io::Error::other(StateRefusal(refusal));
+    }
     if stderr.contains(bep::UNREADABLE_AUDIT_LOG_REFUSAL) {
         return io::Error::other(format!(
             "the Minimal VM (minvmd) failed to start: {}\n\
@@ -79,6 +84,38 @@ fn boot_failure_error(stderr: &str) -> io::Error {
          if it keeps failing, run `min bug` to collect a diagnostic bundle.",
         stderr.trim()
     ))
+}
+
+/// A daemon's refusal of a box state that a newer build wrote, as the
+/// error that [`ensure_daemon_running`] returns. Its text is the whole
+/// message for the user. [`is_state_refusal`] finds it, so that a caller
+/// adds no "failed to start" lead in front of it: the daemon refused on
+/// purpose and changed nothing.
+#[derive(Debug)]
+pub struct StateRefusal(pub(crate) String);
+
+impl std::fmt::Display for StateRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StateRefusal {}
+
+/// Whether `error` is a [`StateRefusal`].
+pub fn is_state_refusal(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<StateRefusal>())
+}
+
+/// The refusal of a newer box state in a daemon's `stderr`, from its first
+/// word to the end of its line. minvmd and the native minimald both print it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn state_refusal(stderr: &str) -> Option<String> {
+    let at = stderr.rfind(boxes::store::NEWER_STATE_FORMAT_LEAD)?;
+    let line = stderr[at..].lines().next()?;
+    Some(line.trim_end().to_owned())
 }
 
 /// What a failed VM start adds when the VM provider is the default only
@@ -341,8 +378,8 @@ fn wait_for_minimald_unlistening(socket_path: &Path, wait: Duration) -> io::Resu
         }
         if Instant::now() >= deadline {
             return Err(io::Error::other(format!(
-                "the daemon is still listening on {} after {}s; run `min stop` again, \
-                 and if it still listens, end the minimald process",
+                "the daemon is still listening on {} after {}s; run `min host stop <host>` \
+                 again, and if it still listens, end the minimald process",
                 socket_path.display(),
                 wait.as_secs()
             )));
@@ -374,7 +411,9 @@ pub fn ensure_daemon_running(use_minvmd: bool, minimal_dir: Option<&Path>) -> io
 pub fn ensure_daemon_running(use_minvmd: bool, minimal_dir: Option<&Path>) -> io::Result<()> {
     if use_minvmd {
         return ensure_minvmd_running(minimal_dir).map_err(|error| {
-            if crate::hosts::vm_chosen_by_kvm() {
+            // A refusal is not a failed VM start, so the provider note
+            // does not apply to it.
+            if !is_state_refusal(&error) && crate::hosts::vm_chosen_by_kvm() {
                 vm_chosen_by_kvm_error(&error)
             } else {
                 error
@@ -395,7 +434,7 @@ pub fn ensure_daemon_running(use_minvmd: bool, minimal_dir: Option<&Path>) -> io
 
 /// Whether the daemon the CLI talks to is currently up â€” the question
 /// [`ensure_daemon_running`] answers before deciding to spawn, exposed for
-/// callers that must *not* spawn. `min stop` is the case: without this it can
+/// callers that must *not* spawn. `min host stop` is the case: without this it can
 /// only discover an already-down daemon by failing to connect to it, which is a
 /// connect error (or, against a stale socket, a timeout) for what is really the
 /// goal state.
@@ -519,6 +558,9 @@ fn ensure_minimald_running(socket_path: &Path, minimal_dir: Option<&Path>) -> io
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if let Some(refusal) = state_refusal(&stderr) {
+            return Err(boot_failure_error(&refusal));
+        }
         return Err(io::Error::other(format!(
             "minimald run --detach failed: {stderr}"
         )));
@@ -595,6 +637,31 @@ mod tests {
             msg.ends_with(&format!("\n{VM_CHOSEN_BY_KVM_NOTE}")),
             "the note is its own last line: {msg}"
         );
+    }
+
+    /// A daemon that refuses a newer box state: min prints the refusal as
+    /// the error, from the VM and from the native minimald alike, with no
+    /// retry advice.
+    #[test]
+    fn boot_failure_error_for_a_state_refusal() {
+        let refusal = format!(
+            "{}/home/u/.local/state/minimal. That state has format version 2. This min reads \
+             format version 1 or older, and it changed nothing. Install the newer min, then \
+             run your command again.",
+            boxes::store::NEWER_STATE_FORMAT_LEAD
+        );
+        let vm = format!("{refusal} That state is on the data volume /h/data.ext4.");
+        for (stderr, want) in [
+            (format!("Error: {vm}\n"), vm.as_str()),
+            (format!("{refusal}\n"), refusal.as_str()),
+        ] {
+            let error = boot_failure_error(&stderr);
+            assert!(super::is_state_refusal(&error), "{error}");
+            let msg = error.to_string();
+            assert_eq!(msg, want);
+            assert!(!msg.contains("Re-run"), "{msg}");
+            assert!(!msg.contains("min bug"), "{msg}");
+        }
     }
 
     #[test]
@@ -765,7 +832,7 @@ mod tests {
         assert!(is_daemon_running(false, Some(&long)).unwrap());
     }
 
-    /// `min stop` against a native daemon returns only once its socket stops
+    /// `min host stop` against a native daemon returns only once its socket stops
     /// accepting: the wait ends when the listener closes, not before.
     #[cfg(target_os = "linux")]
     #[test]
@@ -824,7 +891,7 @@ mod tests {
             "the error names the cause: {err}"
         );
         assert!(
-            err.to_string().contains("run `min stop` again"),
+            err.to_string().contains("run `min host stop <host>`"),
             "the error names a next step: {err}"
         );
     }

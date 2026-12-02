@@ -97,6 +97,7 @@ pub(crate) fn render(inputs: &SpecInputs<'_>, out: &mut dyn std::io::Write) -> a
     let module_hosts = crate::config::store_module_hosts();
     check_store_references(
         inputs.secrets,
+        inputs.network,
         inputs.egress,
         inputs.store_rules,
         crate::config::store_deny_set(&module_hosts),
@@ -151,8 +152,8 @@ pub(crate) fn render(inputs: &SpecInputs<'_>, out: &mut dyn std::io::Write) -> a
     }
     for reference in store_references(inputs.secrets) {
         // BEP-038, BEP-063: the authorities the matching rule registers
-        // are the upstream the store handle carries.
-        // A deny rule never redeems the reference, whatever upstream it
+        // are the authorities the store handle carries.
+        // A deny rule never redeems the reference, whatever authorities it
         // keeps, so the row says it is denied and lists no authorities.
         let item = reference.item();
         let name = reference.grant;
@@ -161,12 +162,12 @@ pub(crate) fn render(inputs: &SpecInputs<'_>, out: &mut dyn std::io::Write) -> a
                 out,
                 "store  {item}  {name}  denied by its rule in [secret-store-rules] in config.toml"
             )?,
-            Some(rule) if !rule.upstream.is_empty() => writeln!(
+            Some(rule) if !rule.authorities.is_empty() => writeln!(
                 out,
-                "store  {item}  {name}  upstream {}",
-                rule.upstream.join(", ")
+                "store  {item}  {name}  authorities {}",
+                rule.authorities.join(", ")
             )?,
-            Some(_) => writeln!(out, "store  {item}  {name}  no upstream registered")?,
+            Some(_) => writeln!(out, "store  {item}  {name}  no authorities registered")?,
             None => writeln!(
                 out,
                 "store  {item}  {name}  no rule in [secret-store-rules] in config.toml"
@@ -274,10 +275,10 @@ impl SpecFileInvalid {
 impl std::fmt::Display for SpecFileInvalid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The cause is in this text and `source()` returns none, so the
-        // printer's `{:#}` shows it once. A loadout file is not the
-        // project's file, so its refusal does not say that the project's
-        // file does not load.
-        if let mfile::Error::LoadoutSetsLoadoutMode { .. } = self.error {
+        // printer's `{:#}` shows it once. A refusal that a loadout causes
+        // names the loadout, so it does not say that the project's file
+        // does not load.
+        if !self.error.is_in_project_file() {
             return write!(f, "Cannot show the spec: {}", self.error);
         }
         write!(
@@ -419,6 +420,7 @@ fn project_file_bytes(project: &Path) -> anyhow::Result<Option<(PathBuf, Vec<u8>
         Err(mfile::Error::NotFound) => return Ok(None),
         Err(error) => return Err(crate::ProjectFileInvalid { error }.into()),
     };
+    file.print_diagnostics();
     let Some(root) = file.repo_path() else {
         return Ok(None);
     };
@@ -446,7 +448,7 @@ fn project_rows(global: &GlobalArgs, args: &BoxSpecArgs, out: &mut Vec<u8>) -> a
     // This parse only maps a missing or invalid project file to its
     // message. The expansion below loads the file again.
     match mfile::File::from_dir_recursive(&project) {
-        Ok(_) => {}
+        Ok(file) => file.print_diagnostics(),
         Err(mfile::Error::NotFound) => anyhow::bail!(
             "No {} found in {} or its parent directories.",
             mfile::MFILE_NAME,
@@ -731,7 +733,10 @@ fn origin_label(origin: &mfile::expand::Origin, entry: &mfile::entry::BoxEntry) 
         Layer::DefaultsType => format!("[defaults.{}]", entry.box_type.as_deref().unwrap_or("-")),
         Layer::Entry if entry.implicit => "the implicit default entry".to_owned(),
         Layer::Entry => format!("[{}.{}]", entry.table.key(), entry.name),
-        Layer::Loadouts => "loadouts".to_owned(),
+        Layer::Loadouts => match origin.loadout.as_deref() {
+            Some(name) => format!("loadout {name}"),
+            None => "loadouts".to_owned(),
+        },
         Layer::Overrides => COMMAND_LINE.to_owned(),
     }
 }
@@ -746,7 +751,7 @@ fn origin_label(origin: &mfile::expand::Origin, entry: &mfile::entry::BoxEntry) 
 /// names the entry's own table, or `[defaults.<type>]` for the implicit
 /// default entry: a value from the upstream or the type's defaults sits
 /// below the entry, so an edit there replaces it.
-fn setting_table(
+pub(crate) fn setting_table(
     report: &mfile::expand::ExpansionReport,
     entry: &mfile::entry::BoxEntry,
     key: &str,
@@ -754,9 +759,13 @@ fn setting_table(
 ) -> String {
     use mfile::expand::{Layer, ValueOrigin};
     let box_type = entry.box_type.as_deref().unwrap_or(boxes::SESSION_BOX_TYPE);
-    let origin = match report.values.get(key) {
-        Some(ValueOrigin::Value(origin)) => Some(origin),
-        _ => None,
+    // A key below `network` has its own layer (gominimal/arch#188).
+    let origin = match key.strip_prefix("network.") {
+        Some(sub) => report.network.get(sub),
+        None => match report.values.get(key) {
+            Some(ValueOrigin::Value(origin)) => Some(origin),
+            _ => None,
+        },
     };
     match origin.map(|origin| (origin.layer, origin.loadout.as_deref())) {
         Some((Layer::Defaults, _)) => format!("[defaults.{path}]"),
@@ -767,6 +776,35 @@ fn setting_table(
         _ if entry.implicit => format!("[defaults.{box_type}.{path}]"),
         _ => format!("[{}.{}.{path}]", entry.table.key(), entry.name),
     }
+}
+
+/// The source labels of each key below `network`, by the key's name, from
+/// the layer that set it. A flat `egress_*` key counts as `egress`, the key
+/// it is written as, so its labels join those of `egress`.
+fn network_sources(
+    report: &mfile::expand::ExpansionReport,
+    entry: &mfile::entry::BoxEntry,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut origins: std::collections::BTreeMap<String, Vec<mfile::expand::Origin>> =
+        std::collections::BTreeMap::new();
+    for (key, origin) in &report.network {
+        let key = mfile::network::FLAT_EGRESS_KEYS
+            .iter()
+            .find(|(flat, _)| flat == key)
+            .map_or(key.as_str(), |_| "egress");
+        origins
+            .entry(key.to_owned())
+            .or_default()
+            .push(origin.clone());
+    }
+    origins
+        .into_iter()
+        .map(|(key, mut items)| {
+            items.sort_by_key(|origin| origin.layer);
+            let labels = origin_labels(&mfile::expand::ValueOrigin::List(items), entry);
+            (key, labels)
+        })
+        .collect()
 }
 
 /// The source of a value that an override flag sets.
@@ -795,14 +833,20 @@ fn origin_labels(
 }
 
 /// The keys of a `[secrets.<VAR>]` grant that name where its value comes
-/// from, and where a store reference's value goes: its `upstream` and
-/// `inject`. Every other key is left out of a render, so a secret shows as
+/// from, and where a store reference's value goes: its `authorities`
+/// and `inject`. Every other key is left out of a render, so a secret shows as
 /// its reference only.
 const SECRET_REFERENCE_KEYS: [&str; 7] = [
-    "source", "store", "id", "scopes", "mode", "upstream", "inject",
+    "source",
+    "store",
+    "id",
+    "scopes",
+    "mode",
+    "authorities",
+    "inject",
 ];
 
-/// The source of a store reference's `upstream` and `inject`: the client's
+/// The source of a store reference's `authorities` and `inject`: the client's
 /// `[secret-store-rules]`, never `minimal.toml`.
 const STORE_RULES_SOURCE: &str = "[secret-store-rules]";
 
@@ -826,7 +870,7 @@ fn store_reference_ids(spec: &toml::Table) -> Vec<(String, String)> {
 }
 
 /// The client's `[secret-store-rules]` as expansion writes them into a
-/// store reference (BOX-071): each rule's `upstream`, and its `header`,
+/// store reference (BOX-071): each rule's `authorities`, and its `header`,
 /// `prefix` and `basic_auth` as `inject`, as the rule sets them.
 pub(crate) fn expansion_store_rules(
     rules: &StoreRules,
@@ -845,7 +889,7 @@ pub(crate) fn expansion_store_rules(
                 }
             }
             let rule = mfile::expand::StoreRule {
-                upstream: rule.upstream.clone(),
+                authorities: rule.authorities.clone(),
                 inject,
             };
             (id.clone(), rule)
@@ -857,7 +901,7 @@ pub(crate) fn expansion_store_rules(
 /// expanded spec has a `source = "store"` reference and `global` is given,
 /// the client's `[secret-store-rules]` are read once, set as
 /// [`mfile::expand::Layers::store_rules`], and the entry expands again, so
-/// each store reference carries its rule's `upstream` and `inject`.
+/// each store reference carries its rule's `authorities` and `inject`.
 ///
 /// Returns the expansion and the rules read. The rules are `None` when the
 /// spec has no store reference, or with no `global`.
@@ -904,6 +948,9 @@ struct EntrySpec {
     /// the order it applies them, for a task entry too. Empty for a sealed
     /// box, which selects no loadout.
     loadouts: Option<Vec<String>>,
+    /// The expander's warnings about `env_vars` names that look like a
+    /// secret's (BOX-231). Only `min box spec` prints them (BCLI-084).
+    secret_name_warnings: Vec<mfile::expand::SecretNameWarning>,
 }
 
 /// `min box spec <entry>` (BCLI-021): the entry's expanded spec in the
@@ -970,7 +1017,17 @@ fn entry_spec(
             write_document(&serde_json_lenient::Value::Object(doc), format, &mut text)?;
         }
     }
-    tracing::info!(verb = "box spec", entry = %rendered.entry, outcome = "ok");
+    // BCLI-084, BOX-231: each warning goes to stderr, so stdout stays the
+    // spec in every `-o` format. No other command prints them.
+    for warning in &rendered.secret_name_warnings {
+        eprintln!("warning: {warning}");
+    }
+    tracing::info!(
+        verb = "box spec",
+        entry = %rendered.entry,
+        secret_name_warnings = rendered.secret_name_warnings.len(),
+        outcome = "ok"
+    );
     out.extend_from_slice(&text);
     Ok(())
 }
@@ -1011,41 +1068,11 @@ fn expand_entry(
         entry.box_type.as_deref(),
         &project_types,
     );
-    // BOX-071: the client's `[secret-store-rules]` write each store
-    // reference's `upstream` and `inject` into the expanded spec, as the
-    // create writes them into the spec it sends. They are read once, only
-    // for a spec with a store reference, and the proxy rows below use the
-    // same read.
-    let (expansion, read_rules) = expand_with_store_rules(Some(global), entry, &mut layers)?;
-    let store_ids = store_reference_ids(&expansion.spec);
-    let mut spec = expansion.spec;
-    let mut sources = std::collections::BTreeMap::new();
-    for (key, origin) in &expansion.report.values {
-        sources.insert(key.clone(), origin_labels(origin, entry));
-    }
-    // The tables a refusal names: the layer that set `secrets`, and the
-    // layer that set `network`, whose `bep` table the proxy reads.
-    let secrets_table = setting_table(&expansion.report, entry, "secrets", "secrets");
-    let bep_table = setting_table(&expansion.report, entry, "network", "network.bep");
-    for (var, id) in &store_ids {
-        if layers.store_rules.contains_key(id) {
-            for key in ["upstream", "inject"] {
-                sources.insert(
-                    format!("secrets.{var}.{key}"),
-                    vec![STORE_RULES_SOURCE.to_owned()],
-                );
-            }
-        }
-    }
     let box_type = entry
         .box_type
         .clone()
         .unwrap_or_else(|| boxes::SESSION_BOX_TYPE.to_owned());
-
-    // BCLI-021: the network that `min box start` sends with the same
-    // flags, from the functions it calls.
     let overrides = &args.overrides;
-    let network_label = sources.get("network").cloned();
     if box_type == boxes::TASK_BOX_TYPE {
         // `min box start` refuses these two flags for a task entry, so the
         // spec refuses them the same way (`StartEntryRefusal::FlagUnsupported`).
@@ -1066,18 +1093,21 @@ fn expand_entry(
             .into());
         }
     }
-    // The loadouts `min box start` or `min task run` selects, read from
-    // the same client config. A missing or malformed loadout fails here as
-    // it fails the start. Folding their values into the spec is #3236.
     // The box's loadout mode, read before any loadout as the start reads
     // it, for a task entry too. A sealed box selects no loadout (BOX-171,
-    // BOX-173).
+    // BOX-173). Then the loadouts `min box start` or `min task run`
+    // selects, read from the same client config, before the expansion as
+    // the start reads them. A missing or malformed loadout fails here as
+    // it fails the start. `--no-loadouts` selects none (BCLI-075).
     let loadout_mode = crate::loadouts::entry_loadout_gate(Some(&bytes), entry, &overrides.loadout)
         .map_err(invalid)?;
     let cfg = crate::config::read_client_config(global)?;
     let active = crate::loadouts::resolve_active_loadouts(
         crate::loadouts::gate_selection(
-            crate::loadouts::LoadoutSelection::from_flags(&overrides.loadout, false),
+            crate::loadouts::LoadoutSelection::from_flags(
+                &overrides.loadout,
+                overrides.other.no_loadouts,
+            ),
             loadout_mode,
         ),
         &cfg,
@@ -1091,21 +1121,103 @@ fn expand_entry(
         })
         .into());
     }
-    // BOX-206, BOX-207: a loadout that sets `vars` or `vars_lenient`, or a
-    // variable name that is not POSIX-shaped, fails the start, so it fails
-    // the spec the same way.
-    for loadout in &active.loadouts {
-        let layer = crate::loadout_layer(loadout, None)?;
-        mfile::expand::check_loadout_vars(&layer).map_err(invalid)?;
+    // BCLI-077, BOX-064, BOX-183: each selected loadout is a layer of the
+    // expansion, with the user policy's var `ignore` list applied, as
+    // `min box start` builds its selected-loadouts layer. BOX-206, BOX-207:
+    // a loadout that sets `vars` or `vars_lenient`, or a variable name that
+    // is not POSIX-shaped, fails the start, so it fails the spec the same
+    // way.
+    let selected = crate::SelectedLoadouts {
+        loadouts: active.loadouts,
+        ignore: Some(
+            crate::config::read_user_policy(global)?
+                .vars()
+                .ignore()
+                .clone(),
+        ),
+    };
+    let loadout_layers = selected.layers()?;
+    for layer in &loadout_layers {
+        mfile::expand::check_loadout_vars(layer).map_err(invalid)?;
     }
     let loadouts = Some(
-        active
+        selected
             .loadouts
             .iter()
             .map(|loadout| loadout.name().as_ref().to_owned())
             .collect(),
     );
+    // BOX-064, BOX-179: as `min box start` expands the whole spec, with
+    // the type chain's layers, so the loadout gate opens as the start's
+    // gate did, and with this process's value of each `inherit` name
+    // (BOX-183, BOX-184).
+    layers.loadouts = loadout_layers;
+    (layers.type_defaults, layers.type_constraints) = crate::entry_type_layers(&doc, entry);
+    layers.host_vars = mfile::expand::inherited_var_names(entry, &layers)
+        .into_iter()
+        .filter_map(|name| std::env::var(&name).ok().map(|value| (name, value)))
+        .collect();
+    // BOX-071: the client's `[secret-store-rules]` write each store
+    // reference's `authorities` and `inject` into the expanded spec, as the
+    // create writes them into the spec it sends. They are read once, only
+    // for a spec with a store reference, and the proxy rows below use the
+    // same read.
+    let (expansion, read_rules) = expand_with_store_rules(Some(global), entry, &mut layers)?;
+    let store_ids = store_reference_ids(&expansion.spec);
+    let secret_name_warnings = expansion.report.secret_name_warnings.clone();
+    let mut spec = expansion.spec;
+    let mut sources = std::collections::BTreeMap::new();
+    for (key, origin) in &expansion.report.values {
+        sources.insert(key.clone(), origin_labels(origin, entry));
+    }
+    // BCLI-077, BOX-180: each variable of `env_vars` names the one layer
+    // whose value the merge kept, a selected loadout included.
+    for (name, origin) in &expansion.report.env_vars {
+        sources.insert(
+            format!("{}.{name}", mfile::expand::ENV_VARS_KEY),
+            vec![origin_label(origin, entry)],
+        );
+    }
+    // BCLI-076: with `--no-hooks` the spec carries no lifecycle hook, from
+    // the project or from a loadout, as the start's stored spec does.
+    if overrides.other.no_hooks {
+        spec.remove("lifecycle_hooks");
+        sources.retain(|key, _| key != "lifecycle_hooks" && !key.starts_with("lifecycle_hooks."));
+    }
+    // gominimal/arch#188: `network` merges by key, so each key below it
+    // names its own layer, and `network` names every layer that set one of
+    // them, in layer order.
+    let network_origins = network_sources(&expansion.report, entry);
+    if !network_origins.is_empty() {
+        let mut all: Vec<mfile::expand::Origin> =
+            expansion.report.network.values().cloned().collect();
+        all.sort_by_key(|origin| origin.layer);
+        let all = mfile::expand::ValueOrigin::List(all);
+        sources.insert("network".to_owned(), origin_labels(&all, entry));
+    }
+    for (key, labels) in &network_origins {
+        sources.insert(format!("network.{key}"), labels.clone());
+    }
+    // The tables a refusal names: the layer that set `secrets`, and the
+    // layer that set `network.bep`, the table the proxy reads.
+    let secrets_table = setting_table(&expansion.report, entry, "secrets", "secrets");
+    let bep_table = setting_table(&expansion.report, entry, "network.bep", "network.bep");
+    for (var, id) in &store_ids {
+        if layers.store_rules.contains_key(id) {
+            for key in ["authorities", "inject"] {
+                sources.insert(
+                    format!("secrets.{var}.{key}"),
+                    vec![STORE_RULES_SOURCE.to_owned()],
+                );
+            }
+        }
+    }
+    // BCLI-021: the network that `min box start` sends with the same
+    // flags, from the functions it calls.
+    let network_label = sources.get("network").cloned();
+    let network_source = |key: &str| network_origins.get(key).cloned().unwrap_or_default();
     let mut ingress_sources = vec![COMMAND_LINE.to_owned()];
+    let mut none_flag_cleared = false;
     let (mode, mode_source, egress, ingress) = if box_type == boxes::TASK_BOX_TYPE {
         let project_egress = super::box_verbs::task_project_egress(&root, &entry.name)?;
         let flags = super::box_verbs::flag_egress(&overrides.egress)?;
@@ -1116,7 +1228,7 @@ fn expand_entry(
         );
         let (mode, source) = match (overrides.network, project_egress.mode) {
             (Some(flag), _) => (flag.into(), vec![COMMAND_LINE.to_owned()]),
-            (None, Some(mode)) => (mode, network_label.clone().unwrap_or_default()),
+            (None, Some(mode)) => (mode, network_source("mode")),
             (None, None) => (
                 crate::cli::default_network_mode().into(),
                 vec![DEFAULT_SOURCE.to_owned()],
@@ -1130,13 +1242,19 @@ fn expand_entry(
         activate.egress.clone_from(&overrides.egress);
         let (port_mappings, flags) = super::box_verbs::flag_network_overrides(&activate)?;
         let mut project_egress = super::box_verbs::project_egress(&root, Some(&entry.name))?;
+        // gominimal/arch#200: as the start does, `--network none` drops the
+        // entry's `network.egress` and `network.ingress`.
+        none_flag_cleared = super::box_verbs::clear_file_network_on_none_flag(
+            &mut project_egress,
+            overrides.network,
+        );
         // #3238: as `min box start` sends them, the entry's `network.mode`
         // applies when no `--network` replaces it, and each `--ingress` adds
         // a mapping after the entry's `network.ingress`.
         let file_ingress = project_egress.ingress.take();
         let (mode, source) = match (overrides.network, project_egress.mode) {
             (Some(flag), _) => (flag.into(), vec![COMMAND_LINE.to_owned()]),
-            (None, Some(mode)) => (mode, network_label.clone().unwrap_or_default()),
+            (None, Some(mode)) => (mode, network_source("mode")),
             (None, None) => (
                 activate.network_mode().into(),
                 vec![DEFAULT_SOURCE.to_owned()],
@@ -1144,7 +1262,7 @@ fn expand_entry(
         };
         let mut ingress_source = Vec::new();
         if file_ingress.is_some() {
-            ingress_source.extend(network_label.clone().unwrap_or_default());
+            ingress_source.extend(network_source("ingress"));
         }
         if file_ingress.is_none() || !overrides.ingress.is_empty() {
             ingress_source.push(COMMAND_LINE.to_owned());
@@ -1173,13 +1291,13 @@ fn expand_entry(
     let egress_flagged = overrides.egress != crate::EgressArgs::default();
     match &egress {
         Some(egress) => {
-            let had = network.contains_key("egress");
+            let had = network_origins.contains_key("egress");
             network.insert(
                 "egress".to_owned(),
                 toml::Value::try_from(egress).context("Cannot encode the egress")?,
             );
             let mut source = if had {
-                network_label.clone().unwrap_or_default()
+                network_source("egress")
             } else {
                 Vec::new()
             };
@@ -1190,7 +1308,12 @@ fn expand_entry(
         }
         None => {
             network.remove("egress");
+            sources.remove("network.egress");
         }
+    }
+    if none_flag_cleared && ingress.is_none() {
+        network.remove("ingress");
+        sources.remove("network.ingress");
     }
     if let Some(ingress) = ingress {
         network.insert(
@@ -1209,7 +1332,7 @@ fn expand_entry(
     // refused here too.
     let mut grants = SecretGrants::new();
     if let Some(toml::Value::Table(secrets)) = spec.get_mut("secrets") {
-        // The `upstream` and `inject` that the client's store rules wrote
+        // The `authorities` and `inject` that the client's store rules wrote
         // into a store reference are not grant keys, so the grants parse
         // without them. Expansion refuses a layer that sets either.
         let mut declared = secrets.clone();
@@ -1217,7 +1340,7 @@ fn expand_entry(
             if let toml::Value::Table(fields) = grant
                 && fields.get("source").and_then(toml::Value::as_str) == Some("store")
             {
-                fields.remove("upstream");
+                fields.remove("authorities");
                 fields.remove("inject");
             }
         }
@@ -1244,6 +1367,7 @@ fn expand_entry(
             sources,
             proxy_rows: Vec::new(),
             loadouts,
+            secret_name_warnings,
         });
     }
     let bep: BepSettings = network
@@ -1290,6 +1414,7 @@ fn expand_entry(
         sources,
         proxy_rows: rows_text,
         loadouts,
+        secret_name_warnings,
     })
 }
 
@@ -1342,11 +1467,34 @@ async fn box_spec(
     let mut text = Vec::new();
     match format {
         BoxSpecOutputFormat::Toml => {
+            // BCLI-022, BOX-227, BOX-228: the box's name comes from its
+            // record, never from its spec, so a renamed box shows its new
+            // name. `[box] name` is only the name the entry asked for.
+            let Some(record) = super::box_verbs::stored_box_record(&mut client, id).await? else {
+                tracing::info!(verb = "box spec", box_id = %id, outcome = "not found");
+                return Err(super::box_verbs::BoxAddressRefusal::NotFound {
+                    address: target.to_owned(),
+                }
+                .into());
+            };
             writeln!(text, "# The spec box {id} was created with.")?;
+            write_record_name(&record, &mut text)?;
             let spec = match json_to_toml(&stored) {
                 Some(toml::Value::Table(table)) => table,
                 _ => anyhow::bail!("The stored spec of box {id} is not a table."),
             };
+            if let Some(requested) = spec
+                .get("box")
+                .and_then(|b| b.get("name"))
+                .and_then(toml::Value::as_str)
+            {
+                writeln!(
+                    text,
+                    "# [box] name {}: the name the entry asks for when a box is created from it. \
+                     It is not the name of this box.",
+                    one_line_string(requested)
+                )?;
+            }
             // BCLI-022, BOX-179: each stored hook, with who declared it.
             if let Some(toml::Value::Array(hooks)) = spec.get("lifecycle_hooks") {
                 write_hook_list(hooks, &mut text)?;
@@ -1363,6 +1511,23 @@ async fn box_spec(
     }
     tracing::info!(verb = "box spec", box_id = %id, outcome = "ok", host = %host.host);
     out.extend_from_slice(&text);
+    Ok(())
+}
+
+/// Writes the name `record` holds as a comment line, with whether a person
+/// wrote it or the host derived it.
+fn write_record_name(record: &boxes::Record, out: &mut Vec<u8>) -> anyhow::Result<()> {
+    let Some(name) = record.name.as_deref() else {
+        writeln!(out, "# Box name: none.")?;
+        return Ok(());
+    };
+    let origin = match record.name_origin {
+        boxes::NameOrigin::Written => "a person wrote this name",
+        boxes::NameOrigin::Derived => {
+            "the host derived this name from the project name and the entry"
+        }
+    };
+    writeln!(out, "# Box name: {} ({origin}).", one_line_string(name))?;
     Ok(())
 }
 
@@ -1719,7 +1884,7 @@ mod tests {
             SecretGrants::from([("CLAUDE".to_string(), store_grant("keychain", "claude"))]);
         let rule = |store: &str| boxes::core::bep::StoreRuleConfig {
             store: Some(store.to_string()),
-            upstream: vec![
+            authorities: vec![
                 "api.anthropic.com".into(),
                 "console.anthropic.com:8443".into(),
             ],
@@ -1728,7 +1893,7 @@ mod tests {
             basic_auth: None,
             action: None,
         };
-        // The egress admits the rule's upstream, so the start's store
+        // The egress admits the rule's authorities, so the start's store
         // check (BEP-036) accepts the reference.
         let egress = boxes::EgressPolicy {
             allow_dns_hosts: Some(vec![
@@ -1763,7 +1928,7 @@ mod tests {
         let text = render_with(&rules);
         assert!(
             text.contains(
-                "store  claude  CLAUDE  upstream api.anthropic.com, \
+                "store  claude  CLAUDE  authorities api.anthropic.com, \
                  console.anthropic.com:8443\n"
             ),
             "{text}"
@@ -1779,7 +1944,7 @@ mod tests {
             "{text}"
         );
 
-        // A deny rule lists no authorities, even when it keeps an upstream.
+        // A deny rule lists no authorities, even when it keeps some.
         let mut denied = rule("keychain");
         denied.action = Some(StoreAction::Deny);
         let text = render_with(&StoreRules::from([("claude".to_string(), denied)]));
@@ -1797,7 +1962,7 @@ mod tests {
         native.store = None;
         let text = render_with(&StoreRules::from([("claude".to_string(), native)]));
         assert!(
-            text.contains("store  claude  CLAUDE  upstream api.anthropic.com"),
+            text.contains("store  claude  CLAUDE  authorities api.anthropic.com"),
             "{text}"
         );
 
@@ -1823,7 +1988,7 @@ mod tests {
         .expect("renders");
         let text = String::from_utf8(out).expect("utf-8");
         assert!(
-            text.contains("store  vault:claude  CLAUDE  upstream api.anthropic.com"),
+            text.contains("store  vault:claude  CLAUDE  authorities api.anthropic.com"),
             "{text}"
         );
 

@@ -1,0 +1,1 @@
+`gate`: the types and specifications the composition modules share, and the theorems stated over them. The per-frame decision that ran here is removed from the crate; its controls are retired with the code they cut. Each control below breaks one thing in a copy of the crate; the verifier must reject the copy in the functions named, and the last run's places are shown beside them.

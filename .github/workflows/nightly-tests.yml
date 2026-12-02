@@ -43,13 +43,14 @@ jobs:
           command: check advisories
 
   session-e2e-soak:
-    # Boot a real microVM and round-trip a full session ten times to shake
-    # out the boot / first-connect raciness that a single PR-lane run cannot
-    # surface. Self-contained: builds minvmd + the CLI, materializes the
+    # Boot real microVMs over and over (ten iterations, each a cold boot per
+    # core session case) to shake out the boot / first-connect raciness that
+    # a single PR-lane run cannot surface. Self-contained: builds minvmd + the CLI, materializes the
     # guest images, then loops scripts/soak-session-e2e.sh.
     runs-on: ubuntu-latest
-    # 10 cold VM boots + build + bulk-upload + the concurrency-stress step below
-    # run long; 60 min was cutting it off mid-soak.
+    # Ten soak iterations (several cold VM boots each) + build + bulk-upload +
+    # the concurrency-stress step below run long; 60 min was cutting it off
+    # mid-soak.
     timeout-minutes: 90
     # The non-blocking stress step's real outcome, so notify can list it.
     outputs:
@@ -80,7 +81,7 @@ jobs:
         # build-initramfs.sh cross-compiles the guest minimald to static musl;
         # install the prebuilt cross like the KVM lane so it never falls back
         # to `cargo install cross` from source inside this blocking job.
-        uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
         with:
           tool: cross
       - name: Enable /dev/kvm access
@@ -140,7 +141,7 @@ jobs:
         # overlay has no other end and every egress — including the in-guest
         # `pkgs` clone during session mint — dies with "Could not resolve host".
         run: ./scripts/fetch-gvproxy.sh "$RUNNER_TEMP/gvproxy"
-      - name: Soak the session e2e (x10)
+      - name: Soak the session e2e (10 iterations)
         env:
           MINVMD_KERNEL_PATH: ${{ runner.temp }}/vmlinuz
           MINVMD_ROOTFS_PATH: ${{ runner.temp }}/rootfs.img
@@ -291,7 +292,7 @@ jobs:
         # from zizmorcore/zizmor). actionlint is NOT — it runs from its
         # pinned official image below. zizmor is version-pinned so new audits
         # arrive through a deliberate bump, not an overnight hygiene failure.
-        uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
         with:
           tool: cargo-machete,zizmor@1.30.1
       - name: actionlint (workflow lint)
@@ -339,7 +340,7 @@ jobs:
         with:
           shared-key: msrv
       - name: Install cargo-hack
-        uses: taiki-e/install-action@3a3daafd3b7f23b8f65d9f5ba2db203fb59b79e2 # v2
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
         with:
           tool: cargo-hack
       - name: cargo hack check --rust-version
