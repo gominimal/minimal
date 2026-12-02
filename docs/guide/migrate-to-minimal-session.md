@@ -68,6 +68,64 @@ min session attach <session ID>  # enters an existing session
 min session start                # creates and enters a session in one step
 ```
 
+### From 0.7
+
+Release 0.8 moves three spellings that a 0.7 `minimal.toml` uses:
+
+- `[session]` becomes `[defaults.session]`, and its
+  `[[session.lifecycle_hooks]]` become `[[defaults.session.lifecycle_hooks]]`.
+- `state_key` and `profile` under `[defaults]` move to `[defaults.task]`. A
+  `state_key` there applies to tasks only.
+- `[params]` becomes `[args]`.
+
+Release 0.8 still reads each older spelling, and prints a hint that names the
+change each time it reads one. Release 0.9.0 and later refuse each one: `min`
+exits with code 3, and `mip` exits with code 1.
+[Legacy tables](../reference/minimal-dot-toml.md#legacy) in the reference
+lists them.
+
+A file edited by hand can have both `[session]` and `[defaults.session]`.
+TOML refuses a file that declares a table twice, so do not rename `[session]`
+in that file. Move each of its keys into
+`[defaults.session]` instead:
+
+- For a list that both tables set, such as `packages`, keep the items of
+  `[session]` first, then the items of `[defaults.session]`, each item once.
+- For any other key that both tables set, keep the value in
+  `[defaults.session]`.
+
+A 0.7 file:
+
+```toml
+[defaults]
+state_key = "dev"
+
+[session]
+packages = ["base", "git"]
+
+[[session.lifecycle_hooks]]
+on_activate = { type = "inline", value = "./scripts/setup.sh" }
+
+[params]
+region = { type = "string", default = "us-east-1" }
+```
+
+The same file for 0.8:
+
+```toml
+[defaults.task]
+state_key = "dev"
+
+[defaults.session]
+packages = ["base", "git"]
+
+[[defaults.session.lifecycle_hooks]]
+on_activate = { type = "inline", value = "./scripts/setup.sh" }
+
+[args]
+region = { type = "string", default = "us-east-1" }
+```
+
 ## Profiles
 
 Move each `profile` key to every place that used the profile. A session entry
