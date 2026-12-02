@@ -89,23 +89,22 @@ impl ProjectSetup {
             .map(|root| graph::BoxScope::new(root, self.config.box_local_links()))
     }
 
-    /// Refuses, for a box, a remote that names a repository on this machine
-    /// before anything clones or fetches it.
-    fn check_remote(&self, repo: &str) -> Result<(), op::Error> {
-        let Some(scope) = self.box_scope() else {
-            return Ok(());
-        };
+    /// The refusal, for a box, of a remote that names a repository on this
+    /// machine, made before anything clones or fetches it.
+    fn remote_refusal(&self, repo: &str) -> Option<op::Error> {
+        let scope = self.box_scope()?;
         let link = LinkConfig::Git {
             repo: repo.to_string(),
             branch: None,
             locked_commit: None,
         };
-        scope.check_link(&link).map_err(|e| match e {
-            graph::Error::LinkRefused { link, reason } => op::Error::Other(anyhow::anyhow!(
-                "the upstream or sideload '{link}' is refused: {reason}"
+        match scope.check_link(&link) {
+            Ok(()) => None,
+            Err(graph::Error::LinkRefused { link, reason }) => Some(op::Error::Other(
+                anyhow::anyhow!("the upstream or sideload '{link}' is refused: {reason}"),
             )),
-            other => op::Error::Other(anyhow::anyhow!("{other:?}")),
-        })
+            Err(other) => Some(op::Error::Other(anyhow::anyhow!("{other:?}"))),
+        }
     }
 }
 
@@ -131,7 +130,9 @@ impl op::ProjectEnv for ProjectSetup {
     }
 
     fn checkout_branch(&mut self, repo: &str, branch: &str) -> Result<String, op::Error> {
-        self.check_remote(repo)?;
+        if let Some(refusal) = self.remote_refusal(repo) {
+            return Err(refusal);
+        }
         self.vcs
             .checkout_of(repo, GitRef::Branch(branch.to_string()))
             .map(|(_dir, rev)| rev)
@@ -145,7 +146,9 @@ impl op::ProjectEnv for ProjectSetup {
     }
 
     fn update_checkout(&mut self, remote: &str) -> Result<(), op::Error> {
-        self.check_remote(remote)?;
+        if let Some(refusal) = self.remote_refusal(remote) {
+            return Err(refusal);
+        }
         self.vcs
             .update_remote(remote)
             .map_err(|e| op::Error::Other(anyhow::Error::from(e)))
