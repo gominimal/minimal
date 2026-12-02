@@ -245,13 +245,103 @@ pub fn effective_resources() -> (u8, u32) {
     )
 }
 
+/// Environment variable overriding the per-box cap on Box Egress Proxy
+/// connections (see [`effective_bep_per_box_cap`]).
+pub const BEP_PER_BOX_CAP_ENV: &str = "MINVMD_BEP_PER_BOX_CAP";
+
+/// The `MINVMD_BEP_PER_BOX_CAP` override as a positive value, if set and valid.
+pub(crate) fn env_bep_per_box_cap() -> Option<u32> {
+    positive_env(BEP_PER_BOX_CAP_ENV)
+}
+
+/// The largest per-box cap `minvmd` accepts. Each slot of a box's share
+/// holds listening sockets with their own buffers while it is idle, so an
+/// unbounded cap (a typo such as `4000000000`) can exhaust memory when a box
+/// registers. `minvmd config set` refuses a value above it, and
+/// [`resolve_bep_per_box_cap`] clamps an env or `config.toml` value to it.
+pub const MAX_BEP_PER_BOX_CAP: u32 = 1024;
+
+/// Where the effective per-box cap came from, in the precedence order
+/// [`resolve_bep_per_box_cap`] applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapSource {
+    /// The [`BEP_PER_BOX_CAP_ENV`] override.
+    Env,
+    /// `bep_per_box_cap` in `config.toml`, written by `minvmd config set`.
+    Config,
+    /// [`switch::bep_host::DEFAULT_PER_SOURCE_CAP`].
+    Default,
+}
+
+impl CapSource {
+    /// The label `minvmd config show` prints beside the value.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Env => "env",
+            Self::Config => "config",
+            Self::Default => "default",
+        }
+    }
+}
+
+/// Resolve the per-box cap from its layers: the env override, then the
+/// persisted config, then the switch's recorded default. A zero in either
+/// layer counts as unset, because a box with no share can open nothing.
+/// A value above [`MAX_BEP_PER_BOX_CAP`] is clamped to it. Pure, so the precedence is testable without the process environment.
+#[must_use]
+pub fn resolve_bep_per_box_cap(env: Option<u32>, persisted: Option<u32>) -> (usize, CapSource) {
+    let positive = |v: Option<u32>| {
+        v.filter(|v| *v > 0)
+            .map(|v| v.min(MAX_BEP_PER_BOX_CAP) as usize)
+    };
+    if let Some(cap) = positive(env) {
+        (cap, CapSource::Env)
+    } else if let Some(cap) = positive(persisted) {
+        (cap, CapSource::Config)
+    } else {
+        (switch::bep_host::DEFAULT_PER_SOURCE_CAP, CapSource::Default)
+    }
+}
+
+/// The effective per-box cap on Box Egress Proxy connections — each
+/// registered box's share of the proxy listener pool (spec NET-132) —
+/// with the layer it came from, resolved as
+/// `env override ?? persisted config ?? default`. Read once at boot, so a
+/// `minvmd config set --bep-per-box-cap` takes effect on the next boot.
+#[must_use]
+pub fn effective_bep_per_box_cap() -> (usize, CapSource) {
+    let env = env_bep_per_box_cap();
+    let persisted = persisted_resource_config().bep_per_box_cap;
+    let resolved = resolve_bep_per_box_cap(env, persisted);
+    let raw = match resolved.1 {
+        CapSource::Env => env,
+        CapSource::Config => persisted,
+        CapSource::Default => None,
+    };
+    if let Some(raw) = raw.filter(|v| *v > MAX_BEP_PER_BOX_CAP) {
+        tracing::warn!(
+            requested = raw,
+            max = MAX_BEP_PER_BOX_CAP,
+            source = resolved.1.label(),
+            "per-box BEP connection cap above the maximum; clamped"
+        );
+    }
+    resolved
+}
+
 /// Verify the host hypervisor backend is accessible before booting a VM (R2.4).
 ///
 /// On Linux, libkrun drives KVM, which needs a readable `/dev/kvm`. Probe it
 /// with an `O_RDONLY` open so `boot`/`run` fail fast with an actionable message
-/// instead of an opaque libkrun error from `krun_start_enter`. On macOS the
-/// check is skipped — Hypervisor.framework availability is verified by
-/// `krun_create_ctx` itself.
+/// instead of an opaque libkrun error from `krun_start_enter`.
+///
+/// On macOS, libkrun drives Hypervisor.framework, which a Mac that is itself a
+/// virtual machine without nested virtualization does not have. libkrun only
+/// finds that out in the VMM child, after the supervisor has detached, so the
+/// caller waited out the whole spawn timeout before a vague failure
+/// (gominimal/inbox#1178). Read `kern.hv_support` here instead and refuse at
+/// once when it is a clear 0 ([`hv_support_refusal`]).
 #[cfg(minvmd_libkrun)]
 pub(crate) fn ensure_hypervisor_accessible() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
@@ -263,8 +353,58 @@ pub(crate) fn ensure_hypervisor_accessible() -> anyhow::Result<()> {
             .map_err(|e| kvm_access_error(&e))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        match hv_support_refusal(read_hv_support()) {
+            Some(refusal) => Err(anyhow::anyhow!(refusal)),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     Ok(())
+}
+
+/// The refusal for a macOS host whose `kern.hv_support` sysctl reads `value`,
+/// or `None` to go on with the boot.
+///
+/// Only a clear 0 refuses: the kernel says this Mac has no hypervisor, and no
+/// VM can start on it. A 1 goes on, and so does a value that could not be
+/// read (`None`) or one this code does not know: an unreadable sysctl is not
+/// evidence that the hypervisor is missing, and libkrun still reports a real
+/// failure later. Kept platform-independent so the decision and its wording
+/// are unit-tested on every host, though only macOS calls it.
+#[cfg(any(test, all(minvmd_libkrun, target_os = "macos")))]
+fn hv_support_refusal(value: Option<i32>) -> Option<&'static str> {
+    match value {
+        Some(0) => Some(
+            "this Mac has no hypervisor support (`sysctl kern.hv_support` is 0), so the \
+             Minimal VM cannot start. Run on a physical Mac, or on a virtual Mac whose host \
+             turns on nested virtualization.",
+        ),
+        _ => None,
+    }
+}
+
+/// Read the integer sysctl `kern.hv_support`: 1 when this Mac can run a
+/// hypervisor, 0 when it cannot. `None` when the sysctl is absent or cannot
+/// be read.
+#[cfg(all(minvmd_libkrun, target_os = "macos"))]
+fn read_hv_support() -> Option<i32> {
+    let mut value: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    // SAFETY: the name is a NUL-terminated C string, and `value`/`size`
+    // describe a writable `c_int` the kernel fills in; no new value is set.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.hv_support".as_ptr(),
+            (&raw mut value).cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && size == std::mem::size_of::<libc::c_int>()).then_some(value)
 }
 
 /// Map a `/dev/kvm` open failure to an actionable, user-facing error (R2.4).
@@ -302,7 +442,8 @@ pub(crate) fn default_vm_known_hosts_path() -> std::path::PathBuf {
 
 /// Outcome of the guest boot beacon (R2.4/R2.5): the guest either reached
 /// READY, or refused with `MOUNT_FAILED\n<reason>\n` because the data volume
-/// could not be mounted.
+/// could not be mounted, or refused with `STATE_REFUSED\n<reason>\n` because
+/// a newer build wrote the box state on the volume.
 #[cfg(any(minvmd_libkrun, test))]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum BootBeacon {
@@ -311,6 +452,12 @@ pub(crate) enum BootBeacon {
     /// The guest refused READY: the data volume mount failed (R2.5).
     MountFailed {
         /// One-line failure cause relayed from the guest (capped there).
+        reason: String,
+    },
+    /// The guest refused READY: the data volume mounted, but a newer build
+    /// wrote the box state on it. The guest changed nothing on it.
+    StateRefused {
+        /// The guest's one-line refusal text (capped there).
         reason: String,
     },
 }
@@ -336,6 +483,20 @@ pub(crate) fn read_ready_beacon<R: std::io::BufRead>(
         .read_line(&mut line)
         .map_err(|e| format!("reading READY marker: {e}"))?;
     let trimmed = line.trim();
+    if trimmed == "STATE_REFUSED" {
+        let mut reason = String::new();
+        if let Err(e) = std::io::Read::take(reader.by_ref(), 1024).read_line(&mut reason) {
+            tracing::debug!(error = %e, "failed to read STATE_REFUSED reason line");
+        }
+        let reason = reason.trim();
+        return Ok(BootBeacon::StateRefused {
+            reason: if reason.is_empty() {
+                "A newer min wrote the box state on the data volume.".to_string()
+            } else {
+                reason.to_string()
+            },
+        });
+    }
     if trimmed == "MOUNT_FAILED" {
         // Optional second line: the failure reason (guest caps it at 512 B;
         // 1024 here leaves margin without unbounding the read).
@@ -475,6 +636,34 @@ pub(crate) fn mount_failed_error(
     }
 }
 
+/// Build the error for a guest `STATE_REFUSED` boot: the guest's refusal
+/// text, then the host path of the data volume that holds the state. The
+/// guest names its own mount point, which a person on the host cannot open.
+/// The volume is never touched: it holds the newer build's state.
+#[cfg(any(minvmd_libkrun, test))]
+pub(crate) fn state_refused_error(reason: &str, volume_path: &std::path::Path) -> anyhow::Error {
+    anyhow::Error::new(StateRefusedError(format!(
+        "{reason} That state is on the data volume {}.",
+        volume_path.display()
+    )))
+}
+
+/// The error [`state_refused_error`] builds. A caller tells it from other
+/// boot failures by its type, and keeps the volume for it.
+#[cfg(any(minvmd_libkrun, test))]
+#[derive(Debug)]
+pub(crate) struct StateRefusedError(String);
+
+#[cfg(any(minvmd_libkrun, test))]
+impl std::fmt::Display for StateRefusedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[cfg(any(minvmd_libkrun, test))]
+impl std::error::Error for StateRefusedError {}
+
 /// Whether the data-volume image already exists before this boot provisions
 /// it — the input to the R2.5 fatality decision. A stat error counts as
 /// **pre-existing**: the failure disposition for a pre-existing image is
@@ -534,6 +723,37 @@ mod tests {
         let msg = kvm_access_error(&Error::from(ErrorKind::PermissionDenied)).to_string();
         assert!(msg.contains("permission denied"), "got: {msg}");
         assert!(msg.contains("`kvm` group"), "got: {msg}");
+    }
+}
+
+#[cfg(test)]
+mod hv_support_tests {
+    use super::hv_support_refusal;
+
+    #[test]
+    fn a_clear_zero_refuses_and_says_why_and_what_to_do() {
+        let msg = hv_support_refusal(Some(0)).expect("kern.hv_support = 0 refuses");
+        assert!(msg.contains("no hypervisor support"), "got: {msg}");
+        assert!(msg.contains("kern.hv_support"), "got: {msg}");
+        assert!(msg.contains("nested virtualization"), "got: {msg}");
+        assert!(!msg.contains('\n'), "one line: {msg}");
+    }
+
+    #[test]
+    fn a_host_with_a_hypervisor_boots() {
+        assert_eq!(hv_support_refusal(Some(1)), None);
+    }
+
+    #[test]
+    fn an_absent_or_unreadable_sysctl_does_not_refuse() {
+        assert_eq!(hv_support_refusal(None), None);
+    }
+
+    #[test]
+    fn only_zero_refuses() {
+        for value in [-1, 2, i32::MAX] {
+            assert_eq!(hv_support_refusal(Some(value)), None, "value {value}");
+        }
     }
 }
 
@@ -701,6 +921,35 @@ mod beacon_tests {
     }
 
     #[test]
+    fn read_ready_beacon_parses_state_refused() {
+        let text = "A newer min wrote the box state in /var/lib/minimal. That state has \
+                    format version 2.";
+        let payload = format!("STATE_REFUSED\n{text}\n");
+        let mut reader = Cursor::new(payload.as_bytes());
+        let tmp = tempfile::tempdir().unwrap();
+        let beacon = read_ready_beacon(&mut reader, &tmp.path().join("known_hosts")).unwrap();
+        assert_eq!(
+            beacon,
+            BootBeacon::StateRefused {
+                reason: text.to_string()
+            }
+        );
+        let err = state_refused_error(text, std::path::Path::new("/h/minimal/data.ext4"));
+        assert_eq!(
+            err.to_string(),
+            format!("{text} That state is on the data volume /h/minimal/data.ext4.")
+        );
+        assert!(err.is::<StateRefusedError>());
+
+        let mut reader = Cursor::new(b"STATE_REFUSED\n".as_ref());
+        let beacon = read_ready_beacon(&mut reader, &tmp.path().join("known_hosts")).unwrap();
+        assert!(
+            matches!(beacon, BootBeacon::StateRefused { .. }),
+            "{beacon:?}"
+        );
+    }
+
+    #[test]
     fn read_ready_beacon_parses_mount_failed_without_reason() {
         let mut reader = Cursor::new(b"MOUNT_FAILED\n".as_ref());
         let tmp = tempfile::tempdir().unwrap();
@@ -744,5 +993,71 @@ mod beacon_tests {
             contents.contains(&latest),
             "known_hosts must hold the latest host key, got: {contents:?}",
         );
+    }
+}
+
+#[cfg(test)]
+mod bep_cap_tests {
+    use super::{CapSource, resolve_bep_per_box_cap};
+    use switch::bep_host::DEFAULT_PER_SOURCE_CAP;
+
+    #[test]
+    fn effective_bep_per_box_cap_prefers_env_then_config_then_default() {
+        assert_eq!(
+            resolve_bep_per_box_cap(Some(32), Some(128)),
+            (32, CapSource::Env)
+        );
+        assert_eq!(
+            resolve_bep_per_box_cap(None, Some(128)),
+            (128, CapSource::Config)
+        );
+        assert_eq!(
+            resolve_bep_per_box_cap(None, None),
+            (DEFAULT_PER_SOURCE_CAP, CapSource::Default)
+        );
+    }
+
+    #[test]
+    fn effective_bep_per_box_cap_treats_zero_as_unset() {
+        assert_eq!(
+            resolve_bep_per_box_cap(Some(0), Some(96)),
+            (96, CapSource::Config)
+        );
+        assert_eq!(
+            resolve_bep_per_box_cap(None, Some(0)),
+            (DEFAULT_PER_SOURCE_CAP, CapSource::Default)
+        );
+    }
+
+    #[test]
+    fn effective_bep_per_box_cap_clamps_to_the_maximum() {
+        let max = super::MAX_BEP_PER_BOX_CAP as usize;
+        assert_eq!(
+            resolve_bep_per_box_cap(Some(4_000_000_000), None),
+            (max, CapSource::Env)
+        );
+        assert_eq!(
+            resolve_bep_per_box_cap(None, Some(u32::MAX)),
+            (max, CapSource::Config)
+        );
+        assert_eq!(
+            resolve_bep_per_box_cap(None, Some(super::MAX_BEP_PER_BOX_CAP)),
+            (max, CapSource::Config)
+        );
+    }
+
+    #[test]
+    fn effective_bep_per_box_cap_default_admits_one_pulumi_preview() {
+        // Sixty parallel CONNECTs from one box must all get a share.
+        let (cap, source) = resolve_bep_per_box_cap(None, None);
+        assert_eq!(source, CapSource::Default);
+        assert!(cap >= 60, "the default cap {cap} resets a Pulumi preview");
+    }
+
+    #[test]
+    fn effective_bep_per_box_cap_source_labels() {
+        assert_eq!(CapSource::Env.label(), "env");
+        assert_eq!(CapSource::Config.label(), "config");
+        assert_eq!(CapSource::Default.label(), "default");
     }
 }

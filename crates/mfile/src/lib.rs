@@ -20,6 +20,7 @@ pub mod expand;
 pub mod legacy;
 pub mod network;
 mod package_composable;
+pub mod projection;
 pub use package_composable::{PackageComposable, PackageFsMapping, StateWiring};
 mod project_composable;
 pub use project_composable::ProjectComposable;
@@ -490,7 +491,7 @@ impl Eq for Stack {}
 ///     { dest = "~/.psqlrc",            source = "config/psqlrc" },
 /// ]
 ///
-/// [session.vars]
+/// [session.env_vars]
 /// # Applies uniformly to every developer's session.
 /// RUST_LOG          = "info"
 /// CARGO_TERM_COLOR  = "always"
@@ -502,48 +503,124 @@ impl Eq for Stack {}
 /// [[session.lifecycle_hooks]]
 /// on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&1 || true" }
 /// ```
+///
+/// The variables are one `env_vars` table (BOX-205). A name in it that is
+/// strict POSIX (`[A-Z_][A-Z0-9_]*`) reads into [`Session::vars`], and any
+/// other name the kernel accepts into [`Session::vars_lenient`]. The
+/// expansion refuses a name that is not POSIX-shaped (BOX-207), so reading
+/// one here does not fail the file. A `vars` or `vars_lenient` key stays
+/// in [`Session::extra`], where the expansion refuses it (BOX-206).
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(from = "SessionTable", into = "SessionTable")]
 pub struct Session {
     /// Packages to bring into the session, alongside the client's
     /// loadout packages.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub packages: Vec<String>,
-    /// Variables with POSIX-shaped names — the common case.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// The variables of `env_vars` with strict POSIX names.
     pub vars: BTreeMap<boxes::core::primitives::StrictVarName, boxes::core::primitives::VarValue>,
-    /// Variables with Linux-permissive names — explicit opt-in for
-    /// the rare case a non-POSIX name is necessary.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// The variables of `env_vars` with any other name the kernel accepts.
     pub vars_lenient: Vec<boxes::core::primitives::LenientVarEntry>,
     /// Patches contributed by this project.
-    #[serde(
-        default,
-        skip_serializing_if = "boxes::core::primitives::Patches::is_empty"
-    )]
     pub patches: boxes::core::primitives::Patches,
     /// Scripts run at session-level transition points, in
     /// declaration order (concatenated with any hooks from the
     /// client's loadout).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lifecycle_hooks: Vec<boxes::core::lifecyclehook::LifecycleHook>,
     /// `[session.network]`: the box's network settings this file owns.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<SessionNetwork>,
     /// `[session.secrets.<VAR>]`: the credential grants, by the environment
     /// variable each one lands in. A project cannot set
     /// `acknowledge_full_breadth_unenrolled` here: the reader ignores it with
     /// a warning, because only the client configuration accepts full
     /// breadth (BEP-057).
+    pub secrets: boxes::core::bep::SecretGrants,
+
+    /// Any fields which are not understood by this version of minimal.
+    pub extra: HashMap<String, toml::Value>,
+}
+
+/// [`Session`] as the file writes it: one `env_vars` table, by name.
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+struct SessionTable {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    packages: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    env_vars: BTreeMap<String, boxes::core::primitives::VarValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "boxes::core::primitives::Patches::is_empty"
+    )]
+    patches: boxes::core::primitives::Patches,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lifecycle_hooks: Vec<boxes::core::lifecyclehook::LifecycleHook>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network: Option<SessionNetwork>,
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
         deserialize_with = "boxes::core::bep::deserialize_project_secrets"
     )]
-    pub secrets: boxes::core::bep::SecretGrants,
-
-    /// Any fields which are not understood by this version of minimal.
+    secrets: boxes::core::bep::SecretGrants,
     #[serde(flatten)]
-    pub extra: HashMap<String, toml::Value>,
+    extra: HashMap<String, toml::Value>,
+}
+
+impl From<SessionTable> for Session {
+    fn from(table: SessionTable) -> Self {
+        use boxes::core::primitives::{LenientVarEntry, StrictVarName};
+        let mut vars = BTreeMap::new();
+        let mut vars_lenient = Vec::new();
+        for (name, value) in table.env_vars {
+            match StrictVarName::try_new(name.clone()) {
+                Ok(strict) => {
+                    vars.insert(strict, value);
+                }
+                Err(_) => match LenientVarEntry::try_new(name.as_str(), value) {
+                    Ok(entry) => vars_lenient.push(entry),
+                    // The expansion refuses the name (BOX-207). The session
+                    // has no place to keep it.
+                    Err(_) => tracing::debug!(
+                        rule = "BOX-207",
+                        variable = %name,
+                        "dropped a variable name the kernel does not accept"
+                    ),
+                },
+            }
+        }
+        Self {
+            packages: table.packages,
+            vars,
+            vars_lenient,
+            patches: table.patches,
+            lifecycle_hooks: table.lifecycle_hooks,
+            network: table.network,
+            secrets: table.secrets,
+            extra: table.extra,
+        }
+    }
+}
+
+impl From<Session> for SessionTable {
+    fn from(session: Session) -> Self {
+        let env_vars = session
+            .vars
+            .into_iter()
+            .map(|(name, value)| (name.into_inner(), value))
+            .chain(session.vars_lenient.into_iter().map(|entry| {
+                let (name, value) = entry.into_parts();
+                (name.into_inner(), value)
+            }))
+            .collect();
+        Self {
+            packages: session.packages,
+            env_vars,
+            patches: session.patches,
+            lifecycle_hooks: session.lifecycle_hooks,
+            network: session.network,
+            secrets: session.secrets,
+            extra: session.extra,
+        }
+    }
 }
 
 /// The `[session.network]` table: the UDP 443 stance and the Box Egress
@@ -864,6 +941,38 @@ pub struct ChainLink {
     pub snapshot: String,
 }
 
+/// Whether a package's `env_state_wiring` prefix names one directory under
+/// /state. The prefix is joined onto the state directory, so it must first
+/// pass [`File::validate_state_component`], the rule for every state key and
+/// state dir name (not empty, `.` or `..`, and no `/` or NUL). It is also sent
+/// to the shell helpers on a `set_env:` line, and they print it unquoted in an
+/// `export` command for the person to run. So it may hold only ASCII letters,
+/// digits, `.`, `_` and `-`: no character a shell reads as syntax, no space,
+/// no `:` or `\`, and no control character. The Nickel contract on the
+/// attribute (`attr_classes.ncl`) applies the same set.
+#[must_use]
+pub fn is_state_prefix(prefix: &str) -> bool {
+    File::validate_state_component(prefix).is_ok()
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// The refusal for a package's `env_state_wiring` prefix that fails
+/// [`is_state_prefix`]. The package graph and the session composition both
+/// refuse such a prefix with this text. The values are escaped, so a newline
+/// or an escape sequence in one prints as text and the refusal stays one line.
+#[must_use]
+pub fn state_prefix_refusal(package: &str, prefix: &str) -> String {
+    format!(
+        "package `{}` declares `env_state_wiring` with prefix \"{}\". A prefix is one directory \
+         name under /state. It may use only ASCII letters, digits, `.`, `_` and `-`, and it \
+         cannot be `.` or `..`. Change the prefix in the package's spec.",
+        package.escape_debug(),
+        prefix.escape_debug(),
+    )
+}
+
 /// Object key of the per-commit index snapshot for a repo + commit:
 /// `<host>/<owner>/<repo>/<commit>.shisha`, matching the publisher's keying.
 pub fn commit_index_object(repo_url: &str, commit_sha: &str) -> String {
@@ -964,6 +1073,9 @@ pub struct File {
     /// this project. Consumed by the `ProjectComposable` at
     /// `CreateSession` time.
     pub session: Option<Session>,
+    /// The `[project]` table: the name the project gives its boxes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<Project>,
 
     /// Any fields which are not understood by this version of minimal.
     #[serde(flatten)]
@@ -980,19 +1092,55 @@ pub struct File {
     /// What layout this repo/layer is using, if loaded from disk.
     #[serde(skip)]
     layout: Option<Layout>,
+    /// The lines a load has for the person: the legacy-table hints and the
+    /// unknown-field warnings, in the order the load found them. The load
+    /// prints none of them, unless a check refuses the file or the loader
+    /// is one that owns stderr. The caller reads them with
+    /// [`File::diagnostics`] and puts them on its own surface.
+    #[serde(skip)]
+    diagnostics: Vec<String>,
+    /// The tables the file wrote [`File::session`] in, as the warnings
+    /// name them. Empty when the file has no session table.
+    #[serde(skip)]
+    session_tables: &'static str,
 }
 
-/// The entry keys that `[session]` and a task keep among their unknown
-/// fields but that a box spec reads (BOX-049), so they are not reported
-/// as unknown.
-const SPEC_READ_ENTRY_KEYS: &[&str] = &["timeout"];
+/// The `[project]` table of a `minimal.toml`.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct Project {
+    /// `[project] name`: the project name a box with no name of its own is
+    /// named from (BOX-214). It must be a DNS label (BOX-216).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Keys of `[project]` that this version does not know, such as a
+    /// misspelt `nmae`. The load warns about them, as it does for the
+    /// other tables' unknown fields.
+    #[serde(flatten)]
+    pub extra: HashMap<String, toml::Value>,
+}
 
 /// An entry's unknown fields, in key order, less the ones a box spec reads.
+///
+/// `[session]`, `[defaults.session]` and a task keep every spec key they
+/// do not model among their unknown fields, and the expansion reads them
+/// (BOX-049, BOX-076), so none is reported as unknown. A key that is not
+/// a spec key is.
+///
+/// An entry's `network` table is read by the minimal crate's task reader.
+/// That reader applies the table's `mode`, `egress` and
+/// `vpn_network_names` to a task box and refuses the other sub-keys
+/// (`quic443`, `bep`, `ingress`, …), which a task box does not apply. The
+/// sub-keys are not checked here: which ones a box reads differs per box
+/// type, and the minimal crate owns that knowledge. That refusal is
+/// interim (#3671): it goes when a task box applies those sub-keys.
 fn unknown_entry_keys(extra: &HashMap<String, toml::Value>) -> Vec<&str> {
     let mut keys: Vec<&str> = extra
         .keys()
         .map(String::as_str)
-        .filter(|key| !SPEC_READ_ENTRY_KEYS.contains(key))
+        .filter(|key| !expand::is_spec_key(key))
+        // BOX-206: the expansion refuses a retired variable key, so it is
+        // not reported as unknown.
+        .filter(|key| !expand::RETIRED_VAR_KEYS.contains(key))
         .collect();
     keys.sort_unstable();
     keys
@@ -1009,6 +1157,7 @@ fn check_entry_timeout(layer: &str, extra: &HashMap<String, toml::Value>) -> Res
         Err(found) => Err(Error::InvalidSpecKey {
             key: "timeout".to_owned(),
             layer: layer.to_owned(),
+            in_project_file: true,
             problem: SpecKeyProblem::WrongShape {
                 expected: duration::TIMEOUT_TAKES,
                 found,
@@ -1038,33 +1187,274 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
-/// Whether to print the legacy-table hints for this read of a file.
+/// Whether this is the first time this process logs the diagnostics of the
+/// file at `path` with this content.
 ///
 /// One command parses the same file many times, so without this a single
-/// `min session activate` prints each hint once per parse. A file's hints
-/// print the first time this process reads a given (path, content). The
-/// key holds the content as well as the path, as in
-/// [`File::warn_unknown_fields`], so the long-lived `minimald` prints them
-/// again after the file is edited. A read with no path always prints.
-fn legacy_hints_due(path: Option<&Path>, bytes: &[u8]) -> bool {
-    static HINTED_FILES: LazyLock<Mutex<HashSet<(PathBuf, u64)>>> =
+/// load logs each line once per parse. The key holds the content as well as
+/// the path, so the long-lived `minimald` logs the lines again after the file
+/// is edited. The hash is of the bytes that produced the `File`, not a
+/// re-read: a file replaced between parse and log must not silence the log of
+/// the replacement. A file with no path is always due.
+fn diagnostics_due(path: Option<&Path>, content_hash: Option<u64>) -> bool {
+    /// A file's path and the hash of its content.
+    type FileKey = (PathBuf, Option<u64>);
+    static LOGGED_FILES: LazyLock<Mutex<HashSet<FileKey>>> =
         LazyLock::new(|| Mutex::new(HashSet::new()));
     let Some(path) = path else {
         return true;
     };
-    HINTED_FILES
+    LOGGED_FILES
         .lock()
-        .unwrap()
-        .insert((path.to_path_buf(), hash_bytes(bytes)))
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert((path.to_path_buf(), content_hash))
 }
 
-/// Whether a load refuses a task that sets `interactive = true` (BOX-054).
+/// Logs each of `lines`, the diagnostics of the `minimal.toml` at `path`, as
+/// a warn-level record, once for each (path, content) in this process. The
+/// loaders that only the daemon calls ([`File::from_dir_within`] and the
+/// wire path's [`File::validate`]) log the lines. They print nothing, so the
+/// record in the daemon's log is where the lines stay.
+fn log_diagnostics(path: Option<&Path>, content_hash: Option<u64>, lines: &[String]) {
+    if lines.is_empty() || !diagnostics_due(path, content_hash) {
+        return;
+    }
+    let shown = path.map_or_else(|| MFILE_NAME.to_owned(), |p| p.display().to_string());
+    for line in lines {
+        tracing::warn!(file = %shown, "{line}");
+    }
+}
+
+/// A load of a `minimal.toml` that failed, with the lines the file has for
+/// the person. When the file's checks refuse it, [`Refusal::diagnostics`]
+/// holds the legacy-table hints that its parse kept, which often explain the
+/// refusal. Any other failure holds no lines.
+///
+/// The quiet loaders ([`File::from_dir_quiet`],
+/// [`File::from_dir_recursive_quiet`]) return it and print nothing, so a
+/// caller that owns the screen (the `min dash` TUI) can show the lines with
+/// the error. The CLI loaders print the lines on stderr and return the error.
+#[derive(Debug)]
+pub struct Refusal(Box<RefusalParts>);
+
+#[derive(Debug)]
+struct RefusalParts {
+    error: Error,
+    diagnostics: Vec<String>,
+    file: Option<PathBuf>,
+    content_hash: Option<u64>,
+}
+
+impl Refusal {
+    fn new(
+        error: Error,
+        diagnostics: Vec<String>,
+        file: Option<PathBuf>,
+        content_hash: Option<u64>,
+    ) -> Self {
+        Self(Box::new(RefusalParts {
+            error,
+            diagnostics,
+            file,
+            content_hash,
+        }))
+    }
+
+    /// Why the file did not load.
+    #[must_use]
+    pub fn error(&self) -> &Error {
+        &self.0.error
+    }
+
+    /// Why the file did not load, without the lines.
+    #[must_use]
+    pub fn into_error(self) -> Error {
+        self.0.error
+    }
+
+    /// The lines the refused file has for the person, in the order the
+    /// parse found them. Nothing printed them.
+    #[must_use]
+    pub fn diagnostics(&self) -> &[String] {
+        &self.0.diagnostics
+    }
+
+    /// The path of the refused file, when the load read one.
+    #[must_use]
+    pub fn file_path(&self) -> Option<&Path> {
+        self.0.file.as_deref()
+    }
+
+    /// The hash of the bytes of the refused file. [`print_diagnostics`]
+    /// keys on it.
+    #[must_use]
+    pub fn content_hash(&self) -> Option<u64> {
+        self.0.content_hash
+    }
+
+    /// Prints [`Refusal::diagnostics`] on stderr, each line on its first
+    /// print in this process for this file and content.
+    pub fn print_diagnostics(&self) {
+        print_diagnostics(self.file_path(), self.0.content_hash, &self.0.diagnostics);
+    }
+
+    /// Prints the lines, then gives the error for the caller to print after
+    /// them, as a parse printed the hints before the error.
+    #[must_use]
+    pub fn print_and_into_error(self) -> Error {
+        self.print_diagnostics();
+        self.into_error()
+    }
+}
+
+impl From<Error> for Refusal {
+    fn from(error: Error) -> Self {
+        Self::new(error, Vec::new(), None, None)
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.error.fmt(f)
+    }
+}
+
+/// Prints each of `lines`, the diagnostics of the `minimal.toml` at `file`,
+/// on stderr. `content_hash` is the hash of the bytes the lines came from
+/// ([`File::content_hash`]). A line prints on its first print in this
+/// process for that file and content only. A command loads its project's
+/// file many times, and each load returns the same lines, so this prints
+/// each of them once. The key holds the file's path, so two files that give
+/// the same line both print it. It holds the content too, so the long-lived
+/// `minimald` prints a line again after the file is fixed and then broken
+/// the same way. Only a caller that owns stderr calls this: `min dash` puts
+/// the lines on its status line instead.
+pub fn print_diagnostics(file: Option<&Path>, content_hash: Option<u64>, lines: &[String]) {
+    write_new_diagnostics(file, content_hash, lines, &mut std::io::stderr());
+}
+
+/// Writes to `out` each of `lines` that this process did not write yet for
+/// `file` with this content. A line that cannot be written (a closed stderr)
+/// is not a reason to fail the command.
+fn write_new_diagnostics(
+    file: Option<&Path>,
+    content_hash: Option<u64>,
+    lines: &[String],
+    out: &mut dyn std::io::Write,
+) {
+    /// A file's path, the hash of its content, and one of its lines.
+    type PrintedLine = (Option<PathBuf>, Option<u64>, String);
+    static PRINTED: LazyLock<Mutex<HashSet<PrintedLine>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
+    if lines.is_empty() {
+        return;
+    }
+    // One file reached by two routes (`from_dir` and `from_dir_recursive`)
+    // keys the same.
+    let file = file.map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+    let mut printed = PRINTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for line in lines {
+        if printed.insert((file.clone(), content_hash, line.clone())) {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+}
+
+/// Refuses a `state_key` from the project's own file that
+/// [`File::validate_state_component`] would refuse when the state directory
+/// is composed. An empty key means "no key": the task gets a temporary state
+/// directory, and a task can set it to opt out of a `[defaults.task]` key.
+fn refuse_state_key(entry: String, key: &str) -> Result<(), Error> {
+    if key.is_empty() {
+        return Ok(());
+    }
+    File::validate_state_component(key).map_err(|reason| Error::InvalidStateKey {
+        entry,
+        value: key.to_owned(),
+        reason,
+    })
+}
+
+/// Whether a load refuses a task that sets `interactive = true` (BOX-054),
+/// and a `state_key` that is not one directory name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TaskCheck {
     /// Refuse it: the file is the project's own.
     Refuse,
     /// Read it: the package graph reads the file as a layer.
     Skip,
+}
+
+/// What a confined access to a box's `minimal.toml` does, for its messages.
+#[derive(Debug, Clone, Copy)]
+enum Access {
+    Edit,
+    Read,
+}
+
+impl Access {
+    /// The operation an error names: `editing` or `reading`.
+    fn op(self) -> &'static str {
+        match self {
+            Self::Edit => "editing",
+            Self::Read => "reading",
+        }
+    }
+
+    /// What a refusal refuses: the `edit` or the `read`.
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Edit => "edit",
+            Self::Read => "read",
+        }
+    }
+}
+
+/// How a load reads the files of a project directory.
+#[derive(Debug, Clone, Copy)]
+enum Reader<'a> {
+    /// By path, following links: a directory the caller chose.
+    Host,
+    /// Beneath this directory: a box's workspace ([`File::from_dir_within`]).
+    Within(&'a Path),
+}
+
+impl Reader<'_> {
+    /// The file's content, `None` if it does not exist.
+    fn read(self, path: &Path) -> Result<Option<Vec<u8>>, Error> {
+        match self {
+            Self::Host => File::read_by_path(path),
+            Self::Within(root) => File::read_within(root, path),
+        }
+    }
+
+    /// Whether the file exists.
+    fn exists(self, path: &Path) -> Result<bool, Error> {
+        match self {
+            Self::Host => {
+                std::fs::exists(path).map_err(|e| Error::IO("stat", path.to_path_buf(), e))
+            }
+            Self::Within(root) => File::exists_within(root, path),
+        }
+    }
+}
+
+/// What [`File::resolve_beneath`] found for a name under a workspace.
+#[cfg(target_os = "linux")]
+enum Beneath {
+    /// The open directory that holds the file, the file's name in it, and
+    /// the file's real path, for the lock key and the messages.
+    Found {
+        dir: std::os::fd::OwnedFd,
+        name: OsString,
+        shown: PathBuf,
+    },
+    /// The directory that would hold the file does not exist.
+    NoDir(std::io::Error),
+    /// The kernel has no `openat2`: the caller checks the components.
+    NoOpenat2,
 }
 
 impl File {
@@ -1080,28 +1470,12 @@ impl File {
     /// serde's internal enum name.
     ///
     /// It then reads the legacy tables (BOX-050, BOX-051, BOX-052) and
-    /// prints one hint on stderr for each, the first time this process reads
-    /// the file (see [`legacy_hints_due`]).
+    /// keeps one hint for each on the file's diagnostics. It prints nothing.
     fn parse(bytes: &[u8], path: Option<&Path>) -> Result<Self, Error> {
-        Self::parse_to(bytes, path, &mut std::io::stderr())
-    }
-
-    /// [`File::parse`], writing the legacy hints to `hints_out` rather than
-    /// stderr, so a test can read what a parse prints.
-    fn parse_to(
-        bytes: &[u8],
-        path: Option<&Path>,
-        hints_out: &mut dyn std::io::Write,
-    ) -> Result<Self, Error> {
         let mut file = Self::deserialize_bytes(bytes, path)?;
         let hints = legacy::settle(&mut file, legacy::this_release(), path)?;
-        if !hints.is_empty() && legacy_hints_due(path, bytes) {
-            for legacy in hints {
-                // A hint that cannot be written (a closed stderr) is not a
-                // reason to fail the read.
-                let _ = writeln!(hints_out, "{legacy}");
-            }
-        }
+        file.diagnostics
+            .extend(hints.into_iter().map(|legacy| legacy.to_string()));
         Ok(file)
     }
 
@@ -1135,36 +1509,51 @@ impl File {
     }
 
     /// Searches from the given directory backwards to load the `minimal.toml` file.
+    ///
+    /// A file that the load refuses prints its legacy-table hints on stderr,
+    /// before the caller prints the error, as [`Self::from_dir`] does. A
+    /// caller that owns the screen calls [`Self::from_dir_recursive_quiet`].
     pub fn from_dir_recursive<P: AsRef<Path>>(dir: P) -> Result<Self, Error> {
-        match Self::from_dir(&dir) {
+        Self::from_dir_recursive_quiet(dir).map_err(Refusal::print_and_into_error)
+    }
+
+    /// [`Self::from_dir_recursive`], for a caller that owns the screen (the
+    /// `min dash` TUI). It prints nothing. A refused file's legacy-table
+    /// hints come back on the [`Refusal`].
+    pub fn from_dir_recursive_quiet<P: AsRef<Path>>(dir: P) -> Result<Self, Refusal> {
+        match Self::from_dir_quiet(&dir) {
             Ok(f) => Ok(f),
-            Err(Error::NotFound) => {
+            Err(r) if matches!(r.error(), Error::NotFound) => {
                 // Not found at this directory, try the parent
                 if let Some(parent) = dir.as_ref().parent() {
                     // We don't traverse outside of a users HOME if its set.
                     if let Some(home) = env::home_dir()
                         && home == parent
                     {
-                        return Err(Error::NotFound);
+                        return Err(Error::NotFound.into());
                     }
 
-                    Self::from_dir_recursive(parent)
+                    Self::from_dir_recursive_quiet(parent)
                 } else {
-                    Err(Error::NotFound)
+                    Err(Error::NotFound.into())
                 }
             }
-            Err(e) => Err(e),
+            Err(r) => Err(r),
         }
     }
 
     /// Helper to finish initialization of the structure after being deserialized.
+    ///
+    /// It prints nothing. When the checks refuse the file, the legacy-table
+    /// hints the parse kept go back on the [`Refusal`], because they often
+    /// explain the refusal.
     fn init_toml(
         mut self,
         path: &PathBuf,
         layout: Layout,
         content_hash: u64,
         tasks: TaskCheck,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, Refusal> {
         self.mfile_path = Some(path.to_path_buf());
         self.layout = Some(layout);
         self.content_hash = Some(content_hash);
@@ -1174,8 +1563,42 @@ impl File {
                 sideload.link.fixup_relative(path);
             }
         }
-        self.check(tasks)?;
+        if let Err(error) = self.check(tasks) {
+            return Err(Refusal::new(
+                error,
+                self.diagnostics,
+                self.mfile_path,
+                self.content_hash,
+            ));
+        }
+        let warnings = self.unknown_field_warnings();
+        self.diagnostics.extend(warnings);
         Ok(self)
+    }
+
+    /// The lines this load has for the person, in the order it found them:
+    /// a `hint:` line for each legacy table, then each `warning:` about an
+    /// unknown field and its `help:` line. Nothing printed them.
+    #[must_use]
+    pub fn diagnostics(&self) -> &[String] {
+        &self.diagnostics
+    }
+
+    /// The hash of the bytes this file was loaded from, if it was loaded
+    /// from disk. [`print_diagnostics`] keys on it.
+    #[must_use]
+    pub fn content_hash(&self) -> Option<u64> {
+        self.content_hash
+    }
+
+    /// Prints [`File::diagnostics`] on stderr, each line on its first print
+    /// in this process for this file and content. See [`print_diagnostics`].
+    pub fn print_diagnostics(&self) {
+        print_diagnostics(
+            self.mfile_path.as_deref(),
+            self.content_hash,
+            &self.diagnostics,
+        );
     }
 
     /// Post-deserialize invariants: every declared param has a `default`,
@@ -1193,14 +1616,23 @@ impl File {
     /// no `default` field, [`Error::HarnessTable`] if the file names the
     /// pre-v0.5.0 `harness` key, [`Error::MultipleTaskActions`] if a task
     /// sets more than one action key, [`Error::InteractiveTask`] if a
-    /// task sets `interactive = true`, or [`Error::InvalidSpecKey`] if
-    /// `[session]` or a task sets a `timeout` that is not a duration.
+    /// task sets `interactive = true`, [`Error::InvalidStateKey`] if a task
+    /// or `[defaults.task]` sets a non-empty `state_key` that is not one
+    /// directory name, or [`Error::InvalidSpecKey`] if `[session]` or a task
+    /// sets a `timeout` that is not a duration.
     pub fn validate(&self) -> Result<(), Error> {
-        self.check(TaskCheck::Refuse)
+        self.check(TaskCheck::Refuse)?;
+        // The wire path prints nothing: the daemon's log keeps the warnings.
+        log_diagnostics(
+            self.mfile_path.as_deref(),
+            self.content_hash,
+            &self.unknown_field_warnings(),
+        );
+        Ok(())
     }
 
-    /// [`Self::validate`], with the interactive-task refusal as `tasks`
-    /// says.
+    /// [`Self::validate`], with the interactive-task and state-key refusals
+    /// as `tasks` says.
     fn check(&self, tasks: TaskCheck) -> Result<(), Error> {
         if let Some(params) = &self.params {
             for (n, s) in params.0.iter() {
@@ -1217,8 +1649,9 @@ impl File {
         if self.extra.contains_key("harness") {
             return Err(Error::HarnessTable(self.mfile_path.clone()));
         }
+        self.declared_project_name()?;
         // serde takes one action key as `task.action` and leaves any other in
-        // `task.extra`. Refuse the task here, before `warn_unknown_fields`
+        // `task.extra`. Refuse the task here, before `unknown_field_warnings`
         // would misreport the extra action key as unknown and suggest an
         // upgrade.
         for (task_name, task) in &self.tasks {
@@ -1234,7 +1667,21 @@ impl File {
             }
             if tasks == TaskCheck::Refuse {
                 task.refuse_interactive(task_name)?;
+                if let Some(key) = &task.state_key {
+                    refuse_state_key(error::EntryHeader("tasks", task_name).to_string(), key)?;
+                }
             }
+        }
+        // A `state_key` names a directory under the project's state base, so
+        // it is refused here, by the rule the state directory applies, rather
+        // than when a task first runs. An upstream layer's tasks never run, so
+        // its keys are never used and are not checked. A legacy `[defaults]`
+        // key is settled into the same field, and its hint names
+        // `[defaults.task]` too.
+        if tasks == TaskCheck::Refuse
+            && let Some(key) = &self.defaults.state_key
+        {
+            refuse_state_key("[defaults.task]".to_owned(), key)?;
         }
         // BOX-049: an entry's `timeout` takes the duration grammar. A bad
         // value is refused here, before a spec is built from the entry.
@@ -1248,63 +1695,267 @@ impl File {
             );
             check_entry_timeout(&layer, &task.extra)?;
         }
-        self.warn_unknown_fields();
         Ok(())
     }
 
     /// Loads the minimal file from the given directory path. The given
     /// directory must be a repository / minimalfile root.
+    ///
+    /// A file that the load refuses prints its legacy-table hints on stderr,
+    /// before the caller prints the error. A caller that owns the screen
+    /// calls [`Self::from_dir_quiet`].
     pub fn from_dir<P: AsRef<Path>>(dir: P) -> Result<Self, Error> {
+        Self::from_dir_quiet(dir).map_err(Refusal::print_and_into_error)
+    }
+
+    /// [`Self::from_dir`], for a caller that owns the screen (the `min dash`
+    /// TUI). It prints nothing. A refused file's legacy-table hints come
+    /// back on the [`Refusal`].
+    pub fn from_dir_quiet<P: AsRef<Path>>(dir: P) -> Result<Self, Refusal> {
         Self::load_dir(dir.as_ref(), TaskCheck::Refuse)
     }
 
     /// Loads the minimal file from `dir` as the package graph reads a
     /// layer: [`Self::from_dir`] without the interactive-task refusal
-    /// (BOX-054). The graph reads only a layer's `[upstream]`, `[params]`
-    /// and `[stdlib]`, and never runs its tasks. An upstream package
-    /// repository can still declare `interactive = true` tasks, and the
-    /// user cannot fix that file. The project's own file gets the refusal
-    /// when it loads through [`Self::from_dir`].
+    /// (BOX-054) and without the refusal of a `state_key` that is not one
+    /// directory name. The graph reads only a layer's `[upstream]`,
+    /// `[params]` and `[stdlib]`, and never runs its tasks. An upstream
+    /// package repository can still declare `interactive = true` tasks or
+    /// such a key, and the user cannot fix that file. The project's own file
+    /// gets both refusals when it loads through [`Self::from_dir`].
+    ///
+    /// Only `mip`'s package graph loads through here, and it owns stderr, so
+    /// this prints the file's diagnostics there, each once, and a refused
+    /// file's hints before the caller prints the error.
     pub fn from_dir_for_graph<P: AsRef<Path>>(dir: P) -> Result<Self, Error> {
-        Self::load_dir(dir.as_ref(), TaskCheck::Skip)
+        let file =
+            Self::load_dir(dir.as_ref(), TaskCheck::Skip).map_err(Refusal::print_and_into_error)?;
+        file.print_diagnostics();
+        Ok(file)
     }
 
-    fn load_dir(dir: &Path, tasks: TaskCheck) -> Result<Self, Error> {
+    /// [`File::from_dir`] for a directory that someone other than the caller
+    /// controls: the workspace of a box, read by the daemon on the box's
+    /// behalf. Every name the read resolves stays inside `root`, as
+    /// [`File::edit_exclusively_within`] keeps an edit there: a link that
+    /// stays inside is followed, and a `minimal.toml` (or `.minimal`) that
+    /// leads out of `root`, or that dangles, is refused before anything is
+    /// read. The refusal names the file in the workspace and carries nothing
+    /// of the file the link points at. `root` itself is trusted.
+    pub fn from_dir_within<P: AsRef<Path>>(root: P) -> Result<Self, Error> {
+        let root = root.as_ref();
+        // Only the daemon reads a box's workspace. Its log keeps the lines,
+        // a refused file's hints as well.
+        let file = Self::load_dir_by(root, TaskCheck::Refuse, Reader::Within(root)).map_err(
+            |refusal| {
+                log_diagnostics(
+                    refusal.file_path(),
+                    refusal.content_hash(),
+                    refusal.diagnostics(),
+                );
+                refusal.into_error()
+            },
+        )?;
+        log_diagnostics(
+            file.mfile_path.as_deref(),
+            file.content_hash,
+            &file.diagnostics,
+        );
+        Ok(file)
+    }
+
+    fn load_dir(dir: &Path, tasks: TaskCheck) -> Result<Self, Refusal> {
+        Self::load_dir_by(dir, tasks, Reader::Host)
+    }
+
+    fn load_dir_by(dir: &Path, tasks: TaskCheck, reader: Reader<'_>) -> Result<Self, Refusal> {
         // Check for the minimal file at the directory root.
         let path = dir.join(MFILE_NAME);
-        match std::fs::read(&path) {
-            Ok(file_data) => {
-                let conflicting_path = dir.join(".minimal").join(MFILE_NAME);
-                if std::fs::exists(&conflicting_path)
-                    .map_err(|e| Error::IO("stat", conflicting_path.clone(), e))?
-                {
-                    return Err(Error::ConflictingLayouts(vec![path, conflicting_path]));
-                }
-
-                return Self::init_toml(
-                    Self::parse(&file_data, Some(&path))?,
-                    &path,
-                    Layout::Root,
-                    hash_bytes(&file_data),
-                    tasks,
-                );
+        if let Some(file_data) = reader.read(&path)? {
+            let conflicting_path = dir.join(".minimal").join(MFILE_NAME);
+            if reader.exists(&conflicting_path)? {
+                return Err(Error::ConflictingLayouts(vec![path, conflicting_path]).into());
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::IO("minimal file", path, e)),
-        };
+
+            return Self::init_toml(
+                Self::parse(&file_data, Some(&path))?,
+                &path,
+                Layout::Root,
+                hash_bytes(&file_data),
+                tasks,
+            );
+        }
 
         // Check for the minimal file at `./.minimal`.
         let path = dir.join(".minimal").join(MFILE_NAME);
-        match std::fs::read(&path) {
-            Ok(file_data) => Self::init_toml(
+        match reader.read(&path)? {
+            Some(file_data) => Self::init_toml(
                 Self::parse(&file_data, Some(&path))?,
                 &path,
                 Layout::DotMinimal,
                 hash_bytes(&file_data),
                 tasks,
             ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::NotFound),
-            Err(e) => Err(Error::IO("minimal file", path, e)),
+            None => Err(Error::NotFound.into()),
+        }
+    }
+
+    /// Reads `path` by name, following any link: `None` if it does not
+    /// exist.
+    fn read_by_path(path: &Path) -> Result<Option<Vec<u8>>, Error> {
+        match std::fs::read(path) {
+            Ok(file_data) => Ok(Some(file_data)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::IO("minimal file", path.to_path_buf(), e)),
+        }
+    }
+
+    /// Reads `path`, a file under `root`, resolving every name beneath
+    /// `root` as [`File::edit_exclusively_within`] does: `None` if it does
+    /// not exist, an error if it leads out of `root` or dangles.
+    fn read_within(root: &Path, path: &Path) -> Result<Option<Vec<u8>>, Error> {
+        let rel = Self::rel_within(root, path, Access::Read)?;
+        Self::read_confined(root, rel, path)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn read_confined(root: &Path, rel: &Path, path: &Path) -> Result<Option<Vec<u8>>, Error> {
+        Self::read_checking_components(root, rel, path)
+    }
+
+    /// [`File::check_components`], then a read of `path` that does not
+    /// follow a link at the final name and refuses anything but a regular
+    /// file, as the `openat2` read does. The open does not block, so a FIFO
+    /// at `path` is refused rather than waited on.
+    fn read_checking_components(
+        root: &Path,
+        rel: &Path,
+        path: &Path,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        use std::io::Read as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        Self::check_components(root, rel, Access::Read)?;
+        let mut file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            // A link put at `path` after the components were checked.
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(Self::link_not_followed(rel, Access::Read));
+            }
+            Err(e) => return Err(Error::IO("minimal file", path.to_path_buf(), e)),
+        };
+        let meta = file
+            .metadata()
+            .map_err(|e| Error::IO("statting", path.to_path_buf(), e))?;
+        if !meta.is_file() {
+            let e = std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file, so the read is refused. \
+                 Replace it with a regular file",
+            );
+            return Err(Error::IO("reading", rel.to_path_buf(), e));
+        }
+        let mut file_data = Vec::new();
+        file.read_to_end(&mut file_data)
+            .map_err(|e| Error::IO("minimal file", path.to_path_buf(), e))?;
+        Ok(Some(file_data))
+    }
+
+    /// Resolves `rel` beneath `root` with `openat2(2)`, then reads the file
+    /// through the descriptor of the directory that holds it.
+    #[cfg(target_os = "linux")]
+    fn read_confined(root: &Path, rel: &Path, path: &Path) -> Result<Option<Vec<u8>>, Error> {
+        use std::io::Read as _;
+        use std::os::fd::AsFd as _;
+
+        let root_fd = match beneath::open_root(root) {
+            Ok(fd) => fd,
+            // As `from_dir` finds no file in a directory that is not there.
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+            Err(e) => return Err(Error::IO("opening workspace", root.to_path_buf(), e)),
+        };
+        let (dir, name, shown) =
+            match Self::resolve_beneath(root, root_fd.as_fd(), rel, path, Access::Read)? {
+                Beneath::Found { dir, name, shown } => (dir, name, shown),
+                Beneath::NoDir(_) => return Ok(None),
+                Beneath::NoOpenat2 => return Self::read_checking_components(root, rel, path),
+            };
+        match beneath::open_at(dir.as_fd(), &name, libc::O_RDONLY) {
+            Ok(fd) => {
+                let mut file = std::fs::File::from(fd);
+                let meta = file
+                    .metadata()
+                    .map_err(|e| Error::IO("statting", shown.clone(), e))?;
+                if !meta.is_file() {
+                    let e = std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "not a regular file, so the read is refused. \
+                         Replace it with a regular file",
+                    );
+                    return Err(Error::IO("reading", rel.to_path_buf(), e));
+                }
+                let mut file_data = Vec::new();
+                file.read_to_end(&mut file_data)
+                    .map_err(|e| Error::IO("minimal file", shown, e))?;
+                Ok(Some(file_data))
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+            // A link put at `name` after it was resolved.
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                Err(Self::became_a_link(rel, Access::Read))
+            }
+            Err(e) => Err(Error::IO("minimal file", shown, e)),
+        }
+    }
+
+    /// Whether `path`, a file under `root`, exists, resolving every name
+    /// beneath `root` as [`File::read_within`] does, so a link that leads
+    /// out of `root` or dangles is refused as the read refuses it. The file
+    /// itself is not opened or read: whatever is there (a FIFO, a large
+    /// file) is only looked up.
+    fn exists_within(root: &Path, path: &Path) -> Result<bool, Error> {
+        let rel = Self::rel_within(root, path, Access::Read)?;
+        Self::exists_confined(root, rel, path)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn exists_confined(root: &Path, rel: &Path, path: &Path) -> Result<bool, Error> {
+        Self::exists_checking_components(root, rel, path)
+    }
+
+    /// [`File::check_components`], then a look-up of `path` that does not
+    /// follow a link at the final name.
+    fn exists_checking_components(root: &Path, rel: &Path, path: &Path) -> Result<bool, Error> {
+        Self::check_components(root, rel, Access::Read)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(Error::IO("statting", path.to_path_buf(), e)),
+        }
+    }
+
+    /// Resolves `rel` beneath `root` with `openat2(2)`, then looks the name
+    /// up in the directory that holds it.
+    #[cfg(target_os = "linux")]
+    fn exists_confined(root: &Path, rel: &Path, path: &Path) -> Result<bool, Error> {
+        use std::os::fd::AsFd as _;
+
+        let root_fd = match beneath::open_root(root) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(false),
+            Err(e) => return Err(Error::IO("opening workspace", root.to_path_buf(), e)),
+        };
+        match Self::resolve_beneath(root, root_fd.as_fd(), rel, path, Access::Read)? {
+            Beneath::Found { dir, name, shown } => beneath::mode_at(dir.as_fd(), &name)
+                .map(|mode| mode.is_some())
+                .map_err(|e| Error::IO("statting", shown, e)),
+            Beneath::NoDir(_) => Ok(false),
+            Beneath::NoOpenat2 => Self::exists_checking_components(root, rel, path),
         }
     }
 
@@ -1471,6 +2122,505 @@ impl File {
         }
     }
 
+    /// [`File::edit_exclusively`] for a `minimal.toml` that someone other
+    /// than the caller controls: the workspace of a box, edited by the
+    /// daemon on the box's behalf. Every name the edit resolves stays inside
+    /// `root`, so a link at `minimal.toml` (or at `.minimal`) cannot carry
+    /// the write to a file outside the workspace. A link that stays inside
+    /// `root` is followed, as the host editor follows one; a link that leads
+    /// out of it, or that dangles, is refused and left as it was. A link
+    /// inside `root` must be relative: an absolute target names a path in
+    /// the box's view, not the daemon's, and is refused.
+    ///
+    /// `path` is the file's path as [`File::from_dir`] made it from `root`
+    /// (`root/minimal.toml` or `root/.minimal/minimal.toml`). A `path` that
+    /// is not under `root` is refused. `root` itself is trusted.
+    ///
+    /// On Linux the kernel enforces the confinement: every name is resolved
+    /// with `openat2(2)` and `RESOLVE_BENEATH` from a descriptor of `root`,
+    /// and the lock, read, temp file and rename all happen relative to the
+    /// descriptor of the directory that holds the file, so a link swapped in
+    /// after the check is not followed either. Elsewhere, and on a kernel
+    /// without `openat2` (before 5.6), the check is best-effort: no component
+    /// under `root` may be a symlink, checked before the path-based edit.
+    /// Boxes run on the native Linux provider, where the check is exact.
+    pub fn edit_exclusively_within<E>(
+        root: &Path,
+        path: &Path,
+        edit: impl FnOnce(Option<&str>) -> Result<Option<String>, E>,
+    ) -> Result<(), E>
+    where
+        E: From<Error>,
+    {
+        let lock_dir = paths::try_minimal_state_dir()
+            .map(|state| AsRef::<Path>::as_ref(&state).join("mfile-locks"));
+        Self::edit_exclusively_within_in(
+            lock_dir.as_deref(),
+            mfile_lock_timeout(),
+            root,
+            path,
+            edit,
+        )
+    }
+
+    /// [`File::edit_exclusively_within`] with the lock directory passed in,
+    /// as [`File::edit_exclusively_in`] takes it.
+    fn edit_exclusively_within_in<E>(
+        lock_dir: Option<&Path>,
+        timeout: Duration,
+        root: &Path,
+        path: &Path,
+        edit: impl FnOnce(Option<&str>) -> Result<Option<String>, E>,
+    ) -> Result<(), E>
+    where
+        E: From<Error>,
+    {
+        let rel = Self::rel_within(root, path, Access::Edit)?;
+        Self::edit_confined(lock_dir, timeout, root, rel, path, edit)
+    }
+
+    /// `path` relative to `root`, the names [`File::edit_confined`] and
+    /// [`File::read_confined`] resolve beneath it. A `path` that is not a
+    /// file under `root` is refused.
+    fn rel_within<'p>(root: &Path, path: &'p Path, access: Access) -> Result<&'p Path, Error> {
+        let rel = path.strip_prefix(root).ok().filter(|rel| {
+            rel.file_name().is_some() && rel.components().all(|c| matches!(c, Component::Normal(_)))
+        });
+        rel.ok_or_else(|| {
+            // The caller built `path` from something other than `root`: a
+            // daemon bug, not something the box did, so the daemon's paths
+            // are the useful ones here.
+            let e = std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "not a file under the workspace {}, so the {} is refused. \
+                     This is a bug in Minimal. Run `min bug` to report it.",
+                    root.display(),
+                    access.noun()
+                ),
+            );
+            Error::IO(access.op(), path.to_path_buf(), e)
+        })
+    }
+
+    // The refusals below name the file by `rel`, its path under the
+    // workspace (`minimal.toml` or `.minimal/minimal.toml`). They reach the
+    // person in the box (at activation, or on `min add`), who knows the
+    // file by that name and not by the daemon's path to the workspace, and
+    // each ends with what that person can do about it.
+
+    /// The error for a `minimal.toml` whose name resolves, through a link,
+    /// to a file outside the workspace.
+    #[cfg(target_os = "linux")]
+    fn leads_outside(rel: &Path, access: Access) -> Error {
+        let e = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "it leads outside its workspace through a link, so the {} is refused. \
+                 Replace the link (`minimal.toml` or `.minimal`) with a regular file or \
+                 directory, or with a relative link that stays in the workspace",
+                access.noun()
+            ),
+        );
+        Error::IO(access.op(), rel.to_path_buf(), e)
+    }
+
+    /// The error for a link at `link` (a name under the workspace) where
+    /// links are not followed: the fallback for a kernel without `openat2`,
+    /// or a system other than Linux, refuses every link, since it cannot
+    /// keep a followed link inside the workspace. It does not say the link
+    /// leads outside: it did not look where the link leads.
+    fn link_not_followed(link: &Path, access: Access) -> Error {
+        let e = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "a link, and this system cannot follow a link here and keep the {0} inside \
+                 the workspace, so the {0} is refused. Replace the link with a regular file \
+                 or directory",
+                access.noun()
+            ),
+        );
+        Error::IO(access.op(), link.to_path_buf(), e)
+    }
+
+    /// The error for a `minimal.toml` that became a link after it was
+    /// resolved, while the edit or read held it.
+    #[cfg(target_os = "linux")]
+    fn became_a_link(rel: &Path, access: Access) -> Error {
+        let e = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "it was replaced by a link during the {0}, so the {0} is refused. \
+                 Run the command again",
+                access.noun()
+            ),
+        );
+        Error::IO(access.op(), rel.to_path_buf(), e)
+    }
+
+    /// The error for a `minimal.toml` that is a link to nothing.
+    #[cfg(target_os = "linux")]
+    fn dangling_within(rel: &Path) -> Error {
+        let e = std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "symlink to a file that does not exist; create it or replace the link with a file",
+        );
+        Error::IO("resolving", rel.to_path_buf(), e)
+    }
+
+    /// The error for a directory on the way to `minimal.toml` (`.minimal`)
+    /// that is a link to nothing.
+    #[cfg(target_os = "linux")]
+    fn dangling_dir_within(link: &Path) -> Error {
+        let e = std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "symlink to a directory that does not exist; create it or replace the link with a \
+             directory",
+        );
+        Error::IO("resolving", link.to_path_buf(), e)
+    }
+
+    /// The best-effort confinement: no component of `rel` under `root` may
+    /// be a symlink. A link swapped in between this check and the edit or
+    /// read is not caught, which is why Linux resolves the names with
+    /// `openat2` instead.
+    fn check_components(root: &Path, rel: &Path, access: Access) -> Result<(), Error> {
+        let mut at = root.to_path_buf();
+        let mut link = PathBuf::new();
+        for component in rel.components() {
+            at.push(component);
+            link.push(component);
+            match std::fs::symlink_metadata(&at) {
+                Ok(meta) if meta.is_symlink() => {
+                    return Err(Self::link_not_followed(&link, access));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(Error::IO("statting", at, e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// [`File::check_components`], then the path-based edit.
+    fn edit_checking_components<E>(
+        lock_dir: Option<&Path>,
+        timeout: Duration,
+        root: &Path,
+        rel: &Path,
+        path: &Path,
+        edit: impl FnOnce(Option<&str>) -> Result<Option<String>, E>,
+    ) -> Result<(), E>
+    where
+        E: From<Error>,
+    {
+        Self::check_components(root, rel, Access::Edit)?;
+        // No component under `root` is a link, so the path-based editor's
+        // canonical path stays under the (trusted) canonical `root`.
+        Self::edit_exclusively_in(lock_dir, timeout, path, edit)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn edit_confined<E>(
+        lock_dir: Option<&Path>,
+        timeout: Duration,
+        root: &Path,
+        rel: &Path,
+        path: &Path,
+        edit: impl FnOnce(Option<&str>) -> Result<Option<String>, E>,
+    ) -> Result<(), E>
+    where
+        E: From<Error>,
+    {
+        Self::edit_checking_components(lock_dir, timeout, root, rel, path, edit)
+    }
+
+    /// Resolves `rel` beneath `root` with `openat2(2)`, then edits the file
+    /// through the descriptor of the directory that holds it.
+    #[cfg(target_os = "linux")]
+    fn edit_confined<E>(
+        lock_dir: Option<&Path>,
+        timeout: Duration,
+        root: &Path,
+        rel: &Path,
+        path: &Path,
+        edit: impl FnOnce(Option<&str>) -> Result<Option<String>, E>,
+    ) -> Result<(), E>
+    where
+        E: From<Error>,
+    {
+        use std::os::fd::AsFd as _;
+
+        let root_fd = beneath::open_root(root)
+            .map_err(|e| Error::IO("opening workspace", root.to_path_buf(), e))?;
+        match Self::resolve_beneath(root, root_fd.as_fd(), rel, path, Access::Edit)? {
+            Beneath::Found { dir, name, shown } => Self::edit_in_dir(
+                lock_dir,
+                timeout,
+                std::fs::File::from(dir),
+                &name,
+                &shown,
+                rel,
+                edit,
+            ),
+            Beneath::NoDir(e) => Err(Error::IO("opening", path.to_path_buf(), e).into()),
+            Beneath::NoOpenat2 => {
+                Self::edit_checking_components(lock_dir, timeout, root, rel, path, edit)
+            }
+        }
+    }
+
+    /// After an open of the directory `parent_rel` beneath `root_fd` found
+    /// nothing, the first name on `parent_rel` that is a link to nothing
+    /// (a `.minimal` that points at a directory that does not exist), as a
+    /// name under the workspace. `None` when the missing name is simply not
+    /// there, or when the names have changed since.
+    #[cfg(target_os = "linux")]
+    fn dangling_dir_link(
+        root_fd: std::os::fd::BorrowedFd<'_>,
+        parent_rel: &Path,
+    ) -> Option<PathBuf> {
+        use std::os::fd::AsFd as _;
+
+        const LOOKUP: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
+        let mut at = PathBuf::new();
+        for component in parent_rel.components() {
+            let dir = beneath::open_beneath(root_fd, &at, LOOKUP).ok()?;
+            let name = component.as_os_str();
+            let link = at.join(name);
+            if beneath::is_symlink_at(dir.as_fd(), name).ok()?
+                && let Err(e) = beneath::open_beneath(root_fd, &link, LOOKUP)
+                && e.raw_os_error() == Some(libc::ENOENT)
+            {
+                return Some(link);
+            }
+            at = link;
+        }
+        None
+    }
+
+    /// Resolves `rel` beneath `root` (open as `root_fd`) with `openat2(2)`
+    /// to the directory that holds the file and the file's name in it, for
+    /// [`File::edit_confined`] and [`File::read_confined`]. A `..` or a link
+    /// that leads out of `root` is refused, and so is a link at the final
+    /// name that dangles. `path` is `root` joined with `rel`, for messages.
+    #[cfg(target_os = "linux")]
+    fn resolve_beneath(
+        root: &Path,
+        root_fd: std::os::fd::BorrowedFd<'_>,
+        rel: &Path,
+        path: &Path,
+        access: Access,
+    ) -> Result<Beneath, Error> {
+        use std::os::fd::AsFd as _;
+
+        let parent_rel = rel.parent().unwrap_or(Path::new(""));
+        let Some(name) = rel.file_name() else {
+            return Err(Self::leads_outside(rel, access));
+        };
+
+        let dir_fd = match beneath::open_beneath(root_fd, parent_rel, beneath::DIR_FLAGS) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
+                tracing::warn!(
+                    "this kernel has no openat2; checking {} for links before {} it",
+                    path.display(),
+                    access.op()
+                );
+                return Ok(Beneath::NoOpenat2);
+            }
+            Err(e) if beneath::escaped(&e) => return Err(Self::leads_outside(rel, access)),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                // A `.minimal` that is a link to nothing is refused, as a
+                // `minimal.toml` that is one is: only an absent directory
+                // means there is no file.
+                if let Some(link) = Self::dangling_dir_link(root_fd, parent_rel) {
+                    return Err(Self::dangling_dir_within(&link));
+                }
+                return Ok(Beneath::NoDir(e));
+            }
+            Err(e) => return Err(Error::IO("opening", path.to_path_buf(), e)),
+        };
+
+        // A link at the final name: resolve it beneath `root` too, and use
+        // the file it reaches in the directory that holds that file. The
+        // link entry itself is left in place, as the host editor leaves it.
+        let is_link = beneath::is_symlink_at(dir_fd.as_fd(), name);
+        let (dir_fd, name) = match is_link {
+            Ok(false) => (dir_fd, name.to_os_string()),
+            Ok(true) => {
+                let target = match beneath::open_beneath(root_fd, rel, libc::O_PATH) {
+                    Ok(fd) => fd,
+                    Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                        return Err(Self::dangling_within(rel));
+                    }
+                    Err(e) if beneath::escaped(&e) => {
+                        return Err(Self::leads_outside(rel, access));
+                    }
+                    Err(e) => return Err(Error::IO("resolving", path.to_path_buf(), e)),
+                };
+                let resolved = beneath::fd_path(target.as_fd())
+                    .map_err(|e| Error::IO("resolving", path.to_path_buf(), e))?;
+                let root_real = beneath::fd_path(root_fd)
+                    .map_err(|e| Error::IO("resolving", root.to_path_buf(), e))?;
+                let Some(real_rel) = resolved.strip_prefix(&root_real).ok() else {
+                    return Err(Self::leads_outside(rel, access));
+                };
+                let Some(real_name) = real_rel.file_name() else {
+                    return Err(Self::leads_outside(rel, access));
+                };
+                // Opened beneath `root` again rather than by the absolute
+                // path, so a directory swapped for a link meanwhile is
+                // refused instead of followed.
+                let real_parent = real_rel.parent().unwrap_or(Path::new(""));
+                let dir = match beneath::open_beneath(root_fd, real_parent, beneath::DIR_FLAGS) {
+                    Ok(fd) => fd,
+                    Err(e) if beneath::escaped(&e) => {
+                        return Err(Self::leads_outside(rel, access));
+                    }
+                    Err(e) => return Err(Error::IO("opening", path.to_path_buf(), e)),
+                };
+                (dir, real_name.to_os_string())
+            }
+            Err(e) => return Err(Error::IO("statting", path.to_path_buf(), e)),
+        };
+        // The real location, for the lock key and the messages.
+        let shown = beneath::fd_path(dir_fd.as_fd())
+            .map(|dir| dir.join(&name))
+            .unwrap_or_else(|_| path.to_path_buf());
+        Ok(Beneath::Found {
+            dir: dir_fd,
+            name,
+            shown,
+        })
+    }
+
+    /// The read-edit-write of [`File::edit_exclusively_in`], done relative
+    /// to the open directory `dir` instead of by path, so no name is looked
+    /// up again after [`File::edit_confined`] resolved it: the lock is a
+    /// `flock` on `dir`, the read refuses a link at `name`
+    /// (`O_NOFOLLOW`), the temp file is made in `dir`, and the replace is a
+    /// `renameat` within `dir`. A rename never follows a link at its target
+    /// name. It duplicates that body rather than sharing it, because the
+    /// path-based one must keep following links for the host CLI.
+    ///
+    /// `shown` is the file's real path, for the lock key and the I/O
+    /// errors; `rel` is the name under the workspace the caller asked for,
+    /// for the refusals.
+    #[cfg(target_os = "linux")]
+    fn edit_in_dir<E>(
+        lock_dir: Option<&Path>,
+        timeout: Duration,
+        dir: std::fs::File,
+        name: &OsStr,
+        shown: &Path,
+        rel: &Path,
+        edit: impl FnOnce(Option<&str>) -> Result<Option<String>, E>,
+    ) -> Result<(), E>
+    where
+        E: From<Error>,
+    {
+        use std::io::Read as _;
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+
+        // Held until this function returns, so across the write below.
+        // `dir` stays open as long, which keeps its own `flock`.
+        let _fallback_lock = match Self::wait_for_directory_lock(&dir, shown, timeout) {
+            Ok(()) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                return Err(Error::IO("locking", shown.to_path_buf(), e).into());
+            }
+            Err(e) => {
+                tracing::debug!(
+                    "cannot lock the directory of {} ({e}); using the state-directory lock",
+                    shown.display()
+                );
+                Self::state_dir_lock(lock_dir, shown, timeout)?
+            }
+        };
+
+        let existing = match beneath::open_at(dir.as_fd(), name, libc::O_RDONLY) {
+            Ok(fd) => {
+                let mut file = std::fs::File::from(fd);
+                let meta = file
+                    .metadata()
+                    .map_err(|e| Error::IO("statting", shown.to_path_buf(), e))?;
+                if !meta.is_file() {
+                    let e = std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "not a regular file, so the edit is refused. \
+                         Replace it with a regular file",
+                    );
+                    return Err(Error::IO("reading", rel.to_path_buf(), e).into());
+                }
+                let mut content = String::new();
+                file.read_to_string(&mut content)
+                    .map_err(|e| Error::IO("reading", shown.to_path_buf(), e))?;
+                Some((content, meta.permissions()))
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => None,
+            // A link put at `name` after it was resolved.
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(Self::became_a_link(rel, Access::Edit).into());
+            }
+            Err(e) => return Err(Error::IO("reading", shown.to_path_buf(), e).into()),
+        };
+        let (content, perms) = match existing {
+            Some((content, perms)) => (Some(content), Some(perms)),
+            None => (None, None),
+        };
+
+        let Some(new) = edit(content.as_deref())? else {
+            return Ok(());
+        };
+        // As in `edit_exclusively_in`: a file the caller may not write fails
+        // here, before the rename (which needs only the directory) would
+        // replace it. Nothing is truncated or written.
+        if perms.is_some()
+            && let Err(e) = beneath::open_at(dir.as_fd(), name, libc::O_WRONLY)
+        {
+            return Err(Error::IO("writing", shown.to_path_buf(), e).into());
+        }
+        // The temp is made through the directory's descriptor, so it lands
+        // in `dir` whatever happens to the names above it.
+        let dir_by_fd = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let mut builder = tempfile::Builder::new();
+        builder.permissions(std::fs::Permissions::from_mode(if perms.is_some() {
+            0o600
+        } else {
+            0o666
+        }));
+        let mut tmp = match builder.tempfile_in(&dir_by_fd) {
+            Ok(t) => t,
+            Err(e) => return Err(Error::IO("creating temp", shown.to_path_buf(), e).into()),
+        };
+        if let Err(e) = tmp.write_all(new.as_bytes()) {
+            return Err(Error::IO("writing temp", shown.to_path_buf(), e).into());
+        }
+        if let Err(e) = tmp.as_file().sync_all() {
+            return Err(Error::IO("syncing temp", shown.to_path_buf(), e).into());
+        }
+        if let Some(perms) = perms
+            && let Err(e) = tmp.as_file().set_permissions(perms)
+        {
+            return Err(Error::IO("setting permissions", shown.to_path_buf(), e).into());
+        }
+        let (_file, tmp_path) = tmp.into_parts();
+        let Some(tmp_name) = tmp_path.file_name().map(OsStr::to_os_string) else {
+            let e = std::io::Error::other("the temp file has no name");
+            return Err(Error::IO("creating temp", shown.to_path_buf(), e).into());
+        };
+        match beneath::rename_at(dir.as_fd(), &tmp_name, name) {
+            // The temp's name is now the file's: nothing is left to remove.
+            Ok(()) => {
+                let _ = tmp_path.keep();
+                Ok(())
+            }
+            // Dropping `tmp_path` removes the temp.
+            Err(e) => Err(Error::IO("replacing", shown.to_path_buf(), e).into()),
+        }
+    }
+
     /// Takes the exclusive lock for the canonical `path`, saying so on
     /// stderr before it waits for another process to release it.
     ///
@@ -1506,7 +2656,18 @@ impl File {
                 parent.display()
             ),
         }
+        Self::state_dir_lock(lock_dir, path, timeout)
+    }
 
+    /// The fallback lock of [`File::lock_for`]: a file in `lock_dir`, named
+    /// by a hash of `path`, for a filesystem that refuses a `flock` on a
+    /// directory. `None` means it cannot be had either: it warns once and
+    /// the caller edits unlocked.
+    fn state_dir_lock(
+        lock_dir: Option<&Path>,
+        path: &Path,
+        timeout: Duration,
+    ) -> Result<Option<std::fs::File>, Error> {
         let Some(lock_dir) = lock_dir else {
             tracing::warn!(
                 "cannot find the Minimal state directory (is HOME set?); editing {} without \
@@ -1633,39 +2794,21 @@ impl File {
         }
     }
 
-    fn warn_unknown_fields(&self) {
-        // BOX-028: an entry's `hooks_on_resume` stays in its `extra`, where
-        // the spec reads it, and is not an unknown key.
-        const HOOKS_ON_RESUME_KEY: &str = "hooks_on_resume";
-
-        // One command decodes the same file several times; without this a
-        // single load prints each warning once per decode. Surface them only
-        // the first time a given path is validated in this process.
-        //
-        // The dedup key is (path, content) rather than path alone: a
-        // long-lived process (notably `minimald`) re-reads and re-validates
-        // the workspace `minimal.toml` on every session bring-up, and keying
-        // on path alone would permanently silence the warning after the first
-        // decode — even if the user edits the file and breaks it again. The
-        // content hash collapses the repeated decodes of an unchanged file
-        // while still re-warning when the file is edited or re-broken.
-        //
-        // The hash is computed from the bytes that produced `self` (see
-        // `hash_bytes`), not re-read from disk here: re-reading could hash a
-        // replacement file written between parse and validate, and then a
-        // later validation of that replacement would be wrongly suppressed.
-        if let (Some(path), Some(content_hash)) = (&self.mfile_path, self.content_hash) {
-            static WARNED_FILES: LazyLock<Mutex<HashSet<(PathBuf, u64)>>> =
-                LazyLock::new(|| Mutex::new(HashSet::new()));
-            if !WARNED_FILES
-                .lock()
-                .unwrap()
-                .insert((path.clone(), content_hash))
-            {
-                return;
-            }
+    /// The tables the file wrote its session settings in, as a warning
+    /// names them: `[defaults.session]`, the legacy `[session]`, or both
+    /// when the file writes both.
+    fn session_tables(&self) -> &'static str {
+        if self.session_tables.is_empty() {
+            "[session] section"
+        } else {
+            self.session_tables
         }
+    }
 
+    /// The warnings about the fields this version does not read, each as the
+    /// line the person sees: `warning: …`, and a last `help:` line when a
+    /// field is unknown. It prints nothing, and logs each line at debug.
+    fn unknown_field_warnings(&self) -> Vec<String> {
         // A warning names the file it is about. A command can load a file
         // the user did not write (`min init` reads a fetched checkout), so a
         // bare `minimal.toml` would point at the wrong file.
@@ -1674,35 +2817,50 @@ impl File {
             .as_ref()
             .map_or_else(|| MFILE_NAME.to_owned(), |p| p.display().to_string());
 
+        let mut lines: Vec<String> = Vec::new();
+        let mut warn = |line: String| lines.push(format!("warning: {line}"));
         let mut was_unknown_fields = false;
         if !self.extra.is_empty() {
-            // A key that is valid at another nesting level is not really
-            // unknown; point at the correct path instead of the generic
-            // upgrade hint, which cannot fix it.
             // BEP-037: a project cannot set secret-store rules. The table is
             // ignored with its own warning, not the generic unknown-field one.
-            boxes::core::bep::warn_project_store_rules(self.extra.keys().map(String::as_str));
+            if self.extra.contains_key(boxes::core::bep::STORE_RULES_TABLE) {
+                warn(boxes::core::bep::PROJECT_STORE_RULES_IGNORED.to_owned());
+            }
             // NET-159: a project cannot open host ports to its boxes. The
             // table is ignored with its own warning, as the store rules are.
-            boxes::core::egress::warn_project_host_exposures(self.extra.keys().map(String::as_str));
+            if self
+                .extra
+                .contains_key(boxes::core::egress::HOST_EXPOSURES_TABLE)
+            {
+                warn(boxes::core::egress::PROJECT_HOST_EXPOSURES_IGNORED.to_owned());
+            }
             let mut unknown = Vec::new();
-            for key in self.extra.keys().filter(|key| {
-                *key != boxes::core::bep::STORE_RULES_TABLE
-                    && *key != boxes::core::egress::HOST_EXPOSURES_TABLE
+            let mut keys: Vec<&String> = self.extra.keys().collect();
+            keys.sort_unstable();
+            for key in keys.into_iter().filter(|key| {
+                key.as_str() != boxes::core::bep::STORE_RULES_TABLE
+                    && key.as_str() != boxes::core::egress::HOST_EXPOSURES_TABLE
                     // The entry tables and the project's Box Types are read
                     // by `entry` and `expand`, not by this struct.
                     && !entry::EntryTable::ALL.iter().any(|t| t.key() == key.as_str())
-                    && *key != BOX_TYPES_TABLE
+                    && key.as_str() != BOX_TYPES_TABLE
             }) {
+                // A key that is valid at another nesting level is not really
+                // unknown; point at the correct path instead of the generic
+                // upgrade hint, which cannot fix it.
                 match misplaced_top_level_key(key) {
-                    Some(correct) => tracing::warn!(
+                    Some(correct) => warn(format!(
                         "{key} is unknown at the top level of {shown}; did you mean {correct}?"
-                    ),
+                    )),
                     None => unknown.push(key.clone()),
                 }
             }
             if !unknown.is_empty() {
-                tracing::warn!("unknown fields in {}: {}", shown, unknown.join(","));
+                warn(format!(
+                    "unknown fields in {}: {}",
+                    shown,
+                    unknown.join(",")
+                ));
                 was_unknown_fields = true;
             }
         }
@@ -1723,86 +2881,143 @@ impl File {
                 let type_defaults = value.is_table()
                     && (expand::BUILTIN_BOX_TYPES.contains(&key.as_str())
                         || project_types.contains(key.as_str()));
-                !type_defaults && !expand::is_spec_key(key)
+                !type_defaults
+                    && !expand::is_spec_key(key)
+                    && !expand::RETIRED_VAR_KEYS.contains(&key.as_str())
             })
             .map(|(key, _)| key.as_str())
             .collect();
         unknown_defaults.sort_unstable();
         if !unknown_defaults.is_empty() {
-            tracing::warn!(
+            warn(format!(
                 "unknown fields in [defaults] section of {}: {}",
                 shown,
                 unknown_defaults.join(",")
-            );
+            ));
             was_unknown_fields = true;
         }
         if let Some(p) = &self.defaults.profile {
-            tracing::warn!(
+            warn(format!(
                 "[defaults]profile = \"{p}\" defined, but profiles were removed in 0.5.1; move its packages to each task's [tasks.<name>] packages (or [stack] build_packages / runtime_packages, which apply to every task)"
-            );
+            ));
         }
         if let Some(stack) = &self.stack
             && !stack.extra.is_empty()
         {
-            tracing::warn!(
+            warn(format!(
                 "unknown fields in [stack] section of {}: {}",
                 shown,
                 stack.extra.keys().cloned().collect::<Vec<_>>().join(",")
-            );
+            ));
+            was_unknown_fields = true;
+        }
+        if let Some(project) = &self.project
+            && !project.extra.is_empty()
+        {
+            let mut keys: Vec<&str> = project.extra.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            warn(format!(
+                "unknown fields in [project] section of {}: {}",
+                shown,
+                keys.join(",")
+            ));
             was_unknown_fields = true;
         }
         if let Some(session) = &self.session
             && !session.extra.is_empty()
         {
-            boxes::core::bep::warn_project_store_rules(session.extra.keys().map(String::as_str));
+            if session
+                .extra
+                .contains_key(boxes::core::bep::STORE_RULES_TABLE)
+            {
+                warn(boxes::core::bep::PROJECT_STORE_RULES_IGNORED.to_owned());
+            }
             let unknown: Vec<&str> = unknown_entry_keys(&session.extra)
                 .into_iter()
                 .filter(|key| *key != boxes::core::bep::STORE_RULES_TABLE)
-                .filter(|key| *key != HOOKS_ON_RESUME_KEY)
                 .collect();
             if !unknown.is_empty() {
-                tracing::warn!(
-                    "unknown fields in [session] section of {}: {}",
+                warn(format!(
+                    "unknown fields in {} of {}: {}",
+                    self.session_tables(),
                     shown,
                     unknown.join(",")
-                );
+                ));
                 was_unknown_fields = true;
             }
         }
 
         for (task_name, task) in &self.tasks {
-            let unknown: Vec<&str> = unknown_entry_keys(&task.extra)
-                .into_iter()
-                .filter(|key| *key != HOOKS_ON_RESUME_KEY)
-                .collect();
+            let unknown = unknown_entry_keys(&task.extra);
             if !unknown.is_empty() {
-                tracing::warn!(
+                warn(format!(
                     "unknown fields in task {}: {}",
                     task_name,
                     unknown.join(",")
-                );
+                ));
                 was_unknown_fields = true;
             }
             if let Some(p) = &task.profile {
-                tracing::warn!(
+                warn(format!(
                     "[tasks.{task_name}]profile = \"{p}\" defined, but profiles were removed in 0.5.1; move its packages to [tasks.{task_name}] packages"
-                );
+                ));
             }
         }
         for (output_name, output) in &self.outputs {
             if !output.extra.is_empty() {
-                tracing::warn!(
+                warn(format!(
                     "unknown fields in output {}: {}",
                     output_name,
                     output.extra.keys().cloned().collect::<Vec<_>>().join(",")
-                );
+                ));
                 was_unknown_fields = true;
             }
         }
 
         if was_unknown_fields {
-            tracing::warn!("help: do you need to update to a newer version of minimal?");
+            lines.push("help: do you need to update to a newer version of minimal?".to_owned());
         }
+        for line in &lines {
+            tracing::debug!(file = %shown, "{line}");
+        }
+        lines
+    }
+
+    /// The project name (BOX-214): `[project] name` where the file declares
+    /// it, else the name of the project root directory converted as
+    /// BOX-215 states, else `box` for a file not loaded from disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidProjectName`] when `[project] name` is not a
+    /// DNS label (BOX-216). The declared name is never converted.
+    pub fn project_name(&self) -> Result<String, Error> {
+        if let Some(name) = self.declared_project_name()? {
+            return Ok(name.to_string());
+        }
+        // A root reached through `..` or `.` has no file name of its own, so
+        // it is resolved first: from `/work/web/sub`, `..` names `web`.
+        let root = self
+            .repo_path()
+            .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+        Ok(root.as_deref().and_then(Path::file_name).map_or_else(
+            || boxes::box_name::NO_PROJECT_NAME.to_string(),
+            |dir| boxes::box_name::project_name_from_dir_bytes(dir.as_encoded_bytes()),
+        ))
+    }
+
+    /// `[project] name` when the file declares it, refused when it is not a
+    /// DNS label (BOX-216).
+    fn declared_project_name(&self) -> Result<Option<&str>, Error> {
+        let Some(name) = self.project.as_ref().and_then(|p| p.name.as_deref()) else {
+            return Ok(None);
+        };
+        if !boxes::box_name::is_dns_label(name) {
+            return Err(Error::InvalidProjectName {
+                value: name.to_string(),
+            });
+        }
+        Ok(Some(name))
     }
 
     /// Returns the path to the directory where the minimal file is located.
@@ -1900,13 +3115,74 @@ impl File {
         OsString::from_vec(out)
     }
 
+    /// Validates a state key or state-dir name for use under the state base.
+    ///
+    /// The value is joined onto the state base as a single directory
+    /// component, so it must be exactly one component: non-empty, free of
+    /// `/` and NUL, and neither `.` nor `..`.
+    pub fn validate_state_component(component: &str) -> Result<(), String> {
+        if component.is_empty() {
+            Err("it is empty".to_string())
+        } else if component.contains('/') {
+            Err("it contains '/'".to_string())
+        } else if component.contains('\0') {
+            Err("it contains a NUL byte".to_string())
+        } else if component == "." {
+            Err("it names the current directory".to_string())
+        } else if component == ".." {
+            Err("it names the parent directory".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Encodes a path component for [`Self::state_dir_under`]'s flat
+    /// directory name, injectively: `-` becomes `%2D` and `%` becomes `%25`,
+    /// so a `-` in the result is always a separator. [`Self::encode_component`]
+    /// is not injective across separators (`a-`,`b` and `a`,`-b` both give
+    /// `a---b`); it stays as it is so native `state_dir` keeps its names.
+    /// Non-UTF8 bytes are preserved as-is.
+    fn encode_component_escaped(s: &OsStr) -> OsString {
+        let mut out = Vec::with_capacity(s.len());
+        for &b in s.as_bytes() {
+            match b {
+                b'-' => out.extend_from_slice(b"%2D"),
+                b'%' => out.extend_from_slice(b"%25"),
+                _ => out.push(b),
+            }
+        }
+        OsString::from_vec(out)
+    }
+
     /// Helper method for state_dir to simplify unit testing
     fn state_dir_from_path<P: AsRef<Path>>(
         state_key: &str,
         env_base_dir: P,
         home_dir: Option<&Path>,
         mfile_dir: &Path,
-    ) -> PathBuf {
+    ) -> Result<PathBuf, String> {
+        Self::state_dir_encoded(
+            state_key,
+            env_base_dir,
+            home_dir,
+            mfile_dir,
+            Self::encode_component,
+            None,
+        )
+    }
+
+    /// [`Self::state_dir_from_path`] with the component encoder chosen, and
+    /// what a `..` component becomes: `None` drops it, as the native names
+    /// always have; `Some(text)` keeps it as `text`, so that two paths that
+    /// differ only by a `..` get two directories.
+    fn state_dir_encoded<P: AsRef<Path>>(
+        state_key: &str,
+        env_base_dir: P,
+        home_dir: Option<&Path>,
+        mfile_dir: &Path,
+        encode: fn(&OsStr) -> OsString,
+        parent_dir: Option<&str>,
+    ) -> Result<PathBuf, String> {
         let (start_marker, components) = home_dir
             .map(|home| mfile_dir.strip_prefix(home))
             .and_then(|r| r.ok())
@@ -1916,7 +3192,8 @@ impl File {
         let mut tail = OsString::new();
         for (i, c) in components
             .filter_map(|c| match c {
-                Component::Normal(s) => Some(Self::encode_component(s)),
+                Component::Normal(s) => Some(encode(s)),
+                Component::ParentDir => parent_dir.map(OsString::from),
                 _ => None,
             })
             .enumerate()
@@ -1929,7 +3206,73 @@ impl File {
 
         let mut dir_name = OsString::from(start_marker.to_string());
         dir_name.push(&tail);
-        env_base_dir.as_ref().join(dir_name).join(state_key)
+        Self::validate_state_component(state_key)?;
+
+        let state_base = env_base_dir.as_ref();
+        let joined = state_base.join(&dir_name).join(state_key);
+        // The state key is one component, so `joined` can only leave the
+        // state base through a symlink planted in an existing component.
+        // Resolve the deepest existing prefix of `joined` and require its
+        // canonical form to stay under the canonical state base, so a
+        // symlinked parent cannot redirect a not-yet-created state
+        // directory outside the base. A state base that does not exist
+        // yet has no entries, so nothing on the path can be a planted
+        // symlink and the path is accepted as it stands.
+        let canonical_base = match state_base.canonicalize() {
+            Ok(canonical) => canonical,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && state_base.symlink_metadata().is_err() =>
+            {
+                return Ok(joined);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cannot resolve the state base {}: {e}",
+                    state_base.display()
+                ));
+            }
+        };
+        let mut existing = joined.clone();
+        loop {
+            match existing.canonicalize() {
+                Ok(canonical) => {
+                    if !canonical.starts_with(&canonical_base) {
+                        return Err(format!(
+                            "resolves to {}, which is outside the state base {}",
+                            canonical.display(),
+                            canonical_base.display()
+                        ));
+                    }
+                    break;
+                }
+                // An entry that exists but resolves nowhere is a dangling
+                // symlink: where it points cannot be checked, so refuse
+                // the state key instead of creating a directory through
+                // it. Any other resolution error is refused for the same
+                // reason.
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && existing.symlink_metadata().is_err() =>
+                {
+                    if !existing.pop() {
+                        return Err(format!(
+                            "cannot resolve {} under the state base {}: {e}",
+                            joined.display(),
+                            canonical_base.display()
+                        ));
+                    }
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "cannot resolve {} under the state base {}: {e}",
+                        joined.display(),
+                        canonical_base.display()
+                    ));
+                }
+            }
+        }
+        Ok(joined)
     }
 
     /// Returns the path to a durable state directory for this project.
@@ -1944,19 +3287,61 @@ impl File {
     /// For example, `~/src/my-project` with state key `"env"` becomes:
     ///   `<env_base_dir>/~src-my--project/env`
     ///
-    /// Returns `None` if the location of the minimal file on disk is not known.
-    /// Returns the path to the durable state directory for the given key.
+    /// The state key must be a single path component (see
+    /// [`File::validate_state_component`]); the returned path is guaranteed to
+    /// stay under `env_base_dir` even when earlier state directories were
+    /// replaced with symlinks.
+    ///
+    /// Returns `Ok(None)` if the location of the minimal file on disk is not
+    /// known. Returns the path to the durable state directory for the given
+    /// key.
     ///
     /// None is returned if the location of the minimal file on disk is not known.
-    pub fn state_dir<P: AsRef<Path>>(&self, state_key: &str, env_base_dir: P) -> Option<PathBuf> {
-        self.dir_path().map(|mfile_dir| {
-            Self::state_dir_from_path(
-                state_key,
-                env_base_dir,
-                env::home_dir().as_deref(),
-                mfile_dir,
-            )
-        })
+    pub fn state_dir<P: AsRef<Path>>(
+        &self,
+        state_key: &str,
+        env_base_dir: P,
+    ) -> Result<Option<PathBuf>, String> {
+        self.dir_path()
+            .map(|mfile_dir| {
+                Self::state_dir_from_path(
+                    state_key,
+                    env_base_dir,
+                    env::home_dir().as_deref(),
+                    mfile_dir,
+                )
+            })
+            .transpose()
+    }
+
+    /// Returns the path to the durable state directory for the given key,
+    /// keyed on `project_dir` instead of where this minimal file sits on disk.
+    ///
+    /// For a daemon that reads every box's project from a tree laid out
+    /// afresh each session, native or VM, whose path changes every time, so
+    /// the caller supplies the stable host path. The `~` prefix is never
+    /// used: the host's home is not this machine's. Components are encoded
+    /// with [`Self::encode_component_escaped`], so two project paths never
+    /// share a directory.
+    ///
+    /// The state key must be a single path component, and the returned path
+    /// stays under `env_base_dir`, as for [`Self::state_dir`].
+    pub fn state_dir_under<P: AsRef<Path>>(
+        &self,
+        state_key: &str,
+        env_base_dir: P,
+        project_dir: &Path,
+    ) -> Result<PathBuf, String> {
+        Self::state_dir_encoded(
+            state_key,
+            env_base_dir,
+            None,
+            project_dir,
+            Self::encode_component_escaped,
+            // A `..` the caller did not resolve stays in the key, escaped
+            // like a name would be, so `/work/a/../b` and `/work/b` differ.
+            Some("%2E%2E"),
+        )
     }
 
     /// Resolves how the remote-cache reader should locate its index:
@@ -2068,6 +3453,173 @@ impl File {
     }
 }
 
+/// The descriptor-relative calls behind [`File::edit_exclusively_within`].
+#[cfg(target_os = "linux")]
+mod beneath {
+    use std::ffi::{CString, OsStr};
+    use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::{Path, PathBuf};
+
+    // From <linux/openat2.h>.
+    const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+    const RESOLVE_BENEATH: u64 = 0x08;
+
+    /// `struct open_how` of `openat2(2)`. libc's `open_how` is
+    /// `non_exhaustive`, so it cannot be built outside libc.
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+
+    /// The flags a directory is opened with: readable, so it can be
+    /// `flock`ed (an `O_PATH` descriptor cannot be).
+    pub(super) const DIR_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
+
+    fn c_path(path: &OsStr) -> std::io::Result<CString> {
+        CString::new(path.as_bytes()).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))
+    }
+
+    fn owned(fd: libc::c_int) -> std::io::Result<OwnedFd> {
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a descriptor the kernel just returned to us, and
+        // nothing else owns it.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Opens the trusted directory `root` as an `O_PATH` anchor.
+    pub(super) fn open_root(root: &Path) -> std::io::Result<OwnedFd> {
+        let c = c_path(root.as_os_str())?;
+        // SAFETY: `c` is a NUL-terminated string that outlives the call.
+        owned(unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        })
+    }
+
+    /// Opens `rel` (empty means `dir` itself) beneath `dir` with
+    /// `openat2(2)`: the kernel refuses with `EXDEV` a `..` or a symlink
+    /// that leaves `dir`, and with `ELOOP` a magic link (`/proc/.../fd/N`).
+    pub(super) fn open_beneath(
+        dir: BorrowedFd<'_>,
+        rel: &Path,
+        flags: libc::c_int,
+    ) -> std::io::Result<OwnedFd> {
+        let rel = if rel.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            rel
+        };
+        let c = c_path(rel.as_os_str())?;
+        let how = OpenHow {
+            flags: u64::from((flags | libc::O_CLOEXEC).cast_unsigned()),
+            mode: 0,
+            resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
+        };
+        // The kernel answers EAGAIN when a rename elsewhere raced the
+        // lookup; it asks for a retry.
+        let mut tries = 0;
+        loop {
+            // SAFETY: `c` and `how` outlive the call, and the size passed is
+            // the size of `how`, the layout of `struct open_how`.
+            let fd = unsafe {
+                libc::syscall(
+                    libc::SYS_openat2,
+                    dir.as_raw_fd(),
+                    c.as_ptr(),
+                    &raw const how,
+                    std::mem::size_of::<OpenHow>(),
+                )
+            };
+            let fd = libc::c_int::try_from(fd).unwrap_or(-1);
+            match owned(fd) {
+                Err(e) if e.raw_os_error() == Some(libc::EAGAIN) && tries < 16 => tries += 1,
+                other => return other,
+            }
+        }
+    }
+
+    /// Whether an [`open_beneath`] error means the name leads out of the
+    /// directory, or through a magic link.
+    pub(super) fn escaped(e: &std::io::Error) -> bool {
+        matches!(e.raw_os_error(), Some(libc::EXDEV | libc::ELOOP))
+    }
+
+    /// Whether `name` in `dir` is a symlink, without following it.
+    /// A name that does not exist is not one.
+    pub(super) fn is_symlink_at(dir: BorrowedFd<'_>, name: &OsStr) -> std::io::Result<bool> {
+        Ok(mode_at(dir, name)?.is_some_and(|mode| (mode & libc::S_IFMT) == libc::S_IFLNK))
+    }
+
+    /// The `st_mode` of `name` in `dir`, without following a link there and
+    /// without opening it: `None` if there is no such name.
+    pub(super) fn mode_at(
+        dir: BorrowedFd<'_>,
+        name: &OsStr,
+    ) -> std::io::Result<Option<libc::mode_t>> {
+        let c = c_path(name)?;
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `c` outlives the call and `st` is a writable `stat`.
+        let r = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                c.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if r != 0 {
+            let e = std::io::Error::last_os_error();
+            return if e.raw_os_error() == Some(libc::ENOENT) {
+                Ok(None)
+            } else {
+                Err(e)
+            };
+        }
+        // SAFETY: `fstatat` returned 0, so it filled `st`.
+        let st = unsafe { st.assume_init() };
+        Ok(Some(st.st_mode))
+    }
+
+    /// Opens `name` in `dir` without following a link there (`ELOOP`), and
+    /// without blocking on a FIFO.
+    pub(super) fn open_at(
+        dir: BorrowedFd<'_>,
+        name: &OsStr,
+        flags: libc::c_int,
+    ) -> std::io::Result<OwnedFd> {
+        let c = c_path(name)?;
+        let flags = flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
+        // SAFETY: `c` is a NUL-terminated string that outlives the call.
+        owned(unsafe { libc::openat(dir.as_raw_fd(), c.as_ptr(), flags) })
+    }
+
+    /// Renames `from` to `to`, both in `dir`. A link at `to` is replaced,
+    /// never followed.
+    pub(super) fn rename_at(dir: BorrowedFd<'_>, from: &OsStr, to: &OsStr) -> std::io::Result<()> {
+        let from = c_path(from)?;
+        let to = c_path(to)?;
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        let r =
+            unsafe { libc::renameat(dir.as_raw_fd(), from.as_ptr(), dir.as_raw_fd(), to.as_ptr()) };
+        if r != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The path the kernel resolved `fd` to.
+    pub(super) fn fd_path(fd: BorrowedFd<'_>) -> std::io::Result<PathBuf> {
+        std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::tasks::TaskAction;
@@ -2171,10 +3723,13 @@ mod tests {
                 stdlib: Default::default(),
                 cache: Default::default(),
                 session: None,
+                project: None,
                 extra: HashMap::new(),
                 mfile_path: None,
                 content_hash: None,
                 layout: None,
+                diagnostics: Vec::new(),
+                session_tables: "",
             }
         )
     }
@@ -2787,7 +4342,8 @@ mod tests {
             "/tmp/state",
             Some(Path::new("/home/user")),
             Path::new("/home/user/src/my-project"),
-        );
+        )
+        .unwrap();
         assert_eq!(result, Path::new("/tmp/state/~src-my--project/env"));
     }
 
@@ -2798,14 +4354,16 @@ mod tests {
             "/tmp/state",
             Some(Path::new("/home/user")),
             Path::new("/opt/builds/foo"),
-        );
+        )
+        .unwrap();
         assert_eq!(result, Path::new("/tmp/state/-opt-builds-foo/cache"));
     }
 
     #[test]
     fn state_dir_no_home() {
         let result =
-            File::state_dir_from_path("env", "/tmp/state", None, Path::new("/opt/builds/foo"));
+            File::state_dir_from_path("env", "/tmp/state", None, Path::new("/opt/builds/foo"))
+                .unwrap();
         assert_eq!(result, Path::new("/tmp/state/-opt-builds-foo/env"));
     }
 
@@ -2816,7 +4374,8 @@ mod tests {
             "/tmp/state",
             Some(Path::new("/home/user")),
             Path::new("/home/user/my-org/my-project"),
-        );
+        )
+        .unwrap();
         assert_eq!(result, Path::new("/tmp/state/~my--org-my--project/env"));
     }
 
@@ -2827,8 +4386,84 @@ mod tests {
             "/tmp/state",
             Some(Path::new("/home/user")),
             Path::new("/home/user/project"),
-        );
+        )
+        .unwrap();
         assert_eq!(result, Path::new("/tmp/state/~project/env"));
+    }
+
+    #[test]
+    fn state_dir_under_ignores_where_the_mfile_sits() {
+        let at = |p: &str| File {
+            mfile_path: Some(PathBuf::from(p)),
+            ..Default::default()
+        };
+        let project = Path::new("/home/user/src/my-project");
+        let a = at("/var/lib/minimal/sessions/aaaa/tree/minimal.toml");
+        let b = at("/var/lib/minimal/sessions/bbbb/tree/.minimal/minimal.toml");
+        let dir_a = a.state_dir_under("env", "/tmp/state", project).unwrap();
+        let dir_b = b.state_dir_under("env", "/tmp/state", project).unwrap();
+        assert_eq!(dir_a, dir_b);
+        // Never `~`: the project's home is another machine's.
+        assert_eq!(
+            dir_a,
+            Path::new("/tmp/state/-home-user-src-my%2Dproject/env")
+        );
+    }
+
+    /// `encode_component` aliases `/work/a-/b` and `/work/a/-b` (both
+    /// `a---b`); `state_dir_under` must give two projects two directories.
+    #[test]
+    fn state_dir_under_never_aliases_two_projects() {
+        let f = File {
+            mfile_path: Some(PathBuf::from("/tree/minimal.toml")),
+            ..Default::default()
+        };
+        let one = f
+            .state_dir_under("env", "/tmp/state", Path::new("/work/a-/b"))
+            .unwrap();
+        let two = f
+            .state_dir_under("env", "/tmp/state", Path::new("/work/a/-b"))
+            .unwrap();
+        assert_ne!(one, two);
+        assert_eq!(one, Path::new("/tmp/state/-work-a%2D-b/env"));
+        assert_eq!(two, Path::new("/tmp/state/-work-a-%2Db/env"));
+        // `%` is escaped too, so a literal `%2D` cannot pose as an escaped `-`.
+        let three = f
+            .state_dir_under("env", "/tmp/state", Path::new("/work/a%2D/b"))
+            .unwrap();
+        assert_eq!(three, Path::new("/tmp/state/-work-a%252D-b/env"));
+        assert_ne!(three, one);
+        // A `..` the caller left in the path is kept, so it cannot pose as
+        // the path it would resolve to.
+        let up = f
+            .state_dir_under("env", "/tmp/state", Path::new("/work/a/../b"))
+            .unwrap();
+        let flat = f
+            .state_dir_under("env", "/tmp/state", Path::new("/work/b"))
+            .unwrap();
+        assert_ne!(up, flat);
+        assert_eq!(up, Path::new("/tmp/state/-work-a-%2E%2E-b/env"));
+        // The native names drop it, as they always have: `/work/a/../b` and
+        // `/work/a/b` share one directory there, the aliasing this encoder
+        // is for.
+        assert_eq!(
+            File::state_dir_from_path("env", "/tmp/state", None, Path::new("/work/a/../b")),
+            File::state_dir_from_path("env", "/tmp/state", None, Path::new("/work/a/b"))
+        );
+    }
+
+    #[test]
+    fn encode_component_escaped_escapes_dash_and_percent() {
+        assert_eq!(File::encode_component_escaped(OsStr::new("foo")), "foo");
+        assert_eq!(
+            File::encode_component_escaped(OsStr::new("my-pro%ject")),
+            "my%2Dpro%25ject"
+        );
+        let input = OsStr::from_bytes(b"a\x80-b");
+        assert_eq!(
+            File::encode_component_escaped(input).as_bytes(),
+            b"a\x80%2Db"
+        );
     }
 
     #[test]
@@ -2838,8 +4473,132 @@ mod tests {
             "/tmp/state",
             Some(Path::new("/home/user")),
             Path::new("/home/user"),
-        );
+        )
+        .unwrap();
         assert_eq!(result, Path::new("/tmp/state/~/env"));
+    }
+
+    #[test]
+    fn state_dir_absolute_state_key_is_rejected() {
+        let err = File::state_dir_from_path(
+            "/etc",
+            "/tmp/state",
+            Some(Path::new("/home/user")),
+            Path::new("/home/user/project"),
+        )
+        .unwrap_err();
+        assert_eq!(err, "it contains '/'");
+    }
+
+    #[test]
+    fn state_dir_parent_component_is_rejected() {
+        let err = File::state_dir_from_path(
+            "..",
+            "/tmp/state",
+            Some(Path::new("/home/user")),
+            Path::new("/home/user/project"),
+        )
+        .unwrap_err();
+        assert_eq!(err, "it names the parent directory");
+    }
+
+    /// A state directory replaced by a symlink pointing outside the state
+    /// base must be rejected, not mounted into the sandbox.
+    #[test]
+    fn state_dir_symlinked_parent_is_rejected() {
+        let state_base = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mfile_dir = tempfile::tempdir_in(home.path()).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        std::fs::create_dir(target.path().join("env")).unwrap();
+
+        // `~<mfile-dir-name>` inside the state base is a symlink to a
+        // directory holding an `env` entry, so the joined path exists but
+        // resolves outside the state base.
+        let mfile_name = mfile_dir
+            .path()
+            .file_name()
+            .map(File::encode_component)
+            .unwrap();
+        let link_name = format!("~{}", mfile_name.to_string_lossy());
+        std::os::unix::fs::symlink(target.path(), state_base.path().join(link_name)).unwrap();
+
+        let err = File::state_dir_from_path(
+            "env",
+            state_base.path(),
+            Some(home.path()),
+            mfile_dir.path(),
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with("resolves to"),
+            "the error must report the escape, got {err}"
+        );
+    }
+
+    /// A symlinked parent must also be caught when the state key names a
+    /// directory that does not exist yet, the usual case for a new state
+    /// key, so the escape is refused before anything is created through it.
+    #[test]
+    fn state_dir_symlinked_parent_with_missing_key_is_rejected() {
+        let state_base = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mfile_dir = tempfile::tempdir_in(home.path()).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        // The `env` state key does not exist under the symlink target.
+
+        let mfile_name = mfile_dir
+            .path()
+            .file_name()
+            .map(File::encode_component)
+            .unwrap();
+        let link_name = format!("~{}", mfile_name.to_string_lossy());
+        std::os::unix::fs::symlink(target.path(), state_base.path().join(link_name)).unwrap();
+
+        let err = File::state_dir_from_path(
+            "env",
+            state_base.path(),
+            Some(home.path()),
+            mfile_dir.path(),
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with("resolves to"),
+            "the error must report the escape, got {err}"
+        );
+    }
+
+    /// A symlink on the path that points nowhere cannot be validated, so
+    /// the state key is refused rather than created through it.
+    #[test]
+    fn state_dir_dangling_symlink_on_path_is_rejected() {
+        let state_base = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mfile_dir = tempfile::tempdir_in(home.path()).unwrap();
+
+        let mfile_name = mfile_dir
+            .path()
+            .file_name()
+            .map(File::encode_component)
+            .unwrap();
+        let link_name = format!("~{}", mfile_name.to_string_lossy());
+        std::os::unix::fs::symlink(
+            state_base.path().join("nowhere"),
+            state_base.path().join(link_name),
+        )
+        .unwrap();
+
+        let err = File::state_dir_from_path(
+            "env",
+            state_base.path(),
+            Some(home.path()),
+            mfile_dir.path(),
+        )
+        .unwrap_err();
+        assert!(
+            err.starts_with("cannot resolve"),
+            "the error must name the unresolvable path, got {err}"
+        );
     }
 
     /// A minimal.toml without a `[session]` block deserializes with
@@ -2909,7 +4668,7 @@ mod tests {
                 { dest = "~/.psqlrc",            source = "config/psqlrc" },
             ]
 
-            [session.vars]
+            [session.env_vars]
             RUST_LOG         = "info"
             CARGO_TERM_COLOR = "always"
             DATABASE_URL     = { inherit = true, default = "postgres://localhost/dev" }
@@ -2930,7 +4689,7 @@ mod tests {
     }
 
     /// Unknown fields inside `[session]` land in `extra` for the
-    /// `warn_unknown_fields` pass to report at load-time, matching
+    /// `unknown_field_warnings` pass to report at load-time, matching
     /// how `[stack]` and `[defaults]` handle forward-compat.
     #[test]
     fn session_unknown_field_lands_in_extra() {
@@ -3177,12 +4936,12 @@ mod tests {
         assert!(hook.description().is_some());
     }
 
-    /// The once-per-path warning dedup must key on (path, content), not path
-    /// alone: a long-lived process re-validates the same file repeatedly, and
-    /// an edited file must re-warn. This test drives `warn_unknown_fields`
-    /// through the public `validate` path and counts the emitted warnings.
+    /// The once-per-path dedup of the warn-level log must key on (path,
+    /// content), not path alone: a long-lived process validates the same
+    /// file repeatedly, and an edited file must warn again. This test drives
+    /// the public `validate` path and counts the warnings it logs.
     #[test]
-    fn warn_unknown_fields_rewarns_when_file_content_changes() {
+    fn validate_rewarns_when_file_content_changes() {
         let dir = tempdir().unwrap();
         let path = dir.path().join(MFILE_NAME);
 
@@ -3192,26 +4951,89 @@ mod tests {
             .with_ansi(false)
             .finish();
         let guard = tracing::subscriber::set_default(subscriber);
-
-        let write = |contents: &str| {
+        let warned = |contents: &str| {
             std::fs::write(&path, contents).unwrap();
             let file = File::from_dir(dir.path()).unwrap();
             file.validate().unwrap();
+            capture
+                .contents()
+                .lines()
+                .filter(|line| line.contains("WARN") && line.contains("unknown fields in"))
+                .count()
         };
 
-        // First decode of a file with an unknown field warns once.
-        write("[unknown_top_level]\nkey = \"v\"\n");
-        assert_eq!(count_unknown_warnings(&capture), 1);
+        // The first validation of a file with an unknown field warns once.
+        assert_eq!(warned("[unknown_top_level]\nkey = \"v\"\n"), 1);
 
-        // Re-validating the unchanged file does not warn again.
-        write("[unknown_top_level]\nkey = \"v\"\n");
-        assert_eq!(count_unknown_warnings(&capture), 1);
+        // A second validation of the unchanged file does not warn again.
+        assert_eq!(warned("[unknown_top_level]\nkey = \"v\"\n"), 1);
 
-        // Editing the file (new content) re-warns.
-        write("[unknown_top_level]\nkey = \"v\"\nother = \"w\"\n");
-        assert_eq!(count_unknown_warnings(&capture), 2);
-
+        // Editing the file (new content) warns again.
+        assert_eq!(
+            warned("[unknown_top_level]\nkey = \"v\"\nother = \"w\"\n"),
+            2
+        );
         drop(guard);
+    }
+
+    /// The daemon's confined read of a box's workspace prints nothing and
+    /// keeps a warn-level log record of the file's diagnostics.
+    #[test]
+    fn from_dir_within_logs_the_diagnostics_at_warn() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MFILE_NAME),
+            "[tasks.lint]\nbash = \"true\"\ncolour = 1\n",
+        )
+        .unwrap();
+        let capture = CaptureWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        File::from_dir_within(dir.path()).expect("the file reads");
+        drop(guard);
+        let log = capture.contents();
+        assert!(
+            log.lines()
+                .any(|l| l.contains("WARN") && l.contains("unknown fields in task lint: colour")),
+            "{log}"
+        );
+    }
+
+    /// The `mip` graph load prints the file's diagnostics, and a load that a
+    /// check refuses prints the legacy-table hints before the error. Each
+    /// print goes through the shared once-per-line set, so a later write of
+    /// the same lines for the same file and content writes nothing.
+    #[test]
+    fn graph_load_and_refused_load_print_the_hints() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(MFILE_NAME);
+        std::fs::write(&path, "[session]\npackages = [\"git\"]\n").unwrap();
+        let graph = File::from_dir_for_graph(dir.path()).expect("the file reads");
+        let mut printed = Vec::new();
+        write_new_diagnostics(
+            Some(&path),
+            graph.content_hash(),
+            graph.diagnostics(),
+            &mut printed,
+        );
+        assert!(printed.is_empty(), "the graph load printed them");
+
+        // `[harness]` fails the check after the parse found the hint.
+        let refused = b"[session]\npackages = [\"git\"]\n\n[harness]\nuse = \"rust\"\n";
+        std::fs::write(&path, refused).unwrap();
+        let err = File::from_dir(dir.path()).unwrap_err();
+        assert!(matches!(err, Error::HarnessTable(_)), "{err:?}");
+        let hints = File::from_toml_bytes(refused)
+            .unwrap()
+            .diagnostics()
+            .to_vec();
+        assert_eq!(hints.len(), 1, "{hints:?}");
+        let mut printed = Vec::new();
+        write_new_diagnostics(Some(&path), Some(hash_bytes(refused)), &hints, &mut printed);
+        assert!(printed.is_empty(), "the refused load printed the hint");
     }
 
     /// `[harness]` is the pre-v0.5.0 name of `[stack]` and no longer parses:
@@ -3254,6 +5076,223 @@ mod tests {
         assert!(msg.starts_with(&path.display().to_string()), "{msg}");
     }
 
+    /// BOX-214: the project name is `[project] name` where the file declares
+    /// it, else the root directory's name converted as BOX-215 states.
+    #[test]
+    fn project_name_declared_else_root_directory() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("My_Web App");
+        std::fs::create_dir(&root).unwrap();
+        let mfile = root.join(MFILE_NAME);
+
+        std::fs::write(&mfile, "[project]\nname = \"web\"\n").unwrap();
+        let file = File::from_dir(&root).unwrap();
+        assert_eq!(file.project_name().unwrap(), "web");
+        assert!(file.diagnostics().is_empty(), "{:?}", file.diagnostics());
+
+        std::fs::write(&mfile, "").unwrap();
+        let file = File::from_dir(&root).unwrap();
+        assert_eq!(file.project_name().unwrap(), "my-web-app");
+
+        // `.minimal/minimal.toml` takes the name of the folder above it.
+        let dot = root.join(".minimal");
+        std::fs::remove_file(&mfile).unwrap();
+        std::fs::create_dir(&dot).unwrap();
+        std::fs::write(dot.join(MFILE_NAME), "").unwrap();
+        let file = File::from_dir(&root).unwrap();
+        assert_eq!(file.project_name().unwrap(), "my-web-app");
+
+        // A file not loaded from disk has no root directory.
+        let file = File::from_toml_bytes(b"").unwrap();
+        assert_eq!(file.project_name().unwrap(), "box");
+    }
+
+    /// An unknown key in `[project]`, such as a misspelt `nmae`, is warned
+    /// about, and the project takes the directory's name.
+    #[test]
+    fn project_unknown_key_warns_and_name_comes_from_directory() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("web");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join(MFILE_NAME), "[project]\nnmae = \"other\"\n").unwrap();
+        let file = File::from_dir(&root).unwrap();
+        assert_eq!(file.project_name().unwrap(), "web");
+        assert!(
+            file.diagnostics()
+                .iter()
+                .any(|line| line.contains("unknown fields in [project] section")
+                    && line.contains("nmae")),
+            "{:?}",
+            file.diagnostics()
+        );
+    }
+
+    /// BOX-214: a project root reached through `..` takes the name of the
+    /// directory it resolves to, not `box`.
+    #[test]
+    fn project_name_resolves_a_relative_root() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("web");
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(root.join(MFILE_NAME), "").unwrap();
+        let file = File::from_dir(sub.join("..")).unwrap();
+        assert_eq!(file.project_name().unwrap(), "web");
+    }
+
+    /// BOX-215: a directory name's bytes convert to one DNS label, and a
+    /// name with nothing left gives `box`.
+    #[cfg(unix)]
+    #[test]
+    fn project_name_from_directory_bytes_is_dns_label() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempdir().unwrap();
+        let long = format!("{}..x", "A".repeat(62));
+        let cases: [(&[u8], String); 5] = [
+            (b"--Caf\xc3\xa9 Bar--", "caf-bar".to_string()),
+            (b"\xffweb\xfe\xfdapp", "web-app".to_string()),
+            ("日本".as_bytes(), "box".to_string()),
+            (b"___", "box".to_string()),
+            (long.as_bytes(), "a".repeat(62)),
+        ];
+        for (name, want) in cases {
+            let root = dir.path().join(std::ffi::OsStr::from_bytes(name));
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join(MFILE_NAME), "").unwrap();
+            let got = File::from_dir(&root).unwrap().project_name().unwrap();
+            assert_eq!(got, want, "{name:?}");
+            assert!(boxes::box_name::is_dns_label(&got), "{got}");
+        }
+    }
+
+    /// BOX-216: a `[project] name` that is not a DNS label refuses the load
+    /// with exit 3, names the key, quotes the value and states the rule. It
+    /// is never converted into a label.
+    #[test]
+    fn invalid_project_name_exit3_not_converted() {
+        let dir = tempdir().unwrap();
+        for bad in ["my_app", "-web", "web-", "", "caf\u{e9}"] {
+            let text = format!("[project]\nname = {bad:?}\n");
+            std::fs::write(dir.path().join(MFILE_NAME), &text).unwrap();
+            let err = File::from_dir(dir.path()).unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidProjectName { value } if value == bad),
+                "{err:?}"
+            );
+            assert_eq!(err.exit_code(), Some(3), "{err}");
+            let msg = err.to_string();
+            assert!(msg.contains("[project] name"), "{msg}");
+            assert!(msg.contains(&format!("{bad:?}")), "{msg}");
+            assert!(
+                msg.contains("1 to 63 ASCII letters, digits and `-`, with no `-` at either end"),
+                "{msg}"
+            );
+
+            // A file that skipped the load's checks is refused the same way.
+            let file = File::from_toml_bytes(text.as_bytes()).unwrap();
+            assert!(matches!(
+                file.project_name(),
+                Err(Error::InvalidProjectName { .. })
+            ));
+            assert!(file.validate().is_err());
+        }
+    }
+
+    /// The project's file is refused at load, with exit 3, when a task sets a
+    /// `state_key` that is not one directory name. The refusal names the task's
+    /// table and the key. A plain name loads, and so does an empty key, which
+    /// opts the task out of a default key.
+    #[test]
+    fn a_task_state_key_that_is_not_one_name_is_refused_at_load() {
+        let dir = tempdir().unwrap();
+        let load = |key: &str| {
+            std::fs::write(
+                dir.path().join(MFILE_NAME),
+                format!("[tasks.build]\nexec = \"true\"\nstate_key = {key:?}\n"),
+            )
+            .unwrap();
+            File::from_dir(dir.path())
+        };
+        for bad in ["../../etc", "/home/user", "a/b", "..", "."] {
+            let err = load(bad).expect_err(bad);
+            assert_eq!(err.exit_code(), Some(3), "{err}");
+            let msg = err.to_string();
+            assert!(msg.starts_with("`[tasks.build]` in minimal.toml"), "{msg}");
+            assert!(msg.contains(&format!("{bad:?}")), "{msg}");
+            assert!(msg.contains("one directory name"), "{msg}");
+        }
+        let file = load("dev").expect("a plain name loads");
+        assert_eq!(file.tasks["build"].state_key.as_deref(), Some("dev"));
+        load("").expect("an empty key means no key and loads");
+    }
+
+    /// A `[defaults.task]` `state_key` is checked as a task's is, and the
+    /// refusal names `[defaults.task]`.
+    #[test]
+    fn a_default_state_key_that_is_not_one_name_is_refused_at_load() {
+        let dir = tempdir().unwrap();
+        let load = |key: &str| {
+            std::fs::write(
+                dir.path().join(MFILE_NAME),
+                format!("[defaults.task]\nstate_key = {key:?}\n"),
+            )
+            .unwrap();
+            File::from_dir(dir.path())
+        };
+        let err = load("../up").expect_err("a path-shaped default key is refused");
+        assert_eq!(err.exit_code(), Some(3), "{err}");
+        let msg = err.to_string();
+        assert!(
+            msg.starts_with("`[defaults.task]` in minimal.toml"),
+            "{msg}"
+        );
+        assert!(msg.contains("\"../up\""), "{msg}");
+        let file = load("dev").expect("a plain default key loads");
+        assert_eq!(file.defaults.state_key.as_deref(), Some("dev"));
+    }
+
+    /// For `.` and `..` the refusal says what the key names, so the value is
+    /// not printed a second time as its own reason.
+    #[test]
+    fn a_dot_state_key_is_refused_with_what_it_names() {
+        let dir = tempdir().unwrap();
+        for (key, names) in [(".", "the current"), ("..", "the parent")] {
+            std::fs::write(
+                dir.path().join(MFILE_NAME),
+                format!("[tasks.build]\nexec = \"true\"\nstate_key = {key:?}\n"),
+            )
+            .unwrap();
+            let err = File::from_dir(dir.path()).expect_err(key);
+            assert_eq!(err.exit_code(), Some(3), "{err}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "`[tasks.build]` in minimal.toml sets `state_key` to {key:?}, and it names \
+                     {names} directory. A state key is one directory name, such as \"dev\": not \
+                     `.` or `..`, and with no `/` or NUL byte."
+                )
+            );
+        }
+    }
+
+    /// The package graph reads an upstream layer without the state-key check:
+    /// the layer's tasks never run, so its keys are never used, and the user
+    /// cannot fix that file.
+    #[test]
+    fn an_upstream_layer_with_a_bad_state_key_still_loads_for_the_graph() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MFILE_NAME),
+            "[defaults.task]\nstate_key = \"../up\"\n\n\
+             [tasks.build]\nexec = \"true\"\nstate_key = \"a/b\"\n",
+        )
+        .unwrap();
+        File::from_dir(dir.path()).expect_err("the project's own file is refused");
+        let layer = File::from_dir_for_graph(dir.path()).expect("a graph layer loads");
+        assert_eq!(layer.tasks["build"].state_key.as_deref(), Some("a/b"));
+    }
+
     /// A file parsed without a path (the wire/fuzz entry point) is still
     /// refused, with wording that stands on its own without one.
     #[test]
@@ -3277,14 +5316,7 @@ mod tests {
         )
         .unwrap();
 
-        let capture = CaptureWriter::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(capture.clone())
-            .with_ansi(false)
-            .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
         let err = File::from_dir(dir.path()).expect_err("two actions must be refused");
-        drop(guard);
 
         assert!(matches!(err, Error::MultipleTaskActions(..)), "{err:?}");
         let msg = err.to_string();
@@ -3294,9 +5326,6 @@ mod tests {
         );
         assert!(msg.contains("exec") && msg.contains("bash"), "{msg}");
         assert!(msg.ends_with("); set exactly one"), "{msg}");
-        let out = capture.contents();
-        assert!(!out.contains("unknown fields in task"), "{out}");
-        assert!(!out.contains("update to a newer version"), "{out}");
     }
 
     /// BOX-049: a `timeout` that is not a duration, in `[session]` or a
@@ -3345,6 +5374,48 @@ mod tests {
         }
     }
 
+    /// BOX-203: `[[file_exports]]` on a task is a box setting, so the load
+    /// does not report it as an unknown field.
+    #[test]
+    fn file_exports_entry_key_is_not_reported_unknown() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MFILE_NAME),
+            "[tasks.build]\nexec = [\"make\"]\n\n[[tasks.build.file_exports]]\npath = \"out.txt\"\n",
+        )
+        .unwrap();
+
+        let capture = Diags::of(&File::from_dir(dir.path()).expect("file_exports on a task loads"));
+
+        let out = capture.contents();
+        assert!(!out.contains("unknown fields"), "{out}");
+    }
+
+    /// #3650: a task's `[tasks.<name>.secrets]` table reaches the box's
+    /// spec through the entry expansion, so the load does not report it as
+    /// an unknown field.
+    #[test]
+    fn secrets_entry_key_is_not_reported_unknown() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MFILE_NAME),
+            "[tasks.ci]\nexec = [\"true\"]\n\n[tasks.ci.secrets.GH_TOKEN]\nsource = \"broker\"\n",
+        )
+        .unwrap();
+
+        let capture = Diags::of(&File::from_dir(dir.path()).expect("secrets on a task loads"));
+
+        let out = capture.contents();
+        assert!(!out.contains("unknown fields"), "{out}");
+
+        // Another unknown key in the same task is still reported, alone.
+        let task: Task = toml::from_str(
+            "exec = [\"true\"]\ncolour = 1\n[secrets.GH_TOKEN]\nsource = \"broker\"\n",
+        )
+        .unwrap();
+        assert_eq!(unknown_entry_keys(&task.extra), ["colour"]);
+    }
+
     /// BOX-049: `timeout` in `[session]` or a task is a box setting, so the
     /// load does not report it as an unknown field.
     #[test]
@@ -3356,14 +5427,8 @@ mod tests {
         )
         .unwrap();
 
-        let capture = CaptureWriter::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(capture.clone())
-            .with_ansi(false)
-            .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
-        File::from_dir(dir.path()).expect("a timeout in the grammar loads");
-        drop(guard);
+        let capture =
+            Diags::of(&File::from_dir(dir.path()).expect("a timeout in the grammar loads"));
 
         let out = capture.contents();
         assert!(!out.contains("unknown fields"), "{out}");
@@ -3371,6 +5436,30 @@ mod tests {
 
         // Another unknown key in the same entry is still reported, alone.
         let task: Task = toml::from_str("exec = [\"true\"]\ntimeout = 90\ncolour = 1\n").unwrap();
+        assert_eq!(unknown_entry_keys(&task.extra), ["colour"]);
+    }
+
+    /// A task's `network` table is a box setting the spec reads, so the
+    /// load does not report it as an unknown field.
+    #[test]
+    fn task_network_table_is_not_reported_unknown() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MFILE_NAME),
+            "[tasks.reach]\nbash = \"curl\"\n\n[tasks.reach.network]\nmode = \"own_ip\"\n",
+        )
+        .unwrap();
+
+        let capture = Diags::of(&File::from_dir(dir.path()).expect("a task network table loads"));
+
+        let out = capture.contents();
+        assert!(!out.contains("unknown fields"), "{out}");
+        assert!(!out.contains("update to a newer version"), "{out}");
+
+        // Another unknown key in the same task is still reported, alone.
+        let task: Task =
+            toml::from_str("bash = \"curl\"\ncolour = 1\n\n[network]\nmode = \"own_ip\"\n")
+                .unwrap();
         assert_eq!(unknown_entry_keys(&task.extra), ["colour"]);
     }
 
@@ -3394,19 +5483,12 @@ mod tests {
     #[test]
     fn project_store_rules_are_ignored_with_warning() {
         for body in [
-            "[secret-store-rules.claude]\nupstream = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\n",
-            "[session.secret-store-rules.claude]\nupstream = [\"api.anthropic.com\"]\n",
+            "[secret-store-rules.claude]\nauthorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\n",
+            "[session.secret-store-rules.claude]\nauthorities = [\"api.anthropic.com\"]\n",
         ] {
             let dir = tempdir().unwrap();
             std::fs::write(dir.path().join(MFILE_NAME), body).unwrap();
-            let capture = CaptureWriter::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(capture.clone())
-                .with_ansi(false)
-                .finish();
-            let guard = tracing::subscriber::set_default(subscriber);
-            File::from_dir(dir.path()).expect("the file still reads");
-            drop(guard);
+            let capture = Diags::of(&File::from_dir(dir.path()).expect("the file still reads"));
             let out = capture.contents();
             assert!(
                 out.contains(boxes::core::bep::PROJECT_STORE_RULES_IGNORED),
@@ -3426,14 +5508,7 @@ mod tests {
             "[host-exposures.web]\nport = 8080\n",
         )
         .unwrap();
-        let capture = CaptureWriter::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(capture.clone())
-            .with_ansi(false)
-            .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
-        File::from_dir(dir.path()).expect("the file still reads");
-        drop(guard);
+        let capture = Diags::of(&File::from_dir(dir.path()).expect("the file still reads"));
         let out = capture.contents();
         assert_eq!(
             out.matches(boxes::core::egress::PROJECT_HOST_EXPOSURES_IGNORED)
@@ -3454,14 +5529,7 @@ mod tests {
         ] {
             let dir = tempdir().unwrap();
             std::fs::write(dir.path().join(MFILE_NAME), body).unwrap();
-            let capture = CaptureWriter::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(capture.clone())
-                .with_ansi(false)
-                .finish();
-            let guard = tracing::subscriber::set_default(subscriber);
-            File::from_dir(dir.path()).expect("the file reads");
-            drop(guard);
+            let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
             let out = capture.contents();
             assert_eq!(count_unknown_warnings(&capture), 0, "{body}: {out}");
         }
@@ -3472,72 +5540,202 @@ mod tests {
             "[session]\nhooks_on_resume = true\nbogus = 1\n",
         )
         .unwrap();
-        let capture = CaptureWriter::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(capture.clone())
-            .with_ansi(false)
-            .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
-        File::from_dir(dir.path()).expect("the file reads");
-        drop(guard);
+        let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
         let out = capture.contents();
         assert!(out.contains("unknown fields in [session] section"), "{out}");
         assert!(out.contains("bogus"), "{out}");
         assert!(!out.contains("hooks_on_resume"), "{out}");
     }
 
-    /// #3190: a file's legacy-table hints print on the first read of a
-    /// given (path, content) in this process, not on every read. An edit
-    /// prints them again, and a read with no path always prints.
+    /// #3427: the spec keys `[defaults.session]` and a task set, which
+    /// expansion reads, print no unknown-fields warning, and a key that is
+    /// not a spec key is named under the table the file wrote.
     #[test]
-    fn legacy_hints_print_once_per_path_and_content() {
+    fn spec_keys_in_defaults_session_and_tasks_are_not_reported_unknown() {
+        for body in [
+            "[defaults.session]\nloadout_mode = \"open\"\nlifetime = \"persistent\"\n\
+             box = \"dev\"\n",
+            "[tasks.lint]\nbash = \"true\"\nlifetime = \"ephemeral\"\nbox = \"lint\"\n\
+             [tasks.lint.network]\nmode = \"none\"\n\
+             [tasks.lint.secrets.TOKEN]\nsource = \"broker\"\n",
+        ] {
+            let dir = tempdir().unwrap();
+            std::fs::write(dir.path().join(MFILE_NAME), body).unwrap();
+            let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
+            let out = capture.contents();
+            assert_eq!(count_unknown_warnings(&capture), 0, "{body}: {out}");
+            assert!(!out.contains("update to a newer version"), "{body}: {out}");
+        }
         let dir = tempdir().unwrap();
-        let path = dir.path().join(MFILE_NAME);
-        let old = b"[session]\npackages = [\"git\"]\n";
-        let new = b"[session]\npackages = [\"git\", \"jq\"]\n";
-        assert!(legacy_hints_due(Some(&path), old), "first read prints");
+        std::fs::write(
+            dir.path().join(MFILE_NAME),
+            "[defaults.session]\nloadout_mode = \"open\"\nbogus = 1\n",
+        )
+        .unwrap();
+        let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
+        let out = capture.contents();
         assert!(
-            !legacy_hints_due(Some(&path), old),
-            "second read of the same file is quiet"
+            out.contains("unknown fields in [defaults.session] section of"),
+            "{out}"
         );
-        assert!(legacy_hints_due(Some(&path), new), "an edit prints again");
-        assert!(!legacy_hints_due(Some(&path), new), "and only once");
-        assert!(legacy_hints_due(None, old), "a read with no path prints");
-        assert!(legacy_hints_due(None, old), "every time");
+        assert!(out.contains("bogus"), "{out}");
+        assert!(!out.contains("loadout_mode"), "{out}");
+        assert!(!out.contains("[session] section"), "{out}");
     }
 
-    /// #3190, end to end through the parse: reading the same legacy file
-    /// twice prints its hint once, an edit prints it again, and a read with
-    /// no path prints it on every read.
+    /// #3190: a file's diagnostics are handed out on the first ask for a
+    /// given (path, content) in this process, not on every ask. An edit
+    /// hands them out again, and a file with no path always does.
     #[test]
-    fn parse_prints_a_files_legacy_hint_once_until_it_changes() {
-        // A `[session]` table is the one legacy table here, so a read that
-        // prints prints exactly one `hint:` line.
-        let printed = |bytes: &[u8], path: Option<&Path>| {
-            let mut out = Vec::new();
-            File::parse_to(bytes, path, &mut out).expect("the file parses");
-            let out = String::from_utf8(out).unwrap();
-            out.lines().filter(|l| l.starts_with("hint: ")).count()
-        };
+    fn diagnostics_are_due_once_per_path_and_content() {
         let dir = tempdir().unwrap();
         let path = dir.path().join(MFILE_NAME);
-        let old = b"[session]\npackages = [\"git\"]\n";
-        let new = b"[session]\npackages = [\"git\", \"jq\"]\n";
+        let old = Some(hash_bytes(b"[session]\npackages = [\"git\"]\n"));
+        let new = Some(hash_bytes(b"[session]\npackages = [\"git\", \"jq\"]\n"));
+        assert!(diagnostics_due(Some(&path), old), "first read reports");
+        assert!(
+            !diagnostics_due(Some(&path), old),
+            "second read of the same file is quiet"
+        );
+        assert!(diagnostics_due(Some(&path), new), "an edit reports again");
+        assert!(!diagnostics_due(Some(&path), new), "and only once");
+        assert!(diagnostics_due(None, old), "a read with no path reports");
+        assert!(diagnostics_due(None, old), "every time");
+    }
 
+    /// #3529: a parse keeps the legacy-table hints and the unknown-field
+    /// warnings on the `File` and prints nothing, so a caller that owns the
+    /// screen (the `min dash` TUI) can put them on its own surface. Every
+    /// load returns them. The CLI's print dedups on the file path, its
+    /// content and the line.
+    #[test]
+    fn legacy_hints_are_returned_not_printed() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MFILE_NAME),
+            "[session]\npackages = [\"git\"]\n\n[tasks.lint]\nbash = \"true\"\ncolour = 1\n",
+        )
+        .unwrap();
+        let capture = CaptureWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let first = File::from_dir(dir.path()).expect("the file reads");
+        let second = File::from_dir(dir.path()).expect("the file reads again");
+        drop(guard);
+
+        // Nothing reached the log at warn or above.
+        assert!(capture.contents().is_empty(), "{}", capture.contents());
+
+        let lines = first.diagnostics();
         assert_eq!(
-            printed(old, Some(&path)),
+            lines.iter().filter(|l| l.starts_with("hint: ")).count(),
             1,
-            "the first read prints the hint"
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&"warning: unknown fields in task lint: colour".to_owned()),
+            "{lines:?}"
         );
         assert_eq!(
-            printed(old, Some(&path)),
-            0,
-            "a second read of the same file is quiet"
+            lines.last().map(String::as_str),
+            Some("help: do you need to update to a newer version of minimal?"),
+            "{lines:?}"
         );
-        assert_eq!(printed(new, Some(&path)), 1, "an edit prints it again");
-        assert_eq!(printed(new, Some(&path)), 0, "and only once");
-        assert_eq!(printed(old, None), 1, "a read with no path prints");
-        assert_eq!(printed(old, None), 1, "on every read");
+        assert_eq!(second.diagnostics(), lines, "every load returns them");
+
+        // The CLI's print writes each line once for each file and content.
+        // A second file that gives the same lines prints them too.
+        let mut printed = Vec::new();
+        write_new_diagnostics(
+            first.file_path().map(PathBuf::as_path),
+            first.content_hash(),
+            lines,
+            &mut printed,
+        );
+        write_new_diagnostics(
+            second.file_path().map(PathBuf::as_path),
+            second.content_hash(),
+            lines,
+            &mut printed,
+        );
+        assert_eq!(
+            String::from_utf8(printed).unwrap(),
+            format!("{}\n", lines.join("\n"))
+        );
+        let other = tempdir().unwrap();
+        std::fs::write(
+            other.path().join(MFILE_NAME),
+            "[session]\npackages = [\"git\"]\n",
+        )
+        .unwrap();
+        let other = File::from_dir(other.path()).expect("the other file reads");
+        let mut printed = Vec::new();
+        write_new_diagnostics(
+            other.file_path().map(PathBuf::as_path),
+            other.content_hash(),
+            &lines[..1],
+            &mut printed,
+        );
+        assert_eq!(
+            String::from_utf8(printed).unwrap(),
+            format!("{}\n", lines[0])
+        );
+
+        // The same file with other content prints the same line again: the
+        // daemon warns again after a file is fixed and broken the same way.
+        let mut printed = Vec::new();
+        write_new_diagnostics(
+            first.file_path().map(PathBuf::as_path),
+            first.content_hash().map(|hash| hash.wrapping_add(1)),
+            &lines[..1],
+            &mut printed,
+        );
+        assert_eq!(
+            String::from_utf8(printed).unwrap(),
+            format!("{}\n", lines[0])
+        );
+
+        // A parse with no path keeps the hint too.
+        let bare = File::from_toml_bytes(b"[session]\npackages = [\"git\"]\n").unwrap();
+        assert_eq!(bare.diagnostics().len(), 1, "{:?}", bare.diagnostics());
+
+        // A file that the checks refuse returns its hint with the error, and
+        // the quiet load prints nothing: `min dash` shows both.
+        let refused = tempdir().unwrap();
+        std::fs::write(
+            refused.path().join(MFILE_NAME),
+            "[session]\npackages = [\"git\"]\n\n[harness]\nname = \"rust\"\n",
+        )
+        .unwrap();
+        let refusal = File::from_dir_quiet(refused.path()).expect_err("the file is refused");
+        assert!(
+            matches!(refusal.error(), Error::HarnessTable(_)),
+            "{:?}",
+            refusal.error()
+        );
+        assert_eq!(
+            refusal.diagnostics().len(),
+            1,
+            "{:?}",
+            refusal.diagnostics()
+        );
+        assert!(refusal.diagnostics()[0].starts_with("hint: "));
+        assert_eq!(
+            refusal.file_path(),
+            Some(refused.path().join(MFILE_NAME).as_path())
+        );
+        let nested = refused.path().join("sub");
+        std::fs::create_dir(&nested).unwrap();
+        let walked = File::from_dir_recursive_quiet(&nested).expect_err("the walk is refused");
+        assert_eq!(walked.diagnostics(), refusal.diagnostics());
+        // A failure that is not a refusal of the checks has no lines.
+        let empty = tempdir().unwrap();
+        let missing = File::from_dir_quiet(empty.path()).expect_err("no file");
+        assert!(matches!(missing.error(), Error::NotFound));
+        assert!(missing.diagnostics().is_empty());
     }
 
     /// Reads `body` as a project's `minimal.toml` and returns the warnings
@@ -3546,14 +5744,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join(MFILE_NAME);
         std::fs::write(&path, body).unwrap();
-        let capture = CaptureWriter::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(capture.clone())
-            .with_ansi(false)
-            .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
-        File::from_dir(dir.path()).expect("the file reads");
-        drop(guard);
+        let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
         (capture.contents(), path, dir)
     }
 
@@ -3612,7 +5803,21 @@ bash = \"true\"
         );
     }
 
-    fn count_unknown_warnings(capture: &CaptureWriter) -> usize {
+    /// The diagnostics of a load, joined into one text, for the tests that
+    /// look for a line in them.
+    struct Diags(String);
+
+    impl Diags {
+        fn of(file: &File) -> Self {
+            Self(file.diagnostics().join("\n"))
+        }
+
+        fn contents(&self) -> String {
+            self.0.clone()
+        }
+    }
+
+    fn count_unknown_warnings(capture: &Diags) -> usize {
         capture
             .contents()
             .lines()
@@ -3895,6 +6100,664 @@ bash = \"true\"
         assert!(!target.exists(), "the edit created the link's target");
     }
 
+    fn edit_within_test(
+        root: &Path,
+        path: &Path,
+        edit: impl FnOnce(Option<&str>) -> Result<Option<String>, Error>,
+    ) -> Result<(), Error> {
+        File::edit_exclusively_within_in(Some(TEST_LOCK_DIR.path()), TEST_TIMEOUT, root, path, edit)
+    }
+
+    fn append_k(content: Option<&str>) -> Result<Option<String>, Error> {
+        let mut content = content.unwrap_or_default().to_string();
+        content.push_str("k = \"v\"\n");
+        Ok(Some(content))
+    }
+
+    const BASE: &str = "[stack]\nname = \"base\"\n";
+
+    /// A workspace `ws` beside a file `outside.toml` that is not in it.
+    fn workspace_and_outside() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("ws");
+        std::fs::create_dir(&root).unwrap();
+        let outside = dir.path().join("outside.toml");
+        std::fs::write(&outside, BASE).unwrap();
+        (dir, root, outside)
+    }
+
+    /// Whether the edit or read of a file under `root` refuses every link
+    /// rather than following it: the fallback, taken off Linux and on a Linux
+    /// kernel without `openat2`.
+    fn refuses_every_link(root: &Path) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            takes_the_no_openat2_fallback(root)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = root;
+            true
+        }
+    }
+
+    /// The edit or read was refused with a refusal that names the file by
+    /// its path under the workspace and says what to do: as leading outside the
+    /// workspace, or, where every link is refused, as a link. The fallback
+    /// does not look where a link leads, so it must not say.
+    fn assert_link_refusal(err: &Error, root: &Path) {
+        let text = err.to_string();
+        if refuses_every_link(root) {
+            assert!(
+                text.contains("cannot follow a link here") && !text.contains("leads outside"),
+                "error: {text}"
+            );
+            assert!(
+                text.contains("Replace the link with a regular file"),
+                "error: {text}"
+            );
+        } else {
+            assert!(
+                text.contains("leads outside its workspace"),
+                "error: {text}"
+            );
+            assert!(
+                text.contains("or with a relative link that stays in the workspace"),
+                "error: {text}"
+            );
+        }
+        let Error::IO(_, shown, _) = err else {
+            panic!("not an I/O refusal: {err:?}");
+        };
+        assert!(
+            shown.is_relative() && !text.contains(&*root.to_string_lossy()),
+            "the refusal shows the daemon's path: {text}"
+        );
+    }
+
+    /// The edit was refused as leading out of the workspace, `outside` is
+    /// unchanged, and `link` is still the link it was.
+    fn assert_refused_outside(err: &Error, outside: &Path, link: &Path, target: &Path) {
+        assert_link_refusal(err, link.parent().unwrap());
+        assert_eq!(std::fs::read_to_string(outside).unwrap(), BASE);
+        assert_eq!(
+            std::fs::read_link(link).expect("the link entry was replaced"),
+            target
+        );
+    }
+
+    #[test]
+    fn edit_within_edits_a_plain_file_in_place() {
+        let (_dir, root, _) = workspace_and_outside();
+        let path = root.join(MFILE_NAME);
+        std::fs::write(&path, BASE).unwrap();
+
+        edit_within_test(&root, &path, append_k).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{BASE}k = \"v\"\n")
+        );
+        let names: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![OsString::from(MFILE_NAME)],
+            "no temp left behind"
+        );
+    }
+
+    #[test]
+    fn edit_within_creates_a_missing_file() {
+        let (_dir, root, _) = workspace_and_outside();
+        let path = root.join(MFILE_NAME);
+
+        edit_within_test(&root, &path, append_k).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "k = \"v\"\n");
+    }
+
+    #[test]
+    fn edit_within_refuses_an_absolute_link_out_of_the_workspace() {
+        let (_dir, root, outside) = workspace_and_outside();
+        let link = root.join(MFILE_NAME);
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let err = edit_within_test(&root, &link, append_k).unwrap_err();
+
+        assert_refused_outside(&err, &outside, &link, &outside);
+    }
+
+    #[test]
+    fn edit_within_refuses_a_relative_link_out_of_the_workspace() {
+        let (_dir, root, outside) = workspace_and_outside();
+        let link = root.join(MFILE_NAME);
+        let target = Path::new("../outside.toml");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+
+        let err = edit_within_test(&root, &link, append_k).unwrap_err();
+
+        assert_refused_outside(&err, &outside, &link, target);
+    }
+
+    #[test]
+    fn edit_within_refuses_a_dot_minimal_link_out_of_the_workspace() {
+        let (dir, root, _) = workspace_and_outside();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let outside = elsewhere.join(MFILE_NAME);
+        std::fs::write(&outside, BASE).unwrap();
+        let link = root.join(".minimal");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+
+        let path = root.join(".minimal").join(MFILE_NAME);
+        let err = edit_within_test(&root, &path, append_k).unwrap_err();
+
+        assert_refused_outside(&err, &outside, &link, &elsewhere);
+    }
+
+    #[test]
+    fn edit_within_edits_the_dot_minimal_layout() {
+        let (_dir, root, _) = workspace_and_outside();
+        std::fs::create_dir(root.join(".minimal")).unwrap();
+        let path = root.join(".minimal").join(MFILE_NAME);
+        std::fs::write(&path, BASE).unwrap();
+
+        edit_within_test(&root, &path, append_k).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{BASE}k = \"v\"\n")
+        );
+    }
+
+    #[test]
+    fn edit_within_refuses_a_path_outside_the_root() {
+        let (_dir, root, outside) = workspace_and_outside();
+
+        let err = edit_within_test(&root, &outside, append_k).unwrap_err();
+
+        assert!(
+            err.to_string().contains("not a file under the workspace"),
+            "error: {err}"
+        );
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), BASE);
+    }
+
+    /// Whether the edit of a file at `root` takes the fallback for a kernel
+    /// without `openat2`. It makes the first call [`File::edit_confined`]
+    /// makes and checks the one answer that sends it to the fallback,
+    /// `ENOSYS`. An `EPERM` (a seccomp filter) fails the edit there instead.
+    #[cfg(target_os = "linux")]
+    fn takes_the_no_openat2_fallback(root: &Path) -> bool {
+        use std::os::fd::AsFd as _;
+
+        let root_fd = beneath::open_root(root).unwrap();
+        match beneath::open_beneath(root_fd.as_fd(), Path::new(""), beneath::DIR_FLAGS) {
+            Ok(_) => false,
+            Err(e) => e.raw_os_error() == Some(libc::ENOSYS),
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn edit_within_refuses_a_dangling_link() {
+        let (_dir, root, _) = workspace_and_outside();
+        let link = root.join(MFILE_NAME);
+        let target = Path::new("missing.toml");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+
+        let err = edit_within_test(&root, &link, append_k).unwrap_err();
+
+        if takes_the_no_openat2_fallback(&root) {
+            eprintln!(
+                "this kernel has no openat2: checking the fallback's refusal of every link instead"
+            );
+            assert_link_refusal(&err, &root);
+        } else {
+            assert!(err.to_string().contains("does not exist"), "error: {err}");
+        }
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        assert!(
+            !root.join(target).exists(),
+            "the edit created the link's target"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn edit_within_follows_a_relative_link_that_stays_inside() {
+        let (_dir, root, _) = workspace_and_outside();
+        std::fs::create_dir(root.join("conf")).unwrap();
+        let real = root.join("conf").join("real.toml");
+        std::fs::write(&real, BASE).unwrap();
+        let link = root.join(MFILE_NAME);
+        let target = Path::new("conf/real.toml");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+
+        if takes_the_no_openat2_fallback(&root) {
+            eprintln!(
+                "this kernel has no openat2: checking the fallback's refusal of every link instead"
+            );
+            let err = edit_within_test(&root, &link, append_k).unwrap_err();
+            assert_link_refusal(&err, &root);
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), BASE);
+            assert_eq!(std::fs::read_link(&link).unwrap(), target);
+            return;
+        }
+
+        edit_within_test(&root, &link, append_k).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&real).unwrap(),
+            format!("{BASE}k = \"v\"\n")
+        );
+        assert_eq!(
+            std::fs::read_link(&link).expect("the link entry was replaced"),
+            target
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn edit_within_keeps_a_private_file_private() {
+        let (_dir, root, _) = workspace_and_outside();
+        let path = root.join(MFILE_NAME);
+        std::fs::write(&path, BASE).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        edit_within_test(&root, &path, append_k).unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// A `minimal.toml` that loads: the one the daemon scaffolds.
+    const READABLE: &str = "[defaults.session]\npackages = [\"base\", \"vim\"]\n";
+
+    /// Not TOML, so a parse of it would quote it back: a refusal must not.
+    const OUTSIDE_SECRET: &str = "outside-secret = = 1\n";
+
+    /// The read was refused as leading out of the workspace (or, where
+    /// every link is refused, as a link), nothing of the file outside is in
+    /// the error, and `link` is still the link it was.
+    fn assert_read_refused(err: &Error, link: &Path, target: &Path) {
+        assert_link_refusal(err, link.parent().unwrap());
+        let shown = format!("{err} {err:?}");
+        assert!(
+            !shown.contains("outside-secret"),
+            "the refusal carries the content of the file outside: {shown}"
+        );
+        assert_eq!(
+            std::fs::read_link(link).expect("the link entry was replaced"),
+            target
+        );
+    }
+
+    #[test]
+    fn from_dir_within_reads_a_plain_file() {
+        let (_dir, root, _) = workspace_and_outside();
+        let path = root.join(MFILE_NAME);
+        std::fs::write(&path, READABLE).unwrap();
+
+        let file = File::from_dir_within(&root).unwrap();
+
+        assert_eq!(file.file_path(), Some(&path));
+        assert!(matches!(file.layout(), Some(Layout::Root)));
+    }
+
+    #[test]
+    fn from_dir_within_reads_the_dot_minimal_layout() {
+        let (_dir, root, _) = workspace_and_outside();
+        std::fs::create_dir(root.join(".minimal")).unwrap();
+        let path = root.join(".minimal").join(MFILE_NAME);
+        std::fs::write(&path, READABLE).unwrap();
+
+        let file = File::from_dir_within(&root).unwrap();
+
+        assert_eq!(file.file_path(), Some(&path));
+        assert!(matches!(file.layout(), Some(Layout::DotMinimal)));
+    }
+
+    #[test]
+    fn from_dir_within_finds_no_file_in_an_empty_workspace() {
+        let (_dir, root, _) = workspace_and_outside();
+
+        let err = File::from_dir_within(&root).unwrap_err();
+
+        assert!(matches!(err, Error::NotFound), "error: {err}");
+    }
+
+    #[test]
+    fn from_dir_within_refuses_an_absolute_link_out_of_the_workspace() {
+        let (_dir, root, outside) = workspace_and_outside();
+        std::fs::write(&outside, OUTSIDE_SECRET).unwrap();
+        let link = root.join(MFILE_NAME);
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let err = File::from_dir_within(&root).unwrap_err();
+
+        assert_read_refused(&err, &link, &outside);
+    }
+
+    #[test]
+    fn from_dir_within_refuses_a_relative_link_out_of_the_workspace() {
+        let (_dir, root, outside) = workspace_and_outside();
+        std::fs::write(&outside, OUTSIDE_SECRET).unwrap();
+        let link = root.join(MFILE_NAME);
+        let target = Path::new("../outside.toml");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+
+        let err = File::from_dir_within(&root).unwrap_err();
+
+        assert_read_refused(&err, &link, target);
+    }
+
+    #[test]
+    fn from_dir_within_refuses_a_dot_minimal_link_out_of_the_workspace() {
+        let (dir, root, _) = workspace_and_outside();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join(MFILE_NAME), OUTSIDE_SECRET).unwrap();
+        let link = root.join(".minimal");
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+
+        let err = File::from_dir_within(&root).unwrap_err();
+
+        assert_read_refused(&err, &link, &elsewhere);
+    }
+
+    #[test]
+    fn from_dir_within_refuses_a_dangling_link() {
+        let (_dir, root, _) = workspace_and_outside();
+        let link = root.join(MFILE_NAME);
+        let target = Path::new("missing.toml");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+
+        let err = File::from_dir_within(&root).unwrap_err();
+
+        if refuses_every_link(&root) {
+            eprintln!("no openat2 here: checking the fallback's refusal of every link instead");
+            assert_link_refusal(&err, &root);
+        } else {
+            assert!(err.to_string().contains("does not exist"), "error: {err}");
+        }
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+    }
+
+    #[test]
+    fn from_dir_within_refuses_a_dangling_dot_minimal_link() {
+        let (_dir, root, _) = workspace_and_outside();
+        let link = root.join(".minimal");
+        let target = Path::new("missing-dir");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+
+        let err = File::from_dir_within(&root).unwrap_err();
+
+        if refuses_every_link(&root) {
+            eprintln!("no openat2 here: checking the fallback's refusal of every link instead");
+            assert_link_refusal(&err, &root);
+        } else {
+            assert!(
+                err.to_string()
+                    .contains("symlink to a directory that does not exist"),
+                "error: {err}"
+            );
+            let Error::IO(_, shown, _) = &err else {
+                panic!("not an I/O refusal: {err:?}");
+            };
+            assert_eq!(shown, Path::new(".minimal"));
+        }
+        assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        assert!(!root.join(target).exists(), "the read created the target");
+    }
+
+    #[test]
+    fn from_dir_within_finds_no_file_beside_a_dot_minimal_link_to_an_empty_directory() {
+        let (_dir, root, _) = workspace_and_outside();
+        std::fs::create_dir(root.join("conf")).unwrap();
+        let link = root.join(".minimal");
+        std::os::unix::fs::symlink("conf", &link).unwrap();
+
+        let err = File::from_dir_within(&root).unwrap_err();
+
+        if refuses_every_link(&root) {
+            eprintln!("no openat2 here: checking the fallback's refusal of every link instead");
+            assert_link_refusal(&err, &root);
+            return;
+        }
+        assert!(matches!(err, Error::NotFound), "error: {err}");
+    }
+
+    #[test]
+    fn from_dir_within_follows_a_relative_link_that_stays_inside() {
+        let (_dir, root, _) = workspace_and_outside();
+        std::fs::create_dir(root.join("conf")).unwrap();
+        std::fs::write(root.join("conf").join("real.toml"), READABLE).unwrap();
+        let link = root.join(MFILE_NAME);
+        let target = Path::new("conf/real.toml");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+
+        if refuses_every_link(&root) {
+            eprintln!("no openat2 here: checking the fallback's refusal of every link instead");
+            let err = File::from_dir_within(&root).unwrap_err();
+            assert_link_refusal(&err, &root);
+            assert_eq!(std::fs::read_link(&link).unwrap(), target);
+            return;
+        }
+
+        let file = File::from_dir_within(&root).unwrap();
+
+        assert_eq!(file.file_path(), Some(&link));
+        assert!(matches!(file.layout(), Some(Layout::Root)));
+    }
+
+    /// Makes a FIFO at `path`.
+    fn mkfifo(path: &Path) {
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a NUL-terminated string that outlives the call.
+        let r = unsafe { libc::mkfifo(c.as_ptr(), 0o644) };
+        assert_eq!(r, 0, "mkfifo: {}", std::io::Error::last_os_error());
+    }
+
+    /// Runs `read` on a thread and gives its answer, failing the test if
+    /// the read is still blocked after a while rather than hanging it.
+    fn without_blocking(read: impl FnOnce() -> Result<(), String> + Send + 'static) -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(read()).unwrap());
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(Ok(())) => panic!("the read was not refused"),
+            Ok(Err(text)) => text,
+            Err(_) => panic!("the read blocked"),
+        }
+    }
+
+    /// The read was refused as not a regular file, naming the file by its
+    /// path under the workspace.
+    fn assert_not_regular(text: &str) {
+        assert!(
+            text.contains("minimal.toml")
+                && text.contains("not a regular file, so the read is refused")
+                && text.contains("Replace it with a regular file"),
+            "error: {text}"
+        );
+    }
+
+    /// The fallback read, taken off Linux and on a kernel without
+    /// `openat2`, called directly: on Linux the tests cannot force it.
+    fn read_by_fallback(root: &Path) -> Result<Option<Vec<u8>>, Error> {
+        File::read_checking_components(root, Path::new(MFILE_NAME), &root.join(MFILE_NAME))
+    }
+
+    #[test]
+    fn from_dir_within_refuses_a_fifo_without_blocking() {
+        let (_dir, root, _) = workspace_and_outside();
+        mkfifo(&root.join(MFILE_NAME));
+
+        let text = without_blocking(move || {
+            File::from_dir_within(&root)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        });
+
+        assert_not_regular(&text);
+    }
+
+    #[test]
+    fn from_dir_within_refuses_a_directory() {
+        let (_dir, root, _) = workspace_and_outside();
+        std::fs::create_dir(root.join(MFILE_NAME)).unwrap();
+
+        let err = File::from_dir_within(&root).unwrap_err();
+
+        assert_not_regular(&err.to_string());
+    }
+
+    /// A workspace with both layouts: a readable `minimal.toml` at the
+    /// root, and `.minimal/` made, for the caller to put something in.
+    fn workspace_with_both_layouts() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let (dir, root, _) = workspace_and_outside();
+        std::fs::write(root.join(MFILE_NAME), READABLE).unwrap();
+        std::fs::create_dir(root.join(".minimal")).unwrap();
+        let other = root.join(".minimal").join(MFILE_NAME);
+        (dir, root, other)
+    }
+
+    /// The load reported both layouts, naming the two files.
+    fn assert_conflicting_layouts(err: &Error, root: &Path, other: &Path) {
+        let Error::ConflictingLayouts(paths) = err else {
+            panic!("not a conflict of layouts: {err:?}");
+        };
+        assert_eq!(paths, &vec![root.join(MFILE_NAME), other.to_path_buf()]);
+    }
+
+    #[test]
+    fn from_dir_within_reports_conflicting_layouts() {
+        let (_dir, root, other) = workspace_with_both_layouts();
+        std::fs::write(&other, READABLE).unwrap();
+
+        let err = File::from_dir_within(&root).unwrap_err();
+
+        assert_conflicting_layouts(&err, &root, &other);
+    }
+
+    #[test]
+    fn from_dir_within_reports_conflicting_layouts_without_opening_a_fifo() {
+        let (_dir, root, other) = workspace_with_both_layouts();
+        mkfifo(&other);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let read_root = root.clone();
+        std::thread::spawn(move || {
+            let answer = match File::from_dir_within(&read_root) {
+                Err(Error::ConflictingLayouts(paths)) => Ok(paths),
+                Err(e) => Err(e.to_string()),
+                Ok(_) => Err("the load succeeded".to_string()),
+            };
+            tx.send(answer).unwrap();
+        });
+        let paths = match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(answer) => answer.expect("not a conflict of layouts"),
+            Err(_) => panic!("the load blocked"),
+        };
+
+        // Only a look-up of the FIFO reports the conflict: an open of it is
+        // refused as not a regular file instead.
+        assert_eq!(paths, vec![root.join(MFILE_NAME), other]);
+    }
+
+    #[test]
+    fn from_dir_within_reports_conflicting_layouts_without_reading_the_other_file() {
+        // Root may open a file whatever its mode, so the open would not fail.
+        // SAFETY: geteuid reads the caller's effective uid. It has no side
+        // effects and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let (_dir, root, other) = workspace_with_both_layouts();
+        std::fs::write(&other, READABLE).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let err = File::from_dir_within(&root).unwrap_err();
+
+        // A read of the file fails with permission denied: only a look-up
+        // that leaves its content alone reports the conflict.
+        assert_conflicting_layouts(&err, &root, &other);
+    }
+
+    #[test]
+    fn from_dir_within_refuses_a_conflicting_link_out_of_the_workspace() {
+        let (_dir, root, other) = workspace_with_both_layouts();
+        let outside = root.parent().unwrap().join("outside.toml");
+        std::fs::write(&outside, OUTSIDE_SECRET).unwrap();
+        std::os::unix::fs::symlink(&outside, &other).unwrap();
+
+        let err = File::from_dir_within(&root).unwrap_err();
+
+        assert_read_refused(&err, &other, &outside);
+    }
+
+    #[test]
+    fn fallback_read_refuses_a_fifo_without_blocking() {
+        let (_dir, root, _) = workspace_and_outside();
+        mkfifo(&root.join(MFILE_NAME));
+
+        let text = without_blocking(move || {
+            read_by_fallback(&root)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        });
+
+        assert_not_regular(&text);
+    }
+
+    #[test]
+    fn fallback_read_refuses_a_directory() {
+        let (_dir, root, _) = workspace_and_outside();
+        std::fs::create_dir(root.join(MFILE_NAME)).unwrap();
+
+        let err = read_by_fallback(&root).unwrap_err();
+
+        assert_not_regular(&err.to_string());
+        let Error::IO(_, shown, _) = &err else {
+            panic!("not an I/O refusal: {err:?}");
+        };
+        assert_eq!(shown, Path::new(MFILE_NAME));
+    }
+
+    #[test]
+    fn fallback_read_reads_a_plain_file() {
+        let (_dir, root, _) = workspace_and_outside();
+        std::fs::write(root.join(MFILE_NAME), READABLE).unwrap();
+
+        let data = read_by_fallback(&root).unwrap();
+
+        assert_eq!(data.as_deref(), Some(READABLE.as_bytes()));
+    }
+
+    #[test]
+    fn fallback_read_finds_no_missing_file() {
+        let (_dir, root, _) = workspace_and_outside();
+
+        assert_eq!(read_by_fallback(&root).unwrap(), None);
+    }
+
+    #[test]
+    fn fallback_read_refuses_a_link() {
+        let (_dir, root, outside) = workspace_and_outside();
+        std::fs::write(&outside, OUTSIDE_SECRET).unwrap();
+        let link = root.join(MFILE_NAME);
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let err = read_by_fallback(&root).unwrap_err();
+
+        let text = err.to_string();
+        assert!(text.contains("cannot follow a link here"), "error: {text}");
+        assert!(!text.contains("outside-secret"), "error: {text}");
+    }
+
     #[test]
     fn edit_exclusively_gives_a_new_file_the_mode_fs_write_would() {
         // Compare with a file std::fs::write creates under the same umask;
@@ -4164,5 +7027,113 @@ bash = \"true\"
         })
         .unwrap_err();
         assert!(matches!(err, Error::IO(..)), "error: {err:?}");
+    }
+
+    /// The toml examples of a reference page, each with the line its
+    /// fence opens on. A block whose first line names `user_policy.toml`
+    /// is left out: that file's `[vars]` is a policy section, not a layer.
+    fn reference_doc_toml_examples(page: &str) -> Vec<(usize, String)> {
+        let path = format!("{}/../../docs/reference/{page}", env!("CARGO_MANIFEST_DIR"));
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let mut blocks = Vec::new();
+        let mut open: Option<(usize, String)> = None;
+        for (index, line) in text.lines().enumerate() {
+            let fence = line.trim_start();
+            match open.take() {
+                None if fence == "```toml" => open = Some((index + 1, String::new())),
+                None => {}
+                Some(block) if fence.starts_with("```") => blocks.push(block),
+                Some((at, mut body)) => {
+                    // An example nested in a list item is indented.
+                    let indent = line.len() - fence.len();
+                    body.push_str(if indent >= 2 {
+                        &line[2.min(indent)..]
+                    } else {
+                        line
+                    });
+                    body.push('\n');
+                    open = Some((at, body));
+                }
+            }
+        }
+        assert!(open.is_none(), "{page}: a toml example is not closed");
+        blocks
+            .into_iter()
+            .filter(|(_, body)| !body.trim_start().starts_with("# user_policy.toml"))
+            .collect()
+    }
+
+    /// The dotted paths of every `vars` or `vars_lenient` key in `value`.
+    /// A key inside an `env_vars` table is a variable name, not a table.
+    fn retired_var_keys(value: &toml::Value, at: &str, found: &mut Vec<String>) {
+        let toml::Value::Table(table) = value else {
+            if let toml::Value::Array(items) = value {
+                for item in items {
+                    retired_var_keys(item, at, found);
+                }
+            }
+            return;
+        };
+        for (key, child) in table {
+            let path = if at.is_empty() {
+                key.clone()
+            } else {
+                format!("{at}.{key}")
+            };
+            if key == "vars" || key == "vars_lenient" {
+                found.push(path.clone());
+            }
+            if key != "env_vars" {
+                retired_var_keys(child, &path, found);
+            }
+        }
+    }
+
+    /// A schema sketch made into toml: each `<placeholder>` becomes its
+    /// bare name and each `, ...` list tail goes away. Anything else that
+    /// does not parse stays an error.
+    fn fill_sketch_placeholders(body: &str) -> String {
+        let mut filled = String::new();
+        let mut rest = body.replace(", ...", "");
+        while let Some(open) = rest.find('<') {
+            let Some(len) = rest[open..].find('>') else {
+                break;
+            };
+            let name = &rest[open + 1..open + len];
+            if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ') {
+                break;
+            }
+            filled.push_str(&rest[..open]);
+            filled.push_str(&name.replace(' ', "_"));
+            rest = rest[open + len + 1..].to_owned();
+        }
+        filled.push_str(&rest);
+        filled
+    }
+
+    // BOX-205, BOX-206: the reference pages set variables in `env_vars`
+    // only. Every example parses, or is a schema sketch with placeholders.
+    #[test]
+    fn reference_doc_examples_use_env_vars() {
+        let mut checked = 0;
+        for page in ["loadouts.md", "minimal-dot-toml.md", "tasks.md"] {
+            let examples = reference_doc_toml_examples(page);
+            assert!(!examples.is_empty(), "{page}: no toml examples");
+            for (line, body) in examples {
+                // A schema sketch with `<placeholder>` values is not toml
+                // until its placeholders are filled in. It must parse then.
+                let value = toml::from_str::<toml::Value>(&body)
+                    .or_else(|_| toml::from_str(&fill_sketch_placeholders(&body)))
+                    .unwrap_or_else(|e| panic!("{page}:{line}: the example does not parse: {e}"));
+                let mut found = Vec::new();
+                retired_var_keys(&value, "", &mut found);
+                assert!(
+                    found.is_empty(),
+                    "{page}:{line}: the example sets {found:?}, not env_vars"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
     }
 }

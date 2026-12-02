@@ -137,208 +137,10 @@ pub(crate) async fn box_delta(
     .ok()
 }
 
-pub(crate) async fn destroy_all_boxes(
-    global: &GlobalArgs,
-    client: &mut client::Client,
-    force: bool,
-) -> Result<(), anyhow::Error> {
-    use minimald_rpc::ListSessions;
-
-    let sessions = client
-        .oneshot_rpc::<ListSessions>(())
-        .await
-        .context("ListSessions RPC failed")?
-        .sessions;
-
-    if sessions.is_empty() {
-        println!("No active sessions.");
-        return Ok(());
-    }
-
-    if !force {
-        if !std::io::stdin().is_terminal() {
-            bail!("refusing to destroy all sessions without confirmation; pass --force")
-        }
-        if !confirm(&format!("Destroy all {} sessions?", sessions.len()), false)? {
-            println!("Aborted.");
-            return Ok(());
-        }
-    }
-
-    let session_count = sessions.len();
-    let mut failures = 0;
-    for session in sessions {
-        // The record carries the pair the box's registration handed back
-        // (T66), and the box id beside it, which the destroy-side withdrawal
-        // presents; a session that registered no box holds none, and the
-        // withdrawal stays silent for it. A record the daemon cannot answer
-        // destroys the session all the same — nothing is left on this path
-        // to withdraw the row by.
-        let record = get_session_record(client, &session.id.to_string())
-            .await
-            .ok()
-            .and_then(|resp| resp.record);
-        let box_addresses = record.as_ref().and_then(|record| record.box_addresses);
-        let box_id = record.as_ref().and_then(|record| record.box_id);
-        if let Err(error) = destroy_box(
-            client,
-            global,
-            session.id,
-            session.name.as_deref(),
-            box_addresses,
-            box_id,
-            force,
-        )
-        .await
-        {
-            failures += 1;
-            eprintln!(
-                "Failed to destroy session {} ({}): {error:#}",
-                session.id,
-                session.name.as_deref().unwrap_or("-")
-            );
-        }
-    }
-
-    if failures > 0 {
-        bail!("failed to destroy {failures} of {session_count} sessions")
-    }
-
-    Ok(())
-}
-
-pub(crate) async fn destroy_box(
-    client: &mut client::Client,
-    global: &GlobalArgs,
-    id: boxes::SessionId,
-    name: Option<&str>,
-    box_addresses: Option<boxes::BoxAddresses>,
-    box_id: Option<boxes::BoxId>,
-    force: bool,
-) -> Result<(), anyhow::Error> {
-    use minimald_rpc::{DestroySession, DestroySessionRequest};
-
-    let resp = client
-        .oneshot_rpc::<DestroySession>(DestroySessionRequest {
-            id,
-            only_if_unfinalized: false,
-        })
-        .await
-        .context("DestroySession RPC failed")?;
-
-    match resp {
-        minimald_rpc::Errorable::Ok(resp) => {
-            println!("Destroyed session {} ({})", id, name.unwrap_or("-"));
-            // A failed `on_destroy` hook does not stop the destroy, so it is a
-            // warning rather than an error: the session is gone either way.
-            for failure in &resp.hook_failures {
-                let (head, output) = failure.split_once('\n').unwrap_or((failure, ""));
-                eprintln!("warning: on_destroy hook {head}; the session was destroyed anyway");
-                if !output.is_empty() {
-                    eprintln!("{output}");
-                }
-            }
-            // The session is gone; the row its activation bought outlives it on
-            // the VM host daemon, and its creator withdraws it here (T66) —
-            // presenting the pair the registration handed back and the box id
-            // beside it. The id is what proves a session renamed since its
-            // registration: the host keeps the row under the name it was
-            // registered by (#1116). The id goes only with a pair: a box with
-            // no row withdraws nothing here. Best-effort: a withdrawal that
-            // cannot be made leaves the row published and warns rather than
-            // failing a destroy that already succeeded.
-            // A box that registered no row held its name in the zone instead
-            // (`host_ip`); the same destroy releases it, best-effort the same
-            // way.
-            let control_sock =
-                vm_host_control_sock(daemon_host_kind(global), global.minimal_dir.as_deref());
-            let row_id = box_addresses.and(box_id);
-            withdraw_box_row(control_sock.clone(), name, box_addresses, row_id).await;
-            release_held_box_name(control_sock, id, name, box_addresses).await;
-        }
-        minimald_rpc::Errorable::Err { error } => {
-            // Two concurrent destroys race inside the daemon, and the loser
-            // is told the session is already gone (UNKNOWN_SESSION_ID_LEAD).
-            // Under `--force` that is the goal state, so it is reported as
-            // success. Without it, the destroy fails naming the session
-            // instead of forwarding the daemon's text. Any other error is
-            // forwarded unchanged.
-            if error.starts_with(minimald_rpc::UNKNOWN_SESSION_ID_LEAD) {
-                let label = match name {
-                    Some(name) => name.to_string(),
-                    None => id.to_string(),
-                };
-                if force {
-                    println!("Session {label} is already destroyed");
-                    return Ok(());
-                }
-                bail!("session {label} is already destroyed")
-            }
-            bail!("the daemon reported an error destroying the session: {error}")
-        }
-    }
-
-    Ok(())
-}
-
-/// Stop a VM whose guest cannot be asked to shut down: the in-guest daemon
-/// did not answer, so the host stops the VMM itself. This is `minvmd stop`'s
-/// own path — best-effort guest Shutdown over the bridge socket (5 s connect
-/// deadline, so a wedged guest cannot stall this recovery), then SIGTERM to
-/// the VMM, SIGKILL after the 5 s grace, then `Stopped` — run against the
-/// host dir the CLI resolved for *this* VM, then waited on until minvmd
-/// has released the VM's alive lock.
-///
-/// The lifecycle file cannot be that wait: the stop writes `Stopped` itself,
-/// before the supervisor has reaped the VMM and exited, and a `min start` in
-/// that window finds the alive lock still held and refuses to boot.
-///
-/// Worst case, after the CLI's own attempt on the guest has given up: the
-/// 5 s grace plus the [`HOST_STOP_RELEASE_WAIT`] when the guest is not asked
-/// again, about 25 s; and when it is asked, the 5 s connect deadline on top,
-/// about 30 s — or, for a guest that completes the handshake and then hangs,
-/// the 120 s Shutdown deadline on top of that, about 150 s.
-///
-/// The CLI's own attempt comes first. A guest that accepts the connection and
-/// then never acknowledges holds `min stop --force` for the 120 s drain
-/// budget, then the 20 s wait for the VM to stop on its own, then the 25 s
-/// above: about 165 s from start to finish.
-///
-/// Only reached on a minvmd backend with `--force`, once the guest is proven
-/// unreachable; a native minimald is not a VM and keeps its own error.
-/// `quiesce_guest` is false when the CLI's own Shutdown RPC has just failed,
-/// so the guest is not asked a second time.
-///
-/// A VM that is still booting has no VMM pid the host could signal, and its
-/// supervisor would write `Running` over a `Stopped` this wrote, so that case
-/// is refused rather than reported as a host-side stop.
-pub(crate) async fn stop_wedged_vm_from_host(
-    minimal_dir: Option<PathBuf>,
-    quiesce_guest: bool,
-) -> Result<(), anyhow::Error> {
-    let host_dir = client::resolve_host_dir(minimal_dir.as_deref(), true)
-        .context("resolving the VM's provider dir for a host-side stop")?;
-    let outcome = stop_vm_from_host_at(host_dir, quiesce_guest, stop_command()).await?;
-
-    // stderr, so it survives the `>/dev/null` every scripted caller wraps
-    // `stop` in. The loss caveat is only true of a guest that was killed: one
-    // that acknowledged Shutdown drained its sessions and quiesced its volume
-    // first.
-    use minvmd::cmd::stop::HostStop;
-    match outcome {
-        HostStop::NothingSignalled => println!("Daemon is not running."),
-        HostStop::GuestAcknowledged => {
-            eprintln!("the VM was stopped from the host after its guest shut down cleanly");
-        }
-        HostStop::GuestUnacknowledged => eprintln!("{UNACKNOWLEDGED_STOP_CAVEAT}"),
-    }
-    Ok(())
-}
-
 /// Stop the VM whose state directory is `host_dir` from this machine, as
 /// `minvmd stop` does, then wait until minvmd releases the VM's alive lock.
 /// `retry` is the command a VM that is still booting is told to run again.
-/// [`stop_wedged_vm_from_host`] and `min host stop --force` share it.
+/// `min host stop --force` uses it.
 pub(crate) async fn stop_vm_from_host_at(
     host_dir: PathBuf,
     quiesce_guest: bool,
@@ -370,13 +172,6 @@ pub(crate) async fn stop_vm_from_host_at(
     .await
     .context("the host-side stop of the VM panicked")?
 }
-
-/// What `min stop --force` says after killing a VM whose guest did not
-/// acknowledge Shutdown. The volume's journal keeps its filesystem metadata
-/// consistent across the kill; it does not keep the data.
-const UNACKNOWLEDGED_STOP_CAVEAT: &str = "The VM did not respond to shutdown, so it was killed from this machine. \
-     Running sessions were killed without their shutdown steps, and recently written files \
-     may be empty or cut short. The VM disk's filesystem itself stays consistent.";
 
 /// What `min host stop --force` says after killing a VM whose guest did not
 /// acknowledge Shutdown. The same caveat as [`UNACKNOWLEDGED_STOP_CAVEAT`],
@@ -411,131 +206,6 @@ pub(crate) fn wait_for_alive_lock_released(
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     Ok(())
-}
-
-/// `min stop` for the VM this command drives: a bare `min stop` targets the
-/// default VM, so a named one must carry its `--vm` (NET-052).
-fn stop_command() -> String {
-    match client::vm_name() {
-        paths::DEFAULT_VM_NAME => "min stop".to_owned(),
-        vm => format!("min --vm {vm} stop"),
-    }
-}
-
-/// The failure `min stop` ends with when the VM's guest does not answer and
-/// `--force` was not given: `cause` under the recovery, typed so the run exits
-/// with the reserved host-unreachable code (7) rather than the unspecified 1.
-///
-/// A VM that is still booting is not answering either, but `--force` refuses
-/// it, so the hint names the retry instead of a recovery that would not work.
-pub(crate) fn wedged_vm_unreachable(
-    cause: anyhow::Error,
-    minimal_dir: Option<&std::path::Path>,
-) -> anyhow::Error {
-    // Same cheap state-file read as `cmd_stop`'s liveness probe; a state that
-    // cannot be read leaves the `--force` hint.
-    let booting = client::resolve_host_dir(minimal_dir, true)
-        .ok()
-        .and_then(|dir| minvmd::state::StateDir::new(dir).ok())
-        .and_then(|state_dir| state_dir.read_state().ok())
-        .is_some_and(|state| state.lifecycle == minvmd::lifecycle::Lifecycle::Starting);
-    let hint = if booting {
-        format!(
-            "the VM is still booting; retry `{}` once it is up",
-            stop_command()
-        )
-    } else {
-        format!(
-            "the VM is not answering; `{} --force` stops it from the host",
-            stop_command()
-        )
-    };
-    client::box_registration::HostUnreachable::over(cause, hint)
-}
-
-/// Whether the daemon can be *observed* to have stopped — the question the
-/// failed-RPC arm of [`stop_outcome`] turns on.
-///
-/// The shutdown wait, then the liveness probe this command opened with. On a VM
-/// backend the wait IS the observation — it polls the lifecycle state — but a
-/// native minimald has no lifecycle file and its wait returns at once, saying
-/// nothing, so only the probe can answer for that backend. Anything we cannot
-/// read is not a confirmed stop.
-///
-/// Which makes the recovery a VM-backend one in practice: the native probe fires
-/// once, immediately, and minimald keeps its listener bound through the 5s drain
-/// grace it takes after its accept loop exits (minimald's `SHUTDOWN_GRACE`), so
-/// a connect in that window still succeeds and reports "running". Native
-/// therefore keeps today's fail-on-RPC-error behaviour — which is right for it:
-/// a native daemon is not pid-1 and does not take the transport down with it, so
-/// the lost reply this recovers from is not a failure mode it has.
-pub(crate) async fn daemon_confirmed_stopped(
-    use_minvmd: bool,
-    minimal_dir: Option<PathBuf>,
-) -> bool {
-    // Both calls can sleep-poll, so they go on the blocking pool rather than
-    // stalling an async worker (rust-coding-standards: no blocking in an async
-    // context). A panicked probe observed nothing, which is not a confirmation.
-    tokio::task::spawn_blocking(move || {
-        autospawn::wait_for_daemon_stopped(use_minvmd, minimal_dir.as_deref()).is_ok()
-            && !autospawn::is_daemon_running(use_minvmd, minimal_dir.as_deref()).unwrap_or(true)
-    })
-    .await
-    .unwrap_or(false)
-}
-
-/// Decide what `min stop` reports, given how the `Shutdown` RPC ended, the wait
-/// an accepted shutdown runs out, and — only when the RPC itself failed —
-/// whether the daemon can nevertheless be confirmed down.
-///
-/// What `stop` promises is observable: the daemon is down. On a VM target the
-/// daemon IS the guest's pid-1, so an accepted shutdown takes the SSH transport
-/// down with it — as a *consequence of succeeding* — and the reply can be lost
-/// before the client decodes it. Gating on the transport would report failure
-/// for a stop that did exactly what was asked, so a failed RPC over a daemon
-/// that did stop is a success. A daemon still there afterwards is a real
-/// failure, and the RPC error — the one that explains what went wrong — is what
-/// the user sees.
-///
-/// Only that failure arm probes. An accepted shutdown is judged by its wait
-/// alone: the daemon acknowledges before it has finished going down, so asking
-/// again there would race its own teardown and fail stops that worked.
-///
-/// `SessionsLive` is not a lost reply but an answer: the daemon refused, and is
-/// going nowhere, so there is nothing to observe.
-pub(crate) async fn stop_outcome<W, C>(
-    resp: Result<minimald_rpc::ShutdownResponse, anyhow::Error>,
-    wait_for_stopped: W,
-    confirm_stopped: C,
-) -> Result<(), anyhow::Error>
-where
-    W: AsyncFnOnce() -> Result<(), anyhow::Error>,
-    C: AsyncFnOnce() -> bool,
-{
-    use minimald_rpc::ShutdownResponse;
-    match resp {
-        Ok(ShutdownResponse::ShuttingDown) => {
-            println!("Daemon is shutting down.");
-            wait_for_stopped().await
-        }
-        Ok(ShutdownResponse::SessionsLive) => {
-            bail!("daemon has active sessions; pass --force to shut down anyway")
-        }
-        Err(rpc_err) => {
-            if confirm_stopped().await {
-                // Say what was suppressed. Exiting 0 over a failed RPC is only
-                // sound because the daemon is observably down, and a silent
-                // recovery would leave nothing — in a terminal or in a soak
-                // log — to check that reading against. stderr, so it survives
-                // the `>/dev/null` every scripted caller wraps `stop` in.
-                eprintln!("warning: the shutdown RPC failed, but the daemon stopped: {rpc_err:#}");
-                println!("Daemon is shutting down.");
-                Ok(())
-            } else {
-                Err(rpc_err)
-            }
-        }
-    }
 }
 
 /// The line `min task run` prints when its task returns (T43). The task
@@ -602,11 +272,19 @@ pub(crate) async fn shut_down_host_daemon(
         }
         return Ok(());
     }
+    // Stopped is written by the VM host daemon under its lifecycle lock,
+    // before it exits. Waiting for the process to go too means a
+    // `minvmd status` right after this stop finds the lock free.
     let stopped = || async {
         let dir = vm_dir.clone();
-        tokio::task::spawn_blocking(move || wait_for_vm_stopped_at(&dir, HOST_STOP_RELEASE_WAIT))
-            .await
-            .unwrap_or(false)
+        tokio::task::spawn_blocking(move || {
+            wait_for_vm_stopped_at(&dir, HOST_STOP_RELEASE_WAIT)
+                && minvmd::state::StateDir::new(dir).is_ok_and(|state_dir| {
+                    wait_for_alive_lock_released(&state_dir, HOST_STOP_RELEASE_WAIT).is_ok()
+                })
+        })
+        .await
+        .unwrap_or(false)
     };
     match resp {
         Ok(ShutdownResponse::ShuttingDown) => {
@@ -662,21 +340,54 @@ fn wait_for_vm_stopped_at(dir: &std::path::Path, timeout: std::time::Duration) -
     }
 }
 
-/// The refusal of `min box rm` for a running box without `--force`
-/// (BCLI-004, BOX-019). `target` is the box as the user named it.
+/// The refusal of `min box rm` without `--force` (BCLI-004, BOX-019): for
+/// a running box, and off a terminal for a box whose files changed or could
+/// not be checked. `target` is the box as the user named it. The type keeps
+/// its name because `main` maps it to exit 2 by that name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoxRunningRefusal {
     pub(crate) target: String,
+    cause: RmRefusalCause,
+}
+
+/// Why `min box rm` without `--force` refused the box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RmRefusalCause {
+    /// The box is running.
+    Running,
+    /// The box has changed files, and no person was there to confirm.
+    ChangedFiles,
+    /// The box's files could not be checked, and no person was there to
+    /// confirm.
+    Unchecked,
 }
 
 impl BoxRunningRefusal {
     /// The exit code `min box rm` ends with on this refusal.
     pub const EXIT_CODE: u8 = 2;
 
-    /// The refusal for the box the user named `target`.
+    /// The refusal for the running box the user named `target`.
     pub fn new(target: impl Into<String>) -> Self {
         Self {
             target: target.into(),
+            cause: RmRefusalCause::Running,
+        }
+    }
+
+    /// The headless refusal for the box `target`, which has changed files.
+    pub(crate) fn changed_files(target: impl Into<String>) -> Self {
+        Self {
+            target: target.into(),
+            cause: RmRefusalCause::ChangedFiles,
+        }
+    }
+
+    /// The headless refusal for the box `target`, whose files could not be
+    /// checked for changes.
+    pub(crate) fn unchecked(target: impl Into<String>) -> Self {
+        Self {
+            target: target.into(),
+            cause: RmRefusalCause::Unchecked,
         }
     }
 }
@@ -684,11 +395,25 @@ impl BoxRunningRefusal {
 impl std::fmt::Display for BoxRunningRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let target = &self.target;
-        write!(
-            f,
-            "{target} is running. Stop it with min box stop {target}, \
-             or remove it now with min box rm {target} --force."
-        )
+        match self.cause {
+            RmRefusalCause::Running => write!(
+                f,
+                "{target} is running. Stop it with min box stop {target}, \
+                 or remove it now with min box rm {target} --force."
+            ),
+            RmRefusalCause::ChangedFiles => write!(
+                f,
+                "{target} has changed files, so it was not removed. \
+                 Removing it deletes them. \
+                 Run min box rm {target} --force to remove it anyway."
+            ),
+            RmRefusalCause::Unchecked => write!(
+                f,
+                "The files of {target} could not be checked for changes, \
+                 so it was not removed. \
+                 Run min box rm {target} --force to remove it anyway."
+            ),
+        }
     }
 }
 
@@ -836,13 +561,32 @@ fn write_stop_line(
 /// `min box rm <box> [--force]`: removes the box. A running box without
 /// `--force` is refused on stderr with exit 2 (BCLI-004): the refusal
 /// returns as a [`BoxRunningRefusal`], and the process maps it to its exit
-/// code.
+/// code. Without `--force`, a box whose files changed or could not be
+/// checked is removed only when a person confirms it on a terminal.
 pub async fn cmd_box_rm(global: &GlobalArgs, args: BoxRmArgs) -> Result<(), anyhow::Error> {
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
-    let (host, removed) = rm_box_on_hosts(hosts, &args.target, args.force).await?;
+    let mut prompt = RmPrompt {
+        no_input: global.no_input,
+        stdin_is_terminal: std::io::stdin().is_terminal(),
+        ask: Box::new(|lines: &[String], question: &str| {
+            for line in lines {
+                println!("{line}");
+            }
+            confirm(question, false)
+        }),
+    };
+    let (host, removed) = match rm_box_on_hosts(hosts, &args.target, args.force, &mut prompt).await
+    {
+        Ok(removed) => removed,
+        Err(e) if e.is::<RmAborted>() => {
+            writeln!(std::io::stdout().lock(), "Aborted.")?;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     // The box is gone. Its creator withdraws the row on the VM host
-    // daemon, or releases the name the zone held, as `destroy_box` does.
+    // daemon, or releases the name the zone held, as a box removal does.
     // Both are best-effort and warn on failure. Both go to the VM that
     // kept the box, which need not be the selected one.
     let control_sock = box_host_control_sock(&host);
@@ -853,6 +597,65 @@ pub async fn cmd_box_rm(global: &GlobalArgs, args: BoxRmArgs) -> Result<(), anyh
     // The line goes last, so a closed stdout cannot skip the cleanup above.
     writeln!(std::io::stdout().lock(), "Removed {}.", args.target)?;
     Ok(())
+}
+
+/// How `min box rm` without `--force` asks a person before it removes a
+/// box whose files changed or could not be checked.
+pub(crate) struct RmPrompt<'a> {
+    /// `--no-input`: never ask.
+    pub(crate) no_input: bool,
+    /// Whether stdin is a terminal, so a person can answer.
+    pub(crate) stdin_is_terminal: bool,
+    /// Shows the lines, then asks the question. Returns the answer.
+    #[allow(clippy::type_complexity)]
+    pub(crate) ask: Box<dyn FnMut(&[String], &str) -> Result<bool, anyhow::Error> + Send + 'a>,
+}
+
+/// The person answered no to the question of `min box rm`, so the box
+/// was not removed. `min box rm` prints `Aborted.` and exits 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RmAborted;
+
+impl std::fmt::Display for RmAborted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Aborted.")
+    }
+}
+
+impl std::error::Error for RmAborted {}
+
+/// The at-risk gate of `min box rm` for the box `target` names: proceeds
+/// under `force` or for a clean box, asks through `prompt` on a terminal,
+/// and refuses with [`BoxRunningRefusal`] (exit 2, naming `--force`) off
+/// one. A "no" returns [`RmAborted`].
+pub(crate) fn rm_gate(
+    target: &str,
+    force: bool,
+    at_risk: &AtRiskState,
+    prompt: &mut RmPrompt<'_>,
+) -> Result<(), anyhow::Error> {
+    match destroy_gate(force, at_risk, prompt.no_input, prompt.stdin_is_terminal) {
+        Ok(DestroyGate::Proceed) => Ok(()),
+        Ok(DestroyGate::Confirm) => {
+            let lines = match at_risk {
+                AtRiskState::Dirty(lines) => lines.clone(),
+                _ => vec![format!(
+                    "The files of {target} could not be checked for changes."
+                )],
+            };
+            let question = format!("Remove {target}? This permanently deletes its files.");
+            if (prompt.ask)(&lines, &question)? {
+                Ok(())
+            } else {
+                Err(RmAborted.into())
+            }
+        }
+        Err(_) => Err(match at_risk {
+            AtRiskState::Dirty(_) => BoxRunningRefusal::changed_files(target),
+            _ => BoxRunningRefusal::unchecked(target),
+        }
+        .into()),
+    }
 }
 
 /// A box that `rm_listed_box` reaped: what its creator needs to retire
@@ -868,17 +671,52 @@ pub(crate) struct RemovedBox {
 }
 
 /// Resolves the address `target` over `hosts` and reaps that box on the
-/// host that keeps it, as [`rm_listed_box`] does. Returns that host and
-/// the box it reaped.
+/// host that keeps it, as [`rm_listed_box`] does, after [`rm_preflight`]
+/// with `prompt`. Returns that host and the box it reaped.
 pub(crate) async fn rm_box_on_hosts(
     hosts: Vec<crate::cmd::list::LocalHost>,
     target: &str,
     force: bool,
+    prompt: &mut RmPrompt<'_>,
 ) -> Result<(crate::cmd::list::LocalHost, RemovedBox), anyhow::Error> {
     let ResolvedBox { host, box_id } = resolve_box_on_hosts(hosts, target, "box rm").await?;
     let mut client = gated_box_host_client(&host).await?;
+    rm_preflight(&mut client, box_id, target, force, prompt).await?;
     let removed = rm_listed_box(&mut client, box_id, target, force).await?;
     Ok((host, removed))
+}
+
+/// The gate every rm path runs before [`rm_listed_box`], so `min box rm`,
+/// `min session rm` and `min task rm` refuse the same boxes. Without
+/// `force`, a running box is refused first, and then the box's changed
+/// files go through [`rm_gate`] with `prompt`. Under `force` it does
+/// nothing.
+pub(crate) async fn rm_preflight(
+    client: &mut client::Client,
+    box_id: boxes::SessionId,
+    target: &str,
+    force: bool,
+    prompt: &mut RmPrompt<'_>,
+) -> Result<(), anyhow::Error> {
+    if force {
+        return Ok(());
+    }
+    // The running refusal comes before the question: a running box is
+    // never asked about.
+    crate::output::record_box_id(&box_id.to_string());
+    let running = list_box_records(client, None)
+        .await?
+        .iter()
+        .any(|entry| entry.box_id == box_id && entry.state == "running");
+    if running {
+        return Err(BoxRunningRefusal::new(target).into());
+    }
+    // Until gominimal/inbox#1295, the daemon answers `Unavailable` for a
+    // box with no live host. So `box_delta` gets `Unavailable` here and
+    // `at_risk` is `Unknowable`.
+    let at_risk = assess_at_risk(box_delta(client, box_id).await);
+    tracing::debug!(r#box = target, ?at_risk, "rm checked the box's files");
+    rm_gate(target, force, &at_risk, prompt)
 }
 
 /// Reaps the box `id`, which the address `target` resolved to, as BOX-019
@@ -945,29 +783,39 @@ pub(crate) async fn rm_listed_box(
     })
 }
 
-/// The daemon's refusal of a rename (BOX-010): a running box on the host
-/// holds the name, or the name is reserved. The text is the daemon's, and
-/// names the holder. `min box rename` ends with exit 2 on it (BCLI-058).
+/// The daemon's refusal of a rename (BOX-007, BOX-010): the name breaks
+/// a naming rule, or another box on the host has it, in any state. The
+/// text is the daemon's. It names the holder only when the person may read
+/// that box. `min box rename` ends with [`Self::exit_code`]: 3 for a naming
+/// rule, 2 for a taken name (BCLI-058).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoxRenameRefusal {
     pub(crate) message: String,
+    pub(crate) exit_code: u8,
 }
 
 impl BoxRenameRefusal {
-    /// The exit code `min box rename` ends with on this refusal.
-    pub const EXIT_CODE: u8 = 2;
+    /// The exit code `min box rename` ends with when another box has the
+    /// name.
+    pub const EXIT_CODE: u8 = minimald_rpc::HeldNameRefusal::EXIT_CODE;
 
-    /// The lead of the daemon's text when a running box holds the name, as
-    /// `boxes::box_name::RenameRefusal::HeldByRunning` spells it.
-    const HELD_LEAD: &'static str = "The running session `";
+    /// The exit code `min box rename` ends with when the name breaks a
+    /// naming rule (BOX-007).
+    pub const NAME_RULE_EXIT_CODE: u8 = minimald_rpc::NAME_RULE_EXIT_CODE;
+
+    /// The exit code `min box rename` ends with on this refusal.
+    #[must_use]
+    pub fn exit_code(&self) -> u8 {
+        self.exit_code
+    }
 
     /// The refusal a `RenameSession` error carries, or `None` when the
-    /// error is any other failure.
-    fn from_error(error: &str) -> Option<Self> {
-        let reserved = boxes::box_name::RenameRefusal::Reserved.to_string();
-        let held = error.starts_with(Self::HELD_LEAD) && error.contains(" holds the name `");
-        (held || error == reserved).then(|| Self {
+    /// error is any other failure. The reply's text carries its exit code
+    /// ([`minimald_rpc::rename_refusal_exit_code`]).
+    pub(crate) fn from_error(error: &str) -> Option<Self> {
+        minimald_rpc::rename_refusal_exit_code(error).map(|exit_code| Self {
             message: error.to_owned(),
+            exit_code,
         })
     }
 }
@@ -999,6 +847,7 @@ pub async fn cmd_box_rename(global: &GlobalArgs, args: BoxRenameArgs) -> Result<
         &mut out,
         resolved.box_id,
         &args.target,
+        record.as_ref().and_then(|r| r.name.as_deref()),
         &args.new_name,
     )
     .await?;
@@ -1010,13 +859,15 @@ pub async fn cmd_box_rename(global: &GlobalArgs, args: BoxRenameArgs) -> Result<
 }
 
 /// Renames the box `id`, which the address `target` resolved to, to
-/// `new_name`, as BOX-010 defines. Writes one line to `out`. The daemon's
-/// refusal returns as a [`BoxRenameRefusal`].
+/// `new_name`, as BOX-010 defines. Writes one line to `out`, which names
+/// the box by `old_name`, the name its record held, and its id. The
+/// daemon's refusal returns as a [`BoxRenameRefusal`].
 pub(crate) async fn rename_listed_box(
     client: &mut client::Client,
     out: &mut impl std::io::Write,
     id: boxes::SessionId,
     target: &str,
+    old_name: Option<&str>,
     new_name: &str,
 ) -> Result<(), anyhow::Error> {
     use minimald_rpc::{Errorable, RenameSession, RenameSessionRequest};
@@ -1032,7 +883,12 @@ pub(crate) async fn rename_listed_box(
     match answer {
         Errorable::Ok(_) => {
             tracing::info!(verb = "box rename", box_id = %id, outcome = "renamed");
-            writeln!(out, "Renamed {target} to {new_name}.")?;
+            match old_name {
+                Some(old) if !old.is_empty() => {
+                    writeln!(out, "Renamed box {old} ({id}) to {new_name}.")?;
+                }
+                _ => writeln!(out, "Renamed box {id} to {new_name}.")?,
+            }
             Ok(())
         }
         Errorable::Err { error } => {
@@ -1057,7 +913,9 @@ pub async fn cmd_box_restart(
     ensure_daemon(global)?;
     let hosts = crate::cmd::list::local_hosts(global)?;
     let mut out = std::io::stdout().lock();
-    restart_box_on_hosts(hosts, &mut out, &args.target).await?;
+    let restarted = restart_box_on_hosts(hosts, &mut out, &args.target).await?;
+    // NET-169: a box with no row for its builds gets one here.
+    register_missing_build_row(&restarted.host, restarted.box_id).await;
     Ok(())
 }
 
@@ -1231,15 +1089,49 @@ pub(crate) fn prune_question(
         None => "box".to_owned(),
     };
     match older_than {
-        Some(age) => {
-            let secs = age.as_secs();
-            let (n, unit) = [(86_400, 'd'), (3_600, 'h'), (60, 'm')]
-                .into_iter()
-                .find(|(size, _)| secs > 0 && secs % size == 0)
-                .map_or((secs, 's'), |(size, unit)| (secs / size, unit));
-            format!("Remove every {what} that stopped or exited at least {n}{unit} ago?")
-        }
+        Some(age) => format!(
+            "Remove every {what} that stopped or exited at least {} ago?",
+            age_label(age)
+        ),
         None => format!("Remove every stopped or exited {what}?"),
+    }
+}
+
+/// `age` in the largest whole unit `--older-than` takes: `7d`, `12h`,
+/// `30m`, else seconds.
+fn age_label(age: std::time::Duration) -> String {
+    let secs = age.as_secs();
+    let (n, unit) = [(86_400, 'd'), (3_600, 'h'), (60, 'm')]
+        .into_iter()
+        .find(|(size, _)| secs > 0 && secs.is_multiple_of(*size))
+        .map_or((secs, 's'), |(size, unit)| (secs / size, unit));
+    format!("{n}{unit}")
+}
+
+/// The selectors a `min box prune` passed, as its lines name them. The
+/// `--parent` value prints as the person wrote it. The `--older-than` age
+/// prints in the largest whole unit it takes, as [`age_label`] gives it and
+/// as the prune question names it: `--older-than 168h` prints as `7d`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct PruneSelectors<'a> {
+    /// The `--older-than` age, which the flag's parser already turned into
+    /// a duration.
+    pub older_than: Option<std::time::Duration>,
+    /// The `--parent` box as the person wrote it.
+    pub parent: Option<&'a str>,
+}
+
+impl PruneSelectors<'_> {
+    /// The flags and their values, as `--older-than 7d and --parent web`,
+    /// or `None` when the prune passed neither.
+    fn flags(&self) -> Option<String> {
+        let flags: Vec<String> = self
+            .older_than
+            .map(|age| format!("--older-than {}", age_label(age)))
+            .into_iter()
+            .chain(self.parent.map(|parent| format!("--parent {parent}")))
+            .collect();
+        (!flags.is_empty()).then(|| flags.join(" and "))
     }
 }
 
@@ -1302,7 +1194,11 @@ pub async fn cmd_box_prune(global: &GlobalArgs, args: BoxPruneArgs) -> Result<()
         failed_hosts = tally.failed_hosts.len(),
         outcome = "pruned"
     );
-    finish_prune(&tally, &mut out, &mut err)
+    let selectors = PruneSelectors {
+        older_than: args.older_than,
+        parent: args.parent.as_deref(),
+    };
+    finish_prune(&tally, selectors, &mut out, &mut err)
 }
 
 /// Whether `min box prune` removes the boxes that match or, under
@@ -1391,9 +1287,11 @@ pub(crate) async fn prune_hosts(
 
 /// Ends `min box prune` from its `tally`: one line on `err` for each host it
 /// could not prune, then an error that counts the boxes and the hosts that
-/// failed. With no failure and nothing removed, it says so on `out`.
+/// failed. With no failure and nothing removed, it says so on `out`, and
+/// names the `selectors` the prune passed.
 pub(crate) fn finish_prune(
     tally: &PruneTally,
+    selectors: PruneSelectors<'_>,
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<(), anyhow::Error> {
@@ -1425,10 +1323,16 @@ pub(crate) fn finish_prune(
         bail!("{}", summary.join(" "));
     }
     if tally.reaped == 0 {
-        writeln!(
-            out,
-            "No stopped or exited box matched, so nothing was removed."
-        )?;
+        match selectors.flags() {
+            Some(flags) => writeln!(
+                out,
+                "No stopped or exited box matched {flags}, so nothing was removed."
+            )?,
+            None => writeln!(
+                out,
+                "No stopped or exited box matched, so nothing was removed."
+            )?,
+        }
     }
     Ok(())
 }
@@ -1579,49 +1483,6 @@ fn write_prune_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The destroy race's loser: a second destroy of an already-destroyed
-    /// session is told so by the daemon ("no session with ID ...") — the
-    /// goal state, not a failure. Under `--force` the destroy reports it and
-    /// succeeds; without, it fails naming the session.
-    #[tokio::test]
-    async fn a_destroy_of_an_already_destroyed_session_reports_it() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let ssh_sock = dir.path().join("ssh.sock");
-        let server = minimald::test_harness::TestServer::new().await;
-        server.listen_on_uds(&ssh_sock).await;
-        let project = tempfile::TempDir::new().unwrap();
-        let mut daemon = server.connect().await;
-        let id = minimald::test_harness::create_configured_session(
-            &mut daemon,
-            "web",
-            project.path().to_str().unwrap(),
-        )
-        .await;
-        let mut client = client::Client::connect(&ssh_sock).await.unwrap();
-        let global = GlobalArgs::default();
-
-        // The first destroy wins the race.
-        destroy_box(&mut client, &global, id, Some("web"), None, None, false)
-            .await
-            .expect("the first destroy succeeds");
-
-        // The loser is told the session is already gone: under `--force`
-        // that is the goal state, reported and not a failure.
-        destroy_box(&mut client, &global, id, Some("web"), None, None, true)
-            .await
-            .expect("a forced destroy of a destroyed session succeeds");
-
-        // Without `--force` the same answer is an error — one that names
-        // the session rather than forwarding the daemon's internals.
-        let err = destroy_box(&mut client, &global, id, Some("web"), None, None, false)
-            .await
-            .expect_err("an unforced destroy of a destroyed session fails");
-        assert!(
-            err.to_string().contains("web is already destroyed"),
-            "the error names the session: {err}"
-        );
-    }
 
     /// The id of the box the host lists under `name`.
     async fn listed_id(client: &mut client::Client, name: &str) -> boxes::SessionId {
@@ -1822,8 +1683,9 @@ mod tests {
     }
 
     // BCLI-058: `min box rename` renames the box as BOX-010 defines. A name
-    // a running box holds is refused with exit 2, and the refusal names the
-    // holder. The reserved name `self` is refused too.
+    // another box holds is refused with exit 2. These boxes record no
+    // creator, so the caller may not read the holder, and the refusal names
+    // only the name (BOX-163). The reserved name `self` is refused too.
     #[tokio::test]
     async fn box_rename_renames_as_box_010() {
         let log = minimald::test_harness::captured_log();
@@ -1831,10 +1693,13 @@ mod tests {
 
         let web = listed_id(&mut client, "web").await;
         let mut out = Vec::new();
-        rename_listed_box(&mut client, &mut out, web, "web", "front")
+        rename_listed_box(&mut client, &mut out, web, "web", Some("web"), "front")
             .await
             .expect("the rename succeeds");
-        assert_eq!(String::from_utf8(out).unwrap(), "Renamed web to front.\n");
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("Renamed box web ({web}) to front.\n")
+        );
         assert_eq!(listed_state(&mut client, "web").await, None);
         assert_eq!(listed_id(&mut client, "front").await, web);
         assert!(
@@ -1844,32 +1709,75 @@ mod tests {
         );
 
         // The running box `front` holds the name, so `api` cannot take it.
+        // Its record names no creator, so the refusal hides it.
         let api = listed_id(&mut client, "api").await;
         let mut out = Vec::new();
-        let err = rename_listed_box(&mut client, &mut out, api, "api", "front")
+        let err = rename_listed_box(&mut client, &mut out, api, "api", Some("api"), "front")
             .await
             .expect_err("a held name is refused");
         let refusal = err
             .downcast_ref::<BoxRenameRefusal>()
             .unwrap_or_else(|| panic!("the refusal is typed: {err:#}"));
-        assert_eq!(BoxRenameRefusal::EXIT_CODE, 2);
-        let text = refusal.to_string();
-        assert!(text.contains(&web.to_string()), "names the holder: {text}");
-        assert!(text.contains("`front`"), "names the holder: {text}");
+        assert_eq!(refusal.exit_code(), 2);
+        assert_eq!(
+            refusal.to_string(),
+            "The name `front` is taken. Choose another name."
+        );
         assert!(out.is_empty());
         assert_eq!(listed_id(&mut client, "api").await, api);
 
         // `self` is reserved.
-        let err = rename_listed_box(&mut client, &mut Vec::new(), api, "api", "self")
-            .await
-            .expect_err("`self` is refused");
-        assert!(err.downcast_ref::<BoxRenameRefusal>().is_some(), "{err:#}");
+        let err = rename_listed_box(
+            &mut client,
+            &mut Vec::new(),
+            api,
+            "api",
+            Some("api"),
+            "self",
+        )
+        .await
+        .expect_err("`self` is refused");
+        let refusal = err
+            .downcast_ref::<BoxRenameRefusal>()
+            .unwrap_or_else(|| panic!("the refusal is typed: {err:#}"));
+        assert_eq!(refusal.exit_code(), 3, "{err:#}");
 
         // Any other daemon error is not the refusal.
         assert_eq!(
             BoxRenameRefusal::from_error("session is already named `api`"),
             None
         );
+    }
+
+    // BCLI-058, BOX-007: `min box rename` to a name that breaks a naming
+    // rule ends with exit 3, and the box keeps its name. The daemon refuses
+    // it before it reads any other box.
+    #[tokio::test]
+    async fn box_rename_bad_name_exits_3() {
+        let (_server, _dir, _project, mut client) = daemon_with_boxes(&["web"]).await;
+        let web = listed_id(&mut client, "web").await;
+        for bad in [
+            "self",
+            "LOCALHOST",
+            "a b",
+            "-web",
+            "0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b",
+        ] {
+            let mut out = Vec::new();
+            let err = rename_listed_box(&mut client, &mut out, web, "web", Some("web"), bad)
+                .await
+                .expect_err(bad);
+            let refusal = err
+                .downcast_ref::<BoxRenameRefusal>()
+                .unwrap_or_else(|| panic!("{bad}: the refusal is typed: {err:#}"));
+            assert_eq!(refusal.exit_code(), 3, "{bad}: {err:#}");
+            assert_eq!(refusal.exit_code(), BoxRenameRefusal::NAME_RULE_EXIT_CODE);
+            let text = refusal.to_string();
+            assert!(text.starts_with("Cannot name a box `"), "{text}");
+            assert!(text.ends_with(" Choose another name."), "{text}");
+            assert!(out.is_empty());
+        }
+        assert_eq!(listed_id(&mut client, "web").await, web);
     }
 
     // BCLI-061: `min box prune` asks for BOX-021's prune, with the
@@ -2045,7 +1953,8 @@ mod tests {
         );
 
         let mut err = Vec::new();
-        let summary = finish_prune(&tally, &mut out, &mut err).expect_err("a host failed");
+        let summary = finish_prune(&tally, PruneSelectors::default(), &mut out, &mut err)
+            .expect_err("a host failed");
         let err = String::from_utf8(err).unwrap();
         assert!(err.starts_with("Could not prune host broken0: "), "{err}");
         assert_eq!(err.lines().count(), 1, "{err}");
@@ -2057,8 +1966,13 @@ mod tests {
             pruned_hosts: 1,
             ..PruneTally::default()
         };
-        let summary =
-            finish_prune(&one_failed, &mut Vec::new(), &mut Vec::new()).expect_err("a box failed");
+        let summary = finish_prune(
+            &one_failed,
+            PruneSelectors::default(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .expect_err("a box failed");
         assert_eq!(summary.to_string(), "Prune could not remove 1 of 1 box.");
     }
 

@@ -16,6 +16,7 @@
 #   curl … | sh -s -- unstable          # pick a non-default target
 #   curl … | sh -s -- --version 0.6.0   # install a staged version, no pointer
 #   curl … | sh -s -- --force-stop      # stop live sessions without asking
+#   curl … | sh -s -- --skip-state-archive  # upgrade from 0.7 without the state copy
 #   curl … | sh -s -- --uninstall       # remove what a prior run installed
 #
 # An upgrade must stop the running daemon before it swaps its binaries.
@@ -186,12 +187,24 @@ shq() {
 }
 
 # $HOME-relative display path: the card and the table are meant to be read, and
-# an absolute /Users/... prefix on every line is noise.
+# an absolute /Users/... prefix on every line is noise. A path resolved with
+# `pwd -P` (a symlinked state's target) starts with the physical $HOME, which
+# differs from $HOME when $HOME runs through a link (/home -> /var/home on
+# Fedora Atomic), so that prefix takes the ~ as well.
 tilde() {
     case "$1" in
-        "$HOME"/*) printf '~%s\n' "${1#"$HOME"}" ;;
-        *)         printf '%s\n' "$1" ;;
+        "${HOME:-}"/*) printf '~%s\n' "${1#"$HOME"}"; return ;;
     esac
+    if [ -z "${home_phys+x}" ]; then
+        home_phys="$(cd -P "${HOME:-/nonexistent}" 2>/dev/null && pwd -P)" || home_phys=
+        [ "$home_phys" != / ] || home_phys=
+    fi
+    if [ -n "$home_phys" ]; then
+        case "$1" in
+            "$home_phys"/*) printf '~%s\n' "${1#"$home_phys"}"; return ;;
+        esac
+    fi
+    printf '%s\n' "$1"
 }
 
 # The mark, character-for-character the one in the README's session demo
@@ -246,6 +259,13 @@ version_set=0
 if [ -n "${MINIMAL_INSTALL_FORCE_STOP:-}" ]; then
     force_stop=1
 fi
+# An upgrade from 0.7 copies the box state aside before it swaps the
+# binaries (see archive_box_state). --skip-state-archive, or a non-empty
+# MINIMAL_INSTALL_SKIP_STATE_ARCHIVE, upgrades without the copy.
+skip_state_archive=0
+if [ -n "${MINIMAL_INSTALL_SKIP_STATE_ARCHIVE:-}" ]; then
+    skip_state_archive=1
+fi
 if [ "${1-}" = "--uninstall" ]; then
     MODE=uninstall
     shift
@@ -268,6 +288,7 @@ else
     while [ "$argn" -gt 0 ]; do
         case "$1" in
             --force-stop) force_stop=1 ;;
+            --skip-state-archive) skip_state_archive=1 ;;
             --version)
                 case "${2-}" in
                     ''|-*) die "--version needs a value (e.g. --version 0.6.0)" ;;
@@ -363,6 +384,30 @@ resolve_prefix() {
         state) printf '%s\n' "${XDG_STATE_HOME:-$HOME/.local/state}/minimal" ;;
         cache) printf '%s\n' "${XDG_CACHE_HOME:-$HOME/.cache}/minimal" ;;
         *)     die "unknown dest prefix token: $1" ;;
+    esac
+}
+
+# The data/state/cache directory the runtime itself writes, which --purge
+# removes alongside the resolve_prefix one. Mirrors crates/paths
+# (minimal_data_dir, minimal_state_dir, minimal_cache_dir): an XDG variable
+# counts only when it is an absolute path, as the XDG spec says and the runtime
+# does, and the macOS cache is ~/Library/Caches/minimal whatever XDG_CACHE_HOME
+# says, because the runtime takes it from the platform cache directory.
+runtime_dir() {
+    case "$1" in
+        data)  _rd_xdg="${XDG_DATA_HOME:-}";  _rd_home="$HOME/.local/share" ;;
+        state) _rd_xdg="${XDG_STATE_HOME:-}"; _rd_home="$HOME/.local/state" ;;
+        cache)
+            if [ "$os" = darwin ]; then
+                printf '%s\n' "$HOME/Library/Caches/minimal"
+                return 0
+            fi
+            _rd_xdg="${XDG_CACHE_HOME:-}"; _rd_home="$HOME/.cache" ;;
+        *)     die "unknown runtime dir token: $1" ;;
+    esac
+    case "$_rd_xdg" in
+        /*) printf '%s\n' "$_rd_xdg/minimal" ;;
+        *)  printf '%s\n' "$_rd_home/minimal" ;;
     esac
 }
 
@@ -480,8 +525,10 @@ maybe_remove_finalize_install() {
         # Minimal.app is the app bundle the service's program is installed
         # in, a directory (so the remedy removes it, and only it and the
         # .old a replaced bundle leaves, with -r); the bare minzoned is where
-        # an install from before the bundle put the program.
-        _ns_files="/etc/resolver/min.internal /Library/LaunchDaemons/dev.gominimal.zone.plist /Library/PrivilegedHelperTools/Minimal.app /Library/PrivilegedHelperTools/Minimal.app.old /Library/PrivilegedHelperTools/minzoned /Library/LaunchDaemons/dev.minimal.local-range.plist /Library/PrivilegedHelperTools/dev.minimal.local-range"
+        # an install from before the bundle put the program. The logcap
+        # plist and /private/var/log/minimal are the service's log and the
+        # unit that caps its size; the log directory goes with -r too.
+        _ns_files="/etc/resolver/min.internal /Library/LaunchDaemons/dev.gominimal.zone.plist /Library/PrivilegedHelperTools/Minimal.app /Library/PrivilegedHelperTools/Minimal.app.old /Library/PrivilegedHelperTools/minzoned /Library/LaunchDaemons/dev.minimal.local-range.plist /Library/PrivilegedHelperTools/dev.minimal.local-range /Library/LaunchDaemons/dev.gominimal.zone.logcap.plist /private/var/log/minimal/minzoned.log /private/var/log/minimal"
         _ns_paths="$_ns_files"
         _ns_chan="$_fi_root/Library/Application Support/minimal/run/answerer.sock"
     else
@@ -495,13 +542,17 @@ maybe_remove_finalize_install() {
     _ns_rm_r=
     for _ns_p in $_ns_files; do
         case "$_ns_p" in
-            */Minimal.app|*/Minimal.app.old) _ns_rm_r="$_ns_rm_r $(shq "$_fi_root$_ns_p")" ;;
+            */Minimal.app|*/Minimal.app.old|*/var/log/minimal) _ns_rm_r="$_ns_rm_r $(shq "$_fi_root$_ns_p")" ;;
             *) _ns_rm="$_ns_rm $(shq "$_fi_root$_ns_p")" ;;
         esac
     done
     _ns_rm="$_ns_rm $(shq "$_ns_chan")"
     if [ "$os" = darwin ]; then
-        _ns_undo="sudo launchctl bootout system/dev.gominimal.zone; sudo launchctl bootout system/dev.minimal.local-range; sudo rm -f$_ns_rm; sudo rm -rf$_ns_rm_r; sudo rmdir $(shq "${_ns_chan%/*}") $(shq "$_fi_root/Library/Application Support/minimal") 2>/dev/null || true"
+        # The local range unit added 127.0.64.1-254 to lo0. The aliases go
+        # with it, unless a VM is running: its boxes use them. pgrep -q and
+        # bare names keep the line free of unquoted paths. /etc/resolver and
+        # /Library/PrivilegedHelperTools go only when empty (rmdir).
+        _ns_undo="sudo launchctl bootout system/dev.gominimal.zone; sudo launchctl bootout system/dev.minimal.local-range; sudo launchctl bootout system/dev.gominimal.zone.logcap; sudo rm -f$_ns_rm; sudo rm -rf$_ns_rm_r; if pgrep -qx minvmd; then echo 'note: the loopback IPs boxes use stay on lo0 while a VM is running. Stop every VM, then run this line again.' >&2; else i=1; while [ \$i -le 254 ]; do sudo ifconfig lo0 -alias 127.0.64.\$i 2>/dev/null; i=\$((i + 1)); done; fi; sudo rmdir $(shq "${_ns_chan%/*}") $(shq "$_fi_root/Library/Application Support/minimal") $(shq "$_fi_root/etc/resolver") $(shq "$_fi_root/Library/PrivilegedHelperTools") 2>/dev/null || true"
     else
         _ns_undo="sudo systemctl disable --now minzoned.socket minzoned.service; sudo rm -f$_ns_rm; sudo systemctl daemon-reload; sudo systemctl reset-failed minzoned.socket minzoned.service; [ ! -e $(shq "$_fi_root/sys/class/net/minzone0") ] || { sudo resolvectl revert minzone0; sudo ip link del minzone0; }; sudo rmdir $(shq "${_ns_chan%/*}") $(shq "$_lib_dir") 2>/dev/null || true"
     fi
@@ -509,6 +560,7 @@ maybe_remove_finalize_install() {
     # --undo` removes; the manual remedy, one root command line per item.
     _fi_list=
     _fi_owned=
+    _fi_dns=
     _fi_undo=
     _aa_unowned=
     _qb_found=
@@ -516,6 +568,7 @@ maybe_remove_finalize_install() {
         if [ -e "$_fi_root$_ns_p" ]; then
             _fi_list="the host DNS setup ($_ns_p)"
             _fi_owned=1
+            _fi_dns=1
             _fi_undo="      $_ns_undo"
             break
         fi
@@ -645,6 +698,9 @@ maybe_remove_finalize_install() {
     if [ -n "$_fi_owned" ]; then
         say "  \`min finalize-install --undo\` removes what min finalize-install installed, while min"
         say "  is installed. With min gone, remove everything listed with:"
+        if [ "$os" = darwin ] && [ -n "$_fi_dns" ]; then
+            say "  The DNS service (launchd job dev.gominimal.zone) keeps running until these commands run."
+        fi
     else
         say "  it was installed separately with root; remove it too with:"
     fi
@@ -652,6 +708,68 @@ maybe_remove_finalize_install() {
 }
 
 # --- Uninstall (walk the install record and undo it) -----------------------
+
+# A path with `.`, `..` and repeated slashes folded away, by text alone: no
+# component has to exist, so a dangling link's target folds too. A `..` above
+# `/` stays at `/`. Absolute paths only.
+fold_path() {
+    printf '%s\n' "$1" | awk -F/ '{
+        n = 0
+        for (i = 2; i <= NF; i++) {
+            if ($i == "" || $i == ".") continue
+            if ($i == "..") { if (n > 0) n--; continue }
+            part[++n] = $i
+        }
+        out = ""
+        for (i = 1; i <= n; i++) out = out "/" part[i]
+        print (out == "" ? "/" : out)
+    }'
+}
+
+# The pre-rewrite installer linked `minimal` and `minctl` in the bin dir into
+# ~/.minimal/shim/. This installer places neither name, so after an upgrade
+# those links dangle and typing either name fails with "No such file or
+# directory" (R9.5). Remove a link only while its target, read from the bin
+# dir's physical path when it is relative and folded with fold_path, lies
+# inside ~/.minimal/shim/. $HOME is matched as spelled and as its physical path. Any
+# other link or file at those names is the user's. The shim tree itself is
+# not touched. Sets shim_links_removed for the uninstall summary.
+remove_shim_links() {
+    shim_links_removed=0
+    _sl_phys="$(cd "$HOME" 2>/dev/null && pwd -P)" || _sl_phys=
+    # A relative target climbs from where the bin dir really is, so it is
+    # read from the bin dir's physical path.
+    _sl_base="$(cd "$bindir" 2>/dev/null && pwd -P)" || _sl_base="$bindir"
+    for _sl in minimal minctl; do
+        _sl_path="$bindir/$_sl"
+        [ -L "$_sl_path" ] || continue
+        _sl_to="$(readlink "$_sl_path")" || continue
+        case "$_sl_to" in
+            /*) ;;
+            *) _sl_to="$_sl_base/$_sl_to" ;;
+        esac
+        _sl_to="$(fold_path "$_sl_to")"
+        _sl_in=0
+        # Quoted, one value each: an unquoted list would glob a $HOME that
+        # holds `*`, `?` or `[`.
+        for _sl_home in "$HOME" "$_sl_phys"; do
+            [ -n "$_sl_home" ] || continue
+            case "$_sl_to" in
+                "$(fold_path "$_sl_home")/.minimal/shim/"*) _sl_in=1 ;;
+            esac
+        done
+        [ "$_sl_in" -eq 1 ] || continue
+        if [ "$dry_run" -eq 1 ]; then
+            row "old $_sl link" "would remove" "$(tilde "$_sl_path")"
+            shim_links_removed=$((shim_links_removed + 1))
+        elif rm -f "$_sl_path" 2>/dev/null; then
+            row "old $_sl link" removed "$(tilde "$_sl_path")"
+            shim_links_removed=$((shim_links_removed + 1))
+        else
+            say "  warning: could not remove $(tilde "$_sl_path"), a link into ~/.minimal/shim"
+        fi
+    done
+}
 
 # Offline teardown driven solely by the local install record. The record
 # is a tab-delimited table of `component<TAB>dest<TAB>manifest-hash<TAB>installed-hash`
@@ -668,8 +786,15 @@ do_uninstall() {
 
     # No record means nothing to undo (or it is already gone). Absence is
     # success, so a second --uninstall is a clean no-op.
+    # The shim installer's links (R9.5) are not in any record, so they are
+    # handled here too.
     if [ ! -f "$record" ]; then
-        say "uninstall: nothing to uninstall (no install record at $(tilde "$record"))"
+        remove_shim_links
+        if [ "$shim_links_removed" -eq 0 ]; then
+            say "uninstall: nothing to uninstall (no install record at $(tilde "$record"))"
+        else
+            say "uninstall: no install record at $(tilde "$record"), so nothing else to uninstall"
+        fi
         return 0
     fi
     say ""
@@ -780,6 +905,10 @@ do_uninstall() {
         strip_rc_block "$_rc" || kept_rc=1
     done
 
+    # The shim installer's leftover links (R9.5), counted as removed.
+    remove_shim_links
+    removed=$((removed + shim_links_removed))
+
     # The `min` registration also lives on inside zsh's compinit dump
     # (see zcompdump above); left behind, the first `min <tab>` in every new
     # zsh fails with "function definition file not found". Dropped only when
@@ -816,16 +945,28 @@ do_uninstall() {
 
     # --purge additionally deletes the minimal-owned trees wholesale (build
     # cache included); they live at fixed .../minimal paths the tool owns. It
-    # never removes files outside those roots.
+    # never removes files outside those roots. Each tree is purged both where
+    # the installer resolves it and where the runtime writes it (runtime_dir):
+    # on macOS the runtime's cache is ~/Library/Caches/minimal, not the
+    # installer's XDG path. Only an absolute .../minimal path is purged, so a
+    # relative XDG value never resolves against the current directory.
     if [ "$uninstall_purge" -eq 1 ]; then
         for p in data state cache; do
-            d="$(resolve_prefix "$p")"
-            [ -d "$d" ] || continue
-            if [ "$dry_run" -eq 1 ]; then
-                say "  would purge $d"
-            else
-                rm -rf "$d"
-            fi
+            _pg_inst="$(resolve_prefix "$p")"
+            _pg_run="$(runtime_dir "$p")"
+            [ "$_pg_run" != "$_pg_inst" ] || _pg_run=
+            for d in "$_pg_inst" "$_pg_run"; do
+                case "$d" in
+                    /*/minimal) ;;
+                    *) continue ;;
+                esac
+                [ -d "$d" ] || continue
+                if [ "$dry_run" -eq 1 ]; then
+                    say "  would purge $d"
+                else
+                    rm -rf "$d"
+                fi
+            done
         done
     fi
 
@@ -899,6 +1040,89 @@ do_uninstall() {
 # this inside the component loop).
 sessions_live_msg='daemon has active sessions'
 
+# A `min` from this release on has no bare `min stop`: `min host stop <host>`
+# stops each running box on that host, then its daemon. It refuses nothing, so
+# min_stop makes its own running-box check before a graceful stop, and refuses
+# with $sessions_live_msg as bare `min stop` did. A listing that fails proves
+# nothing, so it refuses too, with $boxes_unknown_msg. A box list fails on a
+# version skew, which is the post-swap case, so a failed listing never ends a
+# box without consent. A listing that could not reach a host exits 0 but
+# leaves that host's boxes out, so it counts as a failed listing. A failed
+# `min host list` names no host to stop, so min_stop refuses with
+# $hosts_unknown_msg, with or without --force. An older `min`, without
+# `min host stop`, still gets bare `min stop`.
+boxes_unknown_msg='daemon did not list its boxes'
+hosts_unknown_msg='min host list failed'
+# What `min box list` prints on stderr for a host it could not reach.
+host_unreached_msg='its boxes are not listed'
+
+# Succeeds when the `min` on disk has `min host stop`.
+min_has_host_stop() {
+    "$bindir/min" host stop --help >/dev/null 2>&1 </dev/null
+}
+
+# The local hosts that are not stopped, one name per line. A row of `min host
+# list` is `HOST PROVIDER STATE`. The header and the notes after the rows do
+# not name a provider, and the box `min` runs in (local-box) is never stopped.
+# Fails when `min host list` fails.
+live_hosts() {
+    _hl="$("$bindir/min" host list 2>/dev/null </dev/null)" || return 1
+    printf '%s\n' "$_hl" \
+        | awk 'NR > 1 && $2 ~ /^local(-minvmd)?$/ && $3 != "stopped" { print $1 }'
+}
+
+# min_stop [--force]: stop the daemons the `min` on disk talks to. Its output
+# and exit status are those of the stop, as bare `min stop` gave them.
+min_stop() {
+    if ! min_has_host_stop; then
+        "$bindir/min" stop "$@" </dev/null
+        return
+    fi
+    if ! _hosts="$(live_hosts)"; then
+        echo "$hosts_unknown_msg" >&2
+        return 1
+    fi
+    [ -n "$_hosts" ] || return 0
+    if [ "${1:-}" != --force ]; then
+        # stderr rides with the JSON, so a host the listing did not reach
+        # shows up beside the rows.
+        if ! _boxes="$("$bindir/min" box list --all -o json 2>&1 </dev/null)"; then
+            echo "$boxes_unknown_msg" >&2
+            return 1
+        fi
+        case "$_boxes" in
+            *"$host_unreached_msg"*)
+                echo "$boxes_unknown_msg" >&2
+                return 1
+                ;;
+        esac
+        if printf '%s\n' "$_boxes" | grep -qE '"state": *"running"'; then
+            echo "$sessions_live_msg" >&2
+            return 1
+        fi
+    fi
+    _rc=0
+    for _h in $_hosts; do
+        "$bindir/min" host stop "$@" "$_h" </dev/null || _rc=1
+    done
+    return "$_rc"
+}
+
+# The stop command to name in advice, with --force when $1 is --force. A
+# `min` with `min host stop` names the host when one host runs.
+stop_command() {
+    if min_has_host_stop; then
+        _sh="$(live_hosts)" || _sh=
+        case "$_sh" in
+            ""|*"
+"*) _sh='<host>' ;;
+        esac
+        printf 'min host stop%s %s' "${1:+ $1}" "$_sh"
+    else
+        printf '%s stop%s' "$_stale_min" "${1:+ $1}"
+    fi
+}
+
 # Ask, on the CONTROLLING TERMINAL, whether to end the live sessions. Under
 # `curl … | sh` stdin is the script pipe, so reading the answer from it would
 # consume the script; /dev/tty is the only sound source (overridable so the
@@ -908,12 +1132,22 @@ sessions_live_msg='daemon has active sessions'
 # upgrade must not proceed. The argument names the calling stop: `pre` (the
 # default) may tell the user to rerun with --force-stop, which works before
 # the swaps; `post` runs after them, where a rerun replaces nothing and could
-# never reach this stop, so it must not suggest one.
+# never reach this stop, so it must not suggest one. The second argument is
+# what the refused stop printed.
 confirm_force_stop() {
     _tty="${MINIMAL_OVERRIDE_TTY:-/dev/tty}"
+    _ends='them'
     say ""
-    say "warning: the running daemon has active sessions:"
-    "$bindir/min" ls >&2 </dev/null || true
+    case "${2:-}" in
+        *"$boxes_unknown_msg"*)
+            say "warning: the running daemon did not list its boxes, so this run cannot tell if a box runs."
+            _ends='every box that runs'
+            ;;
+        *)
+            say "warning: the running daemon has active sessions:"
+            "$bindir/min" ls >&2 </dev/null || true
+            ;;
+    esac
     say ""
     if ! (exec <"$_tty") 2>/dev/null; then
         if [ "${1:-pre}" = post ]; then
@@ -924,7 +1158,7 @@ confirm_force_stop() {
         fi
         return 1
     fi
-    printf 'Stopping the daemon ends them. Continue? [y/N] ' >&2
+    printf 'Stopping the daemon ends %s. Continue? [y/N] ' "$_ends" >&2
     _ans=
     read -r _ans <"$_tty" || _ans=
     case "$_ans" in
@@ -947,23 +1181,49 @@ stop_running_daemon() {
     daemon_stop_tried=1
     [ "$force_stop" -eq 0 ] || daemon_stop_consent=1
     [ -x "$bindir/min" ] || return 0
+    # A `min` that reads MIN_PROVIDER refuses a value that names no provider.
+    # One that does not predates it, and ran the native daemon on Linux.
+    if [ "$os" = linux ] && ! MIN_PROVIDER=min-installer-probe "$bindir/min" version </dev/null 2>&1 \
+        | grep -qF 'MIN_PROVIDER=min-installer-probe names no provider'; then
+        stale_provider=local
+    fi
 
     if [ "$force_stop" -eq 0 ]; then
         # Stopped gracefully (or there was nothing to stop): done, no --force.
-        if _stop_out="$("$bindir/min" stop 2>&1 </dev/null)"; then
+        if _stop_out="$(min_stop 2>&1)"; then
             return 0
         fi
         case "$_stop_out" in
-            *"$sessions_live_msg"*)
+            *"$sessions_live_msg"*|*"$boxes_unknown_msg"*)
                 pre_swap_sessions="$("$bindir/min" ls --raw 2>/dev/null </dev/null)" \
                     || pre_swap_sessions=
-                confirm_force_stop || return 1
+                confirm_force_stop pre "$_stop_out" || return 1
                 daemon_stop_consent=1
+                ;;
+            *"$hosts_unknown_msg"*)
+                hosts_unknown_refusal
+                return 1
                 ;;
         esac
         # Any other failure falls through to the force stop, silent as before.
     fi
-    "$bindir/min" stop --force >/dev/null 2>&1 </dev/null || true
+    if ! _stop_out="$(min_stop --force 2>&1)"; then
+        case "$_stop_out" in
+            *"$hosts_unknown_msg"*)
+                hosts_unknown_refusal
+                return 1
+                ;;
+        esac
+    fi
+    return 0
+}
+
+# Why the pre-swap stop refuses when `min host list` fails: with no host
+# list, this run cannot find the daemon to stop.
+hosts_unknown_refusal() {
+    say ""
+    say "warning: 'min host list' failed, so this run cannot find the daemon to stop."
+    say "run '$bindir/min host list' to see why."
 }
 
 # Dispatch uninstall before any target/manifest work. resolve_prefix and
@@ -976,8 +1236,8 @@ fi
 # --- Target -> version -> manifest resolution ------------------------------
 
 # The target. A non-empty MINIMAL_INSTALL_TARGET_OVERRIDE (injected by
-# the download endpoint for a pinned target) wins outright; otherwise it is the
-# optional first argument, defaulting to `stable`. The default applies only when
+# the download endpoint for a pinned target) wins over an argument; otherwise
+# it is the optional first argument, defaulting to `stable`. The default applies only when
 # no argument is given (`${1-…}`, not `${1:-…}`): an explicitly-passed empty
 # string is a malformed target and must be rejected, not silently turned into
 # `stable`. Validated against the safe charset before use. The charset forbids
@@ -987,9 +1247,12 @@ fi
 #
 # `--version` replaces the target: the version is named directly, so there is
 # no pointer to fetch. It takes the same charset and dot-segment guard as a
-# fetched version (below), and cannot be combined with a target.
+# fetched version (below). It also replaces MINIMAL_INSTALL_TARGET_OVERRIDE:
+# the endpoint injects that into every script it serves, so the user did not
+# choose it, and `go.minimal.dev/<channel> | sh -s -- --version VER` must
+# work. A target the user passes as an argument cannot be combined with it.
 if [ "$version_set" -eq 1 ]; then
-    if [ -n "${MINIMAL_INSTALL_TARGET_OVERRIDE:-}" ] || [ $# -gt 0 ]; then
+    if [ $# -gt 0 ]; then
         die "pass a target or --version, not both"
     fi
     case "$version_arg" in
@@ -1035,6 +1298,252 @@ else
 fi
 say ""
 
+# --- Box state across the 0.8 line ------------------------------------------
+
+# Minimal 0.8 writes a box state that 0.7 cannot read: the box index
+# (`sessions/index.json` under the state directory) carries a
+# `format_version`, and a 0.7 daemon refuses or misreads the store. Two
+# guards follow from it. A 0.7 install over 0.8 state is refused before
+# anything is downloaded. An upgrade from 0.7 to 0.8 or later copies the
+# state directory aside (archive_box_state, after the pre-swap daemon stop),
+# so that a later return to 0.7 has a state that 0.7 wrote.
+box_state="$(runtime_dir state)"
+# box_state_dir — the directory that holds the state. When $box_state is a
+# symlink, it is the link's target, resolved once here: the copy goes beside
+# the target, and the refusal moves the target, so the link stays and points
+# at whatever state is restored there. Otherwise it is $box_state itself.
+box_state_dir="$box_state"
+if [ -L "$box_state" ]; then
+    _bsd="$(cd -P "$box_state" 2>/dev/null && pwd -P)" || _bsd=
+    [ -z "$_bsd" ] || box_state_dir="$_bsd"
+fi
+
+# ver_mm <version> — "<major> <minor>" for a version that starts X.Y (a
+# leading `v` allowed, anything after the minor ignored); fails otherwise.
+ver_mm() {
+    _vm="${1#v}"
+    _vm_maj="${_vm%%.*}"
+    [ "$_vm_maj" != "$_vm" ] || return 1
+    _vm_min="${_vm#*.}"
+    _vm_min="${_vm_min%%[!0-9]*}"
+    case "$_vm_maj" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "$_vm_min" ] || return 1
+    printf '%s %s\n' "$_vm_maj" "$_vm_min"
+}
+# ver_before_0_8 / ver_from_0_8 <version> — which side of the 0.8 line a
+# version is on. A version neither can place is on neither side.
+ver_before_0_8() {
+    _vb="$(ver_mm "$1")" || return 1
+    [ "${_vb% *}" -eq 0 ] && [ "${_vb#* }" -lt 8 ]
+}
+ver_from_0_8() {
+    _vf="$(ver_mm "$1")" || return 1
+    [ "${_vf% *}" -gt 0 ] || [ "${_vf#* }" -ge 8 ]
+}
+
+# client_version — the X.Y.Z that a `min version` on stdin reports, or empty.
+client_version() {
+    sed -n 's/^Client: minimal v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' \
+        | head -n 1
+}
+
+# installed_key <dir> — the `key` the installer wrote into <dir>/install.toml:
+# the version it installed.
+installed_key() {
+    [ -f "$1/install.toml" ] || return 0
+    sed -n 's/^key = "\(.*\)"$/\1/p' "$1/install.toml" | head -n 1
+}
+
+# Whether the state on disk is 0.8 state: an install.toml in the box state
+# directory names a version from 0.8 on, or the box index carries a
+# format_version above 0. The key is read from $box_state, not $state_dir:
+# the two differ when XDG_STATE_HOME is relative, and the refusal's `mv`
+# moves $box_state. A key left in $state_dir would repeat the refusal.
+#
+# A nightly or candidate installed by its commit hash writes the hash as the
+# key, which places no version. The `min` that install put in $bindir does,
+# so it is asked, once per run. The box index alone cannot answer for the VM
+# provider: there it is inside the VM's data volume, not under $box_state.
+state_from_0_8() {
+    _sk="$(installed_key "$box_state")"
+    if [ -n "$_sk" ] && ver_from_0_8 "$_sk"; then
+        return 0
+    fi
+    if [ -n "$_sk" ] && ! ver_mm "$_sk" >/dev/null && [ -x "$bindir/min" ]; then
+        if [ -z "${_sk_min_asked:-}" ]; then
+            _sk_min_asked=1
+            _sk_min="$("$bindir/min" version </dev/null 2>/dev/null | client_version)" || _sk_min=
+        fi
+        if [ -n "$_sk_min" ] && ver_from_0_8 "$_sk_min"; then
+            return 0
+        fi
+    fi
+    [ -f "$box_state/sessions/index.json" ] \
+        && grep -q '"format_version"[[:space:]]*:[[:space:]]*[1-9]' "$box_state/sessions/index.json"
+}
+
+# refuse_over_0_8_state — print the R2.6 refusal and exit 1. The 0.8 hosts
+# are stopped first: their sockets and locks live under the state directory,
+# and a live daemon writes the box index by absolute path into whatever is
+# there after the move. Then the move aside, and the newest saved 0.7 copy.
+refuse_over_0_8_state() {
+    say "install: refused to install Minimal $VERSION over the box state in $(tilde "$box_state")."
+    say "Minimal 0.8 or later wrote that state, and $VERSION cannot read it."
+    # A symlinked state is moved at its target: the link stays, and points
+    # at the state that is restored there.
+    if [ "$box_state_dir" != "$box_state" ]; then
+        say "$(tilde "$box_state") is a link to $(tilde "$box_state_dir"). The steps below move $(tilde "$box_state_dir") and keep the link."
+    fi
+    if [ -x "$bindir/min" ]; then
+        case ":${PATH:-}:" in
+            *":$bindir:"*) _rf_min=min ;;
+            *)             _rf_min="$(shq "$bindir/min")" ;;
+        esac
+        say "Stop every Minimal host first, so that no daemon writes to the state while it moves."
+        if min_has_host_stop; then
+            say "List the hosts, then stop each one that is not stopped:"
+            say "      $_rf_min host list"
+            say "      $_rf_min host stop <host>"
+        else
+            say "      $_rf_min stop"
+        fi
+        say "Then move the state aside, and run this installer again:"
+    else
+        say "Move the state aside, then run this installer again:"
+    fi
+    # The move target must not exist: `mv` into an existing directory nests
+    # the state inside it. A target an earlier refusal left gets a suffix.
+    _b08="$box_state_dir.0.8"
+    [ ! -e "$_b08" ] || _b08="$box_state_dir.0.8.$t0"
+    [ ! -e "$_b08" ] || _b08="$box_state_dir.0.8.$t0.$$"
+    say "      mv $(shq "$box_state_dir") $(shq "$_b08")"
+    # The newest saved copy by modification time, and how many others. The
+    # copies are beside the target. A copy from an installer before the
+    # target rule is beside the link: it is copied back, not moved, because
+    # the link's directory can be on another file system.
+    _rf_new=
+    _rf_other=0
+    _rf_at=
+    for _rf_base in "$box_state_dir" "$box_state"; do
+        for _ba in "$_rf_base".0.7.*; do
+            [ -d "$_ba" ] || continue
+            if [ -z "$_rf_new" ]; then
+                _rf_new="$_ba"
+            else
+                _rf_other=$((_rf_other + 1))
+                [ ! "$_ba" -nt "$_rf_new" ] || _rf_new="$_ba"
+            fi
+        done
+        if [ -n "$_rf_new" ]; then
+            _rf_at="$_rf_base"
+            break
+        fi
+        [ "$box_state_dir" != "$box_state" ] || break
+    done
+    if [ -n "$_rf_new" ]; then
+        say "An upgrade to 0.8 saved the earlier state in $(tilde "$_rf_new")."
+        if [ "$_rf_other" -eq 1 ]; then
+            say "1 older copy is beside it, in $(tilde "$_rf_at").0.7.*."
+        elif [ "$_rf_other" -gt 1 ]; then
+            say "$_rf_other older copies are beside it, in $(tilde "$_rf_at").0.7.*."
+        fi
+        say "To use it again, run this before the installer:"
+        if [ "$_rf_at" = "$box_state_dir" ]; then
+            say "      mv $(shq "$box_state_dir") $(shq "$_b08") && mv $(shq "$_rf_new") $(shq "$box_state_dir")"
+        else
+            say "      mv $(shq "$box_state_dir") $(shq "$_b08") && cp -Rp $(shq "$_rf_new") $(shq "$box_state_dir")"
+        fi
+    fi
+    exit 1
+}
+
+# A version that is not X.Y (a nightly is named by its commit hash) is placed
+# after the manifest fetch, from the downloaded `min version`. Until then it
+# is refused on nothing.
+if ver_before_0_8 "$VERSION" && state_from_0_8; then
+    refuse_over_0_8_state
+fi
+
+# upgrade_from_0_7 and archive_from are set after the manifest fetch
+# (place_version), before the component loop.
+upgrade_from_0_7=
+archive_from=
+archive_tried=0
+archive_dest=
+
+# archive_box_state — copy $box_state_dir to $box_state_dir.<0.7 version>
+# (beside the link's target when the state is a symlink), once,
+# after the pre-swap daemon stop and before the first executable swap. A
+# copy-on-write clone comes first (GNU `cp --reflink=always`, macOS
+# `cp -c`): it takes no space up front. Without one, the copy needs the
+# state's allocated size free on the file system beside it. When that space
+# is short the function refuses and returns 1, and the caller aborts before
+# any executable is replaced. The plain copy keeps sparse files sparse
+# (GNU `cp --sparse=always`), so a VM disk image costs only its used blocks.
+archive_box_state() {
+    [ -n "$archive_from" ] || return 0
+    [ "$archive_tried" -eq 0 ] || return 0
+    archive_tried=1
+    [ -d "$box_state" ] || return 0
+    # The copy goes beside the directory that holds the state: for a
+    # symlinked state, beside the link's target. Its contents are copied
+    # into a new directory: a copy of the link would be another link to the
+    # data 0.8 is about to migrate. `du` measures the resolved directory too.
+    _ab_src="$box_state_dir"
+    archive_dest="$_ab_src.$archive_from"
+    [ ! -e "$archive_dest" ] || archive_dest="$_ab_src.$archive_from.$t0"
+    [ ! -e "$archive_dest" ] || archive_dest="$_ab_src.$archive_from.$t0.$$"
+    _ab_err="$tmpdir/archive.cp.err"
+    : >"$_ab_err"
+    _ab_cow=0
+    case "$os" in
+        linux)
+            mkdir "$archive_dest" 2>"$_ab_err" \
+                && cp -a --reflink=always "$_ab_src/." "$archive_dest" >/dev/null 2>"$_ab_err" \
+                && _ab_cow=1
+            ;;
+        darwin)
+            mkdir "$archive_dest" 2>"$_ab_err" \
+                && cp -c -Rp "$_ab_src/." "$archive_dest" >/dev/null 2>"$_ab_err" \
+                && _ab_cow=1
+            ;;
+    esac
+    if [ "$_ab_cow" -eq 0 ]; then
+        rm -rf "$archive_dest"
+        _ab_need="$(du -sk "$_ab_src" 2>/dev/null | awk 'NR==1 {print $1}')" || _ab_need=
+        _ab_free="$(df -Pk "${box_state_dir%/*}" 2>/dev/null | awk 'NR==2 {print $4}')" || _ab_free=
+        case "$_ab_need" in ''|*[!0-9]*) _ab_need= ;; esac
+        case "$_ab_free" in ''|*[!0-9]*) _ab_free= ;; esac
+        # A size or a free count that did not read proves nothing: the copy
+        # is tried, and a failed copy refuses below.
+        if [ -n "$_ab_need" ] && [ -n "$_ab_free" ] && [ "$_ab_need" -ge "$_ab_free" ]; then
+            say "install: not enough free space to save a copy of the box state before the upgrade."
+            say "$(tilde "$box_state") uses $(human_size $((_ab_need * 1024))), and $(human_size $((_ab_free * 1024))) is free beside it."
+            say "No executables were replaced. Free some space, then run this installer again."
+            say "To upgrade without the copy, run this installer with --skip-state-archive."
+            return 1
+        fi
+        if [ "$os" = linux ] && mkdir "$archive_dest" 2>"$_ab_err" \
+            && cp -a --sparse=always "$_ab_src/." "$archive_dest" >/dev/null 2>"$_ab_err"; then
+            :
+        else
+            rm -rf "$archive_dest"
+            if ! { mkdir "$archive_dest" 2>"$_ab_err" \
+                && cp -Rp "$_ab_src/." "$archive_dest" >/dev/null 2>"$_ab_err"; }; then
+                rm -rf "$archive_dest"
+                say "install: could not save a copy of $(tilde "$box_state") before the upgrade."
+                _ab_why="$(tail -n 1 "$_ab_err" 2>/dev/null)" || _ab_why=
+                [ -z "$_ab_why" ] || say "cp said: $_ab_why"
+                say "No executables were replaced."
+                say "To upgrade without the copy, run this installer with --skip-state-archive."
+                return 1
+            fi
+        fi
+    fi
+    row "box state" saved "$(tilde "$archive_dest")"
+    return 0
+}
+
 # Fetch that version's immutable components manifest.
 manifest="$tmpdir/components"
 fetch "$BUCKET/versions/$VERSION/components" "$manifest" \
@@ -1056,6 +1565,72 @@ applicable="$tmpdir/applicable"
 awk -v o="$os" -v a="$arch" \
     '!/^#/ && NF && $2==o && $3==a {print}' "$manifest" >"$applicable"
 [ -s "$applicable" ] || die "manifest lists no components for $os/$arch at version $VERSION"
+
+# --- Place the version on the 0.8 line ---------------------------------------
+
+# The 0.7 release the `min` on disk reports, or empty. That `min` is the
+# build that wrote the state, so it is the one to ask. An install.toml that
+# already names 0.8 or later skips the question.
+from_0_7=
+_ik="$(installed_key "$state_dir")"
+if [ -x "$bindir/min" ] && { [ -z "$_ik" ] || ! ver_from_0_8 "$_ik"; }; then
+    _af="$("$bindir/min" version </dev/null 2>/dev/null | client_version)" || _af=
+    if [ -n "$_af" ] && [ "$(ver_mm "$_af")" = "0 7" ]; then
+        from_0_7="$_af"
+    fi
+fi
+
+# The version this run installs, as X.Y.Z, or empty when it cannot be placed.
+# A version that is not X.Y (a nightly named by its commit hash) is read from
+# the `min` this manifest ships, and only when the answer matters: the state
+# is from 0.8 or later, or the `min` on disk is from 0.7. A `min` on disk with
+# the manifest hash is asked directly. Otherwise it is downloaded to the temp
+# dir, checked against the manifest hash, and asked. Nothing is replaced.
+placed_version=
+if ver_mm "$VERSION" >/dev/null; then
+    placed_version="$VERSION"
+elif [ -n "$from_0_7" ] || state_from_0_8; then
+    _pv_row="$(awk '$6 == "file" && $7 == "bin/min" {print; exit}' "$applicable")"
+    if [ -n "$_pv_row" ]; then
+        read -r _ _ _ _ _pv_want _ _ _pv_src <<PVEOF
+$_pv_row
+PVEOF
+        if [ -x "$bindir/min" ] && [ "$(sha256 "$bindir/min")" = "$_pv_want" ]; then
+            placed_version="$("$bindir/min" version </dev/null 2>/dev/null | client_version)" \
+                || placed_version=
+        else
+            _pv_bin="$tmpdir/min.version-probe"
+            if fetch "$BUCKET/$_pv_src" "$_pv_bin" 2>/dev/null \
+                && [ "$(sha256 "$_pv_bin")" = "$_pv_want" ]; then
+                chmod +x "$_pv_bin"
+                if [ "$os" = darwin ]; then
+                    xattr -d com.apple.quarantine "$_pv_bin" 2>/dev/null || true
+                fi
+                placed_version="$("$_pv_bin" version </dev/null 2>/dev/null | client_version)" \
+                    || placed_version=
+            fi
+            rm -f "$_pv_bin"
+        fi
+    fi
+fi
+# A version placed only now gets the R2.6 refusal here, still before any
+# component is downloaded or replaced.
+if [ "$placed_version" != "$VERSION" ] && ver_before_0_8 "$placed_version" \
+    && state_from_0_8; then
+    refuse_over_0_8_state
+fi
+
+# The 0.7 release this run upgrades from, or empty: set when this run
+# installs 0.8 or later over a `min` from 0.7. A version that could not be
+# placed counts as 0.8 or later here, because an extra copy is safe. The copy
+# (archive_from) also needs a state directory and no --skip-state-archive.
+if [ -n "$from_0_7" ] \
+    && { [ -z "$placed_version" ] || ver_from_0_8 "$placed_version"; }; then
+    upgrade_from_0_7="$from_0_7"
+fi
+if [ -n "$upgrade_from_0_7" ] && [ "$skip_state_archive" -eq 0 ] && [ -d "$box_state" ]; then
+    archive_from="$upgrade_from_0_7"
+fi
 
 records="$tmpdir/installed"
 : >"$records"
@@ -1089,28 +1664,50 @@ installed=0 skipped=0
 # on the terminal, as the pre-swap stop does. Declined, or with no terminal to
 # ask on, it leaves the daemon running and says how to stop it: the swaps are
 # done, so the install itself still succeeds.
+#
+# The new `min` must reach the daemon the old one ran. On Linux a `min` from
+# before MIN_PROVIDER always ran the native daemon, and a new `min` with no
+# flag runs the VM where /dev/kvm opens. So when the pre-swap stop found such
+# an old `min` (stale_provider=local), this stop runs with MIN_PROVIDER=local,
+# in a subshell so nothing after it inherits the variable, and its advice names
+# `--provider local`.
 stale_stop_tried=0
+stale_provider=
 stop_stale_daemon() {
     [ "$stale_stop_tried" -eq 0 ] || return 0
     stale_stop_tried=1
     [ -x "$bindir/min" ] || return 0
+    if [ -n "$stale_provider" ]; then
+        (MIN_PROVIDER="$stale_provider"; export MIN_PROVIDER; stop_stale_daemon_now)
+    else
+        stop_stale_daemon_now
+    fi
+}
+
+stop_stale_daemon_now() {
+    _stale_min="min${stale_provider:+ --provider $stale_provider}"
     _vout="$("$bindir/min" version 2>&1 </dev/null)" || _vout=
     _cv="$(printf '%s\n' "$_vout" | sed -n 's/^Client: minimal //p')"
     _sv="$(printf '%s\n' "$_vout" | sed -n 's/^Server: minimald //p')"
     [ -n "$_cv" ] && [ -n "$_sv" ] && [ "$_cv" != "$_sv" ] || return 0
     say "stopping a daemon still running from build $_sv"
     if [ "$force_stop" -eq 0 ] && { [ "$daemon_stop_consent" -eq 0 ] || ! sessions_seen_pre_swap; }; then
-        if _stop_out="$("$bindir/min" stop 2>&1 </dev/null)"; then
+        if _stop_out="$(min_stop 2>&1)"; then
             return 0
         fi
         case "$_stop_out" in
-            *"$sessions_live_msg"*)
-                if confirm_force_stop post; then
+            *"$sessions_live_msg"*|*"$boxes_unknown_msg"*)
+                if confirm_force_stop post "$_stop_out"; then
                     force_stop_stale "$_sv"
                     return 0
                 fi
-                say "the daemon has active sessions, so it is still running build $_sv."
-                say "run 'min stop' after those sessions end, or 'min stop --force' to end them now."
+                case "$_stop_out" in
+                    *"$boxes_unknown_msg"*)
+                        say "the daemon did not list its boxes, so it is still running build $_sv." ;;
+                    *)
+                        say "the daemon has active sessions, so it is still running build $_sv." ;;
+                esac
+                say "run '$(stop_command)' after those sessions end, or '$(stop_command --force)' to end them now."
                 return 0
                 ;;
         esac
@@ -1134,8 +1731,8 @@ sessions_seen_pre_swap() {
 # stop is reported rather than left looking like success: a daemon of the old
 # build may still be serving, and the user is told how to stop it.
 force_stop_stale() {
-    "$bindir/min" stop --force >/dev/null 2>&1 </dev/null && return 0
-    say "the daemon on build $1 may still be running; run 'min stop --force'"
+    min_stop --force >/dev/null 2>&1 && return 0
+    say "the daemon on build $1 may still be running; run '$(stop_command --force)'"
 }
 
 # Set once the pre-swap stop has run and the first executable is about to be
@@ -1263,6 +1860,13 @@ while read -r comp _ _ _ want kind dest src; do
             stop_running_daemon || {
                 rm -f "$tmp"
                 die "aborted: no executables were replaced, the daemon is still running"
+            }
+            # A failed copy aborts after the stop above. The trap only stops
+            # daemons, so a daemon the stop ended stays down: say so.
+            archive_box_state || {
+                rm -f "$tmp"
+                say "This run stopped the daemon, if one was running. It did not start it again."
+                exit 1
             }
             daemon_stop_ran=1
             ;;
@@ -1642,6 +2246,9 @@ case "$shell_name" in
         ;;
 esac
 
+# The shim installer's leftover `minimal` and `minctl` links (R9.5).
+remove_shim_links
+
 # The run's own receipt, closing the component table: what changed, what did
 # not, and how long it took. The record path stays on it — dim, but present:
 # it is the first thing a support answer asks for.
@@ -1683,6 +2290,27 @@ say "  ${dim}record: $(tilde "$prev_record")$rst"
 # is reported and the installer still exits 0: Minimal is installed either
 # way. Every printed command names `min` as this shell can resolve it: bare
 # only once $bindir is on PATH, which on a fresh install it is not yet.
+# answerer_copy_differs — whether this run shipped a `minzoned` whose bytes
+# differ from the root-owned copy `min finalize-install` installed: the
+# DNS service then runs the old program until the step runs again. False
+# when either file is missing or unreadable. The root is overridable for
+# install_test.sh. Sets $_ac_source to what the step's script copies from:
+# the shipped program on Linux, the app bundle around it on macOS.
+answerer_copy_differs() {
+    _ac_root="${MINIMAL_OVERRIDE_FINALIZE_INSTALL_ROOT:-}"
+    if [ "$os" = darwin ]; then
+        _ac_source="$bindir/Minimal.app"
+        _ac_shipped="$_ac_source/Contents/MacOS/minzoned"
+        _ac_installed="$_ac_root/Library/PrivilegedHelperTools/Minimal.app/Contents/MacOS/minzoned"
+    else
+        _ac_shipped="$bindir/minzoned"
+        _ac_source="$_ac_shipped"
+        _ac_installed="$_ac_root/usr/local/lib/minimal/minzoned"
+    fi
+    [ -f "$_ac_shipped" ] && [ -f "$_ac_installed" ] && [ -r "$_ac_installed" ] || return 1
+    [ "$(sha256 "$_ac_shipped")" != "$(sha256 "$_ac_installed" 2>/dev/null)" ]
+}
+
 offer_finalize_install() {
     [ -x "$bindir/min" ] || return 0
     _fi_summary="$tmpdir/finalize-summary"
@@ -1703,6 +2331,13 @@ offer_finalize_install() {
             say "  box names finish once a daemon runs: after your first \`min\`, run \`$_fi_min finalize-install\`."
         fi
         return 0
+    fi
+    # An upgrade that ships a new minzoned leaves the installed DNS service
+    # on the old copy. The replace line prints only when the probe's script
+    # copies this release's minzoned, so the run it names replaces the copy.
+    if answerer_copy_differs && grep -qF "\"$_ac_source" "$_fi_script"; then
+        say "  Minimal's DNS service on this machine runs a different minzoned than this release ships."
+        say "  To replace it, run \`$_fi_min finalize-install\`."
     fi
     _fi_tty="${MINIMAL_OVERRIDE_TTY:-/dev/tty}"
     if (exec <"$_fi_tty") 2>/dev/null; then
@@ -1755,6 +2390,19 @@ case ":${PATH:-}:" in
 esac
 say "  $mark ${b}min init$rst                          ${dim}declare this project's environment$rst"
 say "  $mark ${b}min$rst                               ${dim}build the sandbox and step inside$rst"
+# After an upgrade from 0.7, the commands that work on the boxes the
+# earlier release left, and where the copy of its state is.
+if [ -n "$upgrade_from_0_7" ]; then
+    say ""
+    say "  ${dim}Your boxes from Minimal $upgrade_from_0_7 are kept.$rst"
+    say "  $mark ${b}min box list --all$rst                ${dim}list your boxes in every project$rst"
+    say "  $mark ${b}min box attach <box>$rst              ${dim}open a shell in a box, and start it again if it stopped$rst"
+    say "  $mark ${b}min box rm <box>$rst                  ${dim}remove a box$rst"
+    if [ -n "$archive_dest" ]; then
+        say ""
+        say "  ${dim}A copy of the box state from Minimal $upgrade_from_0_7 is in $(tilde "$archive_dest").$rst"
+    fi
+fi
 say ""
 say "  ${dim}docs.minimal.dev   $sep   discord.com/invite/qgX8sm6X7G$rst"
 # The update check's disclosure (inbox#589), for every install: this card is
@@ -1762,15 +2410,44 @@ say "  ${dim}docs.minimal.dev   $sep   discord.com/invite/qgX8sm6X7G$rst"
 # so it lists every field the request sends, as the CLI's own disclosure
 # does, and names the switch. A channel install is told when its channel
 # moves on; a pinned (--version) one is counted but never told, since no
-# channel pointer applies to it.
+# channel pointer applies to it. A pinned release older than 0.7.4 has no
+# check and sends nothing. The card knows the pinned version, so it says
+# which of the two this install is; only for a version it cannot place (a
+# pre-release, a nightly, a name that is not X.Y.Z) does it give the range.
+pinned_reports="unknown"
 if [ "$version_set" -eq 1 ]; then
-    say "  ${dim}min reports this install once a day (no release notices for --version), sending its channel$rst"
-    say "  ${dim}(pinned), version, OS, architecture, install method and a random install id to update.minimal.dev.$rst"
-else
-    say "  ${dim}min checks once a day for a newer $target release, sending its channel, version, OS,$rst"
-    say "  ${dim}architecture, install method and a random install id to update.minimal.dev.$rst"
+    case "${VERSION#v}" in
+        *[!0-9.]*|.*|*.|*..*) ;;
+        *.*.*.*) ;;
+        *.*.*)
+            pin_major="${VERSION#v}"; pin_major="${pin_major%%.*}"
+            pin_rest="${VERSION#v}"; pin_rest="${pin_rest#*.}"
+            pin_minor="${pin_rest%%.*}"; pin_patch="${pin_rest#*.}"
+            if [ "$pin_major" -gt 0 ] \
+                || { [ "$pin_major" -eq 0 ] && [ "$pin_minor" -gt 7 ]; } \
+                || { [ "$pin_major" -eq 0 ] && [ "$pin_minor" -eq 7 ] && [ "$pin_patch" -ge 4 ]; }; then
+                pinned_reports="yes"
+            else
+                pinned_reports="no"
+            fi ;;
+    esac
 fi
-say "  ${dim}Off: MINIMAL_TELEMETRY=0$rst"
+if [ "$version_set" -eq 1 ] && [ "$pinned_reports" = "no" ]; then
+    say "  ${dim}min $VERSION does not check for updates and sends nothing. Releases from 0.7.4 on report an$rst"
+    say "  ${dim}install once a day.$rst"
+else
+    if [ "$version_set" -eq 1 ] && [ "$pinned_reports" = "yes" ]; then
+        say "  ${dim}min reports this install once a day (no release notices for --version), sending the channel$rst"
+        say "  ${dim}(pinned), version, OS, architecture, install method and a random install id to update.minimal.dev.$rst"
+    elif [ "$version_set" -eq 1 ]; then
+        say "  ${dim}min 0.7.4 and later report this install once a day (no release notices for --version), sending the channel$rst"
+        say "  ${dim}(pinned), version, OS, architecture, install method and a random install id to update.minimal.dev.$rst"
+    else
+        say "  ${dim}min checks once a day for a newer $target release, sending its channel, version, OS,$rst"
+        say "  ${dim}architecture, install method and a random install id to update.minimal.dev.$rst"
+    fi
+    say "  ${dim}Off: MINIMAL_TELEMETRY=0$rst"
+fi
 say "  ${dim}docs.minimal.dev/reference/telemetry#update-check$rst"
 say ""
 }

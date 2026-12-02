@@ -45,6 +45,9 @@ exec = "railway up"
 
 ## Schema
 
+The exit codes on this page are those of `min`. `mip` exits with code 1 for
+every error in the file.
+
 ### `[upstream]` - Where software comes from {#upstream}
 
 The `[upstream]` section defines the precise source of packages & stacks. This represents the
@@ -57,10 +60,16 @@ branch = "<branch>"
 locked_commit = "<commit hash>"
 ```
 
-`locked_commit` is automatically updated when [`mip update`](./cli-mip.md) is
-run: it re-resolves `branch` to its current HEAD and rewrites the
-`locked_commit` of the upstream (and of every sideload) in `minimal.toml` in
-place; expect a diff on these fields after running it.
+[`mip update`](./cli-mip.md) updates `locked_commit`. It resolves `branch`
+to its current HEAD and rewrites `locked_commit` in `minimal.toml` in place,
+for the upstream and for each git sideload that sets a `branch`. It does not
+change a `dir` upstream or a sideload with no `branch`. Expect a diff on
+these fields after you run it. Something can change the `repo`, the
+`branch` or the `locked_commit` of an upstream or sideload while the update
+runs. Then `mip update` skips that pin and asks you to run it again. An edit
+to another field does not stop the write. When the branch HEAD is the
+`locked_commit` already, `mip update` has nothing to write for that pin. It
+does not print a message about it.
 
 #### `[[upstream.sideload]]` - Additional software sideloaded into your supply chain {#sideload}
 
@@ -92,9 +101,8 @@ The `[stack]` section configures the [stack](../concepts/stacks.md) to use for b
 See [stack specs](./stack-specs.md) for how stacks themselves are defined.
 
 `use` is an accepted alias for the canonical `name` key, and both parse.
-`[harness]`, the name of this section before v0.5.0, is no longer accepted:
-a file that still uses it fails to load, naming the rename, so rename the
-section to `[stack]`.
+A file with a `[harness]` section fails to load, and the error tells you to
+rename the section to `[stack]`.
 
 The environment variables and packages configured on a stack are inherited on all tasks in this repository.
 
@@ -112,6 +120,56 @@ key is set in more than one place, the lists combine, and the more specific
 place sets every other value: the entry over `[defaults.<type>]`, and
 `[defaults.<type>]` over `[defaults]`.
 
+The `env_vars` table is the exception, and it merges by variable name. Each
+name keeps the value of the most specific place that sets it, and a name that
+only a less specific place sets stays. A [loadout](./loadouts.md#env_vars)
+adds the names in its own `[env_vars]` table.
+
+```toml
+[defaults.env_vars]
+RUST_LOG = "info"
+
+[defaults.session.env_vars]
+RUST_LOG = "debug"   # sessions get debug, and every other entry gets info
+
+[tasks.test]
+exec = "cargo test"
+env_vars.RUST_BACKTRACE = "1"   # this task gets RUST_LOG too
+```
+
+`env_vars` is the only key that sets variables, in `minimal.toml` and in a
+loadout file. A table that sets `vars` or `vars_lenient` fails with exit
+code 3, and the error names the file, the table and the key. Move the
+variables to `env_vars`. A name in `env_vars` holds only ASCII letters,
+digits and `_`, and does not start with a digit. Any other name fails with
+exit code 3 in the same way.
+
+The `network` table is the other exception, and it merges by key. A place
+that sets a key under `network`, such as `mode`, `egress`, `ingress` or
+`bep`, replaces the value of that key. Each key that it does not set keeps
+the value of a less specific place. Inside a key nothing merges, so an
+entry's `egress` replaces the `egress` of `[defaults]`. The flat keys
+`egress_allow_dns`, `egress_allow_subnets` and `egress_deny_subnets` count
+as `egress` here. A place that sets any of them replaces all of `egress`.
+
+A place that sets `mode = "none"` clears the `egress` and `ingress` that it
+inherits, because a box with no network cannot use them. An `egress` with
+`mode = "none"` fails with exit code 3, whether one place sets both or the
+`egress` comes after an inherited `mode = "none"`. To add `egress` below an
+inherited `mode = "none"`, set a `mode` in the same place. The start flag
+`--network none` also clears the `egress` and `ingress` of every place.
+`min` refuses an egress flag, such as `--allow-dns-hosts` or
+`--deny-all-egress`, on the same command as `--network none`.
+
+```toml
+[defaults.network]
+mode = "none"
+
+[sessions.web.network]
+mode = "host_ip"   # without this mode, the egress below fails with exit code 3
+egress = { allow_dns_hosts = ["registry.npmjs.org"] }
+```
+
 ```toml
 [defaults.task]
 state_key = "<state key>"  # optional
@@ -128,7 +186,7 @@ set `state_key`.
 
 Contributes to [sessions](../concepts/sessions.md) started
 on this project (`min session start`). It carries the same primitives as a
-[loadout](./loadouts.md) (packages, vars, patches, lifecycle hooks), scoped to
+[loadout](./loadouts.md) (packages, environment variables, patches, lifecycle hooks), scoped to
 the project rather than the developer: where a loadout says "what this
 developer wants everywhere", the session block says "what every session
 working on this codebase needs". There is at most one per `minimal.toml`, and
@@ -145,7 +203,7 @@ patches = [
     { dest = ".psqlrc",            source = "config/psqlrc" },
 ]
 
-[defaults.session.vars]
+[defaults.session.env_vars]
 # Applies uniformly to every developer's session.
 RUST_LOG         = "info"
 CARGO_TERM_COLOR = "always"
@@ -162,19 +220,23 @@ on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&
 
 - **`packages`**: Packages brought into every session on this project,
   alongside whatever the developer's loadouts contribute.
-- **`vars`**: Environment variables. A string sets a fixed value;
+- **`env_vars`**: Environment variables. A string sets a fixed value;
   `{ inherit = true }` passes the developer's own value through. Here that
   inheritance is **required**: if the developer's environment does not have
   the variable set, activation fails rather than proceeding without it.
 
   ```console
   $ min session start
-  error: Composition gating failed: could not resolve pending var
-  `GITHUB_TOKEN`: environment variable not found
+  error: Cannot start a session for /home/you/app: composing a session
+  environment from that directory's project configuration failed, so no
+  session was activated. ...
+
+  cause: could not resolve pending var `GITHUB_TOKEN`: environment variable
+  not found
   ```
 
   Adding `default = "..."` supplies a fallback and makes the variable
-  optional again. A loadout spells the bare form the same way but treats it
+  optional. A loadout spells the bare form the same way but treats it
   as optional — see
   [Where `{ inherit = true }` differs](#inherit-divergence).
 
@@ -216,16 +278,16 @@ disagree about everything else:
 
 | Surface | Host variable unset | `default = "..."` |
 |---|---|---|
-| This file's `[defaults.session.vars]` (and `[[defaults.session.vars_lenient]]`) | Activation fails: `could not resolve pending var <NAME>` | Supported; the default is used |
-| A loadout's [`[vars]`](./loadouts.md#vars) and [`[[vars_lenient]]`](./loadouts.md#vars_lenient) | Dropped, with a warning on the terminal; activation continues | Supported; the default is used |
+| This file's `env_vars`, such as `[defaults.session.env_vars]` | Activation fails: `could not resolve pending var <NAME>` | Supported; the default is used |
+| A loadout's [`[env_vars]`](./loadouts.md#env_vars) | Dropped, with a warning on the terminal; activation continues | Supported; the default is used |
 | A task's [`env_vars`](./tasks.md#env_vars) | The run fails before the session is built | Rejected when the file is parsed — a task's `inherit` takes no `default` |
 
 Two things narrow the task row. An `echo` task never builds an environment,
 so it never reads — or fails over — an `env_vars` declaration. And
-`min run <task>` from inside a session resolves `inherit` against the
-daemon's environment rather than your shell. `min task run` resolves it
-against your shell. Both are covered in
-[Tasks](./tasks.md#env_vars).
+`min run <task>` from inside a session takes each `inherit` value from the
+shell in the session that runs the command. The daemon's environment never
+gives a value. `min task run` takes it from your shell.
+[Tasks](./tasks.md#env_vars) covers both.
 
 
 
@@ -254,20 +316,31 @@ tables is a shorter way to write `[boxes.<name>]` with its `type` set:
 | `[agents.<name>]` | `[boxes.<name>]` with `type = "agent"` |
 | `[services.<name>]` | `[boxes.<name>]` with `type = "service"` |
 
+This release starts a box only from an entry whose type is `session` or
+`task`. `min box start` refuses any other entry with exit code 2. This
+includes an entry of a project type that extends `session` or `task`.
+`min box start` also refuses a `[boxes.<name>]` entry with `type = "task"`
+with exit code 2. Declare that task in `[tasks.<name>]` instead.
+`min session start` starts only session entries. It refuses an entry from
+`[agents.<name>]` or `[services.<name>]` with exit code 4.
+
 An entry name is 1 to 63 lowercase letters, digits, or hyphens, and does not
 start or end with a hyphen. Each name is used once in the file, whichever
 table declares it, and `self` cannot name an entry. A file that breaks one
 of these rules fails to load with exit code 3.
 
 An entry writes its settings as flat keys, such as `timeout`, `pty_enabled`,
-`on_oom`, and the `[machine]` table. `packages`, `patches`, `vars`, and
+`on_oom`, and the `[machine]` table. `packages`, `patches`, `env_vars`, and
 `lifecycle_hooks` mean the same in an entry as in
 [`[defaults.session]`](#session).
 
 #### `timeout` - How long a box runs {#timeout}
 
-`timeout` sets how long a box can run. Set it in `[defaults.session]`, in
-the legacy `[session]` table, or in a task's `[tasks.<name>]` table:
+`timeout` sets how long a box can run. Set it in `[defaults]`,
+`[defaults.session]`, the legacy `[session]` table or a session entry for a
+session. Set it in a task's own `[tasks.<name>]` table for a task. In this
+release, a task does not read `timeout` from `[defaults]` or
+`[defaults.task]` ([#3885](https://github.com/gominimal/minimal/issues/3885)):
 
 ```toml
 [defaults.session]
@@ -314,7 +387,7 @@ arch = "<arch>"                 # optional; e.g. "amd64", "arm64"
 path = "<path>"                 # raw-file only; required there, invalid for oci-image
 entrypoint = "<cmd>"            # oci-image only; string or list of strings
 cmd = ["<arg>", ...]            # oci-image only; string or list of strings
-vars = { KEY = "value" }        # oci-image only; alias: `env_vars`
+env_vars = { KEY = "value" }    # oci-image only
 ```
 
 #### Output types
@@ -328,13 +401,13 @@ vars = { KEY = "value" }        # oci-image only; alias: `env_vars`
 
 - **`type`**: The output kind, either `oci-image` or `raw-file`. Defaults to `oci-image` when omitted.
 - **`packages`**: Packages to include in the materialized output. When omitted or empty, defaults to `["base"]`.
-- **`arch`**: Target architecture for OCI images. Common values: `amd64`, `arm64`. The CLI flag [`--arch`](./cli-mip.md#materialize) overrides this; if neither is set, the host architecture is used.
+- **`arch`**: The target architecture of either output type. Common values are `amd64` and `arm64`. The CLI flag [`--arch`](./cli-mip.md#materialize) overrides it. With neither, Minimal uses the host architecture.
 - **`path`**: _(`raw-file` only)_ Path, relative to the package file tree, of the single file to extract. Required for `raw-file` outputs; supplying it on an `oci-image` output is an error.
 - **`entrypoint`**: _(`oci-image` only)_ OCI image entrypoint. May be a string (`"/app/server"`) or a list (`["/bin/sh", "-c"]`).
 - **`cmd`**: _(`oci-image` only)_ OCI image default command. Same string-or-list shape as `entrypoint`.
-- **`vars`** (alias: `env_vars`): _(`oci-image` only)_ Environment variables baked into the image as a `KEY = "value"` table.
+- **`env_vars`**: _(`oci-image` only)_ Environment variables baked into the image as a `KEY = "value"` table.
 
-Setting an `oci-image`-only field (`entrypoint`, `cmd`, `vars`) on a `raw-file` output, or setting `path` on an `oci-image` output, is rejected when the `minimal.toml` is parsed.
+Setting an `oci-image`-only field (`entrypoint`, `cmd`, `env_vars`) on a `raw-file` output, or setting `path` on an `oci-image` output, is rejected when the `minimal.toml` is parsed.
 
 #### Examples
 
@@ -357,7 +430,7 @@ type = "oci-image"
 arch = "arm64"
 packages = ["base", "openssl"]
 entrypoint = "/app/server"
-vars = { PORT = "8080" }
+env_vars = { PORT = "8080" }
 ```
 
 ```sh
@@ -417,12 +490,12 @@ fetch_retries = 2      # optional: retry count for remote fetches
 minimum_version = "<version>"  # optional; alias: min_version
 ```
 
-Refuses to operate when the upstream's standard library is older than the
-declared minimum.
+Refuses to load the file when the standard library that this build of
+Minimal holds is older than `minimum_version`.
 
 ### Legacy tables {#legacy}
 
-Release 0.8 still reads three older spellings, each as its new place. Each
+Release 0.8 reads three older spellings, each as its new place. Each
 time Minimal reads one, it prints a hint that names the change to make.
 Release 0.9.0 and later refuse each of them with exit code 3 and the same
 hint.

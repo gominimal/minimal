@@ -254,7 +254,8 @@ impl NetGuard for OwnIpGuard {
 /// daemon allocated for this box's registration and handed back (T66), or
 /// one this daemon drew itself — the one debug line per attach names the
 /// address and that distinction, so a log tail can tell an attach that
-/// honored its handed address from one that did not.
+/// honored its handed address from one that did not. A task launch at a
+/// handed address registers no `*.min.internal` name.
 // Left positional: a single call site that has just planned the launch, so a
 // struct would be single-use ceremony.
 #[expect(
@@ -376,8 +377,113 @@ pub(crate) async fn complete_own_ip_attach(
         policy.and_then(|p| p.ingress.as_ref()),
         gate.as_ref(),
         own_address,
+        handed_from_host,
     )
     .await
+}
+
+/// Adopts the declared forwards a native finalize bound at the box's
+/// activation (`activated`), for the box's first attach. Only a forward
+/// that a declared mapping binds at `published`, on a port the box does not
+/// yield now, is kept, with `gate`. A present range landing can move the
+/// publish between the activation and the attach, so every other forward is
+/// unbound, and each declared mapping that no kept forward covers is bound
+/// here at `published`, toward `lease_ip`. A failed bind unbinds the kept
+/// forwards too, so nothing stands for a box whose attach failed.
+///
+/// # Errors
+///
+/// As [`crate::net::policy::apply_ingress_naming_holders`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "left positional: the single call site has every one of these at hand"
+)]
+async fn adopt_activation_forwards(
+    control: &ControlChannel,
+    activated: Vec<PortForwarder>,
+    published: std::net::Ipv4Addr,
+    lease_ip: std::net::Ipv4Addr,
+    ingress: Option<&boxes::IngressPolicy>,
+    gate: Option<&Arc<BoxGate>>,
+    yielded: &[crate::net::dns::SharedPortCollision],
+    holder_of: &(dyn Fn(u16) -> minimald_rpc::PortHolder + Sync),
+) -> io::Result<Vec<PortForwarder>> {
+    let wanted: Vec<&boxes::PortMapping> = ingress
+        .map(|ingress| ingress.port_mappings.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .filter(|mapping| {
+            !yielded
+                .iter()
+                .any(|collision| collision.port == mapping.external_port)
+        })
+        .collect();
+    let (kept, stale): (Vec<PortForwarder>, Vec<PortForwarder>) =
+        activated.into_iter().partition(|forwarder| {
+            wanted
+                .iter()
+                .any(|mapping| forwarder.is_forward_of(published, mapping))
+        });
+    // A forward that does not unbind is said in the log and kept, so the
+    // attach's teardown unbinds it again. The attach goes on, since the
+    // box's name no longer answers at its address.
+    let mut stranded: Vec<PortForwarder> = Vec::new();
+    for forwarder in stale {
+        if let Err(e) = forwarder.unbind_moved(control).await {
+            tracing::warn!(
+                local = %forwarder.local(),
+                error = %e,
+                "unbinding a declared forward the box's activation left at an old address failed"
+            );
+            stranded.push(forwarder);
+        }
+    }
+    let missing: Vec<boxes::PortMapping> = wanted
+        .into_iter()
+        .filter(|mapping| {
+            !kept
+                .iter()
+                .any(|forwarder| forwarder.is_forward_of(published, mapping))
+        })
+        .cloned()
+        .collect();
+    let mut exposed: Vec<PortForwarder> = kept
+        .into_iter()
+        .map(|forwarder| forwarder.with_gate(gate.cloned()))
+        .collect();
+    exposed.extend(stranded);
+    if let (Some(ingress), false) = (ingress, missing.is_empty()) {
+        tracing::info!(
+            address = %published,
+            switch_address = %lease_ip,
+            missing = missing.len(),
+            "binding the declared forwards the box's activation did not bind at its current address"
+        );
+        let missing = boxes::IngressPolicy {
+            port_mappings: missing,
+            ..ingress.clone()
+        };
+        match crate::net::policy::apply_ingress_naming_holders(
+            control, published, lease_ip, &missing, gate, yielded, holder_of,
+        )
+        .await
+        {
+            Ok(bound) => exposed.extend(bound),
+            Err(e) => {
+                for forwarder in &exposed {
+                    if let Err(unbind) = forwarder.unbind_moved(control).await {
+                        tracing::warn!(
+                            local = %forwarder.local(),
+                            error = %unbind,
+                            "unbinding an adopted declared forward after a failed bind failed"
+                        );
+                    }
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(exposed)
 }
 
 /// Tail of the own-IP attach: apply static ingress forwards (R2.3) over
@@ -407,6 +513,7 @@ async fn finish_own_ip_attach(
     ingress: Option<&boxes::IngressPolicy>,
     gate: Option<&Arc<BoxGate>>,
     own_address: Option<&crate::net::provider::OwnAddressReporter>,
+    handed_from_host: bool,
 ) -> io::Result<OwnIpGuard> {
     let lease_ip = lease.ip;
     // The host loopback address this box's declaration publishes on (NET-010):
@@ -419,24 +526,68 @@ async fn finish_own_ip_attach(
     // not this box's publish: tasks declare no ingress, so they never reach
     // for a published address at all.
     let published = own_address.and_then(|reporter| reporter.published_address());
+    // On a native host the box's finalize drew this lease and bound the
+    // declared forwards toward it, before any attach. The attach adopts the
+    // ones that still match the box's publish, and binds nothing again for
+    // them. They get this attach's gate, so a revocation ends their
+    // connections. With no published address the attach fails below, and the
+    // detach of the lease unbinds them.
+    let adopted = match published {
+        Some(_) => switch.lock().await.take_activation_forwards(lease),
+        None => None,
+    };
+    // The ports this box yields at a shared address (NET-129, first-come)
+    // are known state from its publish, not a failed bind: their forwards
+    // are skipped and the box stays usable.
+    let yielded = own_address
+        .map(crate::net::provider::OwnAddressReporter::shared_port_collisions)
+        .unwrap_or_default();
+    // A taken port's refusal names its holder (NET-144): the box whose
+    // publish stands at that address and port, or the host.
+    let registry = own_address.map(crate::net::provider::OwnAddressReporter::registry);
+    let holder_of = |port: u16| match (&registry, published) {
+        (Some(registry), Some(published)) => {
+            crate::net::policy::port_holder(registry, session_name, published, port)
+        }
+        _ => minimald_rpc::PortHolder::Host,
+    };
     let exposed = match (ingress, published) {
+        (_, Some(published)) if adopted.is_some() => {
+            match adopt_activation_forwards(
+                &control,
+                adopted.into_iter().flatten().collect(),
+                published,
+                lease_ip,
+                ingress,
+                gate,
+                &yielded,
+                &holder_of,
+            )
+            .await
+            {
+                Ok(exposed) => {
+                    tracing::debug!(
+                        session = session_name,
+                        address = %published,
+                        switch_address = %lease_ip,
+                        forwards = exposed.len(),
+                        "adopted the declared forwards bound at the box's activation"
+                    );
+                    exposed
+                }
+                // As a failed bind below: the attach fails, and the name
+                // finalize registered is withdrawn (NET-121).
+                Err(e) => {
+                    drop(relay);
+                    if let Some(own_address) = own_address {
+                        own_address.withdraw(session_name);
+                    }
+                    return Err(e);
+                }
+            }
+        }
         (Some(ingress), _) if ingress.port_mappings.is_empty() => Vec::new(),
         (Some(ingress), Some(published)) => {
-            // The ports this box yields at a shared address (NET-129,
-            // first-come) are known state from its publish, not a failed
-            // bind: their forwards are skipped and the box stays usable.
-            let yielded = own_address
-                .map(crate::net::provider::OwnAddressReporter::shared_port_collisions)
-                .unwrap_or_default();
-            // A taken port's refusal names its holder (NET-144): the box
-            // whose publish stands at that address and port, or the host.
-            let registry = own_address.map(crate::net::provider::OwnAddressReporter::registry);
-            let holder_of = |port: u16| match &registry {
-                Some(registry) => {
-                    crate::net::policy::port_holder(registry, session_name, published, port)
-                }
-                None => minimald_rpc::PortHolder::Host,
-            };
             match crate::net::policy::apply_ingress_naming_holders(
                 &control, published, lease_ip, ingress, gate, &yielded, &holder_of,
             )
@@ -540,12 +691,41 @@ async fn finish_own_ip_attach(
     // registry name is a different story: finalize registered it before any
     // of this, so it is the failed bind's own rollback that withdraws it
     // above — the name is never left standing for a port that refused.
-    let host_ids = dns::host_ids_for(switch.lock().await.host_id());
+    //
+    // A task launch (no `own_address`) at an address the VM host handed
+    // registers no name. The host files that address as a task row, which
+    // holds no name (NET-138's task rows), so the host's egress gate refuses
+    // a zone record for it and closes the request without an answer. A task
+    // launch owns no name of its own (`ungated_name` in
+    // `complete_own_ip_attach`). A native daemon's task registers: its
+    // gvproxy is its own and takes the record.
+    let host_ids = if own_address.is_none() && handed_from_host {
+        tracing::debug!(
+            session = session_name,
+            switch_address = %lease_ip,
+            "a task run at an address the VM host handed registers no *.min.internal name"
+        );
+        Vec::new()
+    } else {
+        dns::host_ids_for(switch.lock().await.host_id())
+    };
+    // A success is logged too: a sibling's lookup from inside a box that
+    // fails reads this pair to tell a missing record from a lost reply.
     for host_id in host_ids {
-        if let Err(e) =
-            crate::net::policy::register_dns_name(&control, &host_id, session_name, lease_ip).await
+        match crate::net::policy::register_dns_name(&control, &host_id, session_name, lease_ip)
+            .await
         {
-            tracing::warn!(error = %e, session = session_name, "registering *.min.internal name on gvproxy");
+            Ok(()) => tracing::debug!(
+                session = session_name,
+                host_id,
+                switch_address = %lease_ip,
+                "registered *.min.internal name on gvproxy"
+            ),
+            Err(e) => tracing::warn!(
+                error = %e,
+                session = session_name,
+                "registering *.min.internal name on gvproxy"
+            ),
         }
     }
 
@@ -810,6 +990,87 @@ mod tests {
                 .any(|body| body.contains("\"name\":\"web.local\"")),
             "daemon B publishes the deprecated `local` row too — the same \
              shared name both daemons publish, got: {bodies:?}"
+        );
+    }
+
+    /// D3001's registration half: a native daemon owns its gvproxy, so two
+    /// own-address boxes on its per-daemon /24 publish into that one
+    /// switch's `min.internal.` zone, the zone its resolver at the /24's
+    /// gateway answers. Each publish goes out the way
+    /// `finish_own_ip_attach` sends it (`host_ids_for` per box). Replayed
+    /// through gvproxy's own zone merge and lookup (newest first, the first
+    /// record whose label is the name less the `.min.internal.` suffix),
+    /// the sibling's two names answer at the sibling's lease.
+    #[tokio::test]
+    async fn a_native_sibling_is_held_in_the_switch_zone_dns_add_body() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let sock_path = dir.path().join("gvproxy.sock");
+        let host_ids = dns::host_ids_for("aaaa1");
+        let mut bodies_rx = spawn_control_channel_capturing(sock_path.clone(), 2 * host_ids.len());
+        let control = ControlChannel::Unix(sock_path);
+
+        // One native daemon: its own /24 off the default switch's first
+        // one, both boxes leased from it.
+        let lease_a = Ipv4Addr::new(100, 64, 37, 9);
+        let lease_b = Ipv4Addr::new(100, 64, 37, 10);
+        for (name, lease) in [("e2e-nnat-a", lease_a), ("e2e-nnat-b", lease_b)] {
+            for host_id in &host_ids {
+                register_dns_name(&control, host_id, name, lease)
+                    .await
+                    .expect("the fake gvproxy control channel must accept the publish");
+            }
+        }
+
+        // gvproxy's `/services/dns/add` merge: one zone per name, a re-add
+        // puts its records in front of the ones the zone held.
+        let mut zone: Vec<(String, String)> = Vec::new();
+        while let Some(body) = bodies_rx.recv().await {
+            let body: serde_json_lenient::Value =
+                serde_json_lenient::from_slice(&body).expect("the zone body is JSON");
+            assert_eq!(
+                body["name"], "min.internal.",
+                "one zone for every box: {body}"
+            );
+            let mut records: Vec<(String, String)> = body["records"]
+                .as_array()
+                .expect("the zone body carries records")
+                .iter()
+                .map(|r| {
+                    (
+                        r["name"].as_str().expect("a record name").to_string(),
+                        r["ip"].as_str().expect("a record ip").to_string(),
+                    )
+                })
+                .collect();
+            records.extend(zone);
+            zone = records;
+        }
+        // gvproxy's lookup: the first record whose label is the question
+        // less the zone suffix.
+        let answer = |question: &str| {
+            let label = question
+                .strip_suffix(".min.internal.")
+                .expect("a zone name");
+            zone.iter()
+                .find(|(name, _)| name == label)
+                .map(|(_, ip)| ip.clone())
+        };
+        let lease_b = lease_b.to_string();
+        for question in [
+            "e2e-nnat-b.min.internal.",
+            "e2e-nnat-b.aaaa1.min.internal.",
+            "e2e-nnat-b.local.min.internal.",
+        ] {
+            assert_eq!(
+                answer(question).as_deref(),
+                Some(lease_b.as_str()),
+                "{question} answers the sibling's lease from the switch zone: {zone:?}"
+            );
+        }
+        assert_eq!(
+            answer("e2e-nnat-a.min.internal.").as_deref(),
+            Some(lease_a.to_string().as_str()),
+            "the first box's own name stays beside its sibling's: {zone:?}"
         );
     }
 
@@ -1590,6 +1851,364 @@ mod tests {
         fake.abort();
     }
 
+    /// A native finalize draws the box's lease and binds its declared
+    /// forwards toward it before any attach. The box's first attach takes
+    /// the same lease and adopts those forwards: the switch sees no second
+    /// expose, and the attach still registers the name. The attach's
+    /// teardown unbinds the adopted forwards and gives the lease back.
+    #[tokio::test]
+    async fn native_attach_adopts_the_forwards_bound_at_activation() {
+        const HANDED: Ipv4Addr = Ipv4Addr::new(127, 0, 64, 13);
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut native =
+            SwitchClient::new(dir.path().join("gvproxy-min"), dir.path()).with_host_id("aaaa1");
+        native.serve_externally();
+        let control_path = native.control_socket();
+        let switch = Arc::new(Mutex::new(native));
+        let (events_tx, mut events_rx) = mpsc::channel(64);
+        let (handed_tx, _handed_rx) = mpsc::channel(4);
+        let fake =
+            spawn_control_channel_deciding(control_path.clone(), |_, _| ok(), events_tx, handed_tx);
+        let control = ControlChannel::Unix(control_path);
+        assert!(
+            !control.host_unbinds_declared_forwards(),
+            "the native shape: the daemon unbinds its own forwards"
+        );
+        let registry = Arc::new(std::sync::RwLock::new(dns::HostnameRegistry::new(
+            "aaaa1", true,
+        )));
+        let reporter = crate::net::provider::OwnAddressReporter::new(
+            Arc::clone(&registry),
+            boxes::SessionId::nil(),
+        );
+        let policy = declared_two_ports();
+        let ingress = policy.ingress.clone().expect("two declared ports");
+        {
+            let mut reg = registry.write().expect("registry lock");
+            reg.publish_own_address(
+                boxes::SessionId::nil(),
+                "web",
+                HANDED,
+                BTreeSet::from([8080, 9090]),
+            );
+            reg.register_own_ip(boxes::SessionId::nil(), "web", BTreeSet::from([8080, 9090]));
+        }
+
+        // The finalize's half: draw the lease, bind toward it, keep the
+        // forwards on the switch.
+        let drawn = switch
+            .lock()
+            .await
+            .draw_for_activation(boxes::SessionId::nil(), None)
+            .await
+            .expect("the native switch draws the box's lease");
+        let forwards = crate::net::policy::bind_declared_at_publish(
+            &control,
+            HANDED,
+            drawn.ip,
+            &ingress,
+            &[],
+            &|_| minimald_rpc::PortHolder::Host,
+        )
+        .await
+        .expect("the stand-in binds the declared forwards");
+        switch
+            .lock()
+            .await
+            .record_activation_forwards(boxes::SessionId::nil(), forwards);
+        let bound = collect_until(&mut events_rx, "/services/forwarder/expose", 2).await;
+        assert_eq!(
+            locals_of(&bound, "/services/forwarder/expose"),
+            vec![format!("{HANDED}:8080"), format!("{HANDED}:9090")],
+            "the finalize binds each declared port: {bound:?}"
+        );
+
+        // The attach's half: the launch's draw takes the same lease.
+        let attached = switch
+            .lock()
+            .await
+            .attach_drawn(Some(boxes::SessionId::nil()))
+            .await
+            .expect("the attach takes the lease the finalize drew");
+        assert_eq!(attached.lease, drawn, "the attach takes the drawn lease");
+        assert_eq!(
+            switch.lock().await.attached(),
+            1,
+            "the drawn lease counts once, from the draw on"
+        );
+        let scenario = attach_scenario(&dir, "unused.sock");
+        let guard = crate::net::gvproxy_network::complete_own_ip_attach(
+            &switch,
+            scenario.tap_fd,
+            control,
+            attached.lease,
+            "web",
+            Some(&policy),
+            Some(&reporter),
+            false,
+        )
+        .await
+        .expect("the attach completes against the stand-in");
+        let events = collect_until(&mut events_rx, "/services/dns/add", 1).await;
+        assert!(
+            locals_of(&events, "/services/forwarder/expose").is_empty(),
+            "the attach binds nothing again: {events:?}"
+        );
+        assert!(
+            switch
+                .lock()
+                .await
+                .release_activation_bind(boxes::SessionId::nil())
+                .is_none(),
+            "the attach owns the forwards, so a stop has none to release"
+        );
+
+        Box::new(guard).teardown().await;
+        let unbound = collect_until(&mut events_rx, "/services/forwarder/unexpose", 2).await;
+        assert_eq!(
+            locals_of(&unbound, "/services/forwarder/unexpose"),
+            vec![format!("{HANDED}:8080"), format!("{HANDED}:9090")],
+            "the teardown unbinds the adopted forwards: {unbound:?}"
+        );
+        assert_eq!(switch.lock().await.attached(), 0, "the lease went back");
+        assert!(
+            switch.lock().await.leases().is_empty(),
+            "the drawn lease left the table with the attach"
+        );
+        fake.abort();
+    }
+
+    /// The switch restarted between the box's activation and its first
+    /// attach, so the forwards bound at activation went with the old
+    /// gvproxy. The attach adopts none of them and binds every declared
+    /// port again, so the name never answers where no forward stands.
+    #[tokio::test]
+    async fn native_attach_adopts_the_forwards_bound_at_activation_only_from_the_same_switch() {
+        const HANDED: Ipv4Addr = Ipv4Addr::new(127, 0, 64, 17);
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut native =
+            SwitchClient::new(dir.path().join("gvproxy-min"), dir.path()).with_host_id("aaaa1");
+        native.serve_externally();
+        let control_path = native.control_socket();
+        let switch = Arc::new(Mutex::new(native));
+        let (events_tx, mut events_rx) = mpsc::channel(64);
+        let (handed_tx, _handed_rx) = mpsc::channel(4);
+        let fake =
+            spawn_control_channel_deciding(control_path.clone(), |_, _| ok(), events_tx, handed_tx);
+        let control = ControlChannel::Unix(control_path);
+        let registry = Arc::new(std::sync::RwLock::new(dns::HostnameRegistry::new(
+            "aaaa1", true,
+        )));
+        let reporter = crate::net::provider::OwnAddressReporter::new(
+            Arc::clone(&registry),
+            boxes::SessionId::nil(),
+        );
+        let policy = declared_two_ports();
+        let ingress = policy.ingress.clone().expect("two declared ports");
+        {
+            let mut reg = registry.write().expect("registry lock");
+            reg.publish_own_address(
+                boxes::SessionId::nil(),
+                "web",
+                HANDED,
+                BTreeSet::from([8080, 9090]),
+            );
+            reg.register_own_ip(boxes::SessionId::nil(), "web", BTreeSet::from([8080, 9090]));
+        }
+
+        let drawn = switch
+            .lock()
+            .await
+            .draw_for_activation(boxes::SessionId::nil(), None)
+            .await
+            .expect("the native switch draws the box's lease");
+        let forwards = crate::net::policy::bind_declared_at_publish(
+            &control,
+            HANDED,
+            drawn.ip,
+            &ingress,
+            &[],
+            &|_| minimald_rpc::PortHolder::Host,
+        )
+        .await
+        .expect("the stand-in binds the declared forwards");
+        switch
+            .lock()
+            .await
+            .record_activation_forwards(boxes::SessionId::nil(), forwards);
+        let bound = collect_until(&mut events_rx, "/services/forwarder/expose", 2).await;
+        assert_eq!(locals_of(&bound, "/services/forwarder/expose").len(), 2);
+
+        // gvproxy exited and the switch spawned a new one, which holds no
+        // forward of the box's.
+        switch.lock().await.spawns += 1;
+
+        let attached = switch
+            .lock()
+            .await
+            .attach_drawn(Some(boxes::SessionId::nil()))
+            .await
+            .expect("the attach takes the lease the finalize drew");
+        assert_eq!(attached.lease, drawn, "the attach takes the drawn lease");
+        let scenario = attach_scenario(&dir, "unused.sock");
+        let guard = crate::net::gvproxy_network::complete_own_ip_attach(
+            &switch,
+            scenario.tap_fd,
+            control,
+            attached.lease,
+            "web",
+            Some(&policy),
+            Some(&reporter),
+            false,
+        )
+        .await
+        .expect("the attach completes against the stand-in");
+        let events = collect_until(&mut events_rx, "/services/dns/add", 1).await;
+        assert_eq!(
+            locals_of(&events, "/services/forwarder/expose"),
+            vec![format!("{HANDED}:8080"), format!("{HANDED}:9090")],
+            "the attach binds each declared port on the new switch: {events:?}"
+        );
+
+        Box::new(guard).teardown().await;
+        fake.abort();
+    }
+
+    /// The box's publish moved between its activation and its first attach,
+    /// as a present range landing moves it off the interim. The attach
+    /// adopts only the forward bound at the box's current address. It
+    /// unbinds the forward the activation left at the old address, and binds
+    /// that declared port again at the current address, so the name never
+    /// answers where a declared port is not bound.
+    #[tokio::test]
+    async fn native_attach_binds_the_forwards_a_moved_publish_left_unbound() {
+        const CURRENT: Ipv4Addr = Ipv4Addr::new(127, 0, 64, 15);
+        const OLD: Ipv4Addr = Ipv4Addr::new(127, 0, 64, 16);
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut native =
+            SwitchClient::new(dir.path().join("gvproxy-min"), dir.path()).with_host_id("aaaa1");
+        native.serve_externally();
+        let control_path = native.control_socket();
+        let switch = Arc::new(Mutex::new(native));
+        let (events_tx, mut events_rx) = mpsc::channel(64);
+        let (handed_tx, _handed_rx) = mpsc::channel(4);
+        let fake =
+            spawn_control_channel_deciding(control_path.clone(), |_, _| ok(), events_tx, handed_tx);
+        let control = ControlChannel::Unix(control_path);
+        let registry = Arc::new(std::sync::RwLock::new(dns::HostnameRegistry::new(
+            "aaaa1", true,
+        )));
+        let reporter = crate::net::provider::OwnAddressReporter::new(
+            Arc::clone(&registry),
+            boxes::SessionId::nil(),
+        );
+        let policy = declared_two_ports();
+        let ingress = policy.ingress.clone().expect("two declared ports");
+        let only = |port: u16| boxes::IngressPolicy {
+            port_mappings: ingress
+                .port_mappings
+                .iter()
+                .filter(|mapping| mapping.external_port == port)
+                .cloned()
+                .collect(),
+            ..ingress.clone()
+        };
+
+        // The finalize's half: 8080 bound where the box publishes now, 9090
+        // where it published at its activation.
+        let drawn = switch
+            .lock()
+            .await
+            .draw_for_activation(boxes::SessionId::nil(), None)
+            .await
+            .expect("the native switch draws the box's lease");
+        let host = |_: u16| minimald_rpc::PortHolder::Host;
+        let mut forwards = crate::net::policy::bind_declared_at_publish(
+            &control,
+            CURRENT,
+            drawn.ip,
+            &only(8080),
+            &[],
+            &host,
+        )
+        .await
+        .expect("the stand-in binds 8080");
+        forwards.extend(
+            crate::net::policy::bind_declared_at_publish(
+                &control,
+                OLD,
+                drawn.ip,
+                &only(9090),
+                &[],
+                &host,
+            )
+            .await
+            .expect("the stand-in binds 9090"),
+        );
+        switch
+            .lock()
+            .await
+            .record_activation_forwards(boxes::SessionId::nil(), forwards);
+        let bound = collect_until(&mut events_rx, "/services/forwarder/expose", 2).await;
+        assert_eq!(
+            locals_of(&bound, "/services/forwarder/expose"),
+            vec![format!("{CURRENT}:8080"), format!("{OLD}:9090")],
+            "the activation binds: {bound:?}"
+        );
+        {
+            let mut reg = registry.write().expect("registry lock");
+            reg.publish_own_address(
+                boxes::SessionId::nil(),
+                "web",
+                CURRENT,
+                BTreeSet::from([8080, 9090]),
+            );
+            reg.register_own_ip(boxes::SessionId::nil(), "web", BTreeSet::from([8080, 9090]));
+        }
+
+        let attached = switch
+            .lock()
+            .await
+            .attach_drawn(Some(boxes::SessionId::nil()))
+            .await
+            .expect("the attach takes the lease the finalize drew");
+        let scenario = attach_scenario(&dir, "unused.sock");
+        let guard = crate::net::gvproxy_network::complete_own_ip_attach(
+            &switch,
+            scenario.tap_fd,
+            control,
+            attached.lease,
+            "web",
+            Some(&policy),
+            Some(&reporter),
+            false,
+        )
+        .await
+        .expect("the attach completes against the stand-in");
+        let events = collect_until(&mut events_rx, "/services/dns/add", 1).await;
+        assert_eq!(
+            locals_of(&events, "/services/forwarder/unexpose"),
+            vec![format!("{OLD}:9090")],
+            "the forward at the old address is unbound: {events:?}"
+        );
+        assert_eq!(
+            locals_of(&events, "/services/forwarder/expose"),
+            vec![format!("{CURRENT}:9090")],
+            "only the missing port binds at the current address: {events:?}"
+        );
+
+        Box::new(guard).teardown().await;
+        let unbound = collect_until(&mut events_rx, "/services/forwarder/unexpose", 2).await;
+        let mut unbound = locals_of(&unbound, "/services/forwarder/unexpose");
+        unbound.sort();
+        assert_eq!(
+            unbound,
+            vec![format!("{CURRENT}:8080"), format!("{CURRENT}:9090")],
+            "the teardown unbinds the adopted and the new forward"
+        );
+        fake.abort();
+    }
+
     /// NET-121's sub 2, both shapes of a bind that did not land:
     ///
     /// A *gate refusal* — the switch answering an expose with a refusal, the
@@ -2202,6 +2821,66 @@ mod tests {
             .expect("the dropped run's slot is free again");
         assert_eq!(again.lease.ip, slots[0]);
         fake.abort();
+    }
+
+    /// NET-138: a task run at an address the VM host handed registers no
+    /// `*.min.internal` name. The host files the address as a task row with
+    /// no name, so the task sends no registration. A task the daemon drew its
+    /// own address for, as a native daemon does, registers.
+    #[tokio::test]
+    async fn a_task_at_a_handed_address_registers_no_name() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for (socket, handed_from_host) in [("handed.sock", true), ("drawn.sock", false)] {
+            let scenario = attach_scenario(&dir, socket);
+            // Recorded as each request is decided, before its answer is
+            // written, so every request the attach made is here once the
+            // attach returns.
+            let paths = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen = Arc::clone(&paths);
+            let (events_tx, _events_rx) = mpsc::channel(64);
+            let (handed_tx, _handed_rx) = mpsc::channel(4);
+            let fake = spawn_control_channel_deciding(
+                scenario.control_path.clone(),
+                move |path, _| {
+                    seen.lock().unwrap().push(path.to_string());
+                    ok()
+                },
+                events_tx,
+                handed_tx,
+            );
+            let switch = vm_host_switch();
+            let slots = [Ipv4Addr::new(100, 64, 128, 20)];
+            let attached = switch
+                .lock()
+                .await
+                .attach_task_slot(&slots)
+                .await
+                .expect("the slot is free");
+            let guard = crate::net::gvproxy_network::complete_own_ip_attach(
+                &switch,
+                scenario.tap_fd,
+                ControlChannel::Unix(scenario.control_path.clone()),
+                attached.lease,
+                "web-task",
+                None,
+                None,
+                handed_from_host,
+            )
+            .await
+            .expect("the task's attach completes");
+            let registered = paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p == "/services/dns/add");
+            assert_eq!(
+                registered, !handed_from_host,
+                "a task registers a name only where its daemon drew the address \
+                 (handed from the host: {handed_from_host})"
+            );
+            drop(guard);
+            fake.abort();
+        }
     }
 
     /// NET-129, first-come at a shared address: a box whose declared port

@@ -158,19 +158,95 @@ initramfs-nodocker:
 #
 # Build minvmd and bep (debug); codesign is the last touch.
 [macos]
-minvmd-build:
-    cargo build -p bep --bin bep --locked
-    codesign --force -s "${BEP_CODESIGN_IDENTITY:--}" {{minvmd-dir}}/bep
+minvmd-build: bep-build
     cargo build -p minvmd --bin minvmd --locked
     codesign --entitlements crates/minvmd/minvmd.entitlements --force -s - {{minvmd-bin}}
+
+# Build bep (debug) and sign it, ad hoc unless BEP_CODESIGN_IDENTITY is set.
+[macos]
+bep-build:
+    cargo build -p bep --bin bep --locked
+    codesign --force -s "${BEP_CODESIGN_IDENTITY:--}" {{minvmd-dir}}/bep
+
+# The recovery when bep refuses to start or prompts for the Keychain: after
+# a rebuild changes an ad-hoc-signed bep, the Keychain refuses or prompts it
+# for the keys and secrets the old binary made, or a start killed mid-way
+# left a role without a key. It builds bep first, so the keys belong to the
+# binary minvmd starts. With no ROLES it replaces all three (sealing, root,
+# signing). Then it asks again for each secret the new bep cannot read;
+# `min secret set` with no rule flag keeps the secret's rule. `restart`
+# reaps this checkout's VMs, which ends running boxes, and runs `just up`,
+# or `just up-nodocker` when `nodocker` is given or no Docker daemon answers
+# `docker info`. A full `up` rebuilds the guest minimald too, so a `min`
+# rebuilt here at a newer commit does not refuse the old daemon.
+# Values sealed to the old keys stop working, so boxes created before must
+# be re-created.
+#
+# Replace the Box Egress Proxy's keys, store unreadable secrets again (`restart` also restarts the stack).
+[macos]
+bep-replace-keys *args: bep-build minimal-cli
+    #!/usr/bin/env sh
+    set -e
+    roles=""
+    restart=""
+    up=""
+    for arg in {{args}}; do
+      case "$arg" in
+        restart) restart=1 ;;
+        nodocker) up=up-nodocker ;;
+        sealing|root|signing) roles="$roles $arg" ;;
+        *) echo "Unknown argument $arg. Give sealing, root, signing, restart or nodocker." >&2; exit 2 ;;
+      esac
+    done
+    bep="{{minvmd-dir}}/bep"
+    if [ -n "${MINVMD_BEP_BIN:-}" ] && [ "$MINVMD_BEP_BIN" != "$bep" ]; then
+      echo "MINVMD_BEP_BIN is set to $MINVMD_BEP_BIN, so minvmd would start that proxy, not $bep. Unset MINVMD_BEP_BIN and run this again." >&2
+      exit 2
+    fi
+    export MINVMD_BEP_BIN="$bep"
+    for role in ${roles:-sealing root signing}; do
+      "$bep" --replace-key "$role"
+    done
+    secrets=$("{{min-bin}}" secret list)
+    unreadable=$(printf '%s\n' "$secrets" | awk '/^[^ ]/ { id = $1 } /proxy reads it freely: no/ { print id }')
+    for id in $unreadable; do
+      echo "The proxy cannot read the secret $id. Enter its value to store it again."
+      "{{min-bin}}" secret set "$id"
+    done
+    sealed=""
+    if boxes=$("{{min-bin}}" ls --json); then
+      sealed=$(printf '%s\n' "$boxes" | jq -r '.sessions[]? | select(.status == "active" or .status == "stopped" or .status == "exited") | "\(.name // .id) (\(.id))"')
+    else
+      echo "Could not list the boxes, so this did not check which boxes hold values sealed to the old keys. Run \`min ls\`, then re-create each box created before this run." >&2
+    fi
+    if [ -n "$sealed" ]; then
+      echo "These boxes, running or stopped, hold values sealed to the old keys. Re-create each one:"
+      echo "$sealed" | sed 's/^/  /'
+    fi
+    if [ -z "$up" ]; then
+      if docker info >/dev/null 2>&1; then up=up; else up=up-nodocker; fi
+    fi
+    if [ -n "$restart" ]; then
+      "{{just_executable()}}" reap
+      "{{just_executable()}}" "$up"
+    else
+      echo "Run \`just reap\` then \`just $up\`, so minvmd starts the proxy with the new keys."
+    fi
 
 # The same target and linkage the release ships, so the dev stack exercises
 # what users run. MINVMD_REQUIRE_LIBKRUN makes a missing libkrun.a an error
 # rather than a silent runtime-bailing stub.
 #
-# Build minvmd (debug, static musl against the vendored libkrun.a).
+# bep, the Box Egress Proxy, is built for the same musl target in its own
+# cargo call, so it lands in minvmd-dir beside minvmd. minvmd starts it from
+# its own directory, and the e2e's rt_bep_bin finds it there, so neither
+# needs MINVMD_BEP_BIN. A separate call keeps minvmd's libkrun feature out
+# of bep (cargo unifies features across the packages one build selects).
+#
+# Build minvmd and bep (debug, static musl; minvmd against the vendored libkrun.a).
 [linux]
 minvmd-build: libkrun-static
+    cargo build -p bep --bin bep --locked --target {{musl-target}}
     MINVMD_REQUIRE_LIBKRUN=static LIBKRUN_PREFIX="{{krun-static}}" \
       cargo build -p minvmd --bin minvmd --locked --target {{musl-target}}
 
@@ -217,6 +293,46 @@ minimal-cli:
 [linux]
 minimald-build:
     cargo build -p minimald --locked
+
+# `bep` links a D-Bus client for Secret Service behind its `secret-service`
+# feature. `min` and the `bep` binary need it. A daemon that depends on `bep`
+# with the feature on carries the client into the guest. Cargo resolves the
+# Linux graph on any host, so this runs on macOS too.
+#
+# This reads each package's own dependency tree (`cargo tree -p <package>`).
+# That is the graph of a build of that one package, which is how the shipped
+# daemons are built: `scripts/dist-build.sh` and the initramfs build run one
+# `cargo build -p` for each package. It proves nothing about a build of
+# several packages in one cargo call. Cargo unifies features there, so a
+# `minimald` from `just min` or from a workspace build links the client.
+# CI: no workflow runs it. `just ci` runs it, on Linux and on macOS.
+#
+# Prove that `min` and `bep` link the Secret Service client and a daemon built on its own does not.
+secret-service-links:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    links() {
+        local tree
+        # A `cargo tree` that fails says nothing about what the package links.
+        tree="$(cargo tree --locked --target {{musl-target}} -e normal --prefix none -p "$1")" || {
+            echo "cargo tree failed for $1, so its dependencies are not known"
+            exit 2
+        }
+        grep -q '^secret-service v' <<<"$tree"
+    }
+    for package in minimald minvmd; do
+        if links "$package"; then
+            echo "$package links secret-service: set default-features = false on its bep dependency"
+            exit 1
+        fi
+    done
+    for package in minimal bep; do
+        if ! links "$package"; then
+            echo "$package does not link secret-service, and it reads Secret Service on Linux"
+            exit 1
+        fi
+    done
+    echo "secret-service: linked by minimal and bep, not by minimald or minvmd"
 
 # THE single build entrypoint for a shippable build: the four release binaries
 # for a target triple, built exactly the way release.yml's build jobs build
@@ -456,6 +572,17 @@ miri:
 kani: (_need "cargo-kani" "cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup")
     ./scripts/kani.sh
 
+# The network kernel's default Kani set (about 12 minutes at four jobs). One
+# of its three heavy harnesses: `./scripts/kani.sh netcore-heavy <harness>`.
+kani-netcore: (_need "cargo-kani" "cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup")
+    ./scripts/kani.sh netcore
+
+# Verus proofs of the crates scripts/verus.sh lists, with their statement
+# locks, controls and the locks' self-test. Needs the pinned Verus on PATH:
+# .github/workflows/ci-verus.yml shows the install (one release archive).
+verus: (_need "verus" "see the install step in .github/workflows/ci-verus.yml")
+    ./scripts/verus.sh
+
 # Each `fuzz/` dir is its OWN workspace (so the nightly/sanitizer build can't
 # perturb the main one), which means no workspace-wide build ever compiles
 # them — they bitrot silently as the crates they target evolve. Plain `cargo
@@ -577,12 +704,12 @@ hooks:
 #
 # The local PR gate set, cheapest first.
 [linux]
-ci: fmt-check check-version clippy clippy-strict deny metrics-layers test doctest test-ignored zoned-link-check
+ci: fmt-check check-version clippy clippy-strict deny metrics-layers test doctest test-ignored zoned-link-check secret-service-links
     @echo "ci: local PR gates green"
 
 # The local PR gate set, cheapest first (`just test-cross` covers the Linux-only crates).
 [macos]
-ci: fmt-check check-version clippy clippy-strict deny metrics-layers test doctest zoned-link-check
+ci: fmt-check check-version clippy clippy-strict deny metrics-layers test doctest zoned-link-check secret-service-links
     @echo "ci: local PR gates green"
 
 # Run the curl|sh installer's tests under every POSIX sh. CI: ci-shell-installer.yml.
@@ -865,7 +992,7 @@ up-nodocker: artifacts gvproxy initramfs-nodocker minvmd-build minimal-cli && (_
 
 # Bring the stack up: host-native minimald, no VM (`just up-kvm` for the VM stack).
 [linux]
-up: minimald-build minimal-cli gvproxy && (_smoke "--minimal-dir" native-dir)
+up: minimald-build minimal-cli gvproxy && (_smoke "--provider" "local" "--minimal-dir" native-dir)
     #!/usr/bin/env sh
     set -eu
     sock="{{native-dir}}/providers/local-minimald0/ssh.sock"
@@ -890,7 +1017,7 @@ up: minimald-build minimal-cli gvproxy && (_smoke "--minimal-dir" native-dir)
     # `activate` sandbox dies at uid_map EPERM until it's installed.
     just _userns-check || true
     echo "up: host-native minimald at $sock (pid $(cat "$pidf"))"
-    echo "  own-IP demo: min --minimal-dir {{native-dir}} session activate -n net1 --network own-ip . && min --minimal-dir {{native-dir}} session attach net1"
+    echo "  own-IP demo: min --provider local --minimal-dir {{native-dir}} session start --detach --name net1 --network own_ip && min --provider local --minimal-dir {{native-dir}} session attach net1"
 
 # Bring the stack up: native Linux + one Linux VM over KVM (stop with `just stop`).
 [linux]

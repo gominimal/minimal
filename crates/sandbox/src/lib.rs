@@ -39,6 +39,8 @@ pub use error::Error;
 pub use hakoniwa::Command;
 
 mod listener;
+#[cfg(target_os = "linux")]
+mod session_bind;
 
 /// Something that handles line-oriented RPCs from within the sandbox.
 pub trait Channel: Send {
@@ -194,61 +196,7 @@ impl<C: Channel> Sandbox<C> {
     #[cfg(target_os = "linux")]
     #[tracing::instrument(level = "info", skip_all, err)]
     pub fn hold_start(&self, container: &mut Container) -> Result<StartGate, Error> {
-        use std::os::fd::FromRawFd as _;
-        use std::os::unix::ffi::OsStrExt as _;
-
-        static NEXT_GATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let name = format!(
-            "{START_GATE_NAME}-{}",
-            NEXT_GATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        let path = daemon_run_dir(&self.base_dir).join(&name);
-        // A FIFO left at this name by an earlier daemon process has no
-        // writer; replace it rather than share it.
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(Error::IO("removing a stale start gate", path, e)),
-        }
-        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| {
-            Error::IO(
-                "naming the start gate",
-                path.clone(),
-                std::io::Error::other(e),
-            )
-        })?;
-        // SAFETY: `mkfifo(3)` with a NUL-terminated path and a mode.
-        if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
-            return Err(Error::IO(
-                "creating the start gate",
-                path,
-                std::io::Error::last_os_error(),
-            ));
-        }
-        // `O_RDWR` on a FIFO opens without waiting for a reader (Linux
-        // `fifo(7)`), and makes this the writer whose close releases the box.
-        // `O_NOFOLLOW` and `O_NOCTTY`: the open is the one just made, never
-        // a symlink or a terminal something else put at the name.
-        // SAFETY: `open(2)` with a NUL-terminated path.
-        let fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NOCTTY,
-            )
-        };
-        if fd < 0 {
-            return Err(Error::IO(
-                "opening the start gate",
-                path,
-                std::io::Error::last_os_error(),
-            ));
-        }
-        container.start_gate = Some(daemon_run_dir_in_box().join(&name));
-        Ok(StartGate {
-            // SAFETY: `fd` is a fresh descriptor nothing else owns.
-            _writer: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
-            path,
-        })
+        container.hold_start()
     }
 
     /// Creates a new sandbox, containing all filesystem state within `base_dir`.
@@ -268,7 +216,7 @@ impl<C: Channel> Sandbox<C> {
             let layer = match i {
                 config::SandboxMapped::Dir(p) => p.as_path(),
                 config::SandboxMapped::TempDir(td) => td.path(),
-                config::SandboxMapped::File(p) | config::SandboxMapped::FileCopy(p) => {
+                config::SandboxMapped::File(p) | config::SandboxMapped::FileCopy { src: p, .. } => {
                     return Err(Error::MappedFile(p.clone()));
                 }
             };
@@ -310,9 +258,13 @@ impl<C: Channel> Sandbox<C> {
         // into lib64/. Create a usr/lib64 → lib symlink in the rootfs so
         // configure scripts detect it and use usr/lib/ instead. Also create
         // the same symlink in the output directory so DESTDIR installs that
-        // still target lib64/ land in lib/ transparently.
+        // still target lib64/ land in lib/ transparently. A sandbox with no
+        // `usr/` of its own, such as a build box's fetch process, has nothing
+        // to link.
         let usr_lib64 = rootfs.join("usr").join("lib64");
-        if !fs::exists(&usr_lib64).unwrap_or(true) {
+        if fs::exists(rootfs.join("usr")).unwrap_or(false)
+            && !fs::exists(&usr_lib64).unwrap_or(true)
+        {
             std::os::unix::fs::symlink("lib", &usr_lib64)
                 .map_err(|e| Error::IO("create usr/lib64 symlink", usr_lib64, e))?;
         }
@@ -341,13 +293,8 @@ impl<C: Channel> Sandbox<C> {
                             }
                             .map_err(|e| Error::IO("hardlinking input file", dest.clone(), e))?;
                         }
-                        config::SandboxMapped::FileCopy(p) => {
-                            let dest = b.join(p.file_name().unwrap());
-                            if !copy_input_file(p, &dest)
-                                .map_err(|e| Error::IO("copying input file", dest.clone(), e))?
-                            {
-                                log_input_collision("copying", p, &dest);
-                            }
+                        config::SandboxMapped::FileCopy { src, name } => {
+                            stage_file_copy(&b, src, name)?;
                         }
                         config::SandboxMapped::Dir(p) => hardlink_dir_contents(p, &b)?,
                         config::SandboxMapped::TempDir(td) => hardlink_dir_contents(td.path(), &b)?,
@@ -552,10 +499,19 @@ pub struct Container {
     /// its program, as the box spells it (`/run/.minimal/<START_GATE_NAME>-<n>`). Set by
     /// [`Sandbox::hold_start`]; `None` runs the program at once.
     start_gate: Option<PathBuf>,
+    /// The box's daemon run directory on the daemon's side
+    /// ([`daemon_run_dir`]), where [`Self::hold_start`] makes the start
+    /// gate's FIFO.
+    run_dir: PathBuf,
     /// Whether a command from this container calls `setsid(2)` in its
     /// pre-exec closure, without taking a controlling terminal. Set by
     /// [`Container::set_session_leader_without_terminal`].
     new_session: bool,
+    /// The patches whose mount point is in the session's home or workbench,
+    /// bound by a command's pre-exec closure through handles rather than by
+    /// hakoniwa by path, sorted by where they land (inbox#1152; see the
+    /// `session_bind` module).
+    session_binds: Vec<session_bind::SessionBind>,
 }
 
 /// The prefix of a start gate's FIFO name in the box's daemon run directory
@@ -645,6 +601,69 @@ impl Container {
         self.new_session = true;
     }
 
+    /// Holds the program of every command this container spawns at a start
+    /// gate, as [`Sandbox::hold_start`] does. For a caller that has the
+    /// container but not its sandbox: the task launch, whose sandbox
+    /// `mctx::Env` keeps.
+    #[tracing::instrument(level = "info", skip_all, err)]
+    pub fn hold_start(&mut self) -> Result<StartGate, Error> {
+        use std::os::fd::FromRawFd as _;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        static NEXT_GATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let name = format!(
+            "{START_GATE_NAME}-{}",
+            NEXT_GATE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let path = self.run_dir.join(&name);
+        // A FIFO left at this name by an earlier daemon process has no
+        // writer; replace it rather than share it.
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::IO("removing a stale start gate", path, e)),
+        }
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| {
+            Error::IO(
+                "naming the start gate",
+                path.clone(),
+                std::io::Error::other(e),
+            )
+        })?;
+        // SAFETY: `mkfifo(3)` with a NUL-terminated path and a mode.
+        if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
+            return Err(Error::IO(
+                "creating the start gate",
+                path,
+                std::io::Error::last_os_error(),
+            ));
+        }
+        // `O_RDWR` on a FIFO opens without waiting for a reader (Linux
+        // `fifo(7)`), and makes this the writer whose close releases the box.
+        // `O_NOFOLLOW` and `O_NOCTTY`: the open is the one just made, never
+        // a symlink or a terminal something else put at the name.
+        // SAFETY: `open(2)` with a NUL-terminated path.
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NOCTTY,
+            )
+        };
+        if fd < 0 {
+            return Err(Error::IO(
+                "opening the start gate",
+                path,
+                std::io::Error::last_os_error(),
+            ));
+        }
+        self.start_gate = Some(daemon_run_dir_in_box().join(&name));
+        Ok(StartGate {
+            // SAFETY: `fd` is a fresh descriptor nothing else owns.
+            _writer: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            path,
+        })
+    }
+
     fn command_inner<C, I, IE, ArgS, EnvK, EnvV>(
         &self,
         sandbox: &Sandbox<C>,
@@ -691,6 +710,7 @@ impl Container {
             sandbox.config.force_cover_fallback,
             self.start_gate.clone(),
             self.new_session,
+            self.session_binds.clone(),
         )?;
 
         Ok(command)
@@ -939,6 +959,60 @@ pub mod classifier {
 
         let mut file = std::fs::OpenOptions::new().append(true).open(procs)?;
         file.write_all(format!("{pid}\n").as_bytes())
+    }
+
+    /// Moves a sandbox's supervisor, `pid`, into `leaf` and confirms it
+    /// there: the one function every launch in a box's leaf — a box's own
+    /// launch, a sandbox run, a task — places its supervisor with.
+    ///
+    /// The supervisor is the one process of a sandbox that never runs the
+    /// pre-exec closure that joins the leaf: hakoniwa forks it inside
+    /// `spawn()`, in the cgroup of whoever spawned it. So the spawner writes
+    /// it in, from its own namespaces, and then reads the leaf's
+    /// `cgroup.procs` back, which must list it. Both name pids in the
+    /// spawner's PID namespace, where `pid` is the one the spawn returned.
+    ///
+    /// A supervisor that already exited is no process of the run left
+    /// outside the leaf, so a failure for a supervisor that is a zombie is
+    /// `Ok`. Every launch in a leaf holds its program at a start gate until
+    /// this returns, but the supervisor can still end first: the box can
+    /// fail to build before it reaches its gate.
+    /// `pid` must be the caller's own unreaped child, so that it still names
+    /// the supervisor. Any other `Err` means the supervisor is not in the
+    /// leaf.
+    pub fn place_supervisor(leaf: &config::ClassifierLeaf, pid: u32) -> std::io::Result<()> {
+        let placed = place_pid(&leaf.procs(), pid)
+            .and_then(|()| std::fs::read_to_string(leaf.procs()))
+            .and_then(|members| leaf_lists_pid(&members, pid));
+        match placed {
+            Err(_) if has_exited(pid) => Ok(()),
+            placed => placed,
+        }
+    }
+
+    /// `Ok` when `members`, the text of a leaf's `cgroup.procs`, lists `pid`:
+    /// one pid per line, as the kernel writes it.
+    pub fn leaf_lists_pid(members: &str, pid: u32) -> std::io::Result<()> {
+        let pid_text = pid.to_string();
+        if members.lines().any(|line| line.trim() == pid_text) {
+            return Ok(());
+        }
+        Err(std::io::Error::other(format!(
+            "the cgroup does not list process {pid} after the move"
+        )))
+    }
+
+    /// Whether `pid` is a process that exited and waits to be reaped: its
+    /// `/proc/<pid>/stat` state is `Z` or `X`. The state follows the last
+    /// `)`, because the command name before it can hold any character.
+    fn has_exited(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                let (_, after) = stat.rsplit_once(')')?;
+                after.split_whitespace().next().map(str::to_owned)
+            })
+            .is_some_and(|state| state == "Z" || state == "X")
     }
 
     /// What a refused join of a box's leaf most likely means, for the line
@@ -1199,14 +1273,15 @@ pub mod classifier {
     /// error to report but the common case to build on. Every other errno is
     /// the caller's, unchanged: a `NotFound` is a parent this entry could not
     /// make, a `PermissionDenied` a tree this account has no privilege over.
-    fn make_cgroup(dir: &Path) -> std::io::Result<()> {
-        std::fs::create_dir(dir).or_else(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                Ok(())
-            } else {
-                Err(e)
-            }
-        })
+    ///
+    /// Says whether this call made the level: `true` for a cgroup that was
+    /// not there, `false` for one found made.
+    fn make_cgroup(dir: &Path) -> std::io::Result<bool> {
+        match std::fs::create_dir(dir) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Moves this process into `root`'s [`DAEMON_LEAF`], as the daemon does at
@@ -1232,7 +1307,13 @@ pub mod classifier {
     /// internal-process rule. A leaf without it carries no `memory.max` at
     /// all, so no reader — a diagnostics bundle on the host side, or the box
     /// itself under the design's own cover — can name the limit a box's
-    /// verdict is decided on.
+    /// verdict is decided on. The controller reaches the cohort only from
+    /// the tree root, and the tree root only from the cgroup above it: a root
+    /// this entry made (the guest's) gets both, since nothing stands in a
+    /// cgroup it just made and the cgroup2 mount root above it, which holds
+    /// this process, is the one cgroup exempt from the internal-process rule.
+    /// A root that was already there is the installer's to enable, as root,
+    /// before anything is placed in it.
     pub fn enter_daemon_leaf(root: &Path) -> std::io::Result<()> {
         // The layout, top down: the tree root, the cohort, both of its
         // subtrees, then this daemon's own leaf. `create_dir` makes no
@@ -1244,7 +1325,7 @@ pub mod classifier {
         // that is not there is the guest's to build and a native host's to
         // be left outside. Already-there is the common case everywhere else
         // (the installer made the root, a previous daemon made the rest).
-        make_cgroup(root)?;
+        let made_root = make_cgroup(root)?;
         let mut tree = vec![root.join(BOXES_DIR)];
         for dir in &tree {
             make_cgroup(dir)?;
@@ -1259,15 +1340,26 @@ pub mod classifier {
         // Over a stand-in tree (a test's) this writes a plain file; over a
         // real tree the kernel takes `+memory` as a subtree_control command
         // and may refuse it — a host without the memory controller, or one
-        // that has it threaded off, still gets its boxes placed. The cohort
-        // comes first and the subtrees after it: over a real tree a
-        // controller reaches a cgroup only once the cgroup above it has
-        // enabled it, so the cascade order is the only one that works. The
-        // tree root is not in the cascade and must not be: this process is
-        // still a member of it until the `place_pid` below moves it out, and
-        // a controller enabled on a cgroup that holds a process makes its
-        // children `domain invalid` — the daemon's own leaf among them, the
-        // very cgroup this entry exists to take.
+        // that has it threaded off, still gets its boxes placed. Top down:
+        // over a real tree a controller reaches a cgroup only once the cgroup
+        // above it has enabled it, so the cascade order is the only one that
+        // works. A tree root that was already there is not in the cascade
+        // and must not be: this process is still a member of it until the
+        // `place_pid` below moves it out, and a controller enabled on a
+        // cgroup that holds a process makes its children `domain invalid` —
+        // the daemon's own leaf among them, the very cgroup this entry exists
+        // to take. A root this entry made holds nothing, so it joins the
+        // cascade, and so does the cgroup above it: the guest's pid 1 made
+        // the root under the cgroup2 mount root it boots in, whose children
+        // get a controller only once it is enabled there, and the mount root
+        // is the one cgroup the internal-process rule exempts.
+        if made_root {
+            let mut above: Vec<PathBuf> =
+                root.parent().map(Path::to_path_buf).into_iter().collect();
+            above.push(root.to_path_buf());
+            above.append(&mut tree);
+            tree = above;
+        }
         for dir in &tree {
             if let Err(e) = std::fs::write(dir.join("cgroup.subtree_control"), "+memory\n")
                 && e.kind() != std::io::ErrorKind::NotFound
@@ -1400,6 +1492,7 @@ fn install_box_credentials(
     force_cover_fallback: bool,
     start_gate: Option<PathBuf>,
     new_session: bool,
+    session_binds: Vec<session_bind::SessionBind>,
 ) -> Result<(), Error> {
     let program = command.get_program().to_string();
     let args = command.get_args();
@@ -1451,6 +1544,7 @@ fn install_box_credentials(
                 closure_report.as_deref(),
                 start_gate.as_deref(),
                 new_session,
+                &session_binds,
             )
         })
     };
@@ -1673,7 +1767,19 @@ fn exec_box_program(
     closure_report: Option<&Path>,
     start_gate: Option<&Path>,
     new_session: bool,
+    session_binds: &[session_bind::SessionBind],
 ) -> ! {
+    // The patches in the session's home and workbench first, before anything
+    // else the box is given: each source and each mount point is opened once
+    // beneath its tree, refusing a path out of it, and the bind goes through
+    // those handles, so a link the box swaps in after any check cannot
+    // redirect it (inbox#1152). The box's user namespace still holds
+    // CAP_SYS_ADMIN over this mount namespace here. A patch that cannot be
+    // bound so ends the box: it must not run with a patch missing or
+    // misplaced.
+    if let Err((what, e)) = session_bind::bind_all(session_binds) {
+        exit_child(&what, &e, closure_report);
+    }
     // A new session and process group for the program, with no controlling
     // terminal: the box's own processes then share neither with the daemon,
     // and none of them can open the daemon's terminal as `/dev/tty`.
@@ -1777,6 +1883,9 @@ fn exec_box_program(
         // cover never came would keep the tree bind, writable, in its mount
         // namespace.
         let mut refused: Option<String> = None;
+        // Whether the first cgroup2 mount was refused with EBUSY: the one
+        // refusal the retry over the fallback below is for.
+        let mut refused_busy = false;
         if force_cover_fallback {
             // The test knob: the fallback branch, deterministically.
             refused = Some("forced".to_string());
@@ -1795,6 +1904,7 @@ fn exec_box_program(
             } == -1
             {
                 let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                refused_busy = errno == libc::EBUSY;
                 refused = Some(format!("errno {errno}"));
             } else {
                 write_closure_report(closure_report, &format!("cover cgroup2{devpts_refused}"));
@@ -1825,6 +1935,41 @@ fn exec_box_program(
                     &std::io::Error::last_os_error(),
                     closure_report,
                 );
+            }
+            // One more attempt at the design's cover, over the fallback,
+            // made only when the first mount was refused with EBUSY: that
+            // refusal comes from the launch's own bind, not from a cause
+            // a second mount would share. cgroup2 has one superblock per
+            // hierarchy, and `do_add_mount` refuses a fresh mount of the
+            // same superblock at a mountpoint its bind already covers —
+            // which the launch's own read-write bind of the classifier
+            // tree is, since the tree lives on the host's cgroup2, the
+            // same superblock a new mount would reuse. A tmpfs on top
+            // breaks that cover: the mountpoint is now the fallback's own
+            // superblock, so the cgroup2 mount grafts cleanly under it
+            // and the box reads its `memory.max` where a runtime looks —
+            // the bind, and the fallback beneath the new mount, stay
+            // hidden. A refusal here leaves the recorded fallback standing
+            // untouched, as the only cover the box got. Any other errno, and
+            // the forced knob, never reach this, so the fallback they get is
+            // the one the report names and the knob's tests assert on.
+            //
+            // SAFETY: `mount(2)` exactly as the refused attempt above —
+            // same source, target, and flags — only with the fallback
+            // mounted over the bind first. Async-signal-safe.
+            if refused_busy
+                && unsafe {
+                    libc::mount(
+                        c"cgroup2".as_ptr(),
+                        target.as_ptr(),
+                        c"cgroup2".as_ptr(),
+                        libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+                        std::ptr::null(),
+                    )
+                } == 0
+            {
+                write_closure_report(closure_report, &format!("cover cgroup2{devpts_refused}"));
+                set_box_cover_marker("cgroup2");
             }
         }
     }
@@ -2289,7 +2434,10 @@ fn exit_child_hinted(
 ) -> ! {
     write_closure_report(
         report,
-        &format!("failed {what} errno {}", err.raw_os_error().unwrap_or(0)),
+        &format!(
+            "failed {what} errno {}",
+            session_bind::errno_of(err).unwrap_or(0)
+        ),
     );
     let msg = match hint {
         Some(hint) => format!("minimal: sandbox: {what} failed: {err}: {hint}\n"),
@@ -2341,6 +2489,72 @@ fn box_idmap_userns() -> Result<std::sync::Arc<std::os::fd::OwnedFd>, Error> {
 struct BindOpts {
     read_only: bool,
     recursive: bool,
+}
+
+/// Called with the stdin pipe of a run's first invocation, once that process
+/// runs and before its output is read. An error kills the process and fails
+/// the run.
+pub type StdinSlot = Box<dyn FnOnce(fs::File) -> std::io::Result<()> + Send>;
+
+/// Called with the pid of each invocation's container once it is spawned,
+/// before the run waits on it. The value it returns is held while the
+/// container runs, and dropped as soon as the container is reaped, before
+/// its network is torn down: a reaped pid can name another process. An error kills
+/// and reaps the container and fails the run, so no later invocation starts.
+pub type SpawnHook = Box<dyn FnMut(u32) -> std::io::Result<Box<dyn std::any::Any + Send>> + Send>;
+
+/// How [`Sandbox::run_with_cancel`] runs its invocations.
+#[derive(Default)]
+pub struct RunOptions {
+    /// Kills the running invocation and ends the run when it fires.
+    pub cancel: tokio_util::sync::CancellationToken,
+    /// The directory, inside the sandbox, that every invocation starts in.
+    /// `None` keeps the sandbox's own working directory.
+    pub current_dir: Option<String>,
+    /// Gives the first invocation a stdin pipe, and receives it.
+    pub stdin: Option<StdinSlot>,
+    /// Told the pid of each invocation's container ([`SpawnHook`]).
+    pub on_spawn: Option<SpawnHook>,
+}
+
+impl From<tokio_util::sync::CancellationToken> for RunOptions {
+    fn from(cancel: tokio_util::sync::CancellationToken) -> Self {
+        Self {
+            cancel,
+            ..Self::default()
+        }
+    }
+}
+
+impl std::fmt::Debug for RunOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunOptions")
+            .field("cancel", &self.cancel)
+            .field("current_dir", &self.current_dir)
+            .field("stdin", &self.stdin.is_some())
+            .field("on_spawn", &self.on_spawn.is_some())
+            .finish()
+    }
+}
+
+/// Sets the [`RunOptions`] on the command of one invocation. The command
+/// starts in `current_dir` when it is set. The command gets a stdin pipe when
+/// `stdin` still holds a slot, and the slot moves out to the caller. So only
+/// the first invocation of a run gets the slot, and the later ones get none.
+#[cfg(target_os = "linux")]
+fn apply_run_options(
+    cmd: &mut hakoniwa::Command,
+    current_dir: Option<&str>,
+    stdin: &mut Option<StdinSlot>,
+) -> Option<StdinSlot> {
+    if let Some(dir) = current_dir {
+        cmd.current_dir(dir);
+    }
+    let slot = stdin.take();
+    if slot.is_some() {
+        cmd.stdin(hakoniwa::Stdio::piped());
+    }
+    slot
 }
 
 // Sandbox usage
@@ -2893,13 +3107,60 @@ impl<C: Channel> Sandbox<C> {
             // replaces them.
         }
 
-        if self.needs_bin_symlink()? {
+        // Read-only host paths: a build box's fetch process runs the daemon's
+        // own program, so it needs that program's libraries and the trust
+        // roots (NET-155). A path that a bind fills is no symlink's to fill.
+        let bound_host_path = |path: &str| {
+            self.config
+                .read_only_host_paths
+                .iter()
+                .any(|bound| bound == Path::new(path) && bound.exists())
+        };
+        for path in &self.config.read_only_host_paths {
+            if !path.exists() {
+                continue;
+            }
+            let in_rootfs = self.rootfs().join(path.strip_prefix("/").unwrap_or(path));
+            if path.parent().is_some_and(|parent| parent != Path::new("/")) {
+                std::fs::create_dir_all(&in_rootfs).map_err(|e| {
+                    Error::IO("creating a read-only bind's target", in_rootfs.clone(), e)
+                })?;
+            }
+            let target = path.to_str().ok_or_else(|| {
+                Error::Execution(ExecutionError::MountError {
+                    msg: "Unable to convert path to unicode string",
+                    path: path.clone(),
+                })
+            })?;
+            Self::bind_mount(
+                path,
+                target,
+                BindOpts {
+                    recursive: true,
+                    read_only: true,
+                },
+                &mut container,
+            )?;
+        }
+        for (host, target) in &self.config.read_only_files {
+            Self::bind_mount(
+                host,
+                target,
+                BindOpts {
+                    recursive: false,
+                    read_only: true,
+                },
+                &mut container,
+            )?;
+        }
+
+        if self.needs_bin_symlink()? && !bound_host_path("/bin") {
             container.symlink("/usr/bin", "/bin");
         }
-        if self.needs_lib64_symlink()? {
+        if self.needs_lib64_symlink()? && !bound_host_path("/lib64") {
             container.symlink("/usr/lib", "/lib64");
         }
-        if self.needs_lib_symlink()? {
+        if self.needs_lib_symlink()? && !bound_host_path("/lib") {
             container.symlink("/usr/lib", "/lib");
         }
 
@@ -2979,34 +3240,78 @@ impl<C: Channel> Sandbox<C> {
             }
         }
         // Mount in any file mappings. hakoniwa applies mounts sorted by
-        // target, so a mapping inside a session's `/home` or `/workbench`
-        // lands on top of that directory's own mount.
-        for m in self.config.wd.fs_mappings() {
+        // target, and the closure's binds below follow the same order.
+        //
+        // A mapping whose source or mount point is in a session's home or
+        // workbench is not given to hakoniwa by that path: the box owns those
+        // trees and can swap any path in them for a link between a check and
+        // a bind made by path. The command's pre-exec closure binds it through
+        // handles instead (inbox#1152; see [`session_bind`]), after every
+        // mount here; one from outside the trees is bound here onto a stage
+        // the closure moves it from. hakoniwa makes no mount in a tree, so
+        // the order of the closure's binds among themselves is the whole of
+        // the layering under `/home` and `/workbench`.
+        let trees = match &self.config.wd {
+            WdSetup::Session {
+                home,
+                working,
+                working_name_override,
+                ..
+            } => session_bind::Tree::session(
+                home,
+                working,
+                working_name_override
+                    .as_deref()
+                    .unwrap_or(SESSION_DEFAULT_WD),
+            ),
+            _ => Vec::new(),
+        };
+        // Not `plan`: that is the network plan this function was given, whose
+        // resolver and hosts are written below.
+        let mounts = session_bind::plan(&trees, self.config.wd.fs_mappings(), locked_ms_flags)
+            .map_err(|path| {
+                Error::Execution(ExecutionError::MountError {
+                    msg: "a patch read from the session's home or workbench must land in the \
+                          home or workbench. Put the entry's path under one of them",
+                    path,
+                })
+            })?;
+        if mounts.stages() {
+            container.tmpfsmount(session_bind::STAGE);
+        }
+        for (m, target) in &mounts.by_path {
             let opts = BindOpts {
                 recursive: !m.is_file,
                 read_only: m.read_only,
             };
             Self::bind_box_mount(
                 Path::new(&m.host_path),
-                &m.path_in_sandbox(),
+                target,
                 opts,
                 box_kernel_ids,
                 &mut owned_binds,
                 &mut container,
             )?;
         }
-        // A mapping's target inside another idmapped bind (a file under the
-        // session's `/home`, say) cannot be created by hakoniwa: it creates
-        // targets as the namespace's root, kernel uid 0, which the box idmap
-        // does not map, so the kernel refuses the create. The daemon makes
-        // each one here, in the host directory it will appear in, before the
-        // launch. Targets directly in the rootfs were made by `Sandbox::new`
-        // except for a file's own entry, which is made here too.
+        // A mapping's target inside another idmapped bind (under `/opt` in the
+        // rootfs, say) cannot be created by hakoniwa: it creates targets as the
+        // namespace's root, kernel uid 0, which the box idmap does not map, so
+        // the kernel refuses the create. The daemon makes each one here, in
+        // the host directory it will appear in, before the launch. Targets
+        // directly in the rootfs were made by `Sandbox::new` except for a
+        // file's own entry, which is made here too. A target on the stage is
+        // in the stage's own tmpfs, which is not idmapped, and a mount point
+        // in a session tree is made by the closure (`session_bind::bind_all`),
+        // as the box's ids.
         if box_kernel_ids {
-            for m in self.config.wd.fs_mappings() {
-                self.precreate_mount_target(&owned_binds, &m.path_in_sandbox(), m.is_file)?;
+            for (m, target) in &mounts.by_path {
+                if Path::new(target).starts_with(session_bind::STAGE) {
+                    continue;
+                }
+                self.precreate_mount_target(&owned_binds, target, m.is_file)?;
             }
         }
+        let session_binds = mounts.binds;
 
         if let Some(hn) = &self.config.hostname {
             let etc_hostname = self.rootfs().join("etc").join("hostname");
@@ -3063,7 +3368,9 @@ impl<C: Channel> Sandbox<C> {
             socket_family_filter,
             fresh_netns: isolate,
             start_gate: None,
+            run_dir: daemon_run_dir(&self.base_dir),
             new_session: false,
+            session_binds,
         })
     }
 
@@ -3142,18 +3449,30 @@ impl<C: Channel> Sandbox<C> {
     /// on the caller's. That thread is never retired, so this future may be
     /// driven from any runtime thread, worker or blocking-pool; see the
     /// [`forker`] module docs for the failure the fork thread rules out.
+    ///
+    /// `options` is a [`RunOptions`], or only its cancellation token. Every
+    /// invocation starts in [`RunOptions::current_dir`] when it is set. The
+    /// first invocation gets a stdin pipe when [`RunOptions::stdin`] is set,
+    /// and the slot gets that pipe once the process runs. The later
+    /// invocations get no stdin.
     #[cfg(target_os = "linux")]
     pub async fn run_with_cancel<W1, W2>(
         &mut self,
         invocations: Vec<Invocation>,
         mut stdout_writer: Option<W1>,
         mut stderr_writer: Option<W2>,
-        cancel: tokio_util::sync::CancellationToken,
+        options: impl Into<RunOptions>,
     ) -> Result<(), Error>
     where
         W1: tokio::io::AsyncWrite + Unpin + Send,
         W2: tokio::io::AsyncWrite + Unpin + Send,
     {
+        let RunOptions {
+            cancel,
+            current_dir,
+            mut stdin,
+            mut on_spawn,
+        } = options.into();
         for (i, exec) in invocations.iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(Error::Execution(ExecutionError::Cancelled));
@@ -3162,9 +3481,19 @@ impl<C: Channel> Sandbox<C> {
             // One launch per invocation: hakoniwa unshares per `spawn()`, so
             // each invocation has its own netns and needs its own plan.
             let planned = self.plan_launch().await?;
-            let container = self.new_container(planned.plan())?;
+            let mut container = self.new_container(planned.plan())?;
+            // A run in a box's classifier leaf holds its program at a start
+            // gate until its supervisor is in the leaf too, so the supervisor
+            // is alive for the move and the program never runs beside a
+            // supervisor outside the leaf.
+            let leaf = self.config.classifier_leaf.clone();
+            let gate = match &leaf {
+                Some(_) => Some(self.hold_start(&mut container)?),
+                None => None,
+            };
 
             let mut cmd = self.command(&container, &exec.executable, &exec.args, &exec.envs)?;
+            let stdin_slot = apply_run_options(&mut cmd, current_dir.as_deref(), &mut stdin);
             cmd.stderr(hakoniwa::Stdio::MakePipe);
             cmd.stdout(hakoniwa::Stdio::MakePipe);
             tracing::debug!("Executing: {} {}", &exec.executable, exec.args.join(" "));
@@ -3172,9 +3501,78 @@ impl<C: Channel> Sandbox<C> {
             let mut child = forker::on_fork_thread(move || cmd.spawn())
                 .map_err(|e| Error::Execution(ExecutionError::SpawnFailed(e)))?;
 
+            // NET-079: every process of a run in a box's leaf is in the leaf.
+            // The program joined it in its pre-exec closure; the supervisor
+            // never runs that closure, so it is moved here. A supervisor
+            // that is not in the leaf after the move fails the run: kill and
+            // reap it (a `hakoniwa::Child` does not terminate on drop).
+            if let Some(leaf) = &leaf {
+                let supervisor = child.id();
+                if let Err(e) = classifier::place_supervisor(leaf, supervisor) {
+                    tracing::error!(
+                        leaf = %leaf.dir().display(),
+                        supervisor,
+                        error = %e,
+                        "placing the run's supervisor in its classifier leaf failed; \
+                         the run is stopped",
+                    );
+                    // No attach adopts the tap descriptor now, and a
+                    // `hakoniwa::Child` never closes it: adopt it here so
+                    // it closes with this.
+                    drop(network::Spawned::from_child(&mut child));
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Error::IO(
+                        "moving the sandbox's supervisor process into its cgroup",
+                        leaf.procs(),
+                        e,
+                    ));
+                }
+                tracing::debug!(
+                    leaf = %leaf.dir().display(),
+                    supervisor,
+                    "placed the run's supervisor in its classifier leaf",
+                );
+            }
+            // Held while the process can be signalled, and dropped the moment
+            // it is reaped, before anything awaits: once reaped, its PID can
+            // belong to another process.
+            let mut spawned = match on_spawn.as_mut().map(|hook| hook(child.id())) {
+                None => None,
+                Some(Ok(held)) => Some(held),
+                Some(Err(e)) => {
+                    // No attach adopts the tap descriptor now, and a
+                    // `hakoniwa::Child` never closes it: adopt it here so
+                    // it closes with this.
+                    drop(network::Spawned::from_child(&mut child));
+                    // The process may have exited already: the reap below
+                    // runs whatever the kill answers.
+                    if let Err(error) = child.kill() {
+                        tracing::debug!(%error, "killing a refused process");
+                    }
+                    if let Err(error) = child.wait() {
+                        tracing::debug!(%error, "reaping a refused process");
+                    }
+                    return Err(Error::Execution(ExecutionError::SpawnRefused(e)));
+                }
+            };
+
+            // The program stays at its gate until the supervisor is placed
+            // and the spawn hook has the process, so a refused process never
+            // runs its program.
+            if let Some(gate) = gate {
+                gate.release();
+            }
+
             // Step 3: wire this invocation's netns. Torn down explicitly once
             // the invocation completes (both arms).
-            let net_guard = match planned.attach_child(&mut child).await {
+            // A process that ended before its attach failed was reaped by
+            // that check: what the hook returned goes before the release
+            // awaits.
+            let net_guard = match planned
+                .attach_child(&mut child, || drop(spawned.take()))
+                .await
+            {
                 Ok(guard) => guard,
                 Err(e) => {
                     // Attach failed after spawn: kill+reap the child so it
@@ -3186,6 +3584,24 @@ impl<C: Channel> Sandbox<C> {
                     return Err(e);
                 }
             };
+
+            // Hand the stdin pipe to its slot before the output is read, so
+            // what the slot sends its caller comes before any output line.
+            if let Some(slot) = stdin_slot {
+                let started = match child.stdin.take() {
+                    Some(pipe) => slot(fs::File::from(std::os::fd::OwnedFd::from(pipe))),
+                    None => Err(std::io::Error::other("the process has no stdin pipe")),
+                };
+                if let Err(e) = started {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(spawned.take());
+                    if let Some(net_guard) = net_guard {
+                        net_guard.teardown().await;
+                    }
+                    return Err(Error::IO("passing stdin to the process", PathBuf::new(), e));
+                }
+            }
 
             // Take pipes from the child so threads can stream them into the stdout/stderr
             // files, as well as to the caller-provided writers if applicable.
@@ -3319,6 +3735,7 @@ impl<C: Channel> Sandbox<C> {
 
                     // Reap the child process, then tear down its network.
                     let _ = child.wait();
+                    drop(spawned.take());
                     if let Some(net_guard) = net_guard {
                         net_guard.teardown().await;
                     }
@@ -3330,6 +3747,9 @@ impl<C: Channel> Sandbox<C> {
                     // error, non-zero exit) funnels through one point; then tear
                     // the network down unconditionally *before* propagating, so a
                     // switch attachment is never leaked on an error return.
+                    // Whether the closure reaped the child. An early error
+                    // return leaves it unreaped, and it may still run.
+                    let mut reaped = false;
                     let outcome: Result<(), Error> = (|| {
                         let (stdout_file, stdout_tail) = stdout_thread
                             .join()
@@ -3349,6 +3769,7 @@ impl<C: Channel> Sandbox<C> {
                         let status = child
                             .wait()
                             .map_err(|e| Error::Execution(ExecutionError::SpawnFailed(e)))?;
+                        reaped = true;
 
                         if !status.success() {
                             let stderr_str = String::from_utf8_lossy(&stderr_tail).into_owned();
@@ -3363,6 +3784,18 @@ impl<C: Channel> Sandbox<C> {
                         }
                         Ok(())
                     })();
+                    // What the spawn hook returned is held while the process
+                    // can be signalled. On an error before the reap, end the
+                    // process and reap it first, then release it.
+                    if !reaped {
+                        if let Err(error) = child.kill() {
+                            tracing::debug!(%error, "killing an invocation after an output error");
+                        }
+                        if let Err(error) = child.wait() {
+                            tracing::debug!(%error, "reaping an invocation after an output error");
+                        }
+                    }
+                    drop(spawned.take());
 
                     // The invocation's process has exited; tear down its network
                     // before propagating any error.
@@ -3461,6 +3894,37 @@ fn booted_with_systemd() -> bool {
         .unwrap_or_default()
 }
 
+/// Stages one copied input in the working directory `build_dir`: the bytes
+/// and mode of `src`, under `name`.
+///
+/// The copy takes the declared name, not the name of `src`: a package file
+/// reached through a link is read from its target but keeps the name its
+/// build refers to it by. `name` must be one file name. A name with a
+/// separator, `.`, `..` or nothing in it is refused, so a copy cannot be put
+/// outside `build_dir`. An entry already at the name is left as it is.
+fn stage_file_copy(build_dir: &Path, src: &Path, name: &std::ffi::OsStr) -> Result<(), Error> {
+    let dest = build_dir.join(name);
+    let mut parts = Path::new(name).components();
+    let one_name = matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    if !one_name {
+        return Err(Error::IO(
+            "copying input file",
+            dest,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the name to copy it under is not one file name",
+            ),
+        ));
+    }
+    if !copy_input_file(src, &dest).map_err(|e| Error::IO("copying input file", dest.clone(), e))? {
+        log_input_collision("copying", src, &dest);
+    }
+    Ok(())
+}
+
 /// Copy `src` to `dest` as a new file with `src`'s permission bits. Returns
 /// `false`, touching nothing, when `dest` already exists: two inputs with one
 /// basename keep the first, as a hardlinked `File` input does. `fs::copy`
@@ -3548,25 +4012,42 @@ fn log_rootfs_collisions(c: &common::LinkCollisions, layers: &[PathBuf], rootfs:
 /// the assembled one (the link pass hardlinks, so the winner's file and
 /// the rootfs path are one). A symlink is made anew in the rootfs, not
 /// linked, so it shares no inode with its layer: its winner is the first
-/// layer whose link points where the placed one does. `None` when no
-/// layer matches, as for a file the assembly copied across filesystems.
+/// layer whose link points where the placed one does.
+///
+/// A file the assembly copied (the cache and the rootfs on different
+/// filesystems) has an inode of its own, so no layer matches it that way.
+/// The first-linked file stays, so its winner is the first layer, in link
+/// order, that ships the path, and that layer is named only when the link
+/// pass's own comparison calls its file the same as the placed one. `None`
+/// otherwise: the placed file came from somewhere other than `layers`, or
+/// the two have equal sizes above the compare limit
+/// ([`common::LinkCollision::Unchecked`]), which proves nothing about who
+/// placed it, so no layer is named rather than a possibly wrong one.
 fn collision_winner<'a>(rootfs: &Path, layers: &'a [PathBuf], rel: &Path) -> Option<&'a Path> {
     use std::os::unix::fs::MetadataExt as _;
-    let placed = fs::symlink_metadata(rootfs.join(rel)).ok()?;
+    let at = rootfs.join(rel);
+    let placed = fs::symlink_metadata(&at).ok()?;
     if placed.is_symlink() {
-        let target = fs::read_link(rootfs.join(rel)).ok()?;
+        let target = fs::read_link(&at).ok()?;
         return layers
             .iter()
             .find(|layer| fs::read_link(layer.join(rel)).is_ok_and(|t| t == target))
             .map(PathBuf::as_path);
     }
-    layers
+    let linked = layers.iter().find(|layer| {
+        fs::symlink_metadata(layer.join(rel))
+            .is_ok_and(|m| m.dev() == placed.dev() && m.ino() == placed.ino())
+    });
+    if let Some(layer) = linked {
+        return Some(layer.as_path());
+    }
+    let first = layers
         .iter()
-        .find(|layer| {
-            fs::symlink_metadata(layer.join(rel))
-                .is_ok_and(|m| m.dev() == placed.dev() && m.ino() == placed.ino())
-        })
-        .map(PathBuf::as_path)
+        .find(|layer| fs::symlink_metadata(layer.join(rel)).is_ok())?;
+    let shipped = first.join(rel);
+    let is_the_copy = fs::symlink_metadata(&shipped).is_ok_and(|m| m.is_file())
+        && common::link_collision(&shipped, &at) == common::LinkCollision::Same;
+    is_the_copy.then_some(first.as_path())
 }
 
 /// Logs a working input that was not placed at `dest` because something is
@@ -3600,6 +4081,29 @@ fn log_input_collision(verb: &str, src: &Path, dest: &Path) {
 /// restrictions like RDONLY).
 #[cfg(target_os = "linux")]
 fn locked_mount_flags(path: &Path) -> hakoniwa::MountOptions {
+    let ms = locked_ms_flags(path);
+    let mut opts = hakoniwa::MountOptions::empty();
+    for (bit, opt) in [
+        (libc::MS_RDONLY, hakoniwa::MountOptions::RDONLY),
+        (libc::MS_NOSUID, hakoniwa::MountOptions::NOSUID),
+        (libc::MS_NODEV, hakoniwa::MountOptions::NODEV),
+        (libc::MS_NOEXEC, hakoniwa::MountOptions::NOEXEC),
+    ] {
+        if ms & bit != 0 {
+            opts |= opt;
+        }
+    }
+    opts
+}
+
+/// The kernel-locked flags of the mount `path` is on, as `MS_*` bits:
+/// read-only, `nosuid`, `nodev`, `noexec`. The one reading of them, for
+/// hakoniwa's binds ([`locked_mount_flags`]) and for the session binds the
+/// pre-exec closure remounts itself (`session_bind`). A path whose mount
+/// cannot be read gives none, with a warning; the remount then says whether
+/// one was needed.
+#[cfg(target_os = "linux")]
+pub(crate) fn locked_ms_flags(path: &Path) -> libc::c_ulong {
     use nix::sys::statfs::statfs;
     use nix::sys::statvfs::FsFlags;
 
@@ -3610,25 +4114,23 @@ fn locked_mount_flags(path: &Path) -> hakoniwa::MountOptions {
                 "statfs({}) failed: {e}, not adding locked mount flags",
                 path.to_string_lossy()
             );
-            return hakoniwa::MountOptions::empty();
+            return 0;
         }
     };
 
     let flags = stat.flags();
-    let mut opts = hakoniwa::MountOptions::empty();
-    if flags.contains(FsFlags::ST_RDONLY) {
-        opts |= hakoniwa::MountOptions::RDONLY;
+    let mut ms = 0;
+    for (flag, bit) in [
+        (FsFlags::ST_RDONLY, libc::MS_RDONLY),
+        (FsFlags::ST_NOSUID, libc::MS_NOSUID),
+        (FsFlags::ST_NODEV, libc::MS_NODEV),
+        (FsFlags::ST_NOEXEC, libc::MS_NOEXEC),
+    ] {
+        if flags.contains(flag) {
+            ms |= bit;
+        }
     }
-    if flags.contains(FsFlags::ST_NOSUID) {
-        opts |= hakoniwa::MountOptions::NOSUID;
-    }
-    if flags.contains(FsFlags::ST_NODEV) {
-        opts |= hakoniwa::MountOptions::NODEV;
-    }
-    if flags.contains(FsFlags::ST_NOEXEC) {
-        opts |= hakoniwa::MountOptions::NOEXEC;
-    }
-    opts
+    ms
 }
 
 /// Best-effort probe for whether this host can create network namespaces.
@@ -3738,7 +4240,8 @@ impl UsernsRestriction {
                 format!(
                     "Finish the install to allow it for Minimal only: min finalize-install   (see \
                      what it changes first: min finalize-install --show). The profile takes effect \
-                     when the daemon next starts: run min stop, then your command again.\n\
+                     when the daemon next starts: run min host stop <host>, then your command \
+                     again.\n\
                      A daemon built from source is not covered: attach the profile to this \
                      binary instead, from a checkout: sudo scripts/install-apparmor-profile.sh \
                      --path {bin}, then the same restart."
@@ -3908,6 +4411,10 @@ impl PlannedLaunch {
     /// stands for that outcome. The plan's release has run by then, because
     /// a next step's plan can replace what the release gives back.
     ///
+    /// The check that the process ended reaps it, and `on_reaped` runs then,
+    /// before the release awaits: once reaped, its pid can belong to another
+    /// process.
+    ///
     /// # Errors
     ///
     /// Propagates the provider's attach failure while the process still runs.
@@ -3915,10 +4422,17 @@ impl PlannedLaunch {
     pub async fn attach_child(
         self,
         child: &mut hakoniwa::Child,
+        on_reaped: impl FnOnce(),
     ) -> Result<Option<Box<dyn NetGuard>>, Error> {
         let spawned = network::Spawned::from_child(child);
-        self.attach_unless_ended(spawned, || matches!(child.try_wait(), Ok(Some(_))))
-            .await
+        self.attach_unless_ended(spawned, || {
+            let ended = matches!(child.try_wait(), Ok(Some(_)));
+            if ended {
+                on_reaped();
+            }
+            ended
+        })
+        .await
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -3962,201 +4476,6 @@ impl Drop for PlannedLaunch {
             handle.spawn(async move { network.abandon().await });
         }
     }
-}
-
-/// A network namespace on a [`Network`](network::Network), held open with no
-/// program in it. A process of this daemon can create sockets in the
-/// namespace, so they leave on that network and under its rules. Dropping it
-/// ends the namespace and releases the network.
-pub struct HeldNetwork {
-    pid: u32,
-    nameservers: Vec<std::net::Ipv4Addr>,
-    #[cfg(target_os = "linux")]
-    _held: std::sync::Mutex<Held>,
-}
-
-impl std::fmt::Debug for HeldNetwork {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HeldNetwork")
-            .field("pid", &self.pid)
-            .field("nameservers", &self.nameservers)
-            .finish_non_exhaustive()
-    }
-}
-
-impl HeldNetwork {
-    /// The process whose `/proc/<pid>/ns` holds the namespace.
-    #[must_use]
-    pub fn pid(&self) -> u32 {
-        self.pid
-    }
-
-    /// The name servers the network's plan names, which answer inside the
-    /// namespace.
-    #[must_use]
-    pub fn nameservers(&self) -> &[std::net::Ipv4Addr] {
-        &self.nameservers
-    }
-}
-
-/// What keeps a [`HeldNetwork`] up. The sandbox's process waits at the start
-/// gate and never runs a program, so its rootfs holds nothing to run.
-#[cfg(target_os = "linux")]
-struct Held {
-    child: hakoniwa::Child,
-    guard: Option<Box<dyn NetGuard>>,
-    _gate: StartGate,
-    _sandbox: Sandbox<()>,
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for Held {
-    fn drop(&mut self) {
-        // Killed before the gate goes, so no program ever starts.
-        end_held(&mut self.child);
-        // `Drop` cannot `await`; with no runtime there is nothing to release to.
-        if let (Some(guard), Ok(handle)) =
-            (self.guard.take(), tokio::runtime::Handle::try_current())
-        {
-            handle.spawn(guard.teardown());
-        }
-    }
-}
-
-/// Ends a held process and reaps it. A process that already exited refuses
-/// the kill, and the wait still reaps it.
-#[cfg(target_os = "linux")]
-fn end_held(child: &mut hakoniwa::Child) {
-    if let Err(e) = child.kill() {
-        tracing::debug!(error = %e, "a held process refused the kill");
-    }
-    if let Err(e) = child.wait() {
-        tracing::warn!(error = %e, "could not reap a held process");
-    }
-}
-
-/// The error for a held process that ended before its network was attached.
-#[cfg(target_os = "linux")]
-fn held_process_ended(status: &hakoniwa::ExitStatus) -> Error {
-    Error::Execution(ExecutionError::InvocationFailed {
-        idx: 0,
-        code: status.code,
-        reason: format!(
-            "the held network's process ended before its attach: {}",
-            status.reason
-        ),
-        stderr: String::new(),
-        stdout: String::new(),
-    })
-}
-
-/// The sandbox a [`HeldNetwork`] runs in. Its rootfs is the bare `usr/` that
-/// [`Sandbox::new`] links `usr/lib64` in.
-#[cfg(target_os = "linux")]
-async fn held_sandbox(
-    base_dir: &Path,
-    network: std::sync::Arc<dyn network::Network>,
-) -> Result<Sandbox<()>, Error> {
-    let rootfs = tempfile::tempdir()
-        .map_err(|e| Error::IO("create held rootfs", base_dir.to_path_buf(), e))?;
-    let usr = rootfs.path().join("usr");
-    fs::create_dir(&usr).map_err(|e| Error::IO("create held rootfs usr", usr, e))?;
-    Config::new("held-network")
-        .with_add_rootfs(config::SandboxMapped::TempDir(rootfs))
-        .with_network(network)
-        .build(base_dir, ())
-        .await
-}
-
-/// Starts a sandbox under `base_dir` that holds `network` up with no program
-/// in it.
-///
-/// # Errors
-///
-/// Propagates a failure to plan, spawn or attach. Nothing stays held.
-#[cfg(target_os = "linux")]
-pub async fn hold_network(
-    base_dir: &Path,
-    network: std::sync::Arc<dyn network::Network>,
-) -> Result<HeldNetwork, Error> {
-    let mut sandbox = held_sandbox(base_dir, network).await?;
-    let planned = sandbox.plan_launch().await?;
-    let nameservers = match planned.plan().resolver() {
-        network::Resolver::Nameservers(nameservers) => nameservers.clone(),
-        _ => Vec::new(),
-    };
-    let mut container = sandbox.new_container(planned.plan())?;
-    let gate = sandbox.hold_start(&mut container)?;
-    let mut cmd = sandbox.command(&container, "/held-network", [""; 0], [("", ""); 0])?;
-    // A held process reads and writes nothing, so its stdio is /dev/null. It
-    // must not take the daemon's terminal: hakoniwa binds a terminal stdout
-    // as the box's console, and a daemon whose stdout is a microVM guest's
-    // console has none it can bind there.
-    let null = || {
-        std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open("/dev/null")
-            .map(hakoniwa::Stdio::from)
-            .map_err(|e| Error::IO("open the held network's stdio", "/dev/null".into(), e))
-    };
-    cmd.stdin(null()?);
-    cmd.stdout(null()?);
-    cmd.stderr(null()?);
-    let mut child = forker::on_fork_thread(move || cmd.spawn())
-        .map_err(|e| Error::Execution(ExecutionError::SpawnFailed(e)))?;
-    let pid = child.id();
-    let spawned = network::Spawned::from_child(&mut child);
-    // A held process waits at its start gate, so one that has ended failed
-    // its own setup. Its exit status says why, and neither the attach's
-    // error nor a later read of its namespace carries that.
-    let guard = match planned.attach(spawned).await {
-        Ok(guard) => {
-            // An attach that touches no namespace succeeds over an ended
-            // process too.
-            if let Ok(Some(status)) = child.try_wait() {
-                end_held(&mut child);
-                return Err(held_process_ended(&status));
-            }
-            guard
-        }
-        Err(e) => {
-            let ended = child.try_wait().ok().flatten();
-            end_held(&mut child);
-            return Err(match ended {
-                Some(status) => held_process_ended(&status),
-                None => e,
-            });
-        }
-    };
-    Ok(HeldNetwork {
-        pid,
-        nameservers,
-        _held: std::sync::Mutex::new(Held {
-            child,
-            guard: Some(guard),
-            _gate: gate,
-            _sandbox: sandbox,
-        }),
-    })
-}
-
-/// Sandboxes run only on Linux, so no network is held anywhere else.
-///
-/// # Errors
-///
-/// Always.
-#[cfg(not(target_os = "linux"))]
-#[allow(clippy::unused_async)]
-pub async fn hold_network(
-    base_dir: &Path,
-    _network: std::sync::Arc<dyn network::Network>,
-) -> Result<HeldNetwork, Error> {
-    Err(Error::IO(
-        "holding a network",
-        base_dir.to_path_buf(),
-        std::io::Error::from(std::io::ErrorKind::Unsupported),
-    ))
 }
 
 /// The network plan a sandbox's built-in configuration implies. See
@@ -4865,6 +5184,81 @@ mod tests {
         );
     }
 
+    /// With the cache and the rootfs on different filesystems the link pass
+    /// copies, and a copy has an inode of its own: the winner is then the
+    /// first layer, in link order, that ships the path, named when its file
+    /// is the placed one's bytes. A placed file that is not that layer's has
+    /// no winner among the layers.
+    #[test]
+    fn collision_winner_of_a_copied_file_is_the_first_layer_that_ships_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rel = std::path::Path::new("usr/share/man/man1/node.1");
+        let [a, b, c] = ["a", "b", "c"].map(|name| tmp.path().join(name));
+        let rootfs = tmp.path().join("rootfs");
+        for dir in [&b, &c, &rootfs] {
+            std::fs::create_dir_all(dir.join(rel.parent().unwrap())).unwrap();
+        }
+        // `a` does not ship the path; `b` ships it first, `c` after it
+        std::fs::create_dir_all(a.join("usr")).unwrap();
+        std::fs::write(b.join(rel), b".TH NODE 1 22").unwrap();
+        std::fs::write(c.join(rel), b".TH NODE 1 20, another").unwrap();
+        // the cross-filesystem branch of the link pass: a copy, not a link
+        std::fs::copy(b.join(rel), rootfs.join(rel)).unwrap();
+        let layers = [a.clone(), b.clone(), c.clone()];
+        assert_eq!(
+            super::collision_winner(&rootfs, &layers, rel),
+            Some(b.as_path()),
+            "the first layer to ship the path is the one whose copy stays"
+        );
+
+        // the same bytes in a later layer do not make it the winner
+        std::fs::write(c.join(rel), b".TH NODE 1 22").unwrap();
+        assert_eq!(
+            super::collision_winner(&rootfs, &layers, rel),
+            Some(b.as_path())
+        );
+
+        // what stands in the rootfs is not the first shipper's file
+        std::fs::write(rootfs.join(rel), b"placed by something else").unwrap();
+        assert_eq!(super::collision_winner(&rootfs, &layers, rel), None);
+    }
+
+    /// A copied file above the compare limit, of the same size as the first
+    /// shipper's, is only `Unchecked` by the link pass's comparison: equal
+    /// sizes prove nothing about who placed it, so no layer is named.
+    #[test]
+    fn collision_winner_of_an_unchecked_copy_names_no_layer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rel = std::path::Path::new("usr/lib/libbig.so");
+        let [a, b] = ["a", "b"].map(|name| tmp.path().join(name));
+        let rootfs = tmp.path().join("rootfs");
+        for dir in [&a, &b, &rootfs] {
+            std::fs::create_dir_all(dir.join(rel.parent().unwrap())).unwrap();
+        }
+        // sparse files well above the compare limit, so the test writes no
+        // more than a few bytes: `a` ships zeros, `b` ships the path too, and
+        // the placed file is another source's, of equal size, other bytes
+        let size = 64 << 20;
+        std::fs::write(rootfs.join(rel), b"another source").unwrap();
+        for dir in [&a, &b, &rootfs] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(dir.join(rel))
+                .unwrap()
+                .set_len(size)
+                .unwrap();
+        }
+        assert_eq!(
+            common::link_collision(&a.join(rel), &rootfs.join(rel)),
+            common::LinkCollision::Unchecked,
+            "the comparison must reach the unchecked branch"
+        );
+        let layers = [a.clone(), b.clone()];
+        assert_eq!(super::collision_winner(&rootfs, &layers, rel), None);
+    }
+
     /// Two layers ship one path as symlinks to different targets. The link
     /// pass makes the rootfs symlink anew rather than linking it, so no
     /// layer shares its inode: the winner is the layer whose link points
@@ -4923,6 +5317,52 @@ mod tests {
         }
     }
 
+    /// A copied input is staged under the name it is given, not under the name
+    /// of the file its bytes come from. Without that, a package file declared
+    /// as `link.patch` and read from `files/a.patch` would be staged as
+    /// `a.patch`, and the build that names `link.patch` would not find it.
+    #[test]
+    fn stage_file_copy_uses_the_given_name_not_the_source_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.patch");
+        fs::write(&src, b"payload").unwrap();
+        let build = tmp.path().join("build");
+        fs::create_dir(&build).unwrap();
+        stage_file_copy(&build, &src, std::ffi::OsStr::new("link.patch")).unwrap();
+        assert_eq!(fs::read(build.join("link.patch")).unwrap(), b"payload");
+        assert!(
+            !build.join("a.patch").exists(),
+            "staged under the source's name"
+        );
+        // The control: a copy given the source's own name is staged under it.
+        stage_file_copy(&build, &src, std::ffi::OsStr::new("a.patch")).unwrap();
+        assert_eq!(fs::read(build.join("a.patch")).unwrap(), b"payload");
+    }
+
+    /// A name that is not one file name is refused, and nothing is written: a
+    /// copy cannot be put outside the working directory.
+    #[test]
+    fn stage_file_copy_refuses_a_name_that_is_not_one_file_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("a.patch");
+        fs::write(&src, b"payload").unwrap();
+        let build = tmp.path().join("build");
+        fs::create_dir(&build).unwrap();
+        for name in ["../out.patch", "sub/out.patch", "/out.patch", "..", ".", ""] {
+            let refused = stage_file_copy(&build, &src, std::ffi::OsStr::new(name));
+            assert!(
+                matches!(refused, Err(Error::IO("copying input file", _, _))),
+                "{name:?} was not refused: {refused:?}"
+            );
+        }
+        assert!(!tmp.path().join("out.patch").exists());
+        assert_eq!(
+            fs::read_dir(&build).unwrap().count(),
+            0,
+            "something was staged"
+        );
+    }
+
     /// A copied input is a new file with the source's bytes and mode.
     #[test]
     fn copy_input_file_copies_bytes_and_mode() {
@@ -4969,7 +5409,7 @@ mod tests {
             remedy,
             "Finish the install to allow it for Minimal only: min finalize-install   (see what \
              it changes first: min finalize-install --show). The profile takes effect when the \
-             daemon next starts: run min stop, then your command again.\n\
+             daemon next starts: run min host stop <host>, then your command again.\n\
              A daemon built from source is not covered: attach the profile to this binary \
              instead, from a checkout: sudo scripts/install-apparmor-profile.sh --path \
              /home/me/src/minimal/target/debug/minimald, then the same restart."
@@ -5683,6 +6123,559 @@ ff02::2\tip6-allrouters
         assert_eq!(got, Some(UsernsRestriction::ApparmorUnconfined));
     }
 
+    /// A program that prints its working directory on one line, then copies
+    /// its stdin to its stdout when its one argument is `stdin`.
+    #[cfg(target_os = "linux")]
+    const CWD_PROBE_C: &str = r#"
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    char dir[4096];
+    if (!getcwd(dir, sizeof dir)) return 2;
+    printf("cwd:%s\n", dir);
+    fflush(stdout);
+    if (argc > 1 && strcmp(argv[1], "stdin") == 0) {
+        char buf[4096];
+        ssize_t n;
+        while ((n = read(0, buf, sizeof buf)) > 0) fwrite(buf, 1, (size_t)n, stdout);
+    }
+    return 0;
+}
+"#;
+
+    /// A directory that can hold a sandbox: one that is not `nodev` or
+    /// `noexec`, since the sandbox remounts its rootfs and runs from it.
+    #[cfg(target_os = "linux")]
+    fn sandbox_base_dir() -> Option<PathBuf> {
+        use nix::sys::statvfs::{FsFlags, statvfs};
+        let target_tmp = std::env::var_os("CARGO_TARGET_DIR")
+            .map(|dir| PathBuf::from(dir).join("tmp"))
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp"));
+        let _ = fs::create_dir_all(&target_tmp);
+        [
+            std::env::temp_dir(),
+            PathBuf::from("/var/tmp"),
+            PathBuf::from("/run"),
+            PathBuf::from("/state"),
+            target_tmp,
+        ]
+        .into_iter()
+        .find(|dir| {
+            tempfile::tempdir_in(dir).is_ok()
+                && statvfs(dir).is_ok_and(|st| {
+                    !st.flags()
+                        .intersects(FsFlags::ST_NODEV | FsFlags::ST_NOEXEC)
+                })
+        })
+    }
+
+    /// The options of `run_with_cancel` reach the command that each
+    /// invocation builds. Every command starts in the run's working
+    /// directory. Only the first command takes the stdin slot, and it is the
+    /// slot the caller gave. This test builds commands and spawns nothing, so
+    /// it needs no user namespace and runs on every Linux host.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_with_cancel_starts_in_the_given_dir_on_each_built_command() {
+        let container = hakoniwa::Container::new();
+        let given = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let slot_saw = given.clone();
+        let mut stdin: Option<StdinSlot> = Some(Box::new(move |mut pipe: fs::File| {
+            pipe.write_all(b"from the slot\n")?;
+            slot_saw.lock().unwrap().extend_from_slice(b"called");
+            Ok(())
+        }));
+
+        let mut first = container.command("/usr/bin/probe");
+        let first_slot = apply_run_options(&mut first, Some("/start/here"), &mut stdin);
+        let mut second = container.command("/usr/bin/probe");
+        let second_slot = apply_run_options(&mut second, Some("/start/here"), &mut stdin);
+
+        assert_eq!(first.get_current_dir(), Some(Path::new("/start/here")));
+        assert_eq!(second.get_current_dir(), Some(Path::new("/start/here")));
+        assert!(
+            second_slot.is_none(),
+            "a later invocation gets no stdin slot"
+        );
+        assert!(
+            stdin.is_none(),
+            "the run keeps no slot after the first command"
+        );
+
+        let pipe = tempfile::tempfile().unwrap();
+        first_slot.expect("the first invocation gets the slot")(pipe)
+            .expect("the slot takes the pipe");
+        assert_eq!(
+            &*given.lock().unwrap(),
+            b"called",
+            "it is the caller's slot"
+        );
+
+        let mut plain = container.command("/usr/bin/probe");
+        let mut none: Option<StdinSlot> = None;
+        assert!(apply_run_options(&mut plain, None, &mut none).is_none());
+        assert_eq!(
+            plain.get_current_dir(),
+            None,
+            "no dir keeps the sandbox's own"
+        );
+    }
+
+    /// `run_with_cancel` starts every invocation in the run's working
+    /// directory, and gives the first one a stdin pipe through its slot. The
+    /// later invocation reads no stdin. An inherit_cwd task and a task that
+    /// forwards its stdin run through this one path.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_with_cancel_starts_in_the_given_dir() {
+        if let Some(reason) = user_namespaces_restriction() {
+            eprintln!(
+                "skipping run_with_cancel_starts_in_the_given_dir: this host denies the \
+                 unprivileged user namespace every sandbox starts by unsharing: {reason}"
+            );
+            return;
+        }
+        let Some(base_dir) = sandbox_base_dir() else {
+            eprintln!("no directory on this host can hold a sandbox — skipping");
+            return;
+        };
+        let base = tempfile::tempdir_in(&base_dir).unwrap();
+        let src = base.path().join("probe.c");
+        fs::write(&src, CWD_PROBE_C).unwrap();
+        let rootfs = base.path().join("rootfs-src");
+        let usr_bin = rootfs.join("usr").join("bin");
+        fs::create_dir_all(&usr_bin).unwrap();
+        fs::create_dir_all(rootfs.join("usr").join("lib")).unwrap();
+        fs::create_dir_all(rootfs.join("etc")).unwrap();
+        fs::create_dir_all(rootfs.join("start").join("here")).unwrap();
+        match std::process::Command::new("gcc")
+            .args(["-static", "-o"])
+            .arg(usr_bin.join("probe"))
+            .arg(&src)
+            .status()
+        {
+            Ok(status) => assert!(status.success(), "gcc failed: {status:?}"),
+            Err(e) => {
+                eprintln!("no gcc to build the probe with — skipping: {e}");
+                return;
+            }
+        }
+
+        let mut sandbox = Config::new("cwd-probe")
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
+            .with_dns(false)
+            .with_plan(network::NetPlan::isolated())
+            .build(base.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+
+        let given = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let slot_saw = given.clone();
+        let options = RunOptions {
+            current_dir: Some("/start/here".to_string()),
+            stdin: Some(Box::new(move |mut pipe: fs::File| {
+                *slot_saw.lock().unwrap() = true;
+                pipe.write_all(b"from the slot\n")
+            })),
+            ..RunOptions::default()
+        };
+        let invocation = |arg: &str| Invocation {
+            executable: "/usr/bin/probe".to_string(),
+            args: vec![arg.to_string()],
+            envs: Default::default(),
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        sandbox
+            .run_with_cancel(
+                vec![invocation("stdin"), invocation("stdin")],
+                Some(&mut out),
+                Some(&mut err),
+                options,
+            )
+            .await
+            .expect("the run passes");
+
+        assert!(*given.lock().unwrap(), "the slot gets the stdin pipe");
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "cwd:/start/here\nfrom the slot\ncwd:/start/here\n",
+            "both invocations start in the given dir, and only the first reads the slot's \
+             stdin; stderr: {}",
+            String::from_utf8_lossy(&err),
+        );
+
+        // Only a cancellation token: the sandbox's own working directory.
+        let mut out = Vec::new();
+        sandbox
+            .run_with_cancel(
+                vec![invocation("none")],
+                Some(&mut out),
+                None::<Vec<u8>>,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect("the run passes");
+        assert!(
+            !String::from_utf8_lossy(&out).contains("/start/here"),
+            "a run without a dir keeps the sandbox's own: {}",
+            String::from_utf8_lossy(&out),
+        );
+
+        // The spawn hook is told each invocation's container, and what it
+        // returns is dropped once that invocation is done.
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u32, bool)>::new()));
+        let (hook_seen, dropped) = (seen.clone(), std::sync::Arc::new(()));
+        let held = dropped.clone();
+        let options = RunOptions {
+            on_spawn: Some(Box::new(move |pid| {
+                // A second strong count while the previous one is held.
+                let overlapping = std::sync::Arc::strong_count(&held) > 2;
+                hook_seen.lock().unwrap().push((pid, overlapping));
+                Ok(Box::new(held.clone()) as Box<dyn std::any::Any + Send>)
+            })),
+            ..RunOptions::default()
+        };
+        sandbox
+            .run_with_cancel(
+                vec![invocation("none"), invocation("none")],
+                None::<Vec<u8>>,
+                None::<Vec<u8>>,
+                options,
+            )
+            .await
+            .expect("the run passes");
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "the hook sees both invocations: {seen:?}");
+        assert!(seen.iter().all(|(pid, _)| *pid > 0));
+        assert!(
+            seen.iter().all(|(_, overlapping)| !overlapping),
+            "each invocation's held value is dropped before the next starts: {seen:?}"
+        );
+        assert_eq!(
+            std::sync::Arc::strong_count(&dropped),
+            1,
+            "nothing the hook returned outlives the run"
+        );
+
+        // A hook that refuses ends the run: the refused container is killed
+        // and no later invocation starts.
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        let options = RunOptions {
+            on_spawn: Some(Box::new(move |_pid| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(std::io::Error::other("refused"))
+            })),
+            ..RunOptions::default()
+        };
+        let mut out = Vec::new();
+        let refused = sandbox
+            .run_with_cancel(
+                vec![invocation("none"), invocation("none")],
+                Some(&mut out),
+                None::<Vec<u8>>,
+                options,
+            )
+            .await;
+        assert!(refused.is_err(), "a refused spawn fails the run");
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no invocation starts after the refused one"
+        );
+    }
+
+    /// A network whose teardown notes whether the spawn hook's value for that
+    /// invocation was already dropped: `live` counts the values held.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug)]
+    struct TeardownProbe {
+        live: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    /// What the probe's spawn hook returns: counted in `live` while held.
+    #[cfg(target_os = "linux")]
+    struct LiveRecord(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for LiveRecord {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl network::Network for TeardownProbe {
+        fn plan(&self) -> network::PlanFuture<'_> {
+            Box::pin(std::future::ready(Ok(network::NetPlan::isolated())))
+        }
+        fn attach(&self, spawned: network::Spawned) -> network::AttachFuture<'_> {
+            drop(spawned);
+            struct Guard {
+                live: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+                seen: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+            }
+            impl network::NetGuard for Guard {
+                fn teardown(
+                    self: Box<Self>,
+                ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                {
+                    let released = self.live.load(std::sync::atomic::Ordering::SeqCst) == 0;
+                    self.seen.lock().unwrap().push(released);
+                    Box::pin(std::future::ready(()))
+                }
+            }
+            Box::pin(std::future::ready(Ok(Box::new(Guard {
+                live: self.live.clone(),
+                seen: self.seen.clone(),
+            })
+                as Box<dyn network::NetGuard>)))
+        }
+    }
+
+    /// Once an invocation's container is reaped its pid is free for another
+    /// process, so the run drops what the spawn hook returned before the
+    /// network teardown awaits. A stop that reads the record then never
+    /// signals a reaped pid.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reaped_invocation_leaves_no_record_before_its_teardown() {
+        if let Some(reason) = user_namespaces_restriction() {
+            eprintln!(
+                "skipping a_reaped_invocation_leaves_no_record_before_its_teardown: this host \
+                 denies the unprivileged user namespace every sandbox starts by unsharing: \
+                 {reason}"
+            );
+            return;
+        }
+        let Some(base_dir) = sandbox_base_dir() else {
+            eprintln!("no directory on this host can hold a sandbox — skipping");
+            return;
+        };
+        let base = tempfile::tempdir_in(&base_dir).unwrap();
+        let src = base.path().join("probe.c");
+        fs::write(&src, CWD_PROBE_C).unwrap();
+        let rootfs = base.path().join("rootfs-src");
+        let usr_bin = rootfs.join("usr").join("bin");
+        fs::create_dir_all(&usr_bin).unwrap();
+        fs::create_dir_all(rootfs.join("usr").join("lib")).unwrap();
+        fs::create_dir_all(rootfs.join("etc")).unwrap();
+        match std::process::Command::new("gcc")
+            .args(["-static", "-o"])
+            .arg(usr_bin.join("probe"))
+            .arg(&src)
+            .status()
+        {
+            Ok(status) => assert!(status.success(), "gcc failed: {status:?}"),
+            Err(e) => {
+                eprintln!("no gcc to build the probe with — skipping: {e}");
+                return;
+            }
+        }
+
+        let live = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let probe = TeardownProbe {
+            live: live.clone(),
+            seen: seen.clone(),
+        };
+        let mut sandbox = Config::new("reap-probe")
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
+            .with_dns(false)
+            .with_network(std::sync::Arc::new(probe))
+            .build(base.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+
+        let hook_live = live.clone();
+        let options = RunOptions {
+            on_spawn: Some(Box::new(move |_pid| {
+                hook_live.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Box::new(LiveRecord(hook_live.clone())) as Box<dyn std::any::Any + Send>)
+            })),
+            ..RunOptions::default()
+        };
+        let invocation = Invocation {
+            executable: "/usr/bin/probe".to_string(),
+            args: vec!["none".to_string()],
+            envs: Default::default(),
+        };
+        sandbox
+            .run_with_cancel(
+                vec![invocation.clone(), invocation],
+                None::<Vec<u8>>,
+                None::<Vec<u8>>,
+                options,
+            )
+            .await
+            .expect("the run passes");
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![true, true],
+            "each invocation's record is gone before its network teardown"
+        );
+    }
+
+    /// A program that writes one line, closes its stdout and stderr, and
+    /// then waits for a release that never comes: only a signal ends it.
+    #[cfg(target_os = "linux")]
+    const WRITE_CLOSE_LINGER_C: &str = r#"
+#include <stdio.h>
+#include <unistd.h>
+int main(void) {
+    printf("one line\n");
+    fflush(stdout);
+    close(1);
+    close(2);
+    for (;;) pause();
+    return 0;
+}
+"#;
+
+    /// A writer whose every write fails.
+    #[cfg(target_os = "linux")]
+    struct FailingWriter;
+
+    #[cfg(target_os = "linux")]
+    impl tokio::io::AsyncWrite for FailingWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::Error::other("the caller's writer failed")))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// What the spawn hook returns in the output-error test: when dropped,
+    /// it notes whether the invocation's process still existed.
+    #[cfg(target_os = "linux")]
+    struct PidRecord {
+        pid: u32,
+        alive_at_drop: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for PidRecord {
+        fn drop(&mut self) {
+            let alive = Path::new(&format!("/proc/{}", self.pid)).exists();
+            *self.alive_at_drop.lock().unwrap() = Some(alive);
+        }
+    }
+
+    /// A run whose output writer fails ends the invocation's process and
+    /// reaps it before it drops what the spawn hook returned, then returns
+    /// the writer's error. The hook's value is held while the process can be
+    /// signalled, and a process that closed its output can still run.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_output_error_reaps_the_invocation_before_it_drops_the_hook_value() {
+        if let Some(reason) = user_namespaces_restriction() {
+            eprintln!(
+                "skipping an_output_error_reaps_the_invocation_before_it_drops_the_hook_value: \
+                 this host denies the unprivileged user namespace every sandbox starts by \
+                 unsharing: {reason}"
+            );
+            return;
+        }
+        let Some(base_dir) = sandbox_base_dir() else {
+            eprintln!("no directory on this host can hold a sandbox — skipping");
+            return;
+        };
+        let base = tempfile::tempdir_in(&base_dir).unwrap();
+        let src = base.path().join("linger.c");
+        fs::write(&src, WRITE_CLOSE_LINGER_C).unwrap();
+        let rootfs = base.path().join("rootfs-src");
+        let usr_bin = rootfs.join("usr").join("bin");
+        fs::create_dir_all(&usr_bin).unwrap();
+        fs::create_dir_all(rootfs.join("usr").join("lib")).unwrap();
+        fs::create_dir_all(rootfs.join("etc")).unwrap();
+        match std::process::Command::new("gcc")
+            .args(["-static", "-o"])
+            .arg(usr_bin.join("linger"))
+            .arg(&src)
+            .status()
+        {
+            Ok(status) => assert!(status.success(), "gcc failed: {status:?}"),
+            Err(e) => {
+                eprintln!("no gcc to build the probe with — skipping: {e}");
+                return;
+            }
+        }
+        let mut sandbox = Config::new("output-error")
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
+            .with_dns(false)
+            .build(base.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+
+        let alive_at_drop = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let noted = alive_at_drop.clone();
+        let spawned_pid = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let hook_pid = spawned_pid.clone();
+        let options = RunOptions {
+            on_spawn: Some(Box::new(move |pid| {
+                *hook_pid.lock().unwrap() = Some(pid);
+                Ok(Box::new(PidRecord {
+                    pid,
+                    alive_at_drop: noted.clone(),
+                }) as Box<dyn std::any::Any + Send>)
+            })),
+            ..RunOptions::default()
+        };
+        // The program never exits on its own, so the run returns only if its
+        // cleanup ends it. The watchdog fails a stalled run instead of
+        // hanging: the dropped run never reaped the program, so its pid is
+        // still the program's, and the watchdog kills it.
+        let run = sandbox.run_with_cancel(
+            vec![Invocation {
+                executable: "/usr/bin/linger".to_string(),
+                args: Vec::new(),
+                envs: Default::default(),
+            }],
+            Some(FailingWriter),
+            None::<Vec<u8>>,
+            options,
+        );
+        let Ok(result) = tokio::time::timeout(std::time::Duration::from_secs(60), run).await else {
+            if let Some(pid) = *spawned_pid.lock().unwrap() {
+                // SAFETY: `kill` reads no memory of ours; the program was
+                // never reaped, so its pid is still its own.
+                unsafe {
+                    libc::kill(i32::try_from(pid).unwrap(), libc::SIGKILL);
+                }
+            }
+            panic!("the run did not end the program after its writer failed");
+        };
+        assert!(
+            matches!(result, Err(Error::IO("writing to stdout writer", _, _))),
+            "the run returns the writer's error: {result:?}"
+        );
+        assert_eq!(
+            *alive_at_drop.lock().unwrap(),
+            Some(false),
+            "the hook's value is dropped only once the process is gone"
+        );
+    }
+
     /// Creates a tempdir with the `synth/usr/` structure required by
     /// `Sandbox::new`. The `synth/` dir is hardlinked into the rootfs;
     /// `usr/` must be present so the subsequent `usr/lib64 → lib` symlink
@@ -5692,6 +6685,19 @@ ff02::2\tip6-allrouters
         let base = tmp.path().to_path_buf();
         fs::create_dir_all(base.join("synth").join("usr")).unwrap();
         (tmp, base)
+    }
+
+    /// NET-155: a sandbox with no rootfs of its own, as a build box's fetch
+    /// process has, starts: it has no `usr/` to link inside.
+    #[test]
+    fn sandbox_new_takes_a_rootfs_with_no_usr() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().to_path_buf();
+        fs::create_dir_all(base.join("synth")).unwrap();
+        let config = Config::new("test-no-usr").with_isolated_wd(std::iter::empty());
+        let sandbox = Sandbox::new(base.clone(), config, ());
+        assert!(sandbox.is_ok(), "{:?}", sandbox.err());
+        assert!(!base.join("rootfs").join("usr").exists());
     }
 
     /// `Sandbox::new` must reject a `SandboxMapped::File` entry in `config.rootfs`
@@ -6824,6 +7830,120 @@ ff02::2\tip6-allrouters
             .expect("minenv_sock should be connectable after a bound-dir Sandbox::new");
     }
 
+    /// inbox#1152's wiring: in a session layout, no mapping whose source or
+    /// mount point is in the home or the workbench reaches hakoniwa's mount
+    /// list by that path. The container carries them for the pre-exec
+    /// closure instead, and hakoniwa binds the one from outside the trees
+    /// only onto its stage.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_session_tree_patch_never_reaches_hakoniwas_mount_list() {
+        let (_tmp, base) = make_base_with_synth();
+        let trees = tempfile::TempDir::new().unwrap();
+        let home = trees.path().join("home");
+        let working = trees.path().join("working");
+        let outside = trees.path().join("outside");
+        for dir in [&home, &working, &outside] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let mapping = |host: &Path, sandbox: &str| common::FsMapping {
+            host_path: host.to_str().unwrap().to_string(),
+            sandbox_path: Some(sandbox.to_string()),
+            read_only: true,
+            ..Default::default()
+        };
+        let mappings = vec![
+            mapping(&home.join(".config/x"), "/home/.config/x"),
+            mapping(&working.join("w"), "/workbench/w"),
+            mapping(&outside, "/home/o"),
+        ];
+        let config = Config::new("test-session-binds")
+            .with_dns(false)
+            .with_session_dirs_mapped(home.clone(), working.clone(), mappings);
+        let sandbox = Sandbox::new(base, config, ()).expect("a session sandbox");
+        let container = sandbox
+            .new_container(&network::NetPlan::host())
+            .expect("the session's container");
+
+        let mounts = format!("{:?}", container.container);
+        let source = |path: &Path| format!("source: {:?}", path.to_str().unwrap());
+        let target = |path: &str| format!("target: {path:?}");
+        assert!(
+            mounts.contains(&source(&home)) && mounts.contains(&target("/home")),
+            "the home itself is still hakoniwa's: {mounts}"
+        );
+        for (host, sandbox_path) in [
+            (home.join(".config/x"), "/home/.config/x"),
+            (working.join("w"), "/workbench/w"),
+        ] {
+            assert!(
+                !mounts.contains(&source(&host)) && !mounts.contains(&target(sandbox_path)),
+                "{sandbox_path} is not hakoniwa's to bind by path: {mounts}"
+            );
+        }
+        assert!(
+            mounts.contains(&source(&outside))
+                && mounts.contains(&target("/.minimal-patch/0"))
+                && !mounts.contains(&target("/home/o")),
+            "the mapping from outside lands on its stage, not under /home: {mounts}"
+        );
+        let binds: Vec<&str> = container
+            .session_binds
+            .iter()
+            .map(|b| b.target.as_str())
+            .collect();
+        assert_eq!(
+            binds,
+            vec!["/home/.config/x", "/home/o", "/workbench/w"],
+            "the closure binds every one of them, in target order"
+        );
+    }
+
+    /// inbox#1152, the daemon's side: a mapping it must create in the
+    /// session's home is made beneath the home, so a dangling link there that
+    /// leaves the home refuses the sandbox and makes nothing outside it. The
+    /// create is `Config::build`'s, before `Sandbox::new`, so the build is
+    /// what is refused here. A revert of that path to `fs::write` would
+    /// follow the link out, and this is the test that fails then.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_created_mapping_never_follows_a_link_out_of_the_home() {
+        let trees = tempfile::TempDir::new().unwrap();
+        let home = trees.path().join("home");
+        let working = trees.path().join("working");
+        let outside = trees.path().join("outside");
+        for dir in [&home, &working, &outside] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink("../outside/x.json", home.join("x.json")).unwrap();
+        let mapping = common::FsMapping {
+            host_path: home.join("x.json").to_str().unwrap().to_string(),
+            sandbox_path: Some("/home/x.json".to_string()),
+            read_only: false,
+            is_file: true,
+            create_if_missing: true,
+        };
+        let config = Config::new("test-create-beneath")
+            .with_dns(false)
+            .with_session_dirs_mapped(home.clone(), working, vec![mapping]);
+        let Err(err) = config.build(trees.path().join("base"), ()).await else {
+            panic!("a link out of the home refuses the sandbox");
+        };
+        let text = err.to_string();
+        assert!(text.contains("session's home or workbench"), "{text}");
+        assert!(
+            !outside.join("x.json").exists(),
+            "nothing is made outside the home"
+        );
+        assert!(
+            fs::symlink_metadata(home.join("x.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link is left as the box made it"
+        );
+    }
+
     // ---------------------------------------------------------------------
     // NET-079: each host-address box in its own classifier leaf, kept there.
     // ---------------------------------------------------------------------
@@ -7406,6 +8526,20 @@ int main(int argc, char **argv) {
         force_cover_fallback: bool,
         plan: Option<network::NetPlan>,
     ) -> HeldProbe {
+        launch_box_probe_configured(name, leaf, probe_args, force_cover_fallback, plan, |c| c).await
+    }
+
+    /// [`launch_box_probe_under`], with the box's configuration passed
+    /// through `configure` before it is built: a session layout, say.
+    #[cfg(target_os = "linux")]
+    async fn launch_box_probe_configured(
+        name: &str,
+        leaf: Option<config::ClassifierLeaf>,
+        probe_args: &[String],
+        force_cover_fallback: bool,
+        plan: Option<network::NetPlan>,
+        configure: impl FnOnce(Config) -> Config,
+    ) -> HeldProbe {
         use std::io::Read as _;
 
         let base_dir = box_base_dir(name);
@@ -7415,9 +8549,10 @@ int main(int argc, char **argv) {
         let source = build.path().join("rootfs-src");
         probe_rootfs(&source, &probe);
 
-        let mut config = Config::new(name)
+        let config = Config::new(name)
             .with_rootfs(std::iter::once(SandboxMapped::Dir(source)))
             .with_dns(false);
+        let mut config = configure(config);
         if let Some(leaf) = leaf {
             config = config.with_classifier_leaf(leaf);
         }
@@ -7647,45 +8782,92 @@ int main(int argc, char **argv) {
         );
     }
 
-    /// A held network builds with no package in its rootfs, holds a namespace
-    /// of its own while it lives, and takes its process with it when dropped.
-    /// Building needs no user namespace, so that part holds on every host.
+    /// inbox#1152, end to end through the production launch: a session box
+    /// with a read-only patch in its home, one in its workbench, and one from
+    /// outside both that lands under `/home` has each of them mounted
+    /// read-only at its place by the pre-exec closure before the program
+    /// runs, and the stage the outside one came through is gone.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_held_network_holds_its_namespace_until_dropped() {
-        let name = "held-network";
-        let base_dir = box_base_dir(name);
-        let home = tempfile::tempdir_in(&base_dir)
-            .unwrap_or_else(|e| panic!("a temp dir under {}: {e}", base_dir.display()));
-        let rec = std::sync::Arc::new(Recorder::default());
-        held_sandbox(home.path(), rec.clone())
-            .await
-            .expect("building the held sandbox");
-
+    async fn the_closure_binds_a_session_boxs_patches_at_their_place() {
         if let Some(reason) = user_namespaces_restriction() {
             eprintln!(
-                "skipping the rest of a_held_network_holds_its_namespace_until_dropped: \
-                 this host denies the unprivileged user namespace every \
-                 sandbox starts by unsharing: {reason}"
+                "skipping the_closure_binds_a_session_boxs_patches_at_their_place: this host \
+                 denies the unprivileged user namespace every sandbox starts by unsharing: \
+                 {reason}"
             );
             return;
         }
+        let name = "session-binds";
+        let base_dir = box_base_dir(name);
+        let trees = tempfile::tempdir_in(&base_dir)
+            .unwrap_or_else(|e| panic!("a temp dir under {}: {e}", base_dir.display()));
+        let home = trees.path().join("home");
+        let working = trees.path().join("working");
+        let outside = trees.path().join("outside");
+        for (dir, token) in [
+            (home.join("x"), "IN"),
+            (working.join("w"), "WB"),
+            (outside.clone(), "OUT"),
+        ] {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("token"), token).unwrap();
+        }
+        let mapping = |host: &Path, sandbox: &str| common::FsMapping {
+            host_path: host.to_str().unwrap().to_string(),
+            sandbox_path: Some(sandbox.to_string()),
+            read_only: true,
+            ..Default::default()
+        };
+        let mappings = vec![
+            mapping(&home.join("x"), "/home/x"),
+            mapping(&working.join("w"), "/workbench/w"),
+            mapping(&outside, "/home/o"),
+        ];
+        let patches = ["/home/x", "/workbench/w", "/home/o"];
+        let mut probe_args: Vec<String> = patches
+            .iter()
+            .flat_map(|p| [format!("MOUNTINFO:{p}"), format!("WRITE:{p}/token")])
+            .collect();
+        probe_args.push("MOUNTINFO:/.minimal-patch".to_string());
+        let (session_home, session_working) = (home.clone(), working.clone());
+        let held = launch_box_probe_configured(name, None, &probe_args, false, None, |config| {
+            config.with_session_dirs_mapped(session_home, session_working, mappings)
+        })
+        .await;
+        let report = held.release_and_report().await;
 
-        let held = hold_network(home.path(), rec.clone())
-            .await
-            .expect("holding the network");
-        let proc_dir = PathBuf::from(format!("/proc/{}", held.pid()));
-        assert_ne!(
-            fs::read_link(proc_dir.join("ns/net")).expect("reading the held namespace"),
-            fs::read_link("/proc/self/ns/net").expect("reading this process's namespace"),
-            "the held process shares this process's network namespace"
+        for patch in patches {
+            let mount = report
+                .get(&format!("mountinfo {patch}"))
+                .cloned()
+                .unwrap_or_else(|| "no report".to_string());
+            let flags: Vec<&str> = mount
+                .split_whitespace()
+                .nth(5)
+                .unwrap_or_default()
+                .split(',')
+                .collect();
+            assert!(
+                mount != "absent" && flags.contains(&"ro") && flags.contains(&"nosuid"),
+                "{patch} is a read-only, nosuid mount of its own in the box: {mount:?}"
+            );
+            assert_eq!(
+                report
+                    .get(&format!("open {patch}/token"))
+                    .map(String::as_str),
+                Some("errno 30"),
+                "{patch}/token cannot be opened for writing (EROFS): {report:?}"
+            );
+        }
+        assert_eq!(
+            report.get("mountinfo /.minimal-patch").map(String::as_str),
+            Some("absent"),
+            "the stage is unmounted before the program runs: {report:?}"
         );
-
-        drop(held);
         assert!(
-            !proc_dir.exists(),
-            "the held process outlived its handle: {}",
-            proc_dir.display()
+            home.join("o").is_dir() && !outside.join("o").exists(),
+            "the outside mapping's mount point was made in the home, beneath it"
         );
     }
 
@@ -8494,6 +9676,161 @@ int main(int argc, char **argv) {
             format!("magic {CGROUP2_SUPER_MAGIC}"),
             "a box with no classifier leaf gets no classifier tree at all: the \
              placement is an opt-in per box, not a change to every sandbox"
+        );
+    }
+
+    /// NET-079, the placement half of a run in a box's leaf, over a stand-in
+    /// leaf: the supervisor is written into the leaf's `cgroup.procs` and
+    /// read back from it. A leaf with no `cgroup.procs` is not a cgroup, and
+    /// a leaf that does not list the pid after the write has not taken it:
+    /// both are an `Err` that fails the run.
+    #[test]
+    fn a_run_in_a_classifier_leaf_places_its_supervisor_over_a_stand_in() {
+        let tree = tempfile::tempdir().expect("a temp dir standing in for the tree");
+        let supervisor = std::process::id();
+
+        let leaf_dir = tree.path().join("placed");
+        std::fs::create_dir(&leaf_dir).expect("creating the stand-in leaf");
+        model_cgroup_files(&leaf_dir);
+        let leaf = config::ClassifierLeaf::new(leaf_dir.clone());
+        classifier::place_supervisor(&leaf, supervisor).expect("a leaf that takes the pid");
+        assert_eq!(
+            std::fs::read_to_string(leaf.procs()).expect("reading the leaf's procs"),
+            format!("{supervisor}\n"),
+            "the supervisor is written into the leaf"
+        );
+
+        let gone = config::ClassifierLeaf::new(tree.path().join("not-a-cgroup"));
+        std::fs::create_dir(gone.dir()).expect("creating a leaf with no cgroup.procs");
+        let err = classifier::place_supervisor(&gone, supervisor)
+            .expect_err("a leaf with no cgroup.procs is not a cgroup");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+        assert!(
+            !gone.procs().exists(),
+            "the placement never creates the cgroup.procs it found missing"
+        );
+
+        let deaf_dir = tree.path().join("deaf");
+        std::fs::create_dir(&deaf_dir).expect("creating a leaf that keeps nothing");
+        std::os::unix::fs::symlink("/dev/null", deaf_dir.join("cgroup.procs"))
+            .expect("a cgroup.procs whose writes vanish");
+        let err = classifier::place_supervisor(&config::ClassifierLeaf::new(deaf_dir), supervisor)
+            .expect_err("a leaf that does not list the supervisor did not take it");
+        assert!(
+            err.to_string()
+                .contains(&format!("does not list process {supervisor}")),
+            "{err}"
+        );
+    }
+
+    /// NET-079 against the kernel's own bookkeeping: while a run in a box's
+    /// leaf is alive, the leaf's `cgroup.procs` lists the run's supervisor —
+    /// the child of this process that `spawn()` forked — beside the program.
+    ///
+    /// Gated, with the reason printed, as `host_address_box_placed_in_leaf`
+    /// is: the tree installed, writable by this account, and a child of this
+    /// process able to migrate into a leaf of it. No lane holds that, so the
+    /// lane's measurement of this placement is the root proof
+    /// `a_box_launch_in_a_real_leaf_places_its_supervisor_before_its_program_runs`
+    /// in `crates/minimald/tests/classifier_root_integration.rs`, which
+    /// installs a scratch tree of its own.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_in_a_classifier_leaf_places_its_supervisor_in_the_real_tree() {
+        const SKIP: &str =
+            "skipping a_run_in_a_classifier_leaf_places_its_supervisor_in_the_real_tree";
+        if let Some(reason) = user_namespaces_restriction() {
+            eprintln!(
+                "{SKIP}: this host denies the unprivileged user namespace \
+                       every sandbox starts by unsharing: {reason}"
+            );
+            return;
+        }
+        let root = Path::new(classifier::TREE_ROOT);
+        let deny = root.join(classifier::BOXES_DIR).join(config::DENY_DIR);
+        if !deny.is_dir() {
+            eprintln!(
+                "{SKIP}: {} is absent — this host has no classifier tree to place a run in",
+                deny.display()
+            );
+            return;
+        }
+        if nix::unistd::access(&deny, nix::unistd::AccessFlags::W_OK).is_err() {
+            eprintln!("{SKIP}: {} is not writable by this account", deny.display());
+            return;
+        }
+        if let Err(e) = classifier::probe_child_placement(root, config::Verdict::Deny) {
+            eprintln!("{SKIP}: this process cannot place a child in the tree: {e}");
+            return;
+        }
+
+        let box_id = format!("run-supervisor-{}", std::process::id());
+        let leaf = classifier::create_box_leaf(root, &box_id, config::Verdict::Deny)
+            .expect("creating the run's leaf in the real tree");
+
+        let base_dir = box_base_dir(&box_id);
+        let build = tempfile::tempdir_in(&base_dir).expect("a temp dir for the probe");
+        let probe = compile_cgroup_probe(build.path());
+        let source = build.path().join("rootfs-src");
+        probe_rootfs(&source, &probe);
+        let sandbox_home = tempfile::tempdir_in(&base_dir).expect("a temp dir for the sandbox");
+        let mut sandbox = Config::new(&box_id)
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(source)))
+            .with_dns(false)
+            .with_classifier_leaf(config::ClassifierLeaf::new(leaf.clone()))
+            .build(sandbox_home.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        let release_name = format!("run-release-{}", std::process::id());
+        let release = sandbox.base_dir.join("run").join(&release_name);
+
+        let run = sandbox.run_with_cancel(
+            vec![Invocation {
+                executable: "/usr/bin/probe".to_string(),
+                args: vec![format!("HOLD:/run/{release_name}")],
+                envs: Default::default(),
+            }],
+            None::<tokio::io::Sink>,
+            None::<tokio::io::Sink>,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        // Read the leaf while the probe holds the run in it, then release.
+        let watch = async {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            let members = loop {
+                let members =
+                    std::fs::read_to_string(leaf.join("cgroup.procs")).unwrap_or_default();
+                let parents: Vec<u32> = members
+                    .lines()
+                    .filter_map(|pid| {
+                        let status =
+                            std::fs::read_to_string(format!("/proc/{}/status", pid.trim())).ok()?;
+                        status
+                            .lines()
+                            .find_map(|line| line.strip_prefix("PPid:"))
+                            .and_then(|ppid| ppid.trim().parse().ok())
+                    })
+                    .collect();
+                if parents.contains(&std::process::id()) || std::time::Instant::now() >= deadline {
+                    break (members, parents);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            };
+            std::fs::write(&release, "").expect("releasing the probe");
+            members
+        };
+        let (ran, (members, parents)) = tokio::join!(run, watch);
+        let _ = classifier::remove_box_leaf(&leaf);
+
+        ran.expect("the run in the leaf passes");
+        assert!(
+            parents.contains(&std::process::id()),
+            "the leaf lists the run's supervisor, a child of this process, while \
+             the run is alive: members {members:?}, their parents {parents:?}"
+        );
+        assert!(
+            members.lines().count() >= 2,
+            "the leaf holds the program beside its supervisor: {members:?}"
         );
     }
 

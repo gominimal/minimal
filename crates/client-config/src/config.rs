@@ -21,6 +21,12 @@ use crate::store_rules::{
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {
+    /// `provider`: the box host `min` uses on Linux when a command has no
+    /// `--provider` and `MIN_PROVIDER` is unset, as `--provider` names
+    /// it (`local` or `local-minvmd`). The client checks the value. A top-level
+    /// key, so it goes before the first table in the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     /// `[loadouts]` section: preferences that apply across the
     /// loadout subsystem.
     #[serde(default)]
@@ -295,7 +301,7 @@ pub struct ClientStoreRules {
 /// replaces the fields of an organization rule for the same item, but keeps
 /// the stricter of the two actions, as [`merge_store_rules`] says. A rule
 /// that the deny set refuses still sets that floor. An item that has only
-/// refused rules gets a `deny` rule with no upstream, so a store reference
+/// refused rules gets a `deny` rule with no authorities, so a store reference
 /// to it is denied.
 ///
 /// # Errors
@@ -376,7 +382,7 @@ fn keep_read_actions(read: &StoreRules, mut merged: StoreRules) -> StoreRules {
 
 /// Add a `deny` rule to `merged` for each item that a file in `reads` has a
 /// rule for and `merged` has none. Such an item has only refused rules. Its
-/// `deny` rule registers no upstream and no header, so a store reference to
+/// `deny` rule registers no authority and no header, so a store reference to
 /// the item is denied, and is never redeemed with no rule to check.
 fn deny_refused_items(reads: &[&StoreRules], mut merged: StoreRules) -> StoreRules {
     for read in reads {
@@ -385,7 +391,7 @@ fn deny_refused_items(reads: &[&StoreRules], mut merged: StoreRules) -> StoreRul
                 .entry(item.clone())
                 .or_insert_with(|| StoreRuleConfig {
                     store: rule.store.clone(),
-                    upstream: Vec::new(),
+                    authorities: Vec::new(),
                     header: None,
                     prefix: None,
                     basic_auth: None,
@@ -502,6 +508,22 @@ mod tests {
         );
         let cfg = read_config_file(&path).unwrap();
         assert!(cfg.loadouts.follow_symlinks);
+    }
+
+    /// A top-level `provider` key reads as written, and a file without it
+    /// names no provider.
+    #[test]
+    fn read_config_file_keeps_provider() {
+        let dir = TempDir::new().unwrap();
+        let path = write_file(
+            dir.path(),
+            "config.toml",
+            "provider = \"local\"\n\n[telemetry]\nenabled = true\n",
+        );
+        let config = read_config_file(&path).unwrap();
+        assert_eq!(config.provider.as_deref(), Some("local"));
+        let empty = write_file(dir.path(), "empty.toml", "");
+        assert_eq!(read_config_file(&empty).unwrap().provider, None);
     }
 
     /// An empty config file parses to `Config::default()`.
@@ -813,7 +835,7 @@ mod tests {
     fn rule(action: Option<StoreAction>) -> StoreRuleConfig {
         StoreRuleConfig {
             store: None,
-            upstream: vec!["api.example.com".to_owned()],
+            authorities: vec!["api.example.com".to_owned()],
             header: Some("Authorization".to_owned()),
             prefix: None,
             basic_auth: None,
@@ -847,7 +869,7 @@ mod tests {
         ]
         .into();
         let mut user_denied = rule(None);
-        user_denied.upstream = vec!["other.example.com".to_owned()];
+        user_denied.authorities = vec!["other.example.com".to_owned()];
         let user: StoreRules = [
             ("denied".to_owned(), user_denied),
             ("asked".to_owned(), rule(Some(StoreAction::Allow))),
@@ -857,7 +879,7 @@ mod tests {
         .into();
         let merged = merge_store_rules(org, user);
         assert_eq!(merged["denied"].action, Some(StoreAction::Deny));
-        assert_eq!(merged["denied"].upstream, ["other.example.com"]);
+        assert_eq!(merged["denied"].authorities, ["other.example.com"]);
         assert_eq!(merged["asked"].action, Some(StoreAction::Ask));
         assert_eq!(merged["loose"].action, Some(StoreAction::Deny));
         assert_eq!(merged["org-only"].action, Some(StoreAction::Ask));
@@ -869,23 +891,23 @@ mod tests {
     #[test]
     fn refused_org_rule_keeps_its_action_over_user_rule() {
         let mut refused = rule(Some(StoreAction::Deny));
-        refused.upstream = vec!["api.github.com".to_owned()];
+        refused.authorities = vec!["api.github.com".to_owned()];
         let org_read: StoreRules = [("item".to_owned(), refused)].into();
         let org = accepted(org_read.clone());
         assert_eq!(org, StoreRules::new());
         let user: StoreRules = [("item".to_owned(), rule(Some(StoreAction::Allow)))].into();
         let merged = keep_read_actions(&org_read, merge_store_rules(org, user));
         assert_eq!(merged["item"].action, Some(StoreAction::Deny));
-        assert_eq!(merged["item"].upstream, ["api.example.com"]);
+        assert_eq!(merged["item"].authorities, ["api.example.com"]);
     }
 
     /// An item whose only rules the deny set refuses gets a `deny` rule with
-    /// no upstream, so a store reference to it is denied. A refused user
+    /// no authorities, so a store reference to it is denied. A refused user
     /// `deny` rule also keeps its action over an organization rule.
     #[test]
     fn refused_only_item_is_denied() {
         let mut refused = rule(None);
-        refused.upstream = vec!["api.github.com".to_owned()];
+        refused.authorities = vec!["api.github.com".to_owned()];
         let mut refused_deny = refused.clone();
         refused_deny.action = Some(StoreAction::Deny);
         let org_read: StoreRules = [
@@ -906,11 +928,11 @@ mod tests {
         let merged = deny_refused_items(&[&org_read, &user_read], merged);
         for item in ["org-refused", "user-refused"] {
             assert_eq!(merged[item].action, Some(StoreAction::Deny), "{item}");
-            assert_eq!(merged[item].upstream, Vec::<String>::new(), "{item}");
+            assert_eq!(merged[item].authorities, Vec::<String>::new(), "{item}");
             assert_eq!(merged[item].header, None, "{item}");
         }
         assert_eq!(merged["shared"].action, Some(StoreAction::Deny));
-        assert_eq!(merged["shared"].upstream, ["api.example.com"]);
+        assert_eq!(merged["shared"].authorities, ["api.example.com"]);
         let rule = &merged["org-refused"];
         assert_eq!(
             crate::store_rules::store_consent(rule, true),
@@ -928,22 +950,22 @@ mod tests {
         let org = write_file(
             dir.path(),
             "org.toml",
-            "[secret-store-rules.item]\nupstream = [\"api.example.com\"]\n\
+            "[secret-store-rules.item]\nauthorities = [\"api.example.com\"]\n\
              header = \"x-key\"\naction = \"deny\"\n",
         );
         let user = write_file(
             dir.path(),
             "user.toml",
-            "[secret-store-rules.item]\nupstream = [\"api.example.com\"]\n\
+            "[secret-store-rules.item]\nauthorities = [\"api.example.com\"]\n\
              header = \"x-key\"\naction = \"allow\"\n\
-             [secret-store-rules.leak]\nupstream = [\"api.github.com\"]\n\
+             [secret-store-rules.leak]\nauthorities = [\"api.github.com\"]\n\
              header = \"x-key\"\n",
         );
         let read = read_client_store_rules(&user, &org, deny()).unwrap();
         assert!(read.organization_error.is_none());
         assert_eq!(read.rules["item"].action, Some(StoreAction::Deny));
         assert_eq!(read.rules["leak"].action, Some(StoreAction::Deny));
-        assert_eq!(read.rules["leak"].upstream, Vec::<String>::new());
+        assert_eq!(read.rules["leak"].authorities, Vec::<String>::new());
         assert_eq!(read.refused.len(), 1);
         assert_eq!(read.refused[0].file, user.display().to_string());
 

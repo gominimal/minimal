@@ -390,18 +390,27 @@ impl Client {
 
     /// The SSH handshake over an already-connected stream: version exchange
     /// and `none` auth as `username`, bounded by [`HANDSHAKE_TIMEOUT`] — a
-    /// connect is not proof anyone is home (#730).
-    async fn handshake(
-        stream: tokio::net::UnixStream,
+    /// connect is not proof anyone is home (#730). The stream is the
+    /// daemon's Unix socket in the product; tests pass an in-memory pipe.
+    async fn handshake<S>(
+        stream: S,
         username: &str,
         sock_path: &Path,
-    ) -> Result<russh::client::Handle<MinimalClientHandler>, anyhow::Error> {
+    ) -> Result<russh::client::Handle<MinimalClientHandler>, anyhow::Error>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         // The client deliberately runs without keepalives: a laptop closed
         // for an hour should reconnect transparently on wake rather than have
         // the link torn down mid-sleep. The server's long-interval keepalive
         // is the only liveness mechanism, and it no longer reaps
         // idle-but-alive sessions.
         let config = Arc::new(russh::client::Config::default());
+        // The library's session loop writes its whole send buffer before it
+        // reads again, and so may the daemon's, including a VM guest built
+        // before the wrapper. Reading ahead while a write is blocked keeps the
+        // two from waiting on each other.
+        let stream = common::read_while_writing::ReadWhileWriting::new(stream);
         let handshake = async {
             let mut handle = russh::client::connect_stream(config, stream, MinimalClientHandler)
                 .await
@@ -520,7 +529,7 @@ impl Client {
         self.oneshot_rpc_within::<R>(request, deadline).await
     }
 
-    #[tracing::instrument(level = "info", name = "client.rpc", skip_all, fields(rpc = R::NAME, timeout_s = timeout.as_secs(), otel.status_code = tracing::field::Empty))]
+    #[tracing::instrument(level = "info", name = "client.rpc", skip_all, fields(rpc = R::NAME, timeout_s = timeout.as_secs(), otel.status_code = tracing::field::Empty, otel.status_description = tracing::field::Empty))]
     async fn oneshot_rpc_within<R: OneshotSshRpc>(
         &mut self,
         request: R::Request<'_>,
@@ -576,12 +585,14 @@ impl Client {
             }
 
             let response: R::Response = serde_json_lenient::from_slice(&resp_buf)
-                .with_context(|| decode_context(R::NAME, &resp_buf))?;
+                .map_err(|source| UndecodedReply::new(R::NAME, &resp_buf, source))?;
             // Most RPCs answer a refusal as `Errorable::Err` inside a decoded
             // response, and `SubmitVerdict` as a `Fault` step; the caller
             // still gets it as a response, and the span is marked failed.
             if daemon_refused(&resp_buf) {
-                tracing::Span::current().record("otel.status_code", "ERROR");
+                let span = tracing::Span::current();
+                span.record("otel.status_code", "ERROR");
+                span.record("otel.status_description", "the daemon refused the request");
             }
             Ok(response)
         };
@@ -590,10 +601,17 @@ impl Client {
             .await
             .map_err(|_| anyhow::anyhow!("{} RPC timed out after {timeout:?}", R::NAME))
             .and_then(|r| r);
-        if result.is_err() {
+        if let Err(e) = &result {
             // A failed or timed-out RPC marks its span, so a daemon-side
-            // "rpc failed" has a failed client-side span to match.
-            tracing::Span::current().record("otel.status_code", "ERROR");
+            // "rpc failed" has a failed client-side span to match, and the
+            // status says what failed (gominimal/minimal#3223), without the
+            // reply's bytes when the reply did not decode.
+            let span = tracing::Span::current();
+            span.record("otel.status_code", "ERROR");
+            span.record(
+                "otel.status_description",
+                span_status_description(e).as_str(),
+            );
         }
         result
     }
@@ -1453,6 +1471,80 @@ fn decode_context(rpc: &str, body: &[u8]) -> String {
     format!("decode response for {rpc} (daemon replied: {excerpt})")
 }
 
+/// A daemon reply that did not decode. Its message is [`decode_context`]'s,
+/// quoting the reply, and its source is the decoder's error, so the error a
+/// person sees reads as it always has. The reply can hold user content (a
+/// terminal snapshot, a box record), and the decoder's error can quote a
+/// value from it, so neither goes into telemetry: [`span_status_description`]
+/// names the RPC, the reply's size and where the decode failed instead.
+#[derive(Debug)]
+struct UndecodedReply {
+    rpc: &'static str,
+    bytes: usize,
+    message: String,
+    source: serde_json_lenient::Error,
+}
+
+impl UndecodedReply {
+    fn new(rpc: &'static str, body: &[u8], source: serde_json_lenient::Error) -> Self {
+        Self {
+            rpc,
+            bytes: body.len(),
+            message: decode_context(rpc, body),
+            source,
+        }
+    }
+
+    /// What a span may say of this failure: no byte of the reply.
+    fn summary(&self) -> String {
+        let kind = match self.source.classify() {
+            serde_json_lenient::error::Category::Io => "an I/O",
+            serde_json_lenient::error::Category::Syntax => "a syntax",
+            serde_json_lenient::error::Category::Data => "a data",
+            serde_json_lenient::error::Category::Eof => "an end-of-input",
+        };
+        format!(
+            "decode response for {}: the daemon's reply ({} bytes) has {kind} error at line {} \
+             column {}",
+            self.rpc,
+            self.bytes,
+            self.source.line(),
+            self.source.column(),
+        )
+    }
+}
+
+impl std::fmt::Display for UndecodedReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for UndecodedReply {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// The text for a failed span's `otel.status_description`: the error chain
+/// as `{:#}` prints it, except that a daemon reply that did not decode is
+/// named by its RPC, size and fault position and never quoted, nor is the
+/// decoder's error under it. A reply can carry user content, and a status
+/// description is exported as is (gominimal/minimal#3223). The error itself,
+/// what `min` prints, keeps the quote.
+#[must_use]
+pub fn span_status_description(error: &anyhow::Error) -> String {
+    let mut links = Vec::new();
+    for link in error.chain() {
+        if let Some(reply) = link.downcast_ref::<UndecodedReply>() {
+            links.push(reply.summary());
+            break;
+        }
+        links.push(link.to_string());
+    }
+    links.join(": ")
+}
+
 /// The wording, the override, and the placeholder for a daemon too old to
 /// report its build all live in the wire crate: the daemon produces the same
 /// message when it refuses a `CreateSession` whose `must_match_version` does
@@ -1961,6 +2053,39 @@ mod tests {
         );
     }
 
+    /// A reply that does not decode is quoted in the error a person sees,
+    /// but a span's status description names only the RPC, the reply's size
+    /// and where the decode failed, under any context added above it: the
+    /// reply, here a terminal line, can be user content, and the decoder's
+    /// own error quotes the value it rejected (gominimal/minimal#3223).
+    #[test]
+    fn a_span_status_never_quotes_an_undecodable_reply() {
+        use anyhow::Context as _;
+
+        // A terminal line where a count was expected: the decoder's error
+        // quotes the string it rejected.
+        let body = br#""$ export TOKEN=hunter2""#;
+        let source = serde_json_lenient::from_slice::<u32>(body).unwrap_err();
+        assert!(source.to_string().contains("hunter2"), "{source}");
+        let err = Err::<(), _>(super::UndecodedReply::new("GetSessionScreen", body, source))
+            .context("read the session's screen")
+            .unwrap_err();
+
+        assert!(format!("{err:#}").contains("hunter2"), "{err:#}");
+        let status = super::span_status_description(&err);
+        assert!(!status.contains("hunter2"), "{status}");
+        let expected = format!(
+            "read the session's screen: decode response for GetSessionScreen: the daemon's \
+             reply ({} bytes) has a data error at line 1 column ",
+            body.len()
+        );
+        assert!(status.starts_with(&expected), "{status}");
+
+        // Any other error reads as `{:#}` prints it.
+        let other = anyhow::anyhow!("connection reset").context("open channel for X");
+        assert_eq!(super::span_status_description(&other), format!("{other:#}"));
+    }
+
     /// A pathological body is quoted, but bounded — the excerpt must not
     /// become the whole error message.
     #[test]
@@ -2170,7 +2295,10 @@ mod tests {
             .expect_err("a differing build must be refused")
             .to_string();
         assert!(err.contains("0.6.0") && err.contains("0.5.0"), "got: {err}");
-        assert!(err.contains("min stop"), "missing the recovery: {err}");
+        assert!(
+            err.contains("min host stop <host>"),
+            "missing the recovery: {err}"
+        );
         assert!(
             err.contains(super::SKEW_OVERRIDE_VAR),
             "missing the override: {err}"
@@ -2195,7 +2323,10 @@ mod tests {
             err.contains(super::UNVERSIONED_DAEMON),
             "the daemon must be named, got: {err}"
         );
-        assert!(err.contains("min stop"), "missing the recovery: {err}");
+        assert!(
+            err.contains("min host stop <host>"),
+            "missing the recovery: {err}"
+        );
 
         super::version_gate("0.6.0", None, true)
             .expect("the override must let the operator proceed")
@@ -2900,24 +3031,42 @@ mod rpc_status_tests {
         }
     }
 
-    /// Records each `client.rpc` span's `otel.status_code`, if it gets one,
-    /// in the order the spans are created.
+    /// Records each `client.rpc` span's `otel.status_code` and
+    /// `otel.status_description`, each kept apart, in the order the spans
+    /// are created.
     #[derive(Clone, Default)]
     struct Statuses(Arc<Mutex<StatusLog>>);
 
+    /// One span's status as recorded: its code and its description.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Status {
+        code: Option<String>,
+        description: Option<String>,
+    }
+
+    impl Status {
+        /// The status of a failed span that says `why`.
+        fn error(why: &str) -> Self {
+            Status {
+                code: Some("ERROR".to_owned()),
+                description: Some(why.to_owned()),
+            }
+        }
+    }
+
     #[derive(Default)]
     struct StatusLog {
-        statuses: Vec<Option<String>>,
+        statuses: Vec<Status>,
         /// The index in `statuses` of each open `client.rpc` span, by id.
         by_id: std::collections::HashMap<u64, usize>,
     }
 
-    struct StatusField(Option<String>);
-
-    impl tracing::field::Visit for StatusField {
+    impl tracing::field::Visit for Status {
         fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-            if field.name() == "otel.status_code" {
-                self.0 = Some(value.to_owned());
+            match field.name() {
+                "otel.status_code" => self.code = Some(value.to_owned()),
+                "otel.status_description" => self.description = Some(value.to_owned()),
+                _ => {}
             }
         }
 
@@ -2934,7 +3083,7 @@ mod rpc_status_tests {
             if attrs.metadata().name() == "client.rpc" {
                 let mut log = self.0.lock().unwrap();
                 let at = log.statuses.len();
-                log.statuses.push(None);
+                log.statuses.push(Status::default());
                 log.by_id.insert(id.into_u64(), at);
             }
         }
@@ -2945,19 +3094,27 @@ mod rpc_status_tests {
             values: &tracing::span::Record<'_>,
             _: tracing_subscriber::layer::Context<'_, S>,
         ) {
-            let mut field = StatusField(None);
-            values.record(&mut field);
+            let mut recorded = Status::default();
+            values.record(&mut recorded);
             let mut log = self.0.lock().unwrap();
-            if let (Some(status), Some(&at)) = (field.0, log.by_id.get(&id.into_u64())) {
-                log.statuses[at] = Some(status);
+            if let Some(&at) = log.by_id.get(&id.into_u64()) {
+                let status = &mut log.statuses[at];
+                if recorded.code.is_some() {
+                    status.code = recorded.code;
+                }
+                if recorded.description.is_some() {
+                    status.description = recorded.description;
+                }
             }
         }
     }
 
     /// A `client.rpc` span carries the ERROR status when the daemon refuses
     /// the call (`Errorable::Err` or a `SubmitVerdict` fault), when the
-    /// reply does not decode, and when the call times out; a successful
-    /// reply leaves it unset.
+    /// reply does not decode, and when the call times out, and its status
+    /// description says which (gominimal/minimal#3223): a refusal says the
+    /// daemon refused, a failure carries the error the caller gets. A
+    /// successful reply sets neither.
     #[tokio::test(flavor = "current_thread")]
     async fn a_refused_failed_or_timed_out_rpc_marks_its_span() {
         use boxes::wire::{errors::WireError, request::BoxStep};
@@ -3048,7 +3205,23 @@ mod rpc_status_tests {
         let undecodable = client
             .oneshot_rpc_with_deadline::<SubmitVerdict>(verdict(), within)
             .await;
-        assert!(undecodable.is_err());
+        let undecodable = undecodable.expect_err("the reply does not decode");
+        // The caller's error quotes the reply, for a bug report; the span's
+        // status names the RPC and the reply's size and quotes nothing, since
+        // a reply can carry user content.
+        assert!(
+            format!("{undecodable:#}").contains("not json"),
+            "{undecodable:#}"
+        );
+        let undecodable = super::span_status_description(&undecodable);
+        assert!(!undecodable.contains("not json"), "{undecodable}");
+        assert!(
+            undecodable.starts_with(&format!(
+                "decode response for {}: the daemon's reply (8 bytes) has a syntax error",
+                <SubmitVerdict as minimald_rpc::OneshotSshRpc>::NAME
+            )),
+            "{undecodable}"
+        );
 
         *reply.lock().unwrap() = Reply::Hang;
         let timed_out = client
@@ -3057,15 +3230,380 @@ mod rpc_status_tests {
                 std::time::Duration::from_millis(200),
             )
             .await;
-        let err = timed_out.expect_err("a call nobody answers times out");
-        assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+        let timed_out = format!(
+            "{:#}",
+            timed_out.expect_err("a call nobody answers times out")
+        );
+        assert!(timed_out.contains("timed out"), "{timed_out}");
 
-        let error = Some("ERROR".to_owned());
+        let refused = Status::error("the daemon refused the request");
         assert_eq!(
             statuses.0.lock().unwrap().statuses,
-            [None, error.clone(), error.clone(), error.clone(), error]
+            [
+                Status::default(),
+                refused.clone(),
+                refused,
+                Status::error(&undecodable),
+                Status::error(&timed_out),
+            ]
         );
         drop(client);
         server.abort();
+    }
+}
+
+/// The stall the transport wrapper ends. The library's session loop, on the client and on the
+/// daemon alike, writes its whole send buffer before it reads again. Over a pipe far smaller
+/// than a channel window, an exec that relays stdin and stdout at once puts both loops in that
+/// write, each waiting for the other to read. The probe tests make that state certain: the
+/// daemon stops reading, the client's write blocks, and then the daemon sends. The echo tests
+/// run a stand-in daemon that echoes 4 MiB, with the wrapper on one end only.
+#[cfg(test)]
+mod duplex_transport_tests {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use common::read_while_writing::test_util::Probe;
+    use russh::ChannelMsg;
+
+    /// The in-memory pipe's buffer each way: the size of a macOS Unix socket's, where the stall
+    /// was seen, and far below one channel window (2 MiB).
+    const PIPE_BYTES: usize = 8 * 1024;
+
+    /// What the client sends and the stand-in daemon echoes: more than a channel window plus the
+    /// pipe in each direction, so the echo needs the wrapper.
+    const PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+
+    /// What the client sends to a daemon that has stopped reading: far more than the pipe holds,
+    /// and within the daemon's window, so the client's write blocks.
+    const SENT_BYTES: usize = 1024 * 1024;
+
+    /// What the stand-in daemon sends while the client's write is blocked: far more than the
+    /// pipe holds, and within the client's window and read-ahead cap.
+    const SPOKEN_BYTES: usize = 256 * 1024;
+
+    /// The bound on one echo, and on each wait the probe tests expect to end. Real time: the
+    /// library's own timers run here.
+    const BOUND: Duration = Duration::from_secs(60);
+
+    /// How long the probe control watches for bytes that by construction cannot move.
+    const CONTROL_WAIT: Duration = Duration::from_secs(2);
+
+    const STALLED: &str =
+        "the echo stalled for 60 s: both session loops are waiting for the other to read";
+
+    /// Set to `1` to run [`bare_ends_can_wait_on_each_other`], whose outcome depends on
+    /// scheduling, by hand; unset, it returns at once.
+    const BARE_ECHO_BY_HAND: &str = "MINIMAL_BARE_ECHO_STALL";
+
+    /// `len` bytes with a period of 251 (a prime), so a dropped, repeated or swapped chunk does
+    /// not compare equal.
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// A stand-in daemon whose session channels echo like `cat`: every byte that arrives goes
+    /// back, then exit status 0, EOF and close once the client's EOF has arrived. Its read side
+    /// never waits on its write side (an unbounded queue joins them, as the daemon's input pump
+    /// holds stdin), so a stall can only come from the transport.
+    struct Echo;
+
+    impl russh::server::Handler for Echo {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            channel: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            let (mut rd, wr) = channel.split();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+            tokio::spawn(async move {
+                // Read until the channel ends; the client's EOF ends the echo queue.
+                let mut tx = Some(tx);
+                while let Some(msg) = rd.wait().await {
+                    match msg {
+                        ChannelMsg::Data { data } => {
+                            if let Some(tx) = &tx {
+                                drop(tx.send(data.to_vec()));
+                            }
+                        }
+                        ChannelMsg::Eof => tx = None,
+                        _ => {}
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                while let Some(data) = rx.recv().await {
+                    if wr.data(data.as_slice()).await.is_err() {
+                        return;
+                    }
+                }
+                drop(wr.exit_status(0).await);
+                drop(wr.eof().await);
+                drop(wr.close().await);
+            });
+            Ok(())
+        }
+    }
+
+    /// A stand-in daemon whose one session channel sends [`SPOKEN_BYTES`] once `go` fires, and
+    /// does nothing else.
+    struct Speaker {
+        go: Option<tokio::sync::oneshot::Receiver<()>>,
+    }
+
+    impl russh::server::Handler for Speaker {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            channel: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            let go = self.go.take();
+            tokio::spawn(async move {
+                // The read half lives as long as the task, so the channel stays whole.
+                let (_rd, wr) = channel.split();
+                let Some(go) = go else {
+                    return;
+                };
+                if go.await.is_err() {
+                    return;
+                }
+                drop(wr.data(pattern(SPOKEN_BYTES).as_slice()).await);
+            });
+            Ok(())
+        }
+    }
+
+    /// The stand-in daemon's configuration: a fresh host key, `none` auth answered at once.
+    fn stand_in_config() -> Arc<russh::server::Config> {
+        let key = russh::keys::PrivateKey::random(
+            &mut russh::keys::key::safe_rng(),
+            russh::keys::Algorithm::Ed25519,
+        )
+        .unwrap();
+        Arc::new(russh::server::Config {
+            keys: vec![key],
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        })
+    }
+
+    /// Runs the echoing stand-in daemon's side of a connection over `stream`, through the
+    /// wrapper when `wrap` is set.
+    fn serve(stream: tokio::io::DuplexStream, wrap: bool) {
+        let config = stand_in_config();
+        tokio::spawn(async move {
+            let session = if wrap {
+                let stream = common::read_while_writing::ReadWhileWriting::new(stream);
+                russh::server::run_stream(config, stream, Echo).await
+            } else {
+                russh::server::run_stream(config, stream, Echo).await
+            };
+            if let Ok(session) = session {
+                drop(session.await);
+            }
+        });
+    }
+
+    /// Runs the speaking stand-in daemon's side of a connection over `stream`, bare, as a VM
+    /// guest built before the wrapper.
+    fn serve_speaker(
+        stream: Probe<tokio::io::DuplexStream>,
+        go: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let config = stand_in_config();
+        tokio::spawn(async move {
+            let speaker = Speaker { go: Some(go) };
+            if let Ok(session) = russh::server::run_stream(config, stream, speaker).await {
+                drop(session.await);
+            }
+        });
+    }
+
+    /// A client without the wrapper, as a CLI built before it was.
+    async fn bare_client<S>(stream: S) -> russh::client::Handle<crate::MinimalClientHandler>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let config = Arc::new(russh::client::Config::default());
+        let mut handle = russh::client::connect_stream(config, stream, crate::MinimalClientHandler)
+            .await
+            .unwrap();
+        let auth = handle.authenticate_none("minimal-cli").await.unwrap();
+        assert!(auth.success(), "the stand-in daemon accepts `none`");
+        handle
+    }
+
+    /// The daemon stops reading and the client sends [`SENT_BYTES`], so the client's session
+    /// loop is blocked in its write. Then the daemon sends [`SPOKEN_BYTES`]. Returns how many
+    /// bytes the daemon's transport accepted after that, waiting up to `wait` for all of them.
+    ///
+    /// With `wrapped_client`, the client goes through [`crate::Client::handshake`], which wraps
+    /// its transport; without, it is bare. A bare client blocked in a write never reads again,
+    /// so at most the pipe's [`PIPE_BYTES`] can be accepted. That holds by construction, not by
+    /// timing: nothing reads the client's end while its write is blocked.
+    async fn daemon_progress_while_the_client_is_blocked(
+        wrapped_client: bool,
+        wait: Duration,
+    ) -> usize {
+        let (client_end, daemon_end) = tokio::io::duplex(PIPE_BYTES);
+        let (client_end, mut client_probe) = Probe::new(client_end);
+        let (daemon_end, mut daemon_probe) = Probe::new(daemon_end);
+        let (go, speak) = tokio::sync::oneshot::channel();
+        serve_speaker(daemon_end, speak);
+        let handle = if wrapped_client {
+            crate::Client::handshake(client_end, "minimal-cli", Path::new("duplex"))
+                .await
+                .unwrap()
+        } else {
+            bare_client(client_end).await
+        };
+        let (_rd, wr) = handle.channel_open_session().await.unwrap().split();
+
+        daemon_probe.pause_reads();
+        let sent = pattern(SENT_BYTES);
+        let _sender = tokio::spawn(async move { wr.data(sent.as_slice()).await });
+        let blocked =
+            tokio::time::timeout(BOUND, client_probe.wait_for_writes(|w| w.blocked)).await;
+        assert!(
+            matches!(blocked, Ok(true)),
+            "the client's write must block on a daemon that does not read"
+        );
+
+        let before = daemon_probe.writes().accepted;
+        go.send(()).expect("the stand-in daemon waits for the word");
+        let _reached = tokio::time::timeout(
+            wait,
+            daemon_probe.wait_for_writes(|w| w.accepted >= before + SPOKEN_BYTES),
+        )
+        .await;
+        daemon_probe.writes().accepted - before
+    }
+
+    /// The client wrapped, through the real wiring in [`crate::Client::handshake`], and the
+    /// daemon bare: while the client's write is blocked, it still takes in what the daemon
+    /// sends, so the daemon's write goes through.
+    #[tokio::test]
+    async fn the_client_reads_while_its_write_is_blocked() {
+        let accepted = daemon_progress_while_the_client_is_blocked(true, BOUND).await;
+        assert!(
+            accepted >= SPOKEN_BYTES,
+            "the daemon got {accepted} of {SPOKEN_BYTES} bytes out to a wrapped client"
+        );
+    }
+
+    /// The control for the test above: a bare client blocked in its write takes in no more than
+    /// the pipe holds. This is what shows that test needs the wrapper.
+    #[tokio::test]
+    async fn a_bare_client_blocked_in_a_write_reads_nothing() {
+        let accepted = daemon_progress_while_the_client_is_blocked(false, CONTROL_WAIT).await;
+        assert!(
+            accepted <= PIPE_BYTES,
+            "a bare client blocked in a write read {accepted} bytes, more than the pipe holds"
+        );
+    }
+
+    /// Sends `payload` on a fresh session channel while reading the echo, as `min box exec`
+    /// relays stdin and stdout at once. Returns what came back and the exit status.
+    async fn round_trip(
+        handle: &russh::client::Handle<crate::MinimalClientHandler>,
+        payload: Arc<Vec<u8>>,
+    ) -> (Vec<u8>, Option<u32>) {
+        let (mut rd, wr) = handle.channel_open_session().await.unwrap().split();
+        let writer = tokio::spawn(async move {
+            wr.data(payload.as_slice()).await.unwrap();
+            wr.eof().await.unwrap();
+        });
+        let mut echoed = Vec::with_capacity(PAYLOAD_BYTES);
+        let mut exit_status = None;
+        while let Some(msg) = rd.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => echoed.extend_from_slice(&data),
+                ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
+                ChannelMsg::Eof => break,
+                _ => {}
+            }
+        }
+        writer.await.unwrap();
+        (echoed, exit_status)
+    }
+
+    fn check(payload: &[u8], echoed: &[u8], exit_status: Option<u32>) {
+        assert_eq!(echoed.len(), payload.len(), "every byte came back");
+        assert!(echoed == payload, "the bytes came back in order");
+        assert_eq!(exit_status, Some(0), "and then the exit status");
+    }
+
+    /// The client wrapped, the daemon bare (as a VM guest built before the wrapper): the echo
+    /// completes, through the real wiring in [`crate::Client::handshake`].
+    #[tokio::test]
+    async fn the_client_alone_breaks_the_wait() {
+        let (client_end, daemon_end) = tokio::io::duplex(PIPE_BYTES);
+        serve(daemon_end, false);
+        let payload = Arc::new(pattern(PAYLOAD_BYTES));
+        let echo = async {
+            let handle = crate::Client::handshake(client_end, "minimal-cli", Path::new("duplex"))
+                .await
+                .unwrap();
+            round_trip(&handle, payload.clone()).await
+        };
+        let (echoed, exit_status) = tokio::time::timeout(BOUND, echo).await.expect(STALLED);
+        check(&payload, &echoed, exit_status);
+    }
+
+    /// The daemon wrapped, the client bare (as a CLI built before the wrapper): the echo
+    /// completes. The daemon's own wiring, in minimald's `Connection::from_stream`, has its own
+    /// probe test there; this stand-in wraps its end the same way.
+    #[tokio::test]
+    async fn the_daemon_alone_breaks_the_wait() {
+        let (client_end, daemon_end) = tokio::io::duplex(PIPE_BYTES);
+        serve(daemon_end, true);
+        let payload = Arc::new(pattern(PAYLOAD_BYTES));
+        let echo = async {
+            let handle = bare_client(client_end).await;
+            round_trip(&handle, payload.clone()).await
+        };
+        let (echoed, exit_status) = tokio::time::timeout(BOUND, echo).await.expect(STALLED);
+        check(&payload, &echoed, exit_status);
+    }
+
+    /// Neither end wrapped. Whether a free-running echo stalls depends on when each session loop
+    /// runs, so no gate may depend on it: `just ci` runs the ignored tests on Linux, and there
+    /// this one returns at once unless [`BARE_ECHO_BY_HAND`] is set to `1`. The probe control
+    /// above is the one that always runs. Run it by hand, with that set, to see the stall in a
+    /// whole echo.
+    #[tokio::test]
+    #[ignore = "the stall depends on scheduling; run by hand with MINIMAL_BARE_ECHO_STALL=1"]
+    async fn bare_ends_can_wait_on_each_other() {
+        if std::env::var(BARE_ECHO_BY_HAND).as_deref() != Ok("1") {
+            eprintln!("skipping: set {BARE_ECHO_BY_HAND}=1 to run the whole bare echo by hand");
+            return;
+        }
+        let (client_end, daemon_end) = tokio::io::duplex(PIPE_BYTES);
+        serve(daemon_end, false);
+        let payload = Arc::new(pattern(PAYLOAD_BYTES));
+        let echo = async {
+            let handle = bare_client(client_end).await;
+            round_trip(&handle, payload.clone()).await
+        };
+        if tokio::time::timeout(BOUND, echo).await.is_ok() {
+            panic!("two bare ends finished the echo: this pipe did not reproduce the stall");
+        }
     }
 }

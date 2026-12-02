@@ -6,7 +6,7 @@
 //! handle in the store-handle wire format ([`bep::handle`]), signed under
 //! the client's key. The handle names the held sign-in item by the module
 //! and the item's instance identifier. It carries the module's authorities
-//! as its upstream set and no injection form, and it expires when the
+//! as its authorities and no injection form, and it expires when the
 //! proxy's root CA does. It carries no token. The proxy resolves the
 //! reference against the sign-in item at each request.
 //!
@@ -60,10 +60,10 @@ use bep::publish::{Identity, PublishError};
 use bep::seal::{Breadth, Context, Member, MemberKind, MemberList, Mode};
 use bep::signin::{Keychain, SignInError};
 use p256::ecdsa::SigningKey;
-use zeroize::{Zeroize as _, Zeroizing};
+use zeroize::Zeroizing;
 
 /// How long a control socket request waits for the proxy.
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long the forget of a failed creation waits for the proxy. It is
 /// short, so a stuck proxy does not hold up the end of the creation.
@@ -82,6 +82,145 @@ pub fn identity_path() -> Option<PathBuf> {
 #[must_use]
 pub fn control_path() -> Option<PathBuf> {
     std::env::home_dir().map(|home| home.join(".minimal/bep/control.sock"))
+}
+
+/// How much of the end of `bep.log` [`last_error_line`] reads.
+const LOG_TAIL_BYTES: u64 = 64 * 1024;
+
+/// The longest error line a refusal quotes, in characters.
+const ERROR_LINE_CHARS: usize = 300;
+
+/// The error that ends the proxy's log at `log`, or `None` when the file
+/// is not read or this run of the proxy did not end in an error.
+///
+/// `bep.log` keeps the records of earlier runs, so only the end of the
+/// log counts. When `control` is the socket file that the last `bep serve`
+/// made as it started to listen, its modification time is where that run
+/// starts: records time-stamped before it, and the lines before the first
+/// record after it, belong to earlier runs and are not read. With no such
+/// file, the start is not known, and only the end-of-log rule applies.
+///
+/// When the last `tracing` record is an `ERROR`, its text after the level
+/// is kept, with the lines with no level after it as part of it, joined by
+/// spaces. After any other record, lines with no level are what `bep`
+/// printed when it stopped, and the first of them is kept, so the tail of
+/// a backtrace is not quoted. An `INFO`, `WARN`, `DEBUG` or `TRACE` record
+/// with no such lines after it gives `None`: an error before it did not
+/// stop the proxy. Colour codes are removed, and other control characters
+/// are escaped.
+pub(crate) fn last_error_line(log: &Path, control: Option<&Path>) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(log).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(LOG_TAIL_BYTES)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).ok()?;
+    let tail = String::from_utf8_lossy(&tail);
+    let since = control
+        .and_then(|control| std::fs::symlink_metadata(control).ok())
+        .and_then(|meta| meta.modified().ok())
+        .map(run_start_stamp);
+    let line = final_error(&tail, since.as_deref())?;
+    let line: String = line
+        .chars()
+        .flat_map(|c| {
+            if c.is_control() {
+                c.escape_default().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        })
+        .take(ERROR_LINE_CHARS)
+        .collect();
+    (!line.is_empty()).then_some(line)
+}
+
+/// The length of a `tracing` time stamp to the second:
+/// `YYYY-MM-DDTHH:MM:SS`.
+const STAMP_LEN: usize = 19;
+
+/// `at` in UTC to the second, in the form that starts a `tracing` record,
+/// so the two compare as strings.
+pub(crate) fn run_start_stamp(at: std::time::SystemTime) -> String {
+    chrono::DateTime::<chrono::Utc>::from(at)
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string()
+}
+
+/// The time stamp, to the second, that starts `line`, when it has one.
+fn record_stamp(line: &str) -> Option<&str> {
+    let word = line.split_whitespace().next()?;
+    let stamp = word.get(..STAMP_LEN)?;
+    let shape = stamp.bytes().enumerate().all(|(i, b)| match i {
+        4 | 7 => b == b'-',
+        10 => b == b'T',
+        13 | 16 => b == b':',
+        _ => b.is_ascii_digit(),
+    });
+    shape.then_some(stamp)
+}
+
+/// The error that ends `tail`, a run of log lines, as [`last_error_line`]
+/// describes it, before its characters are escaped. `since` is the start
+/// of this run as [`run_start_stamp`] gives it: the lines before the first
+/// record stamped at or after it are not read, and with no such record
+/// nothing is.
+fn final_error(tail: &str, since: Option<&str>) -> Option<String> {
+    const LEVELS: [&str; 5] = ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"];
+    let lines: Vec<String> = tail
+        .lines()
+        .map(strip_ansi)
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let start = match since {
+        Some(since) => lines
+            .iter()
+            .position(|line| record_stamp(line).is_some_and(|stamp| stamp >= since))?,
+        None => 0,
+    };
+    let lines = &lines[start..];
+    let level = |line: &str| {
+        line.split_whitespace()
+            .take(3)
+            .find(|word| LEVELS.contains(word))
+            .map(str::to_owned)
+    };
+    let last = lines.iter().rposition(|line| level(line).is_some());
+    let Some(last) = last else {
+        return lines.first().map(|line| line.trim().to_owned());
+    };
+    let after = &lines[last + 1..];
+    if level(&lines[last]).as_deref() == Some("ERROR") {
+        let (_, text) = lines[last].split_once("ERROR")?;
+        let parts: Vec<&str> = std::iter::once(text.trim())
+            .chain(after.iter().map(|line| line.trim()))
+            .filter(|part| !part.is_empty())
+            .collect();
+        return Some(parts.join(" "));
+    }
+    after.first().map(|line| line.trim().to_owned())
+}
+
+/// `line` with its ANSI colour sequences (`ESC [ ... letter`) removed.
+fn strip_ansi(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.clone().next() == Some('[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Why a box's members were not minted, or the box was not registered.
@@ -104,6 +243,11 @@ pub enum MintError {
         path: PathBuf,
         /// Why.
         error: io::Error,
+        /// The proxy's log file, `bep.log`, when the caller knows it and
+        /// it exists.
+        log: Option<PathBuf>,
+        /// The last error line in that log, when it has one.
+        last_error: Option<String>,
     },
     /// The control socket connection failed during a request.
     Control(io::Error),
@@ -195,6 +339,25 @@ impl fmt::Display for StoreOnlyMintError {
 impl std::error::Error for StoreOnlyMintError {}
 
 impl MintError {
+    /// Gives a [`MintError::NotRunning`] the proxy's log at `log`, when that
+    /// file exists, and its last error line. Other errors are unchanged.
+    #[must_use]
+    pub(crate) fn with_proxy_log(self, log: Option<&Path>) -> Self {
+        match self {
+            Self::NotRunning { path, error, .. } => {
+                let log = log.filter(|log| log.exists());
+                let last_error = log.and_then(|log| last_error_line(log, Some(&path)));
+                Self::NotRunning {
+                    path,
+                    error,
+                    log: log.map(Path::to_owned),
+                    last_error,
+                }
+            }
+            other => other,
+        }
+    }
+
     /// The error's text. `stored` says the box declares store references
     /// only, so the text names no GitHub grant.
     fn write_for(&self, f: &mut fmt::Formatter<'_>, stored: bool) -> fmt::Result {
@@ -226,12 +389,23 @@ impl MintError {
             Self::Identity { error, .. } => {
                 write!(f, "Cannot start the box: it declares {declares}. {error}")
             }
-            Self::NotRunning { path, error } => write!(
-                f,
-                "Cannot start the box: it declares {declares}, and the Box Egress Proxy \
-                 does not answer on {}: {error}.",
-                path.display()
-            ),
+            Self::NotRunning {
+                path,
+                error,
+                log,
+                last_error,
+            } => {
+                write!(
+                    f,
+                    "Cannot start the box: it declares {declares}, and the Box Egress Proxy \
+                     does not answer on {}: {error}.",
+                    path.display()
+                )?;
+                if let Some(log) = log {
+                    write!(f, " The proxy's log is at {}.", log.display())?;
+                }
+                boxes::core::bep::write_restart_step(f, last_error.as_deref())
+            }
             Self::Control(error) => write!(
                 f,
                 "Cannot start the box: the connection to the Box Egress Proxy failed: {error}."
@@ -306,7 +480,7 @@ impl MintError {
             Self::BepRuleDiffers { id, files, fields } => write!(
                 f,
                 "min did not mint a store handle for {id}: the rule for {id} that bep serve reads \
-                 from {files} has a different {}. Give both rules the same {}.",
+                 from {files} has different values for {}. Give both rules the same {}.",
                 fields.join(" and "),
                 fields.join(" and ")
             ),
@@ -583,22 +757,20 @@ const CLIENT_KEY_ACCOUNT: &str = "minimal";
 const CLIENT_KEY_LABEL: &str = "Minimal client signing key";
 
 /// The host keychain as a [`ClientKeyStore`]: the login keychain through
-/// `/usr/bin/security` on macOS, the Secret Service through `secret-tool`
-/// on Linux. The item holds the key's secret scalar, unpadded base64url.
-/// The secret goes to the tool on its stdin, never on a command line.
+/// `/usr/bin/security` on macOS, and Secret Service on Linux. The item holds
+/// the key's secret scalar, unpadded base64url. On macOS the secret goes to
+/// the tool on its stdin, never on a command line.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct HostClientKeyStore;
 
 impl HostClientKeyStore {
     /// The key from the item's text. An item that holds no valid key is
     /// refused, so [`local_client_key`] replaces it.
-    fn decode(text: &mut Vec<u8>) -> Result<ClientKey, ClientKeyError> {
-        let decoded = std::str::from_utf8(text)
+    fn decode(text: &Zeroizing<Vec<u8>>) -> Result<ClientKey, ClientKeyError> {
+        std::str::from_utf8(text)
             .ok()
             .and_then(|text| URL_SAFE_NO_PAD.decode(text.trim()).ok())
-            .map(Zeroizing::new);
-        text.zeroize();
-        decoded
+            .map(Zeroizing::new)
             .and_then(|bytes| {
                 <[u8; 32]>::try_from(bytes.as_slice())
                     .ok()
@@ -612,7 +784,7 @@ impl HostClientKeyStore {
 impl ClientKeyStore for HostClientKeyStore {
     fn find(&self) -> Result<Option<ClientKey>, ClientKeyError> {
         match host_key::find()? {
-            Some(mut text) => Self::decode(&mut text).map(Some),
+            Some(text) => Self::decode(&text).map(Some),
             None => Ok(None),
         }
     }
@@ -630,11 +802,13 @@ impl ClientKeyStore for HostClientKeyStore {
     }
 }
 
+#[cfg(target_os = "macos")]
 /// How long a keychain tool can run. The tool can wait on an unlock or
 /// access prompt that nobody answers, as in an SSH session, and box
 /// creation must not wait for it forever.
 const KEY_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 
+#[cfg(target_os = "macos")]
 /// Runs a keychain tool with `stdin` on its standard input, and gives its
 /// output. A tool that runs past `timeout` is killed. The child is reaped
 /// on every path.
@@ -646,6 +820,7 @@ fn run_key_tool(
     run_key_tool_within(tool, cmd, stdin, KEY_TOOL_TIMEOUT)
 }
 
+#[cfg(target_os = "macos")]
 fn run_key_tool_within(
     tool: &str,
     mut cmd: std::process::Command,
@@ -735,6 +910,7 @@ fn run_key_tool_within(
 }
 
 /// The text a keychain tool printed on its standard error.
+#[cfg(target_os = "macos")]
 fn key_tool_error(stderr: &[u8]) -> String {
     String::from_utf8_lossy(stderr).trim().to_owned()
 }
@@ -758,7 +934,7 @@ mod host_key {
     /// `errSecAuthFailed`, `errSecNoAccessForItem` and `userCanceled`.
     const REFUSED: [i32; 3] = [51, 101, 128];
 
-    pub(super) fn find() -> Result<Option<Vec<u8>>, ClientKeyError> {
+    pub(super) fn find() -> Result<Option<Zeroizing<Vec<u8>>>, ClientKeyError> {
         let mut cmd = Command::new(SECURITY);
         cmd.args([
             "find-generic-password",
@@ -770,7 +946,7 @@ mod host_key {
         ]);
         let mut out = run_key_tool(SECURITY, cmd, None)?;
         match out.status.code() {
-            _ if out.status.success() => Ok(Some(out.stdout)),
+            _ if out.status.success() => Ok(Some(Zeroizing::new(out.stdout))),
             Some(NOT_FOUND) => {
                 out.stdout.zeroize();
                 Ok(None)
@@ -826,80 +1002,65 @@ mod host_key {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 mod host_key {
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use bep::secret_items::{Items, SessionItems};
+    use zeroize::Zeroizing;
 
-    use zeroize::Zeroize as _;
+    use super::{CLIENT_KEY_ACCOUNT, CLIENT_KEY_LABEL, CLIENT_KEY_SERVICE, ClientKeyError};
 
-    use super::{
-        CLIENT_KEY_ACCOUNT, CLIENT_KEY_LABEL, CLIENT_KEY_SERVICE, ClientKeyError, key_tool_error,
-        run_key_tool,
-    };
+    /// The attributes of the item that keeps the client's key.
+    const ATTRIBUTES: [(&str, &str); 2] = [
+        ("service", CLIENT_KEY_SERVICE),
+        ("account", CLIENT_KEY_ACCOUNT),
+    ];
 
-    const SECRET_TOOL: &str = "secret-tool";
-
-    /// The system directories `secret-tool` is taken from. The tool sees
-    /// the client's key, so it is never found through `PATH`, where a
-    /// project directory can put a program of the same name first.
-    const SYSTEM_DIRS: [&str; 3] = ["/usr/bin", "/bin", "/run/current-system/sw/bin"];
-
-    /// The first `secret-tool` in [`SYSTEM_DIRS`].
-    fn secret_tool() -> Result<Command, ClientKeyError> {
-        trusted_tool(&SYSTEM_DIRS).map(Command::new).ok_or_else(|| {
-            ClientKeyError::Store(format!(
-                "`{SECRET_TOOL}` is not installed in {}",
-                SYSTEM_DIRS.join(", ")
-            ))
-        })
-    }
-
-    pub(super) fn trusted_tool(dirs: &[&str]) -> Option<PathBuf> {
-        dirs.iter()
-            .map(|dir| Path::new(dir).join(SECRET_TOOL))
-            .find(|path| path.is_file())
-    }
-
-    pub(super) fn find() -> Result<Option<Vec<u8>>, ClientKeyError> {
-        let mut cmd = secret_tool()?;
-        cmd.args([
-            "lookup",
-            "service",
-            CLIENT_KEY_SERVICE,
-            "account",
-            CLIENT_KEY_ACCOUNT,
-        ]);
-        let mut out = run_key_tool(SECRET_TOOL, cmd, None)?;
-        if out.status.success() && !out.stdout.is_empty() {
-            return Ok(Some(out.stdout));
-        }
-        out.stdout.zeroize();
-        // `secret-tool` exits 1 with nothing on stderr when no item matches.
-        if out.stderr.is_empty() {
-            Ok(None)
-        } else {
-            Err(ClientKeyError::Store(key_tool_error(&out.stderr)))
-        }
+    pub(super) fn find() -> Result<Option<Zeroizing<Vec<u8>>>, ClientKeyError> {
+        find_in(&SessionItems::new())
     }
 
     pub(super) fn store(secret: &str) -> Result<(), ClientKeyError> {
-        // The Secret Service replaces the item whose attributes all match.
-        let mut cmd = secret_tool()?;
-        cmd.args([
-            "store",
-            &format!("--label={CLIENT_KEY_LABEL}"),
-            "service",
-            CLIENT_KEY_SERVICE,
-            "account",
-            CLIENT_KEY_ACCOUNT,
-        ]);
-        let out = run_key_tool(SECRET_TOOL, cmd, Some(secret))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(ClientKeyError::Store(key_tool_error(&out.stderr)))
-        }
+        store_in(&SessionItems::new(), secret)
+    }
+
+    /// The kept item's text. Every failure is [`ClientKeyError::Store`]: a
+    /// locked keyring keeps the key, so nothing replaces it, and the error
+    /// says to unlock it.
+    pub(super) fn find_in(
+        items: &impl Items,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, ClientKeyError> {
+        items
+            .lookup(&ATTRIBUTES)
+            .map(|held| held.filter(|text| !text.is_empty()))
+            .map_err(|cause| ClientKeyError::Store(cause.with_next_step()))
+    }
+
+    pub(super) fn store_in(items: &impl Items, secret: &str) -> Result<(), ClientKeyError> {
+        // Secret Service replaces the item whose attributes all match.
+        items
+            .store(CLIENT_KEY_LABEL, &ATTRIBUTES, secret.as_bytes())
+            .map_err(|cause| ClientKeyError::Store(cause.with_next_step()))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+mod host_key {
+    use zeroize::Zeroizing;
+
+    use super::ClientKeyError;
+
+    fn none<T>() -> Result<T, ClientKeyError> {
+        Err(ClientKeyError::Store(
+            "min keeps its signing key in the macOS Keychain or in Secret Service on Linux, and this host has neither".into(),
+        ))
+    }
+
+    pub(super) fn find() -> Result<Option<Zeroizing<Vec<u8>>>, ClientKeyError> {
+        none()
+    }
+
+    pub(super) fn store(_: &str) -> Result<(), ClientKeyError> {
+        none()
     }
 }
 
@@ -917,6 +1078,85 @@ fn root_expiry(identity: &Identity, identity_path: &Path, now: u64) -> Result<u6
         return Err(MintError::RootExpired);
     }
     Ok(not_after)
+}
+
+/// What one read of the proxy's audit log gave back.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AuditBatch {
+    /// The record lines, in log order, as the log holds them.
+    pub lines: Vec<String>,
+    /// The lines the proxy skipped because they are not records.
+    pub skipped: usize,
+    /// The proxy's log has no directory yet.
+    pub no_log: bool,
+}
+
+/// The records of a followed audit read, batch by batch.
+pub struct AuditStream {
+    client: ControlClient,
+    /// The bytes of a line that the proxy has not finished.
+    pending: Vec<u8>,
+    /// The records read since the last `caught_up` line.
+    batch: AuditBatch,
+}
+
+impl AuditStream {
+    fn new(client: ControlClient) -> Self {
+        Self {
+            client,
+            pending: Vec::new(),
+            batch: AuditBatch::default(),
+        }
+    }
+
+    /// The next batch: the records up to the proxy's next `caught_up` line.
+    /// `None` when the read timed out first. The records read so far are
+    /// kept for the next call.
+    ///
+    /// # Errors
+    ///
+    /// [`MintError::Control`] when the connection fails or closes, and
+    /// [`MintError::Refused`] when the proxy refuses the read.
+    pub fn next_batch(&mut self) -> Result<Option<AuditBatch>, MintError> {
+        loop {
+            match self.client.stream.read_until(b'\n', &mut self.pending) {
+                Ok(0) => return Err(MintError::Control(io::ErrorKind::UnexpectedEof.into())),
+                Ok(_) if !self.pending.ends_with(b"\n") => {
+                    return Err(MintError::Control(io::ErrorKind::UnexpectedEof.into()));
+                }
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(MintError::Control(error)),
+            }
+            let line = std::mem::take(&mut self.pending);
+            let reply: bep::control::AuditReply =
+                serde_json_lenient::from_slice(&line).map_err(|error| {
+                    MintError::Control(io::Error::new(io::ErrorKind::InvalidData, error))
+                })?;
+            if !reply.ok {
+                return Err(MintError::Refused {
+                    what: "the read of its audit log",
+                    error: reply.error.unwrap_or_default(),
+                });
+            }
+            if let Some(record) = reply.record {
+                self.batch.lines.push(record);
+            }
+            if reply.caught_up {
+                self.batch.skipped = reply.skipped;
+                self.batch.no_log = reply.no_log;
+                return Ok(Some(std::mem::take(&mut self.batch)));
+            }
+        }
+    }
 }
 
 /// One connection to the proxy's control socket.
@@ -941,6 +1181,8 @@ impl ControlClient {
         let not_running = |error| MintError::NotRunning {
             path: path.to_owned(),
             error,
+            log: None,
+            last_error: None,
         };
         let stream = UnixStream::connect(path).map_err(not_running)?;
         stream
@@ -987,6 +1229,61 @@ impl ControlClient {
                 error: reply.error.unwrap_or_default(),
             })
         }
+    }
+
+    /// Reads the audit records whose subject is one of `subjects`, each
+    /// box id in the proxy's text form, from the proxy's log (BEP-042). The
+    /// proxy reads its log files, and this client opens none of them.
+    ///
+    /// # Errors
+    ///
+    /// [`MintError::Control`] when the connection fails, and
+    /// [`MintError::Refused`] when the proxy refuses the read. A proxy that
+    /// sends nothing for the connection's read timeout gives
+    /// [`MintError::Control`] with [`io::ErrorKind::TimedOut`], so the read
+    /// never waits without end.
+    pub fn read_audit(mut self, subjects: &[String]) -> Result<AuditBatch, MintError> {
+        self.send_audit(subjects, false)?;
+        let mut stream = AuditStream::new(self);
+        stream
+            .next_batch()?
+            .ok_or_else(|| MintError::Control(io::ErrorKind::TimedOut.into()))
+    }
+
+    /// Reads the audit records whose subject is one of `subjects`, and then
+    /// each new one as the proxy writes it, until the stream is dropped and
+    /// the connection closes.
+    /// Each [`AuditStream::next_batch`] waits at most `poll` for the proxy.
+    ///
+    /// # Errors
+    ///
+    /// [`MintError::Control`] when the request is not sent.
+    pub fn follow_audit(
+        mut self,
+        subjects: &[String],
+        poll: Duration,
+    ) -> Result<AuditStream, MintError> {
+        self.stream
+            .get_ref()
+            .set_read_timeout(Some(poll))
+            .map_err(MintError::Control)?;
+        self.send_audit(subjects, true)?;
+        Ok(AuditStream::new(self))
+    }
+
+    fn send_audit(&mut self, subjects: &[String], follow: bool) -> Result<(), MintError> {
+        let mut line = serde_json_lenient::to_string(&bep::control::AuditRequest::ReadAudit {
+            subjects: subjects.to_vec(),
+            follow,
+        })
+        .map_err(|error| MintError::Control(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+        line.push('\n');
+        self.stream
+            .get_mut()
+            .write_all(line.as_bytes())
+            .map_err(MintError::Control)?;
+        tracing::debug!(?subjects, follow, path = %self.path.display(), "asked the proxy for the audit records");
+        Ok(())
     }
 
     /// Registers `key` with the proxy, so it verifies handles signed under
@@ -1063,7 +1360,7 @@ impl ControlClient {
     /// Asks the proxy to re-certify its root for the current store rules,
     /// after `min secret set` wrote one (BEP-013). The proxy replies after
     /// it re-issued the root and published it to the identity file, so a box
-    /// created after an `Ok` reads a root that permits the rule's upstream.
+    /// created after an `Ok` reads a root that permits the rule's authorities.
     ///
     /// # Errors
     ///
@@ -1189,8 +1486,8 @@ fn handle_id() -> Result<String, MintError> {
 }
 
 /// The authorities of `module`, each `host` or `host:port`, as a handle's
-/// `upstream` carries them.
-fn upstream(module: &Module) -> Vec<String> {
+/// `authorities` carries them.
+fn module_authorities(module: &Module) -> Vec<String> {
     module
         .hosts
         .iter()
@@ -1206,7 +1503,7 @@ fn upstream(module: &Module) -> Vec<String> {
 
 /// The claims of a sign-in reference for box `box_id` on Box Host `node`:
 /// the module as its store, the sign-in's `instance` as its identifier, the
-/// module's authorities as its upstream set, no injection form, and
+/// module's authorities as its own, no injection form, and
 /// `expiry` as its expiry.
 #[must_use]
 pub fn sign_in_claims(
@@ -1223,7 +1520,7 @@ pub fn sign_in_claims(
         node_id: node.to_owned(),
         store: module.id.to_owned(),
         id: instance.to_owned(),
-        upstream: upstream(module),
+        authorities: module_authorities(module),
         inject: None,
         iat: now,
         exp: expiry,
@@ -1396,7 +1693,7 @@ pub fn mint_and_register(
 
 /// The claims of a store handle for box `box_id` on Box Host `node`, under
 /// `rule`: its store and identifier, its registered authorities as the
-/// upstream set, its injection form, and `expiry` as the expiry.
+/// authorities, its injection form, and `expiry` as the expiry.
 #[must_use]
 pub fn store_claims(
     box_id: &str,
@@ -1411,7 +1708,7 @@ pub fn store_claims(
         node_id: node.to_owned(),
         store: rule.store.clone(),
         id: rule.id.clone(),
-        upstream: rule.upstream.clone(),
+        authorities: rule.authorities.clone(),
         inject: Some(rule.inject.clone()),
         iat: now,
         exp: expiry,
@@ -1500,7 +1797,7 @@ pub fn mint_store_handle(
         box_id = %box_id,
         store = %rule.store,
         id = %rule.id,
-        upstream = ?rule.upstream,
+        authorities = ?rule.authorities,
         jti,
         expiry,
         "minted a store handle"
@@ -1692,8 +1989,8 @@ fn differing_fields(held: &StoreRule, rule: &StoreRule) -> Vec<&'static str> {
     if held.store != rule.store {
         fields.push("store");
     }
-    if held.upstream != rule.upstream {
-        fields.push("upstream");
+    if held.authorities != rule.authorities {
+        fields.push("authorities");
     }
     match (&held.inject, &rule.inject) {
         (
@@ -1807,7 +2104,7 @@ impl Drop for ProxyRegistration {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::RefCell;
     use std::sync::Arc;
 
@@ -1828,6 +2125,7 @@ mod tests {
         PublishedKey {
             public: URL_SAFE_NO_PAD.encode(key.to_sec1_bytes()),
             kid: key.kid(),
+            store: None,
         }
     }
 
@@ -1847,7 +2145,7 @@ mod tests {
         StoreRule {
             store: "keychain".into(),
             id: "npm-token".into(),
-            upstream: vec!["registry.npmjs.org".into()],
+            authorities: vec!["registry.npmjs.org".into()],
             inject: Inject::Header {
                 name: "Authorization".into(),
                 prefix: Some("Bearer ".into()),
@@ -1908,6 +2206,37 @@ mod tests {
         });
     }
 
+    /// A control socket that accepts each connection and never answers.
+    /// Its thread holds each connection open until the test ends.
+    pub(crate) fn serve_silent(path: &Path) {
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                held.push(stream);
+            }
+        });
+    }
+
+    // Architecture principle 3: a proxy that accepts the audit read and
+    // never answers ends the read with a timeout, not a wait without end.
+    #[test]
+    fn an_audit_read_the_proxy_never_answers_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control.sock");
+        serve_silent(&path);
+        let client =
+            ControlClient::connect_with_timeout(&path, Duration::from_millis(100)).unwrap();
+        let started = std::time::Instant::now();
+        let error = client.read_audit(&["00".repeat(16)]).unwrap_err();
+        assert!(
+            matches!(&error, MintError::Control(error) if error.kind() == io::ErrorKind::TimedOut),
+            "{error:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
     // BEP-063: a store handle is a `gatehouse-store-handle+jws` signed under
     // the client's key, with the box, the host, the rule and the root's
     // validity end, and the key is registered before the handle returns.
@@ -1966,7 +2295,7 @@ mod tests {
                 node_id: sealing.public().kid(),
                 store: "keychain".into(),
                 id: "npm-token".into(),
-                upstream: vec!["registry.npmjs.org".into()],
+                authorities: vec!["registry.npmjs.org".into()],
                 inject: rule().inject.into(),
                 iat: NOW,
                 exp: ROOT_END,
@@ -2151,6 +2480,7 @@ mod tests {
 
     // A keychain tool that waits on a prompt nobody answers is killed at
     // the deadline, and creation gets an error, not a hang.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_key_tool_past_its_deadline_is_killed() {
         let mut cmd = std::process::Command::new("sleep");
@@ -2164,6 +2494,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_key_tool_gives_its_output_and_takes_its_input() {
         let cmd = std::process::Command::new("cat");
@@ -2172,19 +2503,61 @@ mod tests {
         assert_eq!(out.stdout, b"secret");
     }
 
-    // The tool that sees the client's key is taken from a system directory,
-    // never from a `PATH` entry.
-    #[cfg(not(target_os = "macos"))]
+    // On Linux the client's key is one Secret Service item under `service`
+    // and `account`, as text. A locked keyring keeps the key, so its error
+    // never reads as a refused key that the client replaces.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn secret_tool_is_taken_from_the_listed_directories_only() {
-        let listed = tempfile::tempdir().unwrap();
-        let empty = tempfile::tempdir().unwrap();
-        let tool = listed.path().join("secret-tool");
-        std::fs::write(&tool, b"").unwrap();
-        let listed_dir = listed.path().to_str().unwrap();
-        let empty_dir = empty.path().to_str().unwrap();
-        assert_eq!(host_key::trusted_tool(&[empty_dir]), None);
-        assert_eq!(host_key::trusted_tool(&[empty_dir, listed_dir]), Some(tool));
+    fn the_linux_client_key_is_one_secret_service_item() {
+        use bep::secret_items::{Cause, Items as _, MemoryItems};
+
+        let items = MemoryItems::default();
+        assert_eq!(host_key::find_in(&items).unwrap(), None);
+        let key = ClientKey::generate().unwrap();
+        let secret = URL_SAFE_NO_PAD.encode(key.secret().as_slice());
+        host_key::store_in(&items, "replaced").unwrap();
+        host_key::store_in(&items, &secret).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items
+                .attribute_values(&[("service", "dev.minimal.client-key")], "account")
+                .unwrap(),
+            vec!["minimal"]
+        );
+        let held = host_key::find_in(&items).unwrap().unwrap();
+        assert_eq!(HostClientKeyStore::decode(&held).unwrap().kid(), key.kid());
+        // An item written with a line end holds the same key.
+        let line = Zeroizing::new(format!("{secret}\n").into_bytes());
+        assert_eq!(HostClientKeyStore::decode(&line).unwrap().kid(), key.kid());
+
+        // A locked keyring refuses with the step that ends it, in the
+        // message that box creation prints.
+        items.set_locked(true);
+        let Err(ClientKeyError::Store(detail)) = host_key::find_in(&items) else {
+            panic!("a locked keyring gave the key")
+        };
+        assert_eq!(
+            MintError::KeyStore(detail).to_string(),
+            "Cannot start the box: the host keychain did not give this client's signing key: \
+             Secret Service lists the item, and it is locked. Unlock the login keyring, then \
+             run the command again."
+        );
+        assert_eq!(
+            host_key::store_in(&items, &secret),
+            Err(ClientKeyError::Store(
+                "the default collection is locked. Unlock the login keyring, then run the \
+                 command again"
+                    .into()
+            ))
+        );
+        items.set_locked(false);
+        items.set_failure(Some(Cause::NoAnswer(Duration::from_secs(60))));
+        assert_eq!(
+            host_key::find_in(&items),
+            Err(ClientKeyError::Store(
+                "Secret Service did not answer in 60 s".into()
+            ))
+        );
     }
 
     // BEP-063: a key the keychain refuses this program is replaced, kept for
@@ -2493,7 +2866,7 @@ mod tests {
     #[test]
     fn a_store_rule_under_config_dir_is_minted_only_when_bep_reads_it() {
         const NPM: &str = "[secret-store-rules.npm-token]\n\
-                           upstream = [\"registry.npmjs.org\"]\n\
+                           authorities = [\"registry.npmjs.org\"]\n\
                            header = \"Authorization\"\n\
                            prefix = \"Bearer \"\n";
         let dir = tempfile::tempdir().unwrap();
@@ -2542,7 +2915,7 @@ mod tests {
     /// files that `bep serve` reads, all below `dir`.
     fn bep_files(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
         const NPM: &str = "[secret-store-rules.npm-token]\n\
-                           upstream = [\"registry.npmjs.org\"]\n\
+                           authorities = [\"registry.npmjs.org\"]\n\
                            header = \"Authorization\"\n\
                            prefix = \"Bearer \"\n";
         let bep_config = dir.join("default/minimal/config.toml");
@@ -2563,7 +2936,7 @@ mod tests {
         std::fs::write(
             &bep_config,
             "[secret-store-rules.npm-token]\n\
-             upstream = [\"npm.example.com\"]\n\
+             authorities = [\"npm.example.com\"]\n\
              header = \"Authorization\"\n\
              prefix = \"Token \"\n",
         )
@@ -2573,8 +2946,8 @@ mod tests {
             err.to_string(),
             format!(
                 "min did not mint a store handle for npm-token: the rule for npm-token that bep \
-                 serve reads from {} has a different upstream and prefix. Give both rules the \
-                 same upstream and prefix.",
+                 serve reads from {} has different values for authorities and prefix. Give both \
+                 rules the same authorities and prefix.",
                 bep_config.display()
             )
         );
@@ -2588,7 +2961,7 @@ mod tests {
         std::fs::write(
             &bep_config,
             "[secret-store-rules.npm-token]\n\
-             upstream = [\"registry.npmjs.org\"]\n\
+             authorities = [\"registry.npmjs.org\"]\n\
              header = \"Authorization\"\n\
              prefix = \"Bearer \"\n\
              action = \"deny\"\n",
@@ -2648,7 +3021,7 @@ mod tests {
         std::fs::write(
             &bep_config,
             "[secret-store-rules.npm-token]\n\
-             upstream = [\"github.com\"]\n\
+             authorities = [\"github.com\"]\n\
              header = \"Authorization\"\n",
         )
         .unwrap();

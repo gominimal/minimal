@@ -365,7 +365,7 @@ pub struct ProjectSecrets {
 
 /// The warning for a project that sets the acknowledgement.
 pub const PROJECT_ACKNOWLEDGEMENT_IGNORED: &str = "minimal.toml sets \
-     acknowledge_full_breadth_unenrolled in [session.secrets]. A project cannot set it, \
+     acknowledge_full_breadth_unenrolled in [defaults.session.secrets]. A project cannot set it, \
      so it is ignored. Set it in [secrets] in your own config.toml instead. \
      Run `min dirs` to find that file.";
 
@@ -463,6 +463,34 @@ pub struct ActivationSpec<'a> {
     pub bep: &'a BepSettings,
     /// The grants.
     pub secrets: &'a SecretGrants,
+    /// The minimal.toml tables that set `secrets` and the proxy settings,
+    /// for the refusal text.
+    pub tables: BepTables<'a>,
+}
+
+/// The minimal.toml tables that a refusal tells the person to edit: the
+/// table that set the box's grants, and the table that set its proxy
+/// settings. `min box start` reads both from `[defaults.session]`, and
+/// `min box spec <entry>` names the layer that set each (BCLI-021).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BepTables<'a> {
+    /// The table that holds the grants, such as `[defaults.session.secrets]`.
+    pub secrets: &'a str,
+    /// The table that holds the proxy settings, such as
+    /// `[defaults.session.network.bep]`.
+    pub network_bep: &'a str,
+}
+
+/// The table that `min box start` reads the grants from.
+pub const SESSION_SECRETS_TABLE: &str = "[defaults.session.secrets]";
+
+impl BepTables<'static> {
+    /// The tables `min box start` reads: `[defaults.session.secrets]` and
+    /// `[defaults.session.network.bep]`.
+    pub const SESSION: Self = Self {
+        secrets: SESSION_SECRETS_TABLE,
+        network_bep: "[defaults.session.network.bep]",
+    };
 }
 
 /// Whether a box's egress admits every name without listing any: a
@@ -516,6 +544,8 @@ pub enum ProxyAbsence {
         path: std::path::PathBuf,
         /// The proxy's log file.
         log: Option<std::path::PathBuf>,
+        /// The last error line in the proxy's log, when the log has one.
+        last_error: Option<String>,
     },
     /// The host gives the box no box id or no address stance, so no proxy
     /// serves it.
@@ -543,7 +573,11 @@ impl fmt::Display for ProxyAbsence {
                  an absolute path.",
                 path.display()
             )?,
-            ProxyAbsence::NotAnswering { path, log } => {
+            ProxyAbsence::NotAnswering {
+                path,
+                log,
+                last_error,
+            } => {
                 write!(
                     f,
                     "`bep`, the Box Egress Proxy, is installed at {}, but it does not \
@@ -553,12 +587,34 @@ impl fmt::Display for ProxyAbsence {
                 if let Some(log) = log {
                     write!(f, " The proxy's log is at {}.", log.display())?;
                 }
+                write_restart_step(f, last_error.as_deref())?;
             }
             ProxyAbsence::NotServed => {
                 write!(f, "no Box Egress Proxy serves boxes on this machine.")?;
             }
         }
         Ok(())
+    }
+}
+
+/// Writes the proxy's last error, when there is one, and the step that
+/// starts the proxy again: `minvmd` starts `bep serve` when it starts.
+/// The mint's own refusal writes the same sentences.
+///
+/// # Errors
+///
+/// The error of the formatter `f`.
+pub fn write_restart_step(f: &mut fmt::Formatter<'_>, last_error: Option<&str>) -> fmt::Result {
+    match last_error {
+        Some(line) => {
+            let stop = if line.ends_with('.') { "" } else { "." };
+            write!(
+                f,
+                " The proxy's last error is: {line}{stop} Fix that error, then restart \
+                 minvmd, which starts the proxy again."
+            )
+        }
+        None => write!(f, " Restart minvmd, which starts the proxy again."),
     }
 }
 
@@ -574,18 +630,27 @@ pub enum BepRefusal {
     NoNetworkWithGrant {
         /// The grants, in name order.
         grants: Vec<String>,
+        /// The minimal.toml table that holds the setting, as the text names it.
+        table: String,
     },
     /// BEP-010: `steering = "off"` with `proxy_env = true`.
-    SteeringOffWithProxyEnv,
+    SteeringOffWithProxyEnv {
+        /// The minimal.toml table that holds the setting, as the text names it.
+        table: String,
+    },
     /// BEP-017: `dns` or `both` steering with no box-zone resolver.
     NoResolver {
         /// The resolved steering mode.
         steering: Steering,
+        /// The minimal.toml table that holds the setting, as the text names it.
+        table: String,
     },
     /// BEP-056: an `installation` grant on an un-enrolled host.
     InstallationUnenrolled {
         /// The grant's name.
         grant: String,
+        /// The minimal.toml table that holds the setting, as the text names it.
+        table: String,
     },
     /// BEP-057: a grant narrower than `full` on an un-enrolled host with no
     /// acknowledgement.
@@ -611,11 +676,17 @@ pub enum BepRefusal {
         stored: bool,
         /// Why no proxy serves boxes, as far as the creator can tell.
         cause: ProxyAbsence,
+        /// The minimal.toml table that set the grants, as the text names it.
+        /// `None` when the refuser cannot know which table set them, as the
+        /// host daemon cannot. The text then names the box's entry.
+        table: Option<String>,
     },
     /// BEP-034: a store reference names the GitHub sign-in item.
     StoreReferenceToSignIn {
         /// The grant's name.
         grant: String,
+        /// The minimal.toml table that holds the setting, as the text names it.
+        table: String,
     },
     /// BEP-036: the egress does not admit these hosts that the store rule
     /// for a reference registers.
@@ -632,6 +703,8 @@ pub enum BepRefusal {
         grant: String,
         /// The first such scope.
         scope: String,
+        /// The minimal.toml table that holds the setting, as the text names it.
+        table: String,
     },
 }
 
@@ -642,7 +715,7 @@ impl BepRefusal {
         match self {
             Self::HostsOutsideEgress { .. } => "BEP-008",
             Self::NoNetworkWithGrant { .. } => "BEP-009",
-            Self::SteeringOffWithProxyEnv => "BEP-010",
+            Self::SteeringOffWithProxyEnv { .. } => "BEP-010",
             Self::NoResolver { .. } => "BEP-017",
             Self::InstallationUnenrolled { .. } => "BEP-056",
             Self::NarrowScopesUnenrolled { .. } => "BEP-057",
@@ -671,10 +744,10 @@ impl BepRefusal {
             Self::SignInRequired { .. } => {
                 Some("run `min auth login`, then create the box again".to_owned())
             }
-            Self::UnenrolledNode { grants, .. } => Some(format!(
-                "to create the box without the grant, remove {} from [session.secrets] in \
-                 minimal.toml",
-                grants.join(", ")
+            Self::UnenrolledNode { grants, table, .. } => Some(format!(
+                "to create the box without the grant, remove {} from {}",
+                grants.join(", "),
+                UnenrolledPlace(table.as_deref())
             )),
             _ => None,
         }
@@ -686,7 +759,7 @@ impl BepRefusal {
         match self {
             Self::HostsOutsideEgress { .. } => "secrets, egress.allow_dns_hosts",
             Self::NoNetworkWithGrant { .. } => "secrets, network.mode",
-            Self::SteeringOffWithProxyEnv => "network.bep.steering, network.bep.proxy_env",
+            Self::SteeringOffWithProxyEnv { .. } => "network.bep.steering, network.bep.proxy_env",
             Self::NoResolver { .. } => "secrets, network.bep.steering",
             Self::InstallationUnenrolled { .. } => "secrets.mode",
             Self::NarrowScopesUnenrolled { .. } => {
@@ -695,9 +768,39 @@ impl BepRefusal {
             Self::SignInRequired { .. } | Self::UnenrolledNode { .. } => "secrets",
             Self::StoreReferenceToSignIn { .. } => "secrets.id",
             Self::StoreHostsOutsideEgress { .. } => {
-                "secrets.store, secrets.id, egress.allow_dns_hosts, config [secret-store-rules] upstream"
+                "secrets.store, secrets.id, egress.allow_dns_hosts, config [secret-store-rules] authorities"
             }
             Self::BrokerScopeNotGithub { .. } => "secrets.source, secrets.scopes",
+        }
+    }
+}
+
+/// Where a refusal tells the person to edit a value. A minimal.toml table,
+/// such as `[defaults.session.secrets]`, reads "<table> in minimal.toml".
+/// Any other source, such as "the command line" or "the loadout `ci`",
+/// reads as it is.
+struct Place<'a>(&'a str);
+
+impl fmt::Display for Place<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0.starts_with('[') {
+            write!(f, "{} in minimal.toml", self.0)
+        } else {
+            f.write_str(self.0)
+        }
+    }
+}
+
+/// Where the [`BepRefusal::UnenrolledNode`] text tells the person to
+/// remove the grants: the table that set them, or the box's entry when the
+/// refuser cannot know that table.
+struct UnenrolledPlace<'a>(Option<&'a str>);
+
+impl fmt::Display for UnenrolledPlace<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(table) => write!(f, "{}", Place(table)),
+            None => f.write_str("the secrets of this box's entry in minimal.toml"),
         }
     }
 }
@@ -712,30 +815,37 @@ impl fmt::Display for BepRefusal {
                  Add them to egress.allow_dns_hosts.",
                 missing.join(", ")
             ),
-            Self::NoNetworkWithGrant { grants } => write!(
+            Self::NoNetworkWithGrant { grants, table } => write!(
                 f,
                 "This box declares the secret {} but has no network, so the secret \
-                 cannot reach anything. Use --network own_ip, or remove the secret.",
-                grants.join(", ")
+                 cannot reach anything. Use --network own_ip, or remove {} from {}.",
+                grants.join(", "),
+                grants.join(", "),
+                Place(table)
             ),
-            Self::SteeringOffWithProxyEnv => write!(
+            Self::SteeringOffWithProxyEnv { table } => write!(
                 f,
-                "This box sets steering = \"off\" and proxy_env = true in [network.bep]. \
+                "This box sets steering = \"off\" and proxy_env = true in \
+                 {}. \
                  With steering off the box does not trust the proxy, so every HTTPS \
                  request through the proxy fails. Remove proxy_env, or set \
-                 steering = \"proxy_env\"."
+                 steering = \"proxy_env\".",
+                Place(table)
             ),
-            Self::NoResolver { steering } => write!(
+            Self::NoResolver { steering, table } => write!(
                 f,
                 "This box declares a secret with steering = \"{}\", but this host has no \
-                 box DNS resolver. Set steering = \"proxy_env\" in [network.bep].",
-                steering.word()
+                 box DNS resolver. Set steering = \"proxy_env\" in \
+                 {}.",
+                steering.word(),
+                Place(table)
             ),
-            Self::InstallationUnenrolled { grant } => write!(
+            Self::InstallationUnenrolled { grant, table } => write!(
                 f,
                 "The GitHub secret {grant} sets mode = \"installation\", but this host is \
                  not enrolled, so it cannot act as a GitHub App installation. \
-                 Set mode = \"user\"."
+                 Set mode = \"user\" for {grant} in {}.",
+                Place(table)
             ),
             Self::NarrowScopesUnenrolled { grant, scopes } => write!(
                 f,
@@ -756,6 +866,7 @@ impl fmt::Display for BepRefusal {
                 grants,
                 stored,
                 cause,
+                table,
             } => {
                 let grants = grants.join(", ");
                 let kind = if *stored { "secret" } else { "GitHub grant" };
@@ -766,16 +877,17 @@ impl fmt::Display for BepRefusal {
                 write!(f, "{cause}")?;
                 write!(
                     f,
-                    " To create the box without the grant, remove {grants} from \
-                     [session.secrets] in minimal.toml."
+                    " To create the box without the grant, remove {grants} from {}.",
+                    UnenrolledPlace(table.as_deref())
                 )
             }
-            Self::StoreReferenceToSignIn { grant } => write!(
+            Self::StoreReferenceToSignIn { grant, table } => write!(
                 f,
                 "The secret {grant} names the item that holds your GitHub sign-in. Only \
-                 GitHub grants can use that item. To use your GitHub sign-in, set \
-                 source = \"broker\" and scopes = [\"github:user-token\"] for {grant}, \
-                 and remove its store and id."
+                 GitHub grants can use that item. To use your GitHub sign-in, go to {grant} in \
+                 {}. Set source = \"broker\" and \
+                 scopes = [\"github:user-token\"], and remove its store and id.",
+                Place(table)
             ),
             Self::StoreHostsOutsideEgress { grant, missing } => write!(
                 f,
@@ -783,12 +895,18 @@ impl fmt::Display for BepRefusal {
                  {}. Add them to egress.allow_dns_hosts.",
                 missing.join(", ")
             ),
-            Self::BrokerScopeNotGithub { grant, scope } => write!(
+            Self::BrokerScopeNotGithub {
+                grant,
+                scope,
+                table,
+            } => write!(
                 f,
                 "The secret {grant} sets source = \"broker\" with the scope \"{scope}\". \
                  A grant with source = \"broker\" takes only github: scopes. For a secret \
-                 you stored with `min secret set`, write source = \"store\", \
-                 store = \"keychain\" and id = \"<id>\" in place of source and scopes."
+                 you stored with `min secret set`, go to {grant} in {}. \
+                 Write source = \"store\", store = \"keychain\" and \
+                 id = \"<id>\" in place of source and scopes.",
+                Place(table)
             ),
         }
     }
@@ -906,6 +1024,7 @@ pub fn refusals(
             out.push(BepRefusal::BrokerScopeNotGithub {
                 grant: name.clone(),
                 scope: scope.clone(),
+                table: spec.tables.secrets.to_owned(),
             });
         }
     }
@@ -919,6 +1038,7 @@ pub fn refusals(
                 .filter(|(_, grant)| grant.is_credentialed())
                 .map(|(name, _)| name.clone())
                 .collect(),
+            table: spec.tables.secrets.to_owned(),
         });
     }
 
@@ -942,12 +1062,17 @@ pub fn refusals(
 
     // BEP-010: `off` injects no CA, so a proxy environment cannot work.
     if steering == Steering::Off && spec.bep.proxy_env {
-        out.push(BepRefusal::SteeringOffWithProxyEnv);
+        out.push(BepRefusal::SteeringOffWithProxyEnv {
+            table: spec.tables.network_bep.to_owned(),
+        });
     }
 
     // BEP-017: `dns` and `both` need the box-zone resolver.
     if !host.box_zone_resolver && steering.needs_resolver() && spec.has_credentialed_upstream() {
-        out.push(BepRefusal::NoResolver { steering });
+        out.push(BepRefusal::NoResolver {
+            steering,
+            table: spec.tables.network_bep.to_owned(),
+        });
     }
 
     // BEP-056: an un-enrolled host has no GitHub App key.
@@ -956,6 +1081,7 @@ pub fn refusals(
             if grant.is_github() && grant.mode == Some(GrantMode::Installation) {
                 out.push(BepRefusal::InstallationUnenrolled {
                     grant: name.clone(),
+                    table: spec.tables.secrets.to_owned(),
                 });
             }
         }
@@ -1076,7 +1202,9 @@ pub fn require_sign_in(secrets: &SecretGrants, signed_in: bool) -> Result<(), Ac
 
 /// Refuses a box spec with a GitHub grant where no node-local proxy serves
 /// boxes (Gatehouse §6.2). `absence` is `None` when one does, and else
-/// says why none does. Logs one debug line when it refuses.
+/// says why none does. `table` is the minimal.toml table that set
+/// `secrets`, or `None` when the caller cannot know it. Logs one debug
+/// line when it refuses.
 ///
 /// # Errors
 ///
@@ -1085,6 +1213,7 @@ pub fn require_sign_in(secrets: &SecretGrants, signed_in: bool) -> Result<(), Ac
 pub fn require_proxy(
     secrets: &SecretGrants,
     absence: Option<ProxyAbsence>,
+    table: Option<&str>,
 ) -> Result<(), ActivationRefused> {
     let grants: Vec<String> = secrets
         .iter()
@@ -1092,24 +1221,34 @@ pub fn require_proxy(
         .map(|(name, _)| name.clone())
         .collect();
     match absence {
-        Some(cause) if !grants.is_empty() => Err(unenrolled_node(grants, false, cause)),
+        Some(cause) if !grants.is_empty() => Err(unenrolled_node(
+            grants,
+            false,
+            cause,
+            table.map(str::to_owned),
+        )),
         _ => Ok(()),
     }
 }
 
 /// The [`GATEHOUSE_UNENROLLED_NODE`] refusal of the grants `grants`, for
 /// the cause `cause`. `stored` says whether any of them is a store
-/// reference. Logs one debug line.
+/// reference. `table` is the minimal.toml table that set the grants. A
+/// caller that cannot know that table passes `None`: the host daemon gets
+/// a spec from any entry and not the layer that set its `secrets`. The
+/// text then names the secrets of the box's entry. Logs one debug line.
 #[must_use]
 pub fn unenrolled_node(
     grants: Vec<String>,
     stored: bool,
     cause: ProxyAbsence,
+    table: Option<String>,
 ) -> ActivationRefused {
     let refusal = BepRefusal::UnenrolledNode {
         grants,
         stored,
         cause,
+        table,
     };
     tracing::debug!(
         rule = refusal.rule(),
@@ -1203,11 +1342,13 @@ pub fn store_references(secrets: &SecretGrants) -> impl Iterator<Item = StoreRef
 
 /// Every reason to refuse the store references in `secrets`, in grant name
 /// order (BEP-034, BEP-036). A reference to the GitHub sign-in item is
-/// refused. So is a reference whose rule registers an upstream host that
-/// `egress` does not admit.
+/// refused. So is a reference whose rule registers an authority whose host
+/// `egress` does not admit. A box that [`egress_admits_every_name`] says
+/// reaches every name admits every host, as the GitHub check does.
 #[must_use]
 pub fn store_refusals(
     secrets: &SecretGrants,
+    network: NetworkMode,
     egress: Option<&EgressPolicy>,
     rules: &StoreRules,
     deny: StoreDenySet<'_>,
@@ -1216,19 +1357,26 @@ pub fn store_refusals(
         .and_then(|egress| egress.allow_dns_hosts.as_ref())
         .map(|hosts| hosts.iter().map(|h| normalize_host(h)).collect())
         .unwrap_or_default();
+    let admits_every_name = egress_admits_every_name(network, egress);
     let mut out = Vec::new();
     for reference in store_references(secrets) {
         if deny.is_sign_in_item(reference.id) {
+            // Only `min box start` checks store references, and it reads
+            // the grants from `[defaults.session.secrets]`.
             out.push(BepRefusal::StoreReferenceToSignIn {
                 grant: reference.grant.to_string(),
+                table: SESSION_SECRETS_TABLE.to_owned(),
             });
+            continue;
+        }
+        if admits_every_name {
             continue;
         }
         let Some(rule) = reference.rule(rules) else {
             continue;
         };
         let mut missing: Vec<String> = Vec::new();
-        for host in rule.upstream_hosts() {
+        for host in rule.authority_hosts() {
             if !allowed.contains(&host) && !missing.contains(&host) {
                 missing.push(host);
             }
@@ -1252,11 +1400,12 @@ pub fn store_refusals(
 /// [`store_refusals`].
 pub fn check_store_references(
     secrets: &SecretGrants,
+    network: NetworkMode,
     egress: Option<&EgressPolicy>,
     rules: &StoreRules,
     deny: StoreDenySet<'_>,
 ) -> Result<(), ActivationRefused> {
-    let refusals = store_refusals(secrets, egress, rules, deny);
+    let refusals = store_refusals(secrets, network, egress, rules, deny);
     if refusals.is_empty() {
         return Ok(());
     }
@@ -1275,6 +1424,47 @@ pub fn check_store_references(
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    // A proxy that does not answer: the text names its log, its last error
+    // line, and the restart step. With no error line, it still names the
+    // restart.
+    #[test]
+    fn not_answering_names_the_proxy_reason_and_restart() {
+        let absence = |last_error: Option<&str>| ProxyAbsence::NotAnswering {
+            path: "/usr/local/bin/bep".into(),
+            log: Some("/state/minimal/providers/local-minvmd0/bep.log".into()),
+            last_error: last_error.map(str::to_owned),
+        };
+        assert_eq!(
+            absence(Some("bep serve: the address is already in use")).to_string(),
+            "`bep`, the Box Egress Proxy, is installed at /usr/local/bin/bep, but it does \
+             not answer, so no proxy serves boxes on this machine. The proxy's log is at \
+             /state/minimal/providers/local-minvmd0/bep.log. The proxy's last error is: \
+             bep serve: the address is already in use. Fix that error, then restart \
+             minvmd, which starts the proxy again."
+        );
+        assert_eq!(
+            absence(None).to_string(),
+            "`bep`, the Box Egress Proxy, is installed at /usr/local/bin/bep, but it does \
+             not answer, so no proxy serves boxes on this machine. The proxy's log is at \
+             /state/minimal/providers/local-minvmd0/bep.log. Restart minvmd, which starts \
+             the proxy again."
+        );
+        let refused = BepRefusal::UnenrolledNode {
+            grants: vec!["GH_TOKEN".to_owned()],
+            stored: false,
+            cause: absence(Some("no key.")),
+            table: None,
+        }
+        .to_string();
+        assert!(
+            refused.contains(
+                "The proxy's last error is: no key. Fix that error, then restart minvmd, \
+                 which starts the proxy again. To create the box without the grant"
+            ),
+            "{refused}"
+        );
+    }
 
     const GITHUB_HOSTS: &[&str] = &[
         "github.com",
@@ -1299,6 +1489,239 @@ mod tests {
 
     fn grants(grant: SecretGrant) -> SecretGrants {
         BTreeMap::from([("GH_TOKEN".to_string(), grant)])
+    }
+
+    // BCLI-021, BCLI-078: each refusal and hint that tells the person to edit
+    // the project names the table in minimal.toml that set the refused
+    // value: `[defaults.session.*]` for `min box start`, and the layer that
+    // set it for `min box spec <entry>`.
+    #[test]
+    fn bep_refusals_name_the_minimal_toml_table() {
+        let grant = || "GH_TOKEN".to_owned();
+        for (secrets, network_bep) in [
+            (
+                "[defaults.session.secrets]",
+                "[defaults.session.network.bep]",
+            ),
+            ("[tasks.ci.secrets]", "[boxes.dev.network.bep]"),
+        ] {
+            let s = || secrets.to_owned();
+            let n = || network_bep.to_owned();
+            let cases = [
+                (
+                    BepRefusal::NoNetworkWithGrant {
+                        grants: vec![grant()],
+                        table: s(),
+                    },
+                    format!(
+                        "This box declares the secret GH_TOKEN but has no network, so the \
+                         secret cannot reach anything. Use --network own_ip, or remove \
+                         GH_TOKEN from {secrets} in minimal.toml."
+                    ),
+                ),
+                (
+                    BepRefusal::SteeringOffWithProxyEnv { table: n() },
+                    format!(
+                        "This box sets steering = \"off\" and proxy_env = true in \
+                         {network_bep} in minimal.toml. With steering off the box does not \
+                         trust the proxy, so every HTTPS request through the proxy fails. \
+                         Remove proxy_env, or set steering = \"proxy_env\"."
+                    ),
+                ),
+                (
+                    BepRefusal::NoResolver {
+                        steering: Steering::Dns,
+                        table: n(),
+                    },
+                    format!(
+                        "This box declares a secret with steering = \"dns\", but this host \
+                         has no box DNS resolver. Set steering = \"proxy_env\" in \
+                         {network_bep} in minimal.toml."
+                    ),
+                ),
+                (
+                    BepRefusal::InstallationUnenrolled {
+                        grant: grant(),
+                        table: s(),
+                    },
+                    format!(
+                        "The GitHub secret GH_TOKEN sets mode = \"installation\", but this \
+                         host is not enrolled, so it cannot act as a GitHub App \
+                         installation. Set mode = \"user\" for GH_TOKEN in {secrets} in \
+                         minimal.toml."
+                    ),
+                ),
+                (
+                    BepRefusal::UnenrolledNode {
+                        grants: vec![grant()],
+                        stored: false,
+                        cause: ProxyAbsence::NotInstalled { path: None },
+                        table: Some(s()),
+                    },
+                    format!(
+                        "Cannot create the box: it declares the GitHub grant GH_TOKEN, and \
+                         `bep`, the Box Egress Proxy, is not installed, so no proxy serves \
+                         boxes on this machine. To create the box without the grant, remove \
+                         GH_TOKEN from {secrets} in minimal.toml."
+                    ),
+                ),
+                (
+                    BepRefusal::StoreReferenceToSignIn {
+                        grant: grant(),
+                        table: s(),
+                    },
+                    format!(
+                        "The secret GH_TOKEN names the item that holds your GitHub sign-in. \
+                         Only GitHub grants can use that item. To use your GitHub sign-in, go \
+                         to GH_TOKEN in {secrets} in minimal.toml. Set source = \"broker\" \
+                         and scopes = [\"github:user-token\"], and remove its store and id."
+                    ),
+                ),
+                (
+                    BepRefusal::BrokerScopeNotGithub {
+                        grant: grant(),
+                        scope: "repo".into(),
+                        table: s(),
+                    },
+                    format!(
+                        "The secret GH_TOKEN sets source = \"broker\" with the scope \
+                         \"repo\". A grant with source = \"broker\" takes only github: \
+                         scopes. For a secret you stored with `min secret set`, go to \
+                         GH_TOKEN in {secrets} in minimal.toml. Write source = \"store\", \
+                         store = \"keychain\" and id = \"<id>\" in place of source and \
+                         scopes."
+                    ),
+                ),
+            ];
+            for (refusal, text) in cases {
+                assert_eq!(refusal.to_string(), text);
+            }
+        }
+    }
+
+    // BCLI-021, BCLI-078: a refuser that cannot know the table, as the host
+    // daemon cannot, names the secrets of the box's entry and no table. A
+    // value from outside the file names its source as it is.
+    #[test]
+    fn bep_refusals_name_the_minimal_toml_table_or_the_source() {
+        // A refuser that cannot know the table, as the host daemon cannot,
+        // names the secrets of the box's entry and no table.
+        let unnamed = unenrolled_node(
+            vec!["GH_TOKEN".into()],
+            false,
+            ProxyAbsence::NotServed,
+            None,
+        );
+        let text = unnamed.to_string();
+        assert!(
+            text.ends_with(
+                "To create the box without the grant, remove GH_TOKEN from the secrets of \
+                 this box's entry in minimal.toml."
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("[defaults."), "{text}");
+        assert_eq!(
+            unnamed.refusals[0].next_step().as_deref(),
+            Some(
+                "to create the box without the grant, remove GH_TOKEN from the secrets of \
+                 this box's entry in minimal.toml"
+            )
+        );
+
+        // A value set outside a minimal.toml table names its source as it is.
+        let overridden = BepRefusal::NoResolver {
+            steering: Steering::Dns,
+            table: "the command line".into(),
+        };
+        assert!(
+            overridden
+                .to_string()
+                .ends_with("Set steering = \"proxy_env\" in the command line."),
+            "{overridden}"
+        );
+    }
+
+    // BCLI-021, BCLI-078: the checks fill the table from the spec's tables,
+    // and the checks that only `min box start` runs fill
+    // `[defaults.session.secrets]`.
+    #[test]
+    fn bep_refusals_name_the_minimal_toml_table_the_checks_fill() {
+        // The `-o json` hint of the un-enrolled refusal names its table.
+        for secrets in ["[defaults.session.secrets]", "[tasks.ci.secrets]"] {
+            let unenrolled = BepRefusal::UnenrolledNode {
+                grants: vec!["GH_TOKEN".into()],
+                stored: true,
+                cause: ProxyAbsence::NotServed,
+                table: Some(secrets.into()),
+            };
+            assert_eq!(
+                unenrolled.next_step(),
+                Some(format!(
+                    "to create the box without the grant, remove GH_TOKEN from {secrets} \
+                     in minimal.toml"
+                ))
+            );
+        }
+
+        let secrets = SecretGrants::from([(
+            "OLD".to_owned(),
+            SecretGrant {
+                scopes: vec!["claude".into()],
+                ..github_grant(None)
+            },
+        )]);
+        let bep = BepSettings::default();
+        let spec = ActivationSpec {
+            network: NetworkMode::NoNet,
+            egress: None,
+            bep: &bep,
+            secrets: &secrets,
+            tables: BepTables {
+                secrets: "[tasks.ci.secrets]",
+                network_bep: "[tasks.ci.network.bep]",
+            },
+        };
+        let found = refusals(&spec, HostFacts::LOCAL, &[]);
+        let tables: Vec<(&str, &str)> = found
+            .iter()
+            .map(|refusal| match refusal {
+                BepRefusal::BrokerScopeNotGithub { table, .. } => ("BEP-032", table.as_str()),
+                BepRefusal::NoNetworkWithGrant { table, .. } => ("BEP-009", table.as_str()),
+                BepRefusal::NoResolver { table, .. } => ("BEP-017", table.as_str()),
+                other => panic!("unexpected refusal {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            tables,
+            [
+                ("BEP-032", "[tasks.ci.secrets]"),
+                ("BEP-009", "[tasks.ci.secrets]"),
+                ("BEP-017", "[tasks.ci.network.bep]"),
+            ]
+        );
+        let unenrolled = unenrolled_node(
+            vec!["GH_TOKEN".into()],
+            false,
+            ProxyAbsence::NotServed,
+            Some(SESSION_SECRETS_TABLE.into()),
+        );
+        assert!(
+            unenrolled
+                .to_string()
+                .contains("[defaults.session.secrets]"),
+            "{unenrolled}"
+        );
+
+        assert!(PROJECT_ACKNOWLEDGEMENT_IGNORED.contains("in [defaults.session.secrets]."));
+        // No refusal names a legacy table.
+        for text in [
+            unenrolled.to_string(),
+            PROJECT_ACKNOWLEDGEMENT_IGNORED.to_owned(),
+        ] {
+            assert!(!text.contains("[session."), "{text}");
+            assert!(!text.contains(" [network.bep]"), "{text}");
+        }
     }
 
     // BEP-003: a GitHub grant with no sign-in held fails with the defined
@@ -1337,8 +1760,11 @@ mod tests {
         assert!(require_sign_in(&client_env, false).is_ok());
         assert!(require_sign_in(&SecretGrants::new(), false).is_ok());
         // Another refusal has no defined error, and no `-o json` hint.
-        assert_eq!(BepRefusal::SteeringOffWithProxyEnv.code(), None);
-        assert_eq!(BepRefusal::SteeringOffWithProxyEnv.next_step(), None);
+        let steering_off = BepRefusal::SteeringOffWithProxyEnv {
+            table: BepTables::SESSION.network_bep.into(),
+        };
+        assert_eq!(steering_off.code(), None);
+        assert_eq!(steering_off.next_step(), None);
     }
 
     fn egress_with(hosts: &[&str]) -> EgressPolicy {
@@ -1490,7 +1916,7 @@ mod tests {
             host in any_host(),
             module in any_module_hosts(),
         ) {
-            let spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &secrets };
+            let spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &secrets, tables: BepTables::SESSION };
             let allowed: Vec<String> = egress
                 .as_ref()
                 .and_then(|e| e.allow_dns_hosts.clone())
@@ -1533,13 +1959,13 @@ mod tests {
             host in any_host(),
         ) {
             // A `client_env` grant in a `none` box is legal.
-            let client_spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &client };
+            let client_spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &client, tables: BepTables::SESSION };
             let client_fired = refusals(&client_spec, host, GITHUB_HOSTS)
                 .iter()
                 .any(|r| matches!(r, BepRefusal::NoNetworkWithGrant { .. }));
             prop_assert!(!client_fired);
 
-            let spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &secrets };
+            let spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &secrets, tables: BepTables::SESSION };
             let credentialed: Vec<String> = secrets
                 .iter()
                 .filter(|(_, g)| g.is_credentialed())
@@ -1547,7 +1973,7 @@ mod tests {
                 .collect();
             let expected = network == NetworkMode::NoNet && !credentialed.is_empty();
             let named = refusals(&spec, host, GITHUB_HOSTS).into_iter().find_map(|r| match r {
-                BepRefusal::NoNetworkWithGrant { grants } => Some(grants),
+                BepRefusal::NoNetworkWithGrant { grants, .. } => Some(grants),
                 _ => None,
             });
             prop_assert_eq!(named.is_some(), expected);
@@ -1574,7 +2000,7 @@ mod tests {
         ) {
             let host = HostFacts { enrolled, box_zone_resolver: false, full_breadth_acknowledged: false };
 
-            let client_spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &client };
+            let client_spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &client, tables: BepTables::SESSION };
             let client_fired = refusals(&client_spec, host, GITHUB_HOSTS)
                 .iter()
                 .any(|r| matches!(r, BepRefusal::NoResolver { .. }));
@@ -1584,7 +2010,7 @@ mod tests {
                 prop_assert!(plan.is_ok_and(|plan| !plan.inject_ca));
             }
 
-            let spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &secrets };
+            let spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &secrets, tables: BepTables::SESSION };
             let resolved = bep.steering.unwrap_or(Steering::Dns);
             let expected = secrets.values().any(SecretGrant::is_credentialed)
                 && matches!(resolved, Steering::Dns | Steering::Both);
@@ -1624,7 +2050,7 @@ mod tests {
             box_zone_resolver in any::<bool>(),
         ) {
             let host = HostFacts { enrolled: false, box_zone_resolver, full_breadth_acknowledged: false };
-            let spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &secrets };
+            let spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &secrets, tables: BepTables::SESSION };
             let expected: Vec<String> = secrets
                 .iter()
                 .filter(|(_, g)| g.is_github() && g.mode == Some(GrantMode::Installation))
@@ -1633,7 +2059,7 @@ mod tests {
             let named: Vec<String> = refusals(&spec, host, GITHUB_HOSTS)
                 .into_iter()
                 .filter_map(|r| match r {
-                    BepRefusal::InstallationUnenrolled { grant } => Some(grant),
+                    BepRefusal::InstallationUnenrolled { grant, .. } => Some(grant),
                     _ => None,
                 })
                 .collect();
@@ -1662,7 +2088,7 @@ mod tests {
             acknowledged in any::<bool>(),
         ) {
             let host = HostFacts { enrolled, box_zone_resolver, full_breadth_acknowledged: acknowledged };
-            let spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &secrets };
+            let spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &secrets, tables: BepTables::SESSION };
             let expected: Vec<String> = if enrolled || acknowledged {
                 Vec::new()
             } else {
@@ -1727,6 +2153,7 @@ mod tests {
             egress: Some(&egress),
             bep: &bep,
             secrets: &secrets.grants,
+            tables: BepTables::SESSION,
         };
         let refused = check_activation(&spec, HostFacts::LOCAL, GITHUB_HOSTS).expect_err("refused");
         assert_eq!(refused.exit_code(), 3);
@@ -1773,7 +2200,7 @@ mod tests {
             bep in any_bep(),
             secrets in any_grants(),
         ) {
-            let spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &secrets };
+            let spec = ActivationSpec { network, egress: egress.as_ref(), bep: &bep, secrets: &secrets, tables: BepTables::SESSION };
             let credentialed = secrets.values().any(SecretGrant::is_credentialed);
             prop_assert_eq!(spec.has_credentialed_upstream(), credentialed);
             let resolved = bep.steering.unwrap_or(Steering::Dns);
@@ -1802,6 +2229,7 @@ mod tests {
             egress: Some(&egress),
             bep: &bep,
             secrets: &secrets,
+            tables: BepTables::SESSION,
         };
         let refused = check_activation(&spec, HostFacts::LOCAL, GITHUB_HOSTS).expect_err("refused");
         assert_eq!(
@@ -1826,6 +2254,7 @@ mod tests {
             egress: Some(&egress),
             bep: &bep,
             secrets: &secrets,
+            tables: BepTables::SESSION,
         };
         let plan = check_activation(&spec, HostFacts::LOCAL, GITHUB_HOSTS).expect("accepted");
         assert_eq!(plan.steering, Steering::Off);
@@ -1863,6 +2292,7 @@ mod tests {
             egress: Some(&egress),
             bep: &bep,
             secrets: &secrets,
+            tables: BepTables::SESSION,
         };
         let mut plan = check_activation(&spec, HostFacts::LOCAL, GITHUB_HOSTS).expect("accepted");
         assert!(plan.inject_ca);
@@ -1911,9 +2341,15 @@ mod tests {
             egress: None,
             bep: &bep,
             secrets: &secrets,
+            tables: BepTables::SESSION,
         };
         let refused = check_activation(&spec, HostFacts::LOCAL, GITHUB_HOSTS).expect_err("refused");
-        assert_eq!(refused.refusals, vec![BepRefusal::SteeringOffWithProxyEnv]);
+        assert_eq!(
+            refused.refusals,
+            vec![BepRefusal::SteeringOffWithProxyEnv {
+                table: "[defaults.session.network.bep]".into()
+            }]
+        );
         assert_eq!(refused.exit_code(), 3);
         let text = refused.to_string();
         assert!(text.contains("steering = \"off\""), "{text}");
@@ -1939,6 +2375,7 @@ mod tests {
             egress: Some(&egress),
             bep: &bep,
             secrets: &secrets,
+            tables: BepTables::SESSION,
         };
         // Where the host resolves box names, the default `dns` is admitted.
         let plan = check_activation(&spec, RESOLVER_HOST, GITHUB_HOSTS).expect("admitted");
@@ -1967,6 +2404,7 @@ mod tests {
                     egress: Some(&egress),
                     bep: &bep,
                     secrets: &secrets,
+                    tables: BepTables::SESSION,
                 };
                 let case = format!("{steering:?} {network:?}");
                 assert_eq!(refusals(&spec, RESOLVER_HOST, GITHUB_HOSTS), [], "{case}");
@@ -1981,7 +2419,8 @@ mod tests {
                 assert_eq!(
                     refused.refusals,
                     vec![BepRefusal::NoResolver {
-                        steering: bep.resolved_steering()
+                        steering: bep.resolved_steering(),
+                        table: "[defaults.session.network.bep]".into(),
                     }],
                     "{case}"
                 );
@@ -2086,6 +2525,7 @@ mod tests {
                 egress: Some(&egress),
                 bep: &bep,
                 secrets: &secrets,
+                tables: BepTables::SESSION,
             };
             let refused =
                 check_activation(&spec, RESOLVER_HOST, GITHUB_HOSTS).expect_err("refused");
@@ -2095,6 +2535,7 @@ mod tests {
                 vec![BepRefusal::BrokerScopeNotGithub {
                     grant: "GH_TOKEN".into(),
                     scope: scope.into(),
+                    table: "[defaults.session.secrets]".into(),
                 }]
             );
             let text = refused.to_string();
@@ -2215,6 +2656,7 @@ mod tests {
                 egress,
                 bep: &bep,
                 secrets: &secrets,
+                tables: BepTables::SESSION,
             };
             refusals(&spec, RESOLVER_HOST, GITHUB_HOSTS)
                 .iter()
@@ -2282,7 +2724,7 @@ mod tests {
     fn rule(upstream: &[&str]) -> StoreRuleConfig {
         StoreRuleConfig {
             store: Some("keychain".into()),
-            upstream: upstream.iter().map(ToString::to_string).collect(),
+            authorities: upstream.iter().map(ToString::to_string).collect(),
             header: Some("Authorization".into()),
             prefix: Some("Bearer ".into()),
             basic_auth: None,
@@ -2308,32 +2750,32 @@ mod tests {
     fn store_rule_in_deny_set_is_refused() {
         let rules = rules_from(indoc::indoc! {r#"
             [secret-store-rules.anthropic]
-            upstream = ["api.anthropic.com"]
+            authorities = ["api.anthropic.com"]
             header = "Authorization"
             prefix = "Bearer "
 
             [secret-store-rules.gh]
-            upstream = ["API.GitHub.com.:443"]
+            authorities = ["API.GitHub.com.:443"]
             header = "Authorization"
 
             [secret-store-rules.cache]
-            upstream = ["cache.minimal.dev"]
+            authorities = ["cache.minimal.dev"]
             header = "Authorization"
 
             [secret-store-rules.host]
-            upstream = ["example.com"]
+            authorities = ["example.com"]
             header = "Host"
 
             [secret-store-rules.proxy]
-            upstream = ["example.com"]
+            authorities = ["example.com"]
             header = "proxy-authorization"
 
             [secret-store-rules.cookie]
-            upstream = ["example.com"]
+            authorities = ["example.com"]
             header = "Cookie"
 
             [secret-store-rules.both]
-            upstream = ["example.com"]
+            authorities = ["example.com"]
             header = "x-api-key"
             basic_auth = "password"
         "#});
@@ -2524,7 +2966,7 @@ mod tests {
             assert_eq!(
                 refused.first().map(|r| &r.reason),
                 Some(&StoreRuleRefusal::Malformed {
-                    field: "upstream",
+                    field: "authorities",
                     value: upstream.into()
                 }),
                 "{upstream:?} must be refused"
@@ -2611,13 +3053,20 @@ mod tests {
             "TOKEN".to_string(),
             store_grant("keychain", "dev.minimal.github-sign-in"),
         )]);
-        let err = check_store_references(&secrets, None, &StoreRules::new(), deny())
-            .expect_err("a reference to the sign-in item is refused");
+        let err = check_store_references(
+            &secrets,
+            NetworkMode::OwnIp,
+            None,
+            &StoreRules::new(),
+            deny(),
+        )
+        .expect_err("a reference to the sign-in item is refused");
         assert_eq!(err.exit_code(), REFUSAL_EXIT_CODE);
         assert_eq!(
             err.refusals,
             vec![BepRefusal::StoreReferenceToSignIn {
-                grant: "TOKEN".into()
+                grant: "TOKEN".into(),
+                table: "[defaults.session.secrets]".into(),
             }]
         );
         assert!(
@@ -2638,7 +3087,7 @@ mod tests {
         r.action = Some(StoreAction::Deny);
         assert_eq!(store_consent(&r, true), StoreConsent::Deny);
         let parsed = rules_from(
-            "[secret-store-rules.a]\nupstream = [\"x.example\"]\nheader = \"x-api-key\"\naction = \"ask\"\n",
+            "[secret-store-rules.a]\nauthorities = [\"x.example\"]\nheader = \"x-api-key\"\naction = \"ask\"\n",
         );
         assert_eq!(store_consent(&parsed["a"], false), StoreConsent::Deny);
     }
@@ -2652,6 +3101,47 @@ mod tests {
         assert!(PROJECT_STORE_RULES_IGNORED.contains("[secret-store-rules]"));
         assert!(PROJECT_STORE_RULES_IGNORED.contains("is ignored"));
         assert!(PROJECT_STORE_RULES_IGNORED.contains("config.toml"));
+    }
+
+    /// BEP-036: with no egress section, a `host_ip` box admits every
+    /// registered upstream host, as the GitHub check does (BEP-008). A box
+    /// in any other mode admits none of them. The sign-in item is refused
+    /// in every mode.
+    #[test]
+    fn store_reference_with_rule_and_no_egress() {
+        let rules = StoreRules::from([("claude".to_string(), rule(&["api.example.com"]))]);
+        let secrets =
+            SecretGrants::from([("CLAUDE".to_string(), store_grant("keychain", "claude"))]);
+        assert!(
+            check_store_references(&secrets, NetworkMode::HostNet, None, &rules, deny()).is_ok()
+        );
+        for network in [NetworkMode::OwnIp, NetworkMode::NoNet] {
+            let err = check_store_references(&secrets, network, None, &rules, deny())
+                .expect_err("a box with no egress section admits no name");
+            assert_eq!(err.exit_code(), REFUSAL_EXIT_CODE);
+            assert_eq!(
+                err.refusals,
+                vec![BepRefusal::StoreHostsOutsideEgress {
+                    grant: "CLAUDE".into(),
+                    missing: vec!["api.example.com".into()],
+                }],
+                "{network:?}"
+            );
+        }
+        let sign_in = SecretGrants::from([(
+            "TOKEN".to_string(),
+            store_grant("keychain", "dev.minimal.github-sign-in"),
+        )]);
+        for network in [NetworkMode::HostNet, NetworkMode::OwnIp, NetworkMode::NoNet] {
+            let refusals = store_refusals(&sign_in, network, None, &rules, deny());
+            assert!(
+                matches!(
+                    refusals.as_slice(),
+                    [BepRefusal::StoreReferenceToSignIn { .. }]
+                ),
+                "{network:?}: {refusals:?}"
+            );
+        }
     }
 
     const STORE_HOSTS: &[&str] = &["api.anthropic.com", "mcp.linear.app", "mcp.sentry.dev"];
@@ -2687,7 +3177,8 @@ mod tests {
                 .filter(|h| !allowed.contains(h))
                 .map(|h| (*h).to_string())
                 .collect();
-            match check_store_references(&secrets, Some(&egress), &rules, deny()) {
+            // An egress section decides by what it lists, on a host_ip box too.
+            match check_store_references(&secrets, NetworkMode::HostNet, Some(&egress), &rules, deny()) {
                 Ok(()) => prop_assert!(missing.is_empty()),
                 Err(err) => {
                     prop_assert_eq!(err.exit_code(), REFUSAL_EXIT_CODE);
@@ -2702,7 +3193,9 @@ mod tests {
             }
             // A reference with no rule registers nothing to check.
             let other = SecretGrants::from([("X".to_string(), store_grant("keychain", "other"))]);
-            prop_assert!(check_store_references(&other, None, &rules, deny()).is_ok());
+            prop_assert!(
+                check_store_references(&other, NetworkMode::OwnIp, None, &rules, deny()).is_ok()
+            );
         }
     }
 }

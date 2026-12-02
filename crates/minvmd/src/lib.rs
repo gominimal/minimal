@@ -12,6 +12,7 @@
 
 pub mod bep_attach;
 pub mod box_registry;
+pub mod build_grants;
 pub mod cmd;
 pub mod config;
 pub mod control;
@@ -20,6 +21,7 @@ pub mod error;
 pub mod guest_telemetry;
 pub mod image;
 pub mod lifecycle;
+pub(crate) mod loggable;
 pub mod metrics;
 pub mod net;
 pub(crate) mod rpc_client;

@@ -89,10 +89,36 @@ pub(crate) trait ProcessBackend: Send + 'static {
     fn wait(&mut self) -> io::Result<ExitReport>;
     /// See [`BoxProcess::kill`].
     fn kill(&mut self) -> io::Result<()>;
-    /// Logs the backend's account of an observed exit. Called exactly once per
-    /// session by [`HostProcess::record_exit`]; the default is silent, so a
-    /// backend with nothing to say (the mock) need not implement it.
-    fn log_exit(_reason: &ExitReason) {}
+    /// Logs the backend's account of an observed exit, `killed` saying whether
+    /// the daemon itself had killed the process (see [`exit_log_level`]).
+    /// Called exactly once per session by [`HostProcess::record_exit`]; the
+    /// default is silent, so a backend with nothing to say (the mock) need not
+    /// implement it.
+    fn log_exit(_reason: &ExitReason, _killed: bool) {}
+}
+
+/// The level a box's exit is logged at.
+///
+/// An exit the process made on its own (`exit_code` is `Some`) is info,
+/// whatever its code: a command or a task that exits non-zero has given its
+/// result, and the daemon has nothing to warn about. That holds even when a
+/// kill was sent: the process ended before the kill could reach it.
+///
+/// An abnormal end (`exit_code` is `None`: a signal, or the container
+/// failing) is a warning unless the daemon ended the box itself: a destroy, a
+/// forced stop or a daemon shutdown kills the process, which then reaps as
+/// `container received signal SIGKILL` with code 125, the same account an
+/// out-of-memory kill or any other outside SIGKILL gives. So the reason
+/// cannot tell them apart, and the decision rests on `killed`, which is set
+/// only when [`BoxProcess::kill`] sent the kill. That end is debug.
+pub(super) fn exit_log_level(reason: &ExitReason, killed: bool) -> tracing::Level {
+    if !reason.is_abnormal() {
+        tracing::Level::INFO
+    } else if killed {
+        tracing::Level::DEBUG
+    } else {
+        tracing::Level::WARN
+    }
 }
 
 /// The single [`BoxProcess`] implementation, generic over the backend that
@@ -103,6 +129,10 @@ pub(crate) struct HostProcess<B: ProcessBackend> {
     backend: B,
     /// The reason captured at the reap; `None` until then.
     exit: Option<ExitReason>,
+    /// Whether the daemon killed the process: set when [`BoxProcess::kill`]
+    /// sends the kill to a process not yet seen to exit, and read when the
+    /// exit is logged (see [`exit_log_level`]).
+    pub(super) killed: bool,
 }
 
 impl<B: ProcessBackend> HostProcess<B> {
@@ -110,6 +140,7 @@ impl<B: ProcessBackend> HostProcess<B> {
         Self {
             backend,
             exit: None,
+            killed: false,
         }
     }
 
@@ -121,7 +152,7 @@ impl<B: ProcessBackend> HostProcess<B> {
     /// already saw the death would otherwise log the same end twice.
     fn record_exit(&mut self, report: ExitReport) -> i32 {
         if self.exit.is_none() {
-            B::log_exit(&report.reason);
+            B::log_exit(&report.reason, self.killed);
             self.exit = Some(report.reason);
         }
         report.code
@@ -144,7 +175,25 @@ impl<B: ProcessBackend> BoxProcess for HostProcess<B> {
     }
 
     fn kill(&mut self) -> io::Result<()> {
-        self.backend.kill()
+        // A process that has already ended, on its own or by an outside
+        // SIGKILL such as an out-of-memory kill, stays a zombie until it is
+        // reaped, and kill(2) on a zombie succeeds. Marking `killed` then
+        // would log that exit as one the daemon asked for. So reap without
+        // blocking first: an exit seen here is recorded as unrequested, and
+        // no kill is sent, since a signal to an ended process does nothing.
+        // A failed check falls through to the kill, as before it existed.
+        //
+        // The check and the kill are not atomic. A process that ends between
+        // them is still marked `killed`, and its exit logs at debug. Closing
+        // that window would need the kernel to say who sent the SIGKILL, which
+        // the reap does not report.
+        if let Ok(Some(report)) = self.backend.try_wait() {
+            self.record_exit(report);
+            return Ok(());
+        }
+        self.backend.kill()?;
+        self.killed = true;
+        Ok(())
     }
 
     fn exit_reason(&self) -> Option<ExitReason> {
@@ -209,20 +258,37 @@ impl ProcessBackend for SandboxBackend {
     /// (gated by [`HostProcess::record_exit`]'s cache): `hakoniwa` caches the
     /// status, so a `wait` following a `try_wait` that already saw it would
     /// otherwise log the same death twice.
-    fn log_exit(reason: &ExitReason) {
-        if reason.code != 0 {
-            tracing::warn!(
-                code = reason.code,
-                exit_code = ?reason.exit_code,
-                reason = %reason.reason,
-                "DIAG hakoniwa container/process exited non-zero"
-            );
-        } else {
+    fn log_exit(reason: &ExitReason, killed: bool) {
+        let level = exit_log_level(reason, killed);
+        // A non-zero exit keeps its line's text at info, so a search for it
+        // still finds every one; only the level says it is the command's own.
+        if level == tracing::Level::INFO && reason.code != 0 {
             tracing::info!(
                 code = reason.code,
                 exit_code = ?reason.exit_code,
                 reason = %reason.reason,
-                "hakoniwa container/process exited"
+                "box process exited non-zero"
+            );
+        } else if level == tracing::Level::INFO {
+            tracing::info!(
+                code = reason.code,
+                exit_code = ?reason.exit_code,
+                reason = %reason.reason,
+                "box process exited"
+            );
+        } else if level == tracing::Level::DEBUG {
+            tracing::debug!(
+                code = reason.code,
+                exit_code = ?reason.exit_code,
+                reason = %reason.reason,
+                "box process ended after the daemon killed it"
+            );
+        } else {
+            tracing::warn!(
+                code = reason.code,
+                exit_code = ?reason.exit_code,
+                reason = %reason.reason,
+                "box process exited non-zero"
             );
         }
     }

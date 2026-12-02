@@ -65,6 +65,8 @@ async fn run_min_env(
             command.env_remove(&k);
         }
     }
+    // The native test daemon, whatever /dev/kvm allows on this host.
+    command.env("MIN_PROVIDER", "local");
     command.envs(env.iter().copied());
     let t = Instant::now();
     let out = command.output().await.unwrap();
@@ -604,6 +606,8 @@ async fn run_min_tty(
         quote(minimal_dir.to_str().unwrap()),
         "--config-dir".to_owned(),
         quote(config_dir.path().to_str().unwrap()),
+        "--provider".to_owned(),
+        "local".to_owned(),
     ];
     line.extend(extra.iter().map(|a| quote(a)));
     let mut command = tokio::process::Command::new("script");
@@ -644,10 +648,10 @@ struct VerbRun {
     cmd: Option<SentSpan>,
 }
 
-/// The four session verbs, each run as its own `min` with `env` and a
-/// spool of its own: `min session exec`, `min session run`, `min session
-/// attach` (its shell fed on stdin) and `min task run` (a task session of
-/// its own).
+/// The three verbs, each run as its own `min` with `env` and a spool of
+/// its own: `min box exec`, `min session attach` (its shell fed on stdin)
+/// and `min task run` (a task box of its own). `min session run` is gone
+/// (BCLI-042), and no box verb runs a task in an existing box.
 async fn run_the_verbs(
     daemon: &common::TestDaemon,
     args: &GlobalArgs,
@@ -661,7 +665,7 @@ async fn run_the_verbs(
     std::fs::write(project.path().join("minimal.toml"), TP_TASK_MFILE).unwrap();
     let project_dir = project.path().to_str().unwrap().to_owned();
     let mut runs = Vec::new();
-    for verb in ["exec", "run", "attach", "task run"] {
+    for verb in ["exec", "attach", "task run"] {
         let spool = private_tempdir();
         let mut env: Vec<(&str, &str)> = env
             .iter()
@@ -671,14 +675,13 @@ async fn run_the_verbs(
         env.push(("MINIMAL_OTEL_SPOOL_DIR", spool.path().to_str().unwrap()));
         let out = match verb {
             "exec" => {
-                run_min_env(args, &env, &["session", "exec", &session, TP_SHELL])
-                    .await
-                    .0
-            }
-            "run" => {
-                run_min_env(args, &env, &["session", "run", &session, "tp"])
-                    .await
-                    .0
+                run_min_env(
+                    args,
+                    &env,
+                    &["box", "exec", &session, "--", "sh", "-c", TP_SHELL],
+                )
+                .await
+                .0
             }
             "attach" => {
                 run_min_tty(
@@ -703,11 +706,37 @@ async fn run_the_verbs(
     runs
 }
 
-/// Plan T11 (spec 25 TEL-021, TEL-022, TEL-025, TEL-045): run `min session
-/// exec`, `min session run`, `min session attach` and `min task run` with
-/// telemetry on inside a caller's trace. Each `min`'s `cmd` span joins
+/// The daemon span a verb's request opens: its name, and the start of its
+/// `command` field where the verb names one.
+fn daemon_request(verb: &str) -> (&'static str, Option<&'static str>) {
+    match verb {
+        "exec" => ("exec", None),
+        // The task box's entrypoint runs the task, so the run owns no
+        // box and sends no `--owns-box` (T43).
+        "task run" => ("exec", Some("min://task/run tp")),
+        _ => ("attach", None),
+    }
+}
+
+/// The daemon's request span for `verb` under the CLI's cmd span `cmd_span`.
+fn request_span<'a>(
+    spans: &'a [minimald::test_harness::LoggedSpan],
+    verb: &str,
+    cmd_span: &str,
+) -> Option<&'a minimald::test_harness::LoggedSpan> {
+    let (name, command) = daemon_request(verb);
+    spans.iter().find(|s| {
+        s.name == name
+            && s.field("parent_span_id") == Some(cmd_span)
+            && command.is_none_or(|c| s.field("command").is_some_and(|v| v.starts_with(c)))
+    })
+}
+
+/// Plan T11 (spec 25 TEL-021, TEL-022, TEL-025, TEL-045): run `min box
+/// exec`, `min session attach` and `min task run` with telemetry on inside
+/// a caller's trace. Each `min`'s `cmd` span joins
 /// that trace at the collector and in the spool alike, and the daemon's
-/// span for each verb's request (`exec` for exec, run and task run,
+/// span for each verb's request (`exec` for exec and task run,
 /// `attach` for attach) is that `cmd` span's child in the same trace. A
 /// nested `min` given the `TRACEPARENT` that names the exec's daemon span
 /// (what the daemon hands the box once that span is exported, TEL-023)
@@ -739,7 +768,22 @@ async fn exec_run_attach_and_task_run_share_the_commands_trace() {
     ];
     let runs = run_the_verbs(&daemon, &args, &on).await;
     let sent = sent_spans(&col);
-    let daemon_spans = in_trace(&log, TRACE);
+    // A verb's answer can reach the CLI before the daemon has recorded the
+    // trace fields on its request span, so wait (bounded) until every
+    // verb's span is in the log, then assert on that read (#3398).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let daemon_spans = loop {
+        let spans = in_trace(&log, TRACE);
+        let all_in = runs.iter().all(|r| {
+            r.cmd
+                .as_ref()
+                .is_none_or(|cmd| request_span(&spans, r.verb, &cmd.span_id).is_some())
+        });
+        if all_in || std::time::Instant::now() >= deadline {
+            break spans;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
     let mut exec_span_id = None;
     for r in &runs {
         let cmd = r.cmd.as_ref().unwrap_or_else(|| {
@@ -756,27 +800,13 @@ async fn exec_run_attach_and_task_run_share_the_commands_trace() {
             "{}: the collector has the spooled cmd span: {sent:#?}",
             r.verb
         );
-        let (name, command) = match r.verb {
-            "exec" => ("exec", Some("min://shell ")),
-            "run" => ("exec", Some("min://task/run tp")),
-            // The task box's entrypoint runs the task, so the run owns no
-            // box and sends no `--owns-box` (T43).
-            "task run" => ("exec", Some("min://task/run tp")),
-            _ => ("attach", None),
-        };
-        let request = daemon_spans
-            .iter()
-            .find(|s| {
-                s.name == name
-                    && s.field("parent_span_id") == Some(cmd.span_id.as_str())
-                    && command.is_none_or(|c| s.field("command").is_some_and(|v| v.starts_with(c)))
-            })
-            .unwrap_or_else(|| {
-                panic!(
-                    "{}: no daemon {name} span under cmd {}: {daemon_spans:#?}",
-                    r.verb, cmd.span_id
-                )
-            });
+        let (name, _) = daemon_request(r.verb);
+        let request = request_span(&daemon_spans, r.verb, &cmd.span_id).unwrap_or_else(|| {
+            panic!(
+                "{}: no daemon {name} span under cmd {}: {daemon_spans:#?}",
+                r.verb, cmd.span_id
+            )
+        });
         if r.verb == "exec" {
             exec_span_id = request.field("span_id").map(str::to_owned);
         }
@@ -829,15 +859,25 @@ async fn exec_run_attach_and_task_run_share_the_commands_trace() {
         assert!(r.cmd.is_none(), "{}: spooled with telemetry off", r.verb);
     }
     assert!(off_col.requests.lock().unwrap().is_empty(), "nothing sent");
+    // The opt-out mark is a field the daemon records on its request span,
+    // which can land after the answer reaches the CLI, so wait (bounded)
+    // for every verb's mark before counting them (#3398).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let marked = loop {
+        let marked = log.find("exec", "telemetry", "opt-out").len()
+            + log.find("attach", "telemetry", "opt-out").len();
+        if marked - marked_before >= 3 || std::time::Instant::now() >= deadline {
+            break marked;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
     assert!(
         in_trace(&log, INHERITED).is_empty(),
         "no daemon span joined the inherited trace"
     );
-    let marked = log.find("exec", "telemetry", "opt-out").len()
-        + log.find("attach", "telemetry", "opt-out").len();
     assert_eq!(
         marked - marked_before,
-        4,
+        3,
         "each verb's daemon span is marked opted out"
     );
 }

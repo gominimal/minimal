@@ -8,7 +8,6 @@ use std::io::IsTerminal as _;
 use std::process::ExitCode;
 
 use clap::{CommandFactory as _, Parser};
-use minimal::{ExecArgs, PolicyArgs, PolicyOutputFormat};
 use tracing_subscriber::fmt::format::{FormatEvent, Writer};
 use tracing_subscriber::fmt::{FmtContext, FormatFields};
 use tracing_subscriber::{
@@ -64,9 +63,8 @@ async fn run() -> ExitCode {
 
     // Publish `--vm` before any path resolution, so the socket, the state dir,
     // and any autospawn all name the same VM (NET-052).
-    if let Err(e) = cli.global_args.publish_vm_name() {
-        eprintln!("error: {e:#}");
-        return ExitCode::FAILURE;
+    if let Some(code) = answer_vm_name(&cli.global_args, &mut std::io::stderr()) {
+        return code;
     }
 
     // OTel export (opt-in: MINIMAL_TELEMETRY=1 plus an OTLP endpoint; see
@@ -172,6 +170,27 @@ async fn run() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Publish `--vm` before the command runs. A name the naming rule refuses
+/// is a usage error, so it ends with exit 2, as a command line `min` cannot
+/// parse does (BCLI-034). The text is unchanged. `None` means the run goes
+/// on.
+#[expect(
+    clippy::let_underscore_must_use,
+    reason = "a closed stderr has no reader left to tell; the exit status is \
+              the failure's answer either way"
+)]
+fn answer_vm_name(
+    global_args: &minimal::GlobalArgs,
+    stderr: &mut dyn std::io::Write,
+) -> Option<ExitCode> {
+    let e = global_args.publish_vm_name().err()?;
+    let _ = writeln!(stderr, "error: {e:#}");
+    Some(ExitCode::from(USAGE_EXIT_CODE))
+}
+
+/// The exit code of a usage error in the architecture's exit-code table.
+const USAGE_EXIT_CODE: u8 = 2;
+
 /// How a failed run ends: the exit code, and what goes to `stderr`. The run's
 /// stdout is not a parameter, so a failure writes nothing there.
 #[expect(
@@ -232,6 +251,13 @@ fn answer_failure(
         return ExitCode::from(minimal::BoxTimedOut::EXIT_CODE);
     }
     let _ = writeln!(stderr, "error: {e:#}");
+    // BCLI-013: a wait that its `--timeout` ended gives the next step on
+    // its own line, as the machine-mode object gives it in `hint`.
+    if let Some(timed_out) = e.downcast_ref::<minimal::BoxTimedOut>()
+        && !timed_out.hint().is_empty()
+    {
+        let _ = writeln!(stderr, "{}", timed_out.hint());
+    }
     if let Some(hint) = alias_hint {
         let _ = writeln!(stderr, "{hint}");
     }
@@ -256,14 +282,17 @@ fn answer_failure(
 /// more than one host, 4 when the address names no box, 7 when a host did
 /// not answer the lookup), the code a `min box exec` refusal carries
 /// (`minimal::BoxExecRefusal`: 2 for `-t` without a terminal or a box that
-/// is not running, 5 when its spec turns exec off), the code an `--exec
+/// is not running or stopped before the command started, 5 when its spec
+/// turns exec off or its network rules could not be applied to the
+/// command), the code an `--exec
 /// <id>` refusal of `min box stop`, `logs` or `wait` carries
 /// (`minimal::BoxExecIdRefusal`: 2 for text that is not an exec id, 4 for an
 /// exec the box does not have), the code a start
 /// refusal carries (`minimal::StartEntryRefusal`: 4 when the start does not
 /// find the entry, 2 when it cannot pick or start it), 2 when a start needs a terminal
 /// it does not have (`minimal::StartNeedsTerminal`) or asks for a held name
-/// (`minimal::StartNameHeld`), 124 when an exec ran past its own timeout
+/// (`minimal::StartNameHeld`), 2 when an attach cannot get its row back
+/// because another box holds the name (`minimal::RowNotBack`), 124 when an exec ran past its own timeout
 /// (`minimal::BoxExecTimedOut`) or a box ran past its own timeout or a
 /// `min box wait --timeout` ran out (`minimal::BoxTimedOut`), and 1, the unspecified error,
 /// for everything else — a refusal the host answered included. Both
@@ -272,6 +301,11 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     // BEP-008/009/010/017/056: a box spec refused at activation.
     if let Some(refused) = e.downcast_ref::<boxes::core::bep::ActivationRefused>() {
         return refused.exit_code();
+    }
+    // BEP-003 (#3276): a create refusal only the daemon made, such as a
+    // non-GitHub broker grant on a host a proxy serves, keeps its exit code.
+    if let Some(refused) = e.downcast_ref::<minimal::DaemonCreateRefusal>() {
+        return refused.exit_code.max(1);
     }
     // BCLI-004: `min box rm` of a running box without `--force`.
     if e.downcast_ref::<minimal::BoxRunningRefusal>().is_some() {
@@ -290,9 +324,38 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     {
         return minimal::task::RunFlagMisplaced::EXIT_CODE;
     }
-    // BCLI-058: `min box rename` to a name BOX-010 refuses.
-    if e.downcast_ref::<minimal::BoxRenameRefusal>().is_some() {
-        return minimal::BoxRenameRefusal::EXIT_CODE;
+    // BCLI-034: a network flag the box's network mode refuses is a usage
+    // error (2). A project file, a task name, a loadout name or a local
+    // host that is not there is a thing not found (4).
+    if e.downcast_ref::<minimal::NetworkFlagRefusal>().is_some() {
+        return minimal::NetworkFlagRefusal::EXIT_CODE;
+    }
+    if e.downcast_ref::<minimal::task::ProjectFileNotFound>()
+        .is_some()
+    {
+        return minimal::task::ProjectFileNotFound::EXIT_CODE;
+    }
+    if e.downcast_ref::<minimal::task::TaskNotFound>().is_some() {
+        return minimal::task::TaskNotFound::EXIT_CODE;
+    }
+    if e.downcast_ref::<minimal::loadouts::LoadoutNotFound>()
+        .is_some()
+    {
+        return minimal::loadouts::LoadoutNotFound::EXIT_CODE;
+    }
+    if e.downcast_ref::<minimal::hosts::LocalHostNotFound>()
+        .is_some()
+    {
+        return minimal::hosts::LocalHostNotFound::EXIT_CODE;
+    }
+    // BCLI-078: a task's `minimal.toml` that does not load exits 3.
+    if e.downcast_ref::<minimal::task::TaskFileInvalid>().is_some() {
+        return minimal::task::TaskFileInvalid::EXIT_CODE;
+    }
+    // BCLI-058: `min box rename` to a name BOX-010 refuses: 3 for a name
+    // that breaks a naming rule (BOX-007), 2 for a name another box has.
+    if let Some(refusal) = e.downcast_ref::<minimal::BoxRenameRefusal>() {
+        return refusal.exit_code();
     }
     // BCLI-074: `min box restart` refused, such as for a box that runs to
     // completion (exit 2). The refusal carries its own code, never 0.
@@ -315,6 +378,11 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if e.downcast_ref::<minimal::StartNameHeld>().is_some() {
         return minimal::StartNameHeld::EXIT_CODE;
     }
+    // NET-138: an attach whose row did not come back; 2 when another box
+    // holds the name, 1 otherwise.
+    if let Some(refusal) = e.downcast_ref::<minimal::RowNotBack>() {
+        return refusal.exit_code();
+    }
     // BOX-163: a create under a name a running box holds.
     if e.downcast_ref::<minimald_rpc::HeldNameRefusal>().is_some() {
         return minimald_rpc::HeldNameRefusal::EXIT_CODE;
@@ -327,6 +395,16 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     // An invalid project `minimal.toml` refuses the activation with exit 3.
     if e.downcast_ref::<minimal::ProjectFileInvalid>().is_some() {
         return 3;
+    }
+    // `min box spec` of a project whose `minimal.toml` does not load
+    // exits 3, as the start does.
+    if e.downcast_ref::<minimal::SpecFileInvalid>().is_some() {
+        return minimal::SpecFileInvalid::EXIT_CODE;
+    }
+    // A `network` key a task box does not apply is the project file
+    // refusing the command the same way, so it ends with exit 3 too.
+    if e.downcast_ref::<minimal::TaskNetworkUnapplied>().is_some() {
+        return minimal::TaskNetworkUnapplied::EXIT_CODE;
     }
     // BCLI-019, BCLI-020: `min type` of a project whose box types do not
     // load exits 3, and `min type show` of a name that is no type exits 4.
@@ -475,6 +553,25 @@ fn machine_mode_answer(e: &anyhow::Error) -> MachineModeAnswer {
             hint,
         ));
     }
+    // #3276: the same, for a refusal only the daemon made. The daemon's
+    // reply carries the defined error and its next step.
+    // A code this build does not define answers `unspecified` below.
+    if let Some(refused) = e.downcast_ref::<minimal::DaemonCreateRefusal>()
+        && let Some(code) = refused.code.as_deref().and_then(|code| {
+            [
+                boxes::core::bep::GATEHOUSE_UNENROLLED_NODE,
+                boxes::core::bep::GITHUB_SIGN_IN_REQUIRED,
+            ]
+            .into_iter()
+            .find(|known| *known == code)
+        })
+    {
+        return MachineModeAnswer::Object(minimal::MachineModeFailure::new(
+            code,
+            format!("{e:#}"),
+            refused.hint.clone(),
+        ));
+    }
     // BCLI-020: `min type show` of a name that is no type is `not_found`.
     if e.downcast_ref::<minimal::BoxTypeNotFound>().is_some() {
         return MachineModeAnswer::Object(minimal::MachineModeFailure::new(
@@ -500,14 +597,13 @@ fn machine_mode_answer(e: &anyhow::Error) -> MachineModeAnswer {
             timed_out.hint().to_string(),
         ));
     }
-    // BCLI-033: an address that matches no box is `not_found`.
-    if let Some(minimal::BoxAddressRefusal::NotFound { .. }) =
-        e.downcast_ref::<minimal::BoxAddressRefusal>()
-    {
+    // BCLI-033: a box address refusal answers with the error kind its exit
+    // code stands for: `not_found` (4), `host_unreachable` (7) or `ambiguous` (2).
+    if let Some(refused) = e.downcast_ref::<minimal::BoxAddressRefusal>() {
         return MachineModeAnswer::Object(minimal::MachineModeFailure::new(
-            "not_found",
+            refused.code(),
             format!("{e:#}"),
-            "`min box list` lists the boxes there are".to_string(),
+            refused.hint().to_string(),
         ));
     }
     if e.downcast_ref::<minimal::OutputWriteError>().is_some() {
@@ -542,27 +638,17 @@ impl std::io::Write for DashLog {
 
 /// Whether the command's stdout is a data contract that tracing must not
 /// pollute, so its logs go to stderr instead. The `completions` handlers emit a
-/// shell shim on stdout, `session exec` carries only the exec'd
-/// command's output, `box exec` carries the command's output or its exec
-/// id, and `task run` / `session run` stream the task's stdout —
+/// shell shim on stdout, `box exec` carries the command's output or its exec
+/// id, and `task run` / `box run` stream the task's stdout —
 /// a log line in any of them would be read as content. A bare `min` (no subcommand) is
 /// one too: its non-TTY twin promises an empty stdout to pipelines, and its
-/// interactive activate path prints only the session id there. So is
-/// `session policy -o json`, whose stdout is one document a script parses.
+/// interactive activate path prints only the session id there.
 fn stdout_is_data_contract(command: &Option<minimal::Command>) -> bool {
     matches!(
         command,
         None | Some(
             minimal::Command::CompleteSessionStr(_)
                 | minimal::Command::Completions(_)
-                | minimal::Command::Session(minimal::SessionArgs {
-                    command: minimal::SessionCommand::Exec(ExecArgs { .. })
-                        | minimal::SessionCommand::Run(_)
-                        | minimal::SessionCommand::Policy(PolicyArgs {
-                            output: Some(PolicyOutputFormat::Json),
-                            ..
-                        }),
-                })
                 | minimal::Command::Task(minimal::TaskArgs {
                     command: minimal::TaskCommand::Run(_),
                 })
@@ -645,7 +731,7 @@ impl tracing::field::Visit for MessageVisitor {
 
 /// Whether a run is under the machine output mode: the command's `-o`, the
 /// flag the architecture's machine-output contract hangs on — `json` for
-/// `min session policy -o json` and `jsonl` for `min box audit -o jsonl`.
+/// `min box show -o json` and `jsonl` for `min box audit -o jsonl`.
 /// `false` for every text run, and for a command that has not taken a
 /// machine `-o` yet, which is the same thing to the error path: its failure
 /// is a plain-text line. The error path keys on this, so a command joins
@@ -653,9 +739,6 @@ impl tracing::field::Visit for MessageVisitor {
 /// error path changes.
 fn machine_output_mode(cli: &minimal::Cli) -> bool {
     match &cli.command {
-        Some(minimal::Command::Session(minimal::SessionArgs {
-            command: minimal::SessionCommand::Policy(PolicyArgs { output, .. }),
-        })) => output.is_some(),
         // Architecture line 379: a `-o jsonl` failure is one `min/v1/error`
         // object too.
         Some(minimal::Command::Box(minimal::BoxArgs {
@@ -675,6 +758,11 @@ fn machine_output_mode(cli: &minimal::Cli) -> bool {
         // `min/v1/error` object.
         Some(minimal::Command::Box(minimal::BoxArgs {
             command: minimal::BoxCommand::Show(args),
+        })) => args.output.is_some(),
+        // BCLI-013, BCLI-033: a `min box wait -o json` failure, a
+        // `wait_timeout` among them, is one `min/v1/error` object.
+        Some(minimal::Command::Box(minimal::BoxArgs {
+            command: minimal::BoxCommand::Wait(args),
         })) => args.output.is_some(),
         // BCLI-019, BCLI-020: `min type list|show -o json|yaml|toml`.
         Some(minimal::Command::Type(minimal::TypeArgs {
@@ -768,19 +856,6 @@ mod tests {
         assert!(stdout_is_data_contract(&None));
     }
 
-    /// `min session run` streams the task's stdout over the exec channel, so
-    /// tracing must route to stderr like the other stdout contracts.
-    #[test]
-    fn session_run_is_a_stdout_contract() {
-        let cmd = Some(Command::Session(minimal::SessionArgs {
-            command: minimal::SessionCommand::Run(minimal::SessionRunArgs {
-                session: "web".to_string(),
-                task: "build".to_string(),
-            }),
-        }));
-        assert!(stdout_is_data_contract(&cmd));
-    }
-
     /// `min task run` streams the task's stdout, so tracing must route to
     /// stderr there like the other stdout contracts.
     #[test]
@@ -788,7 +863,7 @@ mod tests {
         let cmd = Some(Command::Task(minimal::TaskArgs {
             command: minimal::TaskCommand::Run(minimal::TaskRunArgs {
                 task: "build".to_string(),
-                path: None,
+                name: None,
                 network: None,
                 egress: minimal::EgressArgs::default(),
                 other: minimal::BoxOverrideArgs::default(),
@@ -897,27 +972,6 @@ mod tests {
         );
     }
 
-    /// `min session policy -o json` writes one document a script parses, so
-    /// its tracing must route to stderr — and the text rendering, whose
-    /// stdout is for a person, must not be caught by the same gate.
-    #[test]
-    fn session_policy_json_is_a_stdout_contract() {
-        let cmd = Some(Command::Session(minimal::SessionArgs {
-            command: minimal::SessionCommand::Policy(PolicyArgs {
-                session: "web".to_string(),
-                output: Some(PolicyOutputFormat::Json),
-            }),
-        }));
-        assert!(stdout_is_data_contract(&cmd));
-        let cmd = Some(Command::Session(minimal::SessionArgs {
-            command: minimal::SessionCommand::Policy(PolicyArgs {
-                session: "web".to_string(),
-                output: None,
-            }),
-        }));
-        assert!(!stdout_is_data_contract(&cmd));
-    }
-
     /// The error path's key: a `-o json` run is a machine-output run, a text
     /// run is not, and a command that has not taken `-o json` yet is not
     /// either — the same three-way split the subscriber gate makes, read
@@ -972,6 +1026,37 @@ mod tests {
 
     // BEP-003, Gatehouse §6.2: a refused grant box reads as its defined
     // error under `-o json`, with the refusal's next step as the hint.
+    // #3276: a create refusal only the daemon made exits with the code the
+    // daemon gave it, and `-o json` answers with its defined error.
+    #[test]
+    fn daemon_only_broker_refusal_exits_5_with_its_code() {
+        let refused = |code: Option<&str>| {
+            anyhow::Error::new(minimal::DaemonCreateRefusal {
+                message: "Cannot create the box.".to_string(),
+                code: code.map(str::to_string),
+                exit_code: 5,
+                hint: "remove aws from the secrets".to_string(),
+            })
+        };
+        let err = refused(Some("gatehouse_unenrolled_node"));
+        assert_eq!(failure_exit_code(&err), 5);
+        match machine_mode_answer(&err) {
+            MachineModeAnswer::Object(failure) => {
+                assert_eq!(failure.code(), "gatehouse_unenrolled_node");
+                assert_eq!(failure.hint(), "remove aws from the secrets");
+                assert_eq!(failure.message(), "Cannot create the box.");
+            }
+            other => panic!("a refusal is an object, got {other:?}"),
+        }
+        // A code this build does not define keeps the exit code.
+        let err = refused(Some("a_code_from_a_newer_daemon"));
+        assert_eq!(failure_exit_code(&err), 5);
+        match machine_mode_answer(&err) {
+            MachineModeAnswer::Object(failure) => assert_eq!(failure.code(), "unspecified"),
+            other => panic!("a refusal is an object, got {other:?}"),
+        }
+    }
+
     #[test]
     fn machine_mode_names_the_grant_refusal_code() {
         use boxes::core::bep::{ActivationRefused, BepRefusal, ProxyAbsence};
@@ -999,16 +1084,19 @@ mod tests {
             grants,
             stored: false,
             cause: ProxyAbsence::NotInstalled { path: None },
+            table: Some("[defaults.session.secrets]".into()),
         });
         assert_eq!(failure.code(), "gatehouse_unenrolled_node");
         assert_eq!(
             failure.hint(),
-            "to create the box without the grant, remove GH_TOKEN from [session.secrets] \
-             in minimal.toml"
+            "to create the box without the grant, remove GH_TOKEN from \
+             [defaults.session.secrets] in minimal.toml"
         );
 
         // A refusal with no defined error stays `unspecified`.
-        let failure = answer(BepRefusal::SteeringOffWithProxyEnv);
+        let failure = answer(BepRefusal::SteeringOffWithProxyEnv {
+            table: "[defaults.session.network.bep]".into(),
+        });
         assert_eq!(failure.code(), "unspecified");
         assert!(failure.hint().is_empty());
     }
@@ -1065,7 +1153,8 @@ mod tests {
         }
         let object: serde_json_lenient::Value = {
             let mut stderr = Vec::new();
-            answer_failure(&failures[0], true, false, None, &mut stderr);
+            let code = answer_failure(&failures[0], true, false, None, &mut stderr);
+            assert_eq!(code, ExitCode::from(1));
             serde_json_lenient::from_slice(&stderr).unwrap()
         };
         assert_eq!(object["code"], "not_found");
@@ -1081,14 +1170,16 @@ mod tests {
         let hint = "local-minimald is now called local.";
         let e = anyhow::anyhow!("the daemon went away");
         let mut stderr = Vec::new();
-        answer_failure(&e, true, false, Some(hint), &mut stderr);
+        let code = answer_failure(&e, true, false, Some(hint), &mut stderr);
+        assert_eq!(code, ExitCode::from(1));
         let text = String::from_utf8(stderr).unwrap();
         assert_eq!(text.lines().count(), 1, "one object, one line: {text}");
         let object: serde_json_lenient::Value = serde_json_lenient::from_str(&text).unwrap();
         assert_eq!(object["hint"], hint);
 
         let mut stderr = Vec::new();
-        answer_failure(&e, false, false, Some(hint), &mut stderr);
+        let code = answer_failure(&e, false, false, Some(hint), &mut stderr);
+        assert_eq!(code, ExitCode::from(1));
         assert_eq!(
             String::from_utf8(stderr).unwrap(),
             format!("error: the daemon went away\n{hint}\n")
@@ -1097,28 +1188,6 @@ mod tests {
 
     #[test]
     fn machine_output_mode_keys_on_the_output_flag() {
-        let cli = minimal::Cli {
-            global_args: minimal::GlobalArgs::default(),
-            command: Some(Command::Session(minimal::SessionArgs {
-                command: minimal::SessionCommand::Policy(PolicyArgs {
-                    session: "web".to_string(),
-                    output: Some(PolicyOutputFormat::Json),
-                }),
-            })),
-        };
-        assert!(machine_output_mode(&cli));
-
-        let cli = minimal::Cli {
-            global_args: minimal::GlobalArgs::default(),
-            command: Some(Command::Session(minimal::SessionArgs {
-                command: minimal::SessionCommand::Policy(PolicyArgs {
-                    session: "web".to_string(),
-                    output: None,
-                }),
-            })),
-        };
-        assert!(!machine_output_mode(&cli));
-
         let cli = minimal::Cli {
             global_args: minimal::GlobalArgs::default(),
             command: None,
@@ -1152,7 +1221,12 @@ mod tests {
             let cli = minimal::Cli {
                 global_args: minimal::GlobalArgs::default(),
                 command: Some(Command::Box(minimal::BoxArgs {
-                    command: minimal::BoxCommand::List(minimal::BoxListArgs { all: false, output }),
+                    command: minimal::BoxCommand::List(minimal::BoxListArgs {
+                        all: false,
+                        box_type: None,
+                        parent: None,
+                        output,
+                    }),
                 })),
             };
             assert_eq!(machine_output_mode(&cli), machine);
@@ -1299,6 +1373,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn box_address_refusals_answer_with_their_error_kinds() {
+        let address = |s: &str| s.to_owned();
+        for (refusal, kind, exit) in [
+            (
+                minimal::BoxAddressRefusal::NotFound {
+                    address: address("web"),
+                },
+                "not_found",
+                4,
+            ),
+            (
+                minimal::BoxAddressRefusal::OnStoppedVm {
+                    name: address("beta"),
+                    vm: address("alpha"),
+                },
+                "not_found",
+                4,
+            ),
+            (
+                minimal::BoxAddressRefusal::Unreachable {
+                    address: address("web"),
+                    hosts: vec![address("beta.local-minvmd0")],
+                },
+                "host_unreachable",
+                7,
+            ),
+            (
+                minimal::BoxAddressRefusal::Ambiguous {
+                    name: address("web"),
+                    candidates: Vec::new(),
+                },
+                "ambiguous",
+                2,
+            ),
+            (
+                minimal::BoxAddressRefusal::AmbiguousIdStart {
+                    start: address("01"),
+                    candidates: Vec::new(),
+                },
+                "ambiguous",
+                2,
+            ),
+        ] {
+            let text = refusal.to_string();
+            let hint = refusal.hint().into_owned();
+            let err = anyhow::Error::from(refusal).context("showing the box");
+            let MachineModeAnswer::Object(failure) = machine_mode_answer(&err) else {
+                panic!("a box address refusal is an error object: {err:#}");
+            };
+            let line = machine_mode_error_line(&failure).unwrap();
+            let object: serde_json_lenient::Value = serde_json_lenient::from_str(&line).unwrap();
+            assert_eq!(object["schema"], "min/v1/error", "{line}");
+            assert_eq!(object["code"], kind, "{line}");
+            assert!(
+                object["message"].as_str().unwrap().contains(&text),
+                "{line}"
+            );
+            assert_eq!(object["hint"], hint, "{line}");
+            assert_eq!(failure_exit_code(&err), exit, "{err:#}");
+        }
+    }
+
     /// BCLI-071, BCLI-072: a start that does not find its entry exits 4,
     /// not found. Every other start refusal exits 2.
     #[test]
@@ -1329,19 +1466,11 @@ mod tests {
                 2,
             ),
             (StartEntryRefusal::DefaultBlocked { box_type: None }, 2),
-            (StartEntryRefusal::NameUnsupported { entry: entry() }, 2),
             (StartEntryRefusal::TaskNotInTasks { entry: entry() }, 2),
             (
                 StartEntryRefusal::UnsupportedType {
                     entry: entry(),
                     box_type: Some("agent".to_owned()),
-                },
-                2,
-            ),
-            (
-                StartEntryRefusal::NamedSessionUnsupported {
-                    verb: StartVerb::Session,
-                    entry: entry(),
                 },
                 2,
             ),
@@ -1360,6 +1489,21 @@ mod tests {
             "--deny-all-egress",
         ));
         assert_eq!(failure_exit_code(&err), 2, "{err:#}");
+    }
+
+    /// An attach whose row did not come back ends with 2 when another box
+    /// holds its name, and with 1 otherwise (NET-138).
+    #[test]
+    fn row_not_back_exit_codes() {
+        let held = anyhow::Error::new(minimal::RowNotBack::NameHeld {
+            name: "web".to_string(),
+            held: "Web".to_string(),
+        });
+        assert_eq!(failure_exit_code(&held), 2, "{held:#}");
+        let not_back = anyhow::Error::new(minimal::RowNotBack::NotBack {
+            name: "web".to_string(),
+        });
+        assert_eq!(failure_exit_code(&not_back), 1, "{not_back:#}");
     }
 
     /// BCLI-053: an exec that its own timeout ended ends the run with 124
@@ -1410,7 +1554,25 @@ mod tests {
                 },
                 5,
             ),
-            (minimal::BoxExecRefusal::SpecUnreadable { target }, 5),
+            (
+                minimal::BoxExecRefusal::SpecUnreadable {
+                    target: target.clone(),
+                },
+                5,
+            ),
+            (
+                minimal::BoxExecRefusal::StoppedBeforeStart {
+                    target: target.clone(),
+                },
+                2,
+            ),
+            (
+                minimal::BoxExecRefusal::NetworkRulesNotApplied {
+                    target,
+                    cause: "Permission denied (os error 13)".to_string(),
+                },
+                5,
+            ),
         ] {
             assert_eq!(failure_exit_code(&anyhow::Error::new(refusal)), code);
         }
@@ -1425,7 +1587,11 @@ mod tests {
         for (timed_out, code) in [
             (minimal::BoxTimedOut::ended("web"), "timeout"),
             (
-                minimal::BoxTimedOut::waited("web", "0190a3c4-0000-7000-8000-000000000000", "30s"),
+                minimal::BoxTimedOut::waited(
+                    Some("web"),
+                    "0190a3c4-0000-7000-8000-000000000000",
+                    "30s",
+                ),
                 "wait_timeout",
             ),
         ] {
@@ -1452,7 +1618,11 @@ mod tests {
                 ExitCode::from(124)
             );
             let text = String::from_utf8(stderr).unwrap();
-            assert_eq!(text, format!("error: {timed_out}\n"));
+            let hint = match timed_out.hint() {
+                "" => String::new(),
+                hint => format!("{hint}\n"),
+            };
+            assert_eq!(text, format!("error: {timed_out}\n{hint}"));
         }
 
         // `min task run` and `min box run`: a box that its timeout ended
@@ -1715,6 +1885,101 @@ mod tests {
         assert_eq!(failure_exit_code(&e), 3);
     }
 
+    /// #3252: a task's `minimal.toml` that sets a `network` key a task box
+    /// does not apply refuses the run with exit 3, the code an invalid
+    /// project file ends with, through the context the run adds over it.
+    /// `task`'s test of the same name proves the refusal names the key, the
+    /// table and the next step.
+    #[test]
+    fn task_network_key_a_task_does_not_apply_exits_3() {
+        let e = anyhow::Error::new(minimal::TaskNetworkUnapplied {
+            message: "[tasks.build] in minimal.toml sets network.quic443, which is \
+                      not applied to a task box."
+                .to_owned(),
+        })
+        .context("running the task");
+        assert_eq!(
+            failure_exit_code(&e),
+            minimal::TaskNetworkUnapplied::EXIT_CODE
+        );
+        assert_eq!(failure_exit_code(&e), 3);
+    }
+
+    /// BCLI-034: `--ingress`, `--dynamic-ingress` or `--network none`
+    /// refused for the box's network mode ends with exit 2, through context.
+    #[test]
+    fn network_flag_refusal_exits_2() {
+        let e = anyhow::Error::new(minimal::NetworkFlagRefusal {
+            message: "refused".to_owned(),
+        })
+        .context("starting the box");
+        assert_eq!(failure_exit_code(&e), 2);
+    }
+
+    /// BCLI-034: `min task run` with no `minimal.toml` ends with exit 4,
+    /// through context.
+    #[test]
+    fn project_file_not_found_exits_4() {
+        let e = anyhow::Error::new(minimal::task::ProjectFileNotFound {
+            message: "refused".to_owned(),
+        })
+        .context("running the task");
+        assert_eq!(failure_exit_code(&e), 4);
+    }
+
+    /// BCLI-034: `min task run` of a task name that `minimal.toml` does
+    /// not declare ends with exit 4, through context.
+    #[test]
+    fn task_not_found_exits_4() {
+        let e = anyhow::Error::new(minimal::task::TaskNotFound {
+            message: "refused".to_owned(),
+        })
+        .context("running the task");
+        assert_eq!(failure_exit_code(&e), 4);
+    }
+
+    /// BCLI-034: a `--loadout` name with no loadout file ends with exit 4,
+    /// through context.
+    #[test]
+    fn loadout_not_found_exits_4() {
+        let e = anyhow::Error::new(minimal::loadouts::LoadoutNotFound {
+            message: "refused".to_owned(),
+        })
+        .context("starting the box");
+        assert_eq!(failure_exit_code(&e), 4);
+    }
+
+    /// BCLI-034: `min host start` or `stop` of a name no local host has
+    /// ends with exit 4, through context.
+    #[test]
+    fn local_host_not_found_exits_4() {
+        let e = anyhow::Error::new(minimal::hosts::LocalHostNotFound {
+            message: "refused".to_owned(),
+        })
+        .context("starting the host");
+        assert_eq!(failure_exit_code(&e), 4);
+    }
+
+    /// BCLI-078: `min task run` with a `minimal.toml` that does not load
+    /// ends with exit 3, through context, and prints the task text.
+    #[test]
+    fn task_file_invalid_exits_3() {
+        let e = anyhow::Error::new(minimal::task::TaskFileInvalid {
+            error: mfile::Error::HarnessTable(None),
+        })
+        .context("running the task");
+        assert_eq!(failure_exit_code(&e), 3);
+        let mut stderr = Vec::new();
+        let code = answer_failure(&e, false, false, None, &mut stderr);
+        let printed = String::from_utf8(stderr).unwrap();
+        assert_eq!(code, ExitCode::from(3), "{printed}");
+        assert!(
+            printed.contains("found a broken minimal.toml while resolving tasks: "),
+            "{printed}"
+        );
+        assert!(!printed.contains("Cannot start the box"), "{printed}");
+    }
+
     /// An invalid project `minimal.toml` that does not parse prints its TOML
     /// parse error once, and the run ends with exit 3.
     #[test]
@@ -1738,6 +2003,188 @@ mod tests {
         assert_eq!(printed.matches("TOML parse error").count(), 1, "{printed}");
         assert_eq!(printed.matches("invalid TOML").count(), 1, "{printed}");
         assert_eq!(printed.matches("[boxes.dev").count(), 1, "{printed}");
+        assert!(!printed.contains("Cannot show the spec"), "{printed}");
+    }
+
+    /// A variable that a selected loadout sets to another value than the
+    /// entry does refuses the start with exit 3. The refusal names the two
+    /// layers, as the expansion's labels name them, and not that the
+    /// project's `minimal.toml` does not load (#3852).
+    #[test]
+    fn loadout_var_conflict_does_not_say_the_project_file_does_not_load() {
+        let conflict = || mfile::Error::LoadoutVarConflict {
+            name: "EDITOR".to_owned(),
+            first: "`[sessions.default]` in minimal.toml".to_owned(),
+            second: "the loadout `mine`".to_owned(),
+        };
+        let want = "The variable `EDITOR` has two different values. `[sessions.default]` \
+                    in minimal.toml sets one value, and the loadout `mine` sets the other.";
+        for (e, lead) in [
+            (
+                anyhow::Error::new(minimal::ProjectFileInvalid { error: conflict() }),
+                "Cannot start the box: ",
+            ),
+            (
+                anyhow::Error::new(minimal::SpecFileInvalid { error: conflict() }),
+                "Cannot show the spec: ",
+            ),
+        ] {
+            let mut stderr = Vec::new();
+            let code = answer_failure(&e, false, false, None, &mut stderr);
+            let printed = String::from_utf8(stderr).unwrap();
+            assert_eq!(code, ExitCode::from(3), "{printed}");
+            assert!(printed.contains(&format!("{lead}{want}")), "{printed}");
+            assert!(!printed.contains("does not load"), "{printed}");
+        }
+    }
+
+    /// Every refusal that `is_in_project_file` places outside the project's
+    /// file prints with no project-file lead, on the create and on `min box
+    /// spec`, and exits 3. Each case is a variant and a layer the predicate
+    /// answers false for (#3852).
+    #[test]
+    fn refusals_outside_the_project_file_print_no_project_file_lead() {
+        let var_key = |key: &str, table: Option<&str>, file: &str| mfile::Error::RetiredVarKey {
+            key: key.to_owned(),
+            table: table.map(str::to_owned),
+            file: file.to_owned(),
+            in_project_file: false,
+        };
+        let var_name = |table: Option<&str>, file: &str| mfile::Error::InvalidVarName {
+            name: "my.var".to_owned(),
+            table: table.map(str::to_owned),
+            file: file.to_owned(),
+            in_project_file: false,
+        };
+        type Make = Box<dyn Fn() -> mfile::Error>;
+        let cases: Vec<(&str, Make)> = vec![
+            (
+                "a loadout that sets loadout_mode",
+                Box::new(|| mfile::Error::LoadoutSetsLoadoutMode {
+                    loadout: Some("mine".to_owned()),
+                }),
+            ),
+            (
+                "--loadout on a sealed box",
+                Box::new(|| mfile::Error::NamedLoadoutOnSealedBox {
+                    loadouts: vec!["mine".to_owned()],
+                    layer: None,
+                    entry: "[sessions.default]".to_owned(),
+                    held_by: None,
+                }),
+            ),
+            (
+                "a loadout variable clash",
+                Box::new(|| mfile::Error::LoadoutVarConflict {
+                    name: "EDITOR".to_owned(),
+                    first: "`[sessions.default]` in minimal.toml".to_owned(),
+                    second: "the loadout `mine`".to_owned(),
+                }),
+            ),
+            (
+                "a retired key in a loadout file",
+                Box::new(move || var_key("vars", None, "the loadout file /tmp/l.toml")),
+            ),
+            (
+                "a misnamed variable in a loadout file",
+                Box::new(move || var_name(None, "the loadout file /tmp/l.toml")),
+            ),
+            (
+                "a retired key in a built-in box type",
+                Box::new(move || var_key("vars", None, "the built-in `session` box type")),
+            ),
+            (
+                "a misnamed variable from a command-line flag",
+                Box::new(move || var_name(None, "a command-line flag")),
+            ),
+            (
+                "a spec key a loadout sets",
+                Box::new(|| mfile::Error::InvalidSpecKey {
+                    key: "pty_enabled".to_owned(),
+                    layer: "the loadout `mine`".to_owned(),
+                    problem: mfile::SpecKeyProblem::Unknown,
+                    in_project_file: false,
+                }),
+            ),
+        ];
+        for (what, make) in cases {
+            let error = make();
+            assert!(!error.is_in_project_file(), "{what}: {error:?}");
+            for (wrapped, lead) in [
+                (
+                    anyhow::Error::new(minimal::ProjectFileInvalid { error: make() }),
+                    "Cannot start the box: ",
+                ),
+                (
+                    anyhow::Error::new(minimal::SpecFileInvalid { error: make() }),
+                    "Cannot show the spec: ",
+                ),
+            ] {
+                let mut stderr = Vec::new();
+                let code = answer_failure(&wrapped, false, false, None, &mut stderr);
+                let printed = String::from_utf8(stderr).unwrap();
+                assert_eq!(code, ExitCode::from(3), "{what}: {printed}");
+                assert!(
+                    printed.contains(&format!("{lead}{error}")),
+                    "{what}: {printed}"
+                );
+                assert!(!printed.contains("does not load"), "{what}: {printed}");
+            }
+        }
+    }
+
+    /// A retired variable key refuses with the project-file lead when
+    /// `minimal.toml` sets it, and without it when a loadout file does.
+    #[test]
+    fn retired_var_key_says_the_project_file_does_not_load_only_for_minimal_toml() {
+        let printed = |file: &str, in_project_file| {
+            let error = mfile::Error::RetiredVarKey {
+                key: "vars".to_owned(),
+                table: None,
+                file: file.to_owned(),
+                in_project_file,
+            };
+            let e = anyhow::Error::new(minimal::ProjectFileInvalid { error });
+            let mut stderr = Vec::new();
+            answer_failure(&e, false, false, None, &mut stderr);
+            String::from_utf8(stderr).unwrap()
+        };
+        let project = printed("minimal.toml", true);
+        assert!(
+            project.contains("Cannot start the box: the project's minimal.toml does not load: "),
+            "{project}"
+        );
+        let loadout = printed("the loadout file /tmp/l.toml", false);
+        assert!(
+            loadout.contains(
+                "Cannot start the box: the loadout file /tmp/l.toml sets `vars` at its top level."
+            ),
+            "{loadout}"
+        );
+        assert!(!loadout.contains("does not load"), "{loadout}");
+    }
+
+    /// `min box spec` of a project whose `minimal.toml` does not load says
+    /// that the spec cannot show, not that the box cannot start, and the
+    /// run ends with exit 3.
+    #[test]
+    fn invalid_project_file_for_box_spec_says_spec_cannot_show() {
+        let error = mfile::entry::read_entries(b"[boxes.dev\ntype = \"session\"\n")
+            .expect_err("the file does not parse");
+        let e = anyhow::Error::new(minimal::SpecFileInvalid { error });
+        let mut stderr = Vec::new();
+        let code = answer_failure(&e, false, false, None, &mut stderr);
+        let printed = String::from_utf8(stderr).unwrap();
+        assert_eq!(code, ExitCode::from(3), "{printed}");
+        assert!(
+            printed.contains(
+                "Cannot show the spec: the project's minimal.toml does not load: \
+                 invalid TOML: TOML parse error"
+            ),
+            "{printed}"
+        );
+        assert!(!printed.contains("Cannot start the box"), "{printed}");
+        assert_eq!(printed.matches("TOML parse error").count(), 1, "{printed}");
     }
 
     /// A project `minimal.toml` that cannot be read prints its io error
@@ -1770,5 +2217,129 @@ mod tests {
 
         let other = anyhow::anyhow!("something else");
         assert!(!is_broken_pipe(&other));
+    }
+
+    /// BCLI-034: each error kind ends with the exit code the exit-code
+    /// table gives it, and the machine-mode object names the same kind.
+    /// The [proposed] rows (8, `insufficient_resources`, and 5's provider
+    /// quota) are outside the requirement, so they are not pinned here.
+    #[test]
+    fn exit_code_table() {
+        let address = |s: &str| s.to_owned();
+        let daemon = |code: &str, exit_code: u8| {
+            anyhow::Error::new(minimal::DaemonCreateRefusal {
+                message: "Cannot create the box.".to_string(),
+                code: Some(code.to_string()),
+                exit_code,
+                hint: String::new(),
+            })
+        };
+        let rows: Vec<(anyhow::Error, &str, u8)> = vec![
+            (
+                anyhow::Error::from(minimal::BoxAddressRefusal::Ambiguous {
+                    name: address("web"),
+                    candidates: Vec::new(),
+                }),
+                "ambiguous",
+                2,
+            ),
+            (
+                anyhow::Error::from(minimal::BoxAddressRefusal::NotFound {
+                    address: address("web"),
+                }),
+                "not_found",
+                4,
+            ),
+            (
+                minimal_client::box_registration::HostUnreachable::error("no answer"),
+                "host_unreachable",
+                7,
+            ),
+            // `min box` on a host that is not running, and on one that did
+            // not answer its probe, as `address.rs` types them.
+            (
+                minimal_client::box_registration::HostUnreachable::error(
+                    "Host local-minvmd0 is not running.",
+                ),
+                "host_unreachable",
+                7,
+            ),
+            (
+                minimal_client::box_registration::HostUnreachable::over(
+                    anyhow::anyhow!("connect to daemon at /x/ssh.sock: refused"),
+                    "Could not reach host local-minvmd0.",
+                ),
+                "host_unreachable",
+                7,
+            ),
+            (
+                daemon(boxes::core::bep::GITHUB_SIGN_IN_REQUIRED, 3),
+                "github_sign_in_required",
+                3,
+            ),
+            (
+                daemon(boxes::core::bep::GATEHOUSE_UNENROLLED_NODE, 5),
+                "gatehouse_unenrolled_node",
+                5,
+            ),
+            (
+                anyhow::Error::new(minimal::BoxTimedOut::ended("web")),
+                "timeout",
+                124,
+            ),
+            (
+                anyhow::Error::new(minimal::BoxExecTimedOut::exec("web", 30)),
+                "timeout",
+                124,
+            ),
+            (
+                anyhow::Error::new(minimal::BoxTimedOut::waited(
+                    Some("web"),
+                    "0190a3c4-0000-7000-8000-000000000000",
+                    "30s",
+                )),
+                "wait_timeout",
+                124,
+            ),
+            (
+                anyhow::Error::new(std::io::Error::other("no space left on device"))
+                    .context(minimal::OutputWriteError),
+                "output_failed",
+                1,
+            ),
+            (anyhow::anyhow!("something else"), "unspecified", 1),
+        ];
+        for (err, kind, exit) in rows {
+            assert_eq!(failure_exit_code(&err), exit, "{err:#}");
+            let MachineModeAnswer::Object(failure) = machine_mode_answer(&err) else {
+                panic!("a failure is an error object: {err:#}");
+            };
+            assert_eq!(failure.code(), kind, "{err:#}");
+            // Both output modes end with the same code.
+            for machine in [false, true] {
+                assert_eq!(
+                    answer_failure(&err, machine, false, None, &mut Vec::new()),
+                    ExitCode::from(exit),
+                    "{err:#}"
+                );
+            }
+        }
+    }
+
+    /// BCLI-034: a `--vm` name the naming rule refuses is a usage error. It
+    /// ends with 2 before the command runs, and keeps its text.
+    #[test]
+    fn exit_code_table_invalid_vm_name_is_usage() {
+        let cli = minimal::Cli::try_parse_from(["min", "--vm=-bad", "version"])
+            .expect("the flag parses, and the name is checked after");
+        let mut stderr = Vec::new();
+        assert_eq!(
+            answer_vm_name(&cli.global_args, &mut stderr),
+            Some(ExitCode::from(2))
+        );
+        let text = String::from_utf8(stderr).unwrap();
+        assert!(text.starts_with("error: --vm: "), "{text}");
+        let cli = minimal::Cli::try_parse_from(["min", "version"]).unwrap();
+        assert_eq!(answer_vm_name(&cli.global_args, &mut Vec::new()), None);
     }
 }

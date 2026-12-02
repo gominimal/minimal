@@ -46,6 +46,7 @@ camino.workspace = true
 chrono.workspace = true
 diagnostics.workspace = true
 dirs.workspace = true
+graph.workspace = true
 hex.workspace = true
 # The CLI's own answerer-liveness query on a VM-backed host (NET-138): one A
 # query for the host's row at the reported port, in the same wire codec the
@@ -54,7 +55,8 @@ hex.workspace = true
 # enough; the datagram is this crate's own UdpSocket.
 hickory-proto.workspace = true
 # `signal`: `min net forward` dies of the SIGTERM it caught (cmd::die_of).
-nix = { workspace = true, features = ["signal"] }
+# `ioctl`: the default-provider probe asks /dev/kvm for its API version.
+nix = { workspace = true, features = ["signal", "ioctl"] }
 mctx.workspace = true
 mfile.workspace = true
 minimal-client.workspace = true
@@ -65,6 +67,8 @@ paths.workspace = true
 # `min diag upload` hands a bundle to the diag portal: two requests, HTTPS.
 reqwest.workspace = true
 russh.workspace = true
+# `min` lists the folders a box exports, through the box's file service.
+russh-sftp.workspace = true
 serde.workspace = true
 serde_json_lenient.workspace = true
 sha2.workspace = true

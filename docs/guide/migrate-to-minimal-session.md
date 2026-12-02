@@ -1,16 +1,14 @@
 ---
-description: Migration to the new architecture after v0.5.0 release for Linux and macOS.
+description: Migrating a project from Minimal v0.4.1 or earlier to sessions, on Linux and macOS.
 ---
 
 # Minimal Sessions Migration Guide
 
-If you're on a release **older than v0.5.0**, you'll need to update your configuration to use the new Sessions architecture. Check your version with `minimal --version` or `min --version`.
+If you are on a release **older than v0.5.0**, update your configuration to use sessions. Check your version with `minimal --version` or `min --version`.
 
 ## Upgrading from v0.4.1 or earlier
 
-> **Note:** `tasks` are not supported by v0.5.0. If you rely on `tasks` for non-interactive, job-like workflows, keep `minimal` (<=v0.4.1) installed for tasks, and install `min` (v0.5.0) alongside it for sessions.
-
-The Minimal command is becoming `min`, which won't conflict with the legacy `minimal` command. `minimal` will keep working for the foreseeable future, but its installer will no longer be available after v0.5.0 ships.
+The Minimal command is `min`. It does not conflict with the legacy `minimal` command. Run non-interactive tasks with `min task run <name>`, or with `mip run <name>` on Linux.
 
 To install `min`, see [install](./install.md). If you no longer need `minimal`, uninstall it with:
 ```shell
@@ -27,13 +25,13 @@ To keep ephemeral build systems on Linux working, the `min` installer also insta
 | `minimal update` | `mip update` |
 | `minimal add` | `mip add` |
 | `minimal status` | `mip status` |
-| `minimal build` | `mip build` |
-| `minimal test` | `mip test` |
+| `minimal build` | `mip package build` |
+| `minimal test` | No `mip test`. Run the test task with `mip run <task>` |
 | `minimal materialize` | `mip materialize` |
 | `minimal package` | `mip package` |
 | `minimal cache` | `mip cache` |
 | `minimal check` | `mip check` |
-| `minimal dep` | `mip dep` |
+| `minimal dep` | `mip package dep` |
 | `minimal completions` | `mip completions` |
 | `minimal help` | `mip help` |
 
@@ -46,28 +44,31 @@ Prior to v0.5.0, `minimal.toml` had five sections: `upstream`, `harness`, `defau
 | Section | Status |
 |---|---|
 | `[upstream]` | Unchanged |
-| `[harness]` | Renamed to [`[stack]`](../concepts/stacks.md); the `[harness]` spelling is no longer accepted |
-| `[defaults]` | `profiles` deprecated — see [Profiles](#profiles) |
+| `[harness]` | Renamed to [`[stack]`](../concepts/stacks.md). A `minimal.toml` with `[harness]` fails to parse |
+| `[defaults]` | `profile` deprecated (see [Profiles](#profiles)) |
 | `[outputs]` | Unchanged |
-| `[tasks]` | Interactive tasks (bash, shell, interactive agent sessions) moved to [`[session]`](#session-new); non-interactive tasks (test, build) aren't supported in v0.5.0 |
+| `[tasks]` | Tasks that set `interactive = true` move to [sessions](#sessions). Non-interactive tasks (test, build) stay tasks |
 
-### `[session]` (new)
+### Sessions
 
-`session` is a new concept in v0.5.0 for interactive environments — shell, bash, and interactive agent entry points. Migrate any task using `shell`, `bash`, or an interactive agent entry point to a session definition; see [the session configuration reference](../reference/minimal-dot-toml.md#session---what-every-contributors-session-gets-session) for how.
-
-Unlike `tasks`, which supported multiple definitions each invoked with `minimal run <task>`, a project has only one `session`:
+A session is an interactive environment. Move each task that sets `interactive = true`, such as a shell or an interactive agent, to `[defaults.session]` or to a `[sessions.<name>]` entry. Left in `[tasks]`, such a task fails to load, with exit code 3. From a session entry, `min` takes the packages, environment variables, patches and hooks, and attaches you to a shell. It does not run a command, so start an agent from that shell, such as `claude` after `min session start`. [The session configuration reference](../reference/minimal-dot-toml.md#session) says how. A project can declare more than one session entry, and `min session start <entry>` starts one of them:
 
 ```shell
-min session activate             # creates a session, prints its ID
+min session start --detach       # creates a session, prints its ID
 min session attach <session ID>  # enters an existing session
-min session activate --attach    # creates and enters a session in one step
+min session start                # creates and enters a session in one step
 ```
 
 ## Profiles
 
-Profiles have been deprecated:
+Move each `profile` key to every place that used the profile. A session entry
+does not give packages or variables to a task.
 
-- `profile.env_vars` → `session.vars`
-- `profile.packages` → `session.packages`
+- For sessions: `profile.env_vars` → `defaults.session.env_vars`, and
+  `profile.packages` → `defaults.session.packages`.
+- For tasks: `profile.packages` → `defaults.task.packages`, and
+  `profile.env_vars` → `env_vars` under each `[tasks.<name>]`. A task box
+  does not get `env_vars` from `[defaults]` or `[defaults.task]`
+  ([#3266](https://github.com/gominimal/minimal/issues/3266)).
 
-See [the session configuration reference](../reference/minimal-dot-toml.md#session---what-every-contributors-session-gets-session) for how to define a session.
+See [the session configuration reference](../reference/minimal-dot-toml.md#session) for how to define a session.

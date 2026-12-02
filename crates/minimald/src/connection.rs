@@ -174,6 +174,25 @@ impl Connection {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        // Reads ahead while a write is blocked, so this end and a client whose
+        // session loop also writes before it reads cannot wait on each other.
+        let s = common::read_while_writing::ReadWhileWriting::new(s);
+        Self::over_transport(s, c, serv, is_local).await
+    }
+
+    /// [`Self::from_stream`] over `s` as given, without reading ahead: how a
+    /// daemon built before the wrapper served a connection. Every accept goes
+    /// through `from_stream`; a test calls this directly, as the control that
+    /// shows the wait the wrapper ends.
+    async fn over_transport<S>(
+        s: S,
+        c: Arc<RuConfig>,
+        serv: ServerStateHandle,
+        is_local: bool,
+    ) -> Result<(ConnectionHandle, RunningSession<ConnectionHandler>), ConnectionError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let h = ConnectionHandle(Arc::new(Mutex::new(Self {
             auth: if is_local { Auth::Local } else { Auth::Pending },
             ssh_username: None,
@@ -492,14 +511,14 @@ impl russh::server::Handler for ConnectionHandler {
                 .attach(conn_username, channel, config, attacher)
                 .await
             {
-                let _ = hnd
-                    .data(id, format!("Error attaching to session: {e}\r\n"))
-                    .await;
-                // A refusal with its own exit status (a refused resume,
-                // BOX-025) ends the client's attach with it, not 255.
-                if let Some(code) = e.exit_code() {
-                    let _ = hnd.exit_status_request(id, code).await;
-                }
+                let (line, code) = attach_refusal(&e);
+                let _ = hnd.data(id, line).await;
+                // Every refusal ends the client's attach with an exit status,
+                // never ssh's 255: the client reads 255 as a dropped
+                // connection and its blind unwind can move the cursor back
+                // over the line above. A refused resume (BOX-025) carries
+                // its own status.
+                let _ = hnd.exit_status_request(id, code).await;
                 let _ = hnd.close(id).await;
             }
         };
@@ -887,7 +906,7 @@ async fn dial_in_box(
             return Err(russh::ChannelOpenFailure::AdministrativelyProhibited);
         }
     };
-    let mut command = match host_handle
+    let command = match host_handle
         .command_in_session_env(
             "socat",
             [
@@ -910,15 +929,7 @@ async fn dial_in_box(
             return Err(russh::ChannelOpenFailure::ConnectFailed);
         }
     };
-    use std::process::Stdio;
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let child = match tokio::process::Command::from(command)
-        .kill_on_drop(true)
-        .spawn()
-    {
+    let child = match spawn_in_box_dial(command) {
         Ok(child) => child,
         Err(e) => {
             tracing::warn!(
@@ -930,7 +941,21 @@ async fn dial_in_box(
             return Err(russh::ChannelOpenFailure::ConnectFailed);
         }
     };
-    Ok(ChildStdio::new(child))
+    Ok(ChildStdio::new(child, host, port))
+}
+
+/// Starts the in-box dial `command` with every stdio piped: stdin and
+/// stdout carry the forward, and stderr is the line the watcher logs when
+/// the dial ends at once.
+fn spawn_in_box_dial(mut command: std::process::Command) -> std::io::Result<tokio::process::Child> {
+    use std::process::Stdio;
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
 }
 
 /// The envp the in-box dial layers over the session's own variables.
@@ -973,24 +998,161 @@ const TEST_RELAY_PATH_VAR: &str = "MINIMALD_TEST_RELAY_PATH";
 /// relay process. Reads are the bytes the box port sent back; writes are the
 /// bytes being forwarded to it.
 ///
-/// The child is held — boxed, so this stays `Unpin` for [`relay_streams`] —
-/// because its drop is the kill: `kill_on_drop` on the injection shim, whose
-/// PDEATHSIG takes the in-box program with it. Never read on purpose.
+/// The child itself goes to [`watch_in_box_dial`], which reaps it and logs
+/// how it ended. Dropping this drops `_stop`, which kills the injection
+/// shim, whose PDEATHSIG takes the in-box program with it. Never read on
+/// purpose.
 struct ChildStdio {
     stdin: tokio::process::ChildStdin,
     stdout: tokio::process::ChildStdout,
-    _child: Pin<Box<tokio::process::Child>>,
+    _stop: tokio::sync::oneshot::Sender<()>,
 }
 
 impl ChildStdio {
-    fn new(mut child: tokio::process::Child) -> Self {
+    fn new(mut child: tokio::process::Child, host: &str, port: u16) -> Self {
         let stdin = child.stdin.take().expect("stdin was piped");
         let stdout = child.stdout.take().expect("stdout was piped");
+        let (stop, _) = watch_in_box_dial(child, host.to_string(), port);
         Self {
             stdin,
             stdout,
-            _child: Box::pin(child),
+            _stop: stop,
         }
+    }
+}
+
+/// How much of the in-box dial's stderr the daemon keeps for its log line.
+/// The rest is read and dropped, so the dial never blocks on a full pipe.
+const IN_BOX_DIAL_STDERR_KEPT: usize = 4096;
+
+/// How long the watcher waits for the in-box dial's stderr to close once
+/// the dial is reaped. A process the dial left behind can hold it open.
+const IN_BOX_DIAL_STDERR_WAIT: Duration = Duration::from_secs(1);
+
+/// Reaps the in-box dial's injected `child` and logs how it ended, with
+/// what it wrote to its stderr, so a forward whose channel closes at once
+/// has a cause in the daemon's log. The child is killed when the returned
+/// sender is dropped, if it has not ended by then. The handle ends once the
+/// child is reaped.
+fn watch_in_box_dial(
+    mut child: tokio::process::Child,
+    host: String,
+    port: u16,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    // The reader keeps its prefix here rather than returning it, so the
+    // watcher still has it when a process the dial left behind holds the
+    // pipe open past the wait.
+    let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stderr = child.stderr.take().map(|mut stderr| {
+        let kept = std::sync::Arc::clone(&kept);
+        crate::traced::spawn(async move {
+            use tokio::io::AsyncReadExt as _;
+            let mut buf = [0u8; 1024];
+            while let Ok(read @ 1..) = stderr.read(&mut buf).await {
+                let mut kept = kept
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let room = IN_BOX_DIAL_STDERR_KEPT.saturating_sub(kept.len());
+                kept.extend_from_slice(&buf[..read.min(room)]);
+            }
+        })
+    });
+    let watcher = crate::traced::spawn(async move {
+        let status = tokio::select! {
+            biased;
+            status = child.wait() => status,
+            _ = stopped => {
+                // A child that ended on its own is not killed: its own
+                // status is the one reaped below.
+                let _ = child.start_kill();
+                child.wait().await
+            }
+        };
+        if let Some(reader) = stderr {
+            let abort = reader.abort_handle();
+            if tokio::time::timeout(IN_BOX_DIAL_STDERR_WAIT, reader)
+                .await
+                .is_err()
+            {
+                abort.abort();
+            }
+        }
+        let stderr = std::mem::take(
+            &mut *kept
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let stderr = String::from_utf8_lossy(&stderr);
+        log_in_box_dial_end(&host, port, status, stderr.trim_end());
+    });
+    (stop, watcher)
+}
+
+/// The log line for how the in-box dial to `host`:`port` ended, with what
+/// it wrote to its `stderr`. The two exits the injection shim leaves with
+/// when it cannot join the box's classifier leaf are warnings: the dial
+/// never ran, and `stderr` is the shim's line that says why. `socat` can
+/// exit with the same codes, so a code counts as the shim's only when
+/// `stderr` carries the shim's line too, as `min box exec` checks. Any
+/// other failure is the relay's own.
+fn log_in_box_dial_end(
+    host: &str,
+    port: u16,
+    status: std::io::Result<std::process::ExitStatus>,
+    stderr: &str,
+) {
+    use minimald_rpc::exec::{
+        INJECTION_BOX_STOPPED_EXIT, INJECTION_BOX_STOPPED_TEXT, INJECTION_UNPLACED_EXIT,
+        INJECTION_UNPLACED_TEXT,
+    };
+    let status = match status {
+        Ok(status) => status,
+        Err(error) => {
+            tracing::warn!(host, port, %error, "direct-tcpip: cannot reap the in-box dial");
+            return;
+        }
+    };
+    match status.code() {
+        Some(code)
+            if code == i32::from(INJECTION_BOX_STOPPED_EXIT)
+                && stderr == INJECTION_BOX_STOPPED_TEXT.trim_end() =>
+        {
+            tracing::warn!(
+                host,
+                port,
+                exit_code = code,
+                stderr,
+                "direct-tcpip: the in-box dial did not run: the box's classifier leaf is gone, \
+             so the box stopped"
+            )
+        }
+        Some(code)
+            if code == i32::from(INJECTION_UNPLACED_EXIT)
+                && stderr.starts_with(INJECTION_UNPLACED_TEXT) =>
+        {
+            tracing::warn!(
+                host,
+                port,
+                exit_code = code,
+                stderr,
+                "direct-tcpip: the in-box dial did not run: it could not join the box's \
+             classifier leaf"
+            )
+        }
+        Some(0) | None => {
+            tracing::debug!(host, port, %status, stderr, "direct-tcpip: the in-box dial ended")
+        }
+        Some(code) => tracing::info!(
+            host,
+            port,
+            exit_code = code,
+            stderr,
+            "direct-tcpip: the in-box dial exited with a failure"
+        ),
     }
 }
 
@@ -1033,8 +1195,271 @@ where
     }
 }
 
+/// What the attach channel carries for a refused attach: the line the
+/// client's terminal shows (BCLI-068), and the exit status its ssh ends with.
+fn attach_refusal(error: &crate::box_actor::AttachError) -> (String, u32) {
+    (attach_refusal_line(error), error.exit_code())
+}
+
+/// The line a refused attach writes to the client's terminal (BCLI-068).
+fn attach_refusal_line(cause: &impl std::fmt::Display) -> String {
+    format!("Cannot attach to the box: {cause}\r\n")
+}
+
 #[cfg(test)]
 mod tests {
+    /// A stand-in in-box dial that writes `line` to its stderr and exits
+    /// with `code`, started the way `dial_in_box` starts its dial. A dial
+    /// started without its stderr piped fails the tests that read `line`
+    /// from the log.
+    fn stand_in_dial(line: &str, code: u8) -> tokio::process::Child {
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args(["-c", &format!("printf '%s\\n' \"$LINE\" >&2; exit {code}")])
+            .env("LINE", line);
+        super::spawn_in_box_dial(command).expect("spawning a stand-in dial")
+    }
+
+    /// The line the injection shim writes for `code` on a dial to `port`.
+    fn shim_line(code: u8, port: u16) -> String {
+        if code == minimald_rpc::exec::INJECTION_BOX_STOPPED_EXIT {
+            minimald_rpc::exec::INJECTION_BOX_STOPPED_TEXT
+                .trim_end()
+                .to_string()
+        } else {
+            format!(
+                "{}: stand-in cause for port {port}.",
+                minimald_rpc::exec::INJECTION_UNPLACED_TEXT
+            )
+        }
+    }
+
+    /// Whether `logged` has one warning for the dial to `port` that names
+    /// `cause`, the exit code `code`, and the dial's stderr `line`.
+    fn warned(logged: &str, port: u16, cause: &str, code: u8, line: &str) -> bool {
+        logged.lines().any(|logged| {
+            logged.contains("WARN")
+                && logged.contains(cause)
+                && logged.contains(&format!("port={port}"))
+                && logged.contains(&format!("exit_code={code}"))
+                && logged.contains(line)
+        })
+    }
+
+    /// An in-box dial whose injection could not join the box's classifier
+    /// leaf ends at once. The daemon logs why, with the exit code and the
+    /// line the dial wrote to its stderr, so the forward that closed has a
+    /// cause in its log.
+    #[tokio::test]
+    async fn an_in_box_dial_that_did_not_run_is_logged_with_its_exit_code() {
+        let log = crate::test_harness::captured_log();
+        for (code, port, cause) in [
+            (
+                minimald_rpc::exec::INJECTION_UNPLACED_EXIT,
+                40_501,
+                "could not join the box's classifier leaf",
+            ),
+            (
+                minimald_rpc::exec::INJECTION_BOX_STOPPED_EXIT,
+                40_502,
+                "so the box stopped",
+            ),
+        ] {
+            let line = shim_line(code, port);
+            let child = stand_in_dial(&line, code);
+            let (_stop, watcher) = super::watch_in_box_dial(child, "127.0.0.1".to_string(), port);
+            watcher.await.expect("the watcher reaps the dial");
+            let logged = log.contents();
+            assert!(
+                warned(&logged, port, cause, code, &line),
+                "one warning names the cause, the exit code and the stderr: {logged}"
+            );
+        }
+    }
+
+    /// `socat` itself can exit with the shim's codes. Without the shim's
+    /// line on its stderr, the exit is the relay's own failure, not a
+    /// warning that names a cause.
+    #[tokio::test]
+    async fn a_shim_exit_code_without_the_shim_s_line_is_the_relay_s_own_failure() {
+        let log = crate::test_harness::captured_log();
+        for (code, port) in [
+            (minimald_rpc::exec::INJECTION_UNPLACED_EXIT, 40_505),
+            (minimald_rpc::exec::INJECTION_BOX_STOPPED_EXIT, 40_506),
+        ] {
+            let line = format!("stand-in socat stderr for port {port}");
+            let child = stand_in_dial(&line, code);
+            let (_stop, watcher) = super::watch_in_box_dial(child, "127.0.0.1".to_string(), port);
+            watcher.await.expect("the watcher reaps the dial");
+            let logged = log.contents();
+            let ours: Vec<&str> = logged
+                .lines()
+                .filter(|l| l.contains(&format!("port={port}")))
+                .collect();
+            assert!(
+                ours.iter().any(|l| l.contains("INFO")
+                    && l.contains("the in-box dial exited with a failure")
+                    && l.contains(&format!("exit_code={code}"))
+                    && l.contains(&line)),
+                "the exit is logged as the relay's own failure: {logged}"
+            );
+            assert!(
+                !ours.iter().any(|l| l.contains("WARN")),
+                "no warning names a shim cause: {logged}"
+            );
+        }
+    }
+
+    /// A dial that leaves a process behind holding its stderr open is
+    /// still logged with what it wrote, once the wait for the pipe ends.
+    #[tokio::test]
+    async fn a_dial_whose_stderr_stays_open_is_logged_with_its_stderr() {
+        let log = crate::test_harness::captured_log();
+        let code = minimald_rpc::exec::INJECTION_UNPLACED_EXIT;
+        let port = 40_504;
+        let line = shim_line(code, port);
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                &format!("printf '%s\\n' \"$LINE\" >&2; sleep 5 & exit {code}"),
+            ])
+            .env("LINE", &line);
+        let child = super::spawn_in_box_dial(command).expect("spawning a stand-in dial");
+        let (_stop, watcher) = super::watch_in_box_dial(child, "127.0.0.1".to_string(), port);
+        tokio::time::timeout(std::time::Duration::from_secs(3), watcher)
+            .await
+            .expect("the watcher ends within the stderr wait")
+            .expect("the watcher reaps the dial");
+        let logged = log.contents();
+        assert!(
+            warned(
+                &logged,
+                port,
+                "could not join the box's classifier leaf",
+                code,
+                &line
+            ),
+            "the warning keeps the stderr the dial wrote: {logged}"
+        );
+    }
+
+    /// The forward's box-side half hands its dial to the watcher, so a dial
+    /// that ends at once is logged while the forward still holds it.
+    #[tokio::test]
+    async fn the_forward_s_box_side_half_watches_its_dial() {
+        let log = crate::test_harness::captured_log();
+        let code = minimald_rpc::exec::INJECTION_UNPLACED_EXIT;
+        let port = 40_503;
+        let line = shim_line(code, port);
+        let _held = super::ChildStdio::new(stand_in_dial(&line, code), "127.0.0.1", port);
+        let cause = "could not join the box's classifier leaf";
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !warned(&log.contents(), port, cause, code, &line) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the dial's end is logged: {}", log.contents()));
+    }
+
+    /// An attach refusal sends an exit status, so the client's ssh never
+    /// ends with its transport status 255. A row that minvmd released ends
+    /// with the status the interactive attach asks for the row back on, and
+    /// its text names the re-run that asks for it back from every command
+    /// that does not retry. A refused resume keeps its own status.
+    #[test]
+    fn attach_refusal_sends_an_exit_status_for_every_refusal() {
+        use crate::box_actor::AttachError;
+        let (line, code) = super::attach_refusal(&AttachError::BoxHostRowEnded);
+        assert_eq!(code, minimald_rpc::ATTACH_ROW_ENDED_EXIT_STATUS);
+        assert_eq!(
+            line,
+            "Cannot attach to the box: the VM host released this box's network addresses. \
+             Run the same command again to ask for them back\r\n"
+        );
+        assert!(line.ends_with("\r\n"), "{line:?}");
+        let refusals = [
+            AttachError::NoPty,
+            AttachError::SessionPending,
+            AttachError::WorkspaceUploadInFlight,
+            AttachError::SessionBusy,
+            AttachError::ContextCreationFailed("x".to_string()),
+            AttachError::SpawnFailed(std::io::Error::other("x")),
+            AttachError::LoadoutFailed(std::io::Error::other("x")),
+            AttachError::LaunchRecordUnwritable(std::io::Error::other("x")),
+        ];
+        for refusal in &refusals {
+            let (_, code) = super::attach_refusal(refusal);
+            assert!(code != 0 && code != 255, "{refusal}: {code}");
+        }
+        let (_, code) =
+            super::attach_refusal(&AttachError::ResumeRefused(std::io::Error::other("x"), 3));
+        assert_eq!(code, 3, "a refused resume keeps its own status");
+    }
+
+    /// The shell handler sends a refused attach's exit status on the
+    /// channel before it closes it, so the client's ssh ends with that
+    /// status, never with its transport status 255. The refusal here is an
+    /// attach while the box's workspace upload still streams.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attach_refusal_sends_an_exit_status_before_the_close() {
+        use crate::test_harness::{TestServer, create_session_req};
+        use minimald_rpc::CreateSession;
+        use russh::ChannelMsg;
+
+        let server = TestServer::new().await;
+        let mut client = server.connect().await;
+        let session_id = client
+            .call::<CreateSession>(&create_session_req("uploading-box", "/uwu"))
+            .await
+            .unwrap()
+            .id;
+        let handle = server
+            .state
+            .sessions_manager()
+            .await
+            .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
+            .await
+            .unwrap()
+            .expect("the box resolves");
+        let upload = crate::rpc::WorkspaceUploadInFlight::begin(handle)
+            .await
+            .expect("the upload mark lands");
+
+        let mut channel = client.open_shell(session_id).await;
+        let mut text = Vec::new();
+        let mut exit_status = None;
+        loop {
+            let message = tokio::time::timeout(std::time::Duration::from_secs(5), channel.wait())
+                .await
+                .expect("the refused channel closes within the timeout");
+            match message {
+                Some(ChannelMsg::Data { data }) => text.extend_from_slice(&data),
+                Some(ChannelMsg::ExitStatus { exit_status: code }) => exit_status = Some(code),
+                Some(ChannelMsg::Eof | ChannelMsg::Close) | None => break,
+                Some(_) => {}
+            }
+        }
+        let text = String::from_utf8_lossy(&text);
+        assert!(text.starts_with("Cannot attach to the box:"), "{text:?}");
+        assert_eq!(
+            exit_status,
+            Some(1),
+            "the exit status arrives before the close: {text:?}"
+        );
+        upload.finish().await.expect("the upload mark clears");
+    }
+
+    /// A refused attach names the box and its cause, not the session.
+    #[test]
+    fn attach_refusal_line_names_the_box() {
+        assert_eq!(
+            super::attach_refusal_line(&"the box is stopping"),
+            "Cannot attach to the box: the box is stopping\r\n"
+        );
+    }
+
     /// A direct-tcpip open from the native client carries the CLI's
     /// traceparent as its originator address; an OpenSSH client's address
     /// there is not a context, so the forward starts a fresh trace as before.
@@ -1354,6 +1779,151 @@ mod tests {
         );
     }
 
+    /// The in-memory transport's buffer each way in the read-ahead tests: far below one
+    /// channel window (2 MiB).
+    const PIPE_BYTES: usize = 8 * 1024;
+
+    /// What the box port sends through the forward while the client has stopped reading: far
+    /// more than the pipe holds, and within the client's window.
+    const BOX_SENDS: usize = 256 * 1024;
+
+    /// What the client sends while the daemon is blocked writing: far more than the pipe holds,
+    /// and within the daemon's window and read-ahead cap.
+    const CLIENT_SENDS: usize = 1024 * 1024;
+
+    /// The bound on each wait the read-ahead test expects to end.
+    const READ_AHEAD_BOUND: Duration = Duration::from_secs(30);
+
+    /// How long the read-ahead control watches for bytes that by construction cannot move.
+    const READ_AHEAD_CONTROL_WAIT: Duration = Duration::from_secs(2);
+
+    /// A forward whose client stops reading while the box port sends [`BOX_SENDS`], so the
+    /// daemon's session loop is blocked in its write; then the client sends [`CLIENT_SENDS`].
+    /// Returns how many bytes the client's transport accepted after that, waiting up to `wait`
+    /// for all of them. The client is bare, as a CLI built before the read-ahead wrapper.
+    ///
+    /// With `through_from_stream`, the daemon's end is served by [`Connection::from_stream`],
+    /// as every accept is; without, by [`Connection::over_transport`], bare. A bare daemon
+    /// blocked in a write never reads again, so at most the pipe's [`PIPE_BYTES`] can be
+    /// accepted. That holds by construction, not by timing: nothing reads the daemon's end
+    /// while its write is blocked.
+    async fn client_progress_while_the_daemon_is_blocked(
+        through_from_stream: bool,
+        wait: Duration,
+    ) -> usize {
+        use common::read_while_writing::test_util::Probe;
+
+        use crate::test_harness::{TestServer, create_session_req};
+
+        let box_port = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let port = box_port.local_addr().unwrap().port();
+        let server = TestServer::new().await;
+        let req = create_session_req("read-ahead", "/tmp");
+        let session_id = server
+            .state
+            .sessions_manager()
+            .await
+            .create_session(req.config, None)
+            .await
+            .unwrap();
+
+        let russh_config = Arc::new(russh::server::Config {
+            keys: vec![server.state.host_key().await.unwrap()],
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let (client_end, daemon_end) = tokio::io::duplex(PIPE_BYTES);
+        let (client_end, mut client_probe) = Probe::new(client_end);
+        let (daemon_end, mut daemon_probe) = Probe::new(daemon_end);
+        let server_setup = {
+            let state = server.state.clone();
+            async move {
+                let served = if through_from_stream {
+                    Connection::from_stream(daemon_end, russh_config, state, true).await
+                } else {
+                    Connection::over_transport(daemon_end, russh_config, state, true).await
+                };
+                let (_conn, session_fut) = served.expect("handshake over the in-memory pipe");
+                crate::traced::spawn(session_fut);
+            }
+        };
+        let client_setup = russh::client::connect_stream(
+            Arc::new(russh::client::Config::default()),
+            client_end,
+            ForwardHandler,
+        );
+        let (_, handle) = tokio::join!(server_setup, client_setup);
+        let mut handle = handle.unwrap();
+        let auth = handle
+            .authenticate_none(&session_id.to_string())
+            .await
+            .unwrap();
+        assert!(
+            auth.success(),
+            "auth_none should succeed on a local transport"
+        );
+        let channel = handle
+            .channel_open_direct_tcpip("127.0.0.1", port.into(), "127.0.0.1", 0)
+            .await
+            .expect("the forward opens");
+        let (mut box_side, _) = box_port.accept().await.unwrap();
+
+        client_probe.pause_reads();
+        let from_box = vec![7u8; BOX_SENDS];
+        let _box_sender = crate::traced::spawn(async move {
+            box_side.write_all(&from_box).await?;
+            // Returned, not dropped: a closed box port would end the forward.
+            Ok::<_, std::io::Error>(box_side)
+        });
+        let blocked = tokio::time::timeout(
+            READ_AHEAD_BOUND,
+            daemon_probe.wait_for_writes(|w| w.blocked),
+        )
+        .await;
+        assert!(
+            matches!(blocked, Ok(true)),
+            "the daemon's write must block on a client that does not read"
+        );
+
+        let (_rd, wr) = channel.split();
+        let before = client_probe.writes().accepted;
+        let from_client = vec![9u8; CLIENT_SENDS];
+        let _client_sender =
+            crate::traced::spawn(async move { wr.data(from_client.as_slice()).await });
+        let _reached = tokio::time::timeout(
+            wait,
+            client_probe.wait_for_writes(|w| w.accepted >= before + CLIENT_SENDS),
+        )
+        .await;
+        client_probe.writes().accepted - before
+    }
+
+    /// The daemon's wiring in `Connection::from_stream`: while its session loop is blocked
+    /// writing to a client that has stopped reading, it still takes in what the client sends,
+    /// so a bare client's write goes through.
+    #[tokio::test]
+    async fn from_stream_reads_while_its_write_is_blocked() {
+        let accepted = client_progress_while_the_daemon_is_blocked(true, READ_AHEAD_BOUND).await;
+        assert!(
+            accepted >= CLIENT_SENDS,
+            "the client got {accepted} of {CLIENT_SENDS} bytes out to the daemon"
+        );
+    }
+
+    /// The control for the test above: the same daemon served bare, blocked in a write, takes
+    /// in no more than the pipe holds. This is what shows that test needs the wrapper.
+    #[tokio::test]
+    async fn a_bare_daemon_blocked_in_a_write_reads_nothing() {
+        let accepted =
+            client_progress_while_the_daemon_is_blocked(false, READ_AHEAD_CONTROL_WAIT).await;
+        assert!(
+            accepted <= PIPE_BYTES,
+            "a bare daemon blocked in a write read {accepted} bytes, more than the pipe holds"
+        );
+    }
+
     /// A `socat` stand-in for the in-box dial, written where the test puts
     /// the dial's `PATH`.
     ///
@@ -1502,8 +2072,10 @@ kill "$peer" 2>/dev/null
         };
         let mut client = server.connect().await;
         let session_id = match client.call::<CreateSession>(&req).await {
-            Errorable::Ok(r) => r.id,
-            Errorable::Err { error } => panic!("CreateSession failed: {error}"),
+            minimald_rpc::CreateSessionReply::Ok(r) => r.id,
+            minimald_rpc::CreateSessionReply::Err { error, .. } => {
+                panic!("CreateSession failed: {error}")
+            }
         };
         unwrap_ready(
             client

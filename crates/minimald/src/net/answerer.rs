@@ -73,7 +73,7 @@ pub const ANSWERER_PORT: u16 = 7656;
 
 /// The `component` field every answerer log line carries, matching the
 /// proxies' `dns-proxy` convention.
-const COMPONENT: &str = "zone-answerer";
+pub(crate) const COMPONENT: &str = "zone-answerer";
 
 /// Largest datagram the answerer reads: a DNS query fits far below this
 /// (queries are tens of bytes), and a larger datagram is dropped rather than
@@ -566,7 +566,7 @@ pub async fn serve<T: Zone>(socket: UdpSocket, answerer: ZoneAnswerer<T>) -> io:
 /// service gates on: one number for the whole wire — the hello's fields,
 /// the publish's, the reply's. The service a NET-122 step installs answers
 /// it; a future wire bumps both sides together.
-const CHANNEL_PROTOCOL_VERSION: u32 = 3;
+const CHANNEL_PROTOCOL_VERSION: u32 = zone_answer::CHANNEL_PROTOCOL_VERSION;
 
 /// The machine-global channel socket the installed answerer service's unit
 /// holds (NET-122's host service): one per host, whatever this daemon's
@@ -1534,6 +1534,15 @@ async fn recheck_live_carve_outs(
     facts: &HolderFacts,
     said: &mut Option<String>,
 ) {
+    // A test's stand-in for the table probe's seconds, which no test host
+    // that cannot decide per box would otherwise pay.
+    #[cfg(test)]
+    {
+        let stall = RECHECK_STALL.with(std::cell::Cell::get);
+        if !stall.is_zero() {
+            tokio::time::sleep(stall).await;
+        }
+    }
     // Only a host that decides a host-address box's verdict per box has
     // boxes whose carve-out is a fact the table enforces; on any other host
     // there is nothing to re-check and nothing a bind change could break.
@@ -1558,6 +1567,14 @@ async fn recheck_live_carve_outs(
     .await
     .unwrap_or_default();
     recheck_live_carve_outs_against(manager, recorded, live, facts, said).await;
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How long [`recheck_live_carve_outs`] stalls on this thread before it
+    /// runs: zero but on an acquisition a test drives with a stall.
+    static RECHECK_STALL: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::ZERO) };
 }
 
 /// [`recheck_live_carve_outs`] over a recorded half the caller names — the
@@ -1631,7 +1648,7 @@ async fn recheck_live_carve_outs_against(
                         live_bind = ?live,
                         refusal = %why,
                         "box {name}'s resolver carve-out reaches a non-Minimal listener at \
-                         {target}; stop the box with `min session destroy {name}` until the \
+                         {target}; stop the box with `min box rm --force {name}` until the \
                          table is reinstalled at the live answerer"
                     );
                     continue;
@@ -1779,29 +1796,37 @@ async fn acquire_at(
                 .await;
                 // The publish just landed over the channel: the service is
                 // live, so its bind (when the unit names one) is its own.
-                recheck_live_carve_outs(
-                    &manager,
-                    service_bind,
-                    &HolderFacts {
-                        interim: None,
-                        service: service_bind,
-                    },
-                    &mut carve_out_said,
-                )
-                .await;
-                if !hold_the_publish(
-                    &registry,
-                    &mut commands,
-                    published.registration,
-                    published.carried,
-                    published.generation,
-                    &status,
-                    &node,
-                    &mut erroring,
-                    &shutdown,
-                )
-                .await
-                {
+                // The re-check runs beside the held publish, never before
+                // it: on a host that decides per box it probes the table,
+                // which takes seconds, and a name change registered while
+                // the first publish was in flight waits for the held
+                // publish's ack. Run first, the probe outlasted that wait's
+                // bound, and an activate right after a daemon start
+                // returned before its name answered.
+                let holder_facts = HolderFacts {
+                    interim: None,
+                    service: service_bind,
+                };
+                let (held, ()) = tokio::join!(
+                    hold_the_publish(
+                        &registry,
+                        &mut commands,
+                        published.registration,
+                        published.carried,
+                        published.generation,
+                        &status,
+                        &node,
+                        &mut erroring,
+                        &shutdown,
+                    ),
+                    recheck_live_carve_outs(
+                        &manager,
+                        service_bind,
+                        &holder_facts,
+                        &mut carve_out_said,
+                    ),
+                );
+                if !held {
                     // The connection's end is the whole withdrawal: the
                     // cell this publish fed clears with it.
                     crate::net::classifier::clear_live_answerer();
@@ -3149,9 +3174,33 @@ mod tests {
         shutdown: CancellationToken,
         buf: CaptureWriter,
     ) -> std::thread::JoinHandle<()> {
+        drive_stalled(
+            state,
+            hook_port,
+            status,
+            paths,
+            shutdown,
+            buf,
+            Duration::ZERO,
+        )
+    }
+
+    /// [`drive`] with every carve-out re-check on the acquisition's thread
+    /// stalled by `stall` first, the time a host that decides per box spends
+    /// probing its table.
+    fn drive_stalled(
+        state: crate::server::ServerStateHandle,
+        hook_port: u16,
+        status: AnswererStatus,
+        paths: AnswererPaths,
+        shutdown: CancellationToken,
+        buf: CaptureWriter,
+        stall: Duration,
+    ) -> std::thread::JoinHandle<()> {
         std::thread::Builder::new()
             .name("the acquisition".to_string())
             .spawn(move || {
+                super::RECHECK_STALL.with(|cell| cell.set(stall));
                 let subscriber = tracing_subscriber::fmt()
                     .with_writer(buf)
                     .with_ansi(false)
@@ -3955,7 +4004,7 @@ mod tests {
             "a non-Minimal listener is an error: {foreign_line}"
         );
         assert!(
-            foreign_line.contains("min session destroy carve-out-box"),
+            foreign_line.contains("min box rm --force carve-out-box"),
             "the line names the command that stops the box: {foreign_line}"
         );
         drop(foreign);
@@ -4345,6 +4394,22 @@ mod tests {
         AnswererStatus,
         tempfile::TempDir,
     ) {
+        drive_gated_stalled(server, gate, Duration::ZERO).await
+    }
+
+    /// [`drive_gated`] with the acquisition's carve-out re-checks stalled
+    /// by `stall` ([`drive_stalled`]).
+    async fn drive_gated_stalled(
+        server: &crate::test_harness::TestServer,
+        gate: Arc<tokio::sync::Notify>,
+        stall: Duration,
+    ) -> (
+        FakeServiceHandle,
+        std::thread::JoinHandle<()>,
+        CancellationToken,
+        AnswererStatus,
+        tempfile::TempDir,
+    ) {
         let dir = tempfile::tempdir().expect("a tempdir for the channel and the marker");
         let channel = dir.path().join("answerer.sock");
         let marker = dir.path().join("minzoned.socket");
@@ -4357,7 +4422,7 @@ mod tests {
         );
         let status = AnswererStatus::starting();
         let shutdown = CancellationToken::new();
-        let task = drive(
+        let task = drive_stalled(
             server.state.clone(),
             free_udp_port(),
             status.clone(),
@@ -4368,6 +4433,7 @@ mod tests {
             },
             shutdown.clone(),
             CaptureWriter::default(),
+            stall,
         );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while service.publishes().is_empty() {
@@ -4419,6 +4485,42 @@ mod tests {
         assert!(
             took < PORT_RECHECK,
             "the row waited for the recheck: {took:?}"
+        );
+
+        service.stop();
+        end(task, &shutdown);
+    }
+
+    /// NET-011: a box registered while the daemon's first publish is in
+    /// flight is acknowledged inside the activate's wait, even when the
+    /// carve-out re-check after that publish takes longer than the wait. The
+    /// re-check runs beside the held publish, so the held publish sends the
+    /// row while the re-check still runs. Run before it, the re-check kept
+    /// the row from the answerer past the wait's bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_carve_out_recheck_does_not_hold_back_a_new_name() {
+        // Longer than the 2 s the activate waits (`NAME_CHANGE_BOUND`).
+        let stall = Duration::from_secs(3);
+        let server = crate::test_harness::TestServer::new().await;
+        let registry = server.state.sessions_manager().await.hostnames();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (service, task, shutdown, _status, _dir) =
+            drive_gated_stalled(&server, Arc::clone(&gate), stall).await;
+
+        let waiter = {
+            let mut reg = registry.write().expect("the registry lock is held");
+            reg.register_host_net(SessionId::nil(), "web");
+            reg.zone_change_waiter()
+        };
+        gate.notify_one();
+        assert!(
+            waiter.wait(Duration::from_secs(2)).await,
+            "the box's registration was not acknowledged inside the activate's wait"
+        );
+        assert_eq!(
+            service.answer("web.min.internal"),
+            Some(Some(Ipv4Addr::LOCALHOST)),
+            "the box's name answers at the installed answerer when the wait returns"
         );
 
         service.stop();
@@ -4534,6 +4636,100 @@ mod tests {
         let mut registry = registry(false);
         let waiter = registry.zone_change_waiter();
         assert!(runtime.block_on(waiter.wait(Duration::ZERO)));
+    }
+
+    /// The VM host daemon's snapshot of every type the channel carries. The
+    /// installed answerer speaks this wire, and this daemon's copies of the
+    /// node-side types must fit it.
+    const WIRE_SNAPSHOT: &str = include_str!("../../../minvmd/tests/golden/answerer_channel.json");
+
+    /// Asserts that `sent`, as this daemon writes it, fits the pinned `ty`.
+    /// It must carry every field the answerer requires and no field the
+    /// answerer does not know, each as the JSON type the answerer reads.
+    fn assert_fits_the_wire<T: Serialize>(types: &serde_json_lenient::Value, ty: &str, sent: &T) {
+        let full = types[ty]["full"]
+            .as_object()
+            .unwrap_or_else(|| panic!("the wire snapshot has no {ty}"));
+        let required = types[ty]["minimal"].as_object().unwrap_or(full);
+        let sent = serde_json_lenient::to_value(sent).expect("the line serializes");
+        let sent = sent.as_object().expect("a channel line is a JSON object");
+        for field in required.keys() {
+            assert!(
+                sent.contains_key(field),
+                "this daemon's {ty} leaves out `{field}`, which the answerer requires"
+            );
+        }
+        for (field, value) in sent {
+            let pinned = full.get(field).unwrap_or_else(|| {
+                panic!(
+                    "this daemon's {ty} sends `{field}`, which the wire snapshot does not \
+                     have. Add the field to the VM host daemon's {ty} in \
+                     crates/minvmd/src/net/answerer.rs; its snapshot test says what to do next."
+                )
+            });
+            assert_eq!(
+                std::mem::discriminant(value),
+                std::mem::discriminant(pinned),
+                "this daemon's {ty} sends `{field}` as another JSON type than the wire's"
+            );
+        }
+    }
+
+    /// This daemon keeps its own copies of the channel's node-side types.
+    /// They must fit the wire the VM host daemon's snapshot pins for this
+    /// protocol version, in what this daemon sends and in what it reads.
+    #[test]
+    fn channel_lines_fit_the_wire_snapshot() {
+        let snapshot: serde_json_lenient::Value =
+            serde_json_lenient::from_str(WIRE_SNAPSHOT).expect("the snapshot is JSON");
+        assert_eq!(
+            snapshot["version"], CHANNEL_PROTOCOL_VERSION,
+            "the wire snapshot is for another protocol version than this daemon speaks"
+        );
+        let types = &snapshot["types"];
+
+        let row = RegisteredRow {
+            name: "web.min.internal".to_string(),
+            address: Some(Ipv4Addr::new(127, 0, 64, 9)),
+            live: true,
+        };
+        assert_fits_the_wire(
+            types,
+            "Hello",
+            &Hello {
+                node: "/var/lib/minimal#native".to_string(),
+                version: CHANNEL_PROTOCOL_VERSION,
+            },
+        );
+        assert_fits_the_wire(types, "RegisteredRow", &row);
+        assert_fits_the_wire(types, "PublishRequest", &PublishRequest { rows: vec![row] });
+
+        // Both forms of the answerer's reply parse, and the refused rows a
+        // full reply carries come through whole.
+        for form in ["full", "minimal"] {
+            let pinned = &types["RegistrationReply"][form];
+            let reply: RegistrationReply = serde_json_lenient::from_value(pinned.clone())
+                .unwrap_or_else(|error| panic!("the {form} reply does not parse: {error}"));
+            assert_eq!(pinned["ok"], reply.ok);
+            assert_eq!(pinned["error"].as_str(), reply.error.as_deref());
+            assert_eq!(pinned["holder"].as_str(), reply.holder.as_deref());
+            let refused: Vec<RefusedRow> = match pinned.get("refused") {
+                Some(rows) => {
+                    serde_json_lenient::from_value(rows.clone()).expect("the refused rows parse")
+                }
+                None => Vec::new(),
+            };
+            assert_eq!(refused, reply.refused);
+            assert_fits_the_wire(types, "RegistrationReply", &reply);
+        }
+        assert_fits_the_wire(
+            types,
+            "RefusedRow",
+            &RefusedRow {
+                name: "web.min.internal".to_string(),
+                reason: "another node holds the name".to_string(),
+            },
+        );
     }
 }
 

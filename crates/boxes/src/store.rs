@@ -12,7 +12,6 @@ use paths::{DaemonAbsPath, DaemonRelPath, sub_path};
 use crate::{
     Record, SESSION_BOX_TYPE, SessionId,
     box_name::NamedBox,
-    core::zone_answer::{HOST_ROW_LABEL, NODE_ROW_LABEL},
     events::{BoxEvent, DecodedEvents, decode_lines},
 };
 
@@ -275,13 +274,32 @@ impl DiskBox {
     pub fn store_spec(&self, spec: &[u8]) -> Result<(), std::io::Error> {
         let dir = self.root_path();
         let dir = dir.as_utf8_path();
-        std::fs::create_dir_all(dir)?;
+        create_owner_only_dir_all(dir)?;
         // One source for the path: the file this writes is the one
         // `spec_path` reports and the daemon logs.
         let dest = self.spec_path();
         let dest = dest.as_utf8_path();
         let tmp = dir.join("spec.json.tmp");
-        std::fs::write(&tmp, spec)?;
+        // BOX-232: the spec holds every env_vars value as written, so it is
+        // owner-only whatever the umask, as the record files are.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        // A temporary file left by a crash keeps its old mode on open, so
+        // set the mode on the handle too.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::io::Write::write_all(&mut file, spec)?;
+        file.sync_all()?;
+        drop(file);
 
         #[cfg(target_os = "linux")]
         common::renameat2::renameat2_cwd(tmp.as_std_path(), dest.as_std_path(), 0)?;
@@ -444,8 +462,8 @@ impl BoxDir {
         id: &SessionId,
     ) -> Result<Option<Self>, std::io::Error> {
         let sessions = sub_path!(minimal_dir, "sessions");
-        let index: Index = match std::fs::File::open(sessions.as_utf8_path().join("index.json")) {
-            Ok(file) => serde_json_lenient::from_reader(file)?,
+        let index = match read_index(&sessions.as_utf8_path().join("index.json")) {
+            Ok(index) => index,
             Err(e) if e.kind() == NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
@@ -1086,17 +1104,133 @@ impl BoxObject for DiskBox {
     }
 }
 
+/// The format version this build writes into `index.json`. An index with
+/// no `format_version` is version 0. A build refuses an index with a
+/// version above this one, because a newer build wrote it.
+const INDEX_FORMAT_VERSION: u32 = 1;
+
 /// The store's index. Every map in it is keyed on the box's short
 /// directory name or on its id, never on its name (BOX-143): a name is an
 /// alias that many retained records can share (BOX-004).
-#[derive(Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// On disk the index also carries `format_version` and a `name_to_id`
+/// map that is always empty. Builds before 0.8 require `name_to_id` and
+/// ignore unknown keys, so a store this build writes stays readable by
+/// them: their first open heals the map from the records. This build
+/// ignores `name_to_id` on read: the first open rebuilds `names` from the
+/// records.
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
 struct Index {
     short_to_id: BTreeMap<String, SessionId>,
-    /// Each named box's current alias, keyed on its id. An index written
-    /// before names were shared carries a `name_to_id` map instead, which
-    /// is ignored: the first open rebuilds this map from the records.
+    /// Each named box's current alias, keyed on its id.
     #[serde(default)]
     names: BTreeMap<SessionId, String>,
+}
+
+impl Serialize for Index {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct OnDisk<'a> {
+            format_version: u32,
+            short_to_id: &'a BTreeMap<String, SessionId>,
+            names: &'a BTreeMap<SessionId, String>,
+            name_to_id: BTreeMap<&'a str, SessionId>,
+        }
+        // Builds before 0.8 require the field. Their open-time reconcile
+        // inserts each record's name, so the map stays empty here and no
+        // map on disk keys on a name (BOX-143).
+        OnDisk {
+            format_version: INDEX_FORMAT_VERSION,
+            short_to_id: &self.short_to_id,
+            names: &self.names,
+            name_to_id: BTreeMap::new(),
+        }
+        .serialize(serializer)
+    }
+}
+
+/// The words that open [`NewerStateFormat`]'s text. A caller that holds
+/// only the text, such as minvmd or min reading a daemon's stderr, finds
+/// the refusal by them.
+pub const NEWER_STATE_FORMAT_LEAD: &str = "A newer min wrote the box state in ";
+
+/// The refusal of a box state that a newer build wrote: `index.json`
+/// carries a `format_version` above [`INDEX_FORMAT_VERSION`]. The store
+/// returns it before it writes anything, so the newer build still reads
+/// the state as it left it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewerStateFormat {
+    /// The state dir: the directory that holds `sessions/index.json`.
+    pub state_dir: camino::Utf8PathBuf,
+    /// The format version the index carries.
+    pub found: u32,
+}
+
+impl std::fmt::Display for NewerStateFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{NEWER_STATE_FORMAT_LEAD}{}. That state has format version {}. This min reads \
+             format version {INDEX_FORMAT_VERSION} or older, and it changed nothing. Install \
+             the newer min, then run your command again.",
+            self.state_dir, self.found
+        )
+    }
+}
+
+impl std::error::Error for NewerStateFormat {}
+
+impl NewerStateFormat {
+    /// The refusal inside `err`, when `err` is one.
+    #[must_use]
+    pub fn from_io(err: &std::io::Error) -> Option<&Self> {
+        err.get_ref()?.downcast_ref::<Self>()
+    }
+}
+
+/// Checks the format of the box state under `state_dir` and writes
+/// nothing. Returns a [`NewerStateFormat`] refusal, inside an
+/// `InvalidData` error, when a newer build wrote `sessions/index.json`.
+/// A state dir with no index passes.
+///
+/// # Errors
+///
+/// The refusal, or the I/O or parse error of reading the index.
+pub fn check_state_format(state_dir: &camino::Utf8Path) -> Result<(), std::io::Error> {
+    let index_file = state_dir.join("sessions/index.json");
+    if std::fs::exists(&index_file)? {
+        read_index(&index_file)?;
+    }
+    Ok(())
+}
+
+/// Reads `index.json` from `path`, which is `<state_dir>/sessions/index.json`.
+/// Refuses an index whose `format_version` is newer than
+/// [`INDEX_FORMAT_VERSION`] with an `InvalidData` error that carries a
+/// [`NewerStateFormat`].
+fn read_index(path: &camino::Utf8Path) -> Result<Index, std::io::Error> {
+    #[derive(Deserialize)]
+    struct Version {
+        #[serde(default)]
+        format_version: u32,
+    }
+    let bytes = std::fs::read(path)?;
+    let Version { format_version } = serde_json_lenient::from_slice(&bytes)?;
+    if format_version > INDEX_FORMAT_VERSION {
+        let state_dir = path
+            .parent()
+            .and_then(camino::Utf8Path::parent)
+            .unwrap_or(path)
+            .to_owned();
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            NewerStateFormat {
+                state_dir,
+                found: format_version,
+            },
+        ));
+    }
+    Ok(serde_json_lenient::from_slice(&bytes)?)
 }
 
 impl Index {
@@ -1243,6 +1377,71 @@ fn log_unknown_reason(record: &Record) {
     }
 }
 
+/// Creates `dir` and any missing parents owner-only (0o700 on unix),
+/// whatever the umask (BOX-232). An existing directory keeps its mode:
+/// [`DiskLoader::new`] tightens those at store open.
+fn create_owner_only_dir_all(dir: &camino::Utf8Path) -> Result<(), std::io::Error> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Sets `path` to `mode` when its mode grants any bit outside `mode`
+/// (BOX-232). Returns whether it changed the mode. A missing path is not
+/// an error. A symlink is left alone.
+#[cfg(unix)]
+fn tighten_mode(path: &std::path::Path, mode: u32) -> Result<bool, std::io::Error> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    let old = meta.permissions().mode() & 0o7777;
+    if old & !mode == 0 {
+        return Ok(false);
+    }
+    // Fail closed: a path left readable by other users must not be served
+    // (BOX-232). The error names the path so the operator can fix it.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!(
+                "cannot restrict {} to owner-only (mode {old:o}): {e}",
+                path.display()
+            ),
+        )
+    })?;
+    tracing::debug!(
+        path = %path.display(),
+        old_mode = format_args!("{old:o}"),
+        new_mode = format_args!("{mode:o}"),
+        "tightened a box store path to owner-only",
+    );
+    Ok(true)
+}
+
+/// Restricts the sessions directory, each box directory under it and each
+/// box's spec file to the daemon's user (BOX-232). An earlier release
+/// wrote them with the umask's mode. Returns how many paths it changed.
+#[cfg(unix)]
+fn tighten_store_modes(sessions_dir: &camino::Utf8Path) -> Result<usize, std::io::Error> {
+    let mut tightened = usize::from(tighten_mode(sessions_dir.as_std_path(), 0o700)?);
+    for (_, box_dir) in enumerate_session_dirs(sessions_dir)? {
+        tightened += usize::from(tighten_mode(&box_dir, 0o700)?);
+        tightened += usize::from(tighten_mode(&box_dir.join(SPEC_FILE), 0o600)?);
+    }
+    Ok(tightened)
+}
+
 /// Enumerate the immediate session subdirectories under `sessions_dir`.
 /// Missing dir is treated as empty (the parent `DiskLoader::new` has
 /// already ensured the dir exists, but a race during init is harmless).
@@ -1293,14 +1492,34 @@ impl DiskLoader {
     /// I/O error if the sessions directory can't be created or
     /// `index.json` can't be read.
     pub fn new(minimal_dir: DaemonAbsPath) -> Result<Self, std::io::Error> {
-        std::fs::create_dir_all(minimal_dir.as_utf8_path().join("sessions"))?;
-        let index_file = minimal_dir.as_utf8_path().join("sessions/index.json");
+        let sessions_dir = minimal_dir.as_utf8_path().join("sessions");
+        // Read and check the index before any write: a newer build's state
+        // is refused with its dirs, modes and files as that build left them.
+        let index_file = sessions_dir.join("index.json");
         let index = if std::fs::exists(&index_file)? {
-            serde_json_lenient::from_reader(std::fs::File::open(index_file)?)?
+            read_index(&index_file)?
         } else {
             Index::default()
         };
-
+        if let Some(parent) = sessions_dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        create_owner_only_dir_all(&sessions_dir)?;
+        // BOX-232: restrict what an earlier release left readable before
+        // the store serves any request.
+        #[cfg(unix)]
+        {
+            let tightened = tighten_store_modes(&sessions_dir)?;
+            if tightened > 0 {
+                tracing::info!(
+                    sessions_dir = %sessions_dir,
+                    tightened,
+                    "box store opened; tightened paths to owner-only",
+                );
+            } else {
+                tracing::debug!(sessions_dir = %sessions_dir, tightened, "box store opened");
+            }
+        }
         let mut this = Self { minimal_dir, index };
         if this.self_heal()? {
             this.flush_index()?;
@@ -1651,7 +1870,7 @@ impl DiskLoader {
     /// serialized `record.json` behind.
     fn write_record(&mut self, short: &String, record: &Record) -> Result<(), std::io::Error> {
         let session_dir = self.minimal_dir.as_utf8_path().join("sessions").join(short);
-        std::fs::create_dir_all(&session_dir)?;
+        create_owner_only_dir_all(&session_dir)?;
         let record_file = session_dir.join("record.json");
         let tmp_file = session_dir.join("record.json.tmp");
 
@@ -1774,85 +1993,43 @@ impl DiskLoader {
     }
 }
 
-/// The refusal of a creation or resume whose name a running box holds.
+/// The refusal of a creation or resume whose name another box has: in
+/// any state for a creation (BOX-007), a running box for a resume.
 fn held_name_error(name: &str, holder: &NamedBox) -> std::io::Error {
     tracing::info!(
         name,
         holder = %holder.id,
         holder_name = %holder.name,
-        "refused a name: a running box holds it",
+        holder_state = holder.state_word(),
+        "refused a name: another box has it",
     );
     std::io::Error::new(
         AlreadyExists,
         format!(
-            "a running session named `{}` already exists (session names are \
+            "the {} session `{}` already has that name (session names are \
              case-insensitive)",
+            holder.state_word(),
             holder.name
         ),
     )
 }
 
 /// Session names that collide with infrastructure names once the daemon
-/// renders them into box names (`<name>.min.internal`): `host` is the zone's
-/// fixed host row, `local` is the legacy three-label form's host-id label,
-/// `localhost` is the loopback name, and `minimald` is the node namespace's
-/// row in the zone. Refused under ASCII case folding because box names are
-/// lower-cased. The two node-row labels are read from
-/// [`crate::core::zone_answer`] so this list cannot drift from the
-/// registries that key those rows.
-const RESERVED_SESSION_NAMES: [&str; 4] = [HOST_ROW_LABEL, "local", "localhost", NODE_ROW_LABEL];
+/// renders them into box names (`<name>.min.internal`). The list is
+/// [`crate::box_name::RESERVED_NAMES`], and `self` addresses the calling
+/// box (BOX-007).
+#[cfg(test)]
+const RESERVED_SESSION_NAMES: [&str; 5] = crate::box_name::RESERVED_NAMES;
 
-/// Reject a session name that would break a downstream output contract.
-///
-/// `complete-session-str` emits one `value<TAB>description` line per session
-/// and the `min ls` table renders the name verbatim; a control character —
-/// tab or newline in particular — splits one row into several, and an empty
-/// or whitespace-padded name is useless as an addressable handle. Enforced
-/// here beside the name-collision check so both name writers (`create` for
-/// `activate --name`, `save` for `rename`) share one gate. The name must
-/// also be a single DNS label (ASCII letters, digits and `-`, 1 to 63
-/// octets, no `-` at either end) because the daemon renders it into
-/// `<name>.min.internal`. A name that parses as a session UUID is refused,
-/// because the CLI resolves a UUID before a name.
+/// Refuses a written name that breaks a naming rule (BOX-007), with the
+/// one check [`crate::box_name::check_written_name`] makes: one DNS label,
+/// not reserved, and not of box-id form. A DNS label holds no whitespace
+/// and no control character, so `complete-session-str` and the `min ls`
+/// table keep one row for each box. Both name writers (`create` for a
+/// requested name, `save` for a rename) share this gate. The error is
+/// `InvalidInput` and carries the [`crate::box_name::NameRuleRefusal`].
 fn validate_session_name(name: &str) -> Result<(), std::io::Error> {
-    let invalid = |msg: &str| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("invalid session name: {msg}"),
-        )
-    };
-    if name.trim().is_empty() {
-        return Err(invalid("must not be empty or whitespace"));
-    }
-    if name.trim() != name {
-        return Err(invalid("must not have leading or trailing whitespace"));
-    }
-    if name.chars().any(char::is_control) {
-        return Err(invalid("must not contain control characters"));
-    }
-    if let Some(reserved) = RESERVED_SESSION_NAMES
-        .iter()
-        .find(|reserved| name.eq_ignore_ascii_case(reserved))
-    {
-        return Err(invalid(&format!("`{reserved}` is reserved")));
-    }
-    // Lookups try a UUID before a name, so a UUID-shaped name would be
-    // shadowed by (or shadow) the session that id belongs to.
-    if SessionId::parse_str(name).is_ok() {
-        return Err(invalid("must not be a session id"));
-    }
-    // Session names are rendered into `<name>.min.internal` box names, so a
-    // name must be a single DNS label: ASCII letters, digits and `-`, 1 to 63
-    // octets, not starting or ending with `-`.
-    let is_ldh = |c: char| c.is_ascii_alphanumeric() || c == '-';
-    if name.len() > 63 || !name.chars().all(is_ldh) || name.starts_with('-') || name.ends_with('-')
-    {
-        return Err(invalid(
-            "must be a DNS label: ASCII letters, digits and `-`, \
-             1 to 63 characters, not starting or ending with `-`",
-        ));
-    }
-    Ok(())
+    crate::box_name::check_written_name(name).map_err(std::io::Error::from)
 }
 
 impl DiskLoader {
@@ -1895,12 +2072,11 @@ impl DiskLoader {
         }
         if let Some(name) = &record.name {
             validate_session_name(name)?;
-            // BOX-004: only a running box holds a name. A stopped or exited
-            // box keeps its name and leaves it free for this one.
-            if crate::box_name::holds_name(record.status)
-                && let Some(holder) = self.running_holder(name, None)?
-            {
-                return Err(held_name_error(name, &holder));
+            // BOX-007: a stopped or exited box keeps its name, so a new box
+            // cannot take a name that any retained record has.
+            let named = self.boxes_named(name)?;
+            if let Some(holder) = crate::box_name::name_holder(&named, name, None) {
+                return Err(held_name_error(name, holder));
             }
         }
 
@@ -1925,6 +2101,58 @@ impl DiskLoader {
             session_id: id,
             dir_key: DaemonRelPath::try_new(short).unwrap(),
         })
+    }
+
+    /// Names `record` from `derived` and files it, in one step: the
+    /// record takes the first candidate that no retained record has, in
+    /// any state and under ASCII case, and that is neither reserved nor
+    /// of box-id form. A create with no requested name is never refused
+    /// for a taken name. A rename and a reap go through this same loader,
+    /// so neither can take or free a name between the walk and the write.
+    /// The answer says which name the box took, and which name it did
+    /// not get, with the reason.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::boxes_named`] and [`Self::create_with_id`].
+    pub fn create_with_derived_name(
+        &mut self,
+        mut record: Record,
+        derived: &crate::box_name::DerivedName,
+        fresh: bool,
+    ) -> Result<(DiskBoxKey, crate::box_name::DerivedAssignment), std::io::Error> {
+        let mut walked = 0usize;
+        let assignment = crate::box_name::assign_derived_name(derived, fresh, |name| {
+            walked += 1;
+            let named = self.boxes_named(name)?;
+            Ok::<_, std::io::Error>(crate::box_name::derived_name_taken(&named, name))
+        })?;
+        record.name = Some(assignment.name.clone());
+        let key = self.create_with_id(record)?;
+        if let Some((wanted, reason)) = &assignment.not_taken {
+            tracing::info!(
+                box_id = %key.id(),
+                name = %assignment.name,
+                not_taken = %wanted,
+                reason = reason.word(),
+                holder = ?match reason {
+                    crate::box_name::DerivedNameTaken::Held(holder) => Some(holder.id),
+                    _ => None,
+                },
+                candidates_walked = walked,
+                fresh,
+                "named a box from its project and entry: the first name was taken"
+            );
+        } else {
+            tracing::info!(
+                box_id = %key.id(),
+                name = %assignment.name,
+                candidates_walked = walked,
+                fresh,
+                "named a box from its project and entry"
+            );
+        }
+        Ok((key, assignment))
     }
 }
 
@@ -2012,9 +2240,12 @@ impl Loader for DiskLoader {
         if old_name != new_name
             && let Some(name) = &new_name
         {
-            // BOX-010: a new name is refused when it is `self` or a running
-            // box on this host holds it, whatever state this box is in.
-            // Same-id same-name is a no-op, not a collision.
+            // BOX-007, BOX-010: a new name is refused when it breaks a
+            // naming rule, checked first, or when another box on this host
+            // has it in any state, whatever state this box is in. Same-id
+            // same-name is a no-op, not a collision. The gate is on an
+            // actual change, so re-saving an unchanged record (a status
+            // promotion) never re-validates a name.
             let named = self.boxes_named(name)?;
             crate::box_name::check_rename(&named, id, name).map_err(|refusal| {
                 tracing::info!(
@@ -2026,10 +2257,6 @@ impl Loader for DiskLoader {
                 );
                 std::io::Error::from(refusal)
             })?;
-            // Validate a newly-assigned name at the character level. Gate on
-            // an actual change so re-saving an unchanged record (e.g. a
-            // status promotion) never re-validates a name.
-            validate_session_name(name)?;
         } else if let Some(name) = &new_name
             && crate::box_name::holds_name(record.status)
             && self.index.ids_named(name).any(|other| other != id)
@@ -2064,6 +2291,8 @@ impl Loader for DiskLoader {
         }
         let mut record = object.record.clone();
         record.name = Some(new_name.clone());
+        // A renamed box's name is one a person wrote.
+        record.name_origin = crate::NameOrigin::Written;
         self.save(key, &record)?;
         // BOX-010: the rename changed the alias and nothing else. The event
         // carries both names, and is keyed on the box's id like every other.
@@ -2182,7 +2411,7 @@ impl Loader for DiskLoader {
             .as_utf8_path()
             .join("sessions")
             .join(&short);
-        std::fs::create_dir_all(&session_dir)?;
+        create_owner_only_dir_all(&session_dir)?;
         let dest = session_dir.join("composition.json");
         let tmp = session_dir.join("composition.json.tmp");
 
@@ -2221,7 +2450,7 @@ impl Loader for DiskLoader {
             .as_utf8_path()
             .join("sessions")
             .join(&short);
-        std::fs::create_dir_all(&session_dir)?;
+        create_owner_only_dir_all(&session_dir)?;
         let dest = session_dir.join("delta-baseline.json");
         let tmp = session_dir.join("delta-baseline.json.tmp");
 
@@ -2307,6 +2536,9 @@ mod tests {
             attrs: [("color".to_string(), "blue".to_string())]
                 .into_iter()
                 .collect(),
+            project_name: None,
+            entry: None,
+            name_origin: crate::NameOrigin::Written,
         }
     }
 
@@ -2327,6 +2559,94 @@ mod tests {
         assert_eq!(loader.keys().count(), 1, "nothing new is filed");
         assert_eq!(loader.find_by_name("another-name").unwrap(), None);
         assert_eq!(loader.find_by_id(&held.session_id).unwrap(), Some(held));
+    }
+
+    /// A record for the derived-name step: a fresh id, and no name.
+    fn unnamed_record() -> Record {
+        let mut record = sample_record();
+        record.id = SessionId::mint();
+        record.name = None;
+        record
+    }
+
+    /// The derived-name step: a taken name walks on to the smallest free
+    /// `<name>-<n>`, a record in any state takes its name, the reply
+    /// names the name not taken with its holder, and a freed number is
+    /// taken again.
+    #[test]
+    fn derived_name_takes_smallest_free_number() {
+        use crate::box_name::{DerivedName, DerivedNameTaken};
+        let tmp = TempDir::new().unwrap();
+        let mut loader = DiskLoader::new(loader_dir(&tmp)).unwrap();
+        let web = DerivedName::new("web", None);
+
+        let (first, got) = loader
+            .create_with_derived_name(unnamed_record(), &web, false)
+            .unwrap();
+        assert_eq!(got.name, "web");
+        assert_eq!(got.not_taken, None);
+
+        let (second, got) = loader
+            .create_with_derived_name(unnamed_record(), &web, false)
+            .unwrap();
+        assert_eq!(got.name, "web-1");
+        assert_eq!(got.instance, Some(1));
+        let Some((wanted, DerivedNameTaken::Held(holder))) = got.not_taken else {
+            panic!("the reply names the holder of `web`: {got:?}");
+        };
+        assert_eq!(wanted, "web");
+        assert_eq!(holder.id, first.session_id);
+
+        // A stopped holder keeps its name: the next create still walks on.
+        let mut stopped = loader.get(&first).unwrap().record().clone();
+        stopped.status = BoxState::Stopped;
+        loader.save(&first, &stopped).unwrap();
+        let (_, got) = loader
+            .create_with_derived_name(unnamed_record(), &web, false)
+            .unwrap();
+        assert_eq!(got.name, "web-2");
+
+        // A freed number is the smallest free one again, under any case.
+        loader.delete(&second).unwrap();
+        let (_, got) = loader
+            .create_with_derived_name(unnamed_record(), &DerivedName::new("WEB", None), false)
+            .unwrap();
+        assert_eq!(got.name, "web-1");
+
+        // A fresh instance never asks for the bare name.
+        let (_, got) = loader
+            .create_with_derived_name(unnamed_record(), &web, true)
+            .unwrap();
+        assert_eq!(got.name, "web-3");
+        assert_eq!(got.not_taken, None);
+    }
+
+    /// A reserved or box-id-form derived name is not taken: the create
+    /// walks on to `<name>-1` and says why.
+    #[test]
+    fn derived_name_takes_smallest_free_number_past_reserved_and_id_form() {
+        use crate::box_name::{DerivedName, DerivedNameTaken};
+        let tmp = TempDir::new().unwrap();
+        let mut loader = DiskLoader::new(loader_dir(&tmp)).unwrap();
+
+        let (_, got) = loader
+            .create_with_derived_name(unnamed_record(), &DerivedName::new("self", None), false)
+            .unwrap();
+        assert_eq!(got.name, "self-1");
+        assert_eq!(
+            got.not_taken,
+            Some(("self".to_string(), DerivedNameTaken::Reserved))
+        );
+
+        let id_form = "0190a5b2-7c3d-7e4f-8a1b-2c3d4e5f6a7b";
+        let (_, got) = loader
+            .create_with_derived_name(unnamed_record(), &DerivedName::new(id_form, None), false)
+            .unwrap();
+        assert_eq!(got.name, format!("{id_form}-1"));
+        assert_eq!(
+            got.not_taken,
+            Some((id_form.to_string(), DerivedNameTaken::BoxIdForm))
+        );
     }
 
     /// BOX-068: a box's spec is stored beside its record, in the box's
@@ -2359,6 +2679,115 @@ mod tests {
 
         loader.delete(&key).unwrap();
         assert!(!record_dir.join(SPEC_FILE).exists());
+    }
+
+    /// The permission bits of `path`.
+    #[cfg(unix)]
+    fn mode_of(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// Runs `f` with the process umask set to `mask`, then restores it.
+    /// The umask is process-wide, so the tests that read modes take a lock.
+    #[cfg(unix)]
+    fn with_umask<T>(mask: u16, f: impl FnOnce() -> T) -> T {
+        // `mode_t` is u32 on Linux and u16 on macOS. std links libc, so
+        // the symbol is there without a `libc` dependency.
+        #[cfg(target_os = "linux")]
+        type ModeT = u32;
+        #[cfg(not(target_os = "linux"))]
+        type ModeT = u16;
+        unsafe extern "C" {
+            fn umask(mask: ModeT) -> ModeT;
+        }
+        static UMASK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let mask = ModeT::from(mask);
+        let _guard = UMASK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // SAFETY: umask has no preconditions and cannot fail.
+        let old = unsafe { umask(mask) };
+        let out = f();
+        // SAFETY: as above.
+        unsafe { umask(old) };
+        out
+    }
+
+    /// BOX-232: under a permissive umask the stored spec is owner-only.
+    #[cfg(unix)]
+    #[test]
+    fn spec_json_is_written_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = TempDir::new().unwrap();
+        let spec_path = with_umask(0o022, || {
+            let mut loader = DiskLoader::new(loader_dir(&tmp)).unwrap();
+            let key = loader.create(sample_record()).unwrap();
+            let object = loader.get(&key).unwrap();
+            object.store_spec(br#"{"box":{"type":"session"}}"#).unwrap();
+            // A rewrite over a wide temporary file left by a crash is
+            // owner-only too.
+            let tmp_spec = object.root_path().as_utf8_path().join("spec.json.tmp");
+            std::fs::write(&tmp_spec, b"{}").unwrap();
+            std::fs::set_permissions(&tmp_spec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            object.store_spec(br#"{"box":{"type":"task"}}"#).unwrap();
+            object.spec_path()
+        });
+        assert_eq!(mode_of(spec_path.as_utf8_path().as_std_path()), 0o600);
+    }
+
+    /// BOX-232: under a permissive umask the sessions directory and each
+    /// box directory are created owner-only.
+    #[cfg(unix)]
+    #[test]
+    fn store_directories_are_created_owner_only() {
+        let tmp = TempDir::new().unwrap();
+        let root = loader_dir(&tmp).as_utf8_path().join("state");
+        let root_abs = DaemonAbsPath::try_new(root.as_str()).unwrap();
+        let box_dir = with_umask(0o022, || {
+            let mut loader = DiskLoader::new(root_abs).unwrap();
+            let key = loader.create(sample_record()).unwrap();
+            loader.get(&key).unwrap().root_path()
+        });
+        assert_eq!(mode_of(root.join("sessions").as_std_path()), 0o700);
+        assert_eq!(mode_of(box_dir.as_utf8_path().as_std_path()), 0o700);
+    }
+
+    /// BOX-232: a spec file and directories that an earlier release wrote
+    /// with the umask's mode are owner-only after the store opens.
+    #[cfg(unix)]
+    #[test]
+    fn store_open_tightens_an_existing_wide_spec_json() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = TempDir::new().unwrap();
+        let (sessions_dir, box_dir, spec_path) = {
+            let mut loader = DiskLoader::new(loader_dir(&tmp)).unwrap();
+            let key = loader.create(sample_record()).unwrap();
+            let object = loader.get(&key).unwrap();
+            object.store_spec(b"{}").unwrap();
+            (
+                loader_dir(&tmp).as_utf8_path().join("sessions"),
+                object.root_path().as_utf8_path().to_owned(),
+                object.spec_path().as_utf8_path().to_owned(),
+            )
+        };
+        let widen = |p: &camino::Utf8Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        widen(&spec_path, 0o644);
+        widen(&box_dir, 0o755);
+        widen(&sessions_dir, 0o755);
+
+        let loader = DiskLoader::new(loader_dir(&tmp)).unwrap();
+        assert_eq!(mode_of(spec_path.as_std_path()), 0o600);
+        assert_eq!(mode_of(box_dir.as_std_path()), 0o700);
+        assert_eq!(mode_of(sessions_dir.as_std_path()), 0o700);
+        assert_eq!(loader.index.iter().count(), 1);
+
+        // A path already tighter than owner-only is left as it is.
+        widen(&spec_path, 0o400);
+        DiskLoader::new(loader_dir(&tmp)).unwrap();
+        assert_eq!(mode_of(spec_path.as_std_path()), 0o400);
     }
 
     /// BOX-155, BOX-164: the box's output log sits beside its record, the
@@ -3161,6 +3590,19 @@ mod tests {
         }
     }
 
+    /// BCLI-058: the refusal of a name says box, not session, and keeps
+    /// the reason. `min box rename` reads this lead to exit 3.
+    #[test]
+    fn invalid_box_name_refusal_says_box() {
+        for bad in ["My_Box", "", "dot.ted"] {
+            let text = validate_session_name(bad)
+                .expect_err("the name is refused")
+                .to_string();
+            assert!(crate::box_name::NameRuleRefusal::is_text(&text), "{text}");
+            assert!(!text.contains("session"), "{text}");
+        }
+    }
+
     #[test]
     fn validate_session_name_rejects_empty_whitespace_and_control_chars() {
         for bad in ["", "   ", " leading", "trailing ", "a\tb", "x\ny"] {
@@ -3220,20 +3662,14 @@ mod tests {
             record.name = Some(name.to_string());
             let err = loader.create(record).unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput, "create `{name}`");
-            assert!(
-                err.to_string().contains("must not be a session id"),
-                "{err}"
-            );
+            assert!(err.to_string().contains("the form of a box id"), "{err}");
         }
         assert!(loader.keys().next().is_none());
 
         let key = loader.create(sample_record()).unwrap();
         let err = loader.rename(&key, uuid.to_string()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(
-            err.to_string().contains("must not be a session id"),
-            "{err}"
-        );
+        assert!(err.to_string().contains("the form of a box id"), "{err}");
         assert_eq!(loader.find_by_name("my-session").unwrap(), Some(key));
     }
 
@@ -3259,6 +3695,57 @@ mod tests {
         );
         // No session directory was created for the rejected name.
         assert!(loader.keys().next().is_none());
+    }
+
+    /// BOX-007: `self` addresses the calling box, so no box is created with
+    /// that name, in any case. Each case runs in its own store, so the
+    /// refusal cannot come from a name collision, and the same store then
+    /// files a box with an ordinary name: the refusal is of the name.
+    #[test]
+    fn create_refuses_the_name_self_and_files_nothing() {
+        for name in ["self", "SELF", "Self"] {
+            let tmp = TempDir::new().unwrap();
+            let mut loader = DiskLoader::new(loader_dir(&tmp)).unwrap();
+
+            let mut record = sample_record();
+            record.name = Some(name.to_string());
+            let err = loader.create(record).expect_err(name);
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "`{name}`: {err}");
+            assert!(err.to_string().contains("`self` is reserved"), "{err}");
+            assert!(loader.keys().next().is_none(), "`{name}` filed a box");
+            assert_eq!(loader.find_by_name(name).unwrap(), None);
+
+            let mut record = sample_record();
+            record.name = Some("selfish".to_string());
+            let key = loader.create(record).unwrap();
+            assert_eq!(loader.find_by_name("selfish").unwrap(), Some(key));
+        }
+    }
+
+    /// A box that already carries the name `self` (filed before creation
+    /// refused it) keeps working: a save that does not change the name is
+    /// not a rename, so the reserved list is not read.
+    #[test]
+    fn save_of_a_record_already_named_self_succeeds() {
+        let tmp = TempDir::new().unwrap();
+        let root = loader_dir(&tmp);
+        let dir = root.as_utf8_path().join("sessions").join("zzzzy");
+        std::fs::create_dir_all(dir.as_std_path()).unwrap();
+        let mut planted = sample_record();
+        planted.id = SessionId::from(uuid::Uuid::from_u128(0x5E1F));
+        planted.name = Some("self".to_string());
+        std::fs::write(
+            dir.join("record.json").as_std_path(),
+            serde_json_lenient::to_vec(&planted).unwrap(),
+        )
+        .unwrap();
+
+        let mut loader = DiskLoader::new(root).unwrap();
+        let key = loader.find_by_name("self").unwrap().expect("re-indexed");
+        let mut promoted = loader.get(&key).unwrap().record().clone();
+        promoted.status = BoxState::Active;
+        loader.save(&key, &promoted).unwrap();
+        assert_eq!(loader.get(&key).unwrap().record().status, BoxState::Active);
     }
 
     #[test]
@@ -4880,6 +5367,28 @@ mod tests {
         ]
     }
 
+    /// Any record other than `except`, in any state, whose name folds to
+    /// `name`: the records that refuse a written name (BOX-007).
+    fn model_any_holder(loader: &DiskLoader, name: &str, except: Option<SessionId>) -> bool {
+        all_records(loader).into_iter().any(|(key, r)| {
+            Some(*key.id()) != except
+                && r.name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+    }
+
+    /// Gives the record at `key` the name `name` past every name check,
+    /// as a store written before BOX-007 can hold two boxes of one name.
+    fn force_name(loader: &mut DiskLoader, key: &DiskBoxKey, name: &str) {
+        let mut record = loader.get(key).unwrap().record;
+        record.name = Some(name.to_string());
+        let short = loader.live_short(key).unwrap();
+        loader.write_record(&short, &record).unwrap();
+        loader.index.set_name(*key.id(), record.name);
+        loader.flush_index().unwrap();
+    }
+
     /// The running record other than `except` whose name folds to `name`.
     fn model_holder(
         loader: &DiskLoader,
@@ -4921,17 +5430,17 @@ mod tests {
                 } else {
                     base.to_string()
                 };
-                let holder = model_holder(loader, &name, None);
+                // BOX-007: any retained record of the name refuses it.
+                let held = model_any_holder(loader, &name, None);
                 let got = loader.create(named(&name));
-                match holder {
-                    Some(_) => assert_eq!(
+                if held {
+                    assert_eq!(
                         got.unwrap_err().kind(),
                         ErrorKind::AlreadyExists,
-                        "a running box holds `{name}`"
-                    ),
-                    None => {
-                        got.unwrap_or_else(|e| panic!("`{name}` is free: {e}"));
-                    }
+                        "a retained box has `{name}`"
+                    );
+                } else {
+                    got.unwrap_or_else(|e| panic!("`{name}` is free: {e}"));
                 }
             }
             NameOp::Stop(i) | NameOp::Exit(i) => {
@@ -4967,7 +5476,7 @@ mod tests {
                 let new_name = NAME_POOL[n];
                 let refused = new_name == "self"
                     || (record.name.as_deref() != Some(new_name)
-                        && model_holder(loader, new_name, Some(*key.id())).is_some());
+                        && model_any_holder(loader, new_name, Some(*key.id())));
                 let got = loader.rename(&key, new_name.to_string());
                 assert_eq!(got.is_err(), refused, "rename to `{new_name}`: {got:?}");
             }
@@ -4983,9 +5492,9 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(48))]
 
-        /// BOX-004: over every sequence of create, stop, exit, resume,
-        /// rename and reap on one host, no two running boxes share a name,
-        /// and a name held only by a stopped or exited box is reusable.
+        /// BOX-004, BOX-007: over every sequence of create, stop, exit,
+        /// resume, rename and reap on one host, no two running boxes share
+        /// a name, and a written name that any retained box has is refused.
         #[test]
         fn name_unique_among_running_on_host_reusable_after_stop(
             ops in prop::collection::vec(name_op(), 1..24),
@@ -5003,9 +5512,9 @@ mod tests {
         }
     }
 
-    /// BOX-004 by example: a stopped or exited box keeps its name, and a
-    /// new box reuses it. Resuming the first while the second runs is
-    /// refused.
+    /// BOX-004, BOX-007 by example: a stopped or exited box keeps its
+    /// name, and a new box cannot take it. Once the box is reaped, the
+    /// name is free.
     #[test]
     fn name_unique_among_running_on_host_reusable_after_stop_by_example() {
         let tmp = TempDir::new().unwrap();
@@ -5015,13 +5524,32 @@ mod tests {
             loader.create(named("DEV")).unwrap_err().kind(),
             ErrorKind::AlreadyExists
         );
-        set_state(&mut loader, &first, stopped());
-        let second = loader.create(named("dev")).unwrap();
-        set_state(&mut loader, &second, exited());
-        let third = loader.create(named("dev")).unwrap();
-        for key in [&first, &second, &third] {
-            assert_eq!(loader.get(key).unwrap().record.name.as_deref(), Some("dev"));
+        for state in [stopped(), exited()] {
+            set_state(&mut loader, &first, state);
+            assert_eq!(
+                loader.create(named("dev")).unwrap_err().kind(),
+                ErrorKind::AlreadyExists
+            );
         }
+        loader.delete(&first).unwrap();
+        let second = loader.create(named("dev")).unwrap();
+        assert_eq!(
+            loader.get(&second).unwrap().record.name.as_deref(),
+            Some("dev")
+        );
+    }
+
+    /// A store written before BOX-007 can keep a stopped box and a running
+    /// box of one name. Resuming the stopped one while the other runs is
+    /// refused.
+    #[test]
+    fn resume_of_a_legacy_shared_name_is_refused_while_another_runs() {
+        let tmp = TempDir::new().unwrap();
+        let mut loader = DiskLoader::new(loader_dir(&tmp)).unwrap();
+        let first = loader.create(named("dev")).unwrap();
+        set_state(&mut loader, &first, stopped());
+        let second = loader.create(named("dev-2")).unwrap();
+        force_name(&mut loader, &second, "dev");
         let mut resumed = loader.get(&first).unwrap().record;
         resumed.set_state(RecordState::Running);
         let err = loader.save(&first, &resumed).unwrap_err();
@@ -5037,9 +5565,12 @@ mod tests {
         let mut loader = DiskLoader::new(loader_dir(&tmp)).unwrap();
         assert_eq!(loader.find_by_name("dev").unwrap(), None);
 
+        // BOX-007 keeps a store from filing two boxes of one name, but a
+        // store written before it can hold them.
         let older = loader.create(named("dev")).unwrap();
         set_state(&mut loader, &older, stopped());
-        let newer = loader.create(named("dev")).unwrap();
+        let newer = loader.create(named("newer")).unwrap();
+        force_name(&mut loader, &newer, "dev");
         // The newer box runs: it answers.
         assert_eq!(loader.find_by_name("dev").unwrap(), Some(newer.clone()));
 
@@ -5055,7 +5586,8 @@ mod tests {
 
         // A stopped `Dev` does not hide a running `dev`: case folds
         // first, and the running box answers for either case.
-        let upper = loader.create(named("Dev")).unwrap();
+        let upper = loader.create(named("upper")).unwrap();
+        force_name(&mut loader, &upper, "Dev");
         set_state(&mut loader, &upper, stopped());
         set_state(&mut loader, &older, RecordState::Running);
         assert_eq!(loader.find_by_name("Dev").unwrap(), Some(older.clone()));
@@ -5092,9 +5624,137 @@ mod tests {
         std::fs::write(&index_file, legacy).unwrap();
 
         let loader = DiskLoader::new(root).unwrap();
-        assert_eq!(loader.find_by_name("dev").unwrap(), Some(key));
-        let rewritten = std::fs::read_to_string(&index_file).unwrap();
-        assert!(!rewritten.contains("name_to_id"), "{rewritten}");
+        assert_eq!(loader.find_by_name("dev").unwrap(), Some(key.clone()));
+        let rewritten: serde_json_lenient::Value =
+            serde_json_lenient::from_str(&std::fs::read_to_string(&index_file).unwrap()).unwrap();
+        assert_eq!(
+            rewritten["names"][key.id().to_string()],
+            "dev",
+            "{rewritten}"
+        );
+    }
+
+    /// The index shape a 0.7.x minimald reads: `name_to_id` is required,
+    /// and unknown keys are ignored.
+    #[derive(Deserialize)]
+    struct LegacyIndex {
+        short_to_id: BTreeMap<String, SessionId>,
+        name_to_id: BTreeMap<String, SessionId>,
+    }
+
+    /// An index this build writes parses as the legacy shape, so a data
+    /// volume this build used still boots under a 0.7.x guest minimald.
+    #[test]
+    fn index_written_now_parses_with_the_legacy_index_shape() {
+        let tmp = TempDir::new().unwrap();
+        let root = loader_dir(&tmp);
+        let mut loader = DiskLoader::new(root.clone()).unwrap();
+        let named_key = loader.create(named("dev")).unwrap();
+        let mut unnamed = named("unused");
+        unnamed.name = None;
+        let unnamed_key = loader.create(unnamed).unwrap();
+        drop(loader);
+
+        let text =
+            std::fs::read_to_string(root.as_utf8_path().join("sessions/index.json")).unwrap();
+        let legacy: LegacyIndex = serde_json_lenient::from_str(&text).unwrap();
+        assert_eq!(legacy.short_to_id.len(), 2, "{text}");
+        assert_eq!(
+            legacy.short_to_id.get(&short_of(&named_key)),
+            Some(named_key.id())
+        );
+        assert_eq!(
+            legacy.short_to_id.get(&short_of(&unnamed_key)),
+            Some(unnamed_key.id())
+        );
+        assert!(legacy.name_to_id.is_empty(), "{text}");
+        let value: serde_json_lenient::Value = serde_json_lenient::from_str(&text).unwrap();
+        assert_eq!(value["format_version"], INDEX_FORMAT_VERSION, "{text}");
+
+        // This build still opens what it wrote.
+        let loader = DiskLoader::new(root).unwrap();
+        assert_eq!(loader.find_by_name("dev").unwrap(), Some(named_key));
+    }
+
+    /// Every path under `root` with its mode and, for a file, its bytes.
+    #[cfg(unix)]
+    fn snapshot_tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, u32, Option<Vec<u8>>)> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(path) = stack.pop() {
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let bytes = meta.is_file().then(|| std::fs::read(&path).unwrap());
+            if meta.is_dir() {
+                for entry in std::fs::read_dir(&path).unwrap() {
+                    stack.push(entry.unwrap().path());
+                }
+            }
+            out.push((path, meta.permissions().mode(), bytes));
+        }
+        out.sort();
+        out
+    }
+
+    /// A store whose index a newer build wrote is refused on both open
+    /// paths, before any write: the tree keeps its bytes, its entries and
+    /// its modes, a loose mode the open would tighten included.
+    #[cfg(unix)]
+    #[test]
+    fn store_refuses_a_newer_format_and_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = TempDir::new().unwrap();
+        let root = loader_dir(&tmp);
+        let mut loader = DiskLoader::new(root.clone()).unwrap();
+        let key = loader.create(named("dev")).unwrap();
+        drop(loader);
+        let sessions = root.as_utf8_path().join("sessions");
+        let index_file = sessions.join("index.json");
+        let mut value: serde_json_lenient::Value =
+            serde_json_lenient::from_str(&std::fs::read_to_string(&index_file).unwrap()).unwrap();
+        let newer = INDEX_FORMAT_VERSION + 1;
+        value["format_version"] = newer.into();
+        std::fs::write(&index_file, value.to_string()).unwrap();
+        // A mode the open tightens, and an orphan the self-heal indexes:
+        // a refused open does neither.
+        std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir(sessions.join("abcde")).unwrap();
+        let before = snapshot_tree(root.as_utf8_path().as_std_path());
+
+        let Err(err) = DiskLoader::new(root.clone()) else {
+            panic!("an index with format version {newer} opened");
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        let refusal = NewerStateFormat::from_io(&err).expect("the error is the refusal");
+        assert_eq!(refusal.found, newer);
+        assert_eq!(refusal.state_dir, root.as_utf8_path());
+        assert_eq!(snapshot_tree(root.as_utf8_path().as_std_path()), before);
+
+        let err = BoxDir::find(&root, key.id()).unwrap_err();
+        assert_eq!(NewerStateFormat::from_io(&err), Some(refusal));
+        let err = check_state_format(root.as_utf8_path()).unwrap_err();
+        assert_eq!(NewerStateFormat::from_io(&err), Some(refusal));
+        assert_eq!(snapshot_tree(root.as_utf8_path().as_std_path()), before);
+    }
+
+    /// The text a person reads for a newer state format: it names the
+    /// state dir and both versions, and the next step.
+    #[test]
+    fn newer_state_format_refusal_text_is_pinned() {
+        let refusal = NewerStateFormat {
+            state_dir: "/home/u/.local/state/minimal".into(),
+            found: 2,
+        };
+        assert_eq!(
+            refusal.to_string(),
+            "A newer min wrote the box state in /home/u/.local/state/minimal. That state has \
+             format version 2. This min reads format version 1 or older, and it changed \
+             nothing. Install the newer min, then run your command again."
+        );
+        assert!(refusal.to_string().starts_with(NEWER_STATE_FORMAT_LEAD));
+        // An open with no index passes the check.
+        let tmp = TempDir::new().unwrap();
+        check_state_format(camino::Utf8Path::from_path(tmp.path()).unwrap()).unwrap();
     }
 
     proptest! {
@@ -5161,10 +5821,10 @@ mod tests {
         }
     }
 
-    /// BOX-010: a rename to a name a running box on the host holds, or to
-    /// `self`, is refused with exit 2, naming the holder or `self`. The
-    /// box, its name and its events stay as they were. A name only a
-    /// stopped box keeps is free.
+    /// BOX-007, BOX-010: a rename to a name another box on the host has,
+    /// in any state, is refused with exit 2, naming the holder. A rename
+    /// to `self` is refused with exit 3. The box, its name and its events
+    /// stay as they were.
     #[test]
     fn rename_to_running_held_name_or_self_refused_exit2_names_holder() {
         let tmp = TempDir::new().unwrap();
@@ -5189,10 +5849,11 @@ mod tests {
             assert_eq!(refusal.exit_code(), 2);
             assert_eq!(
                 refusal,
-                &crate::box_name::RenameRefusal::HeldByRunning {
+                &crate::box_name::RenameRefusal::Held {
                     name: new_name.to_string(),
                     holder: *holder.id(),
                     holder_name: "dev".to_string(),
+                    state: "running",
                 }
             );
             let text = err.to_string();
@@ -5208,8 +5869,12 @@ mod tests {
                 .get_ref()
                 .and_then(|e| e.downcast_ref::<crate::box_name::RenameRefusal>())
                 .expect("the refusal travels in the error");
-            assert_eq!(refusal, &crate::box_name::RenameRefusal::Reserved);
-            assert_eq!(refusal.exit_code(), 2);
+            assert!(
+                matches!(refusal, crate::box_name::RenameRefusal::NameRule(_)),
+                "{refusal:?}"
+            );
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert_eq!(refusal.exit_code(), 3);
             assert!(err.to_string().contains("`self`"), "{err}");
         }
 
@@ -5217,9 +5882,46 @@ mod tests {
         assert_eq!(all_records(&loader), records_before);
         assert_eq!(events_of(&loader, &renamed), events_before);
 
-        // A name only a stopped box keeps is free.
-        loader.rename(&renamed, "api".to_string()).unwrap();
-        assert_eq!(loader.find_by_name("api").unwrap(), Some(renamed));
+        // A name only a stopped box keeps is not free either.
+        let err = loader.rename(&renamed, "API".to_string()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(
+            err.get_ref()
+                .and_then(|e| e.downcast_ref::<crate::box_name::RenameRefusal>()),
+            Some(&crate::box_name::RenameRefusal::Held {
+                name: "API".to_string(),
+                holder: *retained.id(),
+                holder_name: "api".to_string(),
+                state: "stopped",
+            })
+        );
+        assert_eq!(all_records(&loader), records_before);
+    }
+
+    /// BOX-007: a create refuses a written name that a stopped or exited
+    /// box keeps, under any case, and files nothing.
+    #[test]
+    fn create_refuses_a_written_name_a_stopped_box_has() {
+        let tmp = TempDir::new().unwrap();
+        let mut loader = DiskLoader::new(loader_dir(&tmp)).unwrap();
+        let kept = loader.create(named("api")).unwrap();
+        for state in [stopped(), RecordState::Running] {
+            set_state(&mut loader, &kept, state);
+            let before = all_records(&loader);
+            let err = loader.create(named("Api")).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
+            assert!(err.to_string().contains("`api`"), "{err}");
+            assert_eq!(all_records(&loader), before);
+        }
+        // A bad name is refused before any record is read.
+        let err = loader.create(named("self")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(
+            err.get_ref()
+                .and_then(|e| e.downcast_ref::<crate::box_name::NameRuleRefusal>())
+                .is_some(),
+            "{err}"
+        );
     }
 
     /// One operation on box ids for `nothing_keys_on_box_name`.
@@ -5307,6 +6009,9 @@ mod tests {
             let index: serde_json_lenient::Value = serde_json_lenient::from_slice(&bytes).unwrap();
             let maps = index.as_object().unwrap();
             for (field, map) in maps {
+                if field == "format_version" {
+                    continue;
+                }
                 for map_key in map.as_object().unwrap().keys() {
                     prop_assert!(
                         is_valid_short(map_key) || SessionId::parse_str(map_key).is_ok(),

@@ -3,8 +3,10 @@
 //!
 //! `set` reads the value from the terminal or from standard input, never
 //! from an argument or an environment variable, and prints only the
-//! identifier. The item's access control lets the proxy binary read it
-//! without a prompt (BEP-051, `bep::store`). `list` prints metadata and no
+//! identifier. On macOS the item's access control lets the proxy binary read
+//! it without a prompt (BEP-051, `bep::store`). On Linux the store is Secret
+//! Service, where every program of the user reads the item, so no proxy path
+//! is checked or shown. `list` prints metadata and no
 //! value. Each `set` and `rm` logs one info line with the store and the
 //! identifier, never the value.
 
@@ -160,17 +162,129 @@ fn set_proxy(
     store
         .check_available()
         .context("min secret set did not read the value")?;
+    if !store.binds_program() {
+        return Ok(PathBuf::new());
+    }
     resolve().context("min secret set did not read the value")
 }
 
 /// Prompt on the terminal, with no echo.
+///
+/// The cursor waits after the prompt and nothing is drawn while the value is
+/// typed. After Return the line shows a random number of `*`, so the screen
+/// does not tell the value's length. Ctrl-C, Ctrl-D on an empty line and Esc
+/// cancel.
 fn read_terminal(id: &str) -> anyhow::Result<Zeroizing<String>> {
-    let value = inquire::Password::new(&format!("Value for {id}:"))
-        .without_confirmation()
-        .prompt()
-        .context("min secret set did not read the value from the terminal")?;
-    Ok(Zeroizing::new(value))
+    let mut stderr = std::io::stderr();
+    write!(stderr, "▸ Value for {id}: ").context(TERMINAL_READ_FAILED)?;
+    stderr.flush().context(TERMINAL_READ_FAILED)?;
+    let value = {
+        crossterm::terminal::enable_raw_mode().context(TERMINAL_READ_FAILED)?;
+        let _restore = RawModeGuard;
+        let mut value = Zeroizing::new(String::with_capacity(VALUE_CAPACITY));
+        loop {
+            let event = crossterm::event::read().context(TERMINAL_READ_FAILED)?;
+            let crossterm::event::Event::Key(key) = event else {
+                continue;
+            };
+            match hidden_key(&mut value, key) {
+                HiddenStep::More => {}
+                HiddenStep::Done => break Ok(value),
+                HiddenStep::Cancel => break Err(()),
+            }
+        }
+    };
+    match value {
+        Ok(value) => {
+            writeln!(stderr, "{}", "*".repeat(mask_len())).context(TERMINAL_READ_FAILED)?;
+            Ok(value)
+        }
+        Err(()) => {
+            writeln!(stderr).context(TERMINAL_READ_FAILED)?;
+            bail!("min secret set stopped: the value was not entered, and nothing was stored.")
+        }
+    }
 }
+
+/// The context of a terminal read that failed.
+const TERMINAL_READ_FAILED: &str = "min secret set did not read the value from the terminal";
+
+/// Leaves raw mode when the read ends, however it ends.
+struct RawModeGuard;
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+
+/// What a key does to a hidden read.
+#[derive(Debug, PartialEq, Eq)]
+enum HiddenStep {
+    /// Keep reading.
+    More,
+    /// Return the value.
+    Done,
+    /// Stop without a value.
+    Cancel,
+}
+
+/// Apply one key to the value being typed.
+fn hidden_key(value: &mut Zeroizing<String>, key: crossterm::event::KeyEvent) -> HiddenStep {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+    if key.kind == KeyEventKind::Release {
+        return HiddenStep::More;
+    }
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Enter => HiddenStep::Done,
+        KeyCode::Esc => HiddenStep::Cancel,
+        KeyCode::Char('c') if control => HiddenStep::Cancel,
+        KeyCode::Char('d') if control && value.is_empty() => HiddenStep::Cancel,
+        KeyCode::Char('u') if control => {
+            value.clear();
+            HiddenStep::More
+        }
+        KeyCode::Char(_) if control => HiddenStep::More,
+        KeyCode::Char(c) => {
+            // `String` frees its old buffer unzeroed when it grows, so grow
+            // it here: the old `Zeroizing` buffer is wiped when replaced.
+            if value.len() + c.len_utf8() > value.capacity() {
+                let mut grown = Zeroizing::new(String::with_capacity(
+                    (value.capacity() * 2).max(VALUE_CAPACITY),
+                ));
+                grown.push_str(value);
+                *value = grown;
+            }
+            value.push(c);
+            HiddenStep::More
+        }
+        KeyCode::Backspace => {
+            value.pop();
+            HiddenStep::More
+        }
+        _ => HiddenStep::More,
+    }
+}
+
+/// The number of `*` shown for an entered value: 8 to 16, drawn at random
+/// and unrelated to its length.
+fn mask_len() -> usize {
+    let mut byte = [0u8; 1];
+    // A failed draw shows the shortest mask, which still says nothing of the
+    // value.
+    let _ = getrandom::fill(&mut byte);
+    MASK_MIN + usize::from(byte[0]) % (MASK_MAX - MASK_MIN + 1)
+}
+
+/// The bytes a typed value starts with room for. Most values fit, so the
+/// buffer holding them is never copied.
+const VALUE_CAPACITY: usize = 512;
+
+/// The shortest mask.
+const MASK_MIN: usize = 8;
+/// The longest mask.
+const MASK_MAX: usize = 16;
 
 /// The refusals of `set` that come from its arguments alone.
 fn refuse_set_args(args: &SecretSetArgs) -> anyhow::Result<()> {
@@ -188,8 +302,8 @@ fn refuse_set_args(args: &SecretSetArgs) -> anyhow::Result<()> {
 pub(crate) struct Preset {
     /// The name `--preset` takes.
     pub name: &'static str,
-    /// The one upstream authority.
-    pub upstream: &'static str,
+    /// The one authority.
+    pub authority: &'static str,
     /// The header the value goes in.
     pub header: &'static str,
     /// The text before the value, if any.
@@ -200,31 +314,31 @@ pub(crate) struct Preset {
 pub(crate) const PRESETS: [Preset; 5] = [
     Preset {
         name: "anthropic",
-        upstream: "api.anthropic.com",
+        authority: "api.anthropic.com",
         header: "Authorization",
         prefix: Some("Bearer "),
     },
     Preset {
         name: "anthropic-api-key",
-        upstream: "api.anthropic.com",
+        authority: "api.anthropic.com",
         header: "x-api-key",
         prefix: None,
     },
     Preset {
         name: "cloudflare",
-        upstream: "mcp.cloudflare.com",
+        authority: "mcp.cloudflare.com",
         header: "Authorization",
         prefix: Some("Bearer "),
     },
     Preset {
         name: "linear",
-        upstream: "mcp.linear.app",
+        authority: "mcp.linear.app",
         header: "Authorization",
         prefix: Some("Bearer "),
     },
     Preset {
         name: "sentry",
-        upstream: "mcp.sentry.dev",
+        authority: "mcp.sentry.dev",
         header: "Authorization",
         prefix: Some("Sentry-Bearer "),
     },
@@ -245,14 +359,14 @@ fn requested_rule(args: &SecretSetArgs) -> anyhow::Result<Option<StoreRuleConfig
         };
         return Ok(Some(StoreRuleConfig {
             store: None,
-            upstream: vec![preset.upstream.to_owned()],
+            authorities: vec![preset.authority.to_owned()],
             header: Some(preset.header.to_owned()),
             prefix: preset.prefix.map(str::to_owned),
             basic_auth: None,
             action: None,
         }));
     }
-    if args.upstream.is_empty()
+    if args.authority.is_empty()
         && args.header.is_none()
         && args.prefix.is_none()
         && args.basic_auth.is_none()
@@ -261,7 +375,7 @@ fn requested_rule(args: &SecretSetArgs) -> anyhow::Result<Option<StoreRuleConfig
     }
     Ok(Some(StoreRuleConfig {
         store: None,
-        upstream: args.upstream.clone(),
+        authorities: args.authority.clone(),
         header: args.header.clone(),
         prefix: args.prefix.clone(),
         basic_auth: args.basic_auth.clone(),
@@ -286,13 +400,13 @@ fn check_new_rule(id: &str, rule: &StoreRuleConfig, path: &Path) -> anyhow::Resu
         {
             format!(
                 "{host} is under {entry}, and a secret can never be sent to {entry} or a name \
-                 under it. Run the command again with another --upstream."
+                 under it. Run the command again with another --authority."
             )
         }
         StoreRuleRefusal::ModuleHost { host }
         | StoreRuleRefusal::MinimalInfrastructure { host, .. } => {
             format!(
-                "a secret can never be sent to {host}. Run the command again with another --upstream."
+                "a secret can never be sent to {host}. Run the command again with another --authority."
             )
         }
         StoreRuleRefusal::DeniedHeader { header } => format!(
@@ -304,7 +418,7 @@ fn check_new_rule(id: &str, rule: &StoreRuleConfig, path: &Path) -> anyhow::Resu
         ),
         StoreRuleRefusal::Malformed { field, value } => {
             let (flag, shape) = match *field {
-                "upstream" => ("--upstream", "a host name or host:port"),
+                "authorities" => ("--authority", "a host name or host:port"),
                 "header" => ("--header", "an HTTP header name"),
                 "basic_auth" => ("--basic-auth", "user or password"),
                 _ => ("--prefix", "text without control characters"),
@@ -313,7 +427,7 @@ fn check_new_rule(id: &str, rule: &StoreRuleConfig, path: &Path) -> anyhow::Resu
                 "the {flag} value {value:?} is not {shape}. Run the command again with another {flag}."
             )
         }
-        StoreRuleRefusal::Incomplete => "a rule needs at least one --upstream, and either \
+        StoreRuleRefusal::Incomplete => "a rule needs at least one --authority, and either \
              --header or --basic-auth. Run the command again with both."
             .to_owned(),
     };
@@ -344,8 +458,8 @@ fn rule_lines(rule: &StoreRuleConfig) -> String {
         Some(StoreAction::Deny) => "deny",
     };
     format!(
-        "  upstream:  {}\n  injection: {}\n  consent:   {consent}",
-        rule.upstream.join(", "),
+        "  authorities: {}\n  injection:   {}\n  consent:     {consent}",
+        rule.authorities.join(", "),
         injection(rule)
     )
 }
@@ -364,11 +478,11 @@ fn rule_change(id: &str, path: &Path, current: &StoreRuleConfig, new: &StoreRule
 /// names them.
 fn rule_diff(current: &StoreRuleConfig, new: &StoreRuleConfig) -> String {
     let mut changes = Vec::new();
-    if current.upstream != new.upstream {
+    if current.authorities != new.authorities {
         changes.push(format!(
-            "upstream {} becomes {}",
-            current.upstream.join(", "),
-            new.upstream.join(", ")
+            "authorities {} becomes {}",
+            current.authorities.join(", "),
+            new.authorities.join(", ")
         ));
     }
     let (from, to) = (injection(current), injection(new));
@@ -569,18 +683,22 @@ pub(crate) fn run_set_with_rule(
     store
         .check_available()
         .context("min secret set did not read the value")?;
-    if !proxy.is_absolute() || !proxy.is_file() {
-        bail!(
-            "min secret set did not read the value: the Box Egress Proxy program is not at {}. \
-             Only that program can read the stored secret without a prompt. \
-             Set {} to the path of the `bep` program, and run the command again.",
-            proxy.display(),
-            bep::store::PROXY_BIN_ENV
-        );
+    // A store whose items name no program has no access control to point
+    // at the proxy, so the proxy path decides nothing there.
+    if store.binds_program() {
+        if !proxy.is_absolute() || !proxy.is_file() {
+            bail!(
+                "min secret set did not read the value: the Box Egress Proxy program is not at {}. \
+                 Only that program can read the stored secret without a prompt. \
+                 Set {} to the path of the `bep` program, and run the command again.",
+                proxy.display(),
+                bep::store::PROXY_BIN_ENV
+            );
+        }
+        // Review finding 4369438785: the access control trusts this program,
+        // so nobody but the current user or root can change it.
+        bep::store::check_proxy_binary(proxy).context("min secret set did not read the value")?;
     }
-    // Review finding 4369438785: the access control trusts this program, so
-    // nobody but the current user or root can change it.
-    bep::store::check_proxy_binary(proxy).context("min secret set did not read the value")?;
     let control = target.as_ref().and_then(|target| target.control);
     // BEP-079: the rule is checked, and any change confirmed, before the
     // value is read.
@@ -630,7 +748,7 @@ pub(crate) fn run_set_with_rule(
                 })?;
             tracing::info!(
                 id = %args.id,
-                upstream = %rule.upstream.join(", "),
+                authorities = %rule.authorities.join(", "),
                 file = %path.display(),
                 "secret-store rule written"
             );
@@ -643,7 +761,13 @@ pub(crate) fn run_set_with_rule(
         if matches!(e, StoreError::StagingLeft { .. }) {
             return Err(anyhow::Error::new(e));
         }
-        let mut message = format!("min secret set did not store {}", args.id);
+        // With no answer to the request, the store can still make the
+        // change, so "did not store" is not known.
+        let mut message = if matches!(e, StoreError::ChangeUnsettled { .. }) {
+            format!("min secret set cannot tell whether it stored {}", args.id)
+        } else {
+            format!("min secret set did not store {}", args.id)
+        };
         if let Some((path, snapshot)) = &snapshot {
             match crate::config::restore_config(snapshot) {
                 Ok(()) => {
@@ -670,13 +794,13 @@ pub(crate) fn run_set_with_rule(
     tracing::info!(store = store.name(), id = %args.id, "secret stored");
     writeln!(out, "{}", args.id)?;
     if let (Some(control), Some((_, rule, _, notice))) = (control, &mut write) {
-        recertify(control, &args.id, &rule.upstream, &mut **notice)?;
+        recertify(control, &args.id, &rule.authorities, &mut **notice)?;
     }
     Ok(())
 }
 
 /// Asks the proxy on `control` to re-certify its root after the rule for
-/// `id` was written, so a box created next trusts the rule's `upstream`
+/// `id` was written, so a box created next trusts the rule's `authorities`
 /// with no restart of the proxy (BEP-013, #2746). With no proxy running it
 /// says nothing, because `bep serve` issues its root from the current rules
 /// when it starts. A proxy that did not re-issue or publish the root is
@@ -684,7 +808,7 @@ pub(crate) fn run_set_with_rule(
 fn recertify(
     control: &Path,
     id: &str,
-    upstream: &[String],
+    authorities: &[String],
     notice: &mut dyn Write,
 ) -> anyhow::Result<()> {
     use crate::mint::{ControlClient, MintError};
@@ -697,7 +821,7 @@ fn recertify(
             );
             return Ok(());
         }
-        Err(MintError::NotRunning { path, error }) => {
+        Err(MintError::NotRunning { path, error, .. }) => {
             tracing::debug!(path = %path.display(), %error, "no proxy to re-certify its root; bep serve reads the rule when it starts");
             return Ok(());
         }
@@ -710,12 +834,12 @@ fn recertify(
         reason,
         "the proxy did not re-certify its root for the secret-store rule"
     );
-    let upstream = upstream.join(", ");
+    let authorities = authorities.join(", ");
     writeln!(
         notice,
         "min secret set saved the rule for {id}. \
-         The Box Egress Proxy did not update its root certificate for {upstream}: {reason}. \
-         A box created before the proxy updates its root certificate does not reach {upstream}."
+         The Box Egress Proxy did not update its root certificate for {authorities}: {reason}. \
+         A box created before the proxy updates its root certificate does not reach {authorities}."
     )?;
     Ok(())
 }
@@ -755,7 +879,7 @@ pub(crate) fn run_list(
         .list(proxy.unwrap_or(Path::new("")))
         .context("min secret list did not read the store")?;
     if items.is_empty() {
-        writeln!(out, "No secrets in the {} store.", store.name())?;
+        writeln!(out, "No secrets in {}.", store.place())?;
         return Ok(());
     }
     for (n, item) in items.iter().enumerate() {
@@ -763,8 +887,8 @@ pub(crate) fn run_list(
             writeln!(out)?;
         }
         let rule = rule_for(rules, store.name(), &item.id);
-        let (upstream, injection) = match rule {
-            Some(rule) => (rule.upstream.join(", "), injection(rule)),
+        let (authorities, injection) = match rule {
+            Some(rule) => (rule.authorities.join(", "), injection(rule)),
             None => (
                 "none (no [secret-store-rules] rule)".to_owned(),
                 "none".to_owned(),
@@ -777,23 +901,28 @@ pub(crate) fn run_list(
             Some(StoreAction::Deny) => "deny",
         };
         let access = match proxy {
+            _ if !store.binds_program() => PROXY_READS_AS_USER.to_owned(),
             Err(_) => "unknown".to_owned(),
             Ok(proxy) if item.proxy_access => format!("yes, {}", proxy.display()),
             Ok(_) => "no".to_owned(),
         };
         writeln!(out, "{}", item.id)?;
         writeln!(out, "  store:                 {}", store.name())?;
-        writeln!(out, "  upstream:              {upstream}")?;
+        writeln!(out, "  authorities:           {authorities}")?;
         writeln!(out, "  injection:             {injection}")?;
         writeln!(out, "  consent:               {consent}")?;
         writeln!(out, "  proxy reads it freely: {access}")?;
     }
-    if let Err(e) = proxy {
+    if let (true, Err(e)) = (store.binds_program(), proxy) {
         writeln!(out)?;
         writeln!(out, "min secret list shows proxy access as unknown: {e:#}")?;
     }
     Ok(())
 }
+
+/// The access column of `list` for a store where every program of the user
+/// reads every item, as in Secret Service.
+pub(crate) const PROXY_READS_AS_USER: &str = "yes, as every program you run can";
 
 /// The injection form of `rule`, as the list shows it.
 fn injection(rule: &StoreRuleConfig) -> String {
@@ -808,31 +937,205 @@ fn injection(rule: &StoreRuleConfig) -> String {
 }
 
 /// `min secret rm`.
-pub fn cmd_secret_rm(_global: &GlobalArgs, args: SecretRmArgs) -> anyhow::Result<()> {
-    run_rm(&HostStore, &args, &mut std::io::stdout().lock())
+pub fn cmd_secret_rm(global: &GlobalArgs, args: SecretRmArgs) -> anyhow::Result<()> {
+    let path = crate::config::user_config_path(global);
+    let can_ask = !global.no_input && std::io::stdin().is_terminal();
+    let id = args.id.clone();
+    let mut confirm = |rule: &str| confirm_rule_removal(&id, rule);
+    run_rm_with_rule(
+        &HostStore,
+        &args,
+        &mut std::io::stdout().lock(),
+        Some(RmRuleTarget {
+            path: &path,
+            can_ask,
+            confirm: &mut confirm,
+            notice: &mut std::io::stderr(),
+        }),
+    )
 }
 
-/// `rm` against `store`.
+/// Show `rule` on stderr and ask on the terminal whether to remove the
+/// secret `id` and its rule. The answer defaults to no.
+fn confirm_rule_removal(id: &str, rule: &str) -> anyhow::Result<bool> {
+    eprintln!("{rule}");
+    inquire::Confirm::new(&format!("Remove the secret {id} and its rule?"))
+        .with_default(false)
+        .prompt()
+        .context("min secret rm did not read the answer from the terminal")
+}
+
+/// Where `rm` finds the rule it removes with the item, and how it asks.
+pub(crate) struct RmRuleTarget<'a> {
+    /// The user-level client configuration.
+    pub path: &'a Path,
+    /// Whether a terminal can answer the question.
+    pub can_ask: bool,
+    /// Show the rule and ask the person at the terminal. `true` removes it.
+    pub confirm: &'a mut dyn FnMut(&str) -> anyhow::Result<bool>,
+    /// Where `--yes` says which rule it removes.
+    pub notice: &'a mut dyn Write,
+}
+
+/// `rm` against `store`, with no rule file: [`run_rm_with_rule`] with no
+/// configuration.
+#[cfg(test)]
 pub(crate) fn run_rm(
     store: &dyn SecretStore,
     args: &SecretRmArgs,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    check_id(RM, &args.id)?;
+    run_rm_with_rule(store, args, out, None)
+}
+
+/// `rm` against `store`. With `target`, the item's rule in the user's
+/// configuration goes with it: the `[secret-store-rules.<id>]` rule for
+/// this store, the one `set` writes. The organization's rules are not in
+/// that file, so they stay. Removing the rule needs a confirmation at the
+/// terminal or `--yes`. The rule is removed first and put back when the
+/// item is not removed, so the two go together or not at all.
+pub(crate) fn run_rm_with_rule(
+    store: &dyn SecretStore,
+    args: &SecretRmArgs,
+    out: &mut dyn Write,
+    target: Option<RmRuleTarget<'_>>,
+) -> anyhow::Result<()> {
+    let id = &args.id;
+    check_id(RM, id)?;
     check_store(RM, args.store.as_deref())?;
-    let removed = store
-        .remove(&args.id)
-        .with_context(|| format!("min secret rm did not remove {}", args.id))?;
-    if !removed {
+    let snapshot = match target {
+        None => None,
+        Some(target) => remove_rule_for_rm(store, args, target)?,
+    };
+    let removed = store.remove(id);
+    // Review finding 4759543025: when the store cannot say whether the item
+    // went, the rule stays removed. A rule with no item would hand its
+    // registration to the next `set` of this name, and an item with no rule
+    // is only refused at its next use.
+    if let (Err(e @ StoreError::ChangeUnsettled { .. }), Some((path, _))) = (&removed, &snapshot) {
+        tracing::warn!(%id, error = %e, "secret-store rule kept removed: the item's state is unknown");
+        let detail = e.to_string();
         bail!(
-            "There is no secret named {} in the {} store. Run `min secret list` to see the stored names.",
-            args.id,
-            store.name()
+            "min secret rm cannot tell whether it removed {id}: {}. It removed the rule for \
+             {id} from {path}. Run `min secret list` to see whether {id} is still stored.",
+            detail.trim_end_matches('.'),
+            path = path.display()
         );
     }
-    tracing::info!(store = store.name(), id = %args.id, "secret removed");
-    writeln!(out, "Removed {} from the {} store.", args.id, store.name())?;
+    let removed = removed.map_err(|e| {
+        let message = if matches!(e, StoreError::ChangeUnsettled { .. }) {
+            format!("min secret rm cannot tell whether it removed {id}")
+        } else {
+            format!("min secret rm did not remove {id}")
+        };
+        anyhow::Error::new(e).context(message)
+    });
+    // Owner ruling (Karl, 2026-12-01): with the item already gone, the
+    // rule that outlived it goes too, after the same confirmation, and
+    // `rm` says so. Putting it back would leave a rule nothing removes.
+    if let (Ok(false), Some((path, _))) = (&removed, &snapshot) {
+        tracing::info!(%id, file = %path.display(), "orphaned secret-store rule removed");
+        writeln!(out, "There was no secret named {id} in {}.", store.place())?;
+        writeln!(out, "Removed the rule for {id} from {}.", path.display())?;
+        return Ok(());
+    }
+    let failure = match removed {
+        Ok(true) => None,
+        Ok(false) => Some(anyhow::anyhow!(
+            "There is no secret named {id} in {}. Run `min secret list` to see the stored names.",
+            store.place()
+        )),
+        Err(e) => Some(e),
+    };
+    if let Some(failure) = failure {
+        let Some((path, snapshot)) = &snapshot else {
+            return Err(failure);
+        };
+        let failure = format!("{failure:#}");
+        let failure = failure.trim_end_matches('.');
+        bail!(match crate::config::restore_config(snapshot) {
+            Ok(()) => {
+                tracing::info!(%id, file = %path.display(), "secret-store rule restored");
+                format!(
+                    "{failure}. The rule for {id} in {} is back as it was.",
+                    path.display()
+                )
+            }
+            Err(restore) => {
+                tracing::warn!(%id, error = %restore, "secret-store rule not restored");
+                format!(
+                    "{failure}. min secret rm removed the rule for {id} from {path}, and did not \
+                     put it back: {restore:#}. If {path} has no [secret-store-rules.{id}] table \
+                     now, add it again to keep the rule.",
+                    path = path.display()
+                )
+            }
+        });
+    }
+    tracing::info!(store = store.name(), %id, "secret removed");
+    writeln!(out, "Removed {id} from {}.", store.place())?;
+    if let Some((path, _)) = &snapshot {
+        writeln!(out, "Removed the rule for {id} from {}.", path.display())?;
+    }
     Ok(())
+}
+
+/// Removes the rule for `args.id` that `rm` takes with the item, after the
+/// confirmation, and returns what the removal changed. `None` when the file
+/// holds no rule for the item in this store.
+fn remove_rule_for_rm(
+    store: &dyn SecretStore,
+    args: &SecretRmArgs,
+    target: RmRuleTarget<'_>,
+) -> anyhow::Result<Option<(PathBuf, crate::config::ConfigSnapshot)>> {
+    let id = &args.id;
+    let path = target.path;
+    // Review finding 4759543046: a file `rm` cannot read may hold the item's
+    // rule, and removing the item alone would leave that rule behind, so
+    // `rm` refuses and names the file.
+    let (_, rules) = crate::config::read_config_parts(path).with_context(|| {
+        format!(
+            "min secret rm removed nothing: it did not read the rules in {path}, which can hold \
+             the rule for {id}. Fix {path}, and run the command again",
+            path = path.display()
+        )
+    })?;
+    let Some(rule) = rules.get(id) else {
+        return Ok(None);
+    };
+    // A rule for another store with the same identifier is not this
+    // item's rule.
+    if rule.store.as_deref().unwrap_or(NATIVE_STORE) != store.name() {
+        return Ok(None);
+    }
+    let shown = format!(
+        "{} has a secret-store rule for {id}:\n{}",
+        path.display(),
+        rule_lines(rule)
+    );
+    if args.yes {
+        writeln!(
+            target.notice,
+            "min secret rm removes the rule for {id} in {} with the secret.",
+            path.display()
+        )?;
+    } else if !target.can_ask {
+        bail!(
+            "min secret rm removed nothing: it cannot ask you to confirm removing the rule.\n\
+             {shown}\n\
+             Run the command again with --yes to remove the secret and its rule."
+        );
+    } else if !(target.confirm)(&shown)? {
+        bail!("min secret rm removed nothing: the secret {id} and its rule are unchanged.");
+    }
+    let snapshot = crate::config::remove_store_rule(path, id, rule).with_context(|| {
+        format!(
+            "min secret rm removed nothing: it did not remove the rule for {id} from {}",
+            path.display()
+        )
+    })?;
+    tracing::info!(%id, file = %path.display(), "secret-store rule removed");
+    Ok(snapshot.map(|snapshot| (path.to_path_buf(), snapshot)))
 }
 
 #[cfg(test)]
@@ -840,6 +1143,93 @@ mod tests {
     use super::*;
     use bep::store::MemorySecretStore;
     use clap::Parser as _;
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+    fn type_keys(keys: &[KeyEvent]) -> (Zeroizing<String>, HiddenStep) {
+        let mut value = Zeroizing::new(String::new());
+        let mut last = HiddenStep::More;
+        for key in keys {
+            last = hidden_key(&mut value, *key);
+            if last != HiddenStep::More {
+                break;
+            }
+        }
+        (value, last)
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn hidden_read_takes_typed_keys_and_backspace_until_return() {
+        let (value, step) = type_keys(&[
+            key(KeyCode::Char('a')),
+            key(KeyCode::Char('b')),
+            key(KeyCode::Backspace),
+            key(KeyCode::Char('C')),
+            key(KeyCode::Enter),
+            key(KeyCode::Char('z')),
+        ]);
+        assert_eq!(step, HiddenStep::Done);
+        assert_eq!(value.as_str(), "aC");
+    }
+
+    #[test]
+    fn hidden_read_keeps_a_value_longer_than_its_first_buffer() {
+        let long: Vec<_> = std::iter::repeat_n(key(KeyCode::Char('é')), VALUE_CAPACITY)
+            .chain([key(KeyCode::Enter)])
+            .collect();
+        let (value, step) = type_keys(&long);
+        assert_eq!(step, HiddenStep::Done);
+        assert_eq!(value.as_str(), "é".repeat(VALUE_CAPACITY));
+    }
+
+    #[test]
+    fn hidden_read_ignores_key_releases_and_other_control_keys() {
+        let mut release = key(KeyCode::Char('x'));
+        release.kind = KeyEventKind::Release;
+        let (value, step) =
+            type_keys(&[release, ctrl('a'), key(KeyCode::Left), key(KeyCode::Enter)]);
+        assert_eq!(step, HiddenStep::Done);
+        assert_eq!(value.as_str(), "");
+    }
+
+    #[test]
+    fn hidden_read_clears_the_line_on_ctrl_u() {
+        let (value, _) = type_keys(&[
+            key(KeyCode::Char('a')),
+            ctrl('u'),
+            key(KeyCode::Char('b')),
+            key(KeyCode::Enter),
+        ]);
+        assert_eq!(value.as_str(), "b");
+    }
+
+    #[test]
+    fn hidden_read_cancels_on_ctrl_c_esc_and_ctrl_d_on_an_empty_line() {
+        assert_eq!(
+            type_keys(&[key(KeyCode::Char('a')), ctrl('c')]).1,
+            HiddenStep::Cancel
+        );
+        assert_eq!(type_keys(&[key(KeyCode::Esc)]).1, HiddenStep::Cancel);
+        assert_eq!(type_keys(&[ctrl('d')]).1, HiddenStep::Cancel);
+        assert_eq!(
+            type_keys(&[key(KeyCode::Char('a')), ctrl('d')]).1,
+            HiddenStep::More
+        );
+    }
+
+    #[test]
+    fn the_mask_length_is_bounded_and_unrelated_to_the_value() {
+        let lens: std::collections::BTreeSet<usize> = (0..400).map(|_| mask_len()).collect();
+        assert!(lens.iter().all(|n| (MASK_MIN..=MASK_MAX).contains(n)));
+        assert!(lens.len() > 1, "the mask length never varied: {lens:?}");
+    }
 
     fn set_args(argv: &[&str]) -> SecretSetArgs {
         let mut full = vec!["min", "secret", "set"];
@@ -1086,7 +1476,8 @@ mod tests {
         assert!(store.value("claude").is_none());
     }
 
-    /// A store that this host cannot use, as [`HostStore`] is off macOS.
+    /// A store that this host cannot use, as [`HostStore`] is on a host
+    /// that is neither macOS nor Linux.
     struct NoStore;
     impl SecretStore for NoStore {
         fn name(&self) -> &'static str {
@@ -1151,6 +1542,93 @@ mod tests {
         assert!(text.contains("no `minvmd` program is on PATH"), "{text}");
     }
 
+    /// A store where every program of the user reads every item, as
+    /// [`HostStore`] is on Linux.
+    #[derive(Default)]
+    struct UserWideStore(MemorySecretStore);
+    impl SecretStore for UserWideStore {
+        fn name(&self) -> &'static str {
+            NATIVE_STORE
+        }
+        fn set(&self, id: &str, value: &[u8], proxy: &Path) -> Result<(), StoreError> {
+            self.0.set(id, value, proxy)
+        }
+        fn list(&self, proxy: &Path) -> Result<Vec<bep::store::ItemInfo>, StoreError> {
+            self.0.list(proxy)
+        }
+        fn remove(&self, id: &str) -> Result<bool, StoreError> {
+            self.0.remove(id)
+        }
+        fn place(&self) -> String {
+            "Secret Service".to_owned()
+        }
+        fn binds_program(&self) -> bool {
+            false
+        }
+    }
+
+    // On Linux the store names no program, so `set` needs no proxy path,
+    // and `list` shows that every program of the user reads each item.
+    #[test]
+    fn secret_commands_on_a_store_that_names_no_program() {
+        let store = UserWideStore::default();
+        let proxy = set_proxy(&store, || panic!("the proxy path was resolved")).unwrap();
+        let mut out = Vec::new();
+        run_set(
+            &store,
+            &set_args(&["claude"]),
+            &proxy,
+            ValueSource::Stdin,
+            &mut no_terminal,
+            &mut &b"sk-ant-secret"[..],
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, b"claude\n");
+        assert_eq!(
+            store.0.value("claude").as_deref(),
+            Some(&b"sk-ant-secret"[..])
+        );
+
+        let none = tempfile::tempdir().unwrap();
+        let empty = std::env::join_paths([none.path()]).unwrap();
+        let missing = resolve_proxy(None, Some(&empty)).expect_err("no minvmd");
+        for proxy in [Ok(Path::new("/opt/minimal/bep")), Err(&missing)] {
+            let mut out = Vec::new();
+            run_list(&store, &StoreRules::new(), proxy, &mut out).unwrap();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                "claude
+  store:                 keychain
+  authorities:           none (no [secret-store-rules] rule)
+  injection:             none
+  consent:               none
+  proxy reads it freely: yes, as every program you run can
+"
+            );
+        }
+
+        // `rm` and an empty listing name Secret Service, where the item
+        // lives on Linux, not the store name a reference uses.
+        let args = SecretRmArgs {
+            id: "claude".into(),
+            store: None,
+            yes: false,
+        };
+        let mut out = Vec::new();
+        run_rm(&store, &args, &mut out).unwrap();
+        assert_eq!(out, b"Removed claude from Secret Service.\n");
+        let err = run_rm(&store, &args, &mut Vec::new()).expect_err("absent");
+        assert_eq!(
+            err.to_string(),
+            "There is no secret named claude in Secret Service. \
+             Run `min secret list` to see the stored names."
+        );
+        let mut out = Vec::new();
+        run_list(&store, &StoreRules::new(), Err(&missing), &mut out).unwrap();
+        assert_eq!(out, b"No secrets in Secret Service.\n");
+    }
+
     #[test]
     fn secret_set_refuses_gatehouse_store() {
         let (_dir, proxy) = proxy();
@@ -1175,6 +1653,7 @@ mod tests {
         let rm = SecretRmArgs {
             id: "claude".into(),
             store: Some("gatehouse".into()),
+            yes: false,
         };
         let text = format!("{:#}", run_rm(&store, &rm, &mut out).expect_err("refused"));
         assert!(text.starts_with("min secret rm refused"), "{text}");
@@ -1205,14 +1684,14 @@ mod tests {
         let rules: StoreRules = toml::from_str(
             r#"
             [claude]
-            upstream = ["api.anthropic.com"]
+            authorities = ["api.anthropic.com"]
             header = "Authorization"
             prefix = "Bearer "
             action = "ask"
 
             [linear]
             store = "onepassword"
-            upstream = ["mcp.linear.app"]
+            authorities = ["mcp.linear.app"]
             basic_auth = "password"
             "#,
         )
@@ -1226,21 +1705,21 @@ mod tests {
         let expected = format!(
             "claude
   store:                 keychain
-  upstream:              api.anthropic.com
+  authorities:           api.anthropic.com
   injection:             header Authorization, prefix \"Bearer \"
   consent:               ask
   proxy reads it freely: yes, {p}
 
 linear
   store:                 keychain
-  upstream:              none (no [secret-store-rules] rule)
+  authorities:           none (no [secret-store-rules] rule)
   injection:             none
   consent:               none
   proxy reads it freely: yes, {p}
 
 sentry
   store:                 keychain
-  upstream:              none (no [secret-store-rules] rule)
+  authorities:           none (no [secret-store-rules] rule)
   injection:             none
   consent:               none
   proxy reads it freely: no
@@ -1288,6 +1767,7 @@ sentry
         let args = SecretRmArgs {
             id: "claude".into(),
             store: None,
+            yes: false,
         };
         let mut out = Vec::new();
         run_rm(&store, &args, &mut out).unwrap();
@@ -1296,7 +1776,252 @@ sentry
         assert!(store.list(&proxy).unwrap().is_empty());
         // A second remove finds nothing, and says so.
         let err = run_rm(&store, &args, &mut Vec::new()).expect_err("absent");
-        assert!(err.to_string().contains("no secret named claude"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "There is no secret named claude in the keychain store. \
+             Run `min secret list` to see the stored names."
+        );
+    }
+
+    /// A config.toml with the rule `set` writes for `claude`, a rule for
+    /// another item, and a rule for `op` in another store.
+    const RM_RULES: &str = "[secret-store-rules.claude]\n\
+        authorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\n\n\
+        [secret-store-rules.other]\nauthorities = [\"api.example.com\"]\nheader = \"X-Key\"\n\n\
+        [secret-store-rules.op]\nstore = \"1password\"\n\
+        authorities = [\"api.openai.com\"]\nheader = \"Authorization\"\n";
+
+    fn rm_args(id: &str, yes: bool) -> SecretRmArgs {
+        SecretRmArgs {
+            id: id.into(),
+            store: None,
+            yes,
+        }
+    }
+
+    /// `rm` of `args` with the rule file at `path`, a terminal when
+    /// `can_ask`, and `answer` to the question. Returns the result, stdout,
+    /// the notice and the question shown, if any.
+    fn rm_with_rule(
+        store: &dyn SecretStore,
+        args: &SecretRmArgs,
+        path: &Path,
+        can_ask: bool,
+        answer: bool,
+    ) -> (anyhow::Result<()>, String, String, Option<String>) {
+        let mut out = Vec::new();
+        let mut notice = Vec::new();
+        let mut shown = None;
+        let mut confirm = |rule: &str| {
+            shown = Some(rule.to_owned());
+            Ok(answer)
+        };
+        let result = run_rm_with_rule(
+            store,
+            args,
+            &mut out,
+            Some(RmRuleTarget {
+                path,
+                can_ask,
+                confirm: &mut confirm,
+                notice: &mut notice,
+            }),
+        );
+        (
+            result,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(notice).unwrap(),
+            shown,
+        )
+    }
+
+    // gominimal/arch#209 (638b24f): `rm` removes the item and the rule
+    // `set` wrote for it, after a confirmation or with --yes. Off a
+    // terminal without --yes it changes nothing, and a rule for another
+    // item or another store stays.
+    #[test]
+    fn secret_rm_removes_its_rule_with_the_item() {
+        let (_dir, proxy) = proxy();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, RM_RULES).unwrap();
+        let store = MemorySecretStore::default();
+        set_from_stdin(&store, &["claude"], &proxy, "v").0.unwrap();
+
+        // No terminal and no --yes: refused, and nothing changes.
+        let (result, out, _, shown) =
+            rm_with_rule(&store, &rm_args("claude", false), &path, false, true);
+        let err = result.expect_err("refused");
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "min secret rm removed nothing: it cannot ask you to confirm removing the rule.\n\
+                 {} has a secret-store rule for claude:\n  authorities: api.anthropic.com\n  \
+                 injection:   header x-api-key\n  consent:     none\n\
+                 Run the command again with --yes to remove the secret and its rule.",
+                path.display()
+            )
+        );
+        assert!(out.is_empty() && shown.is_none());
+        assert!(store.value("claude").is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), RM_RULES);
+
+        // A no at the terminal: nothing changes.
+        let (result, _, _, shown) =
+            rm_with_rule(&store, &rm_args("claude", false), &path, true, false);
+        assert_eq!(
+            format!("{:#}", result.expect_err("declined")),
+            "min secret rm removed nothing: the secret claude and its rule are unchanged."
+        );
+        assert!(shown.unwrap().contains("authorities: api.anthropic.com"));
+        assert!(store.value("claude").is_some());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), RM_RULES);
+
+        // A yes: the item and its rule go, and the other rules stay.
+        let (result, out, notice, _) =
+            rm_with_rule(&store, &rm_args("claude", false), &path, true, true);
+        result.unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "Removed claude from the keychain store.\nRemoved the rule for claude from {}.\n",
+                path.display()
+            )
+        );
+        assert!(notice.is_empty());
+        assert!(store.value("claude").is_none());
+        let rules = written_rules(&path);
+        assert!(!rules.contains_key("claude"));
+        assert!(rules.contains_key("other") && rules.contains_key("op"));
+
+        // --yes off a terminal: one notice line, and no question.
+        std::fs::write(&path, RM_RULES).unwrap();
+        set_from_stdin(&store, &["claude"], &proxy, "v").0.unwrap();
+        let (result, _, notice, shown) =
+            rm_with_rule(&store, &rm_args("claude", true), &path, false, false);
+        result.unwrap();
+        assert!(shown.is_none());
+        assert_eq!(
+            notice,
+            format!(
+                "min secret rm removes the rule for claude in {} with the secret.\n",
+                path.display()
+            )
+        );
+        assert!(store.value("claude").is_none());
+        assert!(!written_rules(&path).contains_key("claude"));
+
+        // A rule for another store is not this item's: no question, and it
+        // stays.
+        set_from_stdin(&store, &["op"], &proxy, "v").0.unwrap();
+        let (result, out, _, shown) =
+            rm_with_rule(&store, &rm_args("op", false), &path, false, false);
+        result.unwrap();
+        assert!(shown.is_none());
+        assert_eq!(out, "Removed op from the keychain store.\n");
+        assert!(written_rules(&path).contains_key("op"));
+    }
+
+    // When the store refuses to remove the item, the rule is put back, so
+    // the item keeps its rule.
+    #[test]
+    fn secret_rm_puts_the_rule_back_when_the_item_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, RM_RULES).unwrap();
+        let (result, out, _, _) = rm_with_rule(
+            &RefusingStore,
+            &rm_args("claude", true),
+            &path,
+            false,
+            false,
+        );
+        let message = format!("{:#}", result.expect_err("refused"));
+        assert!(
+            message.starts_with("min secret rm did not remove claude"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&format!(
+                "The rule for claude in {} is back as it was.",
+                path.display()
+            )),
+            "{message}"
+        );
+        assert!(out.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), RM_RULES);
+    }
+
+    // BEP-053: an edit made to the file after the rule went is kept, and
+    // the message says the rule is not back and how to keep it.
+    #[test]
+    fn secret_rm_keeps_a_later_edit_when_the_item_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, RM_RULES).unwrap();
+        let store = EditingStore(path.clone());
+        let (result, out, _, _) =
+            rm_with_rule(&store, &rm_args("claude", true), &path, false, false);
+        let message = format!("{:#}", result.expect_err("refused"));
+        assert!(message.contains("did not put it back"), "{message}");
+        assert!(
+            message.ends_with(&format!(
+                "If {} has no [secret-store-rules.claude] table now, add it again to keep the rule.",
+                path.display()
+            )),
+            "{message}"
+        );
+        assert!(out.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# edited\n");
+    }
+
+    // Owner ruling (Karl, 2026-12-01): with the item already gone, `rm`
+    // removes the rule that outlived it, after the same confirmation, and
+    // says so. Off a terminal without --yes it still changes nothing.
+    #[test]
+    fn secret_rm_removes_an_orphaned_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, RM_RULES).unwrap();
+        let store = MemorySecretStore::default();
+
+        let (result, out, _, _) =
+            rm_with_rule(&store, &rm_args("claude", false), &path, false, false);
+        assert!(result.is_err());
+        assert!(out.is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), RM_RULES);
+
+        let (result, out, _, shown) =
+            rm_with_rule(&store, &rm_args("claude", false), &path, true, true);
+        result.unwrap();
+        assert!(shown.is_some(), "rm asks before it removes the rule");
+        assert_eq!(
+            out,
+            format!(
+                "There was no secret named claude in the keychain store.\n\
+                 Removed the rule for claude from {}.\n",
+                path.display()
+            )
+        );
+        let rules = written_rules(&path);
+        assert!(!rules.contains_key("claude"));
+        assert!(rules.contains_key("other"));
+    }
+
+    // With no rule for the item, `rm` asks nothing, off a terminal too.
+    #[test]
+    fn secret_rm_without_a_rule_asks_nothing() {
+        let (_dir, proxy) = proxy();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let store = MemorySecretStore::default();
+        set_from_stdin(&store, &["claude"], &proxy, "v").0.unwrap();
+        let (result, out, notice, shown) =
+            rm_with_rule(&store, &rm_args("claude", false), &path, false, false);
+        result.unwrap();
+        assert_eq!(out, "Removed claude from the keychain store.\n");
+        assert!(notice.is_empty() && shown.is_none());
+        assert!(!path.exists());
     }
 
     #[test]
@@ -1592,10 +2317,10 @@ attributes:
         crate::config::read_config_parts(path).expect("parses").1
     }
 
-    fn header_rule(upstream: &str, header: &str, prefix: Option<&str>) -> StoreRuleConfig {
+    fn header_rule(authority: &str, header: &str, prefix: Option<&str>) -> StoreRuleConfig {
         StoreRuleConfig {
             store: None,
-            upstream: vec![upstream.to_owned()],
+            authorities: vec![authority.to_owned()],
             header: Some(header.to_owned()),
             prefix: prefix.map(str::to_owned),
             basic_auth: None,
@@ -1607,8 +2332,8 @@ attributes:
     /// rule for another item.
     const EXISTING: &str = "# my settings\n\
         [secrets]\nacknowledge_full_breadth_unenrolled = true\n\n\
-        [secret-store-rules.claude]\nupstream = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\naction = \"ask\"\n\n\
-        [secret-store-rules.other]\nupstream = [\"api.example.com\"]\nbasic_auth = \"password\"\n";
+        [secret-store-rules.claude]\nauthorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\naction = \"ask\"\n\n\
+        [secret-store-rules.other]\nauthorities = [\"api.example.com\"]\nbasic_auth = \"password\"\n";
 
     #[test]
     fn secret_set_writes_user_level_store_rule() {
@@ -1617,12 +2342,12 @@ attributes:
         let path = dir.path().join("config.toml");
         let store = MemorySecretStore::default();
 
-        // A new file, from --upstream and --header with --prefix.
+        // A new file, from --authority and --header with --prefix.
         let (result, out) = set_with_rule(
             &store,
             &[
                 "linear-key",
-                "--upstream",
+                "--authority",
                 "mcp.linear.app",
                 "--header",
                 "Authorization",
@@ -1653,16 +2378,16 @@ attributes:
         assert!(accepted.contains_key("linear-key"));
         assert!(!std::fs::read_to_string(&path).unwrap().contains("piped"));
 
-        // Basic auth, with two upstreams, into a file with other settings.
+        // Basic auth, with two authorities, into a file with other settings.
         // The hand-set rule for `claude` and the rest of the file stay.
         std::fs::write(&path, EXISTING).unwrap();
         let (result, _) = set_with_rule(
             &store,
             &[
                 "basic",
-                "--upstream",
+                "--authority",
                 "a.example.com",
-                "--upstream",
+                "--authority",
                 "b.example.com:8443",
                 "--basic-auth",
                 "user",
@@ -1680,7 +2405,7 @@ attributes:
             rules.get("basic"),
             Some(&StoreRuleConfig {
                 store: None,
-                upstream: vec!["a.example.com".into(), "b.example.com:8443".into()],
+                authorities: vec!["a.example.com".into(), "b.example.com:8443".into()],
                 header: None,
                 prefix: None,
                 basic_auth: Some("user".into()),
@@ -1787,7 +2512,7 @@ attributes:
             ),
         ];
         assert_eq!(PRESETS.len(), expected.len());
-        for (name, upstream, header, prefix) in expected {
+        for (name, authority, header, prefix) in expected {
             let id = format!("key-{name}");
             let (result, _) = set_with_rule(
                 &store,
@@ -1800,7 +2525,7 @@ attributes:
             result.unwrap();
             assert_eq!(
                 written_rules(&path).get(&id),
-                Some(&header_rule(upstream, header, prefix)),
+                Some(&header_rule(authority, header, prefix)),
                 "{name}"
             );
         }
@@ -1809,7 +2534,7 @@ attributes:
             &["--header", "x"][..],
             &["--prefix", "x"],
             &["--basic-auth", "user"],
-            &["--upstream", "a.example.com"],
+            &["--authority", "a.example.com"],
         ] {
             let mut argv = vec!["min", "secret", "set", "claude", "--preset", "anthropic"];
             argv.extend_from_slice(flags);
@@ -1864,7 +2589,7 @@ attributes:
             (
                 &[
                     "k",
-                    "--upstream",
+                    "--authority",
                     "api.github.com",
                     "--header",
                     "Authorization",
@@ -1872,17 +2597,17 @@ attributes:
                 "api.github.com",
             ),
             (
-                &["k", "--upstream", "host.min.internal", "--header", "X-Key"],
+                &["k", "--authority", "host.min.internal", "--header", "X-Key"],
                 "host.min.internal",
             ),
             (
-                &["k", "--upstream", "api.example.com", "--header", "Cookie"],
+                &["k", "--authority", "api.example.com", "--header", "Cookie"],
                 "the header Cookie",
             ),
             (
                 &[
                     "k",
-                    "--upstream",
+                    "--authority",
                     "api.example.com",
                     "--header",
                     "Proxy-Authorization",
@@ -1892,17 +2617,17 @@ attributes:
             (
                 &[
                     "k",
-                    "--upstream",
+                    "--authority",
                     "https://api.example.com/",
                     "--header",
                     "X-Key",
                 ],
-                "--upstream value \"https://api.example.com/\"",
+                "--authority value \"https://api.example.com/\"",
             ),
             (
                 &[
                     "k",
-                    "--upstream",
+                    "--authority",
                     "api.example.com",
                     "--basic-auth",
                     "token",
@@ -1975,8 +2700,8 @@ attributes:
             shown,
             [format!(
                 "{} has a different secret-store rule for claude.\n\
-                 Current rule:\n  upstream:  api.anthropic.com\n  injection: header x-api-key\n  consent:   ask\n\
-                 New rule:\n  upstream:  api.anthropic.com\n  injection: header Authorization, prefix \"Bearer \"\n  consent:   ask",
+                 Current rule:\n  authorities: api.anthropic.com\n  injection:   header x-api-key\n  consent:     ask\n\
+                 New rule:\n  authorities: api.anthropic.com\n  injection:   header Authorization, prefix \"Bearer \"\n  consent:     ask",
                 path.display()
             )]
         );
@@ -2115,7 +2840,7 @@ attributes:
         std::fs::write(
             &path,
             "[secret-store-rules.claude]\nstore = \"keychain\"\n\
-             upstream = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\naction = \"deny\"\n",
+             authorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\naction = \"deny\"\n",
         )
         .unwrap();
         let store = MemorySecretStore::default();
@@ -2125,7 +2850,7 @@ attributes:
             &store,
             &set_args(&[
                 "claude",
-                "--upstream",
+                "--authority",
                 "api.example.com",
                 "--header",
                 "Authorization",
@@ -2160,7 +2885,7 @@ attributes:
             String::from_utf8(notice).unwrap(),
             format!(
                 "min secret set replaces the rule for claude in {}: \
-                 upstream api.anthropic.com becomes api.example.com, \
+                 authorities api.anthropic.com becomes api.example.com, \
                  and injection header x-api-key becomes header Authorization, prefix \"Bearer \".\n",
                 path.display()
             )
@@ -2184,8 +2909,130 @@ attributes:
             Ok(Vec::new())
         }
         fn remove(&self, _: &str) -> Result<bool, StoreError> {
-            Ok(false)
+            Err(StoreError::Refused {
+                store: NATIVE_STORE,
+                action: "remove the item",
+                detail: "the keychain is locked".into(),
+            })
         }
+    }
+
+    /// A store that refuses to remove the item after another program
+    /// edited the configuration at its path.
+    struct EditingStore(PathBuf);
+    impl SecretStore for EditingStore {
+        fn name(&self) -> &'static str {
+            NATIVE_STORE
+        }
+        fn set(&self, _: &str, _: &[u8], _: &Path) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn list(&self, _: &Path) -> Result<Vec<bep::store::ItemInfo>, StoreError> {
+            Ok(Vec::new())
+        }
+        fn remove(&self, _: &str) -> Result<bool, StoreError> {
+            std::fs::write(&self.0, "# edited\n").unwrap();
+            RefusingStore.remove("")
+        }
+    }
+
+    /// A store that gets no answer to a change.
+    struct UnansweredStore;
+    impl SecretStore for UnansweredStore {
+        fn name(&self) -> &'static str {
+            NATIVE_STORE
+        }
+        fn set(&self, _: &str, _: &[u8], _: &Path) -> Result<(), StoreError> {
+            Err(Self::unsettled())
+        }
+        fn list(&self, _: &Path) -> Result<Vec<bep::store::ItemInfo>, StoreError> {
+            Ok(Vec::new())
+        }
+        fn remove(&self, _: &str) -> Result<bool, StoreError> {
+            Err(Self::unsettled())
+        }
+    }
+    impl UnansweredStore {
+        fn unsettled() -> StoreError {
+            StoreError::ChangeUnsettled {
+                detail: "Secret Service did not answer in 60 s".into(),
+            }
+        }
+    }
+
+    // Review finding 4759543025: when the store cannot say whether the item
+    // went, `rm` keeps the rule removed and says the item's state is
+    // unknown, so no rule outlives its item.
+    #[test]
+    fn secret_rm_unsettled_keeps_the_rule_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, RM_RULES).unwrap();
+        let (result, out, _, _) = rm_with_rule(
+            &UnansweredStore,
+            &rm_args("claude", true),
+            &path,
+            false,
+            false,
+        );
+        assert_eq!(
+            format!("{:#}", result.expect_err("unsettled")),
+            format!(
+                "min secret rm cannot tell whether it removed claude: Secret Service did not \
+                 answer in 60 s. Secret Service can still make the change, or it made a part of \
+                 it. Run the command again. It removed the rule for claude from {}. Run `min \
+                 secret list` to see whether claude is still stored.",
+                path.display()
+            )
+        );
+        assert!(out.is_empty());
+        let rules = written_rules(&path);
+        assert!(!rules.contains_key("claude"));
+        assert!(rules.contains_key("other"));
+    }
+
+    // A change that got no answer can still be made, so neither command
+    // says that it changed nothing.
+    #[test]
+    fn secret_change_with_no_answer_says_the_outcome_is_unknown() {
+        let (_dir, proxy) = proxy();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, EXISTING).unwrap();
+        let (result, out) = set_with_rule(
+            &UnansweredStore,
+            &["claude", "--preset", "anthropic", "--yes"],
+            &proxy,
+            ValueSource::Stdin,
+            &path,
+            &mut no_confirm,
+        );
+        assert_eq!(
+            format!("{:#}", result.expect_err("no answer")),
+            format!(
+                "min secret set cannot tell whether it stored claude. The rule for claude in {} \
+                 is back as it was: Secret Service did not answer in 60 s. Secret Service can \
+                 still make the change, or it made a part of it. Run the command again.",
+                path.display()
+            )
+        );
+        assert!(out.is_empty());
+
+        let args = SecretRmArgs {
+            id: "claude".into(),
+            store: None,
+            yes: false,
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            format!(
+                "{:#}",
+                run_rm(&UnansweredStore, &args, &mut out).unwrap_err()
+            ),
+            "min secret rm cannot tell whether it removed claude: Secret Service did not answer \
+             in 60 s. Secret Service can still make the change, or it made a part of it. Run \
+             the command again."
+        );
     }
 
     #[test]
@@ -2322,7 +3169,7 @@ attributes:
             store,
             &set_args(&[
                 "openai",
-                "--upstream",
+                "--authority",
                 "api.openai.com",
                 "--header",
                 "Authorization",
@@ -2343,9 +3190,9 @@ attributes:
     }
 
     // BEP-013, #2746: after `set` writes a rule, it asks a running proxy to
-    // re-certify its root, so the next box trusts the upstream with no
+    // re-certify its root, so the next box trusts the authority with no
     // restart. A proxy that did not re-issue or publish the root is named
-    // with the upstream. With no proxy running, `set` prints nothing new.
+    // with the authority. With no proxy running, `set` prints nothing new.
     #[test]
     fn secret_set_asks_a_running_proxy_to_recertify() {
         let (_dir, proxy) = proxy();
@@ -2363,7 +3210,7 @@ attributes:
         assert_eq!(store.value("openai").as_deref(), Some(&b"piped"[..]));
 
         // A running proxy that did not publish: the rule stays saved, and
-        // the notice names the upstream.
+        // the notice names the authority.
         let dir = tempfile::tempdir().unwrap();
         let control = dir.path().join("control.sock");
         let asked = fake_proxy(

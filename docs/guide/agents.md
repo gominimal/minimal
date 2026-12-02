@@ -15,10 +15,10 @@ This documentation site is itself built and maintained using Claude Code inside 
 packages = ["claude-code", "base"]
 ```
 
-Then activate the session and run the agent inside it:
+Then start the session and run the agent inside it:
 
 ```shell
-$ min session activate --attach .
+$ min session start
 $ claude
 ```
 
@@ -48,10 +48,10 @@ patches = [
 ]
 ```
 
-Environment variables can be inherited from the host as well, under `[defaults.session.vars]`:
+Environment variables can be inherited from the host as well, under `[defaults.session.env_vars]`:
 
 ```toml
-[defaults.session.vars]
+[defaults.session.env_vars]
 ANTHROPIC_API_KEY = { inherit = true }
 ```
 

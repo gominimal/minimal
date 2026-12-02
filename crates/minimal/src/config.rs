@@ -35,7 +35,27 @@ pub fn resolve_minimal_config_dir(global: &GlobalArgs) -> PathBuf {
 pub fn read_client_config(
     global: &GlobalArgs,
 ) -> Result<boxes::client::config::Config, anyhow::Error> {
-    Ok(read_client_and_org_config(global, false)?.0)
+    let (config, lines) = read_client_config_with_diagnostics(global)?;
+    print_lines(&lines);
+    Ok(config)
+}
+
+/// [`read_client_config`], returning the organization-file error and the
+/// refused store rules as lines for the caller to show, and printing
+/// nothing: the `min dash` TUI owns the screen. A line is returned on the
+/// first read in a process only, as [`read_client_config`] prints it.
+pub fn read_client_config_with_diagnostics(
+    global: &GlobalArgs,
+) -> Result<(boxes::client::config::Config, Vec<String>), anyhow::Error> {
+    let (config, _, lines) = read_client_and_org_config(global, false)?;
+    Ok((config, lines))
+}
+
+/// Print `lines` on stderr, one to a line.
+fn print_lines(lines: &[String]) {
+    for line in lines {
+        eprintln!("{line}");
+    }
 }
 
 /// Read the client config and the `[secret-store-rules]` of the user and
@@ -59,17 +79,20 @@ pub fn read_client_config(
 pub fn read_client_config_and_store_rules(
     global: &GlobalArgs,
 ) -> Result<(boxes::client::config::Config, StoreRules), anyhow::Error> {
-    read_client_and_org_config(global, true)
+    let (config, rules, lines) = read_client_and_org_config(global, true)?;
+    print_lines(&lines);
+    Ok((config, rules))
 }
 
 /// [`read_client_config_and_store_rules`], with an organization file that
 /// is not read or does not parse fatal only when `org_required` is set.
 /// The merge is [`boxes::client::config::read_client_store_rules`], the
-/// same one `bep serve` redeems under.
+/// same one `bep serve` redeems under. It prints nothing: the lines for the
+/// person come back last, each on its first read in a process only.
 fn read_client_and_org_config(
     global: &GlobalArgs,
     org_required: bool,
-) -> Result<(boxes::client::config::Config, StoreRules), anyhow::Error> {
+) -> Result<(boxes::client::config::Config, StoreRules, Vec<String>), anyhow::Error> {
     let user = resolve_minimal_config_dir(global).join("config.toml");
     let org_path = Path::new(ORGANIZATION_CONFIG_PATH);
     let module_hosts = store_module_hosts();
@@ -79,36 +102,38 @@ fn read_client_and_org_config(
         store_deny_set(&module_hosts),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut lines = Vec::new();
     if let Some(e) = &read.organization_error {
         if org_required {
             anyhow::bail!("{e}");
         }
-        report_org_read_error_once(e);
+        lines.extend(org_read_error_once(e));
     }
     for path in [org_path, user.as_path()] {
-        print_refusals_once(&read.refused, path);
+        lines.extend(refusals_once(&read.refused, path));
     }
-    Ok((read.config, read.rules))
+    Ok((read.config, read.rules, lines))
 }
 
-/// Print, on its first call in this process, that the organization file
-/// was not read and that its secret-store rules do not apply.
-fn report_org_read_error_once(error: &boxes::client::config::ConfigError) {
-    static PRINTED: std::sync::Once = std::sync::Once::new();
+/// On its first call in this process, the text that says the organization
+/// file was not read and that its secret-store rules do not apply.
+fn org_read_error_once(error: &boxes::client::config::ConfigError) -> Option<String> {
+    static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     tracing::debug!(file = ORGANIZATION_CONFIG_PATH, %error, "organization config not read");
-    PRINTED.call_once(|| {
-        eprintln!(
-            "Minimal did not use {ORGANIZATION_CONFIG_PATH}: {error}\n\
-             The secret-store rules in that file do not apply to this command.\n\
-             Correct or remove {ORGANIZATION_CONFIG_PATH}, and then run the command again."
-        );
-    });
+    if REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    Some(format!(
+        "Minimal did not use {ORGANIZATION_CONFIG_PATH}: {error}\n\
+         The secret-store rules in that file do not apply to this command.\n\
+         Correct or remove {ORGANIZATION_CONFIG_PATH}, and then run the command again."
+    ))
 }
 
-/// Print the refusals in `refused` that name `path` on stderr, on the
-/// first read of `path` in this process only, and log one debug line
-/// naming each one.
-fn print_refusals_once(refused: &[boxes::core::bep::StoreRuleRefused], path: &Path) {
+/// The refusals in `refused` that name `path`, one line each, on the first
+/// read of `path` in this process only. It logs one debug line naming each
+/// one on every read.
+fn refusals_once(refused: &[boxes::core::bep::StoreRuleRefused], path: &Path) -> Vec<String> {
     static PRINTED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
     let first = PRINTED
@@ -125,11 +150,10 @@ fn print_refusals_once(refused: &[boxes::core::bep::StoreRuleRefused], path: &Pa
             .collect::<Vec<_>>(),
         "read [secret-store-rules]"
     );
-    if first {
-        for refusal in refused {
-            eprintln!("{refusal}");
-        }
+    if !first {
+        return Vec::new();
     }
+    refused.iter().map(ToString::to_string).collect()
 }
 
 /// Read the client config at `path` and take its `[secret-store-rules]`
@@ -176,8 +200,8 @@ pub fn user_config_path(global: &GlobalArgs) -> PathBuf {
     resolve_minimal_config_dir(global).join("config.toml")
 }
 
-/// What [`write_store_rule`] changed: the file it wrote, after any
-/// symlink, with its bytes before and after the write.
+/// What [`write_store_rule`] or [`remove_store_rule`] changed: the file it
+/// wrote, after any symlink, with its bytes before and after the write.
 /// [`restore_config`] puts the old bytes back.
 #[derive(Debug)]
 pub struct ConfigSnapshot {
@@ -255,14 +279,80 @@ pub fn write_store_rule(
     })
 }
 
+/// Remove the `[secret-store-rules.<id>]` rule from the client
+/// configuration at `path` (`min secret rm`). Every other line of the file
+/// stays as it is, and a `[secret-store-rules]` table that the removal
+/// leaves empty goes too. The file is replaced in one rename, so a failed
+/// write leaves the old file. A symlinked file is written at its target.
+/// Returns the file as it was before, or `None` when there is no file or
+/// no rule for `id` in it, and nothing was written.
+///
+/// `confirmed` is the rule the person agreed to remove. The file is read
+/// again here, and a rule for `id` that differs from it stays: the file
+/// changed after the confirmation.
+///
+/// # Errors
+///
+/// A file that is not read or does not parse, a rule for `id` that differs
+/// from `confirmed`, or a write that fails, naming the path.
+pub fn remove_store_rule(
+    path: &Path,
+    id: &str,
+    confirmed: &boxes::core::bep::StoreRuleConfig,
+) -> Result<Option<ConfigSnapshot>, anyhow::Error> {
+    let file = write_target(path);
+    let before = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => anyhow::bail!("read `{}`: {e}", path.display()),
+    };
+    let text = std::str::from_utf8(&before)
+        .map_err(|e| anyhow::anyhow!("parse `{}`: {e}", path.display()))?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| anyhow::anyhow!("parse `{}`: {e}", path.display()))?;
+    let key = boxes::core::bep::STORE_RULES_TABLE;
+    let Some(table) = doc
+        .get_mut(key)
+        .and_then(toml_edit::Item::as_table_like_mut)
+    else {
+        return Ok(None);
+    };
+    if !table.contains_key(id) {
+        return Ok(None);
+    }
+    let current = toml::from_str::<toml::Table>(text)
+        .ok()
+        .and_then(|doc| doc.get(key)?.get(id).cloned())
+        .and_then(|rule| rule.try_into::<boxes::core::bep::StoreRuleConfig>().ok());
+    if current.as_ref() != Some(confirmed) {
+        anyhow::bail!(
+            "the rule for {id} in `{}` changed after you confirmed its removal. Run the \
+             command again to see the rule it holds now",
+            path.display()
+        );
+    }
+    table.remove(id);
+    if table.is_empty() {
+        doc.remove(key);
+    }
+    let written = doc.to_string().into_bytes();
+    write_config_bytes(&file, &written)?;
+    Ok(Some(ConfigSnapshot {
+        file,
+        before: Some(before),
+        written,
+    }))
+}
+
 /// `rule` as a TOML table, with the fields in the order the docs show.
 fn store_rule_table(rule: &boxes::core::bep::StoreRuleConfig) -> toml_edit::Table {
     let mut table = toml_edit::Table::new();
     if let Some(store) = &rule.store {
         table.insert("store", toml_edit::value(store.as_str()));
     }
-    let upstream: toml_edit::Array = rule.upstream.iter().map(String::as_str).collect();
-    table.insert("upstream", toml_edit::value(upstream));
+    let authorities: toml_edit::Array = rule.authorities.iter().map(String::as_str).collect();
+    table.insert("authorities", toml_edit::value(authorities));
     for (key, field) in [
         ("header", &rule.header),
         ("prefix", &rule.prefix),
@@ -300,7 +390,7 @@ pub fn restore_config(snapshot: &ConfigSnapshot) -> Result<(), anyhow::Error> {
     };
     if now.as_deref() != Some(snapshot.written.as_slice()) {
         anyhow::bail!(
-            "`{}` changed after min secret set wrote the rule, so it was left as it is",
+            "`{}` changed after min secret changed the rule, so it was left as it is",
             path.display()
         );
     }
@@ -446,11 +536,11 @@ mod tests {
         std::fs::write(
             &path,
             "[secrets]\nacknowledge_full_breadth_unenrolled = true\n\n\
-             [secret-store-rules.claude]\nupstream = [\"api.anthropic.com\"]\n\
+             [secret-store-rules.claude]\nauthorities = [\"api.anthropic.com\"]\n\
              header = \"Authorization\"\nprefix = \"Bearer \"\n\n\
-             [secret-store-rules.gh]\nupstream = [\"api.github.com\"]\nheader = \"Authorization\"\n\n\
-             [secret-store-rules.host]\nupstream = [\"example.com\"]\nheader = \"Host\"\n\n\
-             [secret-store-rules.internal]\nupstream = [\"host.min.internal\"]\nheader = \"X-Key\"\n",
+             [secret-store-rules.gh]\nauthorities = [\"api.github.com\"]\nheader = \"Authorization\"\n\n\
+             [secret-store-rules.host]\nauthorities = [\"example.com\"]\nheader = \"Host\"\n\n\
+             [secret-store-rules.internal]\nauthorities = [\"host.min.internal\"]\nheader = \"X-Key\"\n",
         )
         .expect("write config.toml");
         let (config, rules) = read_config_parts(&path).expect("config.toml parses");
@@ -483,7 +573,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(
             &path,
-            "[secret-store-rules.claude]\nupstream = [\"api.anthropic.com\"]\n\
+            "[secret-store-rules.claude]\nauthorities = [\"api.anthropic.com\"]\n\
              header = \"Authorization\"\n",
         )
         .expect("write config.toml");
@@ -500,7 +590,7 @@ mod tests {
     fn sample_rule() -> boxes::core::bep::StoreRuleConfig {
         boxes::core::bep::StoreRuleConfig {
             store: None,
-            upstream: vec!["api.example.com".to_owned()],
+            authorities: vec!["api.example.com".to_owned()],
             header: Some("x-api-key".to_owned()),
             prefix: None,
             basic_auth: None,
@@ -540,6 +630,60 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "# mine\n");
     }
 
+    // `min secret rm`: the last rule goes with its table, other settings
+    // stay, and a file or rule that is not there changes nothing.
+    #[test]
+    fn remove_store_rule_keeps_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let rule = boxes::core::bep::StoreRuleConfig {
+            store: None,
+            authorities: vec!["api.anthropic.com".into()],
+            header: Some("x-api-key".into()),
+            prefix: None,
+            basic_auth: None,
+            action: None,
+        };
+        assert!(remove_store_rule(&path, "claude", &rule).unwrap().is_none());
+        assert!(!path.exists());
+        let text = "provider = \"local\"\n\n[secret-store-rules.claude]\n\
+                    authorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\n";
+        std::fs::write(&path, text).unwrap();
+        assert!(remove_store_rule(&path, "other", &rule).unwrap().is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let snapshot = remove_store_rule(&path, "claude", &rule)
+            .unwrap()
+            .expect("removed");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "provider = \"local\"\n"
+        );
+        restore_config(&snapshot).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    // BEP-053: a rule that changed after the confirmation stays, and the
+    // file is not written.
+    #[test]
+    fn remove_store_rule_keeps_a_rule_changed_after_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let confirmed = boxes::core::bep::StoreRuleConfig {
+            store: None,
+            authorities: vec!["api.anthropic.com".into()],
+            header: Some("x-api-key".into()),
+            prefix: None,
+            basic_auth: None,
+            action: None,
+        };
+        let text = "[secret-store-rules.claude]\nstore = \"1password\"\n\
+                    authorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\n";
+        std::fs::write(&path, text).unwrap();
+        let err = remove_store_rule(&path, "claude", &confirmed).expect_err("changed");
+        assert!(format!("{err:#}").contains("changed after you confirmed its removal"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
     /// BEP-079: an edit made after the rule write is not lost by the
     /// restore. The restore refuses and names the file.
     #[test]
@@ -550,7 +694,7 @@ mod tests {
         let snapshot = write_store_rule(&path, "claude", &sample_rule()).unwrap();
         std::fs::write(&path, "# edited\n").unwrap();
         let err = restore_config(&snapshot).expect_err("the file changed");
-        assert!(format!("{err:#}").contains("changed after min secret set wrote the rule"));
+        assert!(format!("{err:#}").contains("changed after min secret changed the rule"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# edited\n");
     }
 }

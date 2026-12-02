@@ -1,6 +1,6 @@
 //! `clap` argument definitions for the `min` CLI.
 
-use clap::{ArgGroup, Args, Subcommand, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 // Re-exported so the crate-root glob (`pub use cli::*`) keeps `Parser` in scope
 // for tests that call `Cli::try_parse_from`, exactly as the old single-module
 // layout did.
@@ -72,24 +72,19 @@ pub enum Command {
     // (BCLI-030) and takes the `min box list` flags. Not an oversight — do
     // not remove it.
     Ls(LsArgs),
-    /// Shut down the minimald daemon
-    //
-    // Stays top-level: it acts on the daemon backend, not on any session, and
-    // it is the daemon-lifecycle command people reach for. Documented as a
-    // deliberate exception in docs/reference/cli.md.
-    Stop(StopArgs),
-    /// Session management subcommands
+    // BCLI-042: no bare `min stop`. `min host stop` takes its place.
+    /// Session subcommands: the box commands for session boxes
     #[command(visible_alias = "sessions")]
     Session(SessionArgs),
     /// Loadout management subcommands
     #[command(visible_alias = "loadouts")]
     Loadout(LoadoutArgs),
-    /// Task subcommands: run declared project tasks in ephemeral sessions
+    /// Task subcommands: run the project's tasks, each in a box of its own
     #[command(visible_alias = "tasks")]
     Task(TaskArgs),
     /// Network subcommands: bring a box's services to the laptop
     Net(NetArgs),
-    /// Box subcommands: show what a box will get
+    /// Box subcommands: create, run, inspect, stop and remove boxes
     #[command(visible_alias = "boxes")]
     Box(BoxArgs),
     /// Host subcommands: the daemons on this machine that run boxes
@@ -163,8 +158,8 @@ pub enum Command {
     /// standard library is embedded in the `min` binary and is only refreshed
     /// or verified locally — its commit is not re-pinned. This leaves
     /// `minimal.toml` modified in your working tree (a diff to commit),
-    /// and the next `min session activate` materializes the new closure, which
-    /// can take several minutes on the first activate.
+    /// and the next `min session start` materializes the new closure, which
+    /// can take several minutes on the first start.
     ///
     /// This does not update the `min` binary itself; reinstall it with the
     /// installer to do that.
@@ -181,7 +176,7 @@ pub enum Command {
     /// Demo the client's activity spinner (development aid).
     ///
     /// Draws the same build-hold-fade spinner used by the file-upload
-    /// phases of `min session activate` so you can eyeball timing and layout
+    /// phases of `min session start` so you can eyeball timing and layout
     /// without triggering a real upload. Stops after `--seconds` or
     /// on Ctrl-C, whichever comes first. Debug builds only.
     #[cfg(debug_assertions)]
@@ -234,9 +229,9 @@ pub enum SessionCommand {
     /// `min box list` lists boxes. `--all` lists the session boxes of every
     /// project
     #[command(visible_alias = "ls")]
-    List(BoxListArgs),
-    /// Activate (create) a new session
-    Activate(ActivateArgs),
+    List(TypedBoxListArgs),
+    // BCLI-042: no `activate`, `destroy`, `exec`, `rename`, `policy`,
+    // `hooks` or `run` here. They fail as unknown commands.
     /// Create a box from a session entry of the project and attach this
     /// terminal to it. `--detach` creates the box, prints its id and returns
     Start(SessionStartArgs),
@@ -244,21 +239,6 @@ pub enum SessionCommand {
     /// attach to this project's running session box that has a terminal,
     /// else to its only stopped or exited one, which starts again
     Attach(AttachArgs),
-    /// Execute a command in an existing session
-    Exec(ExecArgs),
-    /// Run a declared task in an existing session
-    ///
-    /// The task runs in the named session's context, serviced by the daemon —
-    /// the counterpart to `min task run <task>`, which composes a task session
-    /// of its own instead of reusing one you already have.
-    Run(SessionRunArgs),
-    /// Destroy (terminate) a session
-    Destroy(DestroyArgs),
-    /// Rename an existing session
-    Rename(RenameArgs),
-    /// Print the effective networking policy for a session, as text or as
-    /// one JSON document (`-o json`)
-    Policy(PolicyArgs),
     /// Register a session as an SSH remote in Zed's settings
     ///
     /// Upserts an entry into the `ssh_connections` array of Zed's
@@ -280,9 +260,6 @@ pub enum SessionCommand {
     #[command(name = "setup-zed", verbatim_doc_comment)]
     #[command(hide = true)]
     SetupZed(SetupZedArgs),
-    /// List the lifecycle hooks composed into a session, and where each
-    /// was declared
-    Hooks(HooksArgs),
     /// Show what a session's terminal printed, from its start. `-f` keeps
     /// showing new output until the session is removed or the command is
     /// interrupted
@@ -301,7 +278,7 @@ pub enum SessionCommand {
 #[derive(Debug, Args)]
 pub struct SetupZedArgs {
     /// Session identifier (UUID, unique id prefix, or session name)
-    #[arg(add = completion::session_completer())]
+    #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub session: String,
     /// Zed settings file to edit (default: `~/.config/zed/settings.json`)
     #[arg(long, value_name = "FILE")]
@@ -309,62 +286,6 @@ pub struct SetupZedArgs {
     /// Print the connection entry as JSON instead of editing any file
     #[arg(long)]
     pub print: bool,
-}
-
-/// Args for `min session hooks`.
-#[derive(Debug, Args)]
-pub struct HooksArgs {
-    /// Session identifier (UUID, unique id prefix, or session name)
-    #[arg(add = completion::session_completer())]
-    pub session: String,
-    /// Emit the raw JSON the daemon returned instead of a table
-    #[arg(long)]
-    pub json: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct ExecArgs {
-    /// Session identifier (UUID, unique id prefix, or session name).
-    #[arg(add = completion::session_completer())]
-    pub session: String,
-    /// Command to execute in the session context
-    ///
-    /// A single argument is a shell command, run by the session's shell with
-    /// its pipes, globs and `$VAR` intact: `min session exec s 'echo $PWD'`.
-    /// Several arguments are an argv, quoted so the session sees exactly the
-    /// words you typed: `min session exec s sh -c 'echo A B'`.
-    #[arg(trailing_var_arg = true, required = true, num_args = 1..)]
-    pub command: Vec<String>,
-}
-
-#[derive(Debug, Args)]
-pub struct SessionRunArgs {
-    /// Session identifier (UUID, unique id prefix, or session name).
-    #[arg(add = completion::session_completer())]
-    pub session: String,
-    /// Name of a task declared in the session project's minimal.toml
-    pub task: String,
-}
-
-#[derive(Debug, Args)]
-pub struct PolicyArgs {
-    /// Session identifier (UUID, unique id prefix, or session name)
-    #[arg(add = completion::session_completer())]
-    pub session: String,
-    /// Write one JSON document instead of text (the default)
-    #[arg(short = 'o', long = "output", value_enum)]
-    pub output: Option<PolicyOutputFormat>,
-}
-
-/// The rendering `min session policy` writes. One value today — `json`, the
-/// machine-readable shape — beside the text default; an `output` enum rather
-/// than a bare `--json` flag so a second format lands beside the first
-/// instead of accreting flags.
-#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
-pub enum PolicyOutputFormat {
-    /// One JSON document, `min/v1/session-policy`, with each live mapping's
-    /// `pending` state carried
-    Json,
 }
 
 /// The typed failure a machine-output run fails its walk into: the
@@ -384,7 +305,7 @@ pub struct MachineModeFailure {
     /// The failure's kind: a name a script branches on — the
     /// architecture's codes, `not_found` for a missing thing (with the
     /// kind of thing that was missing in the message and the hint),
-    /// `daemon_unreachable`, `policy_unavailable` — never a single
+    /// `policy_unavailable` — never a single
     /// command's own spelling.
     code: &'static str,
     message: String,
@@ -485,7 +406,7 @@ pub enum BoxCommand {
     List(BoxListArgs),
     /// Show one box: its id, name, type, parent, project, state, how it
     /// ended, the identity it runs under, and its provider and host.
-    /// `--network` shows the box's network section in its place
+    /// `--network` shows the box's effective network policy in its place
     Show(BoxShowArgs),
     /// Stop a running box and keep it: its record, its events and its
     /// files stay until `min box rm` removes them. `--force` kills every
@@ -559,6 +480,7 @@ pub enum BoxCommand {
 pub struct BoxLogsArgs {
     /// The box: its id, the start of its id, or its name, as `min box list`
     /// prints them
+    #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
     /// Show the output so far, then keep showing new output as the box
     /// writes it, until the box is removed or the command is interrupted
@@ -595,10 +517,11 @@ pub struct BoxLogsExecArgs {
 pub struct BoxEventsArgs {
     /// The box: its id, the start of its id, or its name, as `min box list`
     /// prints them
+    #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: Option<String>,
     /// Show the events of every child box of this box together, in time
     /// order, each event naming its box
-    #[arg(long, value_name = "BOX")]
+    #[arg(long, value_name = "BOX", add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub parent: Option<String>,
     /// Write each event as one JSON object on its own line
     #[arg(short = 'o', long = "output", value_enum)]
@@ -738,13 +661,40 @@ pub enum TypeOutputFormat {
     Toml,
 }
 
-// BOX-158 (BCLI-001, BCLI-051): `min box list [--all] [-o json]`.
+// BOX-158 (BCLI-001, BCLI-051): `min box list [--all] [-o json]`, and
+// BCLI-026's `--type <name>` and `--parent <box>`.
 #[derive(Debug, Args)]
 pub struct BoxListArgs {
     /// List the boxes of every project, not only the boxes of the current
     /// project
     #[arg(long)]
     pub all: bool,
+    /// List only the boxes of this type, such as `session` or `task`
+    #[arg(long = "type", value_name = "TYPE", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub box_type: Option<String>,
+    /// List only the child boxes of this box: its id, the start of its id,
+    /// or its name
+    #[arg(long, value_name = "BOX", add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub parent: Option<String>,
+    /// Write the boxes as a JSON array, one object for each box, and
+    /// nothing else
+    #[arg(short = 'o', long = "output", value_enum)]
+    pub output: Option<BoxListOutputFormat>,
+}
+
+// BCLI-030: `min session list` and `min task list` are `min box list` for
+// one Box Type, so they take the flags of `min box list` except `--type`,
+// which the noun fixes.
+#[derive(Debug, Args)]
+pub struct TypedBoxListArgs {
+    /// List the boxes of every project, not only the boxes of the current
+    /// project
+    #[arg(long)]
+    pub all: bool,
+    /// List only the child boxes of this box: its id, the start of its id,
+    /// or its name
+    #[arg(long, value_name = "BOX", add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    pub parent: Option<String>,
     /// Write the boxes as a JSON array, one object for each box, and
     /// nothing else
     #[arg(short = 'o', long = "output", value_enum)]
@@ -763,15 +713,19 @@ pub enum BoxListOutputFormat {
 pub struct BoxShowArgs {
     /// The box: its id, the start of its id, or its name, as `min box list`
     /// prints them
+    #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
-    /// Show only the box's `[network]` section, as the box was created
-    /// with it: its network mode, ingress and egress, with the flags of
-    /// the command that created it applied
+    /// Show the box's effective network policy in place of the box: the
+    /// ingress and egress rules in force, and the ports the box published
+    /// while it runs. With `-o json`, write it as one JSON document. `-o
+    /// yaml` is not available with this flag
     #[arg(long)]
     pub network: bool,
     /// Write the box and its running commands in this format instead of
-    /// text
-    #[arg(short = 'o', long = "output", value_enum, conflicts_with = "network")]
+    /// text. With `--network`, only `json` is available
+    // BCLI-025: `--network` takes `-o json`, and `cmd_box_show` refuses
+    // `-o yaml` with it as a usage error.
+    #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxShowOutputFormat>,
 }
 
@@ -792,6 +746,7 @@ pub enum BoxShowOutputFormat {
 pub struct BoxStopArgs {
     /// The box: its id, the start of its id, or its name, as `min box list`
     /// prints them
+    #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
     /// Kill every process in the box at once, with no grace period
     #[arg(long)]
@@ -807,6 +762,7 @@ pub struct BoxStopArgs {
 pub struct BoxRestartArgs {
     /// The box: its id, the start of its id, or its name, as `min box list`
     /// prints them
+    #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
 }
 
@@ -816,6 +772,7 @@ pub struct BoxAttachArgs {
     /// The box: its id, the start of its id, its name, or
     /// provider/host/name, as `min box list` prints them. Omit it to attach
     /// to this project's box
+    #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: Option<String>,
     /// Attach to a command that `min box exec -t` started in the box, by the
     /// exec id it printed. Needs a box
@@ -828,6 +785,7 @@ pub struct BoxAttachArgs {
 pub struct BoxResumeArgs {
     /// The box: its id, the start of its id, its name, or
     /// provider/host/name, as `min box list` prints them
+    #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
 }
 
@@ -836,6 +794,7 @@ pub struct BoxResumeArgs {
 pub struct BoxRmArgs {
     /// The box: its id, the start of its id, or its name, as `min box list`
     /// prints them
+    #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
     /// Remove a running box too: stop it at once, then remove it
     #[arg(long)]
@@ -848,6 +807,7 @@ pub struct BoxRmArgs {
 pub struct BoxWaitArgs {
     /// The box: its id, the start of its id, or its name, as `min box list`
     /// prints them
+    #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
     /// Stop waiting after this long: a number of seconds, or a number
     /// followed by s, m or h, such as 30s, 5m or 1h. The box keeps running,
@@ -859,6 +819,19 @@ pub struct BoxWaitArgs {
     /// running or ended
     #[arg(long = "exec", value_name = "EXEC_ID")]
     pub exec: Option<String>,
+    /// When the box ends, write how it ended in this format on stdout
+    // BCLI-013, BCLI-033: one `min/v1/wait` object. An exec has no such
+    // object, so `--exec` refuses the flag.
+    #[arg(short = 'o', long = "output", value_enum, conflicts_with = "exec")]
+    pub output: Option<BoxWaitOutputFormat>,
+}
+
+/// The formats `min box wait` writes, beside text.
+// BCLI-033: the format carries one `min/v1/wait` object.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum BoxWaitOutputFormat {
+    /// JSON: one object that lists how the box ended
+    Json,
 }
 
 // BOX-149 (BCLI-053): `min box exec <box> [-t|--detach] [--timeout <d>] -- <cmd>`.
@@ -866,6 +839,7 @@ pub struct BoxWaitArgs {
 pub struct BoxExecArgs {
     /// The box: its id, the start of its id, or its name, as `min box list`
     /// prints them
+    #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
     /// Give the command a terminal and connect this terminal to it. The
     /// command's exec id is printed on stderr
@@ -887,8 +861,10 @@ pub struct BoxExecArgs {
 }
 
 /// Why `min box exec` ran no command in the box: `-t` without a terminal
-/// (exit 2), the box is not running (BOX-149, exit 2), or its spec turns
-/// exec off (BOX-153, exit 5). `target` is the box as the user named it.
+/// (exit 2), the box is not running or stopped before the command started
+/// (BOX-149, exit 2), its spec turns exec off (BOX-153, exit 5), or the
+/// box's network rules could not be applied to the command (NET-079, exit
+/// 5). `target` is the box as the user named it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoxExecRefusal {
     /// `-t` ran with a stdin that is not a terminal, so nothing started.
@@ -914,6 +890,20 @@ pub enum BoxExecRefusal {
         /// The box as the user named it.
         target: String,
     },
+    /// The box stopped after the exec reached it, before the command
+    /// started. Exit 2.
+    StoppedBeforeStart {
+        /// The box as the user named it.
+        target: String,
+    },
+    /// The box's host could not apply the box's network rules to the
+    /// command, so the command never started. Exit 5.
+    NetworkRulesNotApplied {
+        /// The box as the user named it.
+        target: String,
+        /// The error the host met, as the daemon's injection reported it.
+        cause: String,
+    },
 }
 
 impl BoxExecRefusal {
@@ -922,8 +912,12 @@ impl BoxExecRefusal {
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::NoTerminal { .. } | Self::NotRunning { .. } => 2,
-            Self::ExecDisabled { .. } | Self::SpecUnreadable { .. } => 5,
+            Self::NoTerminal { .. } | Self::NotRunning { .. } | Self::StoppedBeforeStart { .. } => {
+                2
+            }
+            Self::ExecDisabled { .. }
+            | Self::SpecUnreadable { .. }
+            | Self::NetworkRulesNotApplied { .. } => 5,
         }
     }
 
@@ -935,6 +929,8 @@ impl BoxExecRefusal {
             Self::NotRunning { .. } => "not running",
             Self::ExecDisabled { .. } => "exec disabled",
             Self::SpecUnreadable { .. } => "spec unreadable",
+            Self::StoppedBeforeStart { .. } => "stopped before start",
+            Self::NetworkRulesNotApplied { .. } => "network rules not applied",
         }
     }
 }
@@ -960,6 +956,15 @@ impl std::fmt::Display for BoxExecRefusal {
             Self::SpecUnreadable { target } => write!(
                 f,
                 "{target} does not allow exec: its spec cannot be read, so exec stays off."
+            ),
+            Self::StoppedBeforeStart { target } => {
+                write!(f, "{target} stopped before the command started.")
+            }
+            Self::NetworkRulesNotApplied { target, cause } => write!(
+                f,
+                "Did not run the command in {target}: the host could not apply the \
+                 box's network rules to it: {cause}. If it keeps failing, run \
+                 `min bug` to collect a diagnostic bundle."
             ),
         }
     }
@@ -1101,6 +1106,7 @@ impl std::error::Error for BoxExecTimedOut {}
 pub struct BoxRenameArgs {
     /// The box: its id, the start of its id, or its name, as `min box list`
     /// prints them
+    #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: String,
     /// The new name for the box
     pub new_name: String,
@@ -1117,7 +1123,7 @@ pub struct BoxPruneArgs {
     pub older_than: Option<std::time::Duration>,
     /// Remove only the child boxes of this box: its id, the start of its
     /// id, or its name
-    #[arg(long, value_name = "BOX")]
+    #[arg(long, value_name = "BOX", add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub parent: Option<String>,
     /// Remove the boxes without asking first
     #[arg(long, short)]
@@ -1155,10 +1161,11 @@ pub struct BoxAuditArgs {
     /// The box: its id, or its name. A name reads the running box of that
     /// name, else the newest box created under it. `self` is the box this
     /// command runs in
+    #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: Option<String>,
     /// Show the records of every child box of this box (an id, a name or
     /// `self`) together, each record naming its box
-    #[arg(long, value_name = "BOX")]
+    #[arg(long, value_name = "BOX", add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub parent: Option<String>,
     /// Write each record as one JSON line, as the proxy wrote it
     #[arg(short = 'o', long = "output", value_enum)]
@@ -1185,6 +1192,7 @@ pub struct BoxSpecArgs {
     /// start of its id, or its name, as `min box list` prints them. With
     /// none, show the project's proxy rows. Use --repo-dir to name another
     /// project
+    #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub target: Option<String>,
     /// The format of an entry's or a box's spec (default: toml)
     #[arg(short = 'o', long = "output", value_enum)]
@@ -1237,7 +1245,7 @@ pub enum TaskCommand {
     /// Run a declared task in a task box
     ///
     /// Creates a box for the project (named `<task>-<n>`), uploads the
-    /// project like `min session activate`, runs the task inside it, and
+    /// project like `min session start`, runs the task inside it, and
     /// exits with the task's exit code.
     ///
     /// The task runs without a terminal. A piped or redirected stdin goes to
@@ -1275,7 +1283,7 @@ pub enum TaskCommand {
     /// `min box list` lists boxes. A task that ended shows its exit code,
     /// as `exited (exit 3)`, until `min box prune` removes it. `--all`
     /// lists the tasks of every project
-    List(BoxListArgs),
+    List(TypedBoxListArgs),
     /// Show what a task printed, from its start. `-f` keeps showing new
     /// output until the task's box is removed or the command is interrupted
     Logs(BoxLogsArgs),
@@ -1290,20 +1298,16 @@ pub enum TaskCommand {
     Rm(BoxRmArgs),
 }
 
-// BCLI-069 gives `--name` to `min task run` too. It is not here yet: the
-// run path's `RunEntry` takes no box name, and the daemon names every run's
-// box `<entry>-<n>`. The start half is gominimal/minimal#3196. Add the flag
-// here and on `BoxRunArgs` when `RunEntry` takes a name.
+// BCLI-069: `--name` is the requested name of the run's box, in place of
+// the task's `[box] name`.
 #[derive(Debug, Args)]
 pub struct TaskRunArgs {
     /// Name of a task declared in the project's minimal.toml
     pub task: String,
-    /// Project path. Defaults to the directory set by `-C`/`--repo-dir`,
-    /// or the current working directory when neither is given. A named
-    /// option rather than a positional so that every positional after the
-    /// task name is a task argument, never a project path.
+    /// Name the box. This replaces the `[box] name` in minimal.toml
     #[arg(long)]
-    pub path: Option<String>,
+    pub name: Option<String>,
+    // BCLI-042: no `--path`. The global `-C <dir>` names the project.
     // The same values and parser as `min session activate --network`, with
     // help worded for a task box. With no flag, the box takes the task's
     // `network.mode` from minimal.toml, else `NETWORK_DEFAULT`.
@@ -1327,16 +1331,16 @@ pub struct TaskRunArgs {
     pub args: Vec<String>,
 }
 
-// BCLI-010, BCLI-035, BCLI-070: `min box run <entry> [--detach] [-- <args>…]`.
-// BCLI-069's `--name` is not here yet. See the comment on `TaskRunArgs`.
+// BCLI-010, BCLI-035, BCLI-069, BCLI-070:
+// `min box run <entry> [--name <name>] [--detach] [-- <args>…]`.
 #[derive(Debug, Args)]
 pub struct BoxRunArgs {
     /// Name of an entry declared in the project's minimal.toml: a task
     pub entry: String,
-    /// Project path. Defaults to the directory set by `-C`/`--repo-dir`,
-    /// or the current working directory when neither is given
+    /// Name the box. This replaces the `[box] name` in minimal.toml
     #[arg(long)]
-    pub path: Option<String>,
+    pub name: Option<String>,
+    // BCLI-026: no `--path`. The global `-C <dir>` names the project.
     /// Start the box, print its id and return. The box gets no input
     #[arg(long)]
     pub detach: bool,
@@ -1361,19 +1365,15 @@ pub struct BoxRunArgs {
 
 // BCLI-029, BCLI-069, BCLI-070, BCLI-072, and the override flags of
 // BCLI-024 and BCLI-073:
-// `min box start [<entry>] [--name <name>] [--new] [--detach]`.
+// `min box start [<entry>] [--name <name>] [--detach]`.
 #[derive(Debug, Args)]
 pub struct BoxStartArgs {
     /// Name of an entry declared in the project's minimal.toml. With none,
     /// the entry named `default`, else the project's only entry
     pub entry: Option<String>,
-    /// Name the box. With `--new`, the box is named `<name>-<n>`
+    /// Name the box. This replaces the `[box] name` in minimal.toml
     #[arg(long)]
     pub name: Option<String>,
-    /// Create another box from the entry, named `<name>-<n>`, even when a
-    /// running box holds the entry's name
-    #[arg(long)]
-    pub new: bool,
     /// Create the box, print its id and return. This terminal is not
     /// attached to the box
     #[arg(long)]
@@ -1384,20 +1384,16 @@ pub struct BoxStartArgs {
 
 // BCLI-029, BCLI-069, BCLI-070, BCLI-071, and the override flags of
 // BCLI-024 and BCLI-073:
-// `min session start [<entry>] [--name <name>] [--new] [--detach]`.
+// `min session start [<entry>] [--name <name>] [--detach]`.
 #[derive(Debug, Args)]
 pub struct SessionStartArgs {
     /// Name of a session entry declared in the project's minimal.toml. With
     /// none, the session entry named `default`, else the project's only
     /// session entry
     pub entry: Option<String>,
-    /// Name the box. With `--new`, the box is named `<name>-<n>`
+    /// Name the box. This replaces the `[box] name` in minimal.toml
     #[arg(long)]
     pub name: Option<String>,
-    /// Create another box from the entry, named `<name>-<n>`, even when a
-    /// running box holds the entry's name
-    #[arg(long)]
-    pub new: bool,
     /// Create the box, print its id and return. This terminal is not
     /// attached to the box
     #[arg(long)]
@@ -1600,10 +1596,12 @@ pub struct GlobalArgs {
     pub config_dir: Option<PathBuf>,
     /// Select the daemon backend that hosts sessions.
     ///
-    /// On Linux, `local` (the default) runs minimald on the host;
-    /// `local-minvmd` runs it inside the minvmd microVM. No effect on macOS,
-    /// where minvmd is the only backend. `min provider list --all` lists the
-    /// providers on this machine.
+    /// On Linux, `local` runs minimald on the host and `local-minvmd` runs it
+    /// inside the minvmd microVM. Without this flag, `min` uses
+    /// `MIN_PROVIDER`, then the `provider` key of config.toml, then
+    /// `local-minvmd` where /dev/kvm opens for you and `local` where it does
+    /// not. No effect on macOS, where minvmd is the only backend. `min
+    /// provider list --all` lists the providers on this machine.
     #[arg(long, global = true, value_name = "PROVIDER")]
     pub provider: Option<Provider>,
     /// Skip interactive prompts that need a terminal.
@@ -1627,8 +1625,9 @@ pub struct GlobalArgs {
 }
 
 impl GlobalArgs {
-    /// Whether the minvmd microVM backend (DM1) is selected via
-    /// `--provider local-minvmd`.
+    /// Whether the minvmd microVM backend (DM1) is selected: by
+    /// `--provider local-minvmd`, or by the default a flagless command
+    /// resolves at dispatch ([`crate::hosts::resolve_default_provider`]).
     pub fn use_minvmd(&self) -> bool {
         matches!(self.provider, Some(Provider::LocalMinvmd))
     }
@@ -1661,24 +1660,23 @@ pub struct ActivateArgs {
     /// `-C`/`--repo-dir`, or the current working directory when neither
     /// is given.
     pub path: Option<String>,
-    /// How to load project files into the session.
-    ///
-    /// Defaults to `tarball`. Passing `--sync tarball` explicitly is also
-    /// the escape hatch that uploads an empty directory or `$HOME`, which
-    /// are otherwise skipped without a prompt.
-    #[arg(long, value_enum)]
-    pub sync: Option<SyncMode>,
+    // Not a flag: an internal start (the VM-host routing test) that must
+    // not upload the project sets it. BCLI-042 removed `--sync`, so every
+    // start from the command line uploads the project.
+    #[arg(skip)]
+    pub skip_upload: bool,
     // The `--network` flag is shared with `min box spec`, so the two
     // cannot drift: see [`NETWORK_HELP`].
     #[arg(
         long,
         value_name = NETWORK_VALUE_NAME,
         value_parser = parse_network_mode,
-        default_value = NETWORK_DEFAULT,
         help = NETWORK_HELP,
         long_help = NETWORK_LONG_HELP
     )]
-    pub network: CliNetworkMode,
+    // `None` when `--network` is not typed, so the entry's `network.mode`
+    // can apply (#3238). [`ActivateArgs::network_mode`] gives the mode.
+    pub network: Option<CliNetworkMode>,
     /// Static ingress port mapping `EXT:INT[/PROTO]` (PROTO = tcp|udp, default
     /// tcp). Repeatable. Requires `--network own_ip`.
     #[arg(long = "ingress", value_name = "EXT:INT[/PROTO]")]
@@ -1759,6 +1757,13 @@ impl ActivateArgs {
             .expect("every activation flag has a default")
             .args
     }
+
+    /// The `--network` mode, else [`NETWORK_DEFAULT`]. An activation sets
+    /// `network` to the entry's `network.mode` before it reads this.
+    #[must_use]
+    pub fn network_mode(&self) -> CliNetworkMode {
+        self.network.unwrap_or_else(default_network_mode)
+    }
 }
 
 // The egress flags of a box-creating command: `min session activate`,
@@ -1781,15 +1786,15 @@ pub struct EgressArgs {
     /// `--network own_ip` and `--network host_ip`, and only `own_ip`
     /// enforces these rules: a `host_ip` box is refused at creation or, on
     /// a host that cannot filter it, runs with the rules unenforced.
-    /// `--network none` rejects every egress flag. `min session policy`
-    /// shows the rules a box ended up with.
+    /// `--network none` rejects every egress flag. `min box show <box>
+    /// --network` shows the rules a box ended up with.
     #[arg(long = "allow-subnets", value_name = "CIDR")]
     pub allow_subnets: Vec<String>,
     /// Allow outbound traffic to this DNS hostname, e.g. `github.com`.
     /// Repeatable. Adds to the `allow_dns_hosts` that minimal.toml declares
     /// for the box. Given without `--allow-subnets`, the box reaches the
     /// named hosts by name and no address directly; see `--allow-subnets`.
-    #[arg(long = "allow-dns-hosts", value_name = "HOST")]
+    #[arg(long = "allow-dns-hosts", value_name = "HOST", value_parser = parse_dns_host)]
     pub allow_dns_hosts: Vec<String>,
     /// Allow this outbound transport protocol: tcp, udp, or icmp.
     /// Repeatable; unset allows every protocol. Replaces the
@@ -1821,29 +1826,25 @@ pub struct EgressArgs {
 
 /// Which daemon backend (box host) serves sessions, as `--provider` names it.
 ///
-/// On Linux the default is the host-native daemon (DM2); `local-minvmd` runs
-/// `minimald` inside the minvmd microVM (DM1) instead. On macOS minvmd is the
-/// only backend, so the choice has no effect there.
+/// On Linux `local` is the host-native daemon (DM2) and `local-minvmd` runs
+/// `minimald` inside the minvmd microVM (DM1). A command without
+/// `--provider` takes `MIN_PROVIDER`, then the `provider` key of
+/// `config.toml`, then `local-minvmd` where `/dev/kvm` opens for reading and
+/// writing and `local` otherwise ([`crate::hosts::resolve_default_provider`]).
+/// On macOS minvmd is the only backend, so the choice has no effect there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Provider {
-    /// Linux: run minimald natively on the host (the default).
+    /// Linux: run minimald natively on the host (the default where
+    /// /dev/kvm does not open).
     Local,
-    /// Run minimald inside the minvmd microVM.
+    /// Run minimald inside the minvmd microVM (the Linux default where
+    /// /dev/kvm opens).
     LocalMinvmd,
     /// The old name of `local`.
     // BCLI-046: read as `local` for one release, with a hint on stderr
     // after the command ends.
     #[value(hide = true)]
     LocalMinimald,
-}
-
-/// Configuration for file sync during activation.
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
-pub enum SyncMode {
-    /// Stream a tarball of your project and unpack it into the session.
-    Tarball,
-    /// Do not populate the worktree of the session.
-    None,
 }
 
 /// CLI surface for [`boxes::NetworkMode`]. Parsed by hand in
@@ -1866,15 +1867,21 @@ pub(crate) const NETWORK_VALUE_NAME: &str = "none|host_ip|own_ip";
 /// spec`, so a preview with no flag is of a box created with no flag.
 pub(crate) const NETWORK_DEFAULT: &str = "host_ip";
 
+/// The mode of [`NETWORK_DEFAULT`].
+pub(crate) fn default_network_mode() -> CliNetworkMode {
+    parse_network_mode(NETWORK_DEFAULT).expect("the default network mode parses")
+}
+
 /// The first paragraph of the `--network` help, as a literal so that
 /// [`NETWORK_LONG_HELP`] can extend it.
 macro_rules! network_help {
     () => {
         "Network mode for the session: `none` gives the session no network (every socket it \
          opens to a destination outside itself fails), `host_ip` shares the host's network \
-         namespace (the default), and `own_ip` gives the session its own IP address, so \
-         `--ingress` can publish ports; unless the host opts out, an `own_ip` session with no \
-         egress rules can reach no external address"
+         namespace, and `own_ip` gives the session its own IP address, so `--ingress` can \
+         publish ports; unless the host opts out, an `own_ip` session with no egress rules can \
+         reach no external address. With no flag, the session takes the `network.mode` \
+         minimal.toml declares for it, else `host_ip`"
     };
 }
 
@@ -1925,9 +1932,8 @@ macro_rules! start_network_help {
         "Network mode for the box: `none` gives the box no network (every socket it opens to a \
          destination outside itself fails), `host_ip` shares the host's network namespace, and \
          `own_ip` gives the box its own IP address, so `--ingress` can publish ports. The flag \
-         replaces the entry's `network.mode`. With no flag, a task entry's box takes the \
-         `network.mode` minimal.toml declares for it, else `host_ip`, and a session box is \
-         `host_ip`"
+         replaces the entry's `network.mode`. With no flag, the box takes the \
+         `network.mode` minimal.toml declares for the entry, else `host_ip`"
     };
 }
 
@@ -1944,6 +1950,20 @@ pub(crate) const START_NETWORK_LONG_HELP: &str = concat!(
     "The hyphenated spellings `no-net`, `host-net`, and `own-ip` are still accepted, but each \
      prints a one-line hint naming the current spelling."
 );
+
+/// The value of one `--allow-dns-hosts`: a DNS hostname, checked as the
+/// egress policy checks it, so a bad host is a usage error (exit 2) before
+/// anything runs (BCLI-034). Clap quotes the value in front of this text.
+pub(crate) fn parse_dns_host(raw: &str) -> Result<String, String> {
+    if boxes::is_valid_dns_host(raw) {
+        return Ok(raw.to_owned());
+    }
+    Err(
+        "not a valid DNS hostname. Wildcards are not supported. Write an \
+         internationalized name in its punycode xn-- form."
+            .to_owned(),
+    )
+}
 
 /// Parses the `--network <none|host_ip|own_ip>` value (NET-037). The
 /// hyphenated spellings `no-net`, `host-net`, and `own-ip` predate the
@@ -2162,7 +2182,7 @@ pub struct AttachArgs {
     /// The session box: its id, the start of its id, its name, or
     /// provider/host/name, as `min session list` prints them. Omit it to
     /// attach to this project's session box
-    #[arg(add = completion::session_completer())]
+    #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub session: Option<String>,
 }
 
@@ -2175,20 +2195,6 @@ pub struct LsArgs {
     /// with `--raw`.
     #[arg(long, conflicts_with = "raw")]
     pub json: bool,
-}
-
-#[derive(Debug, Args)]
-#[command(group(ArgGroup::new("target").args(["session", "all"]).required(true).multiple(false)))]
-pub struct DestroyArgs {
-    /// Session identifier (UUID, unique id prefix, or session name)
-    #[arg(add = completion::session_completer())]
-    pub session: Option<String>,
-    /// Destroy all sessions
-    #[arg(long)]
-    pub all: bool,
-    /// Skip the destroy confirmation, and treat a session that is already destroyed as success
-    #[arg(long, short)]
-    pub force: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2212,7 +2218,7 @@ pub enum NetCommand {
 #[derive(Debug, Args)]
 pub struct NetForwardArgs {
     /// Session identifier (UUID, unique id prefix, or session name)
-    #[arg(add = completion::session_completer())]
+    #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub session: String,
     /// Ports to relay, as `<LOCAL>:<PORT>` — the laptop-side listener and
     /// the box-side port it forwards to (`8080:3000` answers on
@@ -2243,24 +2249,6 @@ pub struct FinalizeInstallArgs {
         conflicts_with = "undo"
     )]
     pub ct_mark_mask: Option<u32>,
-}
-
-#[derive(Debug, Args)]
-pub struct StopArgs {
-    /// Force shutdown even if a session is mid-create or still holds a host handle (even a dead one).
-    /// On a VM backend whose in-guest daemon does not answer, stops the VM from the host;
-    /// data not yet flushed inside the VM can then be lost
-    #[arg(long, short, default_value_t = false)]
-    pub force: bool,
-}
-
-#[derive(Debug, Args)]
-pub struct RenameArgs {
-    /// Session identifier (UUID, unique id prefix, or session name)
-    #[arg(add = completion::session_completer())]
-    pub session: String,
-    /// New name for the session
-    pub new_name: String,
 }
 
 #[derive(Debug, Args)]
@@ -2444,17 +2432,17 @@ pub struct SecretSetArgs {
         conflicts_with = "preset",
         requires = "form"
     )]
-    pub upstream: Vec<String>,
+    pub authority: Vec<String>,
     /// The HTTP header that carries the secret
-    #[arg(long, value_name = "NAME", group = "form", requires = "upstream")]
+    #[arg(long, value_name = "NAME", group = "form", requires = "authority")]
     pub header: Option<String>,
     /// Text sent before the secret in the header, such as "Bearer "
     #[arg(long, value_name = "TEXT", requires = "header")]
     pub prefix: Option<String>,
     /// Send the secret as this basic authentication field: user or password
-    #[arg(long, value_name = "FIELD", group = "form", requires = "upstream")]
+    #[arg(long, value_name = "FIELD", group = "form", requires = "authority")]
     pub basic_auth: Option<String>,
-    /// Use the upstream and header of a known service: anthropic,
+    /// Use the authorities and header of a known service: anthropic,
     /// anthropic-api-key, cloudflare, linear or sentry
     #[arg(long, value_name = "NAME", conflicts_with_all = ["header", "prefix", "basic_auth"])]
     pub preset: Option<String>,
@@ -2477,6 +2465,9 @@ pub struct SecretRmArgs {
     /// The store that holds the secret (default: the host keychain)
     #[arg(long)]
     pub store: Option<String>,
+    /// Remove the secret's rule in your config.toml too, without asking
+    #[arg(long, short)]
+    pub yes: bool,
 }
 
 /// Arguments for the hidden `min complete-session-str`.

@@ -16,8 +16,9 @@ or that patches may originate only under `~/.config` — rather than requiring a
 choice on every activation. The allow list does not apply to values specified in your
 loadouts, only the ignore and deny lists do.
 
-The policy is enforced **only on the client**, inside `min`, never on the
-daemon (see [Sessions](../concepts/sessions.md)). It gates three domains:
+Only the client enforces the policy, never the daemon (see
+[Sessions](../concepts/sessions.md)). `min` reads it, and `mip run` reads its
+`[patches]` section for the task it runs. It gates three domains:
 
 - **Variables** — matched by variable **name**.
 - **Patches** — matched by the **source file paths** a patch enumerates on
@@ -53,8 +54,8 @@ A single TOML file, beside your client [`config.toml`](./loadouts.md#client-conf
 <config>/minimal/user_policy.toml
 ```
 
-`<config>` is the platform user config directory: `$XDG_CONFIG_HOME` on Linux
-(or `$HOME/.config` when unset); macOS also uses `$HOME/.config`. The global
+`<config>` is `$XDG_CONFIG_HOME` when it is an absolute path, else
+`$HOME/.config`. Linux and macOS use the same rule. The global
 [`--config-dir`](./cli-min.md#global-flags) flag overrides the base, and
 `min dirs` prints the resolved config directory.
 
@@ -147,6 +148,26 @@ once a `$VAR` is substituted is not rejected up front.
 Both the resolved target path and, when a patch source traverses a symlink,
 the link path are checked independently; the most restrictive outcome wins.
 
+`mip run` applies this section to the `patch.dir` and `patch.file` entries of
+the task it runs, reading the same file (it has no `--config-dir` flag, so the
+default location). The same check applies to a task a `mip run` sandbox runs
+in turn with the in-sandbox `min run <task>` helper. The sandbox mounts each
+entry whole, so an entry is decided as one path: the declared path with `~/`
+expanded, and the path it resolves to through a symlink, must both pass. When
+a `deny` pattern can match inside a directory (`**/*.pem` can match in any
+directory; `~/.ssh/**` only under `~/.ssh`), the part of the directory it can
+reach is also checked for a path the rule names, and the entry is refused if
+one is found, or if that part holds more than 10,000 entries to check. A
+symlink in the directory that leads elsewhere in it is checked under the
+link's name too, since the sandbox sees it there: with `~/.ssh` a link to
+`~/dotfiles/ssh`, `**/.ssh/**` refuses a home with a key in it. A
+directory no `deny` pattern can reach inside is mounted without the check.
+`$NAME` references expand against the environment `mip` runs in. `mip` does
+not prompt: an entry that no rule allows refuses the run, with the
+`[patches] allow` snippet that would approve it. An entry an `ignore` rule matches is
+left out of the sandbox, with a warning naming it. Mappings that packages
+declare are not checked here.
+
 ```toml
 [patches]
 allow  = ["~/.config/**", "/etc/xdg/**"]
@@ -177,7 +198,7 @@ match itself — the prompt does that for you when you choose a permanent rule,
 which is why a hand-written entry is best kept to a plain path.
 
 A project matching nothing in this section is **undecided**, not allowed: it
-reaches the prompt, and under `--no-prompt` it fails the activation with a
+reaches the prompt, and under `--no-input` it fails the activation with a
 snippet naming the project. Silence is never consent — a hook is arbitrary
 code from someone else.
 
@@ -210,7 +231,7 @@ on it:
   They are still subject to `deny` and `ignore`.
 - **Non-user-origin** items must match an `allow` pattern to pass cleanly. If
   none matches, the item is **undecided** and routes to an interactive prompt
-  (or aborts under `--no-prompt`; see below). In practice the non-user
+  (or aborts under `--no-input`, as described below). In practice the non-user
   contributor is the **project**: it can contribute both gated patches and
   gated variables. A package can only reach this step with a static-valued
   variable — its patches and host-inherited variables are dropped before the
@@ -244,7 +265,7 @@ warning and does not, on its own, fail the activation.
 
 ### Non-interactive activation
 
-Under [`--no-prompt`](./cli-min.md#global-flags), or when stdin/stderr is not a
+Under [`--no-input`](./cli-min.md#global-flags), or when stdin/stderr is not a
 TTY (CI, pipes, agents), `min` never prompts. If any item would have required a
 decision, the activation aborts before contacting the daemon and prints a
 ready-to-paste `user_policy.toml` snippet listing what to add. Add the rules
@@ -265,5 +286,5 @@ activation proceeds normally.
   [Composition, conflicts, and policy](./loadouts.md#composition-conflicts-and-policy).
 - **Diagnostics.** `min` support bundles include a **redacted**
   `config/user_policy.toml.redacted` copy of the file.
-- Only the `min` CLI consumes `user_policy.toml`; `mip`, `minimald`, and
-  `minvmd` do not.
+- `min` reads all of `user_policy.toml`. `mip run` reads only its
+  `[patches]` section. `minimald` and `minvmd` do not read the file.

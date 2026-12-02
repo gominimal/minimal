@@ -78,9 +78,9 @@ async fn create_and_configure(
     (state, cache, mngr, id, response)
 }
 
-/// A project mfile whose `[session.vars]` entry forces the composer down
+/// A project mfile whose `[defaults.session.env_vars]` entry forces the composer down
 /// the Pending path: a daemon-collected var must be gated by the client.
-const PENDING_VAR_MFILE: &str = "[session.vars]\nRUST_LOG = \"info\"\n";
+const PENDING_VAR_MFILE: &str = "[defaults.session.env_vars]\nRUST_LOG = \"info\"\n";
 
 /// Drives a session to the point of awaiting a verdict: created,
 /// workspace seeded with [`PENDING_VAR_MFILE`], loadout configured and
@@ -139,6 +139,7 @@ fn sample_config() -> minimald_rpc::BoxConfig {
         creating_verb: minimald_rpc::CreatingVerb::Session,
         project_root: None,
         host_ip_registration: None,
+        project_name: None,
     }
 }
 
@@ -216,12 +217,15 @@ async fn manager_over(state: &std::path::Path, cache: &std::path::Path) -> BoxMa
     let daemon_ctx = Arc::new(mctx::DaemonContext::init(mctx_config).unwrap());
     // `false`: these tests run the default the build ships, not the
     // opt-out.
-    BoxManager::init(
+    // The proxy identity is read under the state directory, so a proxy
+    // that publishes on the test host does not change what a test sees.
+    BoxManager::init_with_bep_identity(
         daemon_abs(&state),
         daemon_abs(&cache),
         daemon_ctx,
         switch,
         false,
+        Some(published_identity_path(&state)),
     )
     .await
     .unwrap()
@@ -697,6 +701,14 @@ async fn resume_teardown_keeps_the_route_of_a_same_named_box() {
     config.network = boxes::NetworkMode::HostNet;
     config.project_path = HostAbsPath::try_new(plain_dir.to_str().unwrap()).unwrap();
     let plain = create_active_session_with(&mngr, config).await;
+    // Both boxes take the derived name `app`. The store refuses a name a
+    // running box holds, so the first one stops before the second is made.
+    set_record_state(
+        state.path(),
+        plain,
+        boxes::core::record::RecordState::Stopped(boxes::core::record::StopEnding::AtDaemonStart),
+    )
+    .await;
 
     let mut config = run_owned_config();
     config.name = None;
@@ -1435,7 +1447,7 @@ async fn abort_refuses_active_session() {
 }
 
 /// The full Pending → verdict → Active flow through the session
-/// actor's state machine: a project `[session.vars]` entry pends
+/// actor's state machine: a project `[defaults.session.env_vars]` entry pends
 /// the loadout, `get_session` resolves the live Draft actor, an
 /// approving verdict promotes the on-disk record to `Active`,
 /// and the finalized composition (carrying the gated var) stays
@@ -1605,30 +1617,35 @@ async fn denying_verdict_faults_and_leaves_session_resumable() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rename_of_unroutable_session_leaves_other_routes_alone() {
-    let (_state, _cache, mngr) = manager().await;
+    let (state, _cache, mngr) = manager().await;
 
-    // Two unnamed sessions whose projects share the basename "app":
-    // both derive the registry name "app". Only the HostNet one
-    // registers a route when its actor spawns.
-    let routable_project = TempDir::new().unwrap();
-    let routable_dir = routable_project.path().join("app");
-    std::fs::create_dir_all(&routable_dir).unwrap();
+    // The NoNet session derives "app" from its project's basename, and
+    // another box's "app" route stands in the registry. A requested name
+    // never takes a kept box's name (BOX-007), so the route is registered
+    // here as a store written before that rule could leave it.
     let unroutable_project = TempDir::new().unwrap();
     let unroutable_dir = unroutable_project.path().join("app");
     std::fs::create_dir_all(&unroutable_dir).unwrap();
 
     let mut config = sample_config();
     config.name = None;
-    config.network = boxes::NetworkMode::HostNet;
-    config.project_path = HostAbsPath::try_new(routable_dir.to_str().unwrap()).unwrap();
-    // Finalizing the loadout registers the "app" route.
-    let _routable_id = create_active_session_with(&mngr, config).await;
-
-    let mut config = sample_config();
-    config.name = None;
     config.network = boxes::NetworkMode::NoNet;
     config.project_path = HostAbsPath::try_new(unroutable_dir.to_str().unwrap()).unwrap();
     let unroutable_id = create_active_session_with(&mngr, config).await;
+    set_record_state(
+        state.path(),
+        unroutable_id,
+        boxes::core::record::RecordState::Stopped(boxes::core::record::StopEnding::AtDaemonStart),
+    )
+    .await;
+    assert_eq!(
+        record_name(&mngr, unroutable_id).await.as_deref(),
+        Some("app")
+    );
+    mngr.hostnames()
+        .write()
+        .expect("registry lock")
+        .register_host_net(SessionId::mint(), "app");
     let handle = session(&mngr, unroutable_id).await;
 
     handle
@@ -3410,6 +3427,11 @@ async fn show_returns_record_state_identity_and_live_execs() {
             // A session filed with no spec has a terminal.
             pty_enabled: true,
             lifetime: None,
+            build_boxes: Vec::new(),
+            // The project name the root gives, and no entry: no spec.
+            project_name: Some("proj".to_string()),
+            entry: None,
+            name_origin: boxes::NameOrigin::Written,
         }
     );
     assert_eq!(shown.identity, minimald_rpc::BoxIdentity::None);
@@ -3808,6 +3830,13 @@ fn as_task(mut config: minimald_rpc::BoxConfig) -> minimald_rpc::BoxConfig {
     config
 }
 
+/// A task create request that asks for `name` (BOX-211).
+fn named_task(name: &str) -> minimald_rpc::BoxConfig {
+    let mut config = as_task(unnamed_config());
+    config.name = Some(name.to_string());
+    config
+}
+
 /// The JSON spec of a `[tasks.<entry>]` box, with `name` as its
 /// `[box] name` when set.
 fn task_spec(entry: &str, name: Option<&str>) -> serde_json_lenient::Value {
@@ -3822,6 +3851,8 @@ fn task_spec(entry: &str, name: Option<&str>) -> serde_json_lenient::Value {
 /// BOX-076: a spec with sections the daemon does not enforce is stored
 /// whole, the box is created, and the daemon log warns once for each such
 /// section, naming it. A spec with none of them warns nothing.
+/// `[[file_exports]]` is stored and warns nothing, since the client
+/// copies it (BOX-185).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unenforced_sections_warn_once_each_naming_section() {
     let log = crate::test_harness::captured_log();
@@ -3882,7 +3913,6 @@ async fn unenforced_sections_warn_once_each_naming_section() {
     let warned = warnings(id);
     for section in [
         "[[file_imports]]",
-        "[[file_exports]]",
         "[[github_imports]]",
         "[otel]",
         "[network] vpn_network_names",
@@ -3893,7 +3923,11 @@ async fn unenforced_sections_warn_once_each_naming_section() {
             .count();
         assert_eq!(naming, 1, "one warning names {section}:\n{logged}");
     }
-    assert_eq!(warned.len(), 5, "one warning per section:\n{logged}");
+    assert!(
+        !warned.iter().any(|line| line.contains("[[file_exports]]")),
+        "the client copies [[file_exports]], so no warning names it:\n{logged}"
+    );
+    assert_eq!(warned.len(), 4, "one warning per section:\n{logged}");
     assert!(
         warnings(plain).is_empty(),
         "a spec with no unenforced section warns nothing:\n{logged}"
@@ -3909,13 +3943,15 @@ async fn record_name(mngr: &BoxManagerHandle, id: SessionId) -> Option<String> {
         .name
 }
 
-/// BOX-163: a box takes the spec's `[box] name`, else its entry's name.
-/// A request with no spec keeps the name it sends.
+/// BOX-211: a box takes the request's name exactly as written, else the
+/// name derived from its project and entry, for a spec with or without
+/// `[box] name`. The spec's `[box] name` never names the box. A spec that
+/// does not parse as a v0 spec, or no spec, still gives the derived name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn create_names_box_from_box_name_else_entry() {
+async fn create_names_box_written_exactly_else_derived() {
     let (_state, _cache, mngr) = manager().await;
 
-    let named = mngr
+    let with_box_name = mngr
         .create_box_with_spec(
             as_task(unnamed_config()),
             Some(task_spec("lint", Some("dev"))),
@@ -3924,31 +3960,34 @@ async fn create_names_box_from_box_name_else_entry() {
         )
         .await
         .unwrap();
-    assert_eq!(record_name(&mngr, named).await.as_deref(), Some("dev"));
+    assert_eq!(
+        record_name(&mngr, with_box_name).await.as_deref(),
+        Some("proj-lint"),
+        "a `[box] name` in the spec does not name the box"
+    );
 
-    let entry = mngr
+    let without_box_name = mngr
         .create_box_with_spec(
             as_task(unnamed_config()),
-            Some(task_spec("lint", None)),
+            Some(task_spec("check", None)),
             None,
             None,
         )
         .await
         .unwrap();
     assert_eq!(
-        record_name(&mngr, entry).await.as_deref(),
-        Some("lint"),
-        "no `[box] name`: the entry's name"
+        record_name(&mngr, without_box_name).await.as_deref(),
+        Some("proj-check")
     );
 
-    // The spec's `[box] name` comes before a name the request sends.
+    // The request's name comes first, as written.
     let mut config = as_task(unnamed_config());
     config.name = Some("given".to_string());
     let over = mngr
         .create_box_with_spec(config, Some(task_spec("other", Some("web"))), None, None)
         .await
         .unwrap();
-    assert_eq!(record_name(&mngr, over).await.as_deref(), Some("web"));
+    assert_eq!(record_name(&mngr, over).await.as_deref(), Some("given"));
 
     let mut config = as_task(unnamed_config());
     config.name = Some("legacy".to_string());
@@ -3957,33 +3996,176 @@ async fn create_names_box_from_box_name_else_entry() {
         .await
         .unwrap();
     assert_eq!(record_name(&mngr, legacy).await.as_deref(), Some("legacy"));
+
+    // No spec and no name: the default entry's derived name.
+    let bare = mngr
+        .create_box_with_spec(as_task(unnamed_config()), None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(record_name(&mngr, bare).await.as_deref(), Some("proj"));
 }
 
-/// BOX-163: a create that asks for no fresh instance, under a name a
-/// running box holds, is refused with exit 2, naming the holder, and
-/// files nothing. A stopped holder blocks nothing (BOX-004).
+/// BOX-211, BOX-213: the derived name is the project name for the default
+/// entry, else `<project>-<entry>`, from the project root when the request
+/// carries one. A spec that is not a v0 spec gives its `entry`.
+#[test]
+fn derived_name_is_project_for_default_else_project_dash_entry() {
+    let spec = |entry: &str| serde_json_lenient::json!({ "entry": entry });
+    assert_eq!(
+        boxes::box_name::DEFAULT_ENTRY,
+        mfile::spec::DEFAULT_SESSION_ENTRY,
+        "the shared derivation knows the spec's default entry"
+    );
+    let config = unnamed_config();
+    assert_eq!(
+        creation_name(&config, Some(&spec(mfile::spec::DEFAULT_SESSION_ENTRY))),
+        ("proj".to_string(), NameSource::Derived)
+    );
+    assert_eq!(
+        creation_name(&config, Some(&spec("Build_All"))),
+        ("proj-build-all".to_string(), NameSource::Derived)
+    );
+    assert_eq!(
+        creation_name(&config, Some(&serde_json_lenient::json!({ "v": "bad" }))),
+        ("proj".to_string(), NameSource::Derived),
+        "a spec with no readable entry takes the default entry"
+    );
+
+    let mut rooted = unnamed_config();
+    rooted.project_path = HostAbsPath::try_new("/home/me/Web.App/sub").unwrap();
+    rooted.project_root = Some(HostAbsPath::try_new("/home/me/Web.App").unwrap());
+    assert_eq!(
+        creation_name(&rooted, Some(&spec("lint"))).0,
+        "web-app-lint",
+        "the project root names the project, not the subdirectory"
+    );
+
+    let mut named = unnamed_config();
+    named.name = Some("Exact".to_string());
+    assert_eq!(
+        creation_name(&named, Some(&spec("lint"))),
+        ("Exact".to_string(), NameSource::Request)
+    );
+}
+
+/// BOX-214, BOX-211: a sent project name names the project, whatever the
+/// root or the path. A request with none takes the root directory's name.
+#[test]
+fn derived_name_takes_sent_project_name_over_root() {
+    let spec = serde_json_lenient::json!({ "entry": "lint", "box": { "name": "api" } });
+    let mut config = unnamed_config();
+    config.project_root = Some(HostAbsPath::try_new("/home/me/checkout").unwrap());
+    config.project_name = Some("web".to_string());
+    assert_eq!(
+        creation_name(&config, Some(&spec)),
+        ("web-lint".to_string(), NameSource::Derived)
+    );
+    config.project_name = None;
+    assert_eq!(creation_name(&config, Some(&spec)).0, "checkout-lint");
+}
+
+/// BOX-216: a create whose project name is not a DNS label is refused with
+/// exit 3 before any name is derived. The message names `[project] name`
+/// and quotes the value, the name is never converted, and nothing is filed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_refuses_project_name_not_dns_label_exit3() {
+    let (_state, _cache, mngr) = manager().await;
+    for bad in ["my_app", "-web", "", "caf\u{e9}"] {
+        let mut config = as_task(unnamed_config());
+        config.project_name = Some(bad.to_string());
+        let error = mngr
+            .create_box_with_spec(config, Some(task_spec("lint", None)), None, None)
+            .await
+            .expect_err("a project name that is not a DNS label is refused");
+        assert_eq!(
+            crate::box_manager::admission_refusal(&error),
+            Some(3),
+            "{error}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("[project] name"), "{message}");
+        assert!(message.contains(&format!("{bad:?}")), "{message}");
+        assert!(
+            message.contains("1 to 63 ASCII letters, digits and `-`, with no `-` at either end"),
+            "{message}"
+        );
+    }
+    assert!(
+        mngr.list_boxes(None).await.unwrap().is_empty(),
+        "a refused create files no record"
+    );
+
+    // A requested name does not lift the check.
+    let mut config = named_task("given");
+    config.project_name = Some("my_app".to_string());
+    assert!(
+        mngr.create_box_with_spec(config, None, None, None)
+            .await
+            .is_err()
+    );
+
+    let mut config = as_task(unnamed_config());
+    config.project_name = Some("web".to_string());
+    let id = mngr
+        .create_box_with_spec(config, Some(task_spec("lint", None)), None, None)
+        .await
+        .unwrap();
+    assert_eq!(record_name(&mngr, id).await.as_deref(), Some("web-lint"));
+}
+
+/// BOX-211: the box name is the record's alone. A spec's `[box] name` is
+/// never read to name the box, and a rename changes the record and leaves
+/// the stored spec as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn box_name_never_read_from_stored_spec_rename_changes_record_only() {
+    let (_state, _cache, mngr) = manager().await;
+    let spec = task_spec("lint", Some("api"));
+    let mut config = as_task(unnamed_config());
+    config.project_name = Some("web".to_string());
+    let id = mngr
+        .create_box_with_spec(config, Some(spec.clone()), None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        record_name(&mngr, id).await.as_deref(),
+        Some("web-lint"),
+        "a `[box] name` in the stored spec does not name the box"
+    );
+
+    let stored = |bytes: Vec<u8>| -> serde_json_lenient::Value {
+        serde_json_lenient::from_slice(&bytes).expect("the stored spec is JSON")
+    };
+    let spec_path = mngr.box_events(id).await.unwrap().object.spec_path();
+    let before = std::fs::read(spec_path.as_utf8_path()).expect("the spec is stored");
+    assert_eq!(stored(before.clone()), spec);
+
+    rename_box(&mngr, id, "renamed").await;
+    assert_eq!(record_name(&mngr, id).await.as_deref(), Some("renamed"));
+    let after = std::fs::read(spec_path.as_utf8_path()).expect("the spec is still stored");
+    assert_eq!(after, before, "a rename leaves the stored spec as it was");
+    assert_eq!(
+        boxes::box_name::spec_box_name(Some(&stored(after))),
+        Some("api"),
+        "the stored spec keeps what it was sent"
+    );
+}
+
+/// BOX-007, BOX-163: a create that asks for no fresh instance, under a
+/// name another box has, is refused with exit 2, naming the holder, and
+/// files nothing. A stopped holder keeps its name, so it refuses the
+/// create too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_with_name_held_by_running_box_refused_exit2_names_holder() {
     let log = crate::test_harness::captured_log();
     let (state, _cache, mngr) = manager().await;
     let holder = mngr
-        .create_box_with_spec(
-            as_task(unnamed_config()),
-            Some(task_spec("dev", None)),
-            None,
-            None,
-        )
+        .create_box_with_spec(named_task("dev"), Some(task_spec("dev", None)), None, None)
         .await
         .unwrap();
 
     for asked in ["dev", "DEV"] {
         let err = mngr
-            .create_box_with_spec(
-                as_task(unnamed_config()),
-                Some(task_spec("lint", Some(asked))),
-                None,
-                None,
-            )
+            .create_box_with_spec(named_task(asked), Some(task_spec("lint", None)), None, None)
             .await
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
@@ -3997,14 +4179,27 @@ async fn create_with_name_held_by_running_box_refused_exit2_names_holder() {
                 name: asked.to_string(),
                 holder,
                 holder_name: "dev".to_string(),
+                state: refusal.state,
+                creator: crate::box_manager::HolderCreator::NoCreator,
             }
         );
+        assert!(
+            boxes::box_name::holds_name(
+                mngr.get_record(BoxKeyPredicate::Id(holder))
+                    .await
+                    .unwrap()
+                    .expect("the holder is retained")
+                    .status
+            ),
+            "the holder is starting or running"
+        );
+        assert!(["pending", "materializing", "running"].contains(&refusal.state));
         assert_eq!(refusal.exit_code(), 2);
         let text = err.to_string();
         assert!(text.contains(&holder.to_string()), "{text}");
         assert!(text.contains("`dev`"), "{text}");
         assert!(
-            text.contains(&format!("min session rename {holder} <new-name>")),
+            text.contains(&format!("min box rename {holder} <new-name>")),
             "the refusal names the next step: {text}"
         );
     }
@@ -4017,50 +4212,302 @@ async fn create_with_name_held_by_running_box_refused_exit2_names_holder() {
     let logged = log.contents();
     assert!(
         logged.lines().any(
-            |line| line.contains("refused a create: a running box holds its name")
+            |line| line.contains("refused a create: another box has its name")
                 && line.contains(&holder.to_string())
                 && line.contains("exit_code=2")
         ),
         "the daemon log names the holder and the exit code:\n{logged}"
     );
 
-    // A stopped box keeps its name and leaves it free for a new box.
+    // A stopped box keeps its name, so the create is still refused.
     set_record_state(
         state.path(),
         holder,
         boxes::core::record::RecordState::Stopped(boxes::core::record::StopEnding::AtDaemonStart),
     )
     .await;
-    let reuse = mngr
+    let err = mngr
+        .create_box_with_spec(named_task("dev"), Some(task_spec("dev", None)), None, None)
+        .await
+        .expect_err("a stopped holder keeps its name");
+    let refusal = err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<HeldNameRefusal>())
+        .unwrap_or_else(|| panic!("the refusal names the holder: {err}"));
+    assert_eq!(refusal.holder, holder);
+    assert_eq!(refusal.state, "stopped");
+    assert_eq!(refusal.exit_code(), 2);
+    assert_eq!(mngr.list_boxes(None).await.unwrap().len(), 1);
+}
+
+/// BOX-007: a requested name that is not one DNS label, is reserved, or
+/// has the form of a box id refuses the create with exit 3, before any
+/// name is assigned, and files nothing. A fresh instance of a name that
+/// is not one DNS label is refused the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_refuses_a_bad_requested_name_with_exit_3() {
+    let (_state, _cache, mngr) = manager().await;
+    for bad in [
+        "self",
+        "SELF",
+        "localhost",
+        "a b",
+        "-dev",
+        "0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b",
+    ] {
+        let not_dns_label = !boxes::box_name::is_dns_label(bad);
+        for fresh in [false, true]
+            .into_iter()
+            .filter(|fresh| !fresh || not_dns_label)
+        {
+            let created = if fresh {
+                mngr.create_fresh_box_with_spec(
+                    named_task(bad),
+                    Some(task_spec("lint", None)),
+                    None,
+                    None,
+                )
+                .await
+            } else {
+                mngr.create_box_with_spec(
+                    named_task(bad),
+                    Some(task_spec("lint", None)),
+                    None,
+                    None,
+                )
+                .await
+            };
+            let err = created.expect_err(bad);
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{bad}: {err}");
+            assert!(
+                err.get_ref()
+                    .and_then(|e| e.downcast_ref::<boxes::box_name::NameRuleRefusal>())
+                    .is_some(),
+                "{bad}: {err}"
+            );
+            assert_eq!(
+                crate::box_manager::admission_refusal(&err),
+                Some(3),
+                "{bad}: the reply carries exit 3"
+            );
+        }
+    }
+    assert!(
+        mngr.list_boxes(None).await.unwrap().is_empty(),
+        "a refused name files nothing"
+    );
+}
+
+/// BOX-007, BOX-163: a fresh instance's name is `<base>-<n>`, which
+/// nobody wrote, so a reserved or box-id-form base takes a number, as
+/// `min task run` of an interactive task named `local` needs. A base that
+/// is not one DNS label is still refused with exit 3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_instance_numbers_a_reserved_base_and_refuses_a_bad_label() {
+    let (_state, _cache, mngr) = manager().await;
+    for (base, numbered) in [
+        ("local", "local-1"),
+        ("SELF", "SELF-1"),
+        (
+            "0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b",
+            "0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b-1",
+        ),
+    ] {
+        let id = mngr
+            .create_fresh_box_with_spec(named_task(base), Some(task_spec("lint", None)), None, None)
+            .await
+            .unwrap_or_else(|err| panic!("{base}: {err}"));
+        assert_eq!(record_name(&mngr, id).await.unwrap(), numbered);
+    }
+
+    let err = mngr
+        .create_fresh_box_with_spec(named_task("a b"), Some(task_spec("lint", None)), None, None)
+        .await
+        .expect_err("a fresh instance of a name that is not one DNS label");
+    assert!(
+        err.get_ref()
+            .and_then(|e| e.downcast_ref::<boxes::box_name::NameRuleRefusal>())
+            .is_some_and(|refusal| refusal.rule == boxes::box_name::NameRule::NotDnsLabel),
+        "{err}"
+    );
+    assert_eq!(crate::box_manager::admission_refusal(&err), Some(3));
+    assert_eq!(mngr.list_boxes(None).await.unwrap().len(), 3);
+}
+
+/// BOX-007, BOX-163: a create refusal names the box that has the name,
+/// with its state, only to a caller who may read that box: the caller
+/// created it. Any other caller reads only that the name is taken, and
+/// every caller exits 2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_refusal_names_the_holder_only_to_its_reader() {
+    let (state, _cache, mngr) = manager().await;
+    let holder = mngr
         .create_box_with_spec(
-            as_task(unnamed_config()),
+            named_task("dev"),
             Some(task_spec("dev", None)),
-            None,
+            Some("ann".to_string()),
             None,
         )
         .await
-        .expect("a stopped holder leaves the name free");
-    assert_ne!(reuse, holder);
-    assert_eq!(record_name(&mngr, reuse).await.as_deref(), Some("dev"));
+        .unwrap();
+    set_record_state(
+        state.path(),
+        holder,
+        boxes::core::record::RecordState::Stopped(boxes::core::record::StopEnding::AtDaemonStart),
+    )
+    .await;
+    let err = mngr
+        .create_box_with_spec(
+            named_task("Dev"),
+            Some(task_spec("lint", None)),
+            Some("bob".to_string()),
+            None,
+        )
+        .await
+        .expect_err("a stopped box of another user keeps its name");
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
+
+    let shown = crate::rpc::held_name_refusal(&err, Some("ann")).expect("a held-name refusal");
+    assert_eq!(
+        shown,
+        minimald_rpc::HeldNameRefusal {
+            name: "Dev".to_string(),
+            holder: Some(holder),
+            holder_name: Some("dev".to_string()),
+            state: Some("stopped".to_string()),
+        }
+    );
+    let text = shown.to_string();
+    assert!(text.contains(&holder.to_string()), "{text}");
+    assert!(text.contains("stopped"), "{text}");
+    assert_eq!(
+        minimald_rpc::HeldNameRefusal::from_error(&text),
+        Some(shown)
+    );
+
+    for caller in [Some("bob"), None] {
+        let hidden = crate::rpc::held_name_refusal(&err, caller).expect("a held-name refusal");
+        assert_eq!(
+            hidden,
+            minimald_rpc::HeldNameRefusal {
+                name: "Dev".to_string(),
+                holder: None,
+                holder_name: None,
+                state: None,
+            }
+        );
+        let text = hidden.to_string();
+        assert_eq!(
+            text,
+            "Cannot create a session named `Dev`: the name is taken. Choose another name."
+        );
+        assert!(!text.contains(&holder.to_string()), "{text}");
+        assert!(!text.contains("stopped"), "{text}");
+        assert_eq!(
+            minimald_rpc::HeldNameRefusal::from_error(&text),
+            Some(hidden)
+        );
+    }
+    assert_eq!(minimald_rpc::HeldNameRefusal::EXIT_CODE, 2);
+    assert_eq!(mngr.list_boxes(None).await.unwrap().len(), 1);
 }
 
-/// BOX-163: only the entry is cleaned into a label. A `[box] name` is
-/// taken unchanged, so an invalid one is refused, not rewritten.
+/// BOX-007, BOX-010: a rename to the name of a stopped box of another
+/// user is refused with exit 2, and the reply says only that the name is
+/// taken. The creator of that box reads the holder and its state. A
+/// rename to a name that breaks a naming rule is refused with exit 3
+/// before any other box is read. The renamed box keeps its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rename_to_a_name_a_stopped_box_has_is_refused() {
+    let (state, _cache, mngr) = manager().await;
+    let kept = mngr
+        .create_box_with_spec(
+            named_task("api"),
+            Some(task_spec("api", None)),
+            Some("ann".to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+    set_record_state(
+        state.path(),
+        kept,
+        boxes::core::record::RecordState::Stopped(boxes::core::record::StopEnding::AtDaemonStart),
+    )
+    .await;
+    let renamed = mngr
+        .create_box_with_spec(
+            named_task("web"),
+            Some(task_spec("web", None)),
+            Some("bob".to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let err = session(&mngr, renamed)
+        .await
+        .rename("API".to_string())
+        .await
+        .expect_err("a stopped box keeps its name");
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
+    let refusal = err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<boxes::box_name::RenameRefusal>())
+        .unwrap_or_else(|| panic!("the refusal is typed: {err}"));
+    assert_eq!(
+        refusal,
+        &boxes::box_name::RenameRefusal::Held {
+            name: "API".to_string(),
+            holder: kept,
+            holder_name: "api".to_string(),
+            state: "stopped",
+        }
+    );
+
+    let hidden = crate::rpc::rename_error_text(&mngr, &err, Some("bob")).await;
+    assert_eq!(hidden, "The name `API` is taken. Choose another name.");
+    assert_eq!(minimald_rpc::rename_refusal_exit_code(&hidden), Some(2));
+    let shown = crate::rpc::rename_error_text(&mngr, &err, Some("ann")).await;
+    assert!(shown.contains(&kept.to_string()), "{shown}");
+    assert!(shown.contains("stopped"), "{shown}");
+    assert_eq!(minimald_rpc::rename_refusal_exit_code(&shown), Some(2));
+
+    for bad in ["self", "a b", "0192f3c4-5d6e-7f80-9a1b-2c3d4e5f6a7b"] {
+        let err = session(&mngr, renamed)
+            .await
+            .rename(bad.to_string())
+            .await
+            .expect_err(bad);
+        assert_eq!(err.kind(), ErrorKind::InvalidInput, "{bad}: {err}");
+        let text = crate::rpc::rename_error_text(&mngr, &err, Some("bob")).await;
+        assert_eq!(
+            minimald_rpc::rename_refusal_exit_code(&text),
+            Some(3),
+            "{bad}: {text}"
+        );
+    }
+    assert_eq!(record_name(&mngr, renamed).await.as_deref(), Some("web"));
+    assert_eq!(record_name(&mngr, kept).await.as_deref(), Some("api"));
+}
+
+/// BOX-211: only the derived name is cleaned into a label. A requested
+/// name is taken unchanged, so an invalid one is refused, not rewritten.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn box_name_is_refused_unchanged_and_entry_is_cleaned() {
     let (_state, _cache, mngr) = manager().await;
     let refused = mngr
         .create_box_with_spec(
-            as_task(unnamed_config()),
-            Some(task_spec("lint", Some("My_Box"))),
+            named_task("My_Box"),
+            Some(task_spec("lint", None)),
             None,
             None,
         )
         .await
-        .expect_err("an invalid `[box] name` is refused");
+        .expect_err("an invalid requested name is refused");
     let text = format!("{refused:#}");
     assert!(
-        text.contains("invalid session name") && text.contains("DNS label"),
+        text.starts_with("Cannot name a box `My_Box`") && text.contains("ASCII letters"),
         "the refusal says the name is invalid: {text}"
     );
     assert!(
@@ -4077,12 +4524,15 @@ async fn box_name_is_refused_unchanged_and_entry_is_cleaned() {
         )
         .await
         .expect("an entry name is cleaned into a label");
-    assert_eq!(record_name(&mngr, id).await.as_deref(), Some("build-all"));
+    assert_eq!(
+        record_name(&mngr, id).await.as_deref(),
+        Some("proj-build-all")
+    );
 }
 
-/// BOX-163: a fresh instance is named `<name>-<n>`, with the smallest `n`
-/// no retained record on the host uses, whether or not a running box
-/// holds `<name>`. A stopped record keeps its suffix used.
+/// BOX-163, BOX-211: a fresh instance takes the derived name and `-<n>`,
+/// with the smallest `n` no retained record on the host uses, whether or
+/// not a running box holds the derived name. A stopped record keeps its suffix used.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fresh_instance_creation_named_smallest_unused_suffix() {
     let log = crate::test_harness::captured_log();
@@ -4103,7 +4553,7 @@ async fn fresh_instance_creation_named_smallest_unused_suffix() {
         }
     };
 
-    // A running `dev` holds the name: a fresh run is not refused.
+    // A running `proj-dev` holds the name: a fresh run is not refused.
     let dev = mngr
         .create_box_with_spec(
             as_task(unnamed_config()),
@@ -4113,14 +4563,14 @@ async fn fresh_instance_creation_named_smallest_unused_suffix() {
         )
         .await
         .unwrap();
-    assert_eq!(fresh("dev").await, "dev-1");
-    assert_eq!(fresh("dev").await, "dev-2");
+    assert_eq!(fresh("dev").await, "proj-dev-1");
+    assert_eq!(fresh("dev").await, "proj-dev-2");
 
     // A gap is filled first, and a stopped record still uses its suffix.
     let three = mngr
         .create_box_with_spec(
-            as_task(unnamed_config()),
-            Some(task_spec("lint", Some("Dev-4"))),
+            named_task("Proj-Dev-4"),
+            Some(task_spec("lint", None)),
             None,
             None,
         )
@@ -4132,21 +4582,21 @@ async fn fresh_instance_creation_named_smallest_unused_suffix() {
         boxes::core::record::RecordState::Stopped(boxes::core::record::StopEnding::AtDaemonStart),
     )
     .await;
-    assert_eq!(fresh("dev").await, "dev-3");
+    assert_eq!(fresh("dev").await, "proj-dev-3");
     assert_eq!(
         fresh("dev").await,
-        "dev-5",
-        "a stopped `Dev-4` keeps 4 used"
+        "proj-dev-5",
+        "a stopped `Proj-Dev-4` keeps 4 used"
     );
 
     // With no box of the name at all, a fresh run still takes a suffix.
-    assert_eq!(fresh("web").await, "web-1");
-    assert_eq!(record_name(&mngr, dev).await.as_deref(), Some("dev"));
+    assert_eq!(fresh("web").await, "proj-web-1");
+    assert_eq!(record_name(&mngr, dev).await.as_deref(), Some("proj-dev"));
 
     let logged = log.contents();
     assert!(
         logged.lines().any(|line| line.contains("named a fresh box")
-            && line.contains("dev-5")
+            && line.contains("proj-dev-5")
             && line.contains("suffix=5")),
         "the daemon log names the suffix:\n{logged}"
     );
@@ -4179,9 +4629,10 @@ async fn rename_box(mngr: &BoxManagerHandle, id: SessionId, new_name: &str) {
         .unwrap_or_else(|e| panic!("rename of {id} to `{new_name}`: {e}"));
 }
 
-/// BOX-004, BOX-005, BOX-010: a stopped `dev` keeps its name and id, a new
-/// `dev` starts beside it with an id of its own, and a rename of either
-/// moves only that box's name. Through each step the name resolves to the
+/// BOX-004, BOX-005, BOX-007, BOX-010: a stopped `dev` keeps its name and
+/// id, so a new `dev` is refused. Once the stopped one is renamed, a new
+/// `dev` starts with an id of its own, and a rename of either moves only
+/// that box's name. Through each step the name resolves to the
 /// running box, and the daemon log names the id of each box it renames.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopped_dev_and_new_dev_keep_ids_through_rename() {
@@ -4192,12 +4643,7 @@ async fn stopped_dev_and_new_dev_keep_ids_through_rename() {
 
     // Stop a box named `dev`.
     let old = mngr
-        .create_box_with_spec(
-            as_task(unnamed_config()),
-            Some(task_spec("dev", None)),
-            None,
-            None,
-        )
+        .create_box_with_spec(named_task("dev"), Some(task_spec("dev", None)), None, None)
         .await
         .unwrap();
     assert_eq!(answers_to(&mngr, "dev").await, Some(old));
@@ -4209,27 +4655,15 @@ async fn stopped_dev_and_new_dev_keep_ids_through_rename() {
         "a stopped `dev` still answers while no other `dev` exists"
     );
 
-    // Start a new `dev`: the stopped one leaves the name free.
-    let new = mngr
-        .create_box_with_spec(
-            as_task(unnamed_config()),
-            Some(task_spec("dev", None)),
-            None,
-            None,
-        )
+    // A new `dev` is refused: the stopped one keeps the name (BOX-007).
+    let err = mngr
+        .create_box_with_spec(named_task("dev"), Some(task_spec("dev", None)), None, None)
         .await
-        .expect("a stopped `dev` does not hold the name");
-    assert_ne!(new, old, "the new `dev` has an id of its own");
-    assert_eq!(record_name(&mngr, old).await.as_deref(), Some("dev"));
-    assert_eq!(record_name(&mngr, new).await.as_deref(), Some("dev"));
-    assert_eq!(
-        answers_to(&mngr, "dev").await,
-        Some(new),
-        "only the running `dev` answers to the name"
-    );
+        .expect_err("a stopped `dev` keeps the name");
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
 
-    // Rename the stopped one: it keeps its id and its state, and `dev`
-    // still answers with the running one.
+    // Rename the stopped one: it keeps its id and its state, and the name
+    // `dev` is free.
     rename_box(&mngr, old, "old").await;
     assert_eq!(record_name(&mngr, old).await.as_deref(), Some("old"));
     assert_eq!(
@@ -4238,8 +4672,16 @@ async fn stopped_dev_and_new_dev_keep_ids_through_rename() {
         "a rename starts nothing"
     );
     assert_eq!(answers_to(&mngr, "old").await, Some(old));
-    assert_eq!(answers_to(&mngr, "dev").await, Some(new));
+    assert_eq!(answers_to(&mngr, "dev").await, None);
+
+    // Start a new `dev`.
+    let new = mngr
+        .create_box_with_spec(named_task("dev"), Some(task_spec("dev", None)), None, None)
+        .await
+        .expect("a renamed box leaves the name free");
+    assert_ne!(new, old, "the new `dev` has an id of its own");
     assert_eq!(record_name(&mngr, new).await.as_deref(), Some("dev"));
+    assert_eq!(answers_to(&mngr, "dev").await, Some(new));
 
     // Rename the running one: it keeps its id, and its name moves with it.
     rename_box(&mngr, new, "web").await;
@@ -4486,8 +4928,8 @@ async fn fresh_instance_mint_finds_its_registration_after_the_rename() {
     };
     let mut created = Vec::new();
     for key in [
-        "dev~00112233445566778899aabbccddeeff",
-        "dev~ffeeddccbbaa99887766554433221100",
+        "proj-dev~00112233445566778899aabbccddeeff",
+        "proj-dev~ffeeddccbbaa99887766554433221100",
     ] {
         let id = mngr
             .create_fresh_box_with_spec(grant_config(key), Some(task_spec("dev", None)), None, None)
@@ -4505,10 +4947,69 @@ async fn fresh_instance_mint_finds_its_registration_after_the_rename() {
     assert_eq!(
         created,
         vec![
-            (first, Some("dev-1".to_string())),
-            (second, Some("dev-2".to_string())),
+            (first, Some("proj-dev-1".to_string())),
+            (second, Some("proj-dev-2".to_string())),
         ],
         "each fresh instance takes its own id under its `<base>-<n>` name"
+    );
+
+    crate::net::listeners::clear_vm_report_door_for_tests(&control);
+    door_task.abort();
+}
+
+/// BEP-082, BOX-163: a derived-name `host_ip` grant box registered under
+/// a creation key, because the store can give it `<name>-<n>` after the
+/// mint. Two such creates of one project ask by their own keys, and both
+/// are created, as `web` and `web-1`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn taken_derived_name_gets_smallest_free_number_for_a_grant_box() {
+    let (state, _cache, mngr) = manager().await;
+    let control = manager_switch_control(state.path());
+    let door = state.path().join("vm-host-door.sock");
+    let first = SessionId::mint();
+    let second = SessionId::mint();
+    let (door_task, mut asks) = mint_door(
+        &door,
+        vec![
+            minimald_rpc::BoxControlReply::BoxIdMinted {
+                minted_box_id: first,
+            },
+            minimald_rpc::BoxControlReply::BoxIdMinted {
+                minted_box_id: second,
+            },
+        ],
+    );
+    crate::net::listeners::seed_vm_report_door_for_tests(&control, &door);
+
+    let mut created = Vec::new();
+    for key in [
+        "web~00112233445566778899aabbccddeeff",
+        "web~ffeeddccbbaa99887766554433221100",
+    ] {
+        let mut config = as_task(unnamed_config());
+        config.project_name = Some("web".to_string());
+        config.network = boxes::NetworkMode::HostNet;
+        config.policy.credentialed_upstream = Some(boxes::CredentialedUpstream::default());
+        config.host_ip_registration = Some(key.to_string());
+        let (id, _fact, name) = mngr
+            .create_box_reporting_fact(config, Some(task_spec("default", None)), false, None, None)
+            .await
+            .expect("a derived-name grant box is never refused");
+        let ask = mint_ask(asks.recv().await.unwrap());
+        assert_eq!(
+            ask.host_ip_name.as_deref(),
+            Some(key),
+            "the mint asks by the key"
+        );
+        created.push((id, name.name));
+    }
+    assert_eq!(
+        created,
+        vec![
+            (first, Some("web".to_string())),
+            (second, Some("web-1".to_string())),
+        ],
+        "each derived-name grant box takes its own id and name"
     );
 
     crate::net::listeners::clear_vm_report_door_for_tests(&control);
@@ -4612,7 +5113,7 @@ async fn server_switch_control(
 /// id the request carried.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guest_create_ignores_a_client_supplied_box_id_and_replies_with_the_minted_id() {
-    use minimald_rpc::{CreateSession, Errorable};
+    use minimald_rpc::{CreateSession, CreateSessionReply};
     let temp = TempDir::new().unwrap();
     let state = temp.path().to_path_buf();
     let server = crate::test_harness::TestServer::new_in(temp).await;
@@ -4634,8 +5135,10 @@ async fn guest_create_ignores_a_client_supplied_box_id_and_replies_with_the_mint
     crate::net::listeners::clear_vm_report_door_for_tests(&control);
     door_task.abort();
     match reply {
-        Errorable::Ok(created) => assert_eq!(created.id, minted, "the box takes the minted id"),
-        Errorable::Err { error } => panic!("the create was refused: {error}"),
+        CreateSessionReply::Ok(created) => {
+            assert_eq!(created.id, minted, "the box takes the minted id")
+        }
+        CreateSessionReply::Err { error, .. } => panic!("the create was refused: {error}"),
     }
     assert!(matches!(
         asks.recv().await,
@@ -4648,7 +5151,7 @@ async fn guest_create_ignores_a_client_supplied_box_id_and_replies_with_the_mint
 /// never a closed channel, and leaves no box behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guest_create_ignores_a_client_supplied_box_id_and_replies_when_no_door_answers() {
-    use minimald_rpc::{CreateSession, Errorable};
+    use minimald_rpc::{CreateSession, CreateSessionReply};
     let temp = TempDir::new().unwrap();
     let state = temp.path().to_path_buf();
     let server = crate::test_harness::TestServer::new_in(temp).await;
@@ -4662,12 +5165,14 @@ async fn guest_create_ignores_a_client_supplied_box_id_and_replies_when_no_door_
     let reply = client.call::<CreateSession>(&request).await;
     crate::net::listeners::clear_vm_report_door_for_tests(&control);
     match reply {
-        Errorable::Err { error } => assert_eq!(
+        CreateSessionReply::Err { error, .. } => assert_eq!(
             error,
             "No session was created. The VM gave the new session no id: it did not answer \
              in time."
         ),
-        Errorable::Ok(created) => panic!("a create with no minted id was filed as {}", created.id),
+        CreateSessionReply::Ok(created) => {
+            panic!("a create with no minted id was filed as {}", created.id)
+        }
     }
     let manager = server.state.sessions_manager().await;
     assert!(manager.list_boxes(None).await.unwrap().is_empty());
@@ -5173,165 +5678,106 @@ async fn stop(mngr: &BoxManagerHandle, id: SessionId) {
         .expect("the stop succeeds");
 }
 
-/// BOX-019, NET-012, NET-128: a reap of the box that holds a name's row
-/// hands the row to another retained box with that name, so the name
-/// answers as long as one box with it is retained. A forced reap of a
-/// running box beside a stopped one does the same. With two stopped
-/// holders, the row goes to the most recent creation, not to the box that
-/// ended last. Once the last holder is reaped, the name answers nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reap_hands_name_to_retained_holder() {
-    use boxes::core::record::RecordState;
-
-    let log = crate::test_harness::captured_log();
-    let (state, _cache, mngr) = manager().await;
-
-    // `dev` stops, and holds its row as a stopped box.
-    let first = host_net_box(&mngr, "dev").await;
-    stop(&mngr, first).await;
-    assert_eq!(row_of(&mngr, "dev", &[first]), Some(first));
-
-    // A running `dev` beside it takes the row. A forced reap of it hands
-    // the row back to the stopped one.
-    let second = host_net_box(&mngr, "dev").await;
-    assert_eq!(row_of(&mngr, "dev", &[first, second]), Some(second));
-    mngr.reap_box(second, true).await.unwrap();
-    assert_eq!(row_of(&mngr, "dev", &[first, second]), Some(first));
-    assert!(matches!(
-        state_of(&mngr, first).await,
-        RecordState::Stopped(_)
-    ));
-
-    // A new `dev` takes the row and stops. Its reap hands the row back.
-    let third = host_net_box(&mngr, "dev").await;
-    stop(&mngr, third).await;
-    assert_eq!(row_of(&mngr, "dev", &[first, third]), Some(third));
-    mngr.reap_box(third, false).await.unwrap();
-    assert_eq!(row_of(&mngr, "dev", &[first, third]), Some(first));
-    assert_eq!(answers_to(&mngr, "dev").await, Some(first));
-
-    // Two stopped `dev` holders beside a running one. The earlier-created
-    // `first` ended last, and the later-created `fourth` still gets the
-    // row when the running one is reaped.
-    let fourth = host_net_box(&mngr, "dev").await;
-    stop(&mngr, fourth).await;
-    let fifth = host_net_box(&mngr, "dev").await;
-    write_exited_event(
-        state.path(),
-        first,
-        std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
-    )
-    .await;
-    assert_eq!(row_of(&mngr, "dev", &[first, fourth, fifth]), Some(fifth));
-    mngr.reap_box(fifth, true).await.unwrap();
-    assert_eq!(row_of(&mngr, "dev", &[first, fourth, fifth]), Some(fourth));
-    assert_eq!(answers_to(&mngr, "dev").await, Some(fourth));
-    mngr.reap_box(fourth, false).await.unwrap();
-    assert_eq!(row_of(&mngr, "dev", &[first, fourth]), Some(first));
-
-    // The last holder goes: the name answers nothing.
-    mngr.reap_box(first, false).await.unwrap();
-    assert_eq!(
-        row_of(&mngr, "dev", &[first, second, third, fourth, fifth]),
-        None
-    );
-    assert_eq!(answers_to(&mngr, "dev").await, None);
-
-    let logged = log.contents();
-    assert!(
-        logged
-            .lines()
-            .any(|line| line.contains("name-handed-over") && line.contains(&first.to_string())),
-        "the daemon log names the box the name went to:\n{logged}"
-    );
+/// The refusal of a `HostNet` create named `name` while `holder` keeps
+/// the name in `state`: exit 2, naming the holder (BOX-007).
+async fn assert_create_refused(
+    mngr: &BoxManagerHandle,
+    name: &str,
+    holder: SessionId,
+    state: &str,
+) {
+    let mut config = sample_config();
+    config.name = Some(name.to_string());
+    config.network = boxes::NetworkMode::HostNet;
+    let err = mngr
+        .create_session(config, None)
+        .await
+        .expect_err("a kept box's name is refused");
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
+    let refusal = err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<HeldNameRefusal>())
+        .unwrap_or_else(|| panic!("the refusal names the holder: {err}"));
+    assert_eq!(refusal.holder, holder);
+    assert_eq!(refusal.state, state);
+    assert_eq!(refusal.exit_code(), 2);
 }
 
-/// BOX-019, NET-012, NET-128: a destroy of the box that holds a name's row
-/// hands the row to the next retained box with that name, as a reap does.
-/// The destroy returns after the handover. A destroy of a box that does not
-/// hold the row leaves the row where it is. Once the last holder is
-/// destroyed, the name answers nothing. The daemon log names the destroyed
-/// box and the successor.
+/// BOX-007, BOX-019, NET-012: a stopped box keeps its name and its row,
+/// so a second box of the name is refused with exit 2 and the row stays.
+/// Once the holder is reaped, the name answers nothing. Two boxes of one
+/// name, and so a handover between them, come only from a store written
+/// before BOX-007.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn destroy_hands_name_to_retained_holder() {
-    use boxes::core::record::RecordState;
+async fn reap_of_the_only_holder_frees_the_name() {
+    let (_state, _cache, mngr) = manager().await;
 
+    let first = host_net_box(&mngr, "dev").await;
+    assert_create_refused(&mngr, "dev", first, "running").await;
+    stop(&mngr, first).await;
+    assert_eq!(row_of(&mngr, "dev", &[first]), Some(first));
+    assert_create_refused(&mngr, "DEV", first, "stopped").await;
+    assert_eq!(row_of(&mngr, "dev", &[first]), Some(first));
+    assert_eq!(answers_to(&mngr, "dev").await, Some(first));
+
+    mngr.reap_box(first, false).await.unwrap();
+    assert_eq!(row_of(&mngr, "dev", &[first]), None);
+    assert_eq!(answers_to(&mngr, "dev").await, None);
+
+    // The name is free again.
+    let second = host_net_box(&mngr, "dev").await;
+    assert_eq!(row_of(&mngr, "dev", &[first, second]), Some(second));
+}
+
+/// BOX-007, BOX-019, NET-012: a destroy of the one box with a name frees
+/// its row, and the destroy returns after that. The daemon log says no
+/// box took the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn destroy_of_the_only_holder_frees_the_name() {
     let log = crate::test_harness::captured_log();
     let (_state, _cache, mngr) = manager().await;
 
-    // `first` stops. A running `dev` beside it holds the row.
     let first = host_net_box(&mngr, "dev").await;
     stop(&mngr, first).await;
-    let second = host_net_box(&mngr, "dev").await;
-    assert_eq!(row_of(&mngr, "dev", &[first, second]), Some(second));
+    assert_create_refused(&mngr, "dev", first, "stopped").await;
+    assert_eq!(row_of(&mngr, "dev", &[first]), Some(first));
 
-    // The destroy of the running holder hands the row to the stopped box.
-    mngr.delete_session(second).await.unwrap();
+    mngr.delete_session(first).await.unwrap();
     assert!(
-        mngr.get_record(BoxKeyPredicate::Id(second))
+        mngr.get_record(BoxKeyPredicate::Id(first))
             .await
             .unwrap()
             .is_none(),
         "the destroyed record is gone when the destroy returns"
     );
-    assert_eq!(row_of(&mngr, "dev", &[first, second]), Some(first));
-    assert_eq!(answers_to(&mngr, "dev").await, Some(first));
-    assert!(matches!(
-        state_of(&mngr, first).await,
-        RecordState::Stopped(_)
-    ));
-
-    // A stopped `third` takes the row. The destroy of `first`, which does
-    // not hold it, leaves the row with `third`.
-    let third = host_net_box(&mngr, "dev").await;
-    stop(&mngr, third).await;
-    assert_eq!(row_of(&mngr, "dev", &[first, third]), Some(third));
-    mngr.delete_session(first).await.unwrap();
-    assert_eq!(row_of(&mngr, "dev", &[first, third]), Some(third));
-
-    // The last holder goes: the name answers nothing.
-    mngr.delete_session(third).await.unwrap();
-    assert_eq!(row_of(&mngr, "dev", &[first, second, third]), None);
+    assert_eq!(row_of(&mngr, "dev", &[first]), None);
     assert_eq!(answers_to(&mngr, "dev").await, None);
 
     let logged = log.contents();
     assert!(
         logged.lines().any(|line| line.contains("destroy:")
-            && line.contains(&second.to_string())
-            && line.contains(&format!("successor={first}"))),
-        "the daemon log names the destroyed box and its successor:\n{logged}"
-    );
-    assert!(
-        logged.lines().any(|line| line.contains("destroy:")
-            && line.contains(&third.to_string())
+            && line.contains(&first.to_string())
             && line.contains("successor=none")),
         "the daemon log says no box took the row:\n{logged}"
     );
 }
 
 /// BOX-019, BOX-021, NET-012: a reap returns only once the reaped box's
-/// teardown and the handover of its name are both done, under contention.
-/// The removal of another box with the name is held in its teardown while
-/// the row holder is reaped. When that reap returns, the reaped record is
-/// gone, the reaped box holds no row, and the row is with the one retained
-/// box that is not being removed. A prune that runs beside the held removal
-/// does the same. The daemon log orders the release before the handover.
+/// teardown is done, under contention. The removal of another box is held
+/// in its teardown while the row holder is reaped. When that reap
+/// returns, the reaped record is gone and the reaped box holds no row. A
+/// prune that runs beside a held removal does the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reap_returns_after_teardown_and_handover() {
+async fn reap_returns_after_teardown_under_contention() {
     let log = crate::test_harness::captured_log();
     let (state, _cache, mngr) = manager().await;
 
-    // `kept` and `leaving` stop. `holder` runs and holds the row.
-    let kept = host_net_box(&mngr, "dev").await;
-    stop(&mngr, kept).await;
-    let leaving = host_net_box(&mngr, "dev").await;
+    let leaving = host_net_box(&mngr, "leaving").await;
     stop(&mngr, leaving).await;
     let holder = host_net_box(&mngr, "dev").await;
-    let all = [kept, leaving, holder];
-    assert_eq!(row_of(&mngr, "dev", &all), Some(holder));
+    assert_eq!(row_of(&mngr, "dev", &[holder]), Some(holder));
 
-    // The removal of `leaving`, the most recent stopped creation, waits in
-    // its teardown.
+    // The removal of `leaving` waits in its teardown.
     let handle = session(&mngr, leaving).await;
     let release = handle.hold_for_test().await;
     let held_reap = crate::traced::spawn({
@@ -5356,20 +5802,18 @@ async fn reap_returns_after_teardown_and_handover() {
             .name_held_by(holder, "dev"),
         "the reaped box holds no row when the reap returns"
     );
-    assert_eq!(row_of(&mngr, "dev", &all), Some(kept));
-
+    assert_eq!(row_of(&mngr, "dev", &[holder]), None);
     release.send(()).expect("the actor is held");
     held_reap.await.unwrap().expect("the held removal goes on");
-    assert_eq!(row_of(&mngr, "dev", &all), Some(kept));
+    assert_eq!(row_of(&mngr, "leaving", &[leaving]), None);
 
-    // Prune beside a held removal: `pruned` holds the row and is pruned,
-    // `waiting` is being removed, and the row goes to `kept`.
-    let waiting = host_net_box(&mngr, "dev").await;
+    // Prune beside a held removal: `pruned` holds its row and is pruned
+    // while `waiting` is being removed.
+    let waiting = host_net_box(&mngr, "waiting").await;
     stop(&mngr, waiting).await;
     let pruned = host_net_box(&mngr, "dev").await;
     stop(&mngr, pruned).await;
-    let all = [kept, waiting, pruned];
-    assert_eq!(row_of(&mngr, "dev", &all), Some(pruned));
+    assert_eq!(row_of(&mngr, "dev", &[pruned]), Some(pruned));
     let handle = session(&mngr, waiting).await;
     let release = handle.hold_for_test().await;
     let held_reap = crate::traced::spawn({
@@ -5381,7 +5825,6 @@ async fn reap_returns_after_teardown_and_handover() {
     let now = std::time::SystemTime::now();
     let hour = std::time::Duration::from_secs(3600);
     write_exited_event(state.path(), pruned, now - 2 * hour).await;
-    write_exited_event(state.path(), kept, now + hour).await;
     let reply = mngr.prune_boxes(Some(hour), None).await.unwrap();
     let reaped: Vec<_> = reply.reaped.iter().map(|entry| entry.box_id).collect();
     assert_eq!(
@@ -5397,22 +5840,15 @@ async fn reap_returns_after_teardown_and_handover() {
             .name_held_by(pruned, "dev"),
         "the pruned box holds no row when the prune returns"
     );
-    assert_eq!(row_of(&mngr, "dev", &all), Some(kept));
     release.send(()).expect("the actor is held");
     held_reap.await.unwrap().expect("the held removal goes on");
-    assert_eq!(row_of(&mngr, "dev", &all), Some(kept));
 
     let logged = log.contents();
-    let position = |action: &str, id: SessionId| {
+    assert!(
         logged
             .lines()
-            .position(|line| line.contains(action) && line.contains(&id.to_string()))
-    };
-    let released = position("name-released", holder).expect("the release is logged");
-    let handed = position("name-handed-over", kept).expect("the handover is logged");
-    assert!(
-        released < handed,
-        "the daemon log orders the release before the handover:\n{logged}"
+            .any(|line| line.contains("name-released") && line.contains(&holder.to_string())),
+        "the release is logged:\n{logged}"
     );
 }
 
@@ -6526,14 +6962,14 @@ fn broker_secret() -> serde_json_lenient::Value {
     serde_json_lenient::json!({ "source": "broker", "scopes": ["github:repo"] })
 }
 
-/// A store reference with the `upstream` and `inject` expansion written
+/// A store reference with the `authorities` and `inject` expansion written
 /// into it (BOX-071, BOX-141).
 fn store_secret() -> serde_json_lenient::Value {
     serde_json_lenient::json!({
         "source": "store",
         "store": "keychain",
         "id": "npm-token",
-        "upstream": { "hosts": ["registry.npmjs.org"] },
+        "authorities": ["registry.npmjs.org"],
         "inject": { "header": "Authorization", "format": "Bearer {}" },
     })
 }
@@ -6668,6 +7104,178 @@ async fn broker_secret_unenrolled_exit5() {
     }
 }
 
+/// Publishes an identity whose root certificate is `root`, where the
+/// manager over `state` reads the node-local proxy's identity.
+fn publish_root(state: &std::path::Path, root: &str) {
+    bep::publish::Identity {
+        root_certificate: Some(root.to_owned()),
+        ..Default::default()
+    }
+    .publish(&published_identity_path(state))
+    .unwrap();
+}
+
+/// Creates a task box whose spec carries one GitHub grant, with
+/// `certificate` as the create's root certificate.
+async fn create_with_grant(
+    mngr: &BoxManagerHandle,
+    entry: &str,
+    certificate: &str,
+) -> Result<SessionId, std::io::Error> {
+    let mut config = as_task(unnamed_config());
+    config.root_certificate = Some(certificate.to_owned());
+    let secrets = serde_json_lenient::json!({ "gh": broker_secret() });
+    mngr.create_box_with_spec(config, Some(spec_with_secrets(entry, secrets)), None, None)
+        .await
+}
+
+// D3279, BOX-081: where the daemon reads the proxy's published identity, a
+// well-formed certificate that is not its root does not count as the
+// proxy's. The GitHub grant is refused with exit 5 and
+// `gatehouse_unenrolled_node`, and no record is filed. The published root
+// passes, also in another PEM line layout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_refuses_a_root_certificate_that_is_not_the_published_root() {
+    let (state, _cache, mngr) = manager().await;
+    const PUBLISHED: &str = "-----BEGIN CERTIFICATE-----\nUk9PVA==\n-----END CERTIFICATE-----\n";
+    const MADE_UP: &str = "-----BEGIN CERTIFICATE-----\nRkFLRQ==\n-----END CERTIFICATE-----\n";
+    publish_root(state.path(), PUBLISHED);
+
+    let err = create_with_grant(&mngr, "made-up", MADE_UP)
+        .await
+        .expect_err("a certificate that is not the published root is refused");
+    let refusal = unenrolled_refusal(&err).expect("the error is the un-enrolled refusal");
+    assert_eq!(refusal.exit_code(), 5);
+    assert_eq!(
+        refusal
+            .refusals
+            .iter()
+            .map(|r| r.code())
+            .collect::<Vec<_>>(),
+        vec![Some(boxes::core::bep::GATEHOUSE_UNENROLLED_NODE)]
+    );
+    assert!(
+        mngr.list_boxes(None).await.unwrap().is_empty(),
+        "a refused create files no record"
+    );
+
+    let id = create_with_grant(&mngr, "published", PUBLISHED)
+        .await
+        .expect("the published root passes");
+    assert!(
+        mngr.get_record(BoxKeyPredicate::Id(id))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let id = create_with_grant(
+        &mngr,
+        "reflowed",
+        "-----BEGIN CERTIFICATE-----\r\nUk9P\r\nVA==\r\n-----END CERTIFICATE-----",
+    )
+    .await
+    .expect("the published root passes in another line layout");
+    assert!(
+        mngr.get_record(BoxKeyPredicate::Id(id))
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+// D3279, BOX-081: an identity file that is there but that the daemon cannot
+// use does not make the check advisory. One with no root certificate names no
+// root, and one that is not JSON names nothing. No certificate counts as the
+// proxy's root, the GitHub grant is refused with exit 5 and
+// `gatehouse_unenrolled_node`, and no record is filed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_refuses_a_root_certificate_when_the_published_identity_is_unusable() {
+    const MADE_UP: &str = "-----BEGIN CERTIFICATE-----\nRkFLRQ==\n-----END CERTIFICATE-----\n";
+    for damaged in [false, true] {
+        let (state, _cache, mngr) = manager().await;
+        let path = published_identity_path(state.path());
+        bep::publish::Identity::default().publish(&path).unwrap();
+        if damaged {
+            std::fs::write(&path, "not json").unwrap();
+        }
+        let err = create_with_grant(&mngr, "made-up", MADE_UP)
+            .await
+            .expect_err("an unusable published identity refuses the create");
+        let refusal = unenrolled_refusal(&err).expect("the error is the un-enrolled refusal");
+        assert_eq!(refusal.exit_code(), 5, "damaged: {damaged}");
+        assert_eq!(
+            refusal
+                .refusals
+                .iter()
+                .map(|r| r.code())
+                .collect::<Vec<_>>(),
+            vec![Some(boxes::core::bep::GATEHOUSE_UNENROLLED_NODE)],
+            "damaged: {damaged}"
+        );
+        assert!(
+            mngr.list_boxes(None).await.unwrap().is_empty(),
+            "damaged: {damaged}: a refused create files no record"
+        );
+    }
+}
+
+// D3279, BOX-081: with no published identity file, the daemon cannot
+// compare. The check stays advisory: any well-formed certificate passes, and
+// a malformed one is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_without_a_published_identity_checks_only_the_certificate_shape() {
+    const MADE_UP: &str = "-----BEGIN CERTIFICATE-----\nRkFLRQ==\n-----END CERTIFICATE-----\n";
+    let (_state, _cache, mngr) = manager().await;
+    let id = create_with_grant(&mngr, "made-up", MADE_UP)
+        .await
+        .unwrap_or_else(|e| panic!("a well-formed certificate passes: {e}"));
+    assert!(
+        mngr.get_record(BoxKeyPredicate::Id(id))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let err = create_with_grant(&mngr, "malformed", "not a certificate")
+        .await
+        .expect_err("a malformed certificate is refused");
+    assert_eq!(
+        unenrolled_refusal(&err)
+            .expect("the error is the un-enrolled refusal")
+            .exit_code(),
+        5
+    );
+}
+
+// BCLI-021, BCLI-078: the daemon gets a spec from any entry, and not the
+// minimal.toml table that set its `secrets`. Its refusal of a task entry's
+// GitHub grant names the entry's secrets, and no `[defaults.session.secrets]`.
+#[test]
+fn unenrolled_refusal_of_a_task_entry_names_no_session_table() {
+    let spec = spec_with_secrets(
+        "ci",
+        serde_json_lenient::json!({ "GH_TOKEN": broker_secret() }),
+    );
+    let (refusal, grants) =
+        unenrolled_broker_refusal(&spec, false).expect("a GitHub grant nothing serves is refused");
+    assert_eq!(grants, vec!["GH_TOKEN"]);
+    let text = refusal.to_string();
+    assert!(!text.contains("[defaults.session.secrets]"), "{text}");
+    assert!(
+        text.ends_with(
+            "To create the box without the grant, remove GH_TOKEN from the secrets of \
+             this box's entry in minimal.toml."
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        refusal.refusals[0].next_step().as_deref(),
+        Some(
+            "to create the box without the grant, remove GH_TOKEN from the secrets of \
+             this box's entry in minimal.toml"
+        )
+    );
+}
+
 /// A brokered secret with no `github:` scope.
 fn broker_secret_aws() -> serde_json_lenient::Value {
     serde_json_lenient::json!({ "source": "broker", "scopes": ["aws:s3"] })
@@ -6678,7 +7286,7 @@ fn broker_secret_aws() -> serde_json_lenient::Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broker_secret_unenrolled_exit5_reply_over_socket() {
     use crate::test_harness::{TestServer, create_session_req};
-    use minimald_rpc::{CreateSession, Errorable};
+    use minimald_rpc::{CreateSession, CreateSessionReply};
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
@@ -6689,21 +7297,21 @@ async fn broker_secret_unenrolled_exit5_reply_over_socket() {
         serde_json_lenient::json!({ "gh": broker_secret() }),
     ));
     match client.call::<CreateSession>(&req).await {
-        Errorable::Err { error } => {
+        CreateSessionReply::Err { error, .. } => {
             assert!(error.contains("gh"), "{error}");
             assert!(
                 error.contains("no Box Egress Proxy serves boxes on this machine"),
                 "{error}"
             );
         }
-        Errorable::Ok(reply) => panic!("the create is refused, not {reply:?}"),
+        CreateSessionReply::Ok(reply) => panic!("the create is refused, not {reply:?}"),
     }
     let mngr = server.state.sessions_manager().await;
     assert!(mngr.list_boxes(None).await.unwrap().is_empty());
 }
 
 /// BOX-141: on a host with no identity plane, a `source = "store"`
-/// reference, with its `upstream` and `inject` expansion, passes through
+/// reference, with its `authorities` and `inject` expansion, passes through
 /// to the daemon unchanged: the box is created and its stored spec holds
 /// the reference key for key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7137,6 +7745,51 @@ async fn admission_refuses_spec_breaching_builtin_root_constraint_exit3() {
     }
 }
 
+/// BOX-025, BOX-160, BOX-176: a start from a stored spec words a type with
+/// no built-in root as the create's refusal does. A project type that
+/// omits `type.root` does not name the built-in type it extends. A
+/// `type.root` that is not a built-in type is not one. The control: a
+/// stored spec of a built-in type that its root admits passes.
+#[test]
+fn stored_spec_root_refusal_words_each_unknown_root() {
+    let spec = |extra: serde_json_lenient::Value| {
+        let mut spec = serde_json_lenient::json!({
+            "v": 0,
+            "box": { "type": "ci" },
+            "io": { "pty_enabled": false },
+        });
+        if let (Some(spec), Some(extra)) = (spec.as_object_mut(), extra.as_object()) {
+            spec.extend(extra.clone());
+        }
+        spec
+    };
+    for (spec, wanted, unwanted) in [
+        (
+            spec(serde_json_lenient::json!({})),
+            "set `box.type` to `ci`, but they do not name the built-in type that `ci` extends.",
+            "is not a built-in type",
+        ),
+        (
+            spec(serde_json_lenient::json!({ "type": { "root": "nope" } })),
+            "set `type.root` to `nope`, which is not a built-in type.",
+            "extends",
+        ),
+    ] {
+        let err = stored_spec_root_refusal(&spec, boxes::TASK_BOX_TYPE)
+            .expect_err("a type with no built-in root is refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let text = err.to_string();
+        assert!(text.contains(wanted), "{wanted:?} not in {text}");
+        assert!(!text.contains(unwanted), "{unwanted:?} in {text}");
+        assert!(!text.contains("names no built-in type"), "{text}");
+    }
+
+    let mut task = spec(serde_json_lenient::json!({}));
+    task["box"]["type"] = boxes::TASK_BOX_TYPE.into();
+    stored_spec_root_refusal(&task, boxes::TASK_BOX_TYPE)
+        .expect("a `task` spec with no terminal passes its root");
+}
+
 /// BOX-059, BOX-061, BOX-156, BOX-160 end to end: a project Box Type that
 /// extends `task` only narrows it. A type that tries to loosen the root's
 /// constraint does not resolve. An entry of the narrowing type that breaks
@@ -7282,4 +7935,1293 @@ async fn derived_task_type_refused_at_expansion_and_admission() {
             "the create span records it: {line}"
         );
     }
+}
+
+/// BOX-071: a created box's record holds the client's projection digest
+/// beside the one the daemon recomputed from the spec it received. The
+/// daemon's key is its own: a digest a client sends under it is dropped.
+/// The daemon log names both digests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn projection_digests_stored_side_by_side() {
+    use minimald_rpc::{CLIENT_PROJECTION_DIGEST_ATTR, DAEMON_PROJECTION_DIGEST_ATTR};
+
+    let log = crate::test_harness::captured_log();
+    let (_state, _cache, mngr) = manager().await;
+    let spec = spec_with_secrets(
+        "digest",
+        serde_json_lenient::json!({ "npm": store_secret() }),
+    );
+    let expected =
+        mfile::projection::spec_digest(&spec, boxes::TASK_BOX_TYPE).expect("the spec projects");
+    let digests_of = |record: boxes::Record| {
+        (
+            record.attrs.get(CLIENT_PROJECTION_DIGEST_ATTR).cloned(),
+            record.attrs.get(DAEMON_PROJECTION_DIGEST_ATTR).cloned(),
+        )
+    };
+    let create = |config: minimald_rpc::BoxConfig| {
+        let mngr = mngr.clone();
+        let spec = spec.clone();
+        async move {
+            let id = mngr
+                .create_box_with_spec(as_task(config), Some(spec), None, None)
+                .await
+                .expect("the box is created");
+            let record = mngr
+                .get_record(BoxKeyPredicate::Id(id))
+                .await
+                .unwrap()
+                .expect("the record is filed");
+            (id, record)
+        }
+    };
+
+    // Each create that files a record takes its own name. Otherwise every
+    // box takes the entry's name, `digest`, and the second create is
+    // refused because a running box holds that name (BOX-163).
+    let named = |name: &str| {
+        let mut config = unnamed_config();
+        config.name = Some(name.to_owned());
+        config
+    };
+
+    // A client that projected the same spec: both digests, equal.
+    let mut config = named("digest-agreed");
+    config.set_client_projection_digest(expected.clone());
+    let (agreed, record) = create(config).await;
+    assert_eq!(
+        digests_of(record),
+        (Some(expected.clone()), Some(expected.clone()))
+    );
+
+    // A digest a client sends under the daemon's key is dropped.
+    let mut config = named("digest-asserted");
+    config.set_client_projection_digest(expected.clone());
+    config.attrs.insert(
+        DAEMON_PROJECTION_DIGEST_ATTR.to_owned(),
+        "asserted-by-client".to_owned(),
+    );
+    let (_, record) = create(config).await;
+    assert_eq!(
+        digests_of(record),
+        (Some(expected.clone()), Some(expected.clone()))
+    );
+
+    // A client digest that differs, or a client value that is not a
+    // digest in form, refuses the create (BOX-072), so nothing is stored.
+    for client in [&"A".repeat(43), "client-digest", "A\nB", &"A".repeat(44)] {
+        let mut config = unnamed_config();
+        config.set_client_projection_digest(client);
+        mngr.create_box_with_spec(as_task(config), Some(spec.clone()), None, None)
+            .await
+            .expect_err("a differing client digest refuses the create");
+    }
+
+    // A client that predates the digest sends none: the daemon's alone.
+    let (_, record) = create(named("digest-none")).await;
+    assert_eq!(digests_of(record), (None, Some(expected.clone())));
+
+    // A create with no spec has no daemon digest, so the client's is not
+    // stored alone.
+    let mut config = unnamed_config();
+    config.set_client_projection_digest(expected.clone());
+    let id = mngr
+        .create_box_with_spec(as_task(config), None, None, None)
+        .await
+        .expect("the box is created");
+    let record = mngr
+        .get_record(BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the record is filed");
+    assert_eq!(digests_of(record), (None, None));
+
+    // The daemon log names both digests.
+    let logged = log.contents();
+    // A malformed client value logs as `malformed`, never as `none` and
+    // never as sent.
+    assert!(
+        logged.lines().any(|line| {
+            line.contains("computed the box spec's projection digest")
+                && line.contains("client_projection_digest=\"malformed\"")
+        }),
+        "a log line names a malformed client digest:\n{logged}"
+    );
+    assert!(!logged.contains("client-digest"), "{logged}");
+    let line = logged
+        .lines()
+        .find(|line| {
+            line.contains("computed the box spec's projection digest")
+                && line.contains(&format!("client_projection_digest=\"{expected}\""))
+        })
+        .unwrap_or_else(|| panic!("a log line names both digests of {agreed}:\n{logged}"));
+    assert!(
+        line.contains(&format!("daemon_projection_digest=\"{expected}\"")),
+        "{line}"
+    );
+}
+
+/// BOX-072: for every pair of specs, one standing for the client's and one
+/// for the spec the daemon receives, the create is refused iff their
+/// projection digests differ. A refused create leaves no record, the
+/// reply says how to recover, and the daemon log and the create span name
+/// both digests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn projection_digest_mismatch_refuses_create() {
+    let log = crate::test_harness::captured_log();
+    let (_state, _cache, mngr) = manager().await;
+    let other_authorities = {
+        let mut secret = store_secret();
+        secret["authorities"] = serde_json_lenient::json!(["npm.example.com"]);
+        secret
+    };
+    let unprojected_note = {
+        let mut secret = store_secret();
+        secret["note"] = serde_json_lenient::json!("outside the projection");
+        secret
+    };
+    // The specs differ pairwise. The last one differs from the second
+    // only outside the projection, so its digest is the second's.
+    let specs = [
+        task_spec("x72", None),
+        spec_with_secrets("x72", serde_json_lenient::json!({ "npm": store_secret() })),
+        spec_with_secrets(
+            "x72",
+            serde_json_lenient::json!({ "npm": other_authorities }),
+        ),
+        spec_with_secrets(
+            "x72",
+            serde_json_lenient::json!({ "npm": unprojected_note }),
+        ),
+    ];
+    let digest = |spec: &serde_json_lenient::Value| {
+        mfile::projection::spec_digest(spec, boxes::TASK_BOX_TYPE).expect("the spec projects")
+    };
+    assert_eq!(digest(&specs[1]), digest(&specs[3]));
+    assert_ne!(digest(&specs[0]), digest(&specs[1]));
+    assert_ne!(digest(&specs[1]), digest(&specs[2]));
+
+    let mut refused = 0;
+    for (c, client_spec) in specs.iter().enumerate() {
+        for (d, sent) in specs.iter().enumerate() {
+            let client = digest(client_spec);
+            let daemon = digest(sent);
+            // Each create takes its own name, so the entry's name, `x72`,
+            // held by an earlier box does not refuse it (BOX-163).
+            let mut config = unnamed_config();
+            config.name = Some(format!("x72-{c}-{d}"));
+            config.set_client_projection_digest(client.clone());
+            let before = mngr.list_boxes(None).await.unwrap().len();
+            let created = mngr
+                .create_box_with_spec(as_task(config), Some(sent.clone()), None, None)
+                .await;
+            let after = mngr.list_boxes(None).await.unwrap().len();
+            if client == daemon {
+                created.unwrap_or_else(|e| panic!("({c}, {d}): equal digests create: {e}"));
+                assert_eq!(after, before + 1, "({c}, {d}): the create files a record");
+                continue;
+            }
+            refused += 1;
+            let error = created.expect_err("differing digests refuse the create");
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "({c}, {d})");
+            assert_eq!(
+                error.to_string(),
+                "No box was created. minimald read different box settings from the box spec \
+                 than the `min` that sent it. This can happen when `min` and minimald are \
+                 different builds. Run `min stop` to stop minimald, then run the \
+                 command again to start minimald from the same build as `min`."
+            );
+            assert_eq!(
+                after, before,
+                "({c}, {d}): a refused create files no record"
+            );
+            let logged = log.contents();
+            let line = logged
+                .lines()
+                .find(|line| {
+                    line.contains("the client's projection digest differs from the daemon's")
+                        && line.contains(&format!("client_projection_digest=\"{client}\""))
+                        && line.contains(&format!("daemon_projection_digest=\"{daemon}\""))
+                })
+                .unwrap_or_else(|| panic!("({c}, {d}): the log names both digests:\n{logged}"));
+            assert!(
+                line.contains("refusal=\"projection digest mismatch\"")
+                    || line.contains("refusal=projection digest mismatch"),
+                "the create span records the refusal: {line}"
+            );
+        }
+    }
+    assert!(refused > 0, "the pairs include differing digests");
+
+    // A client that sends no digest predates the key, so its create is
+    // not compared and goes ahead.
+    mngr.create_box_with_spec(
+        as_task(unnamed_config()),
+        Some(specs[2].clone()),
+        None,
+        None,
+    )
+    .await
+    .expect("a create without a client digest goes ahead");
+}
+
+/// BOX-073: this host is not enrolled, so a create evaluates no policy
+/// against the projection: a spec any policy could refuse still creates
+/// its box, and the daemon log and the create span say the policy is
+/// `none`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unenrolled_evaluates_no_policy() {
+    let log = crate::test_harness::captured_log();
+    let (_state, _cache, mngr) = manager().await;
+    let spec = spec_with_secrets("x73", serde_json_lenient::json!({ "npm": store_secret() }));
+    let expected =
+        mfile::projection::spec_digest(&spec, boxes::TASK_BOX_TYPE).expect("the spec projects");
+    let mut config = unnamed_config();
+    config.set_client_projection_digest(expected.clone());
+    mngr.create_box_with_spec(as_task(config), Some(spec), None, None)
+        .await
+        .expect("an un-enrolled host creates the box with no policy check");
+
+    let logged = log.contents();
+    let line = logged
+        .lines()
+        .find(|line| {
+            line.contains("computed the box spec's projection digest")
+                && line.contains(&format!("daemon_projection_digest=\"{expected}\""))
+        })
+        .unwrap_or_else(|| panic!("a log line names the digest:\n{logged}"));
+    assert!(
+        line.contains("policy=\"none\""),
+        "no policy is evaluated: {line}"
+    );
+    assert!(
+        !logged.contains("evaluated policy"),
+        "nothing says a policy was evaluated:\n{logged}"
+    );
+}
+
+/// One hook table of an expanded spec: an `on_activate` script, the
+/// `description` that names it, and its `declared_by` table (BOX-179).
+fn declared_hook(
+    description: &str,
+    declared_by: serde_json_lenient::Value,
+) -> mfile::spec::SpecHook {
+    serde_json_lenient::from_value(serde_json_lenient::json!({
+        "description": description,
+        "on_activate": {"type": "inline", "value": format!("echo {description}")},
+        "declared_by": declared_by,
+    }))
+    .unwrap()
+}
+
+/// A session spec whose hooks are a project hook `from-spec` and a hook
+/// of the loadout `dev`, each with its declarer.
+fn spec_with_declared_hooks() -> mfile::spec::BoxSpec {
+    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    spec.lifecycle_hooks = Some(vec![
+        declared_hook("from-spec", serde_json_lenient::json!({"kind": "project"})),
+        declared_hook(
+            "from-dev",
+            serde_json_lenient::json!({"kind": "loadout", "name": "dev"}),
+        ),
+    ]);
+    spec
+}
+
+/// BOX-068, BOX-179: the daemon stores the spec it receives as
+/// `spec.json`, and each hook in it keeps the `declared_by` that names its
+/// declarer: the project for one, the loadout for the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stored_spec_keeps_each_hook_with_its_declarer_in_spec_json() {
+    let (state, _cache, mngr) = manager().await;
+    let sent = serde_json_lenient::to_value(spec_with_declared_hooks()).unwrap();
+    let id = mngr
+        .create_box_with_spec(
+            rooted_config("hooked", "/home/dev/proj"),
+            Some(sent.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Read the file itself, beside the box's record.
+    let mut stored = None;
+    for dir in std::fs::read_dir(state.path().join("sessions")).unwrap() {
+        let dir = dir.unwrap().path();
+        let Ok(record) = std::fs::read_to_string(dir.join("record.json")) else {
+            continue;
+        };
+        if record.contains(&id.to_string()) {
+            stored = Some(std::fs::read(dir.join(boxes::store::SPEC_FILE)).unwrap());
+        }
+    }
+    let stored: serde_json_lenient::Value =
+        serde_json_lenient::from_slice(&stored.expect("spec.json is beside the record")).unwrap();
+    assert_eq!(stored, sent);
+    let declarers: Vec<_> = stored["lifecycle_hooks"]
+        .as_array()
+        .expect("spec.json carries lifecycle_hooks")
+        .iter()
+        .map(|hook| hook["declared_by"].clone())
+        .collect();
+    assert_eq!(
+        declarers,
+        [
+            serde_json_lenient::json!({"kind": "project"}),
+            serde_json_lenient::json!({"kind": "loadout", "name": "dev"}),
+        ]
+    );
+    let back: mfile::spec::BoxSpec = serde_json_lenient::from_value(stored).unwrap();
+    assert_eq!(back, spec_with_declared_hooks());
+}
+
+/// BOX-068: the daemon composes the project's hooks from the spec stored
+/// beside the box's workspace, not from the `[session]` hooks of the
+/// workspace's `minimal.toml`. The loadout hook in the stored spec is not
+/// added a second time: it reaches the daemon on the contribution.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn composes_from_stored_expanded_spec_not_minimal_toml() {
+    let root = TempDir::new().unwrap();
+    let tree = root.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    std::fs::write(
+        tree.join(mfile::MFILE_NAME),
+        "[[session.lifecycle_hooks]]\n\
+         description = \"from-toml\"\n\
+         on_activate = { type = \"inline\", value = \"echo from-toml\" }\n",
+    )
+    .unwrap();
+
+    let cache = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let mctx_config = mctx::ConfigBuilder::new()
+        .with_cache_dir(cache.path())
+        .with_state_dir(state.path())
+        .with_daemon_id("test".to_string())
+        .build()
+        .unwrap();
+    let daemon = std::sync::Arc::new(mctx::DaemonContext::init(mctx_config).unwrap());
+    let path = DaemonAbsPath::try_new(tree.to_str().unwrap()).unwrap();
+
+    let pending_hooks = || {
+        let (outcome, _) = run_compose(
+            &daemon,
+            &path,
+            &declared_path(),
+            WireContribution::default(),
+            true,
+        )
+        .expect("the project composes");
+        match outcome {
+            ComposeOutcome::Pending { response, .. } => response
+                .lifecycle_hooks
+                .into_iter()
+                .map(|pending| pending.hook.description.unwrap_or_default())
+                .collect::<Vec<_>>(),
+            ComposeOutcome::Ready(composition) => {
+                assert!(composition.lifecycle_hooks().is_empty());
+                Vec::new()
+            }
+        }
+    };
+
+    // With no stored spec, the hook comes from `minimal.toml`.
+    assert_eq!(pending_hooks(), ["from-toml"]);
+
+    std::fs::write(
+        root.path().join(boxes::store::SPEC_FILE),
+        serde_json_lenient::to_vec(&spec_with_declared_hooks()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        pending_hooks(),
+        ["from-spec"],
+        "the stored spec's project hook replaces the minimal.toml hook"
+    );
+
+    // A stored spec also carries keys that other daemon readers read one at
+    // a time. The compose reads past them.
+    let mut carried = serde_json_lenient::to_value(spec_with_declared_hooks()).unwrap();
+    carried["io"]["exec_enabled"] = serde_json_lenient::json!(false);
+    carried["file_exports"] = serde_json_lenient::json!([{"path": "out"}]);
+    carried["network"]["vpn_network_names"] = serde_json_lenient::json!(["corp"]);
+    std::fs::write(
+        root.path().join(boxes::store::SPEC_FILE),
+        serde_json_lenient::to_vec(&carried).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        pending_hooks(),
+        ["from-spec"],
+        "the keys the compose does not read do not refuse the spec"
+    );
+
+    // A stored spec with no hook list leaves the hooks of `minimal.toml`.
+    std::fs::write(
+        root.path().join(boxes::store::SPEC_FILE),
+        br#"{"v": 1, "io": {"pty_enabled": true}}"#,
+    )
+    .unwrap();
+    assert_eq!(pending_hooks(), ["from-toml"]);
+
+    // Under --no-hooks, no hook composes from either place.
+    let (outcome, _) = run_compose(
+        &daemon,
+        &path,
+        &declared_path(),
+        WireContribution::default(),
+        false,
+    )
+    .unwrap();
+    let ComposeOutcome::Ready(composition) = outcome else {
+        panic!("with hooks off nothing is pending");
+    };
+    assert!(composition.lifecycle_hooks().is_empty());
+
+    // A stored spec that cannot be read fails the compose: the hooks never
+    // fall back to `minimal.toml` for a box that stores a spec.
+    std::fs::remove_file(root.path().join(boxes::store::SPEC_FILE)).unwrap();
+    std::fs::create_dir(root.path().join(boxes::store::SPEC_FILE)).unwrap();
+    let err = run_compose(
+        &daemon,
+        &path,
+        &declared_path(),
+        WireContribution::default(),
+        true,
+    )
+    .expect_err("an unreadable stored spec fails the compose");
+    assert!(
+        err.to_string().contains("reading the stored box spec"),
+        "{err}"
+    );
+
+    // A v0 spec with a hook that has no `declared_by` fails the compose,
+    // as a launch refuses it: the hooks never fall back to `minimal.toml`.
+    std::fs::remove_dir(root.path().join(boxes::store::SPEC_FILE)).unwrap();
+    let mut undeclared = serde_json_lenient::to_value(spec_with_declared_hooks()).unwrap();
+    assert_eq!(undeclared["v"], 0, "the fixture is a v0 spec");
+    undeclared["lifecycle_hooks"][0]
+        .as_object_mut()
+        .expect("each hook is a table")
+        .remove(mfile::spec::DECLARED_BY)
+        .expect("the fixture's hook names its declarer");
+    std::fs::write(
+        root.path().join(boxes::store::SPEC_FILE),
+        serde_json_lenient::to_vec(&undeclared).unwrap(),
+    )
+    .unwrap();
+    let err = run_compose(
+        &daemon,
+        &path,
+        &declared_path(),
+        WireContribution::default(),
+        true,
+    )
+    .expect_err("a stored hook with no declared_by fails the compose");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+}
+
+/// BOX-071, BOX-072, end to end over the golden vectors that
+/// `crates/mfile/tests/golden.rs` pins. For each expanded spec there, the
+/// client's projection (a TOML table, as `min` projects it) and the
+/// daemon's (the JSON the create carries) both equal the pinned digest,
+/// and the record stores the two side by side. A create whose client
+/// digest is another vector's is refused and leaves no record. The daemon
+/// log names both digests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_and_daemon_digests_match_vectors_and_mismatch_refused() {
+    use minimald_rpc::{CLIENT_PROJECTION_DIGEST_ATTR, DAEMON_PROJECTION_DIGEST_ATTR};
+
+    let log = crate::test_harness::captured_log();
+    let (_state, _cache, mngr) = manager().await;
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../mfile/tests/golden/vectors.json");
+    let text = std::fs::read_to_string(&path).expect("the golden vectors read");
+    let vectors: serde_json_lenient::Value =
+        serde_json_lenient::from_str(&text).expect("the golden vectors are JSON");
+    let vectors = vectors.as_object().expect("the vectors are an object");
+
+    // (name, verb type, the spec as the daemon receives it, client digest,
+    // golden digest)
+    let mut cases = Vec::new();
+    for (name, vector) in vectors {
+        let (Some(spec), Some(golden)) = (
+            vector.get("spec").and_then(|v| v.as_str()),
+            vector.get("digest").and_then(|v| v.as_str()),
+        ) else {
+            // The built-in type vectors carry no spec.
+            continue;
+        };
+        // The vector's projection names the built-in root, which is the
+        // type of the verb that creates the box.
+        let projection: serde_json_lenient::Value = serde_json_lenient::from_str(
+            vector["projection"]
+                .as_str()
+                .expect("the vector has a projection"),
+        )
+        .expect("the projection is JSON");
+        let verb_type = match projection["type"]["root"].as_str() {
+            Some(boxes::SESSION_BOX_TYPE) => boxes::SESSION_BOX_TYPE,
+            _ => boxes::TASK_BOX_TYPE,
+        };
+        // The client's path: project the spec as a TOML table. This crate
+        // does not depend on `toml`, so the table's type comes from
+        // `of_spec`.
+        let table = spec.parse().expect("the golden spec is TOML");
+        let facts = mfile::projection::TypeFacts::of_spec(&table, verb_type)
+            .unwrap_or_else(|| panic!("{name}: the client projects the spec"));
+        let client = mfile::projection::project(&table, &facts).digest();
+        assert_eq!(
+            client, golden,
+            "{name}: the client's digest is the vector's"
+        );
+        // The expanded spec has no `v` yet. The typed spec that `min`
+        // sends carries it, and the daemon refuses a spec without it. `v`
+        // is outside the projection, so the daemon's digest is unchanged.
+        let mut wire = serde_json_lenient::to_value(&table).expect("the spec encodes as JSON");
+        wire["v"] = serde_json_lenient::json!(mfile::spec::BOX_SPEC_VERSION);
+        cases.push((name.clone(), verb_type, wire, client, golden.to_owned()));
+    }
+    assert!(cases.len() >= 2, "the golden file holds specs to compare");
+
+    let config_for = |verb_type: &str, digest: &str| {
+        let mut config = unnamed_config();
+        if verb_type == boxes::TASK_BOX_TYPE {
+            config = as_task(config);
+        }
+        config.set_client_projection_digest(digest.to_owned());
+        config
+    };
+
+    for (n, (name, verb_type, wire, client, golden)) in cases.iter().enumerate() {
+        // Each box asks for a name of its own: the specs share a project,
+        // so their derived names can collide (BOX-211).
+        let mut config = config_for(verb_type, client);
+        config.name = Some(format!("golden-{n}"));
+        let id = mngr
+            .create_box_with_spec(config, Some(wire.clone()), None, None)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: equal digests create the box: {e}"));
+        let record = mngr
+            .get_record(BoxKeyPredicate::Id(id))
+            .await
+            .unwrap()
+            .expect("the record is filed");
+        assert_eq!(
+            (
+                record
+                    .attrs
+                    .get(CLIENT_PROJECTION_DIGEST_ATTR)
+                    .map(String::as_str),
+                record
+                    .attrs
+                    .get(DAEMON_PROJECTION_DIGEST_ATTR)
+                    .map(String::as_str),
+            ),
+            (Some(golden.as_str()), Some(golden.as_str())),
+            "{name}: the record stores both digests, equal to the vector's"
+        );
+    }
+
+    // A client digest of another vector's spec is refused.
+    let mut refused = 0;
+    for (name, verb_type, wire, _, golden) in &cases {
+        for (other, _, _, other_digest, _) in &cases {
+            if other_digest == golden {
+                continue;
+            }
+            let before = mngr.list_boxes(None).await.unwrap().len();
+            let error = mngr
+                .create_box_with_spec(
+                    config_for(verb_type, other_digest),
+                    Some(wire.clone()),
+                    None,
+                    None,
+                )
+                .await
+                .expect_err("differing digests refuse the create");
+            assert_eq!(error.kind(), ErrorKind::InvalidInput, "{name} vs {other}");
+            assert!(
+                error
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<ProjectionDigestRefusal>())
+                    .is_some(),
+                "{name} vs {other}: the refusal is the digest mismatch: {error}"
+            );
+            assert_eq!(
+                mngr.list_boxes(None).await.unwrap().len(),
+                before,
+                "{name} vs {other}: a refused create files no record"
+            );
+            let logged = log.contents();
+            assert!(
+                logged.lines().any(|line| {
+                    line.contains("the client's projection digest differs from the daemon's")
+                        && line.contains(&format!("client_projection_digest=\"{other_digest}\""))
+                        && line.contains(&format!("daemon_projection_digest=\"{golden}\""))
+                }),
+                "{name} vs {other}: the log names both digests:\n{logged}"
+            );
+            refused += 1;
+        }
+    }
+    assert!(refused > 0, "the vectors include differing digests");
+}
+
+/// A stopped box with one `exited` event, so its first end: the manager
+/// over `state` and `cache` that holds it, and its id.
+async fn ended_box(state: &TempDir, cache: &TempDir) -> (BoxManagerHandle, SessionId) {
+    use boxes::core::record::{RecordState, StopEnding};
+
+    let mngr = manager_over(state.path(), cache.path()).await;
+    let id = create_active_session_with(&mngr, rooted_config("build", "/p")).await;
+    drop(mngr);
+    set_record_state(
+        state.path(),
+        id,
+        RecordState::Stopped(StopEnding::Signalled {
+            signal: libc::SIGTERM,
+        }),
+    )
+    .await;
+    write_exited_event(state.path(), id, std::time::SystemTime::now()).await;
+    (manager_over(state.path(), cache.path()).await, id)
+}
+
+/// The report of `path` for `end`, copied, with one file.
+fn export_report(id: SessionId, end: u64, path: &str) -> minimald_rpc::ReportExportRequest {
+    minimald_rpc::ReportExportRequest {
+        id,
+        end,
+        path: path.to_string(),
+        copied: true,
+        files: vec![minimald_rpc::ExportedFileReport {
+            path: path.to_string(),
+            size: 9,
+            sha256: "ab".repeat(32),
+        }],
+    }
+}
+
+/// The `file_exported` events on the record of box `id`.
+async fn file_exported_events(mngr: &BoxManagerHandle, id: SessionId) -> Vec<BoxEvent> {
+    mngr.box_events(id)
+        .await
+        .unwrap()
+        .read_new()
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == BoxEventType::FileExported)
+        .collect()
+}
+
+/// BOX-198, BOX-195: the daemon grants each export of an end to one
+/// command, refuses it to every other command while it is held and after
+/// it is reported, and grants it again at the box's next end. A report
+/// appends one `file_exported` event, and only the holder can report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_claim_granted_once_for_each_end() {
+    let (state, cache) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (mngr, id) = ended_box(&state, &cache).await;
+    let paths = |list: &[&str]| list.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+
+    let first = std::sync::Arc::new(());
+    let claim = mngr
+        .claim_exports(
+            id,
+            &paths(&["a.txt", "dist"]),
+            &std::sync::Arc::downgrade(&first),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim.end, 1);
+    assert_eq!(claim.granted, paths(&["a.txt", "dist"]));
+    assert!(claim.refused.is_empty());
+    // The box's record holds each grant before any report.
+    let entries = mngr.export_claim_entries(id).await.unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| (entry.box_id, entry.end, entry.path.as_str()))
+            .collect::<Vec<_>>(),
+        [(id, 1, "a.txt"), (id, 1, "dist")]
+    );
+    assert_eq!(entries[0].connection, entries[1].connection);
+    assert!(file_exported_events(&mngr, id).await.is_empty());
+
+    // A second command that waits on the same end gets only what is free.
+    let second = std::sync::Arc::new(());
+    let claim = mngr
+        .claim_exports(
+            id,
+            &paths(&["a.txt", "dist", "c.txt"]),
+            &std::sync::Arc::downgrade(&second),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim.granted, paths(&["c.txt"]));
+    assert_eq!(claim.refused, paths(&["a.txt", "dist"]));
+
+    // Only the holder reports an export.
+    let refused = mngr
+        .report_export(
+            &export_report(id, 1, "a.txt"),
+            &std::sync::Arc::downgrade(&second),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::PermissionDenied, "{refused}");
+    assert!(file_exported_events(&mngr, id).await.is_empty());
+
+    let event = mngr
+        .report_export(
+            &export_report(id, 1, "a.txt"),
+            &std::sync::Arc::downgrade(&first),
+        )
+        .await
+        .unwrap();
+    assert_eq!(event.kind, BoxEventType::FileExported);
+    assert_eq!(event.data[export_data::PATH], "a.txt");
+    assert_eq!(event.data[export_data::COPIED], true);
+    assert_eq!(event.data[export_data::END], 1);
+    assert_eq!(
+        event.data[export_data::FILES],
+        serde_json_lenient::json!([{"path": "a.txt", "size": 9, "sha256": "ab".repeat(32)}])
+    );
+    assert_eq!(file_exported_events(&mngr, id).await, [event]);
+    // A second report of the same export is refused.
+    let again = mngr
+        .report_export(
+            &export_report(id, 1, "a.txt"),
+            &std::sync::Arc::downgrade(&first),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(again.kind(), ErrorKind::PermissionDenied, "{again}");
+
+    // A claims file that cannot be read fails the report with its I/O
+    // error, not with a refusal: the claim can still be held.
+    let claims = super::export_claims_path(&mngr.box_events(id).await.unwrap().object);
+    let aside = claims.with_extension("aside");
+    std::fs::rename(&claims, &aside).unwrap();
+    std::fs::create_dir(&claims).unwrap();
+    let unreadable = mngr
+        .report_export(
+            &export_report(id, 1, "dist"),
+            &std::sync::Arc::downgrade(&first),
+        )
+        .await
+        .unwrap_err();
+    assert_ne!(
+        unreadable.kind(),
+        ErrorKind::PermissionDenied,
+        "{unreadable}"
+    );
+    std::fs::remove_dir(&claims).unwrap();
+    std::fs::rename(&aside, &claims).unwrap();
+    mngr.report_export(
+        &export_report(id, 1, "dist"),
+        &std::sync::Arc::downgrade(&first),
+    )
+    .await
+    .unwrap();
+
+    // A reported export stays refused for this end, even after its
+    // command is gone.
+    drop(first);
+    let third = std::sync::Arc::new(());
+    let claim = mngr
+        .claim_exports(id, &paths(&["a.txt"]), &std::sync::Arc::downgrade(&third))
+        .await
+        .unwrap();
+    assert_eq!(claim.refused, paths(&["a.txt"]));
+
+    // The box's next end is claimed afresh.
+    write_exited_event(state.path(), id, std::time::SystemTime::now()).await;
+    let claim = mngr
+        .claim_exports(id, &paths(&["a.txt"]), &std::sync::Arc::downgrade(&third))
+        .await
+        .unwrap();
+    assert_eq!(claim.end, 2);
+    assert_eq!(claim.granted, paths(&["a.txt"]));
+
+    // A box that has not ended grants nothing.
+    let running = create_active_session_with(&mngr, rooted_config("dev", "/p")).await;
+    let error = mngr
+        .claim_exports(
+            running,
+            &paths(&["a.txt"]),
+            &std::sync::Arc::downgrade(&third),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
+    assert_eq!(error.to_string(), "the box has not ended");
+}
+
+/// BOX-202: when the connection that holds a claim ends, each export it did
+/// not report is granted to the next command, and each export it reported
+/// stays refused, also after the daemon restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn export_claim_released_for_unreported_exports_on_disconnect() {
+    let (state, cache) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (mngr, id) = ended_box(&state, &cache).await;
+    let paths = |list: &[&str]| list.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+
+    let killed = std::sync::Arc::new(());
+    let claim = mngr
+        .claim_exports(
+            id,
+            &paths(&["a.txt", "b.txt"]),
+            &std::sync::Arc::downgrade(&killed),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim.granted, paths(&["a.txt", "b.txt"]));
+    mngr.report_export(
+        &export_report(id, claim.end, "a.txt"),
+        &std::sync::Arc::downgrade(&killed),
+    )
+    .await
+    .unwrap();
+    // The command is killed mid-copy: its connection's liveness ends.
+    drop(killed);
+
+    let next = std::sync::Arc::new(());
+    let claim = mngr
+        .claim_exports(
+            id,
+            &paths(&["a.txt", "b.txt"]),
+            &std::sync::Arc::downgrade(&next),
+        )
+        .await
+        .unwrap();
+    assert_eq!(claim.granted, paths(&["b.txt"]));
+    assert_eq!(claim.refused, paths(&["a.txt"]));
+    drop(next);
+
+    // The record keeps the report across a daemon restart, which starts
+    // with no claim in memory.
+    drop(mngr);
+    let mngr = manager_over(state.path(), cache.path()).await;
+    let after = std::sync::Arc::new(());
+    let claim = mngr
+        .claim_exports(id, &paths(&["a.txt"]), &std::sync::Arc::downgrade(&after))
+        .await
+        .unwrap();
+    assert_eq!(claim.refused, paths(&["a.txt"]));
+
+    // A claim that an earlier daemon run wrote holds nothing, even when
+    // its connection id is live on this run.
+    let connection = super::export_claims()
+        .find(&std::sync::Arc::downgrade(&after))
+        .unwrap();
+    let reader = mngr.box_events(id).await.unwrap();
+    super::append_export_claims(
+        &reader.object,
+        &[super::ExportClaimEntry {
+            box_id: id,
+            end: claim.end,
+            path: "c.txt".to_string(),
+            connection,
+            boot: "an earlier run".to_string(),
+        }],
+    )
+    .unwrap();
+    let other = std::sync::Arc::new(());
+    let claim = mngr
+        .claim_exports(id, &paths(&["c.txt"]), &std::sync::Arc::downgrade(&other))
+        .await
+        .unwrap();
+    assert_eq!(claim.granted, paths(&["c.txt"]));
+}
+
+/// An unnamed task create of the project `project` and the entry `entry`,
+/// through the path the create RPC takes. It answers the id and what the
+/// reply says about the name.
+async fn derived_create(
+    mngr: &BoxManagerHandle,
+    project: &str,
+    entry: &str,
+) -> (SessionId, CreatedName) {
+    let mut config = as_task(unnamed_config());
+    config.project_name = Some(project.to_string());
+    let (id, _fact, created) = mngr
+        .create_box_reporting_fact(config, Some(task_spec(entry, None)), false, None, None)
+        .await
+        .expect("a derived name is never refused");
+    (id, created)
+}
+
+/// The name not taken of `created`, with the id of its holder.
+fn held_by(created: &CreatedName) -> (String, SessionId) {
+    match &created.not_taken {
+        Some(NotTakenName {
+            name,
+            reason: boxes::box_name::DerivedNameTaken::Held(holder),
+            ..
+        }) => (name.clone(), holder.id),
+        other => panic!("the create names a held name: {other:?}"),
+    }
+}
+
+/// BOX-163, BOX-211: two creates of one project with no name give `web`
+/// and `web-1`. The second is not refused, and says it did not get `web`,
+/// and which box has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn taken_derived_name_gets_smallest_free_number() {
+    let (_state, _cache, mngr) = manager().await;
+    let (web, created) = derived_create(&mngr, "web", "default").await;
+    assert_eq!(created.name.as_deref(), Some("web"));
+    assert_eq!(created.not_taken, None);
+
+    let (second, created) = derived_create(&mngr, "web", "default").await;
+    assert_eq!(created.name.as_deref(), Some("web-1"));
+    assert_eq!(record_name(&mngr, second).await.as_deref(), Some("web-1"));
+    assert_eq!(held_by(&created), ("web".to_string(), web));
+    // BOX-228: the store's derived-name step files the stamped record, so
+    // `web-1` keeps where its name came from.
+    let record = stored_record(&mngr, second).await;
+    assert_eq!(record.name_origin, boxes::NameOrigin::Derived);
+    assert_eq!(record.project_name.as_deref(), Some("web"));
+    assert_eq!(record.entry.as_deref(), Some("default"));
+
+    let (_, created) = derived_create(&mngr, "web", "default").await;
+    assert_eq!(created.name.as_deref(), Some("web-2"));
+    assert_eq!(held_by(&created), ("web".to_string(), web));
+}
+
+/// A stopped box keeps its name: a derived create walks past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn taken_derived_name_gets_smallest_free_number_past_a_stopped_holder() {
+    let (state, _cache, mngr) = manager().await;
+    let (web, _) = derived_create(&mngr, "web", "lint").await;
+    set_record_state(
+        state.path(),
+        web,
+        boxes::core::record::RecordState::Stopped(boxes::core::record::StopEnding::AtDaemonStart),
+    )
+    .await;
+    let (_, created) = derived_create(&mngr, "web", "lint").await;
+    assert_eq!(created.name.as_deref(), Some("web-lint-1"));
+    let Some(NotTakenName {
+        reason: boxes::box_name::DerivedNameTaken::Held(holder),
+        ..
+    }) = &created.not_taken
+    else {
+        panic!("the create names the stopped holder: {created:?}");
+    };
+    assert_eq!(holder.id, web);
+    assert_eq!(holder.state_word(), "stopped");
+}
+
+/// A reserved or box-id-form derived name walks on to `<name>-1`, and the
+/// create says why it did not get the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn taken_derived_name_gets_smallest_free_number_past_reserved_and_box_id_form() {
+    let (_state, _cache, mngr) = manager().await;
+    let (_, created) = derived_create(&mngr, "localhost", "default").await;
+    assert_eq!(created.name.as_deref(), Some("localhost-1"));
+    let not_taken = created.not_taken.expect("the create names `localhost`");
+    assert_eq!(not_taken.name, "localhost");
+    assert_eq!(
+        not_taken.reason,
+        boxes::box_name::DerivedNameTaken::Reserved
+    );
+
+    let id_form = "0190a5b2-7c3d-7e4f-8a1b-2c3d4e5f6a7b";
+    let (_, created) = derived_create(&mngr, id_form, "default").await;
+    assert_eq!(created.name, Some(format!("{id_form}-1")));
+    assert_eq!(
+        created.not_taken.map(|n| n.reason),
+        Some(boxes::box_name::DerivedNameTaken::BoxIdForm)
+    );
+}
+
+/// A 63-octet derived name that is taken is cut to keep its number whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn taken_derived_name_gets_smallest_free_number_fitted_to_63() {
+    let (_state, _cache, mngr) = manager().await;
+    let project = "p".repeat(63);
+    let (_, created) = derived_create(&mngr, &project, "default").await;
+    assert_eq!(created.name.as_deref(), Some(project.as_str()));
+    let (_, created) = derived_create(&mngr, &project, "default").await;
+    let name = created.name.expect("the box has a name");
+    assert_eq!(name, format!("{}-1", "p".repeat(61)));
+    assert_eq!(name.len(), boxes::box_name::BOX_NAME_MAX);
+}
+
+/// A create that fails before its first run deletes its record, so the
+/// derived name it took is free for the next create.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn taken_derived_name_gets_smallest_free_number_freed_after_a_failed_create() {
+    let (_state, _cache, mngr) = manager().await;
+    let (web, _) = derived_create(&mngr, "web", "default").await;
+    let (failed, created) = derived_create(&mngr, "web", "default").await;
+    assert_eq!(created.name.as_deref(), Some("web-1"));
+    assert!(
+        mngr.delete_session_if_unfinalized(failed)
+            .await
+            .unwrap()
+            .is_some(),
+        "the failed create's box is destroyed"
+    );
+    let (_, created) = derived_create(&mngr, "web", "default").await;
+    assert_eq!(
+        created.name.as_deref(),
+        Some("web-1"),
+        "`web-1` is free again"
+    );
+    assert_eq!(held_by(&created), ("web".to_string(), web));
+}
+
+/// The record of box `id`, as the store keeps it.
+async fn stored_record(mngr: &BoxManagerHandle, id: SessionId) -> boxes::Record {
+    mngr.get_record(BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the created record is filed")
+}
+
+/// The path of box `id`'s `record.json` under the state directory `state`.
+fn record_file(state: &std::path::Path, id: SessionId) -> std::path::PathBuf {
+    let dir = boxes::store::BoxDir::find(&daemon_abs(state), &id)
+        .unwrap()
+        .expect("the box has a directory");
+    dir.log_path()
+        .as_utf8_path()
+        .parent()
+        .expect("the log sits in the box directory")
+        .join("record.json")
+        .into_std_path_buf()
+}
+
+/// The record keeps where its name came from. A request's name is written
+/// and a derived name is derived. A rename makes it written, and a record
+/// that predates the field reads as written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn record_keeps_name_origin_written_or_derived() {
+    let (_state, _cache, mngr) = manager().await;
+
+    let derived = mngr
+        .create_box_with_spec(
+            as_task(unnamed_config()),
+            Some(task_spec("lint", None)),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let record = stored_record(&mngr, derived).await;
+    assert_eq!(record.name.as_deref(), Some("proj-lint"));
+    assert_eq!(record.name_origin, boxes::NameOrigin::Derived);
+    assert_eq!(record.project_name.as_deref(), Some("proj"));
+    assert_eq!(record.entry.as_deref(), Some("lint"));
+
+    let written = mngr
+        .create_box_with_spec(
+            named_task("given"),
+            Some(task_spec("lint", None)),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let record = stored_record(&mngr, written).await;
+    assert_eq!(record.name.as_deref(), Some("given"));
+    assert_eq!(record.name_origin, boxes::NameOrigin::Written);
+    assert_eq!(record.project_name.as_deref(), Some("proj"));
+    assert_eq!(record.entry.as_deref(), Some("lint"));
+
+    // A rename through the actor makes the name one a person wrote.
+    rename_box(&mngr, derived, "renamed").await;
+    let record = stored_record(&mngr, derived).await;
+    assert_eq!(record.name.as_deref(), Some("renamed"));
+    assert_eq!(record.name_origin, boxes::NameOrigin::Written);
+    assert_eq!(
+        record.entry.as_deref(),
+        Some("lint"),
+        "a rename keeps the entry"
+    );
+
+    // The record writes the origin, and one without it reads as written.
+    let text = serde_json_lenient::to_string(&record).unwrap();
+    assert!(text.contains(r#""name_origin":"written""#), "{text}");
+    let mut value: serde_json_lenient::Value = serde_json_lenient::from_str(&text).unwrap();
+    let object = value.as_object_mut().unwrap();
+    object.insert("name_origin".into(), "derived".into());
+    let back: boxes::Record = serde_json_lenient::from_value(value.clone()).unwrap();
+    assert_eq!(back.name_origin, boxes::NameOrigin::Derived);
+    let object = value.as_object_mut().unwrap();
+    object.remove("name_origin");
+    object.remove("project_name");
+    object.remove("entry");
+    let legacy: boxes::Record = serde_json_lenient::from_value(value).unwrap();
+    assert_eq!(legacy.name_origin, boxes::NameOrigin::Written);
+    assert_eq!(legacy.project_name, None);
+    assert_eq!(legacy.entry, None);
+}
+
+/// BOX-158: the listing returns each retained record with its project
+/// name, its entry and its name origin, beside its state and project root.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_returns_every_retained_record_with_state_project_and_entry() {
+    let (_state, _cache, mngr) = manager().await;
+    let derived = mngr
+        .create_box_with_spec(
+            as_task(unnamed_config()),
+            Some(task_spec("lint", None)),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut config = as_task(unnamed_config());
+    config.project_name = Some("web".to_string());
+    let declared = mngr
+        .create_box_with_spec(config, Some(task_spec("check", None)), None, None)
+        .await
+        .unwrap();
+    let written = mngr
+        .create_box_with_spec(named_task("given"), None, None, None)
+        .await
+        .unwrap();
+    let renamed = mngr
+        .create_box_with_spec(
+            as_task(unnamed_config()),
+            Some(task_spec("fmt", None)),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    rename_box(&mngr, renamed, "mine").await;
+
+    let listing = mngr.list_boxes(None).await.unwrap();
+    assert_eq!(listing.len(), 4, "{listing:?}");
+    let entry = |id| listing.iter().find(|entry| entry.box_id == id).unwrap();
+    for (id, name, project, box_entry, origin) in [
+        (
+            derived,
+            "proj-lint",
+            "proj",
+            Some("lint"),
+            boxes::NameOrigin::Derived,
+        ),
+        (
+            declared,
+            "web-check",
+            "web",
+            Some("check"),
+            boxes::NameOrigin::Derived,
+        ),
+        (written, "given", "proj", None, boxes::NameOrigin::Written),
+        (
+            renamed,
+            "mine",
+            "proj",
+            Some("fmt"),
+            boxes::NameOrigin::Written,
+        ),
+    ] {
+        let entry = entry(id);
+        assert_eq!(entry.name.as_deref(), Some(name), "{entry:?}");
+        assert_eq!(entry.project_name.as_deref(), Some(project), "{entry:?}");
+        assert_eq!(entry.entry.as_deref(), box_entry, "{entry:?}");
+        assert_eq!(entry.name_origin, origin, "{entry:?}");
+        assert_eq!(entry.state, "pending", "{entry:?}");
+        assert!(entry.project_root.is_some(), "{entry:?}");
+    }
+
+    // BOX-159: a read returns the same three fields.
+    let shown = mngr.show_box(declared).await.unwrap().expect("retained");
+    assert_eq!(shown.record.project_name.as_deref(), Some("web"));
+    assert_eq!(shown.record.entry.as_deref(), Some("check"));
+    assert_eq!(shown.record.name_origin, boxes::NameOrigin::Derived);
+}
+
+/// BOX-158, BOX-159: a record that predates the name fields lists and
+/// reads with no project name and no entry, and its name as written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_record_lists_and_reads_missing_name_fields_as_absent() {
+    let (state, cache, mngr) = manager().await;
+    // A pending record does not outlive a restart, so the box is active.
+    let mut config = rooted_config("old", "/home/dev/proj");
+    config.name = None;
+    let id = create_active_session_with(&mngr, config).await;
+    drop(mngr);
+
+    let path = record_file(state.path(), id);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut value: serde_json_lenient::Value = serde_json_lenient::from_str(&text).unwrap();
+    let object = value.as_object_mut().unwrap();
+    // A box filed with no spec has no entry to write.
+    assert!(object.remove("entry").is_none());
+    for key in ["name_origin", "project_name"] {
+        assert!(object.remove(key).is_some(), "the record wrote `{key}`");
+    }
+    std::fs::write(&path, serde_json_lenient::to_vec(&value).unwrap()).unwrap();
+
+    let mngr = manager_over(state.path(), cache.path()).await;
+    let listing = mngr.list_boxes(None).await.unwrap();
+    assert_eq!(listing.len(), 1, "the legacy record lists: {listing:?}");
+    let listed = &listing[0];
+    assert_eq!(listed.box_id, id);
+    assert_eq!(listed.name.as_deref(), Some("proj"));
+    assert_eq!(listed.state, "stopped", "the restart stopped the box");
+    assert_eq!(listed.project_name, None);
+    assert_eq!(listed.entry, None);
+    assert_eq!(listed.name_origin, boxes::NameOrigin::Written);
+
+    let shown = mngr.show_box(id).await.unwrap().expect("retained");
+    assert_eq!(shown.record, *listed);
+}
+
+/// BOX-164: the name fields are the daemon's. A create request that asserts
+/// them in its attributes does not set them, and a record file written into
+/// the box's project directory, as a process in the box can, changes
+/// nothing the listing returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn box_process_cannot_write_name_origin_project_name_or_entry() {
+    let (_state, _cache, mngr) = manager().await;
+    let project = TempDir::new().unwrap();
+    let mut config = named_task("given");
+    config.project_path = HostAbsPath::try_new(project.path().to_str().unwrap()).unwrap();
+    config.project_root = Some(config.project_path.clone());
+    for (key, value) in [
+        ("name_origin", "derived"),
+        ("project_name", "forged"),
+        ("entry", "forged"),
+    ] {
+        config.attrs.insert(key.to_string(), value.to_string());
+    }
+    let id = mngr
+        .create_box_with_spec(config, Some(task_spec("lint", None)), None, None)
+        .await
+        .unwrap();
+    let project_name = boxes::box_name::project_name_of_dir(project.path().to_str().unwrap());
+
+    let forged = serde_json_lenient::json!({
+        "id": id.to_string(),
+        "name": "given",
+        "name_origin": "derived",
+        "project_name": "forged",
+        "entry": "forged",
+    });
+    std::fs::write(
+        project.path().join("record.json"),
+        serde_json_lenient::to_vec(&forged).unwrap(),
+    )
+    .unwrap();
+
+    let listing = mngr.list_boxes(None).await.unwrap();
+    let listed = listing.iter().find(|entry| entry.box_id == id).unwrap();
+    assert_eq!(listed.name_origin, boxes::NameOrigin::Written);
+    assert_eq!(listed.project_name.as_deref(), Some(project_name.as_str()));
+    assert_eq!(listed.entry.as_deref(), Some("lint"));
+    let record = stored_record(&mngr, id).await;
+    assert_eq!(record.name_origin, boxes::NameOrigin::Written);
+    assert_eq!(record.project_name.as_deref(), Some(project_name.as_str()));
+    assert_eq!(record.entry.as_deref(), Some("lint"));
 }

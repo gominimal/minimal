@@ -175,7 +175,7 @@ const BUILTIN_DEFAULT_TOML: &str = r#"
 name = "default"
 description = "orientation banner and shaped prompt"
 
-[vars]
+[env_vars]
 PROMPT_COMMAND = 'eval "$MINIMAL_MOTD"; unset PROMPT_COMMAND MINIMAL_MOTD'
 PS1 = 'minimal:\w\$ '
 MINIMAL_MOTD = '''
@@ -292,9 +292,25 @@ pub(crate) fn resolve_active_loadouts(
             // `LoadError`'s Display already embeds its I/O source, so flatten
             // it to a leaf before adding context; otherwise anyhow re-renders
             // the underlying error a second time from the chain.
-            boxes::client::disk::load_loadout(loadouts_dir.as_utf8_path().as_std_path(), &name)
-                .map(|(loadout, _layout)| loadout)
-                .map_err(|e| anyhow::anyhow!("{e}"))
+            // BCLI-034: a loadout name with no loadout file is not found
+            // (exit 4), from `--loadout` and `default_loadouts` alike. The
+            // text is the same as before.
+            let dir = loadouts_dir.as_utf8_path().as_std_path();
+            // The loadout keeps its file, so a refusal of its keys names
+            // the file (BOX-206, BOX-207).
+            boxes::client::disk::load_loadout(dir, &name)
+                .map(|(loadout, layout)| {
+                    let path = layout.path_for(dir, &name);
+                    loadout.with_path(path)
+                })
+                .map_err(|e| match e {
+                    boxes::client::disk::LoadError::NotFound { .. } => {
+                        anyhow::Error::new(LoadoutNotFound {
+                            message: e.to_string(),
+                        })
+                    }
+                    e => anyhow::anyhow!("{e}"),
+                })
                 .with_context(|| format!("{source} `{name}`"))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -304,6 +320,28 @@ pub(crate) fn resolve_active_loadouts(
         builtin_default: false,
     })
 }
+
+/// A loadout name, from `--loadout` or `default_loadouts`, that no loadout
+/// file carries. The run ends with exit 4 (`main.rs`), the architecture's
+/// code for a thing not found.
+#[derive(Debug)]
+pub struct LoadoutNotFound {
+    /// The loader's own text, which names the paths it looked at.
+    pub message: String,
+}
+
+impl LoadoutNotFound {
+    /// The architecture's exit code for a thing not found.
+    pub const EXIT_CODE: u8 = 4;
+}
+
+impl std::fmt::Display for LoadoutNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LoadoutNotFound {}
 
 /// Whether the user has a `default` loadout of their own on disk, in
 /// either layout — the probe behind the zero-config fallback in
@@ -455,14 +493,25 @@ pub(crate) fn stage_loadout_hook_scripts(
 /// A project with no mfile, or one that does not parse, is not this
 /// function's problem — the activation has its own handling for both, and
 /// duplicating it here would report the same fault twice.
-pub(crate) fn check_project_hooks(project_root: &paths::HostAbsPath) -> Result<(), anyhow::Error> {
+///
+/// The load's legacy-table hints and unknown-field warnings go to
+/// `diagnostics`. It prints none of them.
+pub(crate) fn check_project_hooks(
+    project_root: &paths::HostAbsPath,
+    diagnostics: &mut crate::FileDiagnostics,
+) -> Result<(), anyhow::Error> {
     use boxes::client::hookscripts::{ScriptAnchors, stage_external_scripts};
     use boxes::core::lifecyclehook::{HookScript, HookScriptBody};
     use boxes::core::source::{ProvenancedHook, Source};
 
-    let Ok(mfile) = mfile::File::from_dir(project_root.as_utf8_path().as_std_path()) else {
-        return Ok(());
+    let mfile = match mfile::File::from_dir_quiet(project_root.as_utf8_path().as_std_path()) {
+        Ok(mfile) => mfile,
+        Err(refusal) => {
+            diagnostics.add_refusal(&refusal);
+            return Ok(());
+        }
     };
+    diagnostics.add(&mfile);
     let Some(session) = mfile.session.as_ref() else {
         return Ok(());
     };
@@ -526,11 +575,14 @@ pub(crate) fn check_project_hooks(project_root: &paths::HostAbsPath) -> Result<(
 ///
 /// Zero when hooks are disabled or nothing declares an `on_activate`. The
 /// project's `minimal.toml` is read the same way [`check_project_hooks`]
-/// reads it; an unreadable or session-less file contributes nothing.
+/// reads it; an unreadable or session-less file contributes nothing. The
+/// load's legacy-table hints and unknown-field warnings go to
+/// `diagnostics`, and it prints none of them.
 pub(crate) fn activate_hook_budget(
     active: &ActiveLoadouts,
     project_root: &camino::Utf8Path,
     hooks_enabled: bool,
+    diagnostics: &mut crate::FileDiagnostics,
 ) -> Duration {
     if !hooks_enabled {
         return Duration::ZERO;
@@ -542,9 +594,13 @@ pub(crate) fn activate_hook_budget(
         .filter_map(|h| h.on_activate())
         .map(|s| s.timeout())
         .sum();
-    let project: Duration = mfile::File::from_dir(project_root.as_std_path())
+    let project: Duration = mfile::File::from_dir_quiet(project_root.as_std_path())
+        .map_err(|refusal| diagnostics.add_refusal(&refusal))
         .ok()
-        .and_then(|f| f.session)
+        .and_then(|f| {
+            diagnostics.add(&f);
+            f.session
+        })
         .map(|s| {
             s.lifecycle_hooks
                 .iter()
@@ -642,6 +698,10 @@ pub struct ActivationInputs {
     pub compose_options: boxes::core::compose::ComposeOptions,
     /// The active loadouts' names, for the CLI's "Applying loadouts" line.
     pub loadout_names: Vec<String>,
+    /// The project `minimal.toml`'s legacy-table hints and unknown-field
+    /// warnings, each once. Nothing printed them: the CLI prints them on
+    /// stderr, and the dashboard puts them on its status line.
+    pub diagnostics: crate::FileDiagnostics,
 }
 
 impl ActivationInputs {
@@ -743,6 +803,14 @@ pub(crate) fn prepare_activation_inputs_with_config(
         }
         .into());
     }
+    // BOX-206, BOX-207: a loadout that sets `vars` or `vars_lenient`, or a
+    // variable name that is not POSIX-shaped, is refused here as the
+    // expansion refuses it, so a start with no minimal.toml refuses it too.
+    for loadout in &active.loadouts {
+        let layer = crate::loadout_layer(loadout, None)?;
+        mfile::expand::check_loadout_vars(&layer)
+            .map_err(|error| crate::ProjectFileInvalid { error })?;
+    }
     let loadout_names = active
         .loadouts
         .iter()
@@ -752,10 +820,16 @@ pub(crate) fn prepare_activation_inputs_with_config(
     // The project's hooks reach the daemon inside the uploaded mfile, so they
     // never pass through the staging above; the checks a staging pass would
     // have made are still worth making here, for the callers that ask.
+    let mut diagnostics = crate::FileDiagnostics::default();
     if hooks == HookPrep::Enforce {
-        check_project_hooks(project)?;
+        check_project_hooks(project, &mut diagnostics)?;
     }
-    let hook_budget = activate_hook_budget(&active, project.as_utf8_path(), hooks_enabled);
+    let hook_budget = activate_hook_budget(
+        &active,
+        project.as_utf8_path(),
+        hooks_enabled,
+        &mut diagnostics,
+    );
     let (contribution, user_policy) =
         compose_user_contribution(active, user_policy, compose_options, hooks_enabled)?;
     Ok(ActivationInputs {
@@ -766,6 +840,7 @@ pub(crate) fn prepare_activation_inputs_with_config(
         initial_policy,
         compose_options,
         loadout_names,
+        diagnostics,
     })
 }
 
@@ -933,7 +1008,7 @@ impl LoadoutRow {
             counts: format!(
                 "{} pkg / {} var / {} patch",
                 loadout.packages().len(),
-                loadout.vars().len() + loadout.vars_lenient().len(),
+                loadout.vars().len(),
                 loadout.patches().iter().count(),
             ),
         }
@@ -951,7 +1026,7 @@ impl LoadoutRow {
             counts: format!(
                 "{} pkg / {} var / {} patch",
                 l.packages().len(),
-                l.vars().len() + l.vars_lenient().len(),
+                l.vars().len(),
                 l.patches().iter().count(),
             ),
         }
@@ -961,6 +1036,24 @@ impl LoadoutRow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // T136: `min loadout list` counts each variable of a loadout's one
+    // `env_vars` table once, a lower-case name included.
+    #[test]
+    fn loadout_list_counts_each_env_var_once() {
+        let src = "description = \"proxy\"\n[env_vars]\nEDITOR = \"vi\"\nhttp_proxy = \"http://proxy:3128\"\n";
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("proxy.toml"), src).unwrap();
+        let entries = boxes::client::disk::list_loadouts(tmp.path()).expect("lists");
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        let loadout = entry.loadout.as_ref().expect("loads");
+        let row = LoadoutRow::from_entry(entry, loadout, &std::collections::HashSet::new());
+        assert_eq!(row.counts, "0 pkg / 2 var / 0 patch");
+
+        let builtin = LoadoutRow::builtin_default();
+        assert_eq!(builtin.counts, "0 pkg / 3 var / 0 patch");
+    }
 
     /// `HookPrep::StageOnly` leaves alone a project whose hooks the staging
     /// check would reject: `min task run` never refused one before the prep
@@ -1167,7 +1260,7 @@ mod tests {
 name = "dev"
 packages = ["helix"]
 
-[vars]
+[env_vars]
 EDITOR = "hx"
 
 [[lifecycle_hooks]]
@@ -1229,11 +1322,11 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
         let root = camino::Utf8Path::from_path(tmp.path()).unwrap();
 
         assert_eq!(
-            activate_hook_budget(&active, root, true),
+            activate_hook_budget(&active, root, true, &mut Default::default()),
             Duration::from_secs(90),
         );
         assert_eq!(
-            activate_hook_budget(&active, root, false),
+            activate_hook_budget(&active, root, false, &mut Default::default()),
             Duration::ZERO,
             "--no-hooks contributes no budget",
         );
@@ -1243,6 +1336,25 @@ on_activate = { type = "inline", value = "sleep 90", timeout = 90 }
     /// [`builtin_default_loadout`]) and has the shape the banner
     /// feature promises: no packages, no lifecycle hooks, and the three
     /// MOTD/prompt vars — no task or run-target lines.
+    // BOX-205: the built-in default loadout sets its variables in
+    // `[env_vars]`, so the expansion has nothing to refuse and a fresh
+    // install's box still gets the orientation banner.
+    #[test]
+    fn builtin_default_loadout_sets_env_vars() {
+        let table: toml::Table = toml::from_str(BUILTIN_DEFAULT_TOML).expect("parses");
+        assert!(table.contains_key("env_vars"), "{table:?}");
+        assert!(!table.contains_key("vars") && !table.contains_key("vars_lenient"));
+        let l = builtin_default_loadout();
+        assert_eq!(l.retired_var_keys().count(), 0);
+        let names: Vec<&str> = l.vars().keys().map(AsRef::as_ref).collect();
+        assert_eq!(names, ["MINIMAL_MOTD", "PROMPT_COMMAND", "PS1"]);
+        // The layer the expansion takes carries the banner, and passes.
+        let layer = crate::loadout_layer(&l, None).expect("the layer");
+        mfile::expand::check_loadout_vars(&layer).expect("nothing to refuse");
+        let vars = layer.table["env_vars"].as_table().expect("a table");
+        assert!(vars.contains_key("MINIMAL_MOTD") && vars.contains_key("PROMPT_COMMAND"));
+    }
+
     #[test]
     fn builtin_default_loadout_has_banner_shape() {
         let l = builtin_default_loadout();

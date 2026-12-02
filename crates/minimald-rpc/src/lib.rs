@@ -111,6 +111,44 @@ pub struct GetVersionResponse {
     pub version: String,
     pub long_version: String,
     pub stdlib_version: String,
+    /// The version of the expansion the daemon applies to a box spec, as
+    /// [`expander_version`] forms it (BOX-074). `None` from a daemon that
+    /// predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expander_version: Option<String>,
+}
+
+/// The expander version of a build: the Box Spec shape version and the
+/// projection version, joined by a dot (BOX-074). The client and the
+/// daemon each pass their own `mfile` constants, so two builds that
+/// expand and project a spec the same way report the same version.
+#[must_use]
+pub fn expander_version(spec_version: u32, projection_version: i64) -> String {
+    format!("{spec_version}.{projection_version}")
+}
+
+/// What the client prints when its expander version differs from the
+/// daemon's (BOX-074), or `None` when the two match. `daemon` is `None`
+/// when the daemon reports no expander version. The create goes ahead:
+/// the daemon's digest comparison and admission check are the checks
+/// that refuse it.
+#[must_use]
+pub fn expander_skew_message(cli: &str, daemon: Option<&str>) -> Option<String> {
+    let first = match daemon {
+        Some(daemon) if daemon == cli => return None,
+        Some(daemon) => format!(
+            "This `min` uses minimal.toml expansion version {cli}, \
+             and minimald uses expansion version {daemon}."
+        ),
+        None => format!(
+            "This `min` uses minimal.toml expansion version {cli}, \
+             and minimald does not report its expansion version."
+        ),
+    };
+    Some(format!(
+        "{first} The command continues. minimald refuses to create the box \
+         if it reads the box settings differently from this `min`."
+    ))
 }
 
 impl OneshotSshRpc for GetVersion {
@@ -149,9 +187,9 @@ pub fn version_skew_message(cli: &str, daemon: &str) -> Option<String> {
             "This CLI is minimal {cli}, but the running minimald is {daemon}. \
              The two speak the same RPCs only when built together, so continuing \
              would fail partway through and tear down whatever it had created. \
-             Restart the daemon on the new build: run `min stop --force` (the \
-             plain stop is refused while sessions are live), then re-run this \
-             command (the daemon is started again automatically). \
+             Restart the daemon on the new build: run `min host stop <host>` \
+             (`min host list` names the host), then re-run this command (the \
+             daemon is started again automatically). \
              Set {SKEW_OVERRIDE_VAR}=1 to proceed anyway."
         )
     })
@@ -309,6 +347,10 @@ pub struct ListSessionsResponse {
     /// skew rather than an unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_version: Option<String>,
+    /// The id this daemon process took when it started. A restarted daemon
+    /// reports a new one. `None` from a daemon that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_epoch: Option<String>,
     /// Why `<name>.local.min.internal` hostnames will not route, when they
     /// will not. `None` means the daemon brought its host-side proxy up, or
     /// predates this field.
@@ -625,6 +667,14 @@ pub struct BoxConfig {
     /// field. The daemon then records `project_path` as the root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_root: Option<paths::HostAbsPath>,
+    /// The project name the client read (BOX-214): `[project] name` where
+    /// the project declares it, else the project root directory's name
+    /// converted to a DNS label. The daemon names a box that has no
+    /// requested name from it, and refuses one that is not a DNS label.
+    /// `None` from a client that predates the field. The daemon then takes
+    /// the name of [`Self::project_root`]'s directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
     /// The name a `host_ip` grant box registered under with the VM host
     /// daemon, when that is not the name the daemon gives the box. A fresh
     /// instance registers under a creation key of its own, because the
@@ -634,6 +684,38 @@ pub struct BoxConfig {
     /// box's name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_ip_registration: Option<String>,
+}
+
+/// The [`BoxConfig::attrs`] key that carries the client's projection
+/// digest of the spec it sends: the base64url SHA-256 of the spec's
+/// Gatehouse §6.3.2 projection (BOX-071). The daemon stores it in the
+/// box's record under the same key, beside its own digest under
+/// [`DAEMON_PROJECTION_DIGEST_ATTR`]. A client that predates the key
+/// sends none, and the record then holds the daemon's digest alone.
+pub const CLIENT_PROJECTION_DIGEST_ATTR: &str = "projection_digest.client";
+
+/// The record `attrs` key under which the daemon stores the digest it
+/// recomputed from the spec it received (BOX-071). Daemon-owned: a
+/// client that sends this key has it stripped at creation.
+pub const DAEMON_PROJECTION_DIGEST_ATTR: &str = "projection_digest.daemon";
+
+impl BoxConfig {
+    /// The projection digest the client computed for the spec it sends,
+    /// [`CLIENT_PROJECTION_DIGEST_ATTR`] (BOX-071). `None` when the client
+    /// sent none.
+    #[must_use]
+    pub fn client_projection_digest(&self) -> Option<&str> {
+        self.attrs
+            .get(CLIENT_PROJECTION_DIGEST_ATTR)
+            .map(String::as_str)
+    }
+
+    /// Sets the projection digest the client computed for the spec it
+    /// sends (BOX-071).
+    pub fn set_client_projection_digest(&mut self, digest: impl Into<String>) {
+        self.attrs
+            .insert(CLIENT_PROJECTION_DIGEST_ATTR.to_owned(), digest.into());
+    }
 }
 
 /// The client verb that asked for a box ([`BoxConfig::creating_verb`]).
@@ -770,7 +852,10 @@ pub struct RegisterBoxRequest {
     /// connection open: the client writes one `commit` line once its
     /// session is active, and a close or an error before that line
     /// withdraws the row, so an activation that dies between registering
-    /// and committing leaves no row holding its name. A client that omits
+    /// and committing leaves no row holding its name. A `host_ip`
+    /// registration has no row and is held the same way: a close before
+    /// the commit withdraws its registration name, unless a box is already
+    /// admitted under its id. A client that omits
     /// the field, or a daemon that predates it, keeps the one-shot
     /// registration: one line each way, and the row lives until its
     /// creator withdraws it.
@@ -790,6 +875,194 @@ pub struct RegisterBoxRequest {
     /// own-address registration.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub host_ip: bool,
+    /// Whether the row stays when no relay carries it (NET-169): a
+    /// host-address box's build row has no box attached to it between
+    /// builds, so the box's retirement withdraws it instead of the detach
+    /// grace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stays_detached: bool,
+}
+
+/// What the build of one spec hash may reach (NET-167, NET-168): one entry of
+/// a box's [`BuildGrantTable`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BuildGrant {
+    /// The declared source URLs, each in the form it is fetched in.
+    pub sources: Vec<String>,
+    /// The build steps get open internet. Otherwise only the source fetch
+    /// runs on a network.
+    pub internet: bool,
+}
+
+/// A box's build grant table, by spec hash in hex (NET-165). `min` makes it at
+/// the box's creation, from the commits the box's spec pinned.
+pub type BuildGrantTable = std::collections::BTreeMap<String, BuildGrant>;
+
+/// What a build grant never reaches (NET-167, NET-168): the private ranges of
+/// RFC 1918, where a person's own network sits, the shared address space
+/// the switch's subnet, its box leases and its host alias are carved from,
+/// and link-local space, with their IPv6 counterparts, the IPv4-mapped form
+/// of each IPv4 range and the NAT64 prefixes. The resolver stays reachable:
+/// a box's own resolution is admitted ahead of its deny rules.
+pub const BUILD_BOX_INTERNET_DENY: [&str; 15] = [
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    // The same ranges in IPv6: unique local, link-local and loopback.
+    "fc00::/7",
+    "fe80::/10",
+    "::1/128",
+    // The IPv4 ranges above in their IPv4-mapped form.
+    "::ffff:10.0.0.0/104",
+    "::ffff:172.16.0.0/108",
+    "::ffff:192.168.0.0/112",
+    "::ffff:100.64.0.0/106",
+    "::ffff:169.254.0.0/112",
+    // The NAT64 prefixes, which embed an IPv4 address.
+    "64:ff9b::/96",
+    "64:ff9b:1::/48",
+];
+
+/// The egress of a build box reaching `hosts`, or the public internet
+/// (NET-167, NET-168).
+///
+/// The internet branch, `0.0.0.0/0` less [`BUILD_BOX_INTERNET_DENY`], is an
+/// interim (design §7.1 and §8): it lasts until per-package host lists
+/// replace it (design §12 item 15), and then a build that declares `needs`
+/// gets its package's listed hosts instead. The flip is tracked in
+/// [gominimal/arch#158](https://github.com/gominimal/arch/issues/158).
+#[must_use]
+pub fn build_box_egress(
+    hosts: &std::collections::BTreeSet<String>,
+    internet: bool,
+) -> EgressPolicy {
+    let deny = Some(
+        BUILD_BOX_INTERNET_DENY
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+    );
+    if internet {
+        return EgressPolicy {
+            allow_subnets: Some(vec!["0.0.0.0/0".to_string()]),
+            allow_dns_hosts: Some(Vec::new()),
+            allow_protocols: None,
+            deny_subnets: deny,
+        };
+    }
+    // A host that is a literal address is that one address, under the same
+    // deny list, and never a name to resolve.
+    let (addresses, names): (Vec<&String>, Vec<&String>) = hosts
+        .iter()
+        .partition(|host| literal_address(host).is_some());
+    EgressPolicy {
+        allow_subnets: Some(
+            addresses
+                .into_iter()
+                .filter_map(|host| literal_address(host))
+                .map(|address| match address {
+                    std::net::IpAddr::V4(v4) => format!("{v4}/32"),
+                    std::net::IpAddr::V6(v6) => format!("{v6}/128"),
+                })
+                .collect(),
+        ),
+        allow_dns_hosts: Some(names.into_iter().cloned().collect()),
+        allow_protocols: None,
+        deny_subnets: deny,
+    }
+}
+
+/// The address `host` names when it is a literal address, as a URL's host
+/// writes it: an IPv6 address in brackets.
+fn literal_address(host: &str) -> Option<std::net::IpAddr> {
+    host.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host)
+        .parse()
+        .ok()
+}
+
+/// How long the in-VM daemon waits for its ask for a build grant
+/// ([`BoxControlRequest::OpenBuildGrant`]) to be answered. The VM host daemon
+/// opens no grant it could only answer later than this, because the asker
+/// has given up and could never close it.
+pub const BUILD_GRANT_ASK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `min` files a box's build grant table with the host-side creator
+/// ([`BoxControlRequest::FileBuildTable`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileBuildTableRequest {
+    /// The box the table belongs to.
+    pub session_id: SessionId,
+    /// The table.
+    pub table: BuildGrantTable,
+    /// The box's network mode is `none`: the VM host daemon records that the
+    /// box gets no grant, and `table` is empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_network: bool,
+}
+
+/// The guest asks for the build of one spec hash
+/// ([`BoxControlRequest::OpenBuildGrant`]). It names a hash and nothing else:
+/// never a host and never a rule.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenBuildGrantRequest {
+    /// The box the build runs for.
+    pub session_id: SessionId,
+    /// The spec hash, in hex.
+    pub spec_hash: String,
+}
+
+/// A grant the host-side creator opened: the build box's own row.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenedBuildGrant {
+    /// The row's name, which a close presents.
+    pub grant_row: String,
+    /// The addresses the build box attaches at.
+    pub task_addresses: Vec<std::net::Ipv4Addr>,
+    /// What the row admits, which the guest's own gate applies too.
+    pub egress: EgressPolicy,
+    /// The build steps may use the network, so the grant outlives the fetch.
+    pub internet: bool,
+}
+
+/// The guest ends a grant before its deadline
+/// ([`BoxControlRequest::CloseBuildGrant`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CloseBuildGrantRequest {
+    /// The row a grant opened.
+    pub grant_row: String,
+}
+
+/// The guest says a box is gone, so its table ends
+/// ([`BoxControlRequest::DropBuildTable`]).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DropBuildTableRequest {
+    /// The box.
+    pub session_id: SessionId,
+}
+
+/// The box whose build row [`BoxControlRequest::RegisterBuildRow`] asks for.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegisterBuildRowRequest {
+    /// The box.
+    pub session_id: SessionId,
+}
+
+/// The name of the row a host-address box's builds attach under (NET-169).
+#[must_use]
+pub fn requester_build_row_name(session_id: SessionId) -> String {
+    format!("build-{session_id}")
+}
+
+/// The box whose builds attach under the row `name`
+/// ([`requester_build_row_name`]), or `None` when `name` is no such row's.
+#[must_use]
+pub fn requester_build_row_session(name: &str) -> Option<SessionId> {
+    let id = SessionId::parse_str(name.strip_prefix("build-")?).ok()?;
+    (requester_build_row_name(id) == name).then_some(id)
 }
 
 /// The one line a held registration's client writes on the lease
@@ -957,6 +1230,14 @@ pub struct RowStandingRequest {
         with = "boxes::box_id_hex::option"
     )]
     pub box_id: Option<BoxId>,
+    /// The box whose build row the address is a task address of (NET-169):
+    /// a host-address box, whose own record names no row. The row is
+    /// answered as standing only when the box's build row
+    /// ([`requester_build_row_name`]) stands and the address is one of its
+    /// task rows. A host that predates this field reads it as no box id and
+    /// answers no row, fail-closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_row_of: Option<SessionId>,
 }
 
 /// The in-VM daemon's ask for the id of a box it is about to create
@@ -1670,6 +1951,29 @@ pub enum BoxControlRequest {
     /// only, whose owner-only file mode is its access control. The
     /// subscription lives exactly as long as the connection it arrived on.
     SubscribeAsks(SubscribeAsksRequest),
+    /// File a box's build grant table (NET-165): `min` hands the host-side
+    /// creator the table at the box's creation. Served on the host's control
+    /// socket only, answered with [`BoxControlReply::BuildTable`].
+    FileBuildTable(FileBuildTableRequest),
+    /// The in-VM daemon's ask for the build of one spec hash (NET-165): the
+    /// host finds the hash in the box's table and opens a row of the build
+    /// box's own under a host-side deadline. Answered with
+    /// [`BoxControlReply::BuildGrantOpened`], or
+    /// [`BoxControlReply::NoBuildGrant`] for a hash the table does not hold.
+    OpenBuildGrant(OpenBuildGrantRequest),
+    /// The in-VM daemon's signal that a grant can end before its deadline.
+    /// Nothing extends a grant. Answered with [`BoxControlReply::BuildTable`].
+    CloseBuildGrant(CloseBuildGrantRequest),
+    /// The in-VM daemon's signal that a box is gone: its table ends. Answered
+    /// with [`BoxControlReply::BuildTable`].
+    DropBuildTable(DropBuildTableRequest),
+    /// `min`'s request for the build row of a host-address box that has none
+    /// (NET-169). The VM host daemon registers it from the rules it holds for
+    /// the box, and from nothing the request carries. Served on the host's
+    /// control socket only, answered with [`BoxControlReply::Registered`], or
+    /// [`BoxControlReply::Error`] when it holds no rules for the box or they
+    /// admit nothing.
+    RegisterBuildRow(RegisterBuildRowRequest),
     /// Read one box's row by name — the read-only row verb: the row's
     /// switch address, its derived egress allow-list, and its declared and
     /// runtime-admitted ports, or [`BoxControlReply::NoRow`] when no live
@@ -2098,6 +2402,21 @@ pub enum BoxControlReply {
         /// What the daemon did, as its log line said it.
         detail: String,
     },
+    /// A grant opened for a spec hash (NET-165). `grant_row` is required —
+    /// the marker that keeps this document from decoding as any other reply.
+    BuildGrantOpened(Box<OpenedBuildGrant>),
+    /// The spec hash is not in the box's table, so the build follows the
+    /// box's own rules (NET-169). `no_build_grant` is the marker.
+    NoBuildGrant {
+        /// The marker: always `true`.
+        no_build_grant: bool,
+    },
+    /// The answer of the verbs that change a table or end a grant.
+    /// `build_table` is the marker.
+    BuildTable {
+        /// The marker: always `true`.
+        build_table: bool,
+    },
     /// The row-standing read's answer: whether the host holds a row at the
     /// switch address asked about. `row_standing` is required — the marker
     /// that keeps this document from decoding as any other reply.
@@ -2185,31 +2504,81 @@ pub struct CreateSessionRequest {
     /// Whether the create asks for a fresh instance (BOX-163). The daemon
     /// names the box `<name>-<n>`, with the smallest `n` that no retained
     /// record on the host uses, and never refuses it for a held name.
-    /// `false`, the default, names the box `<name>` and refuses the create
-    /// when a running box holds that name ([`HeldNameRefusal`]). A daemon
-    /// that predates the field reads every create as `false`.
+    /// Nobody wrote `<name>-<n>`, so a reserved or box-id-form `<name>`
+    /// takes a number too (`local` becomes `local-1`). Only a `<name>`
+    /// that is not one DNS label refuses it, with [`NAME_RULE_EXIT_CODE`].
+    /// `false`, the default, names the box `<name>`. A requested name
+    /// that any retained box has, in any state, refuses the create
+    /// ([`HeldNameRefusal`]), and one that breaks a naming rule refuses
+    /// it with [`NAME_RULE_EXIT_CODE`].
+    /// A derived name is never refused: when a retained record in any
+    /// state has it, or it is reserved or of box-id form, the box takes
+    /// the smallest free `<name>-<n>`, and the reply's
+    /// [`CreateSessionResponse::name_not_taken`] says so. A daemon that
+    /// predates the field reads every create as `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fresh_instance: bool,
 }
 
-/// The refusal of a [`CreateSession`] whose name a running box on the host
-/// holds (BOX-163). It names the holder, as a rename's refusal does
-/// (BOX-010). The daemon sends its [`Display`](std::fmt::Display) text as
-/// the reply's error, and a client reads the holder back with
-/// [`Self::from_error`], so one definition spells and parses it.
+/// The refusal of a [`CreateSession`] whose name another box on the host
+/// has, in any state (BOX-007, BOX-163). The daemon sends its
+/// [`Display`](std::fmt::Display) text as the reply's error, and a client
+/// reads it back with [`Self::from_error`], so one definition spells and
+/// parses it.
 ///
-/// `holder` is `None` only on the client: the VM host refused the box's
-/// registration under the name, and the in-VM daemon could not say which
-/// box holds it. The refusal then names the held spelling alone, and still
-/// ends the command with [`Self::EXIT_CODE`].
+/// The refusal names the holder and its state only to a caller who may
+/// read that box: the daemon read its record, and it names the caller as
+/// its creator. For any other caller, `holder_name` is `None`, and the
+/// text says only that the name is taken.
+///
+/// `holder` is `None` with a `holder_name` on the client too: the VM host
+/// refused the box's registration under the name, and the in-VM daemon
+/// could not say which box holds it. The refusal then names the held
+/// spelling alone. Every form ends the command with [`Self::EXIT_CODE`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldNameRefusal {
     /// The name the create asked for.
     pub name: String,
-    /// The running box that holds the name, when it is known.
+    /// The box that has the name, when it is known and the caller may
+    /// read it.
     pub holder: Option<SessionId>,
-    /// The holder's name, with the case it was given.
-    pub holder_name: String,
+    /// The holder's name, with the case it was given, when the caller may
+    /// read it.
+    pub holder_name: Option<String>,
+    /// The holder's state word (`running`, `stopped`, ...), when it is
+    /// known and the caller may read it.
+    pub state: Option<String>,
+}
+
+/// The exit code a client ends with when the daemon refuses a create's
+/// requested name or a rename's new name for a naming rule (BOX-007):
+/// not one DNS label, reserved, or of box-id form. The reply's text is
+/// [`boxes::box_name::NameRuleRefusal`]'s.
+pub const NAME_RULE_EXIT_CODE: u8 = 3;
+
+/// The exit code of a [`RenameSession`] refusal, read from the reply's
+/// error: [`NAME_RULE_EXIT_CODE`] for a name that breaks a naming rule,
+/// [`HeldNameRefusal::EXIT_CODE`] for a name another box has, and `None`
+/// for any other failure. A daemon that predates BOX-007 sends
+/// `invalid box name: ...` for a name rule and `The name \`self\` is
+/// reserved. ...` for `self`, and those read as the name-rule code too.
+#[must_use]
+pub fn rename_refusal_exit_code(error: &str) -> Option<u8> {
+    use boxes::box_name::{NameRuleRefusal, RenameRefusal};
+    let name_rule = NameRuleRefusal::is_text(error)
+        || error.starts_with("invalid box name: ")
+        || error == "The name `self` is reserved. Choose another name.";
+    // The holder is named to its reader, else the name is said to be taken.
+    let held = (error.starts_with("The ") && error.contains(" holds the name `"))
+        || (error.starts_with(RenameRefusal::TAKEN_LEAD)
+            && error.ends_with(RenameRefusal::TAKEN_TAIL));
+    if name_rule {
+        Some(NAME_RULE_EXIT_CODE)
+    } else if held {
+        Some(HeldNameRefusal::EXIT_CODE)
+    } else {
+        None
+    }
 }
 
 impl HeldNameRefusal {
@@ -2218,14 +2587,27 @@ impl HeldNameRefusal {
     pub const EXIT_CODE: u8 = 2;
 
     const HEAD: &'static str = "Cannot create a session named `";
-    const TAKEN: &'static str = "`: the running session `";
+    const NAME_END: &'static str = "`: ";
+    const TAKEN: &'static str = "the name is taken.";
+    const SESSION: &'static str = "session `";
     const HOLDS: &'static str = " holds that name.";
 
     /// The refusal a create reply's `error` carries, or `None` when the
     /// error is any other failure.
     pub fn from_error(error: &str) -> Option<Self> {
         let rest = error.strip_prefix(Self::HEAD)?;
-        let (name, rest) = rest.split_once(Self::TAKEN)?;
+        let (name, rest) = rest.split_once(Self::NAME_END)?;
+        if rest.starts_with(Self::TAKEN) {
+            return Some(Self {
+                name: name.to_string(),
+                holder: None,
+                holder_name: None,
+                state: None,
+            });
+        }
+        let rest = rest.strip_prefix("the ")?;
+        let (state, rest) = rest.split_once(Self::SESSION)?;
+        let state = state.trim_end();
         // A box name is a DNS label, so it holds no backtick.
         let (holder_name, rest) = rest.split_once('`')?;
         let holder = if rest.starts_with(Self::HOLDS) {
@@ -2240,7 +2622,8 @@ impl HeldNameRefusal {
         Some(Self {
             name: name.to_string(),
             holder,
-            holder_name: holder_name.to_string(),
+            holder_name: Some(holder_name.to_string()),
+            state: (!state.is_empty()).then(|| state.to_string()),
         })
     }
 }
@@ -2251,18 +2634,26 @@ impl std::fmt::Display for HeldNameRefusal {
             name,
             holder,
             holder_name,
+            state,
         } = self;
-        let (head, taken, holds) = (Self::HEAD, Self::TAKEN, Self::HOLDS);
+        let (head, end, holds) = (Self::HEAD, Self::NAME_END, Self::HOLDS);
+        let Some(holder_name) = holder_name else {
+            return write!(f, "{head}{name}{end}{} Choose another name.", Self::TAKEN);
+        };
+        let state = state
+            .as_deref()
+            .map(|s| format!("{s} "))
+            .unwrap_or_default();
         match holder {
             Some(holder) => write!(
                 f,
-                "{head}{name}{taken}{holder_name}` ({holder}){holds} \
-                 Rename that session with `min session rename {holder} <new-name>`, \
+                "{head}{name}{end}the {state}session `{holder_name}` ({holder}){holds} \
+                 Rename that session with `min box rename {holder} <new-name>`, \
                  or choose another name.",
             ),
             None => write!(
                 f,
-                "{head}{name}{taken}{holder_name}`{holds} Choose another name.",
+                "{head}{name}{end}the {state}session `{holder_name}`{holds} Choose another name.",
             ),
         }
     }
@@ -2301,6 +2692,7 @@ impl CreateSessionRequest {
                 creating_verb: CreatingVerb::default(),
                 project_root: None,
                 host_ip_registration: None,
+                project_name: None,
             },
             must_match_version: None,
             spec: None,
@@ -2437,12 +2829,127 @@ pub struct CreateSessionResponse {
     /// `per_box`: a client that reads nothing here claims nothing from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_ip_enforcement: Option<String>,
+    /// The name the box took. `None` from a daemon that predates the
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The name a create with no requested name did not get, and why.
+    /// `None` when the create took the first name it derived, when the
+    /// request named the box, for a fresh instance, and from a daemon
+    /// that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_not_taken: Option<NameNotTaken>,
+}
+
+/// The name a create with no requested name did not get (BOX-163,
+/// BOX-211): the daemon gave the box the smallest free `<name>-<n>` in its
+/// place, and never refused the create.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NameNotTaken {
+    /// The name the create derived first.
+    pub name: String,
+    /// Why the box did not get it.
+    pub reason: NameTakenReason,
+}
+
+/// Why a derived name was taken.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NameTakenReason {
+    /// A box on the host has the name, in any state. `holder` is `None`
+    /// when the caller may not read that box.
+    Held {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder: Option<NameHolder>,
+    },
+    /// The name is reserved.
+    Reserved,
+    /// The name has the form of a box id.
+    BoxIdForm,
+}
+
+/// The box that has a name a create did not get.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NameHolder {
+    /// The box's id.
+    pub id: SessionId,
+    /// The box's name, with the case it was given.
+    pub name: String,
+    /// The box's state word: `pending`, `materializing`, `running`,
+    /// `stopped` or `exited`.
+    pub state: String,
 }
 
 impl OneshotSshRpc for CreateSession {
     const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "CreateSession");
     type Request<'a> = CreateSessionRequest;
-    type Response = Errorable<CreateSessionResponse>;
+    type Response = CreateSessionReply;
+}
+
+/// The reply to a [`CreateSession`]: the allocated session, or a refusal.
+///
+/// The wire form of [`Errorable`], with optional fields on the refusal. A
+/// refusal that has a defined error carries its code, the exit code the
+/// client ends with, and the next step (#3276). A reply from a daemon that
+/// predates the fields, and every refusal with no defined error, carries
+/// `error` alone and still decodes. A client that reads no code ends the
+/// way it ends on any other refusal.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum CreateSessionReply {
+    Ok(CreateSessionResponse),
+    Err {
+        /// The refusal for the user: what was refused, why, and the next
+        /// step.
+        error: String,
+        /// The refusal's defined error, such as
+        /// `gatehouse_unenrolled_node`, for the machine-mode answer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        /// The exit code the client ends with on this refusal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<u8>,
+        /// The next step alone, for the machine-mode answer's hint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+    },
+}
+
+impl CreateSessionReply {
+    /// A refusal that carries its text alone.
+    #[must_use]
+    pub fn refused(error: impl Into<String>) -> Self {
+        Self::Err {
+            error: error.into(),
+            code: None,
+            exit_code: None,
+            hint: None,
+        }
+    }
+
+    /// The allocated session. Panics on a refusal.
+    pub fn unwrap(self) -> CreateSessionResponse {
+        match self {
+            Self::Ok(created) => created,
+            Self::Err { error, .. } => panic!("unwrap of error value: {error}"),
+        }
+    }
+
+    /// The allocated session, or `None` on a refusal.
+    pub fn ok(self) -> Option<CreateSessionResponse> {
+        match self {
+            Self::Ok(created) => Some(created),
+            Self::Err { .. } => None,
+        }
+    }
+
+    /// The refusal text, or `None` when the create succeeded.
+    pub fn err(self) -> Option<String> {
+        match self {
+            Self::Ok(_) => None,
+            Self::Err { error, .. } => Some(error),
+        }
+    }
 }
 
 /// An RPC to compose a session's loadout, completing its create flow.
@@ -2455,6 +2962,37 @@ impl OneshotSshRpc for CreateSession {
 /// So the client creates the session, populates its workspace, and
 /// only then configures the loadout.
 pub struct ConfigureLoadout;
+
+/// An RPC that tells the daemon what `min` prepared for a box's builds
+/// (NET-165): the task addresses of the box's own build row, and on a host
+/// with no VM the box's build grant table. On a VM-backed host the table goes
+/// to the VM host daemon and never to the guest.
+pub struct PrepareBuildBoxes;
+
+/// The request for a [`PrepareBuildBoxes`] RPC.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrepareBuildBoxesRequest {
+    /// The box the builds run for.
+    pub session_id: SessionId,
+    /// The task addresses of the box's own build row. A host-address box has
+    /// none of its own, so `min` registers this row for its builds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_addresses: Vec<std::net::Ipv4Addr>,
+    /// The box's build grant table, on a host with no VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<BuildGrantTable>,
+}
+
+/// The response for a [`PrepareBuildBoxes`] RPC.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PrepareBuildBoxesResponse {}
+
+impl OneshotSshRpc for PrepareBuildBoxes {
+    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "PrepareBuildBoxes");
+    type Request<'a> = PrepareBuildBoxesRequest;
+    type Response = Errorable<PrepareBuildBoxesResponse>;
+}
 
 /// The request for a [`ConfigureLoadout`] RPC.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2750,6 +3288,23 @@ impl OneshotSshRpc for RenameSession {
     type Response = Errorable<RenameSessionResponse>;
 }
 
+/// The exit status an interactive attach ends with when the in-VM daemon
+/// refused it because the VM host daemon withdrew the box's host-side row
+/// (NET-138). The client reads it as its cue to ask the VM host daemon for
+/// the row back ([`BoxControlRequest::ResumeBox`]), which reinstates it
+/// from the host's own record of the box's creation under the same box id,
+/// and to retry the attach one time. Only the interactive attach's channel
+/// carries it: an exec channel ends the same refusal with 1.
+///
+/// This is the SSH channel's status, not `min`'s. `min` reads it as the
+/// refusal only when the VM host holds no row of the box's own, and then
+/// exits with 2 when another box holds the box's name, so the row cannot
+/// come back under it, and with 1 when the row does not come back for
+/// another reason or the retried attach is refused again. `min` exits with
+/// this status when the box's shell exited with it, and when it could not
+/// read the session's record, so could not check the row.
+pub const ATTACH_ROW_ENDED_EXIT_STATUS: u32 = 253;
+
 /// An RPC to stop a running box and keep its record (BOX-013, BOX-018).
 ///
 /// The daemon sends SIGTERM to every process in the box, waits its grace
@@ -2920,6 +3475,18 @@ pub struct BoxListingEntry {
     /// that predates the field.
     #[serde(default)]
     pub project_root: Option<paths::HostAbsPath>,
+    /// The project name the box's name derives from, `None` for a record
+    /// or a daemon that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    /// The entry the box's spec names, `None` for a box with no entry, and
+    /// for a record or a daemon that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// Whether the box's name was written or derived. A record or a daemon
+    /// that predates the field reads as written.
+    #[serde(default)]
+    pub name_origin: boxes::NameOrigin,
     /// The record's state as BOX-011 spells it: `pending`,
     /// `materializing`, `running`, `stopped` or `exited`.
     pub state: String,
@@ -2943,6 +3510,27 @@ pub struct BoxListingEntry {
     /// spec, and a daemon that predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<String>,
+    /// The build boxes running for this box now (NET-171).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub build_boxes: Vec<RunningBuildBox>,
+}
+
+/// A build box running for a box (NET-171). It keeps no record (BOX-210), so
+/// a client sees it only here, while it runs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunningBuildBox {
+    /// The package it builds.
+    pub package: String,
+    /// What it may reach. `None` allows everything.
+    pub egress: Option<boxes::EgressPolicy>,
+    /// The host side granted it its reach (NET-165). Otherwise it follows
+    /// the requesting box's rules (NET-169).
+    pub granted: bool,
+    /// Its network has ended: what is left of the build runs with no
+    /// address, whatever `egress` says. Distinct from `egress: None`, which
+    /// allows everything.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_network: bool,
 }
 
 /// The response for a [`ListBoxes`] RPC.
@@ -3016,6 +3604,13 @@ pub struct ShowBoxResponse {
     /// means zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_bytes: Option<u64>,
+    /// Whether the box is a host-address box with no addresses for its
+    /// builds (NET-169). It carries no rule: the VM host daemon registers the
+    /// row from the rules it holds for the box
+    /// ([`BoxControlRequest::RegisterBuildRow`]). `false` from a daemon that
+    /// predates the field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing_build_row: bool,
 }
 
 impl OneshotSshRpc for ShowBox {
@@ -3051,6 +3646,88 @@ impl OneshotSshRpc for GetBoxSpec {
     const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "GetBoxSpec");
     type Request<'a> = GetBoxSpecRequest;
     type Response = Errorable<GetBoxSpecResponse>;
+}
+
+/// An RPC that a command which waited for a box calls before it copies
+/// the box's declared exports (BOX-198). The daemon grants the command
+/// each export of the box's last end that no other command holds or has
+/// reported, and refuses the rest. The connection the RPC came over holds
+/// each granted export until the command reports it with
+/// [`ReportExport`], or until that connection ends (BOX-202).
+pub struct ClaimExports;
+
+/// The request for a [`ClaimExports`] RPC.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClaimExportsRequest {
+    /// The box, as a listing reports its id.
+    pub id: SessionId,
+    /// The export paths to claim, as the box's spec declares them.
+    pub paths: Vec<String>,
+}
+
+/// The response for a [`ClaimExports`] RPC. A box that has not ended is
+/// an [`Errorable::Err`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClaimExportsResponse {
+    /// The end the claim is for: the count of `exited` events on the box's
+    /// record, so the box's first end is 1.
+    pub end: u64,
+    /// The paths this command holds now, in request order.
+    pub granted: Vec<String>,
+    /// The paths that another command holds or reported for this end, in
+    /// request order.
+    pub refused: Vec<String>,
+}
+
+impl OneshotSshRpc for ClaimExports {
+    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ClaimExports");
+    type Request<'a> = ClaimExportsRequest;
+    type Response = Errorable<ClaimExportsResponse>;
+}
+
+/// An RPC that reports how one claimed export went (BOX-195). The daemon
+/// appends one `file_exported` event to the box's record, and keeps the
+/// export claimed for the end, so no later command copies it again.
+pub struct ReportExport;
+
+/// One file an export wrote under the project root.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExportedFileReport {
+    /// The file's path, relative to the project root.
+    pub path: String,
+    /// Its size in bytes.
+    pub size: u64,
+    /// Its sha256, in lowercase hex.
+    pub sha256: String,
+}
+
+/// The request for a [`ReportExport`] RPC.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReportExportRequest {
+    /// The box, as a listing reports its id.
+    pub id: SessionId,
+    /// The end the claim was granted for ([`ClaimExportsResponse::end`]).
+    pub end: u64,
+    /// The export's path, as the spec declares it.
+    pub path: String,
+    /// Whether every file and folder of the export was written.
+    pub copied: bool,
+    /// Each file this command wrote for the export.
+    pub files: Vec<ExportedFileReport>,
+}
+
+/// The response for a [`ReportExport`] RPC. A path that this connection
+/// does not hold is an [`Errorable::Err`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReportExportResponse {
+    /// The `ts` of the `file_exported` event the daemon appended.
+    pub ts: u64,
+}
+
+impl OneshotSshRpc for ReportExport {
+    const NAME: &'static str = constcat::concat!(RPC_SUBSYSTEM_PREFIX, "ReportExport");
+    type Request<'a> = ReportExportRequest;
+    type Response = Errorable<ReportExportResponse>;
 }
 
 /// An RPC to reap one box: delete its record, its events and its
@@ -3330,6 +4007,20 @@ impl OneshotSshRpc for SessionDelta {
 /// An RPC asking the daemon to shut down its session manager so the process
 /// can terminate gracefully.
 pub struct Shutdown;
+
+/// How long a daemon that answered [`ShutdownResponse::ShuttingDown`] drains
+/// the connections it already accepted before it aborts them. It holds its
+/// instance lock through that drain. A daemon of this build closes its
+/// listener before the drain; an older one keeps it bound until the drain
+/// ends, so a client waiting for the socket to refuse needs this long.
+pub const SHUTDOWN_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long to wait for a daemon that answered [`ShutdownResponse::ShuttingDown`]
+/// to be gone: its drain ([`SHUTDOWN_DRAIN_GRACE`]) and a margin for its exit.
+/// A client waits this long for the daemon's socket to refuse, and a starting
+/// daemon this long for the departing one to release the instance lock.
+pub const SHUTDOWN_DEPARTURE_WAIT: std::time::Duration =
+    SHUTDOWN_DRAIN_GRACE.saturating_add(std::time::Duration::from_secs(1));
 
 /// The request for a [`Shutdown`] RPC.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -4195,12 +4886,16 @@ mod box_listing_tests {
             box_type: Some("session".to_string()),
             parent: None,
             project_root: Some(paths::HostAbsPath::try_new("/home/dev/proj").unwrap()),
+            project_name: Some("proj".to_string()),
+            entry: Some("web".to_string()),
+            name_origin: boxes::NameOrigin::Derived,
             state: state.to_string(),
             reason: None,
             exit_code: None,
             signal: None,
             pty_enabled: true,
             lifetime: None,
+            build_boxes: Vec::new(),
         }
     }
 
@@ -4252,6 +4947,7 @@ mod box_listing_tests {
                 mode: crate::exec::ExecMode::Detached,
             }],
             disk_bytes: Some(4096),
+            missing_build_row: false,
         };
         let bytes = serde_json_lenient::to_vec(&Errorable::Ok(show.clone())).unwrap();
         match serde_json_lenient::from_slice::<Errorable<ShowBoxResponse>>(&bytes).unwrap() {
@@ -4266,6 +4962,21 @@ mod box_listing_tests {
         ))
         .unwrap();
         assert!(!older.pty_enabled);
+        // A reply from a daemon that predates the name fields reads with no
+        // project name and no entry, and its name as written.
+        assert_eq!(older.project_name, None);
+        assert_eq!(older.entry, None);
+        assert_eq!(older.name_origin, boxes::NameOrigin::Written);
+        // A newer reply keeps the three fields across the wire.
+        let named = entry("running");
+        let text = serde_json_lenient::to_string(&named).unwrap();
+        assert!(text.contains(r#""project_name":"proj""#), "{text}");
+        assert!(text.contains(r#""entry":"web""#), "{text}");
+        assert!(text.contains(r#""name_origin":"derived""#), "{text}");
+        assert_eq!(
+            serde_json_lenient::from_str::<BoxListingEntry>(&text).unwrap(),
+            named
+        );
         // The identity none serialises with the name BOX-140 reports.
         assert_eq!(
             serde_json_lenient::to_string(&BoxIdentity::None).unwrap(),
