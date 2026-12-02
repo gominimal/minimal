@@ -731,7 +731,15 @@ min box show --network [-o json] <BOX>
 ```
 
 Shows one box: its id, name, type, parent, project and state, how it ended,
-the identity it runs under, and its provider and host. It also lists the
+its address and egress, its ports, whether the host stores its spec, the
+identity it runs under, and its provider and host. `Project` reads as in
+[`box list`](#box-list). `Ports` lists the ports the box declared, then the
+ports it published at runtime, marked `(runtime)`. `Spec` names
+`min box spec <BOX>` when the host stores the spec. `Name origin` is
+`written` for a name given with `--name` or the spec's `[box] name`, and
+`derived` for a name Minimal made from the project's name and the entry's.
+`Identity` is `none` when the host is not enrolled with a Gatehouse, so the
+box has no per-box identity. It also lists the
 box's running commands, each with its exec id, its argv, and whether it has
 a terminal (`tty`), is connected without one (`attached`) or runs on its own
 (`detached`).

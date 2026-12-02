@@ -69,6 +69,14 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     <!-- event-driven; BOX-159 returns these fields and BOX-228 keeps the origin. No line says that a box took a number: a trailing `-<n>` on a derived name shows it -->
     tier:   T0
     verify: cargo nextest run -p minimal box_show_renders_project_entry_and_name_origin
+  - WHEN `min box show <box>` runs THE SYSTEM SHALL show the box's project as `min box list` shows it, its host loopback address, its egress posture as `min box list` shows it, the ports it declared and the ports it published at runtime, and whether the host stores its spec, naming `min box spec <box>` when it does.
+    <!-- event-driven; Karl's ruling 2026-12-02 (gominimal/minimal#3937). The address and posture are the facts NET-147 and NET-146 list. A read the host does not answer shows `-` for its part, and a failed read of the runtime ports says so after the declared ones. The created and last-started times wait on a record change that BOX owns -->
+    tier:   T0
+    verify: cargo nextest run -p minimal box_show_names_address_egress_ports_and_spec
+  - WHEN `min box show --help` runs THE SYSTEM SHALL say what each value of `Name origin` and of `Identity` means.
+    <!-- event-driven; Karl's ruling 2026-12-02 (gominimal/minimal#3937) -->
+    tier:   T0
+    verify: cargo nextest run -p minimal box_show_help_explains_name_origin_and_identity
 
 - **BCLI-004** IF `min box rm` targets a running box without `--force` THEN THE SYSTEM SHALL report BOX-019's refusal with exit 2 naming `--force`.
   <!-- the refusal itself is BOX-019's -->

@@ -1132,13 +1132,16 @@ Name origin:  written
 Entry:        -
 Type:         session
 Parent:       -
-Project name: -
 Project:      /home/dev/proj
 State:        stopped
 Reason:       stopped
 Exit code:    -
 Signal:       15
 Disk:         -
+Address:      -
+Egress:       -
+Ports:        -
+Spec:         -
 Identity:     none
 Provider:     local
 Host:         local0
@@ -1168,13 +1171,16 @@ Name origin:  written
 Entry:        -
 Type:         task
 Parent:       0199e0a0-0000-7000-8000-000000000001
-Project name: -
 Project:      /home/dev/proj
 State:        exited
 Reason:       exit
 Exit code:    0
 Signal:       -
 Disk:         -
+Address:      -
+Egress:       -
+Ports:        -
+Spec:         -
 Identity:     unknown
 Provider:     local
 Host:         local0
@@ -1479,9 +1485,12 @@ Name origin:  written
 Entry:        -
 Type:         session
 Parent:       -
-Project name: -
 Project:      /home/dev/proj
 State:        running
+Address:      -
+Egress:       -
+Ports:        -
+Spec:         -
 Identity:     unknown
 Provider:     local-minvmd
 Host:         local-minvmd0
@@ -1624,9 +1633,12 @@ Name origin:  derived
 Entry:        lint
 Type:         task
 Parent:       -
-Project name: proj
-Project:      /home/dev/proj
+Project:      proj (/home/dev/proj)
 State:        running
+Address:      -
+Egress:       -
+Ports:        -
+Spec:         -
 Identity:     none
 Provider:     local
 Host:         local0
@@ -1659,6 +1671,7 @@ Host:         local0
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("Name origin:  written\n"), "{text}");
         assert!(text.contains("Entry:        -\n"), "{text}");
-        assert!(text.contains("Project name: -\n"), "{text}");
+        // With no project name, Project shows the root alone.
+        assert!(text.contains("Project:      /home/dev/proj\n"), "{text}");
     }
 }
