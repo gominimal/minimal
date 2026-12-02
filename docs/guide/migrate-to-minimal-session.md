@@ -1,10 +1,19 @@
 ---
-description: Migrating a project from Minimal v0.4.1 or earlier to sessions, on Linux and macOS.
+description: Migrating a project from Minimal v0.4.1 or earlier to sessions, and from 0.7 to the box commands of 0.8, on Linux and macOS.
 ---
 
 # Minimal Sessions Migration Guide
 
-If you are on a release **older than v0.5.0**, update your configuration to use sessions. Check your version with `minimal --version` or `min --version`.
+If you are on a release **older than v0.5.0**, update your configuration to use sessions. If you are on 0.7, read [Upgrading from 0.7](#upgrading-from-07). Check your version with `minimal --version` or `min --version`.
+
+## Upgrading from 0.7
+
+Release 0.8 removes the 0.7 session commands that the box commands replace.
+The command that activated a session and the one that destroyed it are two of
+them. `min` refuses each one with exit code 2 and runs nothing. The refusal
+names the command to use in its place. [Old command names](../concepts/sessions.md#old-command-names)
+lists each one with its replacement. [Upgrade from 0.7 to 0.8](./install.md#upgrade-from-07-to-08)
+says what else changes, and how to keep your boxes.
 
 ## Upgrading from v0.4.1 or earlier
 

@@ -30,31 +30,192 @@ pub struct Cli {
     pub global_args: GlobalArgs,
 }
 
-/// Retired top-level verbs, each with the tip naming what replaced it.
-const RETIRED_COMMANDS: &[(&str, &str)] = &[(
-    "ssh-forward",
-    "`min ssh-forward` was removed: forward a box port with \
-     `min net forward <SESSION> <LOCAL>:<PORT>`",
-)];
+/// A retired word: a verb, refused where `min` expects a command, or a
+/// flag, refused by the command it was given to.
+enum Retired {
+    /// A verb, by its spelling.
+    Verb(&'static str),
+    /// A long flag, by its name without `--`.
+    Flag(&'static str),
+}
 
-/// Adds a tip naming the replacement when `err` refuses a retired verb. The
-/// parser still refuses the verb, with its usage; the tip says where it went.
-pub fn with_retired_command_hint(mut err: clap::Error) -> clap::Error {
-    use clap::error::{ContextKind, ContextValue, ErrorKind};
-    if err.kind() != ErrorKind::InvalidSubcommand {
-        return err;
+/// Retired spellings (BCLI-042, `ssh-forward`), each with the command path
+/// where it was written, by the commands' own names, and the tip naming
+/// what replaced it. The parser still refuses each one as an unknown
+/// command or flag, with exit code 2, and runs nothing.
+const RETIRED_COMMANDS: &[(&[&str], Retired, &str)] = &[
+    (
+        &[],
+        Retired::Verb("ssh-forward"),
+        "`min ssh-forward` was removed: forward a box port with \
+         `min net forward <SESSION> <LOCAL>:<PORT>`",
+    ),
+    (
+        &[],
+        Retired::Verb("stop"),
+        "`min stop` was removed: stop a host with `min host stop <HOST>`, \
+         and `min host list` prints the host names",
+    ),
+    (
+        &["session"],
+        Retired::Verb("activate"),
+        "`min session activate` was removed: start a session with `min session start`",
+    ),
+    (
+        &["session"],
+        Retired::Verb("destroy"),
+        "`min session destroy` was removed: remove a box with `min box rm --force <BOX>`",
+    ),
+    (
+        &["session"],
+        Retired::Verb("exec"),
+        "`min session exec` was removed: run a command in a box with \
+         `min box exec <BOX> -- <COMMAND>`",
+    ),
+    (
+        &["session"],
+        Retired::Verb("rename"),
+        "`min session rename` was removed: rename a box with `min box rename <BOX> <NEW_NAME>`",
+    ),
+    (
+        &["session"],
+        Retired::Verb("policy"),
+        "`min session policy` was removed: show a box's network policy with \
+         `min box show <BOX> --network`",
+    ),
+    (
+        &["session"],
+        Retired::Verb("hooks"),
+        "`min session hooks` was removed: show a box's spec, with its hooks, with \
+         `min box spec <BOX>`",
+    ),
+    (
+        &["session"],
+        Retired::Verb("run"),
+        "`min session run` was removed: run a task in a box of its own with \
+         `min task run <TASK>`",
+    ),
+    (
+        &["task", "run"],
+        Retired::Flag("path"),
+        "`min task run --path` was removed: run the task in another project with \
+         `min -C <DIR> task run <TASK>`",
+    ),
+    (
+        &["box", "start"],
+        Retired::Flag("new"),
+        "`min box start --new` was removed: run `min box start <ENTRY>`, which makes a new \
+         box when Minimal derives the box name. For an entry that writes its name, add \
+         `--name <NAME>`",
+    ),
+    (
+        &["session", "start"],
+        Retired::Flag("new"),
+        "`min session start --new` was removed: run `min session start <ENTRY>`, which makes \
+         a new box when Minimal derives the box name. For an entry that writes its name, add \
+         `--name <NAME>`",
+    ),
+];
+
+/// The commands that `args`, the command line without the program name,
+/// names, by their own names, and the first word after them that names no
+/// command. Options and the values they take are skipped, so a value is
+/// never read as a command.
+fn command_path(args: &[String]) -> (Vec<String>, Option<String>) {
+    use clap::CommandFactory as _;
+    let mut command = Cli::command();
+    command.build();
+    let mut path = Vec::new();
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        // An option the command has: skip it, and its value when it takes
+        // one as the next word. An option it does not have is where the
+        // parser stops, so the path ends there.
+        if word.len() > 1 && word.starts_with('-') {
+            let found = if let Some(long) = word.strip_prefix("--") {
+                let name = long.split('=').next().unwrap_or(long);
+                command
+                    .get_arguments()
+                    .find(|arg| arg.get_long() == Some(name))
+                    .map(|arg| (arg.get_action().takes_values(), !long.contains('=')))
+            } else {
+                let mut chars = word[1..].chars();
+                let flag = chars.next();
+                command
+                    .get_arguments()
+                    .find(|arg| arg.get_short() == flag)
+                    .map(|arg| (arg.get_action().takes_values(), chars.next().is_none()))
+            };
+            let Some((takes_value, value_is_next)) = found else {
+                return (path, None);
+            };
+            if takes_value && value_is_next {
+                words.next();
+            }
+            continue;
+        }
+        let Some(sub) = command
+            .get_subcommands()
+            .find(|sub| sub.get_name() == word || sub.get_all_aliases().any(|alias| alias == word))
+            .cloned()
+        else {
+            return (path, Some(word.clone()));
+        };
+        path.push(sub.get_name().to_owned());
+        command = sub;
     }
-    let tip = match err.get(ContextKind::InvalidSubcommand) {
-        Some(ContextValue::String(verb)) => RETIRED_COMMANDS
-            .iter()
-            .find(|(retired, _)| *retired == verb.as_str())
-            .map(|(_, tip)| tip),
+    (path, None)
+}
+
+/// The tip for the retired spelling that `err` refuses in `args`, the
+/// command line without the program name.
+fn retired_tip(err: &clap::Error, args: &[String]) -> Option<&'static str> {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    let (path, next) = command_path(args);
+    let matches = |at: &[&str]| path.iter().map(String::as_str).eq(at.iter().copied());
+    match (
+        err.kind(),
+        err.get(ContextKind::InvalidSubcommand),
+        err.get(ContextKind::InvalidArg),
+    ) {
+        (ErrorKind::InvalidSubcommand, Some(ContextValue::String(word)), _) => {
+            // The refused verb is the first word that names no command.
+            if next.as_deref() != Some(word.as_str()) {
+                return None;
+            }
+            RETIRED_COMMANDS
+                .iter()
+                .find_map(|(at, retired, tip)| match retired {
+                    Retired::Verb(verb) => (*verb == word && matches(at)).then_some(*tip),
+                    Retired::Flag(_) => None,
+                })
+        }
+        (ErrorKind::UnknownArgument, _, Some(ContextValue::String(arg))) => {
+            let flag = arg.split('=').next().unwrap_or(arg).strip_prefix("--")?;
+            RETIRED_COMMANDS
+                .iter()
+                .find_map(|(at, retired, tip)| match retired {
+                    Retired::Flag(name) => (*name == flag && matches(at)).then_some(*tip),
+                    Retired::Verb(_) => None,
+                })
+        }
         _ => None,
-    };
-    if let Some(tip) = tip {
+    }
+}
+
+/// Adds a tip naming the replacement when `err` refuses a retired verb or
+/// flag in `args`, the command line without the program name. The parser
+/// still refuses the spelling, with its usage and exit code 2; the tip says
+/// where it went.
+pub fn with_retired_command_hint(mut err: clap::Error, args: &[String]) -> clap::Error {
+    use clap::error::{ContextKind, ContextValue};
+    if let Some(tip) = retired_tip(&err, args) {
         err.insert(
             ContextKind::Suggested,
-            ContextValue::StyledStrs(vec![(*tip).to_owned().into()]),
+            ContextValue::StyledStrs(vec![tip.to_owned().into()]),
         );
     }
     err
