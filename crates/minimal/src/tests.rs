@@ -25841,6 +25841,28 @@ async fn git_dir_named_by_a_link_or_a_spaced_path_is_covered() {
         "Export shared-git/config was not copied: it leads into a git folder.\n"
     );
 
+    // A common folder that does not exist yet is covered too.
+    let missing = tempfile::tempdir().expect("a temp project dir");
+    let root = missing.path();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(root.join(".git/commondir"), b"../not-yet\n").unwrap();
+    let mut source = ExportBox::default().file("/workbench/not-yet/config", b"config");
+    let mut err = Vec::new();
+    let outcomes = cmd::copy_exports(
+        &mut source,
+        &["not-yet/config".to_owned()],
+        root,
+        "web",
+        &mut err,
+    )
+    .await;
+    assert!(!outcomes[0].copied);
+    assert!(!root.join("not-yet").exists());
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Export not-yet/config was not copied: it leads into a git folder.\n"
+    );
+
     let unreadable = tempfile::tempdir().expect("a temp project dir");
     let root = unreadable.path();
     std::fs::write(root.join(".git"), b"not a pointer\n").unwrap();

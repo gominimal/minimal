@@ -185,14 +185,16 @@ fn named_git_dirs(root: &std::path::Path) -> Result<Vec<std::path::PathBuf>, Str
                     commondir.display()
                 )
             })?;
-            if let Ok(common) = std::fs::canonicalize(gitdir.join(path)) {
+            // A folder that does not exist yet stays covered: git would
+            // read it once something made it.
+            if let Some(common) = resolve_dest(&gitdir.join(path), 40) {
                 dirs.push(common);
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("could not read {}: {e}", commondir.display())),
     }
-    if let Ok(gitdir) = std::fs::canonicalize(&gitdir) {
+    if let Some(gitdir) = resolve_dest(&gitdir, 40) {
         dirs.push(gitdir);
     }
     dirs.retain(|dir| dir.starts_with(root));
