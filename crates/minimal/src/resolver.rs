@@ -4158,6 +4158,23 @@ pub(crate) const APPARMOR_PROFILE_RECORD: &str =
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const CLASSIFIER_TREE_RECORD: &str = "/var/lib/minimal/finalize-install-classifier";
 
+/// The record the secret store step leaves, naming each user it set up,
+/// so the removal runs only on a host the step changed.
+#[cfg(any(test, not(target_os = "macos")))]
+pub(crate) const SECRET_STORE_RECORD: &str = "/var/lib/minimal/finalize-install-secret-store";
+
+/// The heredoc delimiter the secret store's step rides under in a script.
+#[cfg(any(test, not(target_os = "macos")))]
+pub(crate) const SECRET_STORE_SCRIPT_HEREDOC: &str = "MINIMAL_SECRET_STORE_SCRIPT_EOF";
+
+/// The secret store's privileged step: `min finalize-install
+/// --secret-store` carries it whole and runs it for the operator, and the
+/// removal script runs its `--uninstall`. The step fetches the provider it
+/// installs, at the commit the file pins.
+#[cfg(any(test, not(target_os = "macos")))]
+pub(crate) const SECRET_STORE_SCRIPT: &str =
+    include_str!("../../../scripts/install-secret-store.sh");
+
 /// The heredoc delimiter the classifier's installer rides under in a
 /// script.
 #[cfg(any(test, not(target_os = "macos")))]
@@ -4263,6 +4280,14 @@ fn linux_host_items_removal(root: &str) -> String {
          \x20   [ -z \"$kvm_user\" ] || gpasswd -d \"$kvm_user\" kvm 2>/dev/null || true\n\
          \x20 done < {root}{KVM_GROUP_RECORD}\n\
          \x20 rm -f {root}{KVM_GROUP_RECORD}\n\
+         fi\n\
+         \n\
+         # The secret store, by the step's record: its unit, its provider and the\n\
+         # lingering the step turned on. Each user's key and saved secrets stay.\n\
+         if [ -f {root}{SECRET_STORE_RECORD} ] ; then\n\
+         \x20 bash -s -- --uninstall <<\\{SECRET_STORE_SCRIPT_HEREDOC} || true\n\
+         {SECRET_STORE_SCRIPT}\
+         {SECRET_STORE_SCRIPT_HEREDOC}\n\
          fi\n\
          \n\
          # The classifier tree: the step's own removal, by the step's record and while\n\
@@ -7259,6 +7284,8 @@ pub(crate) mod tests {
                  {LEGACY_PLACE_UNIT_PATH_PATH} {LEGACY_PLACE_UNIT_SERVICE_PATH} \
                  {CLASSIFIER_UNIT_SERVICE_PATH} {CLASSIFIER_PROGRAM_PATH}"
             ),
+            format!("if [ -f {SECRET_STORE_RECORD} ] ; then"),
+            format!("  bash -s -- --uninstall <<\\{SECRET_STORE_SCRIPT_HEREDOC} || true"),
             format!("if [ -f {KVM_GROUP_RECORD} ] ; then"),
             "  while IFS= read -r kvm_user ; do".to_string(),
             "    [ -z \"$kvm_user\" ] || gpasswd -d \"$kvm_user\" kvm 2>/dev/null || true"

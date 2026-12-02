@@ -943,7 +943,7 @@ that leg (`just test-root-integration`) is still owed to the root lane.
 ### `finalize-install`
 
 ```
-min finalize-install [--show [--script | --json]] [--undo]
+min finalize-install [--show [--script | --json]] [--undo] [--secret-store]
 ```
 
 The installer runs without privilege. Anything on this host that needs root
@@ -1081,11 +1081,41 @@ introduces each step.
 | `--show --script` | Print the script to stdout and the summary to stderr, with no privilege prompt. Run it later with `sudo sh <file>`. Exits 0 whatever the items' states. |
 | `--show --json` | Print the summary as one JSON document under the schema `min/v1/finalize-install`. Each item has a stable id and a state: `done`, `missing`, `waiting`, or `cannot`. Exits non-zero while any item is not `done`. |
 | `--undo` | Remove everything the step installed on this host. It accepts only `--show --script`, which prints the removal script instead. |
+| `--secret-store` | On Linux, add the secret store item to the summary and to the run. Without the flag, the command neither checks for a secret store nor installs one. |
 
 The names step points at the port the daemon's zone answerer listens on, so
 it needs a running daemon that has bound its answerer. It does not start one.
 With no daemon reachable, it lists the names item as `waiting on a daemon`
 under the summary and runs the remaining items.
+
+`min auth login` and `min secret` keep the sign-in and the secrets in Secret
+Service on Linux. A server that you reach over SSH usually does not run a
+Secret Service, and both commands fail there. `min finalize-install --secret-store`
+sets one up for the user who runs it. The item has the id `secret-store`.
+
+- The item has the state `done` when a Secret Service already answers and
+  has a default collection. The command then installs nothing.
+- When none answers, the step installs
+  [pass-secret-service](https://github.com/mdellweg/pass_secret_service). It
+  fetches the program from GitHub at one commit, which the summary names.
+  It installs the packages the program needs with `apt-get`. A machine
+  without `apt-get` or without systemd gets nothing installed, and the step
+  says so.
+- The step makes a GPG key with no passphrase, because nobody is there to
+  type one when the service starts at boot. A program that runs as your user
+  can read the key and the secrets. Both go under
+  `~/.local/share/minimal/secret-store`, apart from `~/.gnupg` and
+  `~/.password-store`, which the step does not read or write.
+- The step runs the program as a systemd user service named
+  `minimal-secret-store.service`. It turns on lingering for your user, so
+  the service runs without a login and after a reboot.
+- When a Secret Service answers and has no default collection, the summary
+  lists the item under the items the command cannot do. The step never replaces a
+  Secret Service that is running.
+
+`--undo` removes the service, the program and the lingering that the step
+turned on. It keeps `~/.local/share/minimal/secret-store`, which holds your
+secrets and the key that reads them, and it keeps the packages.
 
 The box-name service runs as one user for the whole machine. If another user
 already installed it, the command refuses before running anything, names

@@ -164,6 +164,21 @@ impl SessionItems {
         }
     }
 
+    /// Whether Secret Service has a default collection, the one a
+    /// [`store`](Items::store) writes to. Unlocks nothing and reads no
+    /// item.
+    ///
+    /// # Errors
+    ///
+    /// When no Secret Service answers.
+    pub fn has_default_collection(&self) -> Result<bool, Cause> {
+        self.run(async |ss| match ss.get_default_collection().await {
+            Ok(_) => Ok(true),
+            Err(Error::NoResult) => Ok(false),
+            Err(err) => Err(sort(err)),
+        })
+    }
+
     /// The same items on the bus at `address`.
     #[cfg(test)]
     pub(crate) fn at(mut self, address: &str) -> Self {

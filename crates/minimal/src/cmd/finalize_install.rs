@@ -49,6 +49,9 @@ const DAEMON_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs
 /// The KVM item's id, read by the run to pick its closing line.
 pub(crate) const KVM_ID: &str = "kvm-group";
 
+/// The id of the secret store item, which `--secret-store` adds to the plan.
+pub(crate) const SECRET_STORE_ID: &str = "secret-store";
+
 /// One item's state on this host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -211,10 +214,11 @@ impl Plan {
         self.missing().any(|item| item.id == KVM_ID)
     }
 
-    /// Whether the script installs an item other than the `kvm` group:
-    /// one a running box picks up at its next start.
+    /// Whether the script installs an item other than the `kvm` group and
+    /// the secret store: one a running box picks up at its next start.
     pub(crate) fn installs_other_items(&self) -> bool {
-        self.missing().any(|item| item.id != KVM_ID)
+        self.missing()
+            .any(|item| item.id != KVM_ID && item.id != SECRET_STORE_ID)
     }
 
     /// The one script a run executes and `--show --script` prints: one
@@ -398,7 +402,7 @@ pub async fn cmd_finalize_install(
     if args.undo {
         return cmd_finalize_install_undo(args.show);
     }
-    let plan = plan_for_this_host(global, args.ct_mark_mask).await;
+    let plan = plan_for_this_host(global, args.ct_mark_mask, args.secret_store).await;
     if args.json {
         println!("{}", plan.json());
         if plan.exit_code() != 0 {
@@ -437,7 +441,7 @@ pub async fn cmd_finalize_install(
         // A step that refuses ends the script, and a step that ran ahead of
         // it can still have installed its item. The host is read again, so
         // each item the script carried reports its own result.
-        let after = plan_for_this_host(global, args.ct_mark_mask).await;
+        let after = plan_for_this_host(global, args.ct_mark_mask, args.secret_store).await;
         eprint!("{}", run_report(&plan, &after));
         exit(status.code().unwrap_or(1));
     }
@@ -602,7 +606,14 @@ fn run_script_as_root(
 
 /// Every item this host has, probed in the order the summary lists them.
 /// `ct_mark_mask` is `--ct-mark-mask`, the bits the classifier step uses.
-async fn plan_for_this_host(global: &GlobalArgs, ct_mark_mask: Option<u32>) -> Plan {
+/// `secret_store` is `--secret-store`: the secret store item is in the plan
+/// only then, and last, so its step never keeps another item's from running.
+/// Only Linux has the item.
+async fn plan_for_this_host(
+    global: &GlobalArgs,
+    ct_mark_mask: Option<u32>,
+    secret_store: bool,
+) -> Plan {
     // The names item sits after the user-namespace profile, ahead of the
     // `kvm` group or the classifier tree and its QUIC block helper.
     let mut items = other_items_for_this_host(global, ct_mark_mask);
@@ -611,6 +622,12 @@ async fn plan_for_this_host(global: &GlobalArgs, ct_mark_mask: Option<u32>) -> P
         .take_while(|item| item.id == "userns-profile")
         .count();
     items.insert(at, names_item_on_this_host(global).await);
+    #[cfg(target_os = "linux")]
+    if secret_store {
+        items.push(linux::secret_store_item_on_this_host());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = secret_store;
     Plan { items }
 }
 
@@ -896,7 +913,8 @@ pub(crate) mod linux {
         CLASSIFIER_SCRIPT, CLASSIFIER_SCRIPT_HEREDOC, CLASSIFIER_SYSTEMD_UNIT,
         CLASSIFIER_TREE_RECORD, CLASSIFIER_TREE_ROOT, CLASSIFIER_UNIT_SERVICE_PATH,
         KVM_GROUP_RECORD, LEGACY_PLACE_UNIT_PATH_PATH, LEGACY_PLACE_UNIT_SERVICE_PATH,
-        PLACE_SYSTEMD_UNIT, PLACE_UNIT_SERVICE_PATH, PLACE_UNIT_SOCKET_PATH,
+        PLACE_SYSTEMD_UNIT, PLACE_UNIT_SERVICE_PATH, PLACE_UNIT_SOCKET_PATH, SECRET_STORE_SCRIPT,
+        SECRET_STORE_SCRIPT_HEREDOC,
     };
     use paths::PLACE_REQUEST_SOCKET;
 
@@ -2150,6 +2168,125 @@ pub(crate) mod linux {
         kvm_item_over(open, &operator, in_kvm_group(&group, &operator))
     }
 
+    // ── The secret store (`--secret-store`) ────────────────────────────────
+    //
+    // `min auth login` and `min secret` keep their items in Secret Service.
+    // A server reached over SSH usually runs no provider. The step installs
+    // pass-secret-service for the operator and starts it at every boot
+    // (`scripts/install-secret-store.sh`).
+
+    const SECRET_STORE_LABEL: &str = "secret store for min auth login and min secret";
+
+    /// What the check for a Secret Service found.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(crate) enum SecretServiceFact {
+        /// A provider answers and has a default collection.
+        Usable,
+        /// A provider answers and has no default collection to write to.
+        NoDefaultCollection,
+        /// There is no session bus, or no provider on it.
+        Absent,
+        /// The check failed another way, named.
+        Unknown(String),
+    }
+
+    /// The commit of pass-secret-service the step installs, read from the
+    /// step itself so the summary names the commit the script fetches.
+    pub(crate) fn secret_store_commit() -> &'static str {
+        SECRET_STORE_SCRIPT
+            .lines()
+            .find_map(|line| line.strip_prefix("PROVIDER_COMMIT=\""))
+            .and_then(|rest| rest.strip_suffix('"'))
+            .unwrap_or_default()
+    }
+
+    /// The secret store item over the check's result: done when a provider
+    /// answers with a default collection, whatever provider it is; missing
+    /// when none answers, and the step then sets one up for `operator`;
+    /// blocked when a provider answers and cannot save, because the step
+    /// never replaces a provider, or when the check itself failed.
+    pub(crate) fn secret_store_item_over(fact: &SecretServiceFact, operator: &str) -> Item {
+        match fact {
+            SecretServiceFact::Usable => Item::done(SECRET_STORE_ID, SECRET_STORE_LABEL),
+            SecretServiceFact::NoDefaultCollection => Item::cannot(
+                SECRET_STORE_ID,
+                SECRET_STORE_LABEL,
+                "a Secret Service provider is running for this user and has no default \
+                 collection, so it cannot save a secret. This step sets up a provider only \
+                 where none is running"
+                    .to_string(),
+            ),
+            SecretServiceFact::Unknown(cause) => Item::cannot(
+                SECRET_STORE_ID,
+                SECRET_STORE_LABEL,
+                format!("the check for a Secret Service did not finish: {cause}"),
+            ),
+            SecretServiceFact::Absent if operator.is_empty() => Item::cannot(
+                SECRET_STORE_ID,
+                SECRET_STORE_LABEL,
+                "could not read this process's user name, so there is no account to set \
+                 the store up for"
+                    .to_string(),
+            ),
+            SecretServiceFact::Absent if operator == "root" => Item::cannot(
+                SECRET_STORE_ID,
+                SECRET_STORE_LABEL,
+                "the store is set up for the user who runs min, and this is root. Run min \
+                 finalize-install --secret-store as that user"
+                    .to_string(),
+            ),
+            SecretServiceFact::Absent if operator.contains(['\'', '\n', ' ']) => Item::cannot(
+                SECRET_STORE_ID,
+                SECRET_STORE_LABEL,
+                format!(
+                    "this process's user name ({operator:?}) holds a quote, a space or a \
+                     newline, which the script cannot quote"
+                ),
+            ),
+            SecretServiceFact::Absent => {
+                let commit = secret_store_commit();
+                let short = commit.get(..12).unwrap_or(commit);
+                Item::missing(
+                    SECRET_STORE_ID,
+                    SECRET_STORE_LABEL,
+                    "min auth login and min secret set fail, because this machine runs no \
+                     Secret Service to keep the sign-in and the secrets in"
+                        .to_string(),
+                    format!(
+                        "installs pass-secret-service from GitHub at commit {short}, and the \
+                         packages it needs with apt-get. Starts it for {operator} at every \
+                         boot. Makes a GPG key with no passphrase, so a program that runs as \
+                         {operator} can read the secrets it stores. The key and the secrets \
+                         go under ~/.local/share/minimal/secret-store"
+                    ),
+                    format!(
+                        "# The secret store: a Secret Service provider for {operator}, set up\n\
+                         # by the step this binary carries. The step fetches the provider at\n\
+                         # the commit it pins and records what it did, for --undo.\n\
+                         bash -s -- --user '{operator}' <<\\{SECRET_STORE_SCRIPT_HEREDOC}\n\
+                         {SECRET_STORE_SCRIPT}\
+                         {SECRET_STORE_SCRIPT_HEREDOC}\n"
+                    ),
+                )
+            }
+        }
+    }
+
+    /// [`secret_store_item_over`] this host's check: one bounded question
+    /// to Secret Service on the session bus. It unlocks nothing and reads
+    /// no item.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn secret_store_item_on_this_host() -> Item {
+        use bep::secret_items::{Cause, SessionItems};
+        let fact = match SessionItems::within(DAEMON_READ_DEADLINE).has_default_collection() {
+            Ok(true) => SecretServiceFact::Usable,
+            Ok(false) => SecretServiceFact::NoDefaultCollection,
+            Err(Cause::Unreachable(_) | Cause::NoProvider(_)) => SecretServiceFact::Absent,
+            Err(cause) => SecretServiceFact::Unknown(cause.to_string()),
+        };
+        secret_store_item_over(&fact, &crate::resolver::operator_name())
+    }
+
     // ── The VM's own users (formerly BEP-047, gominimal/inbox#1184) ────────
     //
     // The VMM child runs as `minimal-vmm` and gvproxy as `minimal-gvproxy`,
@@ -2837,6 +2974,7 @@ mod tests {
             json: false,
             undo,
             ct_mark_mask: None,
+            secret_store: false,
         };
         assert!(undo_flags_refusal(&args(true, false, true)).is_some());
         assert_eq!(undo_flags_refusal(&args(true, true, true)), None);
@@ -4876,6 +5014,77 @@ mod tests {
 
     /// The plan offers the `kvm` group item to the VM provider, and to the
     /// native one when `/dev/kvm` is there but does not open.
+    /// The secret store item follows the check: done with a provider that
+    /// can save, missing with none, blocked where the step must not act.
+    #[test]
+    fn secret_store_item_table() {
+        use linux::{SecretServiceFact, secret_store_commit, secret_store_item_over};
+        let commit = secret_store_commit();
+        assert_eq!(
+            commit.len(),
+            40,
+            "the step pins a full commit id: {commit:?}"
+        );
+        assert!(commit.bytes().all(|b| b.is_ascii_hexdigit()));
+
+        let done = secret_store_item_over(&SecretServiceFact::Usable, "ada");
+        assert_eq!(done.state, ItemState::Done);
+        assert_eq!(done.id, SECRET_STORE_ID);
+
+        let missing = secret_store_item_over(&SecretServiceFact::Absent, "ada");
+        assert_eq!(missing.state, ItemState::Missing);
+        let step = missing.step.as_deref().unwrap();
+        assert!(step.contains(&commit[..12]), "{step}");
+        assert!(step.contains("a GPG key with no passphrase"), "{step}");
+        let script = missing.script.as_deref().unwrap();
+        assert!(
+            script.contains("bash -s -- --user 'ada' <<\\MINIMAL_SECRET_STORE_SCRIPT_EOF\n"),
+            "{script}"
+        );
+        assert!(script.contains(&format!("PROVIDER_COMMIT=\"{commit}\"\n")));
+        assert!(script.ends_with("MINIMAL_SECRET_STORE_SCRIPT_EOF\n"));
+
+        for (fact, operator, cause) in [
+            (
+                SecretServiceFact::NoDefaultCollection,
+                "ada",
+                "has no default collection",
+            ),
+            (
+                SecretServiceFact::Unknown("no answer".to_string()),
+                "ada",
+                "did not finish: no answer",
+            ),
+            (SecretServiceFact::Absent, "", "could not read"),
+            (SecretServiceFact::Absent, "root", "this is root"),
+            (SecretServiceFact::Absent, "a da", "cannot quote"),
+        ] {
+            let item = secret_store_item_over(&fact, operator);
+            assert_eq!(item.state, ItemState::Cannot, "{fact:?} {operator:?}");
+            assert!(item.script.is_none());
+            let text = item.cause.as_deref().unwrap();
+            assert!(text.contains(cause), "{text}");
+        }
+    }
+
+    /// A run that installs only the secret store ends with no line about
+    /// boxes: no box reads the store.
+    #[test]
+    fn finalize_install_secret_store_alone_prints_no_closing_line() {
+        let plan = Plan {
+            items: vec![
+                done("names"),
+                linux::secret_store_item_over(&linux::SecretServiceFact::Absent, "ada"),
+            ],
+        };
+        assert!(plan.script().is_some());
+        assert!(!plan.installs_other_items());
+        assert_eq!(
+            closing_lines(plan.installs_other_items(), plan.adds_kvm_group()),
+            ""
+        );
+    }
+
     #[test]
     fn kvm_item_is_offered_where_kvm_is_there_but_closed() {
         use linux::{kvm_item_over, native_kvm_item, offers_native_kvm_item};

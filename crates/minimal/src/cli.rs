@@ -2249,6 +2249,9 @@ pub struct FinalizeInstallArgs {
         conflicts_with = "undo"
     )]
     pub ct_mark_mask: Option<u32>,
+    /// On Linux, also set up a secret store for `min auth login` and `min secret` when this machine has no Secret Service. It installs pass-secret-service and makes a key with no passphrase
+    #[arg(long, conflicts_with = "undo")]
+    pub secret_store: bool,
 }
 
 #[derive(Debug, Args)]
