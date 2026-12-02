@@ -349,6 +349,8 @@ pub(crate) fn stopped_host_boxes(sock: &std::path::Path) -> Vec<minimald_rpc::Bo
             build_boxes: Vec::new(),
             network: None,
             host_ip_enforcement: None,
+            title: None,
+            last_activity: None,
         })
         .collect()
 }
