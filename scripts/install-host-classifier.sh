@@ -621,7 +621,7 @@ place_listener() {
         # The real uid, the first of the four status reports.
         holder_uid="$(awk '$1 == "Uid:" { print $2 }' "$dir/status" 2>/dev/null || true)"
         if [ "$holder_uid" != "$owner_uid" ]; then
-            note "left $holder_pid alone: it holds $listener but runs as uid ${holder_uid:-?}, not the delegated account $owner_uid"
+            warn "left $holder_pid alone: it holds $listener but runs as uid ${holder_uid:-?}, not the delegated account $owner_uid"
             continue
         fi
         if grep -qx "$holder_pid" "$procs" 2>/dev/null; then
@@ -634,12 +634,12 @@ place_listener() {
         # is not moved.
         holder_cgroup="$(awk -F: '$1 == "0" { print $3 }' "$dir/cgroup" 2>/dev/null || true)"
         if [ -z "$holder_cgroup" ]; then
-            note "left $holder_pid alone: it holds $listener but its cgroup could not be read"
+            warn "left $holder_pid alone: it holds $listener but its cgroup could not be read"
             continue
         fi
         case "$holder_cgroup" in
         "/$rel" | "/$rel/"*)
-            note "left $holder_pid alone: it holds $listener but already stands inside the slice at $holder_cgroup, and nothing under $rel is ever moved"
+            warn "left $holder_pid alone: it holds $listener but already stands inside the slice at $holder_cgroup, and nothing under $rel is ever moved"
             continue
             ;;
         esac
@@ -647,7 +647,7 @@ place_listener() {
             note "placed $holder_pid in $tree_root/$DAEMON_LEAF (it holds $listener)"
             placed=$((placed + 1))
         else
-            note "could not place $holder_pid in $procs: it has gone, or is not a process root may move"
+            warn "could not place $holder_pid in $procs: it has gone, or is not a process root may move"
         fi
     done
     # The closing line is the one a person reads last, so it states what
@@ -656,7 +656,7 @@ place_listener() {
     if [ -z "$holders" ]; then
         note "no process holds $listener: nothing to place"
     elif [ "$placed" -eq 0 ]; then
-        note "every holder of $listener was left where it stands, for the reasons above: nothing placed"
+        warn "every holder of $listener was left where it stands, for the reasons above: nothing placed"
     fi
 }
 

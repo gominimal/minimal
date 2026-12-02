@@ -959,6 +959,12 @@ pub(crate) mod linux {
     /// installed the socket unit that places the restarted daemon.
     pub(crate) const PLACE_NO_HOLDER: &str = "no process holds ";
 
+    /// The `case` pattern for the lines the step's `--place-listener` prints
+    /// about a holder it did not place. The classifier block prints these
+    /// lines from a placement that succeeded, and drops the progress lines.
+    pub(crate) const PLACE_UNPLACED_LINES: &str =
+        "'left '*' alone: '* | 'could not place '* | 'every holder of '*";
+
     pub(crate) const USERNS_ID: &str = "userns-profile";
     const USERNS_LABEL: &str = "the private sandbox every box runs in";
     pub(crate) const CLASSIFIER_ID: &str = "classifier";
@@ -1617,7 +1623,8 @@ pub(crate) mod linux {
              # step installed, so the run says how to make it read the machine again: a\n\
              # restart, which the socket unit places. Without the units a restarted\n\
              # daemon stands outside its leaf, so the run does not advise one. A placement\n\
-             # that fails prints what it said, and the run exits with its status.\n\
+             # that fails prints what it said, and the run exits with its status. One\n\
+             # that succeeds prints only the lines about a holder it did not place.\n\
              place_status=0\n\
              place_out=$({CLASSIFIER_PROGRAM_PATH} --user '{operator}' \
              --place-listener '{socket}') || place_status=$?\n\
@@ -1625,6 +1632,11 @@ pub(crate) mod linux {
              \x20 printf '%s\\n' \"$place_out\"\n\
              \x20 exit \"$place_status\"\n\
              fi\n\
+             printf '%s\\n' \"$place_out\" | while IFS= read -r place_line; do\n\
+             \x20 case \"$place_line\" in\n\
+             \x20 {PLACE_UNPLACED_LINES}) printf '%s\\n' \"$place_line\" ;;\n\
+             \x20 esac\n\
+             done\n\
              case \"$place_units:$place_out\" in\n\
              no:*) ;;\n\
              *'{PLACE_NO_HOLDER}'*) ;;\n\
@@ -4186,7 +4198,8 @@ mod tests {
         let script = stale.script.expect("a stale copy carries the block");
         assert!(
             script.contains(&format!(
-                "\nif {CLASSIFIER_PROGRAM_PATH} --user 'alice' --ct-mark-mask 0x0c000000; then\n"
+                "\nif MINIMAL_CLASSIFIER_QUIET=1 {CLASSIFIER_PROGRAM_PATH} --user 'alice' \
+                 --ct-mark-mask 0x0c000000; then\n"
             )),
             "the refresh runs the step with the recorded mask: {script}"
         );
@@ -4537,7 +4550,7 @@ mod tests {
         };
         use linux::{
             Cgroup2Mount, ClassifierFacts, DAEMON_RUNNING_NOTE, PLACE_NO_HOLDER,
-            classifier_item_over,
+            PLACE_UNPLACED_LINES, classifier_item_over,
         };
         use paths::PLACE_REQUEST_SOCKET;
         let sock = "/home/alice/.local/state/minimal/providers/local-minimald0/ssh.sock";
@@ -4617,7 +4630,7 @@ mod tests {
         // to restart it when the socket unit will place the restarted daemon
         // (gominimal/inbox#1054).
         let (_, after_units) = unit_part
-            .rsplit_once("\nfi\n")
+            .split_once("place_units=yes\nfi\n")
             .expect("the unit guard closes");
         assert!(
             after_units.starts_with(&format!(
@@ -4626,7 +4639,8 @@ mod tests {
                  # step installed, so the run says how to make it read the machine again: a\n\
                  # restart, which the socket unit places. Without the units a restarted\n\
                  # daemon stands outside its leaf, so the run does not advise one. A placement\n\
-                 # that fails prints what it said, and the run exits with its status.\n\
+                 # that fails prints what it said, and the run exits with its status. One\n\
+                 # that succeeds prints only the lines about a holder it did not place.\n\
                  place_status=0\n\
                  place_out=$({CLASSIFIER_PROGRAM_PATH} --user 'alice' --place-listener '{sock}') \
                  || place_status=$?\n"
@@ -4635,6 +4649,11 @@ mod tests {
                  \x20 printf '%s\\n' \"$place_out\"\n\
                  \x20 exit \"$place_status\"\n\
                  fi\n\
+                 printf '%s\\n' \"$place_out\" | while IFS= read -r place_line; do\n\
+                 \x20 case \"$place_line\" in\n\
+                 \x20 {PLACE_UNPLACED_LINES}) printf '%s\\n' \"$place_line\" ;;\n\
+                 \x20 esac\n\
+                 done\n\
                  case \"$place_units:$place_out\" in\nno:*) ;;\n\
                  *'{PLACE_NO_HOLDER}'*) ;;\n*) echo '{DAEMON_RUNNING_NOTE}' ;;\nesac\n"
             )),
@@ -4698,7 +4717,7 @@ mod tests {
         use crate::resolver::{ANSWERER_PROGRAM_DIR, CLASSIFIER_SCRIPT};
         use linux::{
             Cgroup2Mount, ClassifierFacts, DAEMON_RUNNING_NOTE, PLACE_NO_HOLDER,
-            classifier_item_over,
+            PLACE_UNPLACED_LINES, classifier_item_over,
         };
         use std::os::unix::fs::PermissionsExt;
 
@@ -4845,9 +4864,9 @@ mod tests {
                           echo \"placed 4242 in the daemon leaf (it holds $4)\"\nexit 0\n";
         let (root, code, copy, units, printed) = run_block(installing, true, true);
         assert!(
-            printed.contains("placed 4242 in the daemon leaf")
+            !printed.contains("placed 4242 in the daemon leaf")
                 && printed.contains(DAEMON_RUNNING_NOTE),
-            "the placement's own lines print, then the restart note: {printed}"
+            "the restart note prints, and the placement's progress line does not: {printed}"
         );
         assert_eq!(code, Some(0));
         assert_eq!(
@@ -4866,17 +4885,37 @@ mod tests {
         assert!(root.path().join("var/finalize-install-classifier").exists());
         let log = std::fs::read_to_string(root.path().join("systemctl.log"))
             .expect("the units are enabled");
-        assert!(log.contains("enable --now minimald-place.socket"), "{log}");
+        assert!(
+            log.contains("enable --quiet --now minimald-place.socket"),
+            "{log}"
+        );
 
-        // No daemon holds the socket: the placement says so, and the run
-        // has no daemon to restart.
+        // No daemon holds the socket: the run has no daemon to restart, and
+        // prints nothing about the placement.
         let nobody = "#!/bin/sh\n[ \"${3:-}\" != --place-listener ] || \
                       echo \"no process holds $4: nothing to place\"\nexit 0\n";
         let (_nobody, code, _, _, printed) = run_block(nobody, true, true);
         assert_eq!(code, Some(0));
         assert!(
-            printed.contains(PLACE_NO_HOLDER) && !printed.contains(DAEMON_RUNNING_NOTE),
+            !printed.contains(PLACE_NO_HOLDER) && !printed.contains(DAEMON_RUNNING_NOTE),
             "no daemon, no restart note: {printed}"
+        );
+        // A placement that succeeds and leaves a holder where it stands: the
+        // lines about that holder print, and the progress line does not.
+        let leaving = "#!/bin/sh\n[ \"${3:-}\" != --place-listener ] || {\n\
+                       echo \"no holder of $4 was found on the first pass; scanned again\"\n\
+                       echo \"left 4243 alone: it holds $4 but its cgroup could not be read\"\n\
+                       echo \"could not place 4244 in the leaf: it has gone\"\n\
+                       echo \"every holder of $4 was left where it stands: nothing placed\"\n\
+                       }\nexit 0\n";
+        let (_leaving, code, _, _, printed) = run_block(leaving, true, true);
+        assert_eq!(code, Some(0));
+        assert!(
+            printed.contains("left 4243 alone: ")
+                && printed.contains("could not place 4244 ")
+                && printed.contains("every holder of ")
+                && !printed.contains("scanned again"),
+            "a holder left unplaced is reported: {printed}"
         );
         // A placement that fails: its own lines still print, the run exits
         // with its status, and there is no restart note.
@@ -4895,7 +4934,7 @@ mod tests {
         assert_eq!(code, Some(0));
         assert!(
             printed.contains("the placement socket is not installed")
-                && printed.contains("placed 4242 in the daemon leaf")
+                && !printed.contains("placed 4242 in the daemon leaf")
                 && !printed.contains(DAEMON_RUNNING_NOTE),
             "no units, no restart note: {printed}"
         );
@@ -4906,6 +4945,22 @@ mod tests {
             )),
             "the step still says {PLACE_NO_HOLDER:?} when no process holds the socket"
         );
+        // The lines the block prints from a placement are the ones the step
+        // prints about a holder it did not place.
+        assert_eq!(
+            PLACE_UNPLACED_LINES,
+            "'left '*' alone: '* | 'could not place '* | 'every holder of '*"
+        );
+        for line in [
+            "warn \"left $holder_pid alone: it holds $listener but ",
+            "warn \"could not place $holder_pid in $procs: ",
+            "warn \"every holder of $listener was left where it stands, ",
+        ] {
+            assert!(
+                CLASSIFIER_SCRIPT.contains(line),
+                "the step still prints {line:?}"
+            );
+        }
         // The note names the one command that stops the running boxes and then the daemon,
         // and the block can echo it whole.
         assert!(
