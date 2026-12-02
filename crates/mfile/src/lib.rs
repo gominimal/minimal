@@ -5483,8 +5483,8 @@ mod tests {
     #[test]
     fn project_store_rules_are_ignored_with_warning() {
         for body in [
-            "[secret-store-rules.claude]\nupstream = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\n",
-            "[session.secret-store-rules.claude]\nupstream = [\"api.anthropic.com\"]\n",
+            "[secret-store-rules.claude]\nauthorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\n",
+            "[session.secret-store-rules.claude]\nauthorities = [\"api.anthropic.com\"]\n",
         ] {
             let dir = tempdir().unwrap();
             std::fs::write(dir.path().join(MFILE_NAME), body).unwrap();

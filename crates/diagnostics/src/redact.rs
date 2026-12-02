@@ -3,8 +3,9 @@
 //! Shared by the CLI-side diagnostic bundler and the daemon-side
 //! diagnostic RPC so both apply identical rules, over both formats the
 //! producers read (JSON and TOML), plus the process-environment masking
-//! both sides use for their `env.json` and the scrub of an argv whose
-//! element boundaries are known ([`scrub_argv`]). Redaction is deliberately
+//! both sides use for their `env.json`, the default-deny mask of an argv
+//! whose element boundaries are known ([`mask_argv`]) and the list scrub of
+//! free text ([`scrub_secrets`]). Redaction is deliberately
 //! conservative: false positives (masking a harmless value) are
 //! acceptable, false negatives (leaking a secret) are not.
 
@@ -643,53 +644,31 @@ fn find_sensitive_flag_value(input: &str) -> Option<CredentialMatch> {
     None
 }
 
-/// Scrubs an argv whose element boundaries are known (a process's
-/// `/proc/<pid>/cmdline`, the argv an exec request carried), one element at
-/// a time with an [`ArgvScrubber`]. Each element stays one element, so the
-/// result has the length of `argv`.
+/// Scrubs an argv whose element boundaries are known with the list of
+/// secret shapes, one element at a time: the rule the daemon's own log
+/// writes the argv of an exec request with. Each element stays one element,
+/// so the result has the length of `argv`.
 ///
-/// Every bundle producer that holds a true argv scrubs it here or with an
-/// [`ArgvScrubber`] of its own, so they apply one rule.
+/// The element after a sensitive flag (`--token`, `-password`) is masked
+/// whole. An assignment under a sensitive name (`-password=two words`)
+/// keeps its name and loses its whole value, and so does a header under a
+/// sensitive name (`X-Api-Key: v`). Any other element is scrubbed as free
+/// text with [`scrub_secrets`]. A value that is exactly a redaction
+/// placeholder is left as it is, so scrubbing twice equals scrubbing once.
+///
+/// A bundle does not use this list for an argv: it masks one by default
+/// with [`mask_argv`] (spec 10 R5.6).
 #[must_use]
 pub fn scrub_argv<S: AsRef<str>>(argv: &[S]) -> Vec<Cow<'_, str>> {
-    let mut scrubber = ArgvScrubber::default();
+    let mut after_sensitive_flag = false;
     argv.iter()
         .map(|arg| {
             let arg: &str = arg.as_ref();
-            scrubber.scrub_next(arg)
+            let clean = scrub_argv_element(after_sensitive_flag, arg);
+            after_sensitive_flag = is_sensitive_flag(arg);
+            clean
         })
         .collect()
-}
-
-/// Scrubs the elements of one true argv in order, carrying the one fact the
-/// rule needs from the element before: whether it is a sensitive flag
-/// (`--token`, `-password`), whose value the next element is.
-///
-/// The element after a sensitive flag is masked whole. An assignment under a
-/// sensitive name (`-password=two words`) keeps its name and loses its whole
-/// value, and so does a header under a sensitive name (`X-Api-Key: v`). Any
-/// other element is scrubbed as free text with [`scrub_secrets`]. A value
-/// that is exactly a redaction placeholder is left as it is, so scrubbing
-/// twice equals scrubbing once.
-///
-/// [`scrub_argv`] drives one over a whole argv. A producer that holds the
-/// elements among other values (the string items of a JSON list) drives one
-/// itself, and starts a new one where its argv is broken.
-#[derive(Debug, Default, Clone)]
-pub struct ArgvScrubber {
-    /// The element before the next one is a sensitive flag.
-    after_sensitive_flag: bool,
-}
-
-impl ArgvScrubber {
-    /// Scrubs `arg`, the next element of the argv, and remembers whether it
-    /// is a sensitive flag for the element after it.
-    #[must_use]
-    pub fn scrub_next<'a>(&mut self, arg: &'a str) -> Cow<'a, str> {
-        let clean = scrub_argv_element(self.after_sensitive_flag, arg);
-        self.after_sensitive_flag = is_sensitive_flag(arg);
-        clean
-    }
 }
 
 /// Scrubs one true argv element. `after_sensitive_flag` says the element
@@ -732,7 +711,7 @@ impl ArgvScrubber {
 /// scrubbing twice equals scrubbing once.
 fn scrub_argv_element(after_sensitive_flag: bool, arg: &str) -> Cow<'_, str> {
     if after_sensitive_flag && !is_long_flag(arg) && !is_redaction_placeholder(arg) {
-        return Cow::Owned(format!("<redacted:len={}>", original_len(arg)));
+        return Cow::Owned(placeholder(arg));
     }
     match scrub_sensitive_assignment(arg).or_else(|| scrub_sensitive_header(arg)) {
         Some(clean) => Cow::Owned(clean),
@@ -867,6 +846,392 @@ fn original_len(text: &str) -> usize {
         }
     }
     len + rest.len()
+}
+
+/// `<redacted:len=N>` for `text`, N the length [`original_len`] records.
+/// Masking a placeholder gives the same placeholder, so a mask applied twice
+/// equals one applied once.
+fn placeholder(text: &str) -> String {
+    format!("<redacted:len={}>", original_len(text))
+}
+
+/// The words [`mask_argv`] keeps as a value (spec 10 R5.7), matched exactly
+/// and case-sensitively: seven public answers, so one tells under 3 bits.
+const KEPT_VALUE_WORDS: &[&str] = &["-", "true", "false", "yes", "no", "on", "off"];
+
+/// The most ASCII digits an integer [`mask_argv`] keeps as a value may have,
+/// after an optional leading `-` (spec 10 R5.7): 1,999 integers in all, so
+/// one tells at most 11 bits.
+const KEPT_INTEGER_DIGITS_MAX: usize = 3;
+
+/// The most bytes a long flag name [`mask_argv`] keeps may have after its
+/// `--` (spec 10 R5.6): `--[a-z0-9][a-z0-9-]{0,31}`.
+const FLAG_NAME_LEN_MAX: usize = 32;
+
+/// The element after which [`mask_argv`] reads every element as a value
+/// (spec 10 R5.6).
+const END_OF_FLAGS: &str = "--";
+
+/// Masks an argv whose element boundaries are known, for a bundle (spec 10
+/// R5.6, R5.7). It is default-deny: an element, or a part of one, is kept
+/// only when it is provably one of these shapes, and everything else becomes
+/// `<redacted:len=N>`:
+///
+/// - element 0, the command name, after the free-text scrub
+///   ([`scrub_secrets`]);
+/// - a long flag name, `--[a-z0-9][a-z0-9-]{0,31}` that the free-text scrub
+///   leaves unchanged; for `--name=value` the name and its `=` are kept and
+///   the value is judged alone;
+/// - a short flag `-X`, `X` one ASCII letter or digit; for `-Xrest` the
+///   `-X` is kept and `rest` is masked whole;
+/// - `--`, after which every element is a value;
+/// - a value: an integer of 1 to 3 ASCII digits with an optional leading
+///   `-`, or exactly one of `-`, `true`, `false`, `yes`, `no`, `on`, `off`.
+///
+/// A shell script given as an element (the script of `sh -c`) is a value
+/// and is masked whole, as is a path, a host, a subcommand or a box name.
+/// The result has as many elements as `argv`, and masking it again changes
+/// nothing.
+///
+/// Two kept positions are not small sets and stay residual risk: a secret
+/// typed as a lowercase flag name, and a secret typed as the command.
+#[must_use]
+pub fn mask_argv<S: AsRef<str>>(argv: &[S]) -> Vec<Cow<'_, str>> {
+    let mut after_end_of_flags = false;
+    argv.iter()
+        .enumerate()
+        .map(|(i, arg)| {
+            let arg: &str = arg.as_ref();
+            if i == 0 {
+                scrub_secrets(arg)
+            } else if after_end_of_flags {
+                mask_value(arg)
+            } else if arg == END_OF_FLAGS {
+                after_end_of_flags = true;
+                Cow::Borrowed(arg)
+            } else {
+                mask_flag_or_value(arg)
+            }
+        })
+        .collect()
+}
+
+/// One element of an argv before [`END_OF_FLAGS`], other than the command,
+/// masked as [`mask_argv`] states.
+fn mask_flag_or_value(arg: &str) -> Cow<'_, str> {
+    if is_kept_value(arg) {
+        return Cow::Borrowed(arg);
+    }
+    if let Some(flag) = arg.strip_prefix("--") {
+        let (name, value) = match flag.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (flag, None),
+        };
+        if !is_kept_long_flag(name) {
+            return Cow::Owned(placeholder(arg));
+        }
+        return match value.map(mask_value) {
+            None | Some(Cow::Borrowed(_)) => Cow::Borrowed(arg),
+            Some(Cow::Owned(masked)) => Cow::Owned(format!("--{name}={masked}")),
+        };
+    }
+    let bytes = arg.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'-' && bytes[1].is_ascii_alphanumeric() {
+        // Bytes 0 and 1 are ASCII, so 2 is a character boundary.
+        let (flag, rest) = arg.split_at(2);
+        if rest.is_empty() {
+            return Cow::Borrowed(arg);
+        }
+        return Cow::Owned(format!("{flag}{}", placeholder(rest)));
+    }
+    mask_value(arg)
+}
+
+/// `value` when [`is_kept_value`] keeps it, its placeholder otherwise.
+fn mask_value(value: &str) -> Cow<'_, str> {
+    if is_kept_value(value) {
+        Cow::Borrowed(value)
+    } else {
+        Cow::Owned(placeholder(value))
+    }
+}
+
+/// True for a value [`mask_argv`] keeps (spec 10 R5.7): exactly one of
+/// [`KEPT_VALUE_WORDS`], or an integer of 1 to [`KEPT_INTEGER_DIGITS_MAX`]
+/// ASCII digits with an optional leading `-`. `+7`, `1e3`, full-width
+/// digits, `True` and `ON` are not kept.
+fn is_kept_value(value: &str) -> bool {
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    KEPT_VALUE_WORDS.contains(&value)
+        || ((1..=KEPT_INTEGER_DIGITS_MAX).contains(&digits.len())
+            && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// True for the name of a long flag [`mask_argv`] keeps, the text after its
+/// `--` (spec 10 R5.6): 1 to [`FLAG_NAME_LEN_MAX`] bytes of ASCII lowercase
+/// letters, digits and `-`, opening with a letter or a digit, that the
+/// free-text scrub leaves unchanged, so a name that is a known token
+/// (`sk-...`, `xoxb-...`) is masked.
+fn is_kept_long_flag(name: &str) -> bool {
+    let lower_or_digit = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    match name.as_bytes().split_first() {
+        Some((&first, rest)) => {
+            name.len() <= FLAG_NAME_LEN_MAX
+                && lower_or_digit(first)
+                && rest.iter().all(|&b| lower_or_digit(b) || b == b'-')
+                && matches!(scrub_secrets(name), Cow::Borrowed(_))
+        }
+        None => false,
+    }
+}
+
+/// The scheme of the requests the daemon's exec record names
+/// ([`mask_exec_command`]).
+const EXEC_SCHEME: &str = "min://";
+
+/// The payload marker of a task run that owns its box, kept in a masked
+/// exec record.
+const TASK_RUN_OWNS_BOX: &str = "--owns-box ";
+
+/// The modes an exec request names, kept in a masked exec record.
+const EXEC_MODES: &[&str] = &["attached", "tty", "detached"];
+
+/// The field the daemon's exec record carries its command in: a member of
+/// its `exec request` log record (and of every record its `exec` span
+/// encloses, span fields being hoisted), and an attribute of the span in the
+/// telemetry spool (spec 10 R5.9).
+const EXEC_COMMAND_FIELD: &str = "command";
+
+/// The daemon's exec record, the command of an exec request, masked for a
+/// bundle by the argv rule (spec 10 R5.9). The request is parsed back to its
+/// argv in the forms the daemon logs, a port of the wire format
+/// `minimald-rpc` defines (this crate does not depend on it; a test in
+/// `minimald` holds the two together):
+///
+/// - `min://argv <list>`: the list is masked by [`mask_argv`];
+/// - `min://exec <object>`: its `argv` is masked by [`mask_argv`], its
+///   `mode` kept when it names a mode and its `timeout_secs` judged as a
+///   value; any other member masks the payload whole;
+/// - `min://task/run [--owns-box ]<payload>`: a framed payload `[task,
+///   args]` or `[task, args, cwd]` is masked as the argv `[task, args...]`,
+///   with the cwd judged as a value; a bare payload is a task name, kept as
+///   a command is;
+/// - `min://exec/attach`, `/output` and `/wait <id>`: the id is kept when
+///   it is UUID-shaped.
+///
+/// Any other form (a shell command, a package build, a check, an unknown
+/// tag) and a payload that does not parse have their payload masked whole,
+/// and a command outside the scheme is a shell line, masked whole. Masking
+/// twice equals masking once.
+#[must_use]
+pub fn mask_exec_command(command: &str) -> Cow<'_, str> {
+    let masked = masked_exec_command(command);
+    if masked == command {
+        Cow::Borrowed(command)
+    } else {
+        Cow::Owned(masked)
+    }
+}
+
+/// [`mask_exec_command`]'s result, always allocated.
+fn masked_exec_command(command: &str) -> String {
+    let Some(rest) = command.strip_prefix(EXEC_SCHEME) else {
+        return placeholder(command);
+    };
+    let (tag, payload) = rest.split_once(' ').unwrap_or((rest, ""));
+    let masked = match tag {
+        "argv" => mask_json_argv(payload),
+        "exec" => mask_exec_spec(payload),
+        "task/run" => Some(mask_task_run(payload)),
+        "exec/attach" | "exec/output" | "exec/wait" => {
+            is_uuid_shaped(payload).then(|| payload.to_owned())
+        }
+        "shell" | "package/build" | "check" => None,
+        _ => return placeholder(command),
+    };
+    if payload.is_empty() {
+        return command.to_owned();
+    }
+    let masked = masked.unwrap_or_else(|| placeholder(payload));
+    format!("{EXEC_SCHEME}{tag} {masked}")
+}
+
+/// A JSON list of strings masked by [`mask_argv`] and encoded again; `None`
+/// when `payload` is no such list.
+fn mask_json_argv(payload: &str) -> Option<String> {
+    let words: Vec<String> = serde_json_lenient::from_str(payload).ok()?;
+    serde_json_lenient::to_string(&mask_argv(&words)).ok()
+}
+
+/// The payload of `min://exec` masked as [`mask_exec_command`] states;
+/// `None` when it is not an object of the members it names.
+fn mask_exec_spec(payload: &str) -> Option<String> {
+    let Value::Object(spec) = serde_json_lenient::from_str::<Value>(payload).ok()? else {
+        return None;
+    };
+    let mut masked = serde_json_lenient::Map::new();
+    for (key, value) in spec {
+        let value = match (key.as_str(), value) {
+            ("argv", Value::Array(items)) => {
+                let words = items
+                    .into_iter()
+                    .map(|item| match item {
+                        Value::String(word) => Some(word),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<String>>>()?;
+                Value::Array(
+                    mask_argv(&words)
+                        .into_iter()
+                        .map(|word| Value::String(word.into_owned()))
+                        .collect(),
+                )
+            }
+            ("mode", Value::String(mode)) if EXEC_MODES.contains(&mode.as_str()) => {
+                Value::String(mode)
+            }
+            ("timeout_secs", Value::Number(secs)) => {
+                let text = secs.to_string();
+                if is_kept_value(&text) {
+                    Value::Number(secs)
+                } else {
+                    Value::String(placeholder(&text))
+                }
+            }
+            ("timeout_secs", Value::String(secs)) => Value::String(mask_value(&secs).into_owned()),
+            _ => return None,
+        };
+        masked.insert(key, value);
+    }
+    serde_json_lenient::to_string(&Value::Object(masked)).ok()
+}
+
+/// The payload of `min://task/run` masked as [`mask_exec_command`] states.
+fn mask_task_run(payload: &str) -> String {
+    let (marker, task) = match payload.strip_prefix(TASK_RUN_OWNS_BOX) {
+        Some(task) => (TASK_RUN_OWNS_BOX, task),
+        None => ("", payload),
+    };
+    let masked = if task.starts_with('[') {
+        mask_framed_task_run(task).unwrap_or_else(|| placeholder(task))
+    } else {
+        scrub_secrets(task).into_owned()
+    };
+    format!("{marker}{masked}")
+}
+
+/// A framed task run, `[task, args]` or `[task, args, cwd]`, masked as the
+/// argv `[task, args...]` with the cwd judged as a value; `None` when
+/// `framed` is neither.
+fn mask_framed_task_run(framed: &str) -> Option<String> {
+    let Value::Array(items) = serde_json_lenient::from_str::<Value>(framed).ok()? else {
+        return None;
+    };
+    let mut items = items.into_iter();
+    let (Some(Value::String(task)), Some(Value::Array(args))) = (items.next(), items.next()) else {
+        return None;
+    };
+    let cwd = match items.next() {
+        None => None,
+        Some(Value::String(cwd)) => Some(cwd),
+        Some(_) => return None,
+    };
+    if items.next().is_some() {
+        return None;
+    }
+    let mut argv = vec![task];
+    for arg in args {
+        let Value::String(arg) = arg else {
+            return None;
+        };
+        argv.push(arg);
+    }
+    let masked: Vec<String> = mask_argv(&argv).into_iter().map(Cow::into_owned).collect();
+    let (task, args) = masked.split_first()?;
+    match cwd {
+        None => serde_json_lenient::to_string(&(task, args)).ok(),
+        Some(cwd) => serde_json_lenient::to_string(&(task, args, mask_value(&cwd))).ok(),
+    }
+}
+
+/// True for the hyphenated spelling of a UUID: 36 ASCII characters, hex
+/// digits with `-` at 8, 13, 18 and 23. An exec id has it.
+fn is_uuid_shaped(text: &str) -> bool {
+    text.len() == 36
+        && text.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// One line of a daemon log tail with the daemon's exec record masked by
+/// [`mask_exec_command`] (spec 10 R5.9): a JSON record's string members
+/// named `command`, wherever they sit. A line that is not JSON, or holds no
+/// such member, is returned as it is; it stays free text for
+/// [`scrub_secrets`] (R5.8).
+#[must_use]
+pub fn mask_exec_record_line(line: &str) -> Cow<'_, str> {
+    if !line.contains(EXEC_COMMAND_FIELD) {
+        return Cow::Borrowed(line);
+    }
+    let Ok(mut json) = serde_json_lenient::from_str::<Value>(line) else {
+        return Cow::Borrowed(line);
+    };
+    if !mask_exec_command_fields(&mut json) {
+        return Cow::Borrowed(line);
+    }
+    match serde_json_lenient::to_string(&json) {
+        Ok(masked) => Cow::Owned(masked),
+        Err(_) => Cow::Owned(format!(
+            "<log line withheld: not re-encodable, len={}>",
+            line.len()
+        )),
+    }
+}
+
+/// Masks, anywhere in `value`, the daemon's exec record by
+/// [`mask_exec_command`]: a string member named [`EXEC_COMMAND_FIELD`] (a
+/// log record) and the string value of an OTLP attribute under that key
+/// (`{"key": "command", "value": {"stringValue": ...}}`, a spool line).
+/// Returns whether anything changed.
+fn mask_exec_command_fields(value: &mut Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            let attribute = map.get("key").and_then(Value::as_str) == Some(EXEC_COMMAND_FIELD);
+            let mut changed = false;
+            for (key, child) in map.iter_mut() {
+                changed |= if key == EXEC_COMMAND_FIELD && child.is_string() {
+                    mask_exec_command_string(child)
+                } else if attribute && key == "value" {
+                    child
+                        .get_mut("stringValue")
+                        .is_some_and(mask_exec_command_string)
+                } else {
+                    mask_exec_command_fields(child)
+                };
+            }
+            changed
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |acc, item| mask_exec_command_fields(item) | acc),
+        _ => false,
+    }
+}
+
+/// Masks `value`, when it is a string, by [`mask_exec_command`]. Returns
+/// whether it changed.
+fn mask_exec_command_string(value: &mut Value) -> bool {
+    let Value::String(text) = value else {
+        return false;
+    };
+    match mask_exec_command(text) {
+        Cow::Owned(masked) => {
+            *text = masked;
+            true
+        }
+        Cow::Borrowed(_) => false,
+    }
 }
 
 /// The OTLP exporter header variables, plain and `MINIMAL_`-prefixed, base
@@ -1111,6 +1476,8 @@ fn percent_decode(s: &str) -> String {
 ///   or header-like name) has its `v` replaced by a placeholder string
 ///   value. Free text cannot see these, as the value sits apart from its
 ///   name;
+/// - the daemon's exec record, the `command` attribute of its `exec` span,
+///   is masked by the argv rule ([`mask_exec_command`], spec 10 R5.9);
 /// - a line that is not JSON (the torn first line of a tail cap, a torn
 ///   write) is withheld whole: it cannot be read as attributes, so it
 ///   cannot be scrubbed as them.
@@ -1131,6 +1498,7 @@ pub fn scrub_spool_line<'a>(line: &'a str, header_values: &[String]) -> Cow<'a, 
     };
     let mut changed = replace_in_strings(&mut json, header_values);
     changed |= redact_otlp_attributes(&mut json);
+    changed |= mask_exec_command_fields(&mut json);
     if !changed {
         return Cow::Borrowed(line);
     }
@@ -2242,13 +2610,342 @@ mod tests {
         }
     }
 
-    /// An [`ArgvScrubber`] masks the element after a sensitive flag and
-    /// forgets the flag after one element, as [`scrub_argv`] does.
+    /// [`scrub_argv`] masks the element after a sensitive flag and forgets
+    /// the flag after one element.
     #[test]
-    fn an_argv_scrubber_carries_the_flag_one_element() {
-        let mut scrubber = ArgvScrubber::default();
-        assert_eq!(scrubber.scrub_next("-token"), "-token");
-        assert_eq!(scrubber.scrub_next("value"), "<redacted:len=5>");
-        assert_eq!(scrubber.scrub_next("value"), "value");
+    fn scrub_argv_carries_the_flag_one_element() {
+        assert_eq!(
+            scrub_argv(&["tool", "-token", "value", "value"]),
+            ["tool", "-token", "<redacted:len=5>", "value"]
+        );
+    }
+
+    /// The made-up secret the argv mask tests plant.
+    const SECRET: &str = "hunter2Secret";
+
+    /// What a value `v` becomes: its placeholder.
+    fn masked(v: &str) -> String {
+        format!("<redacted:len={}>", v.len())
+    }
+
+    /// The shapes R5.6 and R5.7 keep are kept: the command, long flags, a
+    /// flag's small value, short flags, `--` and the small values after it.
+    #[test]
+    fn mask_argv_keeps_the_kept_shapes() {
+        let argv = [
+            "cargo",
+            "--release",
+            "--jobs=4",
+            "-j",
+            "8",
+            "-12",
+            "--color=off",
+            "-",
+            "true",
+            "--a-b-c9",
+            "--",
+            "no",
+            "999",
+            "-999",
+        ];
+        assert_eq!(mask_argv(&argv), argv);
+        assert!(
+            mask_argv(&argv)
+                .iter()
+                .all(|e| matches!(e, Cow::Borrowed(_)))
+        );
+    }
+
+    /// One negative control per kept shape: a secret shaped to pass it is
+    /// masked. Each pair is an element and what it becomes after a command.
+    #[test]
+    fn mask_argv_masks_a_secret_shaped_like_each_kept_shape() {
+        let flag33 = format!("--{}", "a".repeat(33));
+        let flag32 = format!("--{}", "a".repeat(32));
+        for (element, expected) in [
+            // An integer: four and six digits, a sign, an exponent, full-width.
+            ("1234", masked("1234")),
+            ("123456", masked("123456")),
+            ("-1234", "-1<redacted:len=3>".to_owned()),
+            ("+7", masked("+7")),
+            ("1e3", masked("1e3")),
+            (
+                "\u{ff11}\u{ff12}\u{ff13}",
+                masked("\u{ff11}\u{ff12}\u{ff13}"),
+            ),
+            // A word: another case, or a secret that starts with one.
+            ("True", masked("True")),
+            ("ON", masked("ON")),
+            ("truehunter2", masked("truehunter2")),
+            // A long flag name: uppercase, `_`, 33 characters, a token prefix.
+            ("--Password", masked("--Password")),
+            ("--api_key", masked("--api_key")),
+            (flag33.as_str(), masked(&flag33)),
+            ("--sk-hunter2secret", masked("--sk-hunter2secret")),
+            ("--xoxb-hunter2secret", masked("--xoxb-hunter2secret")),
+            ("--Token=x", masked("--Token=x")),
+            ("--=hunter2Secret", masked("--=hunter2Secret")),
+            // A flag's value is judged alone.
+            (
+                "--password=hunter2Secret",
+                "--password=<redacted:len=13>".to_owned(),
+            ),
+            ("--password=", "--password=<redacted:len=0>".to_owned()),
+            // A short flag keeps only `-X`.
+            ("-pSECRET", "-p<redacted:len=6>".to_owned()),
+            ("-p=SECRET", "-p<redacted:len=7>".to_owned()),
+            ("-token", "-t<redacted:len=4>".to_owned()),
+            // A placeholder-shaped value keeps no secret beside it.
+            ("<redacted:len=3>hunter2", masked("123hunter2")),
+            (
+                "--x=<redacted:len=3>hunter2",
+                "--x=<redacted:len=10>".to_owned(),
+            ),
+            // No ASCII flag shape: multi-byte text is masked whole, no panic.
+            ("-\u{e9}t\u{e9}", masked("-\u{e9}t\u{e9}")),
+            ("--\u{e9}", masked("--\u{e9}")),
+            ("\u{2014}p", masked("\u{2014}p")),
+            // A shell script is a value.
+            ("curl https://x/?q=1", masked("curl https://x/?q=1")),
+            (SECRET, masked(SECRET)),
+        ] {
+            let args = ["tool", element];
+            let out = mask_argv(&args);
+            assert_eq!(out[1], expected, "{element:?}");
+        }
+        // The longest kept flag name is 32 characters.
+        assert_eq!(mask_argv(&["tool", flag32.as_str()])[1], flag32);
+    }
+
+    /// After `--`, every element is a value: a flag-like element is masked,
+    /// and so is a second `--`. Before it, `--` is kept.
+    #[test]
+    fn mask_argv_reads_every_element_after_the_end_of_flags_as_a_value() {
+        assert_eq!(
+            mask_argv(&["tool", "--", "--hunter2secret", "-p", "--", "-", "12"]),
+            [
+                "tool",
+                "--",
+                "<redacted:len=15>",
+                "<redacted:len=2>",
+                "<redacted:len=2>",
+                "-",
+                "12",
+            ]
+        );
+    }
+
+    /// The case the list scrub cannot close: a secret with no prefix and no
+    /// sensitive name in front of it, as a value, as `-pSECRET` and after
+    /// `--`, does not survive the mask.
+    #[test]
+    fn mask_argv_masks_an_unknown_shaped_secret() {
+        let short = format!("-p{SECRET}");
+        let after = format!("--{}", SECRET.to_ascii_lowercase());
+        let argv = ["deploy", SECRET, short.as_str(), "--", after.as_str()];
+        for element in &argv[1..] {
+            assert_eq!(scrub_secrets(element), *element, "the list passes it");
+        }
+        let out = mask_argv(&argv);
+        assert_eq!(out.len(), argv.len());
+        let line = out.join(" ");
+        assert!(!line.to_ascii_lowercase().contains("hunter2"), "{line}");
+        assert_eq!(out[2], "-p<redacted:len=13>");
+    }
+
+    /// Residual risk R5.7 states, pinned so a change to it is noticed: a
+    /// secret typed as a lowercase flag name is kept, and so is one typed as
+    /// the command.
+    #[test]
+    fn mask_argv_residual_a_secret_typed_as_a_lowercase_flag_name_is_kept() {
+        assert_eq!(
+            mask_argv(&["tool", "--hunter2secret"]),
+            ["tool", "--hunter2secret"]
+        );
+    }
+
+    /// See [`mask_argv_residual_a_secret_typed_as_a_lowercase_flag_name_is_kept`].
+    #[test]
+    fn mask_argv_residual_a_secret_typed_as_the_command_is_kept() {
+        assert_eq!(mask_argv(&[SECRET, "x"])[0], SECRET);
+        // The command still goes through the free-text scrub.
+        assert_eq!(
+            mask_argv(&["ghp_commandTokenExample0123"])[0],
+            "<redacted:len=27>"
+        );
+    }
+
+    /// Elements for the property below, in every shape the mask reads.
+    const ARGV_CORPUS: &[&str] = &[
+        "tool",
+        "--",
+        "-",
+        "--jobs",
+        "--jobs=4",
+        "--jobs=1234",
+        "-j",
+        "-j4",
+        "-1234",
+        "4",
+        "1234",
+        "true",
+        "True",
+        "hunter2Secret",
+        "--Hunter2",
+        "-phunter2",
+        "a b",
+        "<redacted:len=3>",
+        "<redacted:len=3>x",
+        "--x=<redacted:len=3>",
+        "\u{e9}",
+        "-\u{e9}",
+        "--\u{e9}=1",
+        "",
+        "ghp_tokenExample0123",
+    ];
+
+    /// Over every argv of up to three elements drawn from [`ARGV_CORPUS`]:
+    /// the mask keeps the length, masking twice equals masking once, and
+    /// `hunter2` survives only in the two residual positions (never here,
+    /// as the corpus has no lowercase flag holding it and the command
+    /// position is tested on its own).
+    #[test]
+    fn mask_argv_keeps_the_length_and_is_idempotent() {
+        let n = ARGV_CORPUS.len();
+        let mut argvs: Vec<Vec<&str>> = vec![vec![]];
+        for len in 1..=3u32 {
+            for mut code in 0..n.pow(len) {
+                let mut argv = Vec::new();
+                for _ in 0..len {
+                    argv.push(ARGV_CORPUS[code % n]);
+                    code /= n;
+                }
+                argvs.push(argv);
+            }
+        }
+        for argv in argvs {
+            let once: Vec<String> = mask_argv(&argv).into_iter().map(Cow::into_owned).collect();
+            assert_eq!(once.len(), argv.len(), "{argv:?}");
+            let twice: Vec<String> = mask_argv(&once).into_iter().map(Cow::into_owned).collect();
+            assert_eq!(once, twice, "{argv:?}");
+            for (i, element) in once.iter().enumerate().skip(1) {
+                assert!(
+                    !element.to_ascii_lowercase().contains("hunter2"),
+                    "{argv:?} keeps element {i}: {once:?}"
+                );
+            }
+        }
+    }
+
+    /// The exec record of every request form is masked by the argv rule, and
+    /// masking twice equals masking once.
+    #[test]
+    fn mask_exec_command_masks_every_form_by_the_argv_rule() {
+        let id = "01890a5d-ac96-774b-bcce-b302099a8057";
+        let wait = format!("min://exec/wait {id}");
+        for (command, expected) in [
+            (
+                r#"min://argv ["deploy","hunter2Secret","-phunter2Secret","--","--hunter2"]"#,
+                r#"min://argv ["deploy","<redacted:len=13>","-p<redacted:len=13>","--","<redacted:len=9>"]"#.to_owned(),
+            ),
+            (
+                r#"min://exec {"argv":["make","-j","4","target"],"mode":"detached","timeout_secs":30}"#,
+                r#"min://exec {"argv":["make","-j","4","<redacted:len=6>"],"mode":"detached","timeout_secs":30}"#.to_owned(),
+            ),
+            (
+                r#"min://exec {"argv":["make"],"timeout_secs":3600}"#,
+                r#"min://exec {"argv":["make"],"timeout_secs":"<redacted:len=4>"}"#.to_owned(),
+            ),
+            (
+                r#"min://exec {"argv":["make"],"mode":"hunter2Secret"}"#,
+                format!("min://exec {}", masked(r#"{"argv":["make"],"mode":"hunter2Secret"}"#)),
+            ),
+            (
+                r#"min://task/run --owns-box ["deploy",["--env","prod"],"sub/dir"]"#,
+                r#"min://task/run --owns-box ["deploy",["--env","<redacted:len=4>"],"<redacted:len=7>"]"#.to_owned(),
+            ),
+            (
+                r#"min://task/run ["deploy",["hunter2Secret"]]"#,
+                r#"min://task/run ["deploy",["<redacted:len=13>"]]"#.to_owned(),
+            ),
+            ("min://task/run deploy", "min://task/run deploy".to_owned()),
+            (
+                "min://task/run [not json hunter2Secret",
+                format!("min://task/run {}", masked("[not json hunter2Secret")),
+            ),
+            (
+                "min://shell curl -d hunter2Secret x",
+                format!("min://shell {}", masked("curl -d hunter2Secret x")),
+            ),
+            (
+                "min://package/build hunter2Secret",
+                format!("min://package/build {}", masked("hunter2Secret")),
+            ),
+            ("curl hunter2Secret", masked("curl hunter2Secret")),
+            ("min://hunter2Secret", masked("min://hunter2Secret")),
+            (
+                "min://argv not-json hunter2Secret",
+                format!("min://argv {}", masked("not-json hunter2Secret")),
+            ),
+            ("min://check", "min://check".to_owned()),
+            (wait.as_str(), wait.clone()),
+            (
+                "min://exec/output hunter2Secret",
+                format!("min://exec/output {}", masked("hunter2Secret")),
+            ),
+        ] {
+            let once = mask_exec_command(command);
+            assert_eq!(once, expected, "{command}");
+            assert_eq!(mask_exec_command(&once), once, "{command}");
+        }
+    }
+
+    /// A daemon log record carries the exec record in `fields.command` (the
+    /// `exec request` record) and at the top level (a record inside the
+    /// `exec` span): both are masked, and the line rule leaves the rest. A
+    /// line that is not JSON is free text and is left to the line rule.
+    #[test]
+    fn a_log_record_loses_the_unknown_shaped_secret_of_its_exec_record() {
+        let command = r#"min://argv ["deploy","hunter2Secret","-phunter2Secret","--","--hunter2"]"#;
+        let line = serde_json_lenient::json!({
+            "level": "INFO",
+            "fields": {"message": "exec request", "command": command},
+            "command": command,
+        })
+        .to_string();
+        let out = mask_exec_record_line(&line);
+        assert!(!out.contains("hunter2"), "{out}");
+        let json: Value = serde_json_lenient::from_str(&out).unwrap();
+        assert_eq!(json["fields"]["message"], "exec request");
+        assert_eq!(
+            json["fields"]["command"],
+            mask_exec_command(command).as_ref()
+        );
+        assert_eq!(json["command"], mask_exec_command(command).as_ref());
+        assert_eq!(mask_exec_record_line(&out), out, "idempotent");
+
+        let text = "INFO exec request command=min://argv [\"deploy\",\"hunter2Secret\"]";
+        assert!(matches!(mask_exec_record_line(text), Cow::Borrowed(_)));
+        let clean = r#"{"level":"INFO","fields":{"message":"x"}}"#;
+        assert!(matches!(mask_exec_record_line(clean), Cow::Borrowed(_)));
+    }
+
+    /// The `exec` span in a spool line carries the exec record as its
+    /// `command` attribute: the spool scrub masks it by the argv rule.
+    #[test]
+    fn a_spool_line_loses_the_unknown_shaped_secret_of_its_exec_record() {
+        let command = r#"min://exec {"argv":["deploy","-phunter2Secret","--","hunter2Secret"]}"#;
+        let line = serde_json_lenient::json!({"resourceSpans": [{"scopeSpans": [{"spans": [{
+            "name": "exec",
+            "attributes": [
+                {"key": "command", "value": {"stringValue": command}},
+                {"key": "exec_mode", "value": {"stringValue": "attached"}},
+            ],
+        }]}]}]})
+        .to_string();
+        let out = scrub_spool_line(&line, &[]);
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(out.contains("-p<redacted:len=13>"), "{out}");
+        assert!(out.contains("attached"), "{out}");
     }
 }

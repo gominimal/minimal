@@ -1,3 +1,7 @@
 packages/gcc/prebuilt/usr/libexec/gcc/x86_64-pc-linux-gnu/15.2.0/cc1 filter=lfs diff=lfs merge=lfs -text
 packages/gcc/prebuilt/usr/libexec/gcc/x86_64-pc-linux-gnu/15.2.0/cc1plus filter=lfs diff=lfs merge=lfs -text
 packages/linux_headers/linux-6.12.43.tar.xz filter=lfs diff=lfs merge=lfs -text
+# netcore's second lock and the recorded runs of its controls: collapsed in diffs. STATEMENTS.lock
+# and controls.toml are not: they are read in review.
+crates/netcore-lock/VIEW.lock linguist-generated=true
+crates/netcore-lock/results/*.tsv linguist-generated=true
