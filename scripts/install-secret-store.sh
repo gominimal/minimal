@@ -107,6 +107,14 @@ install_provider() {
     rm -rf "$work"
 }
 
+# store_key <name> <home> <uid> <base>: the fingerprint of the first secret
+# key in the store's own keyring, or nothing.
+store_key() {
+    as_user "$1" "$2" "$3" env GNUPGHOME="$4/gnupg" \
+        gpg --batch --with-colons --list-secret-keys 2>/dev/null |
+        awk -F: '$1 == "fpr" { print $10; exit }'
+}
+
 # The key and the store, made as the user. A store that is already there is
 # kept as it is, with its key.
 make_store() {
@@ -116,14 +124,18 @@ make_store() {
     as_user "$name" "$home" "$uid" mkdir -p -m 700 "$base/gnupg" "$base/store"
     as_user "$name" "$home" "$uid" test -s "$base/store/.gpg-id" && return 0
     local out key
-    # gpg reports its trust database work on stderr. It is shown only when
-    # the key was not made.
-    out="$(as_user "$name" "$home" "$uid" env GNUPGHOME="$base/gnupg" \
-        gpg --batch --quiet --pinentry-mode loopback --passphrase '' \
-        --quick-generate-key "Minimal secret store" default default never 2>&1)" ||
-        { printf '%s\n' "$out" >&2; die "gpg could not make the key for the store"; }
-    key="$(as_user "$name" "$home" "$uid" env GNUPGHOME="$base/gnupg" \
-        gpg --batch --with-colons --list-secret-keys 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')"
+    # A run that stopped after it made the key left one in this keyring, and
+    # gpg refuses to make a second key with the same name. That key is used.
+    key="$(store_key "$name" "$home" "$uid" "$base")" || key=
+    if [ -z "$key" ]; then
+        # gpg reports its trust database work on stderr. It is shown only
+        # when the key was not made.
+        out="$(as_user "$name" "$home" "$uid" env GNUPGHOME="$base/gnupg" \
+            gpg --batch --quiet --pinentry-mode loopback --passphrase '' \
+            --quick-generate-key "Minimal secret store" default default never 2>&1)" ||
+            { printf '%s\n' "$out" >&2; die "gpg could not make the key for the store"; }
+        key="$(store_key "$name" "$home" "$uid" "$base")"
+    fi
     [ -n "$key" ] || die "gpg made no key for the store"
     printf '%s\n' "$key" | as_user "$name" "$home" "$uid" tee "$base/store/.gpg-id" >/dev/null
 }
@@ -210,7 +222,11 @@ uninstall() {
     fi
     if [ -f "$LINGER_RECORD" ]; then
         while IFS= read -r name; do
-            [ -z "$name" ] || loginctl disable-linger "$name" 2>/dev/null || true
+            [ -n "$name" ] || continue
+            id -u "$name" >/dev/null 2>&1 || continue
+            loginctl disable-linger "$name" 2>/dev/null ||
+                printf 'note: lingering is still on for %s. Turn it off with: sudo loginctl disable-linger %s\n' \
+                    "$name" "$name" >&2
         done <"$LINGER_RECORD"
         rm -f "$LINGER_RECORD"
     fi

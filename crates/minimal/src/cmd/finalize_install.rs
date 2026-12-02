@@ -2275,16 +2275,33 @@ pub(crate) mod linux {
     /// [`secret_store_item_over`] this host's check: one bounded question
     /// to Secret Service on the session bus. It unlocks nothing and reads
     /// no item.
+    ///
+    /// A bus that `DBUS_SESSION_BUS_ADDRESS` names and that does not answer
+    /// is a failed check, not a missing provider: `min` would go on reading
+    /// that address, so the provider the step starts on the user's own bus
+    /// would not be found. The store is for the account of this process's
+    /// uid, the one whose bus the check asked, whatever `USER` says.
     #[cfg(target_os = "linux")]
     pub(crate) fn secret_store_item_on_this_host() -> Item {
         use bep::secret_items::{Cause, SessionItems};
         let fact = match SessionItems::within(DAEMON_READ_DEADLINE).has_default_collection() {
             Ok(true) => SecretServiceFact::Usable,
             Ok(false) => SecretServiceFact::NoDefaultCollection,
-            Err(Cause::Unreachable(_) | Cause::NoProvider(_)) => SecretServiceFact::Absent,
+            Err(Cause::Unreachable(_))
+                if std::env::var_os("DBUS_SESSION_BUS_ADDRESS")
+                    .is_none_or(|bus| bus.is_empty()) =>
+            {
+                SecretServiceFact::Absent
+            }
+            Err(Cause::NoProvider(_)) => SecretServiceFact::Absent,
             Err(cause) => SecretServiceFact::Unknown(cause.to_string()),
         };
-        secret_store_item_over(&fact, &crate::resolver::operator_name())
+        let operator = nix::unistd::User::from_uid(nix::unistd::getuid())
+            .ok()
+            .flatten()
+            .map(|user| user.name)
+            .unwrap_or_default();
+        secret_store_item_over(&fact, &operator)
     }
 
     // ── The VM's own users (formerly BEP-047, gominimal/inbox#1184) ────────
@@ -5012,8 +5029,6 @@ mod tests {
         assert!(!DAEMON_RUNNING_NOTE.contains('\''));
     }
 
-    /// The plan offers the `kvm` group item to the VM provider, and to the
-    /// native one when `/dev/kvm` is there but does not open.
     /// The secret store item follows the check: done with a provider that
     /// can save, missing with none, blocked where the step must not act.
     #[test]
@@ -5085,6 +5100,8 @@ mod tests {
         );
     }
 
+    /// The plan offers the `kvm` group item to the VM provider, and to the
+    /// native one when `/dev/kvm` is there but does not open.
     #[test]
     fn kvm_item_is_offered_where_kvm_is_there_but_closed() {
         use linux::{kvm_item_over, native_kvm_item, offers_native_kvm_item};
