@@ -275,7 +275,8 @@ project config and loadouts decide what goes into all three.
 ## Old command names
 
 `min` refuses each spelling below as an unknown command or flag, with exit
-code 2. Use the command on the right in its place.
+code 2, and runs nothing. The refusal names the command on the right. Use that
+command in its place.
 
 | Old spelling | Use |
 |--------------|---------|
@@ -288,6 +289,7 @@ code 2. Use the command on the right in its place.
 | `min session run` | `min task run <task>`, which runs a task in a box of its own |
 | `min task run --path <dir>` | `min -C <dir> task run <task>` |
 | `min stop` | `min host stop <host>`. `min host list` prints the host names |
+| `min box start --new`, `min session start --new` | `min session start`, which makes a new box of an entry whose box name Minimal derives. For an entry that writes its name, give `--name <name>` |
 
 `min` reads the provider name `local-minimald` as `local`. After such a
 command ends, `min` prints a hint that names `local`. Release 0.9 removes

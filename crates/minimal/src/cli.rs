@@ -30,31 +30,146 @@ pub struct Cli {
     pub global_args: GlobalArgs,
 }
 
-/// Retired top-level verbs, each with the tip naming what replaced it.
-const RETIRED_COMMANDS: &[(&str, &str)] = &[(
-    "ssh-forward",
-    "`min ssh-forward` was removed: forward a box port with \
-     `min net forward <SESSION> <LOCAL>:<PORT>`",
-)];
+/// Where a retired spelling was written: a verb of `min` itself or of a
+/// noun, or a flag of a verb.
+enum Retired {
+    /// `min <verb>`.
+    Verb(&'static str),
+    /// `min <noun> <verb>`, for each spelling of the noun.
+    NounVerb(&'static [&'static str], &'static str),
+    /// `--<flag>` given to `min <noun> <verb>`.
+    Flag(&'static [&'static str], &'static str, &'static str),
+}
 
-/// Adds a tip naming the replacement when `err` refuses a retired verb. The
-/// parser still refuses the verb, with its usage; the tip says where it went.
-pub fn with_retired_command_hint(mut err: clap::Error) -> clap::Error {
+const SESSION: &[&str] = &["session", "sessions"];
+const TASK: &[&str] = &["task", "tasks"];
+const START: &[&str] = &["session", "sessions", "box", "boxes"];
+
+/// Retired spellings (BCLI-042, `ssh-forward`), each with the tip naming
+/// what replaced it. The parser still refuses each one as an unknown command
+/// or flag, with exit code 2, and runs nothing.
+const RETIRED_COMMANDS: &[(Retired, &str)] = &[
+    (
+        Retired::Verb("ssh-forward"),
+        "`min ssh-forward` was removed: forward a box port with \
+         `min net forward <SESSION> <LOCAL>:<PORT>`",
+    ),
+    (
+        Retired::Verb("stop"),
+        "`min stop` was removed: stop a host with `min host stop <HOST>`, \
+         and `min host list` prints the host names",
+    ),
+    (
+        Retired::NounVerb(SESSION, "activate"),
+        "`min session activate` was removed: start a session with `min session start`",
+    ),
+    (
+        Retired::NounVerb(SESSION, "destroy"),
+        "`min session destroy` was removed: remove a box with `min box rm --force <BOX>`",
+    ),
+    (
+        Retired::NounVerb(SESSION, "exec"),
+        "`min session exec` was removed: run a command in a box with \
+         `min box exec <BOX> -- <COMMAND>`",
+    ),
+    (
+        Retired::NounVerb(SESSION, "rename"),
+        "`min session rename` was removed: rename a box with `min box rename <BOX> <NEW_NAME>`",
+    ),
+    (
+        Retired::NounVerb(SESSION, "policy"),
+        "`min session policy` was removed: show a box's network policy with \
+         `min box show <BOX> --network`",
+    ),
+    (
+        Retired::NounVerb(SESSION, "hooks"),
+        "`min session hooks` was removed: show a box's spec, with its hooks, with \
+         `min box spec <BOX>`",
+    ),
+    (
+        Retired::NounVerb(SESSION, "run"),
+        "`min session run` was removed: run a task in a box of its own with \
+         `min task run <TASK>`",
+    ),
+    (
+        Retired::Flag(TASK, "run", "path"),
+        "`min task run --path` was removed: run the task in another project with \
+         `min -C <DIR> task run <TASK>`",
+    ),
+    (
+        Retired::Flag(START, "start", "new"),
+        "`--new` was removed: a start of an entry whose box name Minimal derives \
+         makes a new box; for an entry that writes its name, give `--name <NAME>`",
+    ),
+];
+
+/// Whether `word` names a subcommand of `min`, or an alias of one.
+fn is_min_noun(word: &str) -> bool {
+    use clap::CommandFactory as _;
+    Cli::command().get_subcommands().any(|command| {
+        command.get_name() == word || command.get_all_aliases().any(|alias| alias == word)
+    })
+}
+
+/// The tip for the retired spelling that `err` refuses in `args`, the
+/// command line without the program name.
+fn retired_tip(err: &clap::Error, args: &[String]) -> Option<&'static str> {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
-    if err.kind() != ErrorKind::InvalidSubcommand {
-        return err;
-    }
-    let tip = match err.get(ContextKind::InvalidSubcommand) {
-        Some(ContextValue::String(verb)) => RETIRED_COMMANDS
-            .iter()
-            .find(|(retired, _)| *retired == verb.as_str())
-            .map(|(_, tip)| tip),
-        _ => None,
+    let follows = |nouns: &[&str], verb: &str| {
+        args.windows(2)
+            .any(|pair| nouns.contains(&pair[0].as_str()) && pair[1] == verb)
     };
-    if let Some(tip) = tip {
+    match (
+        err.kind(),
+        err.get(ContextKind::InvalidSubcommand),
+        err.get(ContextKind::InvalidArg),
+    ) {
+        (ErrorKind::InvalidSubcommand, Some(ContextValue::String(word)), _) => {
+            // The word before the refused one says whose verb it was.
+            let before = args
+                .iter()
+                .position(|arg| arg == word)
+                .and_then(|at| at.checked_sub(1))
+                .map(|at| args[at].as_str());
+            RETIRED_COMMANDS
+                .iter()
+                .find_map(|(retired, tip)| match retired {
+                    Retired::NounVerb(nouns, verb) => (verb == word
+                        && before.is_some_and(|noun| nouns.contains(&noun)))
+                    .then_some(*tip),
+                    // A verb of `min` itself: the word before it is a global
+                    // flag or its value, never one of `min`'s nouns.
+                    Retired::Verb(verb) => {
+                        (verb == word && !before.is_some_and(is_min_noun)).then_some(*tip)
+                    }
+                    Retired::Flag(..) => None,
+                })
+        }
+        (ErrorKind::UnknownArgument, _, Some(ContextValue::String(arg))) => {
+            let flag = arg.split('=').next().unwrap_or(arg);
+            RETIRED_COMMANDS
+                .iter()
+                .find_map(|(retired, tip)| match retired {
+                    Retired::Flag(nouns, verb, name) => (flag.strip_prefix("--") == Some(*name)
+                        && follows(nouns, verb))
+                    .then_some(*tip),
+                    _ => None,
+                })
+        }
+        _ => None,
+    }
+}
+
+/// Adds a tip naming the replacement when `err` refuses a retired verb or
+/// flag in `args`, the command line without the program name. The parser
+/// still refuses the spelling, with its usage and exit code 2; the tip says
+/// where it went.
+pub fn with_retired_command_hint(mut err: clap::Error, args: &[String]) -> clap::Error {
+    use clap::error::{ContextKind, ContextValue};
+    if let Some(tip) = retired_tip(&err, args) {
         err.insert(
             ContextKind::Suggested,
-            ContextValue::StyledStrs(vec![(*tip).to_owned().into()]),
+            ContextValue::StyledStrs(vec![tip.to_owned().into()]),
         );
     }
     err
