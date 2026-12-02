@@ -6,7 +6,7 @@ owner: bryan-minimal
 epic: gominimal/inbox#583
 arch: https://github.com/gominimal/arch/blob/90e3c006ebf048c27e4894216f7a889bd63cde21/architecture.md#d31--the-build-spec-hash-keyspace-contract-and-epochs
 arch_sha: "90e3c006ebf048c27e4894216f7a889bd63cde21"
-updated: 2026-11-30
+updated: 2026-12-01
 ---
 
 # EPOCH — spec-hash epoch 1: an injective, machine-checked BuildSpec encoding
@@ -922,8 +922,11 @@ cycle record is the encoding of a spec, and the injectivity requirements compose
 across all seven kinds (EPOCH-022).
 
 The system meets EPOCH-025 by merging specs that mean the same into one
-node before it keys the graph. The merge comes first because D3.1 asks
-for one preimage per meaning. Without it, a copy of a member that sits
+node before it keys the graph. The merge is a step of keying only. It
+decides which specs share a key, and it drops no spec. Each spec keeps its
+own `tests`, `attrs` and `from`, which are outside the key (Context), so
+the order of loading selects none of them. The merge comes first because
+D3.1 asks for one preimage per meaning. Without it, a copy of a member that sits
 outside the cycle gets a second key, and a closure that holds both would
 trip the architecture's refusal of two builds of one package (D-29)
 falsely. After the merge, two
@@ -1077,7 +1080,11 @@ reuses them.
   declares epoch 0 sees no change. A per-commit snapshot sealed after the
   rollback beside a root index still on epoch 1 is a cross-epoch pair. The
   fallback is withheld for the window (EPOCH-012), and the root index
-  rolls back with the producers. Rollback takes minutes and schedules no
+  rolls back with the producers. The flip's one exception holds backwards
+  too: a lookup over an upstream index and sideloads on different epochs
+  is refused (EPOCH-012) until the sideloads reseal under epoch 0, which
+  the producing side does in the same cycle as the root index. Rollback
+  takes minutes and schedules no
   catalog rebuild. An entry that exists only under an epoch-1 key misses on
   an epoch-0 pin and rebuilds on its own, as any miss does.
 - **Blast radius:** catalog consumers during the one cold rebuild window
