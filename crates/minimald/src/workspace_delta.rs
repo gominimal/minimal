@@ -255,25 +255,45 @@ pub(crate) async fn assess(
     }
 }
 
-/// VCS-mode assessment: `Some` only when `root` has a `.git` entry and both
-/// git commands succeed in time; any failure (no git binary, a `.git` that
-/// isn't a real repository, a timeout) yields `None` and the caller falls
+/// VCS-mode assessment: `Some` only when `root` has a `.git` directory the
+/// daemon uses (see [`crate::box_git::BoxRepo::open`]) and every git command
+/// succeeds in time; any failure (no git binary, a `.git` that isn't a real
+/// repository or is refused, a timeout) yields `None` and the caller falls
 /// back to the activation delta.
+///
+/// The repository is the box's: its commands run through
+/// [`crate::box_git::BoxRepo`], so no program its configuration, hooks or
+/// attributes name runs, and submodules (whose repositories are not checked)
+/// are not looked into.
 async fn vcs_at_risk(root: &Path) -> Option<minimald_rpc::SessionDeltaResponse> {
-    if !root.join(".git").exists() {
-        return None;
-    }
-    // A `.git` entry is only a marker. When it is not a real repository, git
-    // does not fail: it keeps walking up and answers for the nearest enclosing
-    // repo, which would report an unrelated tree's uncommitted files as this
-    // session's work at risk. So the work tree git found has to be this one.
-    let top = run_git(root, &["rev-parse", "--show-toplevel"]).await?;
+    let open_root = root.to_path_buf();
+    let open = crate::traced::spawn_blocking(move || crate::box_git::BoxRepo::open(&open_root));
+    let repo = match tokio::time::timeout(WALK_TIMEOUT, open).await.ok()?.ok()? {
+        Ok(repo) => repo,
+        Err(refusal) => {
+            tracing::debug!(%refusal, "workspace repository not assessed");
+            return None;
+        }
+    };
+    // The git directory and work tree are named on the command line, so git
+    // never walks up to an enclosing repository; the check stays as a guard
+    // that the work tree git reports is this one.
+    let top = run_git(&repo, &["rev-parse", "--show-toplevel"]).await?;
     if !is_same_dir(Path::new(top.trim()), root) {
         return None;
     }
-    let status = run_git(root, &["status", "--porcelain=v1", "-unormal"]).await?;
+    let status = run_git(
+        &repo,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-unormal",
+            "--ignore-submodules=all",
+        ],
+    )
+    .await?;
     let count = run_git(
-        root,
+        &repo,
         &["rev-list", "--branches", "--not", "--remotes", "--count"],
     )
     .await?;
@@ -295,14 +315,13 @@ fn is_same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Runs one git command against `root`'s tree, mirroring the `checkouts`
-/// crate's shell-out precedent, on the blocking pool with the walk timeout.
-/// `None` on spawn failure (no git binary), non-zero exit, non-UTF-8
-/// output, or timeout — the abandoned process keeps running detached until
-/// it finishes; nothing awaits it.
-async fn run_git(root: &Path, args: &[&str]) -> Option<String> {
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C").arg(root).args(args);
+/// Runs one git command in `repo`'s tree, on the blocking pool with the walk
+/// timeout. `None` on spawn failure (no git binary), non-zero exit,
+/// non-UTF-8 output, or timeout — the abandoned process keeps running
+/// detached until it finishes; nothing awaits it.
+async fn run_git(repo: &crate::box_git::BoxRepo, args: &[&str]) -> Option<String> {
+    let mut cmd = repo.command();
+    cmd.args(args);
     let task = crate::traced::spawn_blocking(move || cmd.output());
     let out = tokio::time::timeout(WALK_TIMEOUT, task)
         .await
@@ -770,6 +789,35 @@ mod tests {
         let plain = root.join("no-marker");
         std::fs::create_dir(&plain).unwrap();
         assert_eq!(vcs_at_risk(&plain).await, None);
+    }
+
+    /// The assessment runs in the box's repository without running any program
+    /// its configuration, hooks or attributes name, and declines a repository
+    /// whose `.git` leads out of the workspace.
+    #[tokio::test]
+    async fn vcs_at_risk_runs_no_program_the_repository_names() {
+        use crate::box_git::test_fixture::{Hostile, git_available};
+        use minimald_rpc::SessionDeltaResponse as R;
+
+        if !git_available() {
+            eprintln!("skipping: no git binary in this environment");
+            return;
+        }
+        let fixture = Hostile::new();
+        fixture.touch();
+        assert_eq!(
+            vcs_at_risk(&fixture.root).await,
+            Some(R::Vcs {
+                uncommitted: vec![],
+                unpushed_commits: 2
+            }),
+        );
+        assert_eq!(fixture.ran(), Vec::<String>::new());
+
+        let linked = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(fixture.root.join(".git"), linked.path().join(".git")).unwrap();
+        assert_eq!(vcs_at_risk(linked.path()).await, None);
+        assert_eq!(fixture.ran(), Vec::<String>::new());
     }
 
     /// Symlinks are entries, never traversal: a link out of the root must not
