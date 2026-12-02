@@ -765,17 +765,22 @@ After this ships, a developer on a stock install with no identity plane runs ses
   tier:     T0
   verify:   cargo nextest run -p minimal directory_export_leaves_out_git_dirs
 
-- **BOX-236** IF an export's path lands at or below a git directory of the project, or the destination of any file or directory it writes resolves through a symlink in the project to a path at or below one, THEN THE SYSTEM SHALL write nothing for that export, checking every destination of the export before it writes any of them and each one again as it writes it, print on stderr one line that names the export's path and says it leads into a git folder, and still copy the other exports. A git directory of the project is a directory under the project root that BOX-234 reads as `.git`, or one that the project's `.git` file places under the project root under another name: the directory its `gitdir:` line names, or the common directory that directory's `commondir` file names.
+- **BOX-236** IF an export's path lands at or below a git directory of the project, or the destination of any file or directory it writes resolves through a symlink in the project to a path at or below one, THEN THE SYSTEM SHALL write nothing for that export, checking every destination of the export before it writes any of them, print on stderr one line that names the export's path and says it leads into a git folder, and still copy the other exports. THE SYSTEM SHALL also check each destination again as it writes it, and write nothing at one that then leads into a git directory: the files the export already wrote stay, and the export counts as skipped, as BOX-191 says for a write that fails. A git directory of the project is a directory under the project root that BOX-234 reads as `.git`, or one that the project's repository places under the project root under another name: the directory that a `.git` link leads to or that a `.git` file's `gitdir:` line names, or the common directory that its `commondir` file names.
   <!-- unwanted; gominimal/arch#209, owner ruling 2026-12-02, with the review of its cae81d1: a git directory under another name is covered, and the tree is checked as it stands at each write; the copy-time half of BOX-234, as BOX-192 is of BOX-189 -->
   tier:     T0
   verify:   cargo nextest run -p minimal export_through_symlink_into_git_dir_writes_nothing
 
-- **BOX-193** IF BOX-190, BOX-191, BOX-192, BOX-196 or BOX-236 skips an export of a box whose entrypoint exited 0 THEN THE SYSTEM SHALL end the command that copied with exit 125 in place of 0.
+- **BOX-237** IF the copy of an export cannot read the project's `.git` file or the `commondir` file of its git directory, or finds no path in it, THEN THE SYSTEM SHALL write nothing for that export, print on stderr one line that names the export's path and the file it could not read, and still copy the other exports.
+  <!-- unwanted; review of gominimal/minimal#3924: a pointer the copy cannot read would leave its git directory unprotected, so the copy refuses rather than guess; it counts as skipped, so BOX-193 and BOX-194 apply -->
+  tier:     T0
+  verify:   cargo nextest run -p minimal git_dir_named_by_a_link_or_a_spaced_path_is_covered
+
+- **BOX-193** IF BOX-190, BOX-191, BOX-192, BOX-196, BOX-236 or BOX-237 skips an export of a box whose entrypoint exited 0 THEN THE SYSTEM SHALL end the command that copied with exit 125 in place of 0.
   <!-- unwanted; gominimal/arch#180 ruling 4: exit 1 was rejected, because a caller cannot tell it from an entrypoint that exited 1; the architecture's table gives 125 to a failure on `min`'s side of a run-style command, so no new code is added -->
   tier:     T0
   verify:   cargo nextest run -p minimal skipped_export_exit125_when_task_succeeded
 
-- **BOX-194** WHEN BOX-190, BOX-191, BOX-192, BOX-196 or BOX-236 skips an export of a box whose entrypoint did not exit 0, or that timed out, ran out of memory or was stopped, THE SYSTEM SHALL end the command that copied with the exit code it returns without exports, so that a timeout still exits 124 (BCLI-014). BOX-199 and BOX-201 copy no export and change no exit code.
+- **BOX-194** WHEN BOX-190, BOX-191, BOX-192, BOX-196, BOX-236 or BOX-237 skips an export of a box whose entrypoint did not exit 0, or that timed out, ran out of memory or was stopped, THE SYSTEM SHALL end the command that copied with the exit code it returns without exports, so that a timeout still exits 124 (BCLI-014). BOX-199 and BOX-201 copy no export and change no exit code.
   tier:     T0
   verify:   cargo nextest run -p minimal skipped_export_keeps_failed_task_exit_code
 

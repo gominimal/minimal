@@ -25766,6 +25766,75 @@ async fn export_into_git_dir_under_another_name_is_refused_or_left_out() {
     );
 }
 
+// BOX-236: a `.git` link's target folder in the project is a git folder
+// under another name, a `gitdir: ` path keeps its spaces as git reads it,
+// and a `.git` file that names no folder refuses the copy rather than
+// leave the git folder unprotected.
+#[cfg(unix)]
+#[tokio::test]
+async fn git_dir_named_by_a_link_or_a_spaced_path_is_covered() {
+    let linked = tempfile::tempdir().expect("a temp project dir");
+    let root = linked.path();
+    std::fs::create_dir_all(root.join("metadata")).unwrap();
+    std::os::unix::fs::symlink("metadata", root.join(".git")).unwrap();
+    let mut source = ExportBox::default().file("/workbench/metadata/config", b"config");
+    let mut err = Vec::new();
+    let outcomes = cmd::copy_exports(
+        &mut source,
+        &["metadata/config".to_owned()],
+        root,
+        "web",
+        &mut err,
+    )
+    .await;
+    assert!(!outcomes[0].copied);
+    assert!(!root.join("metadata/config").exists());
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Export metadata/config was not copied: it leads into a git folder.\n"
+    );
+
+    let spaced = tempfile::tempdir().expect("a temp project dir");
+    let root = spaced.path();
+    std::fs::create_dir_all(root.join("store ")).unwrap();
+    std::fs::write(root.join(".git"), b"gitdir: store \r\n").unwrap();
+    let mut source = ExportBox::default()
+        .file("/workbench/store /config", b"config")
+        .file("/workbench/store/config", b"another folder");
+    let mut err = Vec::new();
+    let outcomes = cmd::copy_exports(
+        &mut source,
+        &["store /config".to_owned(), "store/config".to_owned()],
+        root,
+        "web",
+        &mut err,
+    )
+    .await;
+    let copied: Vec<_> = outcomes.iter().map(|o| o.copied).collect();
+    assert_eq!(copied, [false, true]);
+    assert!(!root.join("store /config").exists());
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Export store /config was not copied: it leads into a git folder.\n"
+    );
+
+    let unreadable = tempfile::tempdir().expect("a temp project dir");
+    let root = unreadable.path();
+    std::fs::write(root.join(".git"), b"not a pointer\n").unwrap();
+    let mut source = ExportBox::default().file("/workbench/out.txt", b"out");
+    let mut err = Vec::new();
+    let outcomes =
+        cmd::copy_exports(&mut source, &["out.txt".to_owned()], root, "web", &mut err).await;
+    assert!(!outcomes[0].copied);
+    assert!(!root.join("out.txt").exists());
+    let err = String::from_utf8(err).unwrap();
+    assert!(
+        err.starts_with("Export out.txt was not copied: could not read the git folder that ")
+            && err.ends_with("/.git names.\n"),
+        "{err}"
+    );
+}
+
 // BOX-236: an export whose destination, or a destination inside a folder
 // export, leads through a link in the project into a `.git` folder there,
 // in any letter case, writes nothing at all. Its line names its path, and
