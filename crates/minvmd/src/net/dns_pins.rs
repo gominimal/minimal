@@ -25,12 +25,26 @@
 //! for the line alone ([`deny_all_line`]). The in-VM gate answers the same
 //! queries REFUSED first, as the precision copy honest clients meet; this
 //! is the deciding copy, outside the VM.
+//!
+//! ## An allow-list box's queries (NET-141)
+//!
+//! The kernel passes every UDP query to the resolver from a row that
+//! declared `egress.allow_dns_hosts`, whatever it names. The gate narrows
+//! that host-side after the kernel's answer ([`unmatched_question`]): such a
+//! query passes only when it is a standard query whose every question names
+//! a declared name, matched as the pins match it ([`normalized`]), or is for
+//! a box-zone name, the zone rule the kernel applies to a deny-all row.
+//! Anything else is dropped before the switch, silently toward the guest
+//! and with a rate-limited line naming the box and the name. The in-VM gate
+//! answers the same names NXDOMAIN first, as the precision copy. No theorem
+//! covers this narrowing: it is the daemon's, and its tests pin it.
 
 use std::net::SocketAddrV4;
 use std::sync::Arc;
 
 use hickory_proto::op::{Message, MessageType, OpCode};
-use hickory_proto::rr::{Name, RecordType};
+use hickory_proto::rr::{DNSClass, Name, RecordType};
+use hickory_proto::serialize::binary::BinEncodable;
 
 use crate::box_registry::BoxRecord;
 
@@ -75,9 +89,10 @@ pub(crate) fn normalized(name: &str) -> String {
     lowered.strip_suffix('.').unwrap_or(&lowered).to_string()
 }
 
-/// Whether `name` is a name the drop line counts as inside the box zone: at
-/// least one label below the apex, whose last two labels are exactly the
-/// lowercase bytes of `min.internal`. For the line alone: it decides nothing.
+/// Whether `name` is inside the box zone: at least one label below the apex,
+/// whose last two labels are exactly the lowercase bytes of `min.internal`.
+/// The deny-all drop line reads it, and so does the narrowing of an
+/// allow-list row's queries ([`unmatched_question`]).
 fn names_in_zone(name: &Name) -> bool {
     let mut labels = name.iter();
     boxes::core::zone_answer::ZONE_APEX
@@ -150,6 +165,68 @@ pub(crate) fn deny_all_question(payload: Option<&[u8]>) -> (String, Option<Recor
     }
 }
 
+/// The length of a DNS header: where the first question starts.
+const DNS_HEADER: usize = 12;
+
+/// The host-side narrowing of a UDP datagram to the resolver from a row that
+/// declared `egress.allow_dns_hosts` (NET-141): the first question that does
+/// not pass, normalized as names are matched here, with its type; or a
+/// placeholder in angle brackets, with no type, for a `payload` that is not
+/// a readable standard query with a question. `None` when the datagram
+/// passes. `declared` is the row's `allow_dns_hosts` as declared.
+///
+/// A datagram passes when it parses as a standard query with at least one
+/// question, and every question:
+///
+/// * is written on the wire as plain labels, exactly as the library read
+///   it, with no compression pointer, so the switch's resolver cannot read
+///   another name in the same bytes;
+/// * names a declared name, compared as the DNS pins compare it
+///   ([`normalized`]: case-insensitive, the root dot ignored), whatever its
+///   type and class, or is a question in class IN for a name below the box
+///   zone's apex, which is lowercase, whatever its type: the zone rule the
+///   kernel applies to a deny-all row.
+///
+/// Every question is read, so a passing name in front carries no other name
+/// past the check. `payload` is `None` when the frame carries no whole
+/// datagram to read (a first fragment with more to follow): that drops.
+pub(crate) fn unmatched_question(
+    declared: &[String],
+    payload: Option<&[u8]>,
+) -> Option<(String, Option<RecordType>)> {
+    let placeholder = |name: &str| Some((name.to_string(), None));
+    let Some(payload) = payload else {
+        return placeholder("<not a whole datagram>");
+    };
+    let Ok(message) = Message::from_vec(payload) else {
+        return placeholder("<unparseable>");
+    };
+    if message.metadata.message_type != MessageType::Query
+        || message.metadata.op_code != OpCode::Query
+    {
+        return placeholder("<not a standard query>");
+    }
+    if message.queries.is_empty() {
+        return placeholder("<no question>");
+    }
+    let mut at = DNS_HEADER;
+    for question in &message.queries {
+        let name = normalized(&question.name().to_lowercase().to_string());
+        let wire = question.to_bytes().ok();
+        let plain = wire
+            .as_ref()
+            .is_some_and(|wire| payload.get(at..at + wire.len()) == Some(wire.as_slice()));
+        let passes = plain
+            && (declared.iter().any(|host| normalized(host) == name)
+                || (question.query_class() == DNSClass::IN && names_in_zone(question.name())));
+        if !passes {
+            return Some((name, Some(question.query_type())));
+        }
+        at += wire.map_or(0, |wire| wire.len());
+    }
+    None
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     //! The deny-all line's proofs (NET-141), plus the DNS wire builders the
@@ -167,7 +244,7 @@ pub(crate) mod tests {
     use hickory_proto::rr::{Name, RData, Record, RecordType};
     use switch::SwitchSubnet;
 
-    use super::{IPPROTO_TCP, deny_all_line};
+    use super::{IPPROTO_TCP, deny_all_line, normalized, unmatched_question};
     use crate::box_registry::{BoxRegistration, BoxRegistry};
 
     /// IPv4 protocol number for UDP, for the frames the builders below write.
@@ -566,6 +643,100 @@ pub(crate) mod tests {
             decide(&dns_query_of(&[])),
             Some(("<no question>".to_string(), None)),
             "a query with no question is dropped"
+        );
+    }
+
+    /// NET-141's narrowing of an allow-list row's queries, read alone: what
+    /// passes is a standard query whose every question names a declared
+    /// name (in any case, the root dot ignored, of any type) or is for a
+    /// box-zone name in class IN (of any type). Anything else names the
+    /// first question that failed, or a placeholder for a datagram with no
+    /// question to name.
+    #[test]
+    fn an_allow_list_query_passes_only_declared_and_zone_names() {
+        let declared = ["Example.com.".to_string(), "api.github.com".to_string()];
+        let decide = |payload: &[u8]| unmatched_question(&declared, Some(payload));
+        let cased = |name: &str| Name::from_ascii(name).expect("query name parses");
+
+        for (name, kind) in [
+            ("example.com.", RecordType::A),
+            ("EXAMPLE.COM", RecordType::AAAA),
+            ("Api.GitHub.com.", RecordType::HTTPS),
+            ("web.min.internal.", RecordType::A),
+            ("Host.min.internal.", RecordType::TXT),
+        ] {
+            assert_eq!(
+                decide(&dns_query_of(&[(cased(name), kind)])),
+                None,
+                "a {kind} lookup of {name} passes"
+            );
+        }
+        for name in [
+            "example.org.",
+            "www.example.com.",
+            "x.MIN.INTERNAL.",
+            "min.internal.",
+            "web.min.internal.example.com.",
+        ] {
+            assert_eq!(
+                decide(&dns_query_of(&[(cased(name), RecordType::A)])),
+                Some((normalized(name), Some(RecordType::A))),
+                "a lookup of {name} is dropped, naming it"
+            );
+        }
+        let escaped = Name::from_labels(vec![b"evil.min" as &[u8], b"internal"])
+            .expect("a label may carry a dot");
+        assert!(
+            decide(&dns_query_of(&[(escaped, RecordType::A)])).is_some(),
+            "a label holding an escaped dot is not a zone name"
+        );
+        assert_eq!(
+            decide(&dns_query_of(&[
+                (qname("example.com."), RecordType::A),
+                (qname("leak.example.net."), RecordType::A),
+            ])),
+            Some(("leak.example.net".to_string(), Some(RecordType::A))),
+            "an unmatched name behind a declared one is dropped, naming it"
+        );
+        // A second question an encoder writes as a pointer to the first is
+        // not read as plain labels, whatever name it points at.
+        let pointed = dns_query_of(&[
+            (qname("example.com."), RecordType::A),
+            (qname("example.com."), RecordType::AAAA),
+        ]);
+        assert_eq!(pointed[12 + 13 + 4], 0xc0, "the second name is a pointer");
+        assert_eq!(
+            decide(&pointed),
+            Some(("example.com".to_string(), Some(RecordType::AAAA))),
+            "a question written as a pointer is dropped"
+        );
+
+        let mut class_chaos = dns_query_of(&[(qname("web.min.internal."), RecordType::A)]);
+        let at = class_chaos.len() - 1;
+        class_chaos[at] = 3;
+        assert!(
+            decide(&class_chaos).is_some(),
+            "a zone name in another class is dropped"
+        );
+
+        for (payload, placeholder) in [
+            (vec![0xde, 0xad, 0xbe, 0xef, 0x00], "<unparseable>"),
+            (
+                dns_response("example.com", &[Ipv4Addr::new(93, 184, 216, 34)]),
+                "<not a standard query>",
+            ),
+            (dns_query_of(&[]), "<no question>"),
+        ] {
+            assert_eq!(
+                decide(&payload),
+                Some((placeholder.to_string(), None)),
+                "{placeholder} is dropped"
+            );
+        }
+        assert_eq!(
+            unmatched_question(&declared, None),
+            Some(("<not a whole datagram>".to_string(), None)),
+            "no whole datagram is dropped"
         );
     }
 
