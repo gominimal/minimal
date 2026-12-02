@@ -18178,6 +18178,53 @@ mod tests {
         );
     }
 
+    /// A fragment to the resolver's address that carries no readable port is
+    /// dropped by that address, from a row that declares DNS hosts and
+    /// allows every subnet: a TCP first fragment with no transport bytes as
+    /// a short header, and a later TCP or UDP fragment, whose bytes spell
+    /// port 53 where a first fragment's header would, at the switch's control
+    /// surface with no port. The same later fragment to another address the
+    /// row allows is admitted, so the drop is the resolver's address and not
+    /// the row's rules.
+    #[test]
+    fn a_fragment_to_the_resolver_without_a_port_is_dropped_by_its_address() {
+        let (_registry, table, baseline) = one_row(Some(EgressPolicy {
+            allow_subnets: Some(vec!["0.0.0.0/0".to_string()]),
+            allow_dns_hosts: Some(vec!["github.com".to_string()]),
+            allow_protocols: None,
+            deny_subnets: None,
+        }));
+        let resolver = SUBNET.dns_server().octets();
+        let more_to_follow = 0x2000;
+        let first_without_transport = whole_frame(LEASE, resolver, 6, &[], more_to_follow);
+        assert_eq!(
+            guest(&table, &baseline, &first_without_transport).verdict,
+            Err(GateDrop::ShortHeader { src: Some(LEASE) })
+        );
+        // Ports 53 to 53, then the rest of a UDP header; at a fragment offset
+        // of one unit of eight bytes, so no reader takes them for ports.
+        let spelled = [0, 53, 0, 53, 0, 8, 0, 0];
+        for proto in [6, 17] {
+            let later = whole_frame(LEASE, resolver, proto, &spelled, 1);
+            let decided = guest(&table, &baseline, &later);
+            assert_eq!(decided.port, None, "protocol {proto}");
+            assert_eq!(
+                decided.verdict,
+                Err(GateDrop::SwitchControlSurface {
+                    src: LEASE,
+                    dst_port: 0
+                }),
+                "protocol {proto}"
+            );
+            let elsewhere = whole_frame(LEASE, [203, 0, 113, 7], proto, &spelled, 1);
+            assert_eq!(
+                guest(&table, &baseline, &elsewhere).verdict,
+                Ok(GateAdmit::Row),
+                "protocol {proto}: the row's rules admit a fragment to an address they cover"
+            );
+        }
+    }
+
     /// A cohort frame its members' DNS admissions could
     /// lift, which no admission lifts, is refused under the host-address
     /// boxes' rule.
