@@ -75,8 +75,7 @@ exits with code 3, and `mip` exits with code 1.
 [Legacy tables](../reference/minimal-dot-toml.md#legacy) in the reference
 lists them.
 
-A file can have both `[session]` and `[defaults.session]`. An earlier
-`min add` wrote `[session]` even where `[defaults.session]` was there.
+A file edited by hand can have both `[session]` and `[defaults.session]`.
 TOML refuses a file that declares a table twice, so do not rename `[session]`
 in that file. Move each of its keys into
 `[defaults.session]` instead:
