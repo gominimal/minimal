@@ -3018,7 +3018,7 @@ mod tests {
         assert!(close.contains("refused"), "{close}");
     }
 
-    // BEP-032: an admitted store reference reaches the rule's upstream with
+    // BEP-032: an admitted store reference reaches the rule's authority with
     // the stored value in the registered header, the sealed value gone, and
     // an audit record naming the store and the identifier, not the value.
     #[test]
@@ -3520,7 +3520,7 @@ mod tests {
                 node_id: NODE.into(),
                 store: GITHUB.id.into(),
                 id: MINTED.into(),
-                upstream: GITHUB.hosts.iter().map(|a| a.host.to_owned()).collect(),
+                authorities: GITHUB.hosts.iter().map(|a| a.host.to_owned()).collect(),
                 inject: None,
                 iat: NOW - 10,
                 exp: NOW + 3600,
