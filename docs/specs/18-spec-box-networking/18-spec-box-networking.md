@@ -1617,10 +1617,12 @@ The design concedes this reduced tier for host-address boxes. On a VM-backed
 host, the host-side gate sits outside the escape boundary. It decides the UDP
 queries of an own-address box that is deny-all or declares
 `egress.allow_dns_hosts`. Such a query passes only when every question is in
-class IN and names a declared name or a box-zone name.
-For such a box it also drops TCP to that resolver on port 53. A box sends a query over TCP only after a truncated UDP answer, and
-for such a box the gate does not serve that lookup. There, the queries of a
-host-address box ride the node's row, so the host-side gate does not decide
+class IN and names a declared name or a box-zone name. For such a box it also
+drops TCP to that resolver on port 53. A box sends a query over TCP only after
+a truncated UDP answer, and for such a box the gate does not serve that lookup.
+So a declared name does not resolve when the resolver truncates its UDP answer.
+Its lookup fails only when the client's timeout expires. There, the queries of
+a host-address box ride the node's row, so the host-side gate does not decide
 them. For a deny-all host-address box, the guest resolver that answers its
 lookups refuses the name inside the VM, below the escape boundary. An
 allow-list host-address box passes no per-box gate until the sub-bullet of
