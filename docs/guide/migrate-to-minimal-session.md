@@ -59,6 +59,53 @@ min session attach <session ID>  # enters an existing session
 min session start                # creates and enters a session in one step
 ```
 
+### From 0.7
+
+Release 0.8 moves three spellings that a 0.7 `minimal.toml` uses:
+
+- `[session]` becomes `[defaults.session]`, and its
+  `[[session.lifecycle_hooks]]` become `[[defaults.session.lifecycle_hooks]]`.
+- `state_key` and `profile` under `[defaults]` move to `[defaults.task]`. A
+  `state_key` there applies to tasks only.
+- `[params]` becomes `[args]`.
+
+Release 0.8 still reads each older spelling, and prints a hint that names the
+change each time it reads one. Release 0.9.0 and later refuse each one with
+exit code 3. [Legacy tables](../reference/minimal-dot-toml.md#legacy) in the
+reference lists them.
+
+A 0.7 file:
+
+```toml
+[defaults]
+state_key = "dev"
+
+[session]
+packages = ["base", "git"]
+
+[[session.lifecycle_hooks]]
+on_activate = { type = "inline", value = "./scripts/setup.sh" }
+
+[params]
+region = { type = "string", default = "us-east-1" }
+```
+
+The same file for 0.8:
+
+```toml
+[defaults.task]
+state_key = "dev"
+
+[defaults.session]
+packages = ["base", "git"]
+
+[[defaults.session.lifecycle_hooks]]
+on_activate = { type = "inline", value = "./scripts/setup.sh" }
+
+[args]
+region = { type = "string", default = "us-east-1" }
+```
+
 ## Profiles
 
 Move each `profile` key to every place that used the profile. A session entry
