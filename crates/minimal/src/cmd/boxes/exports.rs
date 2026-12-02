@@ -149,9 +149,8 @@ fn leads_into_git_dir(
 /// the resolved project root, under another name (BOX-236): the folder
 /// that the project's `.git` file names on its `gitdir: ` line, or that a
 /// `.git` link leads to, and the common folder that the `commondir` file
-/// of that folder names. The `.git` entry is the nearest one at or above
-/// `root`; a `.git` folder that is not a link places nothing under another
-/// name. `Err` is the reason when a `.git` file or a `commondir` file
+/// of the git folder names, a plain `.git` folder's included. The `.git` entry is the nearest one at or above
+/// `root`. `Err` is the reason when a `.git` file or a `commondir` file
 /// cannot be read, so the copy refuses rather than guess.
 fn named_git_dirs(root: &std::path::Path) -> Result<Vec<std::path::PathBuf>, String> {
     let Some(entry) = root
@@ -161,14 +160,9 @@ fn named_git_dirs(root: &std::path::Path) -> Result<Vec<std::path::PathBuf>, Str
     else {
         return Ok(Vec::new());
     };
+    // A `.git` folder, or a link to one, is the git folder itself. Git reads
+    // its `commondir` file either way.
     let gitdir = if entry.is_dir() {
-        let is_link = std::fs::symlink_metadata(&entry)
-            .map_err(|e| format!("could not read {}: {e}", entry.display()))?
-            .file_type()
-            .is_symlink();
-        if !is_link {
-            return Ok(Vec::new());
-        }
         entry.clone()
     } else {
         let bytes = std::fs::read(&entry)

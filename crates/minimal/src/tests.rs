@@ -25767,7 +25767,8 @@ async fn export_into_git_dir_under_another_name_is_refused_or_left_out() {
 }
 
 // BOX-236: a `.git` link's target folder in the project is a git folder
-// under another name, a `gitdir: ` path keeps its spaces as git reads it,
+// under another name, as is the common folder that a plain `.git` folder's
+// `commondir` names, a `gitdir: ` path keeps its spaces as git reads it,
 // and a `.git` file that names no folder refuses the copy rather than
 // leave the git folder unprotected.
 #[cfg(unix)]
@@ -25816,6 +25817,28 @@ async fn git_dir_named_by_a_link_or_a_spaced_path_is_covered() {
     assert_eq!(
         String::from_utf8(err).unwrap(),
         "Export store /config was not copied: it leads into a git folder.\n"
+    );
+
+    let common = tempfile::tempdir().expect("a temp project dir");
+    let root = common.path();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::create_dir_all(root.join("shared-git")).unwrap();
+    std::fs::write(root.join(".git/commondir"), b"../shared-git\n").unwrap();
+    let mut source = ExportBox::default().file("/workbench/shared-git/config", b"config");
+    let mut err = Vec::new();
+    let outcomes = cmd::copy_exports(
+        &mut source,
+        &["shared-git/config".to_owned()],
+        root,
+        "web",
+        &mut err,
+    )
+    .await;
+    assert!(!outcomes[0].copied);
+    assert!(!root.join("shared-git/config").exists());
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Export shared-git/config was not copied: it leads into a git folder.\n"
     );
 
     let unreadable = tempfile::tempdir().expect("a temp project dir");
