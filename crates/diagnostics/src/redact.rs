@@ -2130,8 +2130,10 @@ mod tests {
 
     /// A key after a multi-byte space is read from the next character: the
     /// scrub returns and masks the value. Every Unicode whitespace character
-    /// is tried before a key, before a header name and inside a quoted
-    /// value, together with multi-byte text around it.
+    /// is tried before a key and before a header name, together with
+    /// multi-byte text around it, and between a sensitive flag and its
+    /// value, each input with the output it must give. One more input puts
+    /// the space inside a quoted value: for it the test says what it checks.
     #[test]
     fn scrub_reads_a_key_after_a_multi_byte_space() {
         assert_eq!(
@@ -2146,18 +2148,43 @@ mod tests {
             .filter_map(char::from_u32)
             .filter(|c| c.is_whitespace());
         for space in spaces {
-            for input in [
-                format!("é{space}token=x"),
-                format!("{space}token=x"),
-                format!("é{space}X-Api-Key: x"),
-                format!("-d 'é{space}password=x{space}y'"),
-                format!("--token{space}x"),
-                format!("ü{space}{space}secret=x"),
+            for (input, masked) in [
+                (
+                    format!("é{space}token=x"),
+                    format!("é{space}token=<redacted:len=1>"),
+                ),
+                (
+                    format!("{space}token=x"),
+                    format!("{space}token=<redacted:len=1>"),
+                ),
+                (
+                    format!("é{space}Authorization: Bearer abc123"),
+                    format!("é{space}Authorization: Bearer <redacted:len=6>"),
+                ),
+                (
+                    format!("ü{space}{space}secret=x"),
+                    format!("ü{space}{space}secret=<redacted:len=1>"),
+                ),
+                // A sensitive flag, the space and its value as the next
+                // word: the scrub splits words at any whitespace.
+                (
+                    format!("--token{space}x"),
+                    format!("--token{space}<redacted:len=1>"),
+                ),
             ] {
                 let once = scrub_secrets(&input);
-                assert!(!once.ends_with("=x"), "{input:?} gave {once:?}");
+                assert_eq!(once, masked, "{input:?}");
                 assert_eq!(scrub_secrets(&once), once, "{input:?}");
             }
+            // The space inside a quoted value: the mask starts at the value,
+            // however much of the rest of the string it takes.
+            let quoted = format!("-d 'é{space}password=x{space}y'");
+            let once = scrub_secrets(&quoted);
+            assert!(
+                once.contains("password=<redacted:len=") && !once.contains("=x"),
+                "{quoted:?} gave {once:?}"
+            );
+            assert_eq!(scrub_secrets(&once), once, "{quoted:?}");
         }
     }
 
