@@ -9246,6 +9246,57 @@ async fn every_box_verb_refuses_box_on_stopped_vm() {
     assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
 }
 
+/// NET-152 (Karl's ruling B on gominimal/minimal#3937): `min box list
+/// --all` lists a stopped VM's boxes from its persisted records, each
+/// `stopped` on that VM's host, beside the running VM's boxes. A listing
+/// scoped to one project leaves them out, since the records hold no
+/// project root, and no host-unreachable line prints for a stopped VM.
+#[tokio::test]
+async fn box_list_lists_boxes_on_stopped_vm() {
+    let (state, default_vm) = running_default_vm().await;
+    create_box_on(&default_vm, "api").await;
+    let beta = boxes::SessionId::mint();
+    stopped_vm_with_boxes(state.path(), "alpha", &[("beta", beta)]);
+    let global = vm_globals(state.path(), None);
+
+    let mut err = Vec::new();
+    let listed = cmd::listed_boxes_on_hosts(local_hosts(&global).unwrap(), None, &mut err)
+        .await
+        .expect("listing past a stopped VM succeeds");
+    assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+    let names: Vec<_> = listed
+        .iter()
+        .map(|listed| listed.record.name.clone().unwrap_or_default())
+        .collect();
+    assert!(names.contains(&"api".to_string()), "{names:?}");
+    let stopped = listed
+        .iter()
+        .find(|listed| listed.record.box_id == beta)
+        .expect("alpha's box is listed");
+    assert_eq!(stopped.record.name.as_deref(), Some("beta"));
+    assert_eq!(stopped.record.state, "stopped");
+    assert_eq!(stopped.host, "alpha.local-minvmd0");
+
+    let mut table = Vec::new();
+    cmd::render_box_list(&mut table, &listed, false, cmd::BoxListView::Wide, None).unwrap();
+    let table = String::from_utf8(table).unwrap();
+    let row = table
+        .lines()
+        .find(|line| line.starts_with(&beta.to_string()))
+        .expect("a row for alpha's box");
+    assert!(row.contains("  stopped  "), "{row}");
+    assert!(row.contains("  alpha.local-minvmd0  "), "{row}");
+
+    let scope = paths::HostAbsPath::try_new(state.path().to_str().unwrap()).unwrap();
+    let scoped = cmd::listed_boxes_on_hosts(local_hosts(&global).unwrap(), Some(scope), &mut err)
+        .await
+        .expect("a scoped listing");
+    assert!(
+        scoped.iter().all(|listed| listed.record.box_id != beta),
+        "a scoped listing has no project root to match a persisted box against"
+    );
+}
+
 /// NET-152: `min ls` lists a stopped VM's boxes from its persisted records:
 /// each row's STATUS reads `stopped` and its VM cell `alpha (stopped)`, the
 /// table rule runs under the VM column, and `--json` carries the boxes with
