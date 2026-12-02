@@ -1043,7 +1043,10 @@ reason, `the installed DNS service speaks protocol <installed>, not this daemon'
 The next `min finalize-install` replaces the service with this release's
 copy.
 
-`min finalize-install` prints the summary of what is missing. It writes the
+`min finalize-install` prints the summary of what is missing: one line for
+each item, and under a missing item what it costs you today. `--show` also
+prints what each step changes. The script prints warnings and errors, and no
+progress lines. It writes the
 script to a temporary file that only you can read (mode `0600`) and runs it
 with `sudo sh`, so `sudo` asks for your password once. It then removes the
 file and exits with the script's status. A completed run that installed
@@ -1077,8 +1080,8 @@ introduces each step.
 
 | Flag | Description |
 |---|---|
-| `--show` | Print the summary of what this host is missing, with no privilege prompt, and run nothing. Exits 0 whatever the items' states. |
-| `--show --script` | Print the script to stdout and the summary to stderr, with no privilege prompt. Run it later with `sudo sh <file>`. Exits 0 whatever the items' states. |
+| `--show` | Print the summary of what this host is missing and what each step changes, with no privilege prompt, and run nothing. Exits 0 whatever the items' states. |
+| `--show --script` | Print the script to stdout and the summary to stderr, without what each step changes, with no privilege prompt. Run it later with `sudo sh <file>`. Exits 0 whatever the items' states. |
 | `--show --json` | Print the summary as one JSON document under the schema `min/v1/finalize-install`. Each item has a stable id and a state: `done`, `missing`, `waiting`, or `cannot`. Exits non-zero while any item is not `done`. |
 | `--undo` | Remove everything the step installed on this host. It accepts only `--show --script`, which prints the removal script instead. |
 

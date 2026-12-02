@@ -165,7 +165,11 @@ kube-proxy 0x0000c000'
 readonly REFUSED_COUNTER=refused
 
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
-note() { printf '%s\n' "$*"; }
+# note prints progress, and warn prints what the operator must know. Both go
+# to stdout. MINIMAL_CLASSIFIER_QUIET=1 drops the progress lines: `min
+# finalize-install` sets it, so its run shows warnings and errors only.
+note() { [ "${MINIMAL_CLASSIFIER_QUIET:-}" = 1 ] || printf '%s\n' "$*"; }
+warn() { printf '%s\n' "$*"; }
 
 # sha256_of <text> — the digest of exactly the bytes handed to it: the hex
 # field alone, because sha256sum spells its output "<hex>  -" and shasum
@@ -2025,7 +2029,7 @@ if grep -qw memory "$parent/cgroup.subtree_control" 2>/dev/null; then
         refused=
         for cgroup in "/$BOXES_DIR" "/$BOXES_DIR/$DENY_DIR" "/$BOXES_DIR/$ALLOW_DIR"; do
             if ! err=$(printf '+memory\n' 2>&1 >"$tree_root$cgroup/cgroup.subtree_control"); then
-                note "enabled the memory controller on $enabled, and could not enable it on $tree_root$cgroup/cgroup.subtree_control. The write failed (${err:-no error text}). Boxes under $tree_root$cgroup read no memory.max."
+                warn "enabled the memory controller on $enabled, and could not enable it on $tree_root$cgroup/cgroup.subtree_control. The write failed (${err:-no error text}). Boxes under $tree_root$cgroup read no memory.max."
                 refused=1
                 [ "$cgroup" != "/$BOXES_DIR" ] || break
                 continue
@@ -2048,13 +2052,13 @@ if grep -qw memory "$parent/cgroup.subtree_control" 2>/dev/null; then
             standing="${standing:+$standing, }pid $pid ($comm)"
         done < <(cat "$tree_root/cgroup.procs" 2>/dev/null)
         if [ -n "$standing" ]; then
-            note "could not enable the memory controller on the slice ($tree_root/cgroup.subtree_control). A process stands in the slice itself rather than in a leaf: $standing. The kernel refuses a controller for the children of a cgroup that holds a process, so boxes read no memory.max. Once $tree_root/cgroup.procs is empty (stop each of those processes, or move it into a leaf), run min finalize-install again."
+            warn "could not enable the memory controller on the slice ($tree_root/cgroup.subtree_control). A process stands in the slice itself rather than in a leaf: $standing. The kernel refuses a controller for the children of a cgroup that holds a process, so boxes read no memory.max. Once $tree_root/cgroup.procs is empty (stop each of those processes, or move it into a leaf), run min finalize-install again."
         else
-            note "could not enable the memory controller on the slice ($tree_root/cgroup.subtree_control). The write failed (${err:-no error text}). Boxes read no memory.max."
+            warn "could not enable the memory controller on the slice ($tree_root/cgroup.subtree_control). The write failed (${err:-no error text}). Boxes read no memory.max."
         fi
     fi
 else
-    note "the slice's parent offers it no memory controller ($parent/cgroup.subtree_control). Boxes get their leaves and their rules, and read no memory.max."
+    warn "the slice's parent offers it no memory controller ($parent/cgroup.subtree_control). Boxes get their leaves and their rules, and read no memory.max."
 fi
 
 # The cgroups' paths the ruleset is keyed on, as the covering mount spells

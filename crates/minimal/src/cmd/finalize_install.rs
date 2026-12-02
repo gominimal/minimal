@@ -275,10 +275,22 @@ impl Plan {
         Some(script)
     }
 
-    /// The summary: a ✓/✗ line per item, what a missing one costs today
-    /// and what the step changes, and the items no script can fix under
-    /// their own heading. [`FINISHED`] alone on a finished host.
+    /// The summary `--show` prints: a ✓/✗ line per item, what a missing one
+    /// costs today and what the step changes, and the items no script can
+    /// fix under their own heading. [`FINISHED`] alone on a finished host.
     pub(crate) fn summary(&self) -> String {
+        self.render(true)
+    }
+
+    /// The summary a run prints before it elevates, and `--show --script`
+    /// prints beside the script: [`Plan::summary`] without what each step
+    /// changes. `--show` and the script itself say that.
+    pub(crate) fn brief(&self) -> String {
+        self.render(false)
+    }
+
+    fn render(&self, detail: bool) -> String {
+        let today_label = if detail { "today: " } else { "" };
         if self.finished() {
             return format!("{FINISHED}\n");
         }
@@ -298,10 +310,12 @@ impl Plan {
                 _ => {
                     out.push_str(&format!("  ✗ {}\n", item.label));
                     match (&item.today, item.today_list.as_slice()) {
-                        (Some(today), []) => out.push_str(&format!("      today: {today}\n")),
+                        (Some(today), []) => {
+                            out.push_str(&format!("      {today_label}{today}\n"));
+                        }
                         (Some(_), list) => {
                             out.push_str(&format!(
-                                "      today: {} thing{} to fix:\n",
+                                "      {today_label}{} thing{} to fix:\n",
                                 list.len(),
                                 if list.len() == 1 { "" } else { "s" }
                             ));
@@ -311,7 +325,7 @@ impl Plan {
                         }
                         (None, _) => {}
                     }
-                    if let Some(step) = &item.step {
+                    if let Some(step) = item.step.as_ref().filter(|_| detail) {
                         out.push_str(&format!("      this step: {step}\n"));
                     }
                 }
@@ -408,7 +422,7 @@ pub async fn cmd_finalize_install(
     }
     if args.show {
         if args.script {
-            eprint!("{}", plan.summary());
+            eprint!("{}", plan.brief());
             if let Some(script) = plan.script() {
                 print!("{script}");
             }
@@ -417,7 +431,7 @@ pub async fn cmd_finalize_install(
         }
         return Ok(());
     }
-    print!("{}", plan.summary());
+    print!("{}", plan.brief());
     let Some(script) = plan.script() else {
         // Nothing a script can do here: a finished host (exit 0), or one
         // whose every open item is blocked or waiting (exit 1).
@@ -1521,7 +1535,7 @@ pub(crate) mod linux {
              [ ! -e {CLASSIFIER_PROGRAM_PATH} ] || cp -p {CLASSIFIER_PROGRAM_PATH} \
              {CLASSIFIER_PROGRAM_PATH}.prev\n\
              mv -f {CLASSIFIER_PROGRAM_PATH}.new {CLASSIFIER_PROGRAM_PATH}\n\
-             if {CLASSIFIER_PROGRAM_PATH} --user '{operator}'{mask}; then\n\
+             if {CLASSIFIER_QUIET} {CLASSIFIER_PROGRAM_PATH} --user '{operator}'{mask}; then\n\
              \x20 rm -f {CLASSIFIER_PROGRAM_PATH}.prev\n\
              else\n\
              \x20 classifier_status=$?\n\
@@ -1594,8 +1608,8 @@ pub(crate) mod linux {
              chmod 0644 {CLASSIFIER_UNIT_SERVICE_PATH} {PLACE_UNIT_SERVICE_PATH} \
              {PLACE_UNIT_SOCKET_PATH}\n\
              systemctl daemon-reload\n\
-             systemctl enable {CLASSIFIER_SYSTEMD_UNIT}.service\n\
-             systemctl enable --now {PLACE_SYSTEMD_UNIT}.socket\n\
+             systemctl enable --quiet {CLASSIFIER_SYSTEMD_UNIT}.service\n\
+             systemctl enable --quiet --now {PLACE_SYSTEMD_UNIT}.socket\n\
              place_units=yes\n\
              fi\n\
              # The daemon that may already be listening is placed now; later starts ask\n\
@@ -1603,12 +1617,14 @@ pub(crate) mod linux {
              # step installed, so the run says how to make it read the machine again: a\n\
              # restart, which the socket unit places. Without the units a restarted\n\
              # daemon stands outside its leaf, so the run does not advise one. A placement\n\
-             # that fails still prints what it said, and the run exits with its status.\n\
+             # that fails prints what it said, and the run exits with its status.\n\
              place_status=0\n\
              place_out=$({CLASSIFIER_PROGRAM_PATH} --user '{operator}' \
              --place-listener '{socket}') || place_status=$?\n\
-             printf '%s\\n' \"$place_out\"\n\
-             [ \"$place_status\" -eq 0 ] || exit \"$place_status\"\n\
+             if [ \"$place_status\" -ne 0 ]; then\n\
+             \x20 printf '%s\\n' \"$place_out\"\n\
+             \x20 exit \"$place_status\"\n\
+             fi\n\
              case \"$place_units:$place_out\" in\n\
              no:*) ;;\n\
              *'{PLACE_NO_HOLDER}'*) ;;\n\
@@ -1735,6 +1751,11 @@ pub(crate) mod linux {
         }
     }
 
+    /// The setting the script runs the classifier step under, so the step
+    /// prints its warnings and errors and not its progress. The placement
+    /// call runs without it, because the script reads what that call prints.
+    const CLASSIFIER_QUIET: &str = "MINIMAL_CLASSIFIER_QUIET=1";
+
     /// The QUIC block helper's block: the classifier step's helper-only
     /// mode, from a staged copy of the bytes this binary carries. The copy
     /// the boot unit runs is left alone, and the staged copy is removed
@@ -1752,7 +1773,7 @@ pub(crate) mod linux {
              {CLASSIFIER_SCRIPT_HEREDOC}\n\
              chmod 0755 {staged}\n\
              quic443_status=0\n\
-             {staged} --user '{operator}' --quic443-helper-only || quic443_status=$?\n\
+             {CLASSIFIER_QUIET} {staged} --user '{operator}' --quic443-helper-only || quic443_status=$?\n\
              rm -f {staged}\n"
         )
     }
@@ -2881,6 +2902,29 @@ mod tests {
         );
     }
 
+    /// A run, and `--show --script`, print the short summary: a ✓ or ✗ per
+    /// item and what a missing one costs today, without what the step
+    /// changes.
+    #[test]
+    fn finalize_install_run_prints_the_summary_without_the_steps() {
+        let plan = Plan {
+            items: vec![
+                done("userns-profile"),
+                missing("names", "names"),
+                Item::waiting("kvm-group", "box names", "no daemon".to_string()),
+            ],
+        };
+        assert_eq!(
+            plan.brief(),
+            "install status on this machine:\n  ✓ a done item\n  ✗ a missing item\n      \
+             what it costs today\n  ✗ box names — waiting on a daemon (no daemon)\n"
+        );
+        let finished = Plan {
+            items: vec![done("names")],
+        };
+        assert_eq!(finished.brief(), finished.summary());
+    }
+
     /// NET-122: `--show` names what is missing — a ✓ or ✗ per item, what a
     /// missing one costs today and what the step changes — and nothing in
     /// it is a script, a prompt or an elevation.
@@ -3550,7 +3594,7 @@ mod tests {
         };
         let run = plan.script().expect("a script while items are missing");
         let program = format!(
-            "if {} --user 'alice'; then\n",
+            "if MINIMAL_CLASSIFIER_QUIET=1 {} --user 'alice'; then\n",
             crate::resolver::CLASSIFIER_PROGRAM_PATH
         );
         assert!(
@@ -3621,7 +3665,7 @@ mod tests {
             .expect("the helper's own block runs the helper-only mode");
         let classifier_at = script
             .find(&format!(
-                "\nif {CLASSIFIER_PROGRAM_PATH} --user 'alice'; then\n"
+                "\nif MINIMAL_CLASSIFIER_QUIET=1 {CLASSIFIER_PROGRAM_PATH} --user 'alice'; then\n"
             ))
             .expect("the classifier step");
         assert!(
@@ -3726,7 +3770,7 @@ mod tests {
         assert!(
             helper_at
                 < at(&format!(
-                    "\nif {CLASSIFIER_PROGRAM_PATH} --user 'alice'; then\n"
+                    "\nif MINIMAL_CLASSIFIER_QUIET=1 {CLASSIFIER_PROGRAM_PATH} --user 'alice'; then\n"
                 )),
             "the helper's block runs ahead of the classifier step: {script}"
         );
@@ -4519,7 +4563,9 @@ mod tests {
             format!("{CLASSIFIER_SCRIPT}{CLASSIFIER_SCRIPT_HEREDOC}\n"),
             format!("chmod 0755 {CLASSIFIER_PROGRAM_PATH}.new\n"),
             format!("mv -f {CLASSIFIER_PROGRAM_PATH}.new {CLASSIFIER_PROGRAM_PATH}\n"),
-            format!("if {CLASSIFIER_PROGRAM_PATH} --user 'alice'; then\n"),
+            format!(
+                "if MINIMAL_CLASSIFIER_QUIET=1 {CLASSIFIER_PROGRAM_PATH} --user 'alice'; then\n"
+            ),
             format!(": > {CLASSIFIER_TREE_RECORD}\n"),
             format!("cat > {CLASSIFIER_UNIT_SERVICE_PATH} <<"),
             format!("ExecStart={CLASSIFIER_PROGRAM_PATH} --user 'alice'\n"),
@@ -4541,8 +4587,9 @@ mod tests {
             "WantedBy=sockets.target\n".to_string(),
             "WantedBy=multi-user.target\n".to_string(),
             "systemctl daemon-reload\n".to_string(),
-            "systemctl enable minimald-classifier.service\n".to_string(),
-            "systemctl enable --now minimald-place.socket\nplace_units=yes\nfi\n".to_string(),
+            "systemctl enable --quiet minimald-classifier.service\n".to_string(),
+            "systemctl enable --quiet --now minimald-place.socket\nplace_units=yes\nfi\n"
+                .to_string(),
             "if ! command -v systemctl >/dev/null 2>&1 ; then\n".to_string(),
             "  place_units=no\nelse\n".to_string(),
         ] {
@@ -4579,13 +4626,15 @@ mod tests {
                  # step installed, so the run says how to make it read the machine again: a\n\
                  # restart, which the socket unit places. Without the units a restarted\n\
                  # daemon stands outside its leaf, so the run does not advise one. A placement\n\
-                 # that fails still prints what it said, and the run exits with its status.\n\
+                 # that fails prints what it said, and the run exits with its status.\n\
                  place_status=0\n\
                  place_out=$({CLASSIFIER_PROGRAM_PATH} --user 'alice' --place-listener '{sock}') \
                  || place_status=$?\n"
             )) && after_units.ends_with(&format!(
-                "printf '%s\\n' \"$place_out\"\n\
-                 [ \"$place_status\" -eq 0 ] || exit \"$place_status\"\n\
+                "if [ \"$place_status\" -ne 0 ]; then\n\
+                 \x20 printf '%s\\n' \"$place_out\"\n\
+                 \x20 exit \"$place_status\"\n\
+                 fi\n\
                  case \"$place_units:$place_out\" in\nno:*) ;;\n\
                  *'{PLACE_NO_HOLDER}'*) ;;\n*) echo '{DAEMON_RUNNING_NOTE}' ;;\nesac\n"
             )),
