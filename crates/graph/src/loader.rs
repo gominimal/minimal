@@ -1593,7 +1593,7 @@ mod tests {
     /// The load was refused as a link the box may not follow, and nothing
     /// of the layer it names is in the error.
     fn assert_link_refused(result: Result<Graph, Error>) -> (String, String) {
-        let err = result.err().expect("the load must be refused");
+        let err = result.expect_err("the load must be refused");
         let shown = format!("{err:?}");
         assert!(
             !shown.contains("outside-only") && !shown.contains("outside-secret"),
@@ -1743,9 +1743,7 @@ mod tests {
         std::fs::write(&secret, "outside-secret = = 1\n").unwrap();
         let checkout_path = sp.0.values().next().unwrap().path().to_path_buf();
         std::os::unix::fs::symlink(&secret, checkout_path.join(MFILE_NAME)).unwrap();
-        let err = load_for_box(&mut sp, &ws)
-            .err()
-            .expect("the link out is refused");
+        let err = load_for_box(&mut sp, &ws).expect_err("the link out is refused");
         let shown = format!("{err:?}");
         assert!(matches!(err, Error::Decode(_)), "error: {shown}");
         assert!(!shown.contains("outside-secret"), "error: {shown}");
@@ -1765,8 +1763,7 @@ mod tests {
         std::os::unix::fs::symlink(&elsewhere, ws.join(MFILE_NAME)).unwrap();
 
         let err = load_for_box(&mut SourceProviderFake(HashMap::new()), &ws)
-            .err()
-            .expect("the link out is refused");
+            .expect_err("the link out is refused");
 
         let shown = format!("{err:?}");
         assert!(matches!(err, Error::Decode(_)), "error: {shown}");
