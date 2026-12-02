@@ -25664,9 +25664,9 @@ async fn directory_export_leaves_out_git_dirs() {
     assert!(outcomes[0].copied);
     assert_eq!(
         String::from_utf8(err).unwrap(),
-        "Export site left out site/.git: an export never writes into a .git folder.\n\
-         Export site left out site/sub/.GIT: an export never writes into a .git folder.\n\
-         Export site left out site/sub/.Git: an export never writes into a .git folder.\n"
+        "Export site left out site/.git: an export never writes into a git folder.\n\
+         Export site left out site/sub/.GIT: an export never writes into a git folder.\n\
+         Export site left out site/sub/.Git: an export never writes into a git folder.\n"
     );
 }
 
@@ -25696,11 +25696,73 @@ async fn partly_copied_directory_export_names_left_out_git_dirs() {
     assert_eq!(lines.len(), 2, "{err}");
     assert_eq!(
         lines[0],
-        "Export site left out site/.git: an export never writes into a .git folder."
+        "Export site left out site/.git: an export never writes into a git folder."
     );
     assert!(
         lines[1].starts_with("Export site was not copied: "),
         "{err}"
+    );
+}
+
+// BOX-236: where the project's `.git` is a file that places the git
+// folder, and through its `commondir` the common folder, inside the project
+// under other names, those folders are covered as a `.git` folder is: an
+// export into one is refused, a folder export leaves one out and copies the
+// rest, and a link into one is refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn export_into_git_dir_under_another_name_is_refused_or_left_out() {
+    let project = tempfile::tempdir().expect("a temp project dir");
+    let root = project.path();
+    std::fs::create_dir_all(root.join("meta/store/hooks")).unwrap();
+    std::fs::create_dir_all(root.join("common")).unwrap();
+    std::fs::write(root.join(".git"), b"gitdir: meta/store\n").unwrap();
+    std::fs::write(root.join("meta/store/commondir"), b"../../common\n").unwrap();
+    std::os::unix::fs::symlink(root.join("common"), root.join("shared")).unwrap();
+
+    let mut source = ExportBox::default()
+        .file("/workbench/meta/store/hooks/pre-commit", b"hook")
+        .file("/workbench/common/config", b"config")
+        .file("/workbench/shared/config", b"through a link")
+        .dir("/workbench/meta")
+        .dir("/workbench/meta/store")
+        .file("/workbench/meta/store/config", b"config")
+        .file("/workbench/meta/readme.txt", b"copied");
+    let mut err = Vec::new();
+    let outcomes = cmd::copy_exports(
+        &mut source,
+        &[
+            "meta/store/hooks/pre-commit".to_owned(),
+            "common/config".to_owned(),
+            "shared/config".to_owned(),
+            "meta".to_owned(),
+        ],
+        root,
+        "web",
+        &mut err,
+    )
+    .await;
+
+    assert_eq!(
+        std::fs::read_dir(root.join("meta/store/hooks"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(!root.join("meta/store/config").exists());
+    assert_eq!(std::fs::read_dir(root.join("common")).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read(root.join("meta/readme.txt")).unwrap(),
+        b"copied"
+    );
+    let copied: Vec<_> = outcomes.iter().map(|o| o.copied).collect();
+    assert_eq!(copied, [false, false, false, true]);
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Export meta/store/hooks/pre-commit was not copied: it leads into a git folder.\n\
+         Export common/config was not copied: it leads into a git folder.\n\
+         Export shared/config was not copied: it leads into a git folder.\n\
+         Export meta left out meta/store: an export never writes into a git folder.\n"
     );
 }
 
@@ -25768,10 +25830,10 @@ async fn export_through_symlink_into_git_dir_writes_nothing() {
     assert_eq!(copied, [false, false, false, false, true]);
     assert_eq!(
         String::from_utf8(err).unwrap(),
-        "Export hooks/pre-commit was not copied: it leads into a .git folder.\n\
-         Export site was not copied: it leads into a .git folder.\n\
-         Export repo was not copied: it leads into a .git folder.\n\
-         Export .git/config was not copied: it leads into a .git folder.\n"
+        "Export hooks/pre-commit was not copied: it leads into a git folder.\n\
+         Export site was not copied: it leads into a git folder.\n\
+         Export repo was not copied: it leads into a git folder.\n\
+         Export .git/config was not copied: it leads into a git folder.\n"
     );
 }
 

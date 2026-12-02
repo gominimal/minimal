@@ -126,14 +126,64 @@ fn resolve_dest(path: &std::path::Path, links: u8) -> Option<std::path::PathBuf>
 }
 
 /// Whether `real`, a resolved path under the resolved project root
-/// `root`, is at or below a folder named `.git` there (BOX-236).
-fn leads_into_git_dir(root: &std::path::Path, real: &std::path::Path) -> bool {
+/// `root`, is at or below a folder named `.git` there, or one of
+/// `named`, the git folders that a `.git` file places in the project
+/// under another name (BOX-236).
+fn leads_into_git_dir(
+    root: &std::path::Path,
+    real: &std::path::Path,
+    named: &[std::path::PathBuf],
+) -> bool {
+    if named.iter().any(|dir| real.starts_with(dir)) {
+        return true;
+    }
     real.strip_prefix(root).is_ok_and(|rest| {
         rest.components().any(|component| {
             matches!(component, std::path::Component::Normal(name)
                 if name.to_str().is_some_and(mfile::expand::is_git_dir_name))
         })
     })
+}
+
+/// The git folders of the project's repository that a `.git` file places
+/// inside `root`, the resolved project root, under another name: the
+/// folder its `gitdir:` line names, and the common folder that folder's
+/// `commondir` file names (BOX-236). The `.git` entry is the nearest one
+/// at or above `root`. A `.git` folder places nothing under another name.
+fn named_git_dirs(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Some(git_file) = root
+        .ancestors()
+        .map(|dir| dir.join(".git"))
+        .find(|entry| std::fs::symlink_metadata(entry).is_ok())
+    else {
+        return Vec::new();
+    };
+    if git_file.is_dir() {
+        return Vec::new();
+    }
+    let Some(top) = git_file.parent() else {
+        return Vec::new();
+    };
+    let Some(gitdir) = std::fs::read_to_string(&git_file).ok().and_then(|text| {
+        text.lines()
+            .next()
+            .and_then(|line| line.strip_prefix("gitdir:"))
+            .map(|path| top.join(path.trim()))
+    }) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    if let Ok(common) = std::fs::read_to_string(gitdir.join("commondir")) {
+        let common = gitdir.join(common.trim());
+        if let Ok(common) = std::fs::canonicalize(common) {
+            dirs.push(common);
+        }
+    }
+    if let Ok(gitdir) = std::fs::canonicalize(gitdir) {
+        dirs.push(gitdir);
+    }
+    dirs.retain(|dir| dir.starts_with(root));
+    dirs
 }
 
 /// Checks that each of `dests` reaches a path inside `project_root` after
@@ -148,10 +198,11 @@ fn check_dests(project_root: &std::path::Path, dests: &[std::path::PathBuf]) -> 
             )));
         }
     };
+    let named = named_git_dirs(&root);
     for dest in dests {
         match resolve_dest(dest, 40) {
             Some(real) if real.starts_with(&root) && real != root => {
-                if leads_into_git_dir(&root, &real) {
+                if leads_into_git_dir(&root, &real, &named) {
                     tracing::info!(
                         dest = %dest.display(),
                         resolved = %real.display(),
@@ -368,6 +419,45 @@ async fn read_tree<S: ExportSource>(
         }
     }
     Ok(tree)
+}
+
+/// Moves each folder of `tree` that lands, at `at` in the resolved project,
+/// on one of `named`, with all below it, to the entries the export leaves
+/// out, as for a folder named `.git` (BOX-235, BOX-236). The folders come
+/// parents first, so a folder below one already left out is dropped with
+/// it.
+fn leave_out_named_git_dirs(
+    tree: &mut ExportTree,
+    at: &std::path::Path,
+    named: &[std::path::PathBuf],
+) {
+    if named.is_empty() {
+        return;
+    }
+    let mut out: Vec<String> = Vec::new();
+    let below = |entry: &str, out: &[String]| {
+        out.iter().any(|dir| {
+            entry
+                .strip_prefix(dir.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
+    };
+    for dir in &tree.dirs {
+        if below(dir, &out) {
+            continue;
+        }
+        let path = at.join(dir);
+        if named.iter().any(|git| path.starts_with(git)) {
+            out.push(dir.clone());
+        }
+    }
+    if out.is_empty() {
+        return;
+    }
+    tree.dirs
+        .retain(|dir| !out.contains(dir) && !below(dir, &out));
+    tree.files.retain(|file| !below(file, &out));
+    tree.left_out.extend(out);
 }
 
 /// A writer that counts and hashes what passes through it.
@@ -591,7 +681,7 @@ where
 /// The stderr line for an entry named `.git` that a folder export left
 /// out (BOX-235). `entry` is its path under the project root.
 pub(crate) fn git_dir_left_out_line(path: &str, entry: &str) -> String {
-    format!("Export {path} left out {entry}: an export never writes into a .git folder.")
+    format!("Export {path} left out {entry}: an export never writes into a git folder.")
 }
 
 /// The stderr line for an export whose report the box's host did not
@@ -645,16 +735,21 @@ impl NotCopied {
     // BOX-190, BOX-191: every skip line has the one form
     // `Export <path> was not copied: <why>.`
     fn text(&self, path: &str) -> String {
+        format!("Export {path} was not copied: {}.", self.why())
+    }
+
+    /// Why, as the stderr line says it.
+    fn why(&self) -> String {
         let why = match self {
             NotCopied::Outside | NotCopied::LeadsOutsideProject => {
                 "it leads outside the project folder"
             }
-            NotCopied::LeadsIntoGitDir => "it leads into a .git folder",
+            NotCopied::LeadsIntoGitDir => "it leads into a git folder",
             NotCopied::LeadsOutsideBox => "it leads outside the box's copy of the project",
             NotCopied::NotFound => "it was not found in the box",
             NotCopied::Failed(reason) => reason.as_str(),
         };
-        format!("Export {path} was not copied: {why}.")
+        why.to_owned()
     }
 }
 
@@ -677,6 +772,18 @@ async fn copy_one<S: ExportSource>(
     let dest = parts
         .iter()
         .fold(project_root.to_path_buf(), |dest, part| dest.join(part));
+    // The git folders that a `.git` file places in the project under
+    // another name, and where this export's path lands among them
+    // (BOX-236).
+    let real_root = std::fs::canonicalize(project_root).ok();
+    let named = real_root.as_deref().map(named_git_dirs).unwrap_or_default();
+    let lexical_dest = real_root.as_ref().map(|root| root.join(&rel));
+    if lexical_dest
+        .as_ref()
+        .is_some_and(|at| named.iter().any(|dir| at.starts_with(dir)))
+    {
+        return Some(NotCopied::LeadsIntoGitDir);
+    }
     let kind = match source.kind(&src).await {
         Ok(kind) => kind,
         Err(ExportReadError::NotFound) => return Some(NotCopied::NotFound),
@@ -711,7 +818,7 @@ async fn copy_one<S: ExportSource>(
             }
         }
         ExportKind::Dir => {
-            let tree = match read_tree(source, &src).await {
+            let mut tree = match read_tree(source, &src).await {
                 Ok(tree) => tree,
                 Err(ExportReadError::NotFound) => {
                     return Some(NotCopied::Failed(format!(
@@ -720,6 +827,9 @@ async fn copy_one<S: ExportSource>(
                 }
                 Err(ExportReadError::Failed(reason)) => return Some(NotCopied::Failed(reason)),
             };
+            if let Some(at) = &lexical_dest {
+                leave_out_named_git_dirs(&mut tree, at, &named);
+            }
             // Every source and every destination is checked before the
             // first write, so a refused export writes nothing.
             let srcs: Vec<String> = std::iter::once(src.clone())
@@ -747,8 +857,14 @@ async fn copy_one<S: ExportSource>(
                     dest.display()
                 )));
             }
+            // Each write checks its destination again, on the project as it
+            // is then (BOX-236).
             for dir in &tree.dirs {
                 let target = dest.join(dir);
+                if let Some(refused) = check_dests(project_root, std::slice::from_ref(&target)) {
+                    failed.get_or_insert_with(|| refused.why());
+                    continue;
+                }
                 if let Err(e) = std::fs::create_dir_all(&target) {
                     failed.get_or_insert_with(|| {
                         format!("could not create the folder {}: {e}", target.display())
@@ -757,6 +873,10 @@ async fn copy_one<S: ExportSource>(
             }
             for file in &tree.files {
                 let target = dest.join(file);
+                if let Some(refused) = check_dests(project_root, std::slice::from_ref(&target)) {
+                    failed.get_or_insert_with(|| refused.why());
+                    continue;
+                }
                 match write_file_atomically(source, &format!("{src}/{file}"), &target).await {
                     Ok((size, sha256)) => outcome.files.push(ExportedFile {
                         path: format!("{rel}/{file}"),

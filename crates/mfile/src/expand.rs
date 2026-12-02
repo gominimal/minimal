@@ -640,12 +640,19 @@ pub fn export_path_in_project(path: &str) -> bool {
     below_root
 }
 
-/// Whether `name` is `.git` in any letter case, the name of a folder
-/// that an export never writes into (BOX-234). A client's filesystem may
-/// fold case, so `.GIT` can be the same folder.
+/// Whether `name` is `.git` as a client's filesystem may read it: in any
+/// letter case, and with the code points that macOS HFS+ ignores in a
+/// name taken out (BOX-234). An export never writes into such a folder.
 #[must_use]
 pub fn is_git_dir_name(name: &str) -> bool {
-    name.eq_ignore_ascii_case(".git")
+    let folded: String = name.chars().filter(|c| !is_hfs_ignorable(*c)).collect();
+    folded.eq_ignore_ascii_case(".git")
+}
+
+/// The code points that HFS+ leaves out when it compares two names, as git
+/// lists them for the same check (`is_hfs_dotgit`).
+fn is_hfs_ignorable(c: char) -> bool {
+    matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
 }
 
 /// Whether an export path has a component named `.git`, in any letter
@@ -5214,7 +5221,7 @@ mod tests {
     }
 
     // BOX-234: an export path with a `.git` component, in any letter
-    // case, fails the expansion with exit 3, quoting the path. A name that
+    // case or with a code point that HFS+ ignores in it, fails the expansion with exit 3, quoting the path. A name that
     // only starts or ends with `.git` expands.
     #[test]
     fn export_path_into_git_dir_refused_exit3() {
@@ -5224,9 +5231,11 @@ mod tests {
             "sub/.GIT/config",
             "a/.Git",
             "./.git/",
+            ".g\u{200c}it/config",
+            "\u{feff}.GIT/hooks",
         ] {
             let file = format!(
-                "[tasks.build]\nexec = \"make\"\n[[tasks.build.file_exports]]\npath = {bad:?}\n"
+                "[tasks.build]\nexec = \"make\"\n[[tasks.build.file_exports]]\npath = '{bad}'\n"
             );
             let err = expand_in(&file, "build", Layers::default())
                 .expect_err("an export into a .git folder is refused");
