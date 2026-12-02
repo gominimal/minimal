@@ -293,7 +293,9 @@ mod tests {
     #[test]
     fn complete_upgraded_record_fills_once_and_leaves_a_rooted_record() {
         let mut record = v07_record("webapp", "/home/dev/webapp");
+        record.box_type = Some(boxes::SESSION_BOX_TYPE.to_string());
         assert!(complete_upgraded_record(&mut record));
+        assert_eq!(record.box_type.as_deref(), Some(boxes::SESSION_BOX_TYPE));
         assert_eq!(
             record
                 .project_root
@@ -310,6 +312,12 @@ mod tests {
         let before = record.clone();
         assert!(!complete_upgraded_record(&mut record));
         assert_eq!(record, before);
+
+        // A 0.7 task box keeps the type `session` that BOX-003 gave it.
+        let mut task = v07_record("task-check-all-9c1e", "/home/dev/webapp");
+        task.box_type = Some(boxes::SESSION_BOX_TYPE.to_string());
+        assert!(complete_upgraded_record(&mut task));
+        assert_eq!(task.box_type.as_deref(), Some(boxes::SESSION_BOX_TYPE));
 
         // A record with a root is left alone, absent fields included.
         let mut rooted = v07_record("other", "/home/dev/other");

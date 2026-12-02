@@ -9263,6 +9263,17 @@ async fn upgrade_completes_record_of_box_from_0_7() {
         assert_eq!(record.project_name.as_deref(), Some(project_name.as_str()));
         assert_eq!(record.entry.as_deref(), entry, "{record:?}");
         assert!(record.created_before_0_8, "{record:?}");
+        // Every 0.7 box keeps the type BOX-003 gave it, task boxes included,
+        // and the terminal that type gives (architecture.md lines 980-983).
+        assert_eq!(
+            record.box_type.as_deref(),
+            Some(boxes::SESSION_BOX_TYPE),
+            "{record:?}"
+        );
+        assert!(
+            crate::box_manager::record_has_pty(&record, None),
+            "{record:?}"
+        );
         assert_eq!(record.name_origin, boxes::NameOrigin::Written);
         let shown = mngr.show_box(id).await.unwrap().expect("retained");
         assert_eq!(shown.record.project_root.as_ref(), Some(&root));
