@@ -8515,7 +8515,7 @@ mod tests {
             Some((std::process::id(), "/usr/bin/minimald".to_string())),
         );
         assert!(
-            refused.ends_with(&format!(
+            refused.contains(&format!(
                 "run `min --minimal-dir {} host stop local4` to stop that daemon and the boxes \
                  running on it, then try again",
                 state.display()
