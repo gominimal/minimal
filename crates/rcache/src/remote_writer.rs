@@ -13,6 +13,7 @@ use common::SpecHash;
 use common::fetchers::{FetchUrl, GcsUrl};
 use google_cloud_storage::Error as GcsError;
 use google_cloud_storage::client::Storage;
+use google_cloud_storage::model_ext::ReadRange;
 use google_cloud_storage::stub::{DefaultStorage, Storage as StubStorage};
 use ot::OpTracker;
 use std::time::Duration;
@@ -43,6 +44,9 @@ const OBJECT_WRITE_BACKOFF_MS: u64 = 600;
 
 /// HTTP status returned by GCS when reading a non-existent object.
 const NOT_FOUND: u16 = 404;
+/// HTTP status for a range no byte of the object falls in: for the one-byte
+/// read of [RemoteCacheWriter::object_present], an object with no bytes.
+const RANGE_NOT_SATISFIABLE: u16 = 416;
 
 /// A writer for the shared cache that uses optimistic concurrency on the
 /// index file's GCS generation.
@@ -251,15 +255,39 @@ impl<S: StubStorage + 'static> RemoteCacheWriter<S> {
     /// local artifact is the bytes the name was derived from. A read that
     /// fails, or an object with no checksum, reads as absent, so the caller
     /// writes.
+    ///
+    /// The look is a one-byte ranged read over the JSON API: GCS answers it
+    /// with the whole object's stored length and CRC32C in the headers, and
+    /// the byte itself is dropped unread. Not `open_object`: the bidi read API
+    /// under it is enabled only for some projects and buckets, and on ours
+    /// every call failed, so every object read as absent and was written
+    /// again (gominimal/build-servers#581).
     async fn object_present(&self, object: &str, len: u64, crc32c: u32) -> bool {
-        matches!(
-            self.backend
-                .open_object(self.base.bucket.clone(), object.to_string())
-                .send()
-                .await,
-            Ok(stat) if stat.object().size as u64 == len
-                && stat.object().checksums.as_ref().and_then(|c| c.crc32c) == Some(crc32c)
-        )
+        match self
+            .backend
+            .read_object(self.base.bucket.clone(), object.to_string())
+            .set_read_range(ReadRange::head(1))
+            .send()
+            .await
+        {
+            Ok(response) => {
+                let found = response.object();
+                found.size as u64 == len
+                    && found.checksums.as_ref().and_then(|c| c.crc32c) == Some(crc32c)
+            }
+            // No byte to read: the object is there with no bytes, and no bytes
+            // have one CRC32C, so it is the artifact exactly when that is empty.
+            Err(e) if e.http_status_code() == Some(RANGE_NOT_SATISFIABLE) => len == 0,
+            Err(e) if e.http_status_code() == Some(NOT_FOUND) => false,
+            Err(e) => {
+                tracing::warn!(
+                    object,
+                    error = %e,
+                    "could not read the object's length and checksum; writing it"
+                );
+                false
+            }
+        }
     }
 
     fn push_pending(&self, spec_hash: &SpecHash, sha256: [u8; 32]) {
@@ -559,37 +587,19 @@ mod tests {
         gcs::Error::http(404, HeaderMap::new(), bytes::Bytes::new())
     }
 
-    /// An existing object as `open_object` describes it: its size and the
-    /// CRC32C GCS computed over its bytes are read, nothing else.
-    #[derive(Debug)]
-    struct Existing {
-        size: i64,
-        crc32c: u32,
+    /// An object holding exactly `bytes`, as GCS answers a one-byte read of
+    /// it: the whole object's stored length and CRC32C, and the first byte.
+    fn existing(bytes: &[u8]) -> GcsResult<ReadObjectResponse> {
+        let mut highlights = ObjectHighlights::default();
+        highlights.size = bytes.len() as i64;
+        highlights.checksums =
+            Some(gcs::model::ObjectChecksums::new().set_crc32c(crc32c::crc32c(bytes)));
+        let first = bytes::Bytes::copy_from_slice(&bytes[..bytes.len().min(1)]);
+        Ok(ReadObjectResponse::from_source(highlights, first))
     }
 
-    impl gcs::stub::ObjectDescriptor for Existing {
-        fn object(&self) -> Object {
-            Object::new()
-                .set_size(self.size)
-                .set_checksums(gcs::model::ObjectChecksums::new().set_crc32c(self.crc32c))
-        }
-        async fn read_range(&self, _range: gcs::model_ext::ReadRange) -> ReadObjectResponse {
-            unreachable!("the writer only reads an object's size and checksum")
-        }
-        fn headers(&self) -> HeaderMap {
-            HeaderMap::new()
-        }
-    }
-
-    /// An object holding exactly `bytes`, as GCS would describe it.
-    fn existing(bytes: &[u8]) -> GcsResult<(ObjectDescriptor, Vec<ReadObjectResponse>)> {
-        Ok((
-            ObjectDescriptor::new(Existing {
-                size: bytes.len() as i64,
-                crc32c: crc32c::crc32c(bytes),
-            }),
-            Vec::new(),
-        ))
+    fn http_416_error() -> gcs::Error {
+        gcs::Error::http(416, HeaderMap::new(), bytes::Bytes::new())
     }
 
     /// An artifact file with these bytes, and a second handle on it that
@@ -612,13 +622,78 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn upload_skips_an_object_present_with_the_same_bytes() {
         let mut mock = MockStorage::new();
-        mock.expect_open_object()
+        // One byte from the start: the headers carry the length and checksum,
+        // and the object is not downloaded to learn them.
+        mock.expect_read_object()
             .times(1)
+            .withf(|req, _| req.read_offset == 0 && req.read_limit == 1)
             .returning(|_, _| existing(&[7u8; 18]));
         let writer = writer_from_mock(mock, IndexFile::default(), 1);
         let (file, _shared) = artifact(&[7u8; 18]);
         let wrote = writer.upload(&spec(), (file, [1u8; 32])).await.unwrap();
         assert!(!wrote, "a present object is not written again");
+        assert_eq!(writer.pending.lock().unwrap().len(), 1);
+    }
+
+    /// A read that fails for any reason but the object's absence (a denied
+    /// read, a server error) tells nothing about the object: it reads as
+    /// absent, and the artifact is written.
+    #[tokio::test(start_paused = true)]
+    async fn upload_writes_when_the_presence_read_fails() {
+        let mut mock = MockStorage::new();
+        let mut seq = Sequence::new();
+        mock.expect_read_object()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_, _| Err(http_500_error()));
+        mock.expect_write_object_buffered()
+            .times(1)
+            .in_sequence(&mut seq)
+            .return_once(|_p: Payload<gcs::streaming_source::FileSource>, _, _| {
+                Ok(Object::default())
+            });
+        let writer = writer_from_mock(mock, IndexFile::default(), 1);
+        let (file, _shared) = artifact(&[7u8; 18]);
+        let wrote = writer.upload(&spec(), (file, [1u8; 32])).await.unwrap();
+        assert!(wrote, "an object that could not be read is written");
+        assert_eq!(writer.pending.lock().unwrap().len(), 1);
+    }
+
+    /// GCS cannot serve the first byte of an object with none, and answers
+    /// 416: the object is there and empty, which an empty artifact is.
+    #[tokio::test(start_paused = true)]
+    async fn upload_skips_an_empty_object_for_an_empty_artifact() {
+        let mut mock = MockStorage::new();
+        mock.expect_read_object()
+            .times(1)
+            .returning(|_, _| Err(http_416_error()));
+        let writer = writer_from_mock(mock, IndexFile::default(), 1);
+        let (file, _shared) = artifact(&[]);
+        let wrote = writer.upload(&spec(), (file, [1u8; 32])).await.unwrap();
+        assert!(!wrote, "the empty object is the empty artifact");
+        assert_eq!(writer.pending.lock().unwrap().len(), 1);
+    }
+
+    /// An empty object under the name of an artifact with bytes is a partial
+    /// earlier upload: the 416 that marks it empty means write.
+    #[tokio::test(start_paused = true)]
+    async fn upload_writes_over_an_empty_object() {
+        let mut mock = MockStorage::new();
+        let mut seq = Sequence::new();
+        mock.expect_read_object()
+            .times(1)
+            .in_sequence(&mut seq)
+            .returning(|_, _| Err(http_416_error()));
+        mock.expect_write_object_buffered()
+            .times(1)
+            .in_sequence(&mut seq)
+            .return_once(|_p: Payload<gcs::streaming_source::FileSource>, _, _| {
+                Ok(Object::default())
+            });
+        let writer = writer_from_mock(mock, IndexFile::default(), 1);
+        let (file, _shared) = artifact(&[7u8; 18]);
+        let wrote = writer.upload(&spec(), (file, [1u8; 32])).await.unwrap();
+        assert!(wrote, "a partial upload is written over");
         assert_eq!(writer.pending.lock().unwrap().len(), 1);
     }
 
@@ -630,7 +705,7 @@ mod tests {
     async fn upload_writes_over_an_object_of_the_same_length_but_other_bytes() {
         let mut mock = MockStorage::new();
         let mut seq = Sequence::new();
-        mock.expect_open_object()
+        mock.expect_read_object()
             .times(1)
             .in_sequence(&mut seq)
             .returning(|_, _| existing(&[8u8; 18]));
@@ -657,7 +732,7 @@ mod tests {
         let sent = std::sync::Arc::new(std::sync::Mutex::new(None::<Payload<_>>));
         let mut mock = MockStorage::new();
         let mut seq = Sequence::new();
-        mock.expect_open_object()
+        mock.expect_read_object()
             .times(1)
             .in_sequence(&mut seq)
             .returning(|_, _| Err(http_404_error()));
@@ -671,7 +746,7 @@ mod tests {
                     Err(http_429_error())
                 },
             );
-        mock.expect_open_object()
+        mock.expect_read_object()
             .times(1)
             .in_sequence(&mut seq)
             .returning(|_, _| Err(http_404_error()));
@@ -701,7 +776,7 @@ mod tests {
     async fn upload_out_of_retries_on_429_still_skips_a_present_object() {
         let mut mock = MockStorage::new();
         let mut seq = Sequence::new();
-        mock.expect_open_object()
+        mock.expect_read_object()
             .times(1)
             .in_sequence(&mut seq)
             .returning(|_, _| Err(http_404_error()));
@@ -712,7 +787,7 @@ mod tests {
                 .return_once(|_p: Payload<gcs::streaming_source::FileSource>, _, _| {
                     Err(http_429_error())
                 });
-            mock.expect_open_object()
+            mock.expect_read_object()
                 .times(1)
                 .in_sequence(&mut seq)
                 .returning(|_, _| Err(http_404_error()));
@@ -724,7 +799,7 @@ mod tests {
             .return_once(|_p: Payload<gcs::streaming_source::FileSource>, _, _| {
                 Err(http_429_error())
             });
-        mock.expect_open_object()
+        mock.expect_read_object()
             .times(1)
             .in_sequence(&mut seq)
             .returning(|_, _| existing(&[7u8; 18]));
@@ -743,7 +818,7 @@ mod tests {
     async fn upload_out_of_retries_on_429_with_no_object_present_errors() {
         let mut mock = MockStorage::new();
         let mut seq = Sequence::new();
-        mock.expect_open_object()
+        mock.expect_read_object()
             .times(1)
             .in_sequence(&mut seq)
             .returning(|_, _| Err(http_404_error()));
@@ -756,7 +831,7 @@ mod tests {
                 .return_once(|_p: Payload<gcs::streaming_source::FileSource>, _, _| {
                     Err(http_429_error())
                 });
-            mock.expect_open_object()
+            mock.expect_read_object()
                 .times(1)
                 .in_sequence(&mut seq)
                 .returning(|_, _| Err(http_404_error()));
@@ -783,7 +858,7 @@ mod tests {
     async fn upload_429_then_present_does_not_write_again() {
         let mut mock = MockStorage::new();
         let mut seq = Sequence::new();
-        mock.expect_open_object()
+        mock.expect_read_object()
             .times(1)
             .in_sequence(&mut seq)
             .returning(|_, _| Err(http_404_error()));
@@ -793,7 +868,7 @@ mod tests {
             .return_once(|_p: Payload<gcs::streaming_source::FileSource>, _, _| {
                 Err(http_429_error())
             });
-        mock.expect_open_object()
+        mock.expect_read_object()
             .times(1)
             .in_sequence(&mut seq)
             .returning(|_, _| existing(&[7u8; 18]));
