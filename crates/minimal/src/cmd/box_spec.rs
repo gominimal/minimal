@@ -1418,6 +1418,26 @@ fn expand_entry(
     })
 }
 
+/// The refusal of `min box spec <box>` for a box created before Minimal
+/// 0.8, which has no stored spec. It names the box by its name, else its
+/// id, and gives the entry form of `min box spec` in the box's project:
+/// that form reads the entry from the project's `minimal.toml`, wherever
+/// the command runs, because `-C` names the project.
+fn no_spec_before_0_8(record: &boxes::Record) -> String {
+    let name = record.name.clone().unwrap_or_else(|| record.id.to_string());
+    let entry = record
+        .entry
+        .as_deref()
+        .map_or_else(|| "<entry>".to_string(), super::box_verbs::shell_word);
+    let root = record.project_root.as_ref().unwrap_or(&record.project_path);
+    let root = super::box_verbs::shell_word(root.as_str());
+    format!(
+        "Box {name} has no stored spec, because it was created before Minimal 0.8. \
+         Run `min box spec {entry} -C {root}` to see what the project's minimal.toml \
+         gives a new box from that entry. Recreating the box stores its spec."
+    )
+}
+
 /// `min box spec <box>` (BCLI-022): the spec stored for the box that
 /// `target` addresses, in `format`.
 async fn box_spec(
@@ -1451,6 +1471,13 @@ async fn box_spec(
     };
     let Some(mut stored) = stored else {
         tracing::info!(verb = "box spec", box_id = %id, outcome = "no stored spec");
+        // #3936: a box that a release before 0.8 created has no stored
+        // spec. Its refusal names the box and the entry form.
+        if let Some(record) = super::box_verbs::stored_box_record(&mut client, id).await?
+            && record.created_before_0_8
+        {
+            anyhow::bail!(no_spec_before_0_8(&record));
+        }
         anyhow::bail!(
             "Box {id} has no stored spec. Its host stores none for a box created \
              before boxes stored their spec."
@@ -2243,6 +2270,42 @@ mod tests {
                 .to_string()
                 .contains("acknowledge_full_breadth_unenrolled"),
             "{refused}"
+        );
+    }
+
+    /// #3936: `min box spec <box>` for a box created before Minimal 0.8
+    /// names the box and gives the entry form in the box's project.
+    #[test]
+    fn no_spec_before_0_8_names_the_box_and_the_entry_form() {
+        let mut record: boxes::Record = serde_json_lenient::from_value(serde_json_lenient::json!({
+            "id": "01a18ed9-3a2c-73ca-956a-29a447fa438b",
+            "name": "webapp",
+            "username": "dev",
+            "project_path": "/home/dev/webapp",
+            "attrs": {},
+        }))
+        .unwrap();
+        record.project_root = Some(paths::HostAbsPath::try_new("/home/dev/webapp").unwrap());
+        record.entry = Some("default".to_string());
+        record.created_before_0_8 = true;
+        assert_eq!(
+            no_spec_before_0_8(&record),
+            "Box webapp has no stored spec, because it was created before Minimal 0.8. \
+             Run `min box spec default -C /home/dev/webapp` to see what the project's \
+             minimal.toml gives a new box from that entry. Recreating the box stores its spec."
+        );
+
+        // No entry: a placeholder. No name: the id. A root with a space is
+        // quoted, so the command runs as written.
+        record.entry = None;
+        record.name = None;
+        record.project_root = Some(paths::HostAbsPath::try_new("/home/dev/my app").unwrap());
+        assert_eq!(
+            no_spec_before_0_8(&record),
+            "Box 01a18ed9-3a2c-73ca-956a-29a447fa438b has no stored spec, because it was \
+             created before Minimal 0.8. Run `min box spec <entry> -C '/home/dev/my app'` \
+             to see what the project's minimal.toml gives a new box from that entry. \
+             Recreating the box stores its spec."
         );
     }
 }

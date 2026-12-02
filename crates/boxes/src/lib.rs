@@ -1582,6 +1582,14 @@ pub struct Record {
     #[serde(default)]
     pub name_origin: NameOrigin,
 
+    /// Whether a release before Minimal 0.8 created the box. Such a box
+    /// has no stored spec. Daemon-owned: the daemon start sets it on a
+    /// record that has no project root, when it fills that root from
+    /// [`Self::project_path`] (#3936), and no create sets it. `false` for
+    /// every other record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub created_before_0_8: bool,
+
     /// Free-form attributes.
     pub attrs: BTreeMap<String, String>,
 }
@@ -3027,6 +3035,7 @@ mod tests {
             project_name: None,
             entry: None,
             name_origin: crate::NameOrigin::Written,
+            created_before_0_8: false,
         }
     }
 
