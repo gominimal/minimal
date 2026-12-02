@@ -492,7 +492,8 @@ strip_rc_block() {
 # Minimal box-name service — on macOS, the boot unit that reserves the local
 # range too; on Linux, the user-namespace profile (recorded as the step's
 # own), the classifier tree (recorded the same way) with the units that
-# rebuild it at boot, and the kvm group membership. None of it is in
+# rebuild it at boot, the kvm group membership, and, with --secret-store,
+# the secret store's service. None of it is in
 # the install record, and all of it outlives `min`. The profile may instead
 # have been installed separately, with root, by install-apparmor-profile.sh
 # (no record): it outlives minimald the same way, so it rides in the same
@@ -518,6 +519,8 @@ maybe_remove_finalize_install() {
     _aa_record="$_fi_root/var/lib/minimal/finalize-install-apparmor-profile"
     _kvm_record="$_fi_root/var/lib/minimal/finalize-install-kvm-group"
     _cls_record="$_fi_root/var/lib/minimal/finalize-install-classifier"
+    _ss_record="$_fi_root/var/lib/minimal/finalize-install-secret-store"
+    _ss_linger="$_ss_record-linger"
     _cls_root=/sys/fs/cgroup/minimald.slice
     _lib_dir="$_fi_root/usr/local/lib/minimal"
     # _ns_files are the files the DNS remedy removes; _ns_paths adds what else
@@ -648,6 +651,16 @@ maybe_remove_finalize_install() {
             _fi_owned=1
             _fi_undo="$_fi_undo${_fi_undo:+
 }      while IFS= read -r u; do sudo gpasswd -d \"\$u\" kvm; done < $(shq "$_kvm_record"); sudo rm -f $(shq "$_kvm_record")"
+        fi
+        # The secret store, by the step's record of the users it set up
+        # (scripts/install-secret-store.sh --uninstall). Each user's unit goes,
+        # then the lingering the step turned on, then the provider. The key
+        # and the saved secrets in each user's home stay.
+        if [ -e "$_ss_record" ]; then
+            _fi_list="$_fi_list${_fi_list:+, }the secret store's service (saved secrets stay)"
+            _fi_owned=1
+            _fi_undo="$_fi_undo${_fi_undo:+
+}      while IFS= read -r u; do sudo systemctl --user -M \"\$u@\" disable --now minimal-secret-store.service; h=\"\$(getent passwd \"\$u\" | cut -d: -f6)\"; [ -z \"\$h\" ] || sudo rm -f \"\$h/.config/systemd/user/minimal-secret-store.service\"; done < $(shq "$_ss_record"); [ ! -f $(shq "$_ss_linger") ] || while IFS= read -r u; do sudo loginctl disable-linger \"\$u\"; done < $(shq "$_ss_linger"); sudo rm -rf $(shq "$_lib_dir/pass-secret-service"); sudo rm -f $(shq "$_ss_record") $(shq "$_ss_linger"); sudo rmdir $(shq "$_lib_dir") 2>/dev/null || true"
         fi
     fi
     [ -n "$_fi_list" ] || return 0

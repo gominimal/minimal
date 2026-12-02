@@ -581,9 +581,9 @@ chmod +x "$stubbin/xattr"
 # apply_remedies), so a command that is not here fails instead of reaching
 # the host's. sudo is a pass-through, so the "root" removals act on the
 # seeded fake root. Commands that only change live host state (systemd, nft,
-# gpasswd, apparmor_parser, ip, resolvectl, launchctl) log their call to
-# $remedy_calls and succeed. `rm`, `rmdir` and `find` are the real ones, so
-# each remedy provably removes its artifact.
+# gpasswd, apparmor_parser, ip, resolvectl, launchctl, loginctl) log their
+# call to $remedy_calls and succeed. `rm`, `rmdir`, `find` and `cut` are the
+# real ones, so each remedy provably removes its artifact.
 remedybin="$root/remedybin"
 remedy_calls="$root/remedy.calls"
 mkdir -p "$remedybin"
@@ -592,7 +592,7 @@ cat >"$remedybin/sudo" <<'STUB'
 exec "$@"
 STUB
 chmod +x "$remedybin/sudo"
-for _rb_cmd in systemctl nft gpasswd apparmor_parser ip resolvectl launchctl ifconfig; do
+for _rb_cmd in systemctl nft gpasswd apparmor_parser ip resolvectl launchctl ifconfig loginctl; do
     cat >"$remedybin/$_rb_cmd" <<STUB
 #!/bin/sh
 printf '%s %s\\n' "$_rb_cmd" "\$*" >>"$remedy_calls"
@@ -608,7 +608,16 @@ printf 'pgrep %s\\n' "\$*" >>"$remedy_calls"
 [ -e "$remedy_vm" ]
 STUB
 chmod +x "$remedybin/pgrep"
-for _rb_cmd in rm rmdir find; do
+# getent answers every user with the home $remedy_home, so the secret store's
+# remedy, which removes a file under each recorded user's home, acts inside
+# the fake root.
+remedy_home="$root/remedy home"
+cat >"$remedybin/getent" <<STUB
+#!/bin/sh
+printf '%s:x:1000:1000::%s:/bin/sh\\n' "\$2" "$remedy_home"
+STUB
+chmod +x "$remedybin/getent"
+for _rb_cmd in rm rmdir find cut; do
     _rb_real="$(command -v "$_rb_cmd")"
     # A builtin or an alias comes back as a bare name, and the link would
     # point at itself.
@@ -738,6 +747,7 @@ apply_remedies() {
             out = out s
             gsub(/2>\/dev\/null/, "", out)
             gsub(/system\/dev\.(gominimal\.zone|minimal\.local-range)/, "", out)
+            gsub(/"\$h\/\.config\/systemd\/user\/minimal-secret-store\.service"/, "", out)
             print out
         }')"
         _ar_refuse=
@@ -1249,6 +1259,38 @@ EOF
         test -e "$fake_ns5/var/lib/minimal/finalize-install-kvm-group"
     want_ok "the remedy takes the recorded membership back" \
         grep -qx "gpasswd -d alice kvm" "$remedy_calls"
+
+    # The secret store, by its record: each recorded user's unit, the
+    # lingering the step turned on, and the provider. The saved secrets stay.
+    HNS5B="$root/hns5b"; mkdir -p "$HNS5B"
+    run ns5b_seed "$HNS5B"
+    fake_ns5b="$root/fake net root-5b \$HOME"
+    ss_unit="$remedy_home/.config/systemd/user/minimal-secret-store.service"
+    ss_store="$remedy_home/.local/share/minimal/secret-store"
+    mkdir -p "$fake_ns5b/var/lib/minimal" "$fake_ns5b/usr/local/lib/minimal/pass-secret-service/commit" \
+        "$(dirname "$ss_unit")" "$ss_store"
+    printf 'alice\n' >"$fake_ns5b/var/lib/minimal/finalize-install-secret-store"
+    printf 'alice\n' >"$fake_ns5b/var/lib/minimal/finalize-install-secret-store-linger"
+    printf 'provider\n' >"$fake_ns5b/usr/local/lib/minimal/pass-secret-service/commit/run.py"
+    printf 'unit\n' >"$ss_unit"
+    FINALIZE_INSTALL_ROOT="$fake_ns5b"
+    run ns5b_run "$HNS5B" --uninstall
+    FINALIZE_INSTALL_ROOT=
+    check 0 "$rc" "uninstall with the secret store record exits 0"
+    want_ok "the secret store's service is advised" \
+        grep -q "still installed on this host.*the secret store's service (saved secrets stay)" "$OUT"
+    want_ok "non-interactive uninstall never elevates (the secret store record survives)" \
+        test -f "$fake_ns5b/var/lib/minimal/finalize-install-secret-store"
+    apply_remedies 1
+    for f in var/lib/minimal/finalize-install-secret-store var/lib/minimal/finalize-install-secret-store-linger usr/local/lib/minimal; do
+        want_err "the printed remedy removes $f" test -e "$fake_ns5b/$f"
+    done
+    want_err "the printed remedy removes the user's unit" test -e "$ss_unit"
+    want_ok "the printed remedy leaves the saved secrets" test -d "$ss_store"
+    want_ok "the remedy stops the recorded user's unit" \
+        grep -qx "systemctl --user -M alice@ disable --now minimal-secret-store.service" "$remedy_calls"
+    want_ok "the remedy turns the recorded lingering off" \
+        grep -qx "loginctl disable-linger alice" "$remedy_calls"
 
     # Everything at once, an unrecorded profile included: one advisory, one list.
     HNS6="$root/hns6"; mkdir -p "$HNS6"
