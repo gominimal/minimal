@@ -1123,6 +1123,102 @@ EOF
         test -f "$fake_nsp/Library/PrivilegedHelperTools/Minimal.app/Contents/MacOS/minzoned"
     want_err "darwin+pkg: the user's own min is still removed" test -e "$HNSP/bin/min"
 
+    # With a terminal, the same Mac is offered the package's own removal.
+    # The uninstaller here is a stand-in that records its call; sudo is a
+    # pass-through on PATH, so nothing of the host's runs.
+    pk_sudo="$root/pk-sudo-bin"; mkdir -p "$pk_sudo"
+    printf '#!/bin/sh\nprintf sudo-ran >>"%s/pk.sudo"\nexec "$@"\n' "$root" >"$pk_sudo/sudo"
+    chmod +x "$pk_sudo/sudo"
+    pk_un="$fake_nsp/Library/Application Support/minimal/uninstall.sh"
+    printf '#!/bin/sh\necho "minimal: removed from this Mac"\nprintf ran >>"%s/pk.ran"\nexit "$(cat "%s/pk.rc")"\n' "$root" "$root" >"$pk_un"
+    chmod +x "$pk_un"
+    PLAT_S=Darwin; PLAT_M=arm64
+    # Every home is seeded before a terminal stands in, so the installs
+    # themselves ask nothing.
+    for _pk_h in hns_pkg_no hns_pkg_enter hns_pkg_yes hns_pkg_fail hns_pkg_missing; do
+        mkdir -p "$root/$_pk_h"
+        run "seed_$_pk_h" "$root/$_pk_h"
+        check 0 "$rc" "darwin+pkg+tty: seed install in $_pk_h exits 0"
+    done
+    FINALIZE_INSTALL_ROOT="$fake_nsp"; PKG_RECEIPT=1; EXTRA_BIN="$pk_sudo"
+
+    # No: asked, nothing removed, the line is printed.
+    HNSN="$root/hns_pkg_no"; mkdir -p "$HNSN"
+    printf 'n\n' >"$root/tty-pk-n"; TTY_FILE="$root/tty-pk-n"
+    printf 0 >"$root/pk.rc"; rm -f "$root/pk.ran" "$root/pk.sudo"
+    run nspn_run "$HNSN" --uninstall
+    check 0 "$rc" "darwin+pkg+tty, no: uninstall exits 0"
+    want_ok "darwin+pkg+tty, no: the question is asked" \
+        grep -q "Remove minimal for every user of this Mac? This runs one sudo command. \[y/N\]" "$OUT"
+    want_err "darwin+pkg+tty, no: the package's uninstaller does not run" test -e "$root/pk.ran"
+    want_err "darwin+pkg+tty, no: sudo is not called" test -e "$root/pk.sudo"
+    want_ok "darwin+pkg+tty, no: the line to remove it later is printed" \
+        grep -q 'It stays. To remove the package: sudo "/Library/Application Support/minimal/uninstall.sh"' "$OUT"
+
+    # Enter alone is no.
+    HNSE="$root/hns_pkg_enter"; mkdir -p "$HNSE"
+    printf '\n' >"$root/tty-pk-e"; TTY_FILE="$root/tty-pk-e"
+    run nspe_run "$HNSE" --uninstall
+    want_err "darwin+pkg+tty, enter: the package's uninstaller does not run" test -e "$root/pk.ran"
+
+    # Yes: the uninstaller runs once, through sudo, by its absolute path.
+    HNSY="$root/hns_pkg_yes"; mkdir -p "$HNSY"
+    printf 'y\n' >"$root/tty-pk-y"; TTY_FILE="$root/tty-pk-y"
+    run nspy_run "$HNSY" --uninstall
+    check 0 "$rc" "darwin+pkg+tty, yes: uninstall exits 0"
+    check ran "$(cat "$root/pk.ran" 2>/dev/null)" "darwin+pkg+tty, yes: the package's uninstaller runs once"
+    check sudo-ran "$(cat "$root/pk.sudo" 2>/dev/null)" "darwin+pkg+tty, yes: it runs through sudo"
+    want_ok "darwin+pkg+tty, yes: what the uninstaller says is shown" \
+        grep -q "minimal: removed from this Mac" "$OUT"
+    want_err "darwin+pkg+tty, yes: no line to remove it later" grep -q "To remove the package" "$OUT"
+
+    # Yes, and the uninstaller fails (the role account stays without Full
+    # Disk Access): the run still ends 0 and names the command again.
+    HNSF="$root/hns_pkg_fail"; mkdir -p "$HNSF"
+    printf 1 >"$root/pk.rc"; rm -f "$root/pk.ran"
+    printf 'y\n' >"$root/tty-pk-y2"; TTY_FILE="$root/tty-pk-y2"
+    run nspf_run "$HNSF" --uninstall
+    check 0 "$rc" "darwin+pkg+tty, uninstaller fails: uninstall exits 0"
+    want_ok "darwin+pkg+tty, uninstaller fails: the warning names the command" \
+        grep -q "the package's uninstaller did not finish" "$OUT"
+
+    # A terminal but no uninstaller on disk: nothing to offer, the line as before.
+    HNSM="$root/hns_pkg_missing"; mkdir -p "$HNSM"
+    rm -f "$pk_un" "$root/pk.ran"
+    printf 'y\n' >"$root/tty-pk-y3"; TTY_FILE="$root/tty-pk-y3"
+    run nspm_run "$HNSM" --uninstall
+    want_err "darwin+pkg+tty, no uninstaller: no question" grep -q "Remove minimal for every user" "$OUT"
+    want_ok "darwin+pkg+tty, no uninstaller: the line is printed" \
+        grep -q 'it stays. To remove the package: sudo "/Library/Application Support/minimal/uninstall.sh"' "$OUT"
+
+    # A Mac whose only minimal is the package: no install record in this
+    # home, and the same offer.
+    printf '#!/bin/sh\necho "minimal: removed from this Mac"\nprintf ran >>"%s/pk.ran"\nexit 0\n' "$root" >"$pk_un"
+    chmod +x "$pk_un"
+    HNSO="$root/hns_pkg_only"; mkdir -p "$HNSO"
+    TTY_FILE=
+    run nspo_notty "$HNSO" --uninstall
+    check 0 "$rc" "darwin, package only, no terminal: uninstall exits 0"
+    want_ok "darwin, package only, no terminal: the note says it is the package" \
+        grep -q "note: minimal on this Mac is the minimal package (dev.minimal.min)" "$OUT"
+    want_ok "darwin, package only, no terminal: the line is printed" \
+        grep -q 'it stays. To remove the package: sudo "/Library/Application Support/minimal/uninstall.sh"' "$OUT"
+    want_err "darwin, package only, no terminal: nothing runs" test -e "$root/pk.ran"
+    run nspo_dry "$HNSO" --uninstall --dry-run
+    want_ok "darwin, package only: the dry run says the package stays" \
+        grep -q "would leave the minimal package (dev.minimal.min) alone" "$OUT"
+    want_err "darwin, package only, dry run: nothing runs" test -e "$root/pk.ran"
+    printf 'y\n' >"$root/tty-pk-y4"; TTY_FILE="$root/tty-pk-y4"
+    run nspo_yes "$HNSO" --uninstall
+    check 0 "$rc" "darwin, package only, yes: uninstall exits 0"
+    check ran "$(cat "$root/pk.ran" 2>/dev/null)" "darwin, package only, yes: the package's uninstaller runs once"
+    PKG_RECEIPT=; rm -f "$root/pk.ran"
+    run nspo_norcpt "$HNSO" --uninstall
+    want_err "darwin, no receipt and no record: no question" grep -q "Remove minimal for every user" "$OUT"
+    want_err "darwin, no receipt and no record: nothing runs" test -e "$root/pk.ran"
+    FINALIZE_INSTALL_ROOT=; PKG_RECEIPT=; EXTRA_BIN=; TTY_FILE=
+    PLAT_S=Linux; PLAT_M=x86_64
+
     HNS2="$root/hns2"; mkdir -p "$HNS2"
     run ns2_seed "$HNS2"
     run ns2_run "$HNS2" --uninstall

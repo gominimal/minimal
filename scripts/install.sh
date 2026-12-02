@@ -483,6 +483,38 @@ strip_rc_block() {
     say "  removed shell-init block from $(tilde "$1")"
 }
 
+# The second half of the note about the macOS package (the receipt
+# dev.minimal.min), after its first line has said what is the package's.
+# With a terminal, offer the package's own removal: one sudo command, by its
+# absolute path where only root writes. The answer is read from the
+# terminal, never from stdin, which under `curl … | sh` is this script. With
+# no terminal (an MDM, CI) nobody can consent, so nothing machine-wide is
+# removed and the line is printed. $1 is the root the paths are under (empty
+# outside the tests).
+offer_package_removal() {
+    _pk_un="$1/Library/Application Support/minimal/uninstall.sh"
+    _pk_tty="${MINIMAL_OVERRIDE_TTY:-/dev/tty}"
+    if [ -f "$_pk_un" ] && (exec <"$_pk_tty") 2>/dev/null; then
+        say "  every user of this Mac."
+        printf 'Remove minimal for every user of this Mac? This runs one sudo command. [y/N] ' >&2
+        _pk_ans=
+        read -r _pk_ans <"$_pk_tty" || _pk_ans=
+        case "$_pk_ans" in
+            [Yy]*)
+                if sudo "$_pk_un" <"$_pk_tty" >&2; then
+                    return 0
+                fi
+                say "  warning: the package's uninstaller did not finish. What it printed says what is left; to run it again:"
+                say "  sudo \"/Library/Application Support/minimal/uninstall.sh\""
+                return 0
+                ;;
+        esac
+        say "  It stays. To remove the package: sudo \"/Library/Application Support/minimal/uninstall.sh\""
+    else
+        say "  every user of this Mac; it stays. To remove the package: sudo \"/Library/Application Support/minimal/uninstall.sh\""
+    fi
+}
+
 # Offer to also remove what `min finalize-install` installed on uninstall,
 # together with the system AppArmor profile. `min finalize-install` (opt-in,
 # with root) points the host's resolver at the box zone and installs the
@@ -569,7 +601,7 @@ maybe_remove_finalize_install() {
             else
                 say ""
                 say "note: the host DNS setup ($_ns_p) is the minimal package's (dev.minimal.min), installed for"
-                say "  every user of this Mac; it stays. To remove the package: sudo \"/Library/Application Support/minimal/uninstall.sh\""
+                offer_package_removal "$_fi_root"
             fi
             return 0
         done
@@ -814,6 +846,18 @@ do_uninstall() {
             say "uninstall: nothing to uninstall (no install record at $(tilde "$record"))"
         else
             say "uninstall: no install record at $(tilde "$record"), so nothing else to uninstall"
+        fi
+        # A Mac whose only minimal is the macOS package has no record here,
+        # and its user still asked for minimal to go: say whose it is, and
+        # with a terminal offer the package's own removal.
+        if [ "$os" = darwin ] && pkgutil --pkg-info dev.minimal.min >/dev/null 2>&1; then
+            if [ "$dry_run" -eq 1 ]; then
+                say "  would leave the minimal package (dev.minimal.min) alone: it is installed for every user of this Mac"
+            else
+                say ""
+                say "note: minimal on this Mac is the minimal package (dev.minimal.min), installed for"
+                offer_package_removal "${MINIMAL_OVERRIDE_FINALIZE_INSTALL_ROOT:-}"
+            fi
         fi
         return 0
     fi
