@@ -323,8 +323,9 @@
 #                                    e2e half: a hostname-only allowlist runs
 #                                    a real toolchain against github.com and
 #                                    friends, cannot resolve any name beyond
-#                                    them, gets no DNS answer over TCP,
-#                                    refuses and logs an answer into
+#                                    them, gets no DNS answer over TCP on a
+#                                    VM host even where its subnets admit
+#                                    the resolver, refuses and logs an answer into
 #                                    a denied range, answers AAAA/HTTPS/SVCB
 #                                    empty, and lets boxes reach each other by
 #                                    name under both boxes' rules
@@ -19761,6 +19762,7 @@ proof_github_only_allowlist() {
   GOA_P1_NAME="e2e-goa-peer1"     # box-zone peer one
   GOA_P2_NAME="e2e-goa-peer2"     # box-zone peer two
   GOA_Z_NAME="e2e-goa-nofabric"   # the source-half box: allowed no plane entry
+  GOA_R_NAME="e2e-goa-resolver"   # the resolver-reach box: every subnet, one DNS host
   GOA_P1_PORT=18091               # P1's published responder
   GOA_P2_PORT=18092               # P2's published responder (the reverse leg)
   GOA_CLOSED_PORT=18093           # published by nothing: the conjunction's target half
@@ -20250,34 +20252,57 @@ $(cat "$WORK/goa-$label-1.err" "$WORK/goa-$label-2.err" 2>/dev/null || true)"
 
   # ---- NET-141 over TCP: the box's resolver answers no TCP query ------------
   # A box sends a query over TCP only after a truncated UDP answer. For a box
-  # that declares egress.allow_dns_hosts, every TCP segment to its resolver's
-  # port 53 is dropped, so a query for a declared name sent over TCP gets no
-  # answer: the connect runs out its window with no reset. A fast failure
-  # would be a reject, not the drop. The probe rode the project upload, as the
-  # UDP probe did, and asks github.com, a name the box declares, so the only
-  # thing it can be refused for is the transport. This box's subnet rule
-  # does not cover the resolver either, so its own rules refuse the connect
-  # too; the leg pins the outcome a box of this kind owes, whichever layer
-  # drops first. None of it needs the public internet.
-  goa_tcp_out="$(mnl box exec "$goa_t_sid" -- \
-    bash -c "/usr/bin/timeout 30 python3 /workbench/e2e-dns-tcp-probe.py github.com" \
-    2>"$WORK/goa-tcp53.err" | tr -d '\r' | tail -n1)" || true
-  echo "NET-141: TCP query for github.com to the hostname-only box's resolver -> ${goa_tcp_out:-<none>}"
-  goa_tcp_ms="$(printf '%s' "$goa_tcp_out" | sed -n 's/.* ms=\([0-9]*\)$/\1/p')"
-  case "$goa_tcp_out" in
-    NOANSWER\ timeout\ *) ;;
-    *)
-      echo "::error::NET-141: the hostname-only box's TCP query to its resolver's port 53 was answered, rejected or reset, not silently dropped (got '${goa_tcp_out:-none}')"
+  # that declares egress.allow_dns_hosts, minvmd's host-side gate drops every
+  # TCP segment to its resolver's port 53, so a query for a declared name sent
+  # over TCP gets no answer: the connect runs out its window with no reset. A
+  # fast failure would be a reject or an answer, not the drop. The leg runs
+  # from a box of its own that declares github.com and allows every subnet:
+  # the switch's own addresses open the resolver's port to a box's rules, and
+  # 0.0.0.0/0 admits it, so neither the box's rules nor the in-VM relay drops
+  # the connect, and only the host-side rule can explain the missing answer.
+  # It starts off the toolchain seed, so the probe rides its project upload
+  # as the UDP probe did, with the same one-variable approval, and it asks
+  # github.com, a name the box declares, so the only thing it can be refused
+  # for is the transport. The box goes before the boxes below start. None of
+  # it needs the public internet. The rule is minvmd's, so a target without
+  # a VM has nothing to prove here.
+  if [ -n "$E2E_VM" ]; then
+    printf '[vars]\nallow = ["NPM_CONFIG_CACHE"]\n' > "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+    goa_r_sid="$(cd "$GOA_T_SEED_DIR" && mnl session start --detach --no-input \
+      --name "$GOA_R_NAME" --network own_ip \
+      --allow-subnets 0.0.0.0/0 --allow-dns-hosts github.com \
+      2>"$WORK/goa-activate-r.err")" || {
+      rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+      echo "::error::'min session start' for the resolver-reach box failed"
+      echo "--- stderr ---"; cat "$WORK/goa-activate-r.err" 2>/dev/null || true
+      fail
+    }
+    goa_r_sid="$(printf '%s\n' "$goa_r_sid" | tail -n1 | tr -d '\r')"
+    rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+    echo "resolver-reach box: $goa_r_sid ($GOA_R_NAME)"
+    goa_tcp_out="$(mnl box exec "$goa_r_sid" -- \
+      bash -c "/usr/bin/timeout 30 python3 /workbench/e2e-dns-tcp-probe.py github.com" \
+      2>"$WORK/goa-tcp53.err" | tr -d '\r' | tail -n1)" || true
+    echo "NET-141: TCP query for github.com to the resolver-reach box's resolver -> ${goa_tcp_out:-<none>}"
+    goa_tcp_ms="$(printf '%s' "$goa_tcp_out" | sed -n 's/.* ms=\([0-9]*\)$/\1/p')"
+    case "$goa_tcp_out" in
+      NOANSWER\ timeout\ *) ;;
+      *)
+        echo "::error::NET-141: the resolver-reach box's TCP query to its resolver's port 53 was answered, rejected or reset, not silently dropped (got '${goa_tcp_out:-none}')"
+        cat "$WORK/goa-tcp53.err" 2>/dev/null || true
+        fail
+        ;;
+    esac
+    if [ -z "$goa_tcp_ms" ] || [ "$goa_tcp_ms" -lt 5000 ]; then
+      echo "::error::NET-141: the resolver-reach box's TCP query to its resolver's port 53 failed in ${goa_tcp_ms:-unknown} ms, not after the probe's window: a fast failure is a reject, not the drop"
       cat "$WORK/goa-tcp53.err" 2>/dev/null || true
       fail
-      ;;
-  esac
-  if [ -z "$goa_tcp_ms" ] || [ "$goa_tcp_ms" -lt 5000 ]; then
-    echo "::error::NET-141: the hostname-only box's TCP query to its resolver's port 53 failed in ${goa_tcp_ms:-unknown} ms, not after the probe's window: a fast failure is a reject, not the drop"
-    cat "$WORK/goa-tcp53.err" 2>/dev/null || true
-    fail
+    fi
+    mnl box rm --force "$goa_r_sid" >/dev/null 2>&1 || true
+    echo "NET-141 OK: the resolver-reach box's TCP query to its resolver got no answer, though its rules admit the resolver's port"
+  else
+    echo "NET-141 TCP leg SKIPPED (no VM: the rule that drops TCP to the resolver is minvmd's)"
   fi
-  echo "NET-141 OK: the hostname-only box's TCP query to its resolver got no answer"
 
   # ---- NET-136: AAAA, HTTPS and SVCB lookups get empty answers -------------
   # The A control first, from the same box, the same name and the same
