@@ -1915,14 +1915,17 @@ pub const FIRST_UNHANDED_FD: libc::c_int = 3;
 /// Marked, not closed: whatever runs between this and the exec still has its
 /// descriptors — the closure's report file, and the pipe the spawn reports a
 /// failed exec on — and the exec itself closes them all. `close_range(2)`
-/// with `CLOSE_RANGE_CLOEXEC` does it in one call on Linux 5.11 and later;
-/// an older kernel answers `ENOSYS` or `EINVAL`, and the fallback walks
-/// the descriptor table up to the process's open-file limit with `fcntl`.
+/// with `CLOSE_RANGE_CLOEXEC` does it in one call on Linux 5.11 and later.
+/// When it fails for any reason, the fallback walks the descriptor table up to
+/// the process's open-file limit with `fcntl`: an older kernel answers
+/// `ENOSYS` or `EINVAL`, and a seccomp filter the daemon runs under (an
+/// older container runtime's default profile, say) can answer `EPERM` or any
+/// other error. The walk does the same job, so no answer from `close_range`
+/// stops a box from starting.
 ///
 /// # Errors
 ///
-/// The error `close_range(2)` returned for any reason but an older kernel's,
-/// or the limit could not be read for the fallback.
+/// The open-file limit could not be read for the fallback.
 ///
 /// # Safety
 ///
@@ -1949,16 +1952,12 @@ pub unsafe fn mark_fds_cloexec_from(first: libc::c_int) -> std::io::Result<()> {
     if rc == 0 {
         return Ok(());
     }
-    let error = std::io::Error::last_os_error();
-    if !matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
-        return Err(error);
-    }
     // SAFETY: as this function's own contract.
     unsafe { mark_fds_cloexec_by_walk(first) }
 }
 
-/// [`mark_fds_cloexec_from`] on a kernel without `CLOSE_RANGE_CLOEXEC`: one
-/// `fcntl` pair per descriptor number, up to the open-file limit.
+/// [`mark_fds_cloexec_from`] where `close_range(2)` with `CLOSE_RANGE_CLOEXEC`
+/// fails: one `fcntl` pair per descriptor number, up to the open-file limit.
 ///
 /// # Safety
 ///
@@ -9576,16 +9575,26 @@ mod inherited_fd_tests {
     /// `[` is a shell builtin, so each probe reads the shell's own table and
     /// the walk opens nothing itself.
     fn held_by_child(mark: Option<unsafe fn(libc::c_int) -> std::io::Result<()>>) -> Vec<i32> {
+        match mark {
+            // SAFETY: both marking functions are async-signal-safe.
+            Some(mark) => held_by_child_after(move || unsafe { mark(FIRST_UNHANDED_FD) }),
+            None => held_by_child_after(|| Ok(())),
+        }
+    }
+
+    /// As [`held_by_child`], with `pre_exec` as the child's last step before
+    /// the exec. It must be async-signal-safe.
+    fn held_by_child_after(
+        pre_exec: impl FnMut() -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Vec<i32> {
         let mut command = std::process::Command::new("/bin/sh");
         command.args([
             "-c",
             "n=0; while [ $n -lt 1024 ]; do [ -e /proc/self/fd/$n ] && echo $n; n=$((n+1)); done",
         ]);
-        if let Some(mark) = mark {
-            // SAFETY: both marking functions are async-signal-safe.
-            unsafe {
-                command.pre_exec(move || mark(FIRST_UNHANDED_FD));
-            }
+        // SAFETY: the caller's closure is async-signal-safe.
+        unsafe {
+            command.pre_exec(pre_exec);
         }
         let output = command.output().expect("running sh");
         assert!(output.status.success(), "sh: {output:?}");
@@ -9608,6 +9617,82 @@ mod inherited_fd_tests {
         assert_eq!(held_by_child(Some(mark_fds_cloexec_from)), [0, 1, 2]);
         // The fallback for a kernel without CLOSE_RANGE_CLOEXEC, run directly.
         assert_eq!(held_by_child(Some(mark_fds_cloexec_by_walk)), [0, 1, 2]);
+        drop(held);
+    }
+
+    /// A seccomp filter that refuses `close_range(2)` with `EPERM`, as an
+    /// older container runtime's default profile does: the mark falls back to
+    /// the walk, so the box still starts and still holds only its standard
+    /// streams.
+    #[test]
+    fn close_range_refused_by_seccomp_falls_back_to_the_walk() {
+        const OFFSET_NR: u32 = 0;
+        const OFFSET_ARCH: u32 = 4;
+        let load = |offset: u32| libc::sock_filter {
+            code: (libc::BPF_LD | libc::BPF_ABS | libc::BPF_W) as u16,
+            jt: 0,
+            jf: 0,
+            k: offset,
+        };
+        let jeq = |k: u32, jt: u8, jf: u8| libc::sock_filter {
+            code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+            jt,
+            jf,
+            k,
+        };
+        let ret = |action: u32| libc::sock_filter {
+            code: (libc::BPF_RET | libc::BPF_K) as u16,
+            jt: 0,
+            jf: 0,
+            k: action,
+        };
+        // Another ABI is allowed: this filter only has to refuse the native
+        // close_range the mark calls.
+        let program = [
+            load(OFFSET_ARCH),
+            jeq(AUDIT_ARCH, 0, 3),
+            load(OFFSET_NR),
+            jeq(libc::SYS_close_range as u32, 0, 1),
+            ret(libc::SECCOMP_RET_ERRNO | (libc::EPERM as u32)),
+            ret(libc::SECCOMP_RET_ALLOW),
+        ];
+        let held = inheritable_fd();
+        let number = held.as_raw_fd();
+        assert!(
+            held_by_child(None).contains(&number),
+            "the control child must hold fd {number}"
+        );
+        let held_after_refusal = held_by_child_after(move || {
+            let prog = libc::sock_fprog {
+                len: program.len() as u16,
+                filter: program.as_ptr().cast_mut(),
+            };
+            // SAFETY: prctl and syscall are async-signal-safe; `prog` points
+            // at the filter this closure owns, which outlives the call.
+            unsafe {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1
+                    || libc::syscall(
+                        libc::SYS_seccomp,
+                        libc::SECCOMP_SET_MODE_FILTER as i64,
+                        0i64,
+                        &prog as *const libc::sock_fprog as i64,
+                    ) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            // The control: the filter is in force, so close_range itself is
+            // refused with EPERM before the mark runs.
+            // SAFETY: close_range on no descriptor at all (an empty range).
+            let rc = unsafe { libc::syscall(libc::SYS_close_range, 1u32, 0u32, 0u32) };
+            let probe = std::io::Error::last_os_error();
+            if rc != -1 || probe.raw_os_error() != Some(libc::EPERM) {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOTRECOVERABLE));
+            }
+            // SAFETY: `mark_fds_cloexec_from` is async-signal-safe.
+            unsafe { mark_fds_cloexec_from(FIRST_UNHANDED_FD) }
+        });
+        assert_eq!(held_after_refusal, [0, 1, 2]);
         drop(held);
     }
 
