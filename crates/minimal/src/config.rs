@@ -277,7 +277,18 @@ fn write_target_outside(path: &Path, organization: &Path) -> Result<PathBuf, any
         }
         _ => path.to_path_buf(),
     };
-    if resolved_for_write(&file) == resolved_for_write(organization) {
+    // A relative path is made absolute first, so a leading `..` past a
+    // missing directory is applied to the working directory and not lost.
+    let absolute = std::path::absolute(&file).map_err(|error| {
+        anyhow::anyhow!(
+            "min secret refused to write `{}`: its full path could not be worked out \
+             ({error}), so min cannot tell whether it is the organization configuration {}. \
+             Run the command again with --config-dir set to a full path",
+            path.display(),
+            organization.display()
+        )
+    })?;
+    if resolved_for_write(&absolute) == resolved_for_write(organization) {
         anyhow::bail!(
             "`{}` is the organization configuration {}, and min secret changes only your own \
              rules. Make `{}` a file of your own, and run the command again",
@@ -784,6 +795,45 @@ mod tests {
             );
         }
         assert!(!org_dir.join("not-created").exists());
+        // A relative path from the working directory: a missing first
+        // directory, then one `..` for it and one for each component of the
+        // working directory below the root, then the organization file's
+        // own components. The test does not change the working directory.
+        let cwd = std::env::current_dir().unwrap();
+        let depth = cwd
+            .components()
+            .filter(|part| matches!(part, std::path::Component::Normal(_)))
+            .count();
+        let mut relative = PathBuf::from("not-created").join("..");
+        for _ in 0..depth {
+            relative.push("..");
+        }
+        for part in organization.components() {
+            if let std::path::Component::Normal(name) = part {
+                relative.push(name);
+            }
+        }
+        assert!(relative.is_relative());
+        let err = write_target_outside(&relative, &organization).expect_err("refused");
+        assert!(
+            format!("{err:#}").contains("organization configuration"),
+            "{}: {err:#}",
+            relative.display()
+        );
+        // A path whose full path cannot be worked out is refused, naming
+        // --config-dir: `std::path::absolute` refuses an empty path.
+        let err = write_target_outside(Path::new(""), &organization).expect_err("refused");
+        let text = format!("{err:#}");
+        assert!(
+            text.starts_with(
+                "min secret refused to write ``: its full path could not be worked out ("
+            ) && text.ends_with(&format!(
+                "), so min cannot tell whether it is the organization configuration {}. \
+                     Run the command again with --config-dir set to a full path",
+                organization.display()
+            )),
+            "{text}"
+        );
         let own = dir.path().join("home").join("not-yet").join("config.toml");
         assert!(write_target_outside(&own, &organization).is_ok());
         assert_eq!(std::fs::read_to_string(&organization).unwrap(), "# org\n");
