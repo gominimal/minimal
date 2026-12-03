@@ -649,22 +649,41 @@ impl Default for AddressBook {
 impl AddressBook {
     /// `Ok` unless handing `node`'s user one more address would pass the
     /// per-user cap; the refusal names the count and the cap.
-    fn within_user_cap(&self, node: &str) -> Result<(), String> {
+    ///
+    /// The user's released addresses still in their quarantine at `now`
+    /// count too: no one may take them until it passes, so a user who
+    /// released and allocated again in a loop would otherwise hold the
+    /// whole range away from the others, held or quarantined.
+    fn within_user_cap(&self, node: &str, now: Instant) -> Result<(), String> {
         let (Some(cap), Some((_, uid))) = (self.per_user_cap, node_uid(node)) else {
             return Ok(());
         };
-        let held = self
-            .held
+        let theirs =
+            |holder: &AddressHolder| node_uid(&holder.node).is_some_and(|(_, by)| by == uid);
+        let held = self.held.values().filter(|holder| theirs(holder)).count();
+        let quarantined = self
+            .released
             .values()
-            .filter(|holder| node_uid(&holder.node).is_some_and(|(_, held_by)| held_by == uid))
+            .filter(|(holder, at)| {
+                theirs(holder) && now.saturating_duration_since(*at) < REUSE_QUARANTINE
+            })
             .count();
-        if held < cap {
+        if held.saturating_add(quarantined) < cap {
             return Ok(());
         }
+        if quarantined == 0 {
+            return Err(format!(
+                "the nodes of uid {uid} hold {held} box addresses, the most one user may on \
+                 the host's shared answerer service; a box of theirs must end before another \
+                 gets an address"
+            ));
+        }
         Err(format!(
-            "the nodes of uid {uid} hold {held} box addresses, the most one user may on \
-             the host's shared answerer service; a box of theirs must end before another \
-             gets an address"
+            "the nodes of uid {uid} hold {held} box addresses and released {quarantined} \
+             less than {secs} s ago, which count until they are {secs} s old; {cap} is the \
+             most one user may on the host's shared answerer service, so a box of theirs \
+             must end, or those releases age past it, before another gets an address",
+            secs = REUSE_QUARANTINE.as_secs()
         ))
     }
 }
@@ -785,7 +804,7 @@ impl AddressBook {
         // fresh one all the same and counts against their user's share: it
         // once did not, and one member could name the whole range.
         if came_back.is_none() && own.is_some() {
-            self.within_user_cap(node)?;
+            self.within_user_cap(node, now)?;
         }
         let (first, last) = switch::box_loopback_interior();
         let free = own.or_else(|| {
@@ -826,7 +845,7 @@ impl AddressBook {
         if own.is_none() {
             // A fresh address counts against its user's share; a box's own
             // address coming back does not.
-            self.within_user_cap(node)?;
+            self.within_user_cap(node, now)?;
             let probe = range_probe();
             if !probe.present() {
                 if let Some((address, kind)) = probe.first_failure
@@ -900,7 +919,7 @@ impl AddressBook {
                 .get(&address)
                 .is_some_and(|(was, _)| *was == holder);
         if !already_theirs {
-            self.within_user_cap(node)?;
+            self.within_user_cap(node, now)?;
         }
         if let Some((was, at)) = self.released.get(&address)
             && now.saturating_duration_since(*at) < REUSE_QUARANTINE
@@ -1091,22 +1110,35 @@ impl RegisteredTables {
         // first's holder record, so its release would free an address the
         // first box still answers at.
         let mut claimed: Vec<(Ipv4Addr, String)> = Vec::new();
-        // The names this user's other connections hold: with the names this
-        // publish has been granted so far, what the per-user cap counts. A
-        // re-publish replaces this connection's own table, so that is not
-        // in it.
-        let names_elsewhere = match (self.per_user_names, uid) {
-            (Some(_), Some(uid)) => held
-                .iter()
-                .filter(|(other, held)| {
-                    **other != connection
-                        && node_uid(&held.node).is_some_and(|(_, held_by)| held_by == uid)
-                })
-                .map(|(_, held)| held.rows.iter().filter(|row| !row.address_only).count())
-                .sum::<usize>(),
-            _ => 0,
-        };
-        let mut names_granted = 0_usize;
+        // What the per-user cap counts: every name the user's connections
+        // hold, this one's included, and every name the user released that
+        // is still in its quarantine, each once, with the names this
+        // publish is granted added as it goes. A name already in it costs
+        // nothing again, so a re-publish of the same table, or a node's new
+        // connection taking over its stale one's names, is never refused by
+        // the cap. A name this publish drops is counted as the release it
+        // becomes, so publishing fresh tables in a loop cannot hold more
+        // names out of everyone's reach than the cap.
+        let mut counted: BTreeSet<String> = BTreeSet::new();
+        if let (Some(_), Some(uid)) = (self.per_user_names, uid) {
+            for held in held
+                .values()
+                .filter(|held| node_uid(&held.node).is_some_and(|(_, held_by)| held_by == uid))
+            {
+                counted.extend(
+                    held.rows
+                        .iter()
+                        .filter(|row| !row.address_only)
+                        .map(|row| canonical(&row.name)),
+                );
+            }
+            counted.extend(
+                released_names
+                    .iter()
+                    .filter(|(_, (owner, _))| *owner == uid)
+                    .map(|(name, _)| name.clone()),
+            );
+        }
         for row in rows {
             let name = canonical(&row.name);
             // An address-only row holds no name, so the name rules below
@@ -1132,14 +1164,17 @@ impl RegisteredTables {
             // a row, not a scan of the zone a row.
             if !row.address_only
                 && let (Some(cap), Some(uid)) = (self.per_user_names, uid)
-                && names_elsewhere.saturating_add(names_granted) >= cap
+                && !counted.contains(&name)
+                && counted.len() >= cap
             {
                 refused.push(RefusedRow {
                     name: row.name,
                     reason: format!(
-                        "the nodes of uid {uid} hold {cap} names, the most one user may on \
-                         the host's shared answerer service; a name of theirs must go \
-                         before another is held"
+                        "the nodes of uid {uid} hold {cap} names, counting those they \
+                         released less than {} s ago, the most one user may on the host's \
+                         shared answerer service; a name of theirs must go, and be that \
+                         old, before another is held",
+                        REUSE_QUARANTINE.as_secs()
                     ),
                 });
                 continue;
@@ -1227,8 +1262,8 @@ impl RegisteredTables {
                 };
                 match claimed {
                     Ok(()) => {
-                        if !row.address_only {
-                            names_granted = names_granted.saturating_add(1);
+                        if !row.address_only && self.per_user_names.is_some() {
+                            counted.insert(canonical(&row.name));
                         }
                         accepted.push(row);
                     }
@@ -1279,8 +1314,8 @@ impl RegisteredTables {
                 }
                 claimed.push((address, name));
             }
-            if !row.address_only {
-                names_granted = names_granted.saturating_add(1);
+            if !row.address_only && self.per_user_names.is_some() {
+                counted.insert(canonical(&row.name));
             }
             accepted.push(row);
         }
@@ -5738,6 +5773,87 @@ mod tests {
         assert!(all.refused.is_empty(), "one operator is not capped");
     }
 
+    /// The name share counts the names a user released that are still in
+    /// their quarantine, out of everyone's reach, so publishing fresh
+    /// tables in a loop holds no more names than the share; and a node's
+    /// new connection taking over its stale one's names counts each name
+    /// once, so a reconnect is never refused by the node's own stale
+    /// connection.
+    #[test]
+    fn the_name_share_holds_through_churn_and_reconnects() {
+        fn names(prefix: &str, count: usize) -> Vec<RegisteredRow> {
+            (0..count)
+                .map(|i| RegisteredRow {
+                    name: format!("{prefix}{i}.{}", zone_answer::ZONE_APEX),
+                    address: Some(Ipv4Addr::LOCALHOST),
+                    live: true,
+                    address_only: false,
+                    node_address: false,
+                })
+                .collect()
+        }
+        let alice = qualified_node("vm-a", 501);
+        let bob = qualified_node("vm-b", 502);
+
+        // Churn: a whole share, then fresh tables on the same connection
+        // and on a new one, inside the quarantine.
+        let tables = RegisteredTables::shared();
+        let t0 = Instant::now();
+        let first = tables.install_validated_at(1, &alice, names("a", PER_USER_NAMES), &[], t0);
+        assert!(first.refused.is_empty(), "{:?}", first.refused);
+        let fresh = tables.install_validated_at(1, &alice, names("b", PER_USER_NAMES), &[], t0);
+        assert!(fresh.held.is_empty(), "the dropped names still count");
+        assert!(
+            fresh.refused.iter().all(|row| row.reason.contains(&format!(
+                "uid 501 hold {PER_USER_NAMES} names, counting those"
+            ))),
+            "{:?}",
+            fresh.refused
+        );
+        assert!(tables.remove(1).is_some(), "the connection ends");
+        let soon = t0 + Duration::from_secs(1);
+        let again = tables.install_validated_at(2, &alice, names("c", 3), &[], soon);
+        assert!(
+            again.held.is_empty() && again.refused.len() == 3,
+            "a new connection inside the quarantine gets no fresh share: {:?}",
+            again.refused
+        );
+        let back = tables.install_validated_at(2, &alice, names("a", 3), &[], soon);
+        assert!(
+            back.refused.is_empty(),
+            "the user's own released names come back: {:?}",
+            back.refused
+        );
+        let theirs = tables.install_validated_at(3, &bob, names("d", 2), &[], soon);
+        assert!(
+            theirs.refused.is_empty(),
+            "another user's share is their own"
+        );
+        let later = t0 + REUSE_QUARANTINE + Duration::from_secs(1);
+        let past = tables.install_validated_at(2, &alice, names("c", 3), &[], later);
+        assert!(
+            past.refused.is_empty(),
+            "past the quarantine the share is free again: {:?}",
+            past.refused
+        );
+
+        // A reconnect: the node's new connection republishes its names
+        // before the old one has read its end.
+        let tables = RegisteredTables::shared();
+        let held = PER_USER_NAMES / 2 + 72;
+        let old = tables.install_validated(1, &alice, names("r", held), &[]);
+        assert!(old.refused.is_empty(), "{:?}", old.refused);
+        let new = tables.install_validated(2, &alice, names("r", held), &[]);
+        assert!(
+            new.refused.is_empty(),
+            "the stale connection's names are the same names: {:?}",
+            new.refused
+        );
+        assert!(tables.remove(1).is_some(), "the stale connection retires");
+        let grown = tables.install_validated(2, &alice, names("r", PER_USER_NAMES), &[]);
+        assert!(grown.refused.is_empty(), "{:?}", grown.refused);
+    }
+
     /// The shared service's share of the range per user: a fresh address
     /// past the cap is refused naming the count, a box's own address comes
     /// back regardless, another user is unaffected, and the single-operator
@@ -5859,6 +5975,42 @@ mod tests {
             assert_eq!(book.release(&alice, "box1"), Some(at(1)));
             book.claim(&alice, "box1", at(1))
                 .expect("its own address comes back");
+        }
+
+        // Churn: released addresses sit in their quarantine, out of
+        // everyone's reach, so they count against the share until it
+        // passes. Allocating under fresh names and releasing in a loop
+        // once held the whole range away from the other users.
+        {
+            let tables = RegisteredTables::shared();
+            let mut book = tables.book();
+            book.range_probe = range_present;
+            let t0 = Instant::now();
+            let mut granted = 0;
+            for round in 0..4 {
+                for i in 0..PER_USER_ADDRESSES {
+                    let name = format!("churn{round}-{i}");
+                    if book.allocate_at(&alice, &name, t0, range_present).is_ok() {
+                        granted += 1;
+                        book.release_at(&alice, &name, t0);
+                    }
+                }
+            }
+            past_the_share(granted);
+            let soon = t0 + Duration::from_secs(1);
+            let refused = book
+                .allocate_at(&alice, "one-more", soon, range_present)
+                .expect_err("the quarantined share is still the user's");
+            assert!(
+                refused.contains(&format!("released {PER_USER_ADDRESSES} less than")),
+                "{refused}"
+            );
+            book.allocate_at(&alice, "churn0-0", soon, range_present)
+                .expect("a box's own address comes back from its quarantine");
+            book.allocate_at(&bob, "theirs", soon, range_present)
+                .expect("another user still gets one");
+            book.allocate_at(&alice, "later", t0 + REUSE_QUARANTINE, range_present)
+                .expect("past the quarantine the share is free again");
         }
     }
 
