@@ -264,7 +264,9 @@ pub(crate) async fn assess(
 /// The repository is the box's: its commands run through
 /// [`crate::box_git::BoxRepo`], so no program its configuration, hooks or
 /// attributes name runs, and submodules (whose repositories are not checked)
-/// are not looked into.
+/// are not looked into. Since status then hides a submodule's own work and a
+/// change to its recorded commit, a repository whose index has any submodule
+/// (gitlink) is not assessed here either: the caller falls back.
 async fn vcs_at_risk(root: &Path) -> Option<minimald_rpc::SessionDeltaResponse> {
     let open_root = root.to_path_buf();
     let open = crate::traced::spawn_blocking(move || crate::box_git::BoxRepo::open(&open_root));
@@ -280,6 +282,13 @@ async fn vcs_at_risk(root: &Path) -> Option<minimald_rpc::SessionDeltaResponse> 
     // that the work tree git reports is this one.
     let top = run_git(&repo, &["rev-parse", "--show-toplevel"]).await?;
     if !is_same_dir(Path::new(top.trim()), root) {
+        return None;
+    }
+    // `--ignore-submodules=all` below hides everything about a submodule,
+    // so a repository with one is not proven clean by it.
+    let index = run_git(&repo, &["ls-files", "--stage", "-z"]).await?;
+    if has_gitlink(&index) {
+        tracing::debug!("workspace repository has submodules; not assessed");
         return None;
     }
     let status = run_git(
@@ -301,6 +310,12 @@ async fn vcs_at_risk(root: &Path) -> Option<minimald_rpc::SessionDeltaResponse> 
         uncommitted: parse_porcelain(&status),
         unpushed_commits: count.trim().parse::<u64>().ok()?,
     })
+}
+
+/// Whether `git ls-files --stage -z` output lists a gitlink (mode 160000,
+/// a submodule's recorded commit).
+fn has_gitlink(index: &str) -> bool {
+    index.split('\0').any(|entry| entry.starts_with("160000 "))
 }
 
 /// Compares two directory paths by what they name rather than how they are
@@ -818,6 +833,66 @@ mod tests {
         std::os::unix::fs::symlink(fixture.root.join(".git"), linked.path().join(".git")).unwrap();
         assert_eq!(vcs_at_risk(linked.path()).await, None);
         assert_eq!(fixture.ran(), Vec::<String>::new());
+    }
+
+    /// A repository with a submodule is not assessed by git: status leaves
+    /// submodules out, so an uncommitted edit inside one would otherwise be
+    /// reported as no work at risk. The control: the same superproject
+    /// without the submodule is assessed, and plain git sees the edit.
+    #[tokio::test]
+    async fn vcs_at_risk_declines_a_repository_with_a_submodule() {
+        use crate::box_git::test_fixture::{git_available, plain_git, run};
+        use minimald_rpc::SessionDeltaResponse as R;
+
+        if !git_available() {
+            eprintln!("skipping: no git binary in this environment");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        let root = dir.path().join("workspace");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let mut cmd = plain_git(cwd);
+            cmd.args(args);
+            run(cmd)
+        };
+        git(&sub, &["init", "-q", "-b", "main"]);
+        write(&sub, "s.txt", "s1");
+        git(&sub, &["add", "-A"]);
+        git(&sub, &["commit", "-q", "-m", "sub"]);
+        git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "top.txt", "t1");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-q", "-m", "top"]);
+        assert_eq!(
+            vcs_at_risk(&root).await,
+            Some(R::Vcs {
+                uncommitted: vec![],
+                unpushed_commits: 1
+            }),
+        );
+
+        git(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub.to_str().unwrap(),
+                "sub",
+            ],
+        );
+        git(&root, &["commit", "-q", "-m", "add sub"]);
+        write(&root.join("sub"), "s.txt", "uncommitted");
+        assert_eq!(vcs_at_risk(&root).await, None);
+
+        // Control: plain git reports the submodule's work.
+        let status = git(&root, &["status", "--porcelain=v1"]);
+        assert!(status.contains(" M sub"), "{status:?}");
     }
 
     /// Symlinks are entries, never traversal: a link out of the root must not

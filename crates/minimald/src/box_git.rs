@@ -14,6 +14,12 @@
 //!   and empty out the program of every filter, diff and merge driver the
 //!   repository's configuration defines ([`DRIVER_SETTINGS`]), so that
 //!   neither a setting nor an attribute that selects a driver runs anything;
+//! * start no transport, so no remote program runs: `GIT_ALLOW_PROTOCOL` is
+//!   set and empty, which git checks before any `protocol.*.allow` setting,
+//!   every protocol git documents and every one the repository's
+//!   configuration names is set to `never` besides, and lazy fetching of a
+//!   partial clone's missing objects is off where git supports turning it
+//!   off (`GIT_NO_LAZY_FETCH`; with no transport it fails in any case);
 //! * are refused for a repository whose `.git`, configuration, `info`
 //!   directory or attribute file is a symlink, whose `.git` is a file
 //!   naming a directory elsewhere, which names another common directory, or
@@ -49,7 +55,12 @@ pub(crate) const FIXED_SETTINGS: &[(&str, &str)] = &[
     // checked here.
     ("submodule.recurse", "false"),
     // No transport at all, so no fetch for a submodule or a missing object.
+    // A repository's `protocol.<name>.allow` is checked before this, so
+    // [`PROTOCOLS`] and the names the configuration uses are set too, and
+    // `GIT_ALLOW_PROTOCOL` (checked before either) is empty.
     ("protocol.allow", "never"),
+    // The ssh program of an ssh transport (none starts).
+    ("core.sshCommand", "false"),
     // An empty helper clears the list of credential helpers.
     ("credential.helper", ""),
     // Receive-pack starts housekeeping after a push.
@@ -61,6 +72,14 @@ pub(crate) const FIXED_SETTINGS: &[(&str, &str)] = &[
     ("gpg.openpgp.program", ""),
     ("gpg.x509.program", ""),
     ("gpg.ssh.program", ""),
+];
+
+/// The protocols git's documentation names for `protocol.<name>.allow`
+/// (and the remote helpers git ships), each set to `never` after
+/// [`FIXED_SETTINGS`]. Any other name the repository's configuration gives
+/// a `protocol.<name>.allow` is set to `never` as well.
+pub(crate) const PROTOCOLS: &[&str] = &[
+    "ext", "fd", "file", "ftp", "ftps", "git", "http", "https", "ssh",
 ];
 
 /// The setting that names the hooks directory.
@@ -99,6 +118,15 @@ const ENV: &[(&str, &str)] = &[
     ("GIT_OPTIONAL_LOCKS", "0"),
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GIT_PAGER", "cat"),
+    // An allow list with no protocol on it: git consults it instead of any
+    // `protocol.*.allow` setting, so no transport starts, whatever the
+    // repository's configuration says (an `ext::` or promisor remote, a
+    // URL rewrite, an upload-pack, receive-pack or ssh program).
+    ("GIT_ALLOW_PROTOCOL", ""),
+    ("GIT_PROTOCOL_FROM_USER", "0"),
+    // No lazy fetch of a partial clone's missing objects (git 2.45 and
+    // later, and backports); older git fails the fetch at the allow list.
+    ("GIT_NO_LAZY_FETCH", "1"),
 ];
 
 /// Variables the daemon's own environment may hold that would move the
@@ -119,6 +147,10 @@ pub(crate) const REMOVED_ENV: &[&str] = &[
     "GIT_CONFIG",
     "GIT_EXTERNAL_DIFF",
     "GIT_ATTR_SOURCE",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_PROXY_COMMAND",
+    "GIT_ASKPASS",
 ];
 
 /// Most driver sections a repository may define before it is refused.
@@ -135,14 +167,14 @@ pub(crate) enum Refusal {
     CommonDir,
     #[error("the repository's configuration includes another file")]
     Include,
-    #[error("the repository's configuration defines too many drivers")]
+    #[error("the repository's configuration defines too many drivers or protocols")]
     TooManyDrivers,
     #[error("the repository's configuration could not be read: {0}")]
     Config(String),
 }
 
 /// A box's repository, checked for the daemon's use: the workspace root and
-/// the driver settings its configuration needs emptied.
+/// the driver and protocol settings its configuration needs overridden.
 #[derive(Debug, Clone)]
 pub(crate) struct BoxRepo {
     root: PathBuf,
@@ -204,7 +236,8 @@ impl BoxRepo {
     }
 
     /// Every setting a command in this repository gets, in order: the hooks
-    /// path, [`FIXED_SETTINGS`], then the drivers' settings.
+    /// path, [`FIXED_SETTINGS`], [`PROTOCOLS`], then the settings for the
+    /// drivers and protocols the configuration names.
     pub(crate) fn settings(&self, hooks_path: &str) -> Vec<(String, String)> {
         let mut settings = fixed_settings(hooks_path);
         settings.extend(self.drivers.iter().cloned());
@@ -237,7 +270,7 @@ impl BoxRepo {
 }
 
 /// The environment for `git init` in a workspace with no repository yet:
-/// [`ENV`] and the fixed settings, with no hooks.
+/// [`ENV`] and the fixed settings and protocols, with no hooks.
 pub(crate) fn init_env() -> Vec<(String, String)> {
     settings_env(&fixed_settings("/dev/null"))
 }
@@ -248,6 +281,11 @@ fn fixed_settings(hooks_path: &str) -> Vec<(String, String)> {
         FIXED_SETTINGS
             .iter()
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
+    );
+    settings.extend(
+        PROTOCOLS
+            .iter()
+            .map(|name| (format!("protocol.{name}.allow"), "never".to_owned())),
     );
     settings
 }
@@ -304,9 +342,12 @@ fn config_names(file: &Path) -> Result<Vec<String>, Refusal> {
 
 /// The [`DRIVER_SETTINGS`] for every driver section among `names`
 /// (`<kind>.<name>.<key>`, the kind lowercased by git, the name as
-/// written); an include refuses the repository.
+/// written), then `protocol.<name>.allow=never` for every protocol the
+/// names allow that [`PROTOCOLS`] does not cover; an include refuses the
+/// repository.
 fn driver_settings(names: &[String]) -> Result<Vec<(String, String)>, Refusal> {
     let mut drivers = BTreeSet::new();
+    let mut protocols = BTreeSet::new();
     for name in names {
         let Some((section, rest)) = name.split_once('.') else {
             continue;
@@ -314,14 +355,17 @@ fn driver_settings(names: &[String]) -> Result<Vec<(String, String)>, Refusal> {
         if section == "include" || section == "includeif" {
             return Err(Refusal::Include);
         }
-        let Some((driver, _key)) = rest.rsplit_once('.') else {
+        let Some((driver, key)) = rest.rsplit_once('.') else {
             continue;
         };
+        if section == "protocol" && key == "allow" && !PROTOCOLS.contains(&driver) {
+            protocols.insert(driver.to_owned());
+        }
         if let Some((kind, keys)) = DRIVER_SETTINGS.iter().find(|(kind, _)| *kind == section) {
             drivers.insert((*kind, *keys, driver.to_owned()));
         }
     }
-    if drivers.len() > MAX_DRIVERS {
+    if drivers.len() + protocols.len() > MAX_DRIVERS {
         return Err(Refusal::TooManyDrivers);
     }
     Ok(drivers
@@ -330,6 +374,11 @@ fn driver_settings(names: &[String]) -> Result<Vec<(String, String)>, Refusal> {
             keys.iter()
                 .map(move |(key, value)| (format!("{kind}.{driver}.{key}"), (*value).to_owned()))
         })
+        .chain(
+            protocols
+                .into_iter()
+                .map(|name| (format!("protocol.{name}.allow"), "never".to_owned())),
+        )
         .collect())
 }
 
@@ -365,6 +414,13 @@ pub(crate) mod test_fixture {
     pub(crate) fn plain_git(cwd: &Path) -> Command {
         let mut cmd = Command::new("git");
         for name in super::REMOVED_ENV {
+            cmd.env_remove(name);
+        }
+        for name in [
+            "GIT_ALLOW_PROTOCOL",
+            "GIT_PROTOCOL_FROM_USER",
+            "GIT_NO_LAZY_FETCH",
+        ] {
             cmd.env_remove(name);
         }
         cmd.current_dir(cwd)
@@ -526,6 +582,132 @@ pub(crate) mod test_fixture {
             std::fs::write(self.root.join("a.txt"), "v1\n").unwrap();
         }
     }
+
+    /// A partial clone whose configuration names a program for a transport
+    /// by each route git has, with one object (`side`'s `a.txt`) missing,
+    /// so that a checkout or diff of `side` fetches it lazily from the
+    /// promisor remotes in turn. Each route's program leaves a marker named
+    /// for it in `markers`: `ext` (an `ext::` remote the configuration
+    /// allows), `insteadof` (a URL rewritten to one), `uploadpack` (a
+    /// local remote's upload-pack), `ssh` (`core.sshCommand`), `gitproxy`
+    /// (`core.gitProxy`), `vcs` (a remote helper named by `remote.*.vcs`,
+    /// found on [`Self::path`]) and `receivepack` (a push's receive-pack).
+    pub(crate) struct Promisor {
+        /// Holds the fixture's directory until the fixture is dropped.
+        _dir: tempfile::TempDir,
+        pub(crate) root: PathBuf,
+        pub(crate) markers: PathBuf,
+        /// `PATH` with the fixture's remote helper first.
+        pub(crate) path: std::ffi::OsString,
+    }
+
+    /// The markers [`Promisor`]'s routes leave.
+    pub(crate) const ROUTES: &[&str] = &[
+        "ext",
+        "gitproxy",
+        "insteadof",
+        "receivepack",
+        "ssh",
+        "uploadpack",
+        "vcs",
+    ];
+
+    impl Promisor {
+        pub(crate) fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("workspace");
+            let markers = dir.path().join("markers");
+            let bin = dir.path().join("bin");
+            let other = dir.path().join("other");
+            for d in [&root, &markers, &bin, &other] {
+                std::fs::create_dir(d).unwrap();
+            }
+            for route in ROUTES {
+                let file = if *route == "vcs" {
+                    "git-remote-markvcs".to_owned()
+                } else {
+                    (*route).to_owned()
+                };
+                write_exec(
+                    &bin.join(file),
+                    &format!("#!/bin/sh\n: > '{}'/{route}\nexit 0\n", markers.display()),
+                );
+            }
+            let prog = |route: &str| bin.join(route).display().to_string();
+
+            let git = |args: &[&str]| {
+                let mut cmd = plain_git(&root);
+                cmd.args(args);
+                run(cmd)
+            };
+            git(&["init", "-q", "-b", "main"]);
+            std::fs::write(root.join("a.txt"), "v1\n").unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", "one"]);
+            git(&["checkout", "-q", "-b", "side"]);
+            std::fs::write(root.join("a.txt"), "v2\n").unwrap();
+            git(&["commit", "-q", "-am", "two"]);
+            git(&["checkout", "-q", "main"]);
+            let blob = git(&["rev-parse", "side:a.txt"]);
+            let blob = blob.trim();
+            std::fs::remove_file(root.join(".git/objects").join(&blob[..2]).join(&blob[2..]))
+                .unwrap();
+            let mut other_init = plain_git(&other);
+            other_init.args(["init", "-q", "--bare"]);
+            run(other_init);
+
+            let config = root.join(".git/config");
+            let set = |key: &str, value: &str| {
+                let mut cmd = plain_git(&root);
+                cmd.args(["config", "--file"])
+                    .arg(&config)
+                    .args([key, value]);
+                run(cmd);
+            };
+            for protocol in ["ext", "file", "git", "ssh", "markvcs"] {
+                set(&format!("protocol.{protocol}.allow"), "always");
+            }
+            set("remote.e.url", &format!("ext::{}", prog("ext")));
+            set(
+                &format!("url.ext::{}.insteadOf", prog("insteadof")),
+                "rewrite-me:",
+            );
+            set("remote.i.url", "rewrite-me:");
+            set("remote.u.url", &other.display().to_string());
+            set("remote.u.uploadpack", &prog("uploadpack"));
+            set("remote.u.receivepack", &prog("receivepack"));
+            set("remote.s.url", "ssh://example.invalid/r.git");
+            set("core.sshCommand", &prog("ssh"));
+            set("remote.g.url", "git://example.invalid/r.git");
+            set("core.gitProxy", &prog("gitproxy"));
+            set("remote.v.url", "x");
+            set("remote.v.vcs", "markvcs");
+            for remote in ["e", "i", "u", "s", "g", "v"] {
+                set(&format!("remote.{remote}.promisor"), "true");
+            }
+            let mut path = bin.clone().into_os_string();
+            if let Some(rest) = std::env::var_os("PATH") {
+                path.push(":");
+                path.push(rest);
+            }
+            Self {
+                _dir: dir,
+                root,
+                markers,
+                path,
+            }
+        }
+
+        /// The markers left so far, sorted.
+        pub(crate) fn ran(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&self.markers)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
 }
 
 #[cfg(test)]
@@ -580,6 +762,7 @@ mod tests {
             ("diff.external", ""),
             ("submodule.recurse", "false"),
             ("protocol.allow", "never"),
+            ("core.sshCommand", "false"),
             ("credential.helper", ""),
             ("receive.autogc", "false"),
             ("gc.auto", "0"),
@@ -588,6 +771,15 @@ mod tests {
             ("gpg.openpgp.program", ""),
             ("gpg.x509.program", ""),
             ("gpg.ssh.program", ""),
+            ("protocol.ext.allow", "never"),
+            ("protocol.fd.allow", "never"),
+            ("protocol.file.allow", "never"),
+            ("protocol.ftp.allow", "never"),
+            ("protocol.ftps.allow", "never"),
+            ("protocol.git.allow", "never"),
+            ("protocol.http.allow", "never"),
+            ("protocol.https.allow", "never"),
+            ("protocol.ssh.allow", "never"),
             ("diff.y.textconv", ""),
             ("diff.y.command", ""),
             ("diff.y.cachetextconv", "false"),
@@ -605,18 +797,29 @@ mod tests {
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
         assert_eq!(pairs(&env), expected);
-        for name in ["GIT_CONFIG_PARAMETERS", "GIT_DIR", "GIT_EXTERNAL_DIFF"] {
+        for name in [
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_DIR",
+            "GIT_EXTERNAL_DIFF",
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
+            "GIT_PROXY_COMMAND",
+            "GIT_ASKPASS",
+        ] {
             assert!(REMOVED_ENV.contains(&name), "{name}");
         }
 
-        // With no repository, `git init` still gets the fixed settings.
+        // With no repository, `git init` still gets the fixed settings and
+        // protocols.
+        let fixed = FIXED_SETTINGS.len() + PROTOCOLS.len();
         let init = pairs(&init_env());
-        assert_eq!(init.len(), FIXED_SETTINGS.len() + 1);
+        assert_eq!(init.len(), fixed + 1);
         assert_eq!(
             init[0],
             ("core.hooksPath".to_owned(), "/dev/null".to_owned())
         );
-        assert_eq!(init[1..], expected[1..=FIXED_SETTINGS.len()]);
+        assert_eq!(init[1..], expected[1..=fixed]);
+        assert!(init_env().contains(&("GIT_ALLOW_PROTOCOL".to_owned(), String::new())));
     }
 
     /// Status, diff, checkout, rev-parse and rev-list through [`BoxRepo`]
@@ -683,6 +886,58 @@ mod tests {
                 "{marker} did not run: {ran:?}"
             );
         }
+    }
+
+    /// A partial clone whose configuration names a transport program by
+    /// every route (an allowed `ext::` remote, a URL rewrite, upload-pack,
+    /// receive-pack, ssh, git proxy and remote-helper settings), missing an
+    /// object a checkout and a diff need: through [`BoxRepo`] those fail
+    /// and no program runs, and status still answers. Plain git in the same
+    /// repository fetches the object lazily and runs them (the control).
+    #[test]
+    fn no_transport_program_the_repository_names_runs() {
+        use super::test_fixture::{Promisor, ROUTES};
+        if !git_available() {
+            eprintln!("skipping: no git binary in this environment");
+            return;
+        }
+        let fixture = Promisor::new();
+        let repo = BoxRepo::open(&fixture.root).unwrap();
+        assert!(
+            repo.settings("/dev/null")
+                .contains(&("protocol.markvcs.allow".to_owned(), "never".to_owned())),
+            "{:?}",
+            repo.settings("/dev/null")
+        );
+        let git = |args: &[&str]| {
+            let mut cmd = repo.command();
+            cmd.env("PATH", &fixture.path).args(args);
+            cmd.output().expect("git runs")
+        };
+        let status = git(&["status", "--porcelain=v1", "-unormal"]);
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        for args in [
+            &["checkout", "-qf", "side"][..],
+            &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "side"][..],
+        ] {
+            assert!(!git(args).status.success(), "{args:?} found the object");
+        }
+        assert_eq!(fixture.ran(), Vec::<String>::new());
+
+        // Control: plain git fetches the object through each promisor
+        // remote in turn, and pushes through the configured receive-pack.
+        let plain = |args: &[&str]| {
+            let mut cmd = plain_git(&fixture.root);
+            cmd.env("PATH", &fixture.path).args(args);
+            cmd.output().expect("git runs")
+        };
+        plain(&["checkout", "-qf", "side"]);
+        plain(&["push", "u", "main"]);
+        assert_eq!(fixture.ran(), ROUTES);
     }
 
     /// A repository that would have git read configuration from outside the
