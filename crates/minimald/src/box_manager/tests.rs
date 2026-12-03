@@ -3490,6 +3490,16 @@ async fn show_box_finds_a_box_by_the_id_list_prints() {
         .unwrap()
         .expect("the record id still finds the box");
     assert_eq!(by_record_id.record.box_id, box_id);
+
+    // gominimal/minimal#3937: the listed id resolves to the record id that
+    // the registry and the live attributes are keyed by, so `ListBoxes` and
+    // `ShowBox` fill a VM guest's network fields. The record id resolves to
+    // itself, and an id no record names stays as it is.
+    let stranger = SessionId::mint();
+    assert_eq!(
+        mngr.record_ids(&[box_id, id, stranger]).await.unwrap(),
+        [id, id, stranger]
+    );
 }
 
 /// BCLI-068: the listing and the read carry whether the box's stored spec
