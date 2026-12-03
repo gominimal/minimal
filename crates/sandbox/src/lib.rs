@@ -2585,6 +2585,12 @@ struct DaemonPowers<'a> {
     /// The kernel has `mount_setattr(2)` (Linux 5.12), which idmapped
     /// mounts need.
     mount_setattr: bool,
+    /// The owner, as this namespace sees it, of a procfs file the kernel's
+    /// uid 0 owns (`/proc/version`): 0 when the kernel's root is this
+    /// namespace's uid 0, the overflow uid when the kernel's root is not
+    /// mapped here at all. `None` when the file cannot be read or is not on
+    /// procfs.
+    kernel_root_file_owner: Option<u32>,
 }
 
 /// `CAP_SYS_ADMIN`'s bit in a capability mask: idmapping a mount needs it
@@ -2616,7 +2622,10 @@ fn map_id_outward(map: &str, id: u32) -> Option<u64> {
 /// ([`BoxIds::Daemon`]). So does a root daemon whose uid 0 is not the
 /// kernel's uid 0, root in a user namespace whose map sends 0 elsewhere (a
 /// rootless container): its own uid is not the kernel's root, so a box that
-/// holds it passes no root check.
+/// holds it passes no root check. The map names only the parent namespace's
+/// id, so a namespace nested in a rootless one can map 0 onto 0 and still not
+/// be the kernel's root; a file the kernel's root owns tells the two apart,
+/// since it shows as uid 0 only where the kernel's root is uid 0.
 ///
 /// A daemon whose uid 0 is the kernel's must not give that uid to a box, so
 /// the box runs as the box kernel ids ([`BoxIds::Kernel`]). That needs the
@@ -2635,7 +2644,8 @@ fn decide_box_ids(powers: DaemonPowers<'_>) -> Result<BoxIds, String> {
     }
     let kernel_root = powers
         .uid_map
-        .is_none_or(|map| map_id_outward(map, 0) == Some(0));
+        .is_none_or(|map| map_id_outward(map, 0) == Some(0))
+        && powers.kernel_root_file_owner.is_none_or(|owner| owner == 0);
     if !kernel_root {
         return Ok(BoxIds::Daemon);
     }
@@ -2702,6 +2712,7 @@ fn box_ids() -> Result<BoxIds, Error> {
             gid_map: gid_map.as_deref(),
             cap_eff,
             mount_setattr: kernel_has_mount_setattr(),
+            kernel_root_file_owner: kernel_root_file_owner(),
         })
     });
     decided.clone().map_err(|why| {
@@ -2711,6 +2722,22 @@ fn box_ids() -> Result<BoxIds, Error> {
             std::io::Error::other(why),
         )
     })
+}
+
+/// The owner, as this namespace reads it, of `/proc/version`, a file the
+/// kernel's uid 0 owns in every namespace: 0 where that uid is this
+/// namespace's uid 0, the overflow uid where it is not mapped. `None` when
+/// the file cannot be opened or is not on procfs (a bind over it), which
+/// [`decide_box_ids`] reads as the kernel's root.
+#[cfg(target_os = "linux")]
+fn kernel_root_file_owner() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    let file = fs::File::open("/proc/version").ok()?;
+    let on = nix::sys::statfs::fstatfs(&file).ok()?;
+    if on.filesystem_type() != nix::sys::statfs::PROC_SUPER_MAGIC {
+        return None;
+    }
+    Some(file.metadata().ok()?.uid())
 }
 
 /// Whether the kernel has `mount_setattr(2)`: a call with a descriptor that
@@ -8385,7 +8412,10 @@ int main(void) {
     /// when it can, and is refused with what is missing when it cannot: the
     /// box kernel ids unmapped (a container's `0 0 65536`), no
     /// `CAP_SYS_ADMIN` (a container's default set), no `mount_setattr(2)`
-    /// (a kernel before 5.12), or a map it cannot read.
+    /// (a kernel before 5.12), or a map it cannot read. A root daemon nested
+    /// in a rootless namespace can map 0 onto its parent's 0: a file the
+    /// kernel's root owns that does not show as uid 0 there says it is not
+    /// the kernel's root, and one that cannot be read keeps the refusal.
     #[cfg(target_os = "linux")]
     #[test]
     fn box_ids_follow_what_the_daemon_can_do() {
@@ -8398,6 +8428,7 @@ int main(void) {
             gid_map: Some(INIT),
             cap_eff: Some(u64::MAX),
             mount_setattr: true,
+            kernel_root_file_owner: Some(0),
         };
         assert_eq!(decide_box_ids(root), Ok(BoxIds::Kernel));
         assert_eq!(
@@ -8418,6 +8449,19 @@ int main(void) {
             }),
             Ok(BoxIds::Daemon),
             "root whose uid 0 is not the kernel's maps the box onto its own uid"
+        );
+        assert_eq!(
+            decide_box_ids(DaemonPowers {
+                uid_map: Some(SHORT),
+                gid_map: Some(SHORT),
+                cap_eff: Some(0),
+                mount_setattr: false,
+                kernel_root_file_owner: Some(65534),
+                ..root
+            }),
+            Ok(BoxIds::Daemon),
+            "root nested in a rootless namespace maps 0 onto its parent's 0, but the \
+             kernel's root is not mapped there, so the box takes the daemon's own uid"
         );
         let kernel_uid = format!("uid {}", config::BOX_KERNEL_UID);
         let kernel_gid = format!("gid {}", config::BOX_KERNEL_GID);
@@ -8457,6 +8501,15 @@ int main(void) {
                     ..root
                 },
                 vec![kernel_uid.as_str()],
+            ),
+            (
+                DaemonPowers {
+                    uid_map: Some(SHORT),
+                    gid_map: Some(SHORT),
+                    kernel_root_file_owner: None,
+                    ..root
+                },
+                vec![kernel_uid.as_str(), kernel_gid.as_str()],
             ),
         ] {
             let refusal = decide_box_ids(powers)
