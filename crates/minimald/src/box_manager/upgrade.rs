@@ -192,7 +192,7 @@ pub(crate) async fn complete_upgraded_records(store: &crate::store::StoreHandle)
         // bounded, so the daemon's start never waits on it for long: a record
         // whose completion runs past the bound is left as it is, and a later
         // start tries it again.
-        let completion = tokio::task::spawn_blocking(move || {
+        let completion = crate::traced::spawn_blocking(move || {
             let changed = complete_upgraded_record(&mut record);
             (changed, record)
         });
