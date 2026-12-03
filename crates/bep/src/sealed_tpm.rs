@@ -1,11 +1,11 @@
 //! The TPM that seals the key of Minimal's sealed store
 //! ([`sealed_items`](crate::sealed_items)).
 //!
-//! [`HostTpm`] reaches the TPM through the `tss-esapi` crate, in the process
-//! that needs the key. It runs no `tpm2-tools` command. The crate links the
-//! system's `tpm2-tss` libraries, which the static release build does not
-//! have, so the code is behind the `tpm-seal` cargo feature. A build
-//! without the feature has no TPM for the sealed store, and says so.
+//! [`HostTpm`] speaks to the TPM itself, in the process that needs the key:
+//! it writes each TPM 2.0 command to the device and reads the response. The
+//! `tpm2-protocol` crate encodes the commands and decodes the responses. No
+//! system library and no `tpm2-tools` command is involved, so every build
+//! has this backend.
 //!
 //! The key is the data of a sealed data object under the owner hierarchy's
 //! ECC storage key, the parent that the proxy's own TPM keys have
@@ -16,23 +16,48 @@
 //! unseal the key. The blob that [`TpmSeal::seal`] gives holds that value
 //! and the object's public and private parts.
 //!
+//! Each command is authorized with a password session: the authorization
+//! value goes to the TPM as it is, with no session key. The commands and
+//! the responses, the key among them, cross to the TPM in the clear, as
+//! they do for any local caller without an encrypted session.
+//!
 //! The device is the kernel's resource manager, `/dev/tpmrm0`. Linux
 //! distributions give it to root and to one group, often `tss`, so a user
 //! outside that group has no TPM here.
 
+use std::io::{Read as _, Write as _};
+
+use tpm2_protocol::basic::{TpmHandle, TpmUint16};
+use tpm2_protocol::constant::TPM_MAX_COMMAND_SIZE;
+use tpm2_protocol::data::{
+    Tpm2bAuth, Tpm2bData, Tpm2bDigest, Tpm2bPrivate, Tpm2bSensitiveCreate, Tpm2bSensitiveData,
+    TpmAlgId, TpmEccCurve, TpmRc, TpmRcBase, TpmRh, TpmSt, TpmaObject, TpmlPcrSelection,
+    TpmsAuthCommand, TpmsEccParms, TpmsEccPoint, TpmsKeyedhashParms, TpmsSensitiveCreate,
+    TpmtPublic, TpmtSymDefObject, TpmuPublicId, TpmuPublicParms, TpmuSymKeyBits, TpmuSymMode,
+};
+use tpm2_protocol::frame::{
+    TpmCreateCommand, TpmCreatePrimaryCommand, TpmCreatePrimaryResponse, TpmCreateResponse,
+    TpmFlushContextCommand, TpmFlushContextResponse, TpmFrame, TpmLoadCommand, TpmLoadResponse,
+    TpmResponse, TpmUnmarshalBody, TpmUnsealCommand, TpmUnsealResponse, tpm_marshal_command,
+};
+use tpm2_protocol::{TpmMarshal as _, TpmUnmarshal as _, TpmWriter};
+use zeroize::Zeroizing;
+
 use crate::sealed_items::{KEY_LEN, Key, TpmFailure, TpmSeal};
 
-/// The TPM device that a host's store uses.
-#[cfg_attr(
-    not(any(feature = "tpm-seal", test)),
-    expect(dead_code, reason = "only a build with `tpm-seal` asks the device")
-)]
-const DEVICE: &str = "/dev/tpmrm0";
+/// The length of the sealed object's authorization value: the digest
+/// length of its name algorithm, SHA-256.
+const AUTH_LEN: usize = 32;
+
+/// The length of the header of a TPM response: its tag, its size and its
+/// response code.
+const HEADER_LEN: usize = 10;
 
 /// The TPM of this host.
 #[derive(Debug, Clone)]
 pub struct HostTpm {
-    /// The TCTI, as `tpm2-tss` names it.
+    /// Where the TPM is, as `tpm2-tss` names it: `device:` and a path, or
+    /// `swtpm:host=` and a host, `,port=` and a port.
     tcti: String,
 }
 
@@ -48,243 +73,264 @@ impl HostTpm {
     pub fn at(tcti: impl Into<String>) -> Self {
         Self { tcti: tcti.into() }
     }
-
-    /// Why this process has no TPM device to use, or `None` when it opens
-    /// the device. A TCTI that is not the device is not checked here.
-    #[cfg_attr(
-        not(feature = "tpm-seal"),
-        expect(dead_code, reason = "only a build with `tpm-seal` asks the device")
-    )]
-    fn absent(&self) -> Option<TpmFailure> {
-        if self.tcti != crate::tpm::DEVICE_TCTI {
-            return None;
-        }
-        let opened = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(DEVICE);
-        match opened {
-            Ok(_) => None,
-            Err(err) => Some(device_failure(&err)),
-        }
-    }
 }
 
 /// The failure for a TPM device that did not open.
-#[cfg_attr(
-    not(any(feature = "tpm-seal", test)),
-    expect(dead_code, reason = "only a build with `tpm-seal` asks the device")
-)]
-fn device_failure(err: &std::io::Error) -> TpmFailure {
+fn device_failure(device: &str, err: &std::io::Error) -> TpmFailure {
     match err.kind() {
         std::io::ErrorKind::NotFound => {
-            TpmFailure::Absent(format!("This host has no TPM device at {DEVICE}"))
+            TpmFailure::Absent(format!("This host has no TPM device at {device}"))
         }
         std::io::ErrorKind::PermissionDenied => TpmFailure::Absent(format!(
-            "This user cannot open the TPM device {DEVICE}, which belongs to another user and group"
+            "This user cannot open the TPM device {device}, which belongs to another user and group"
         )),
-        _ => TpmFailure::Failed(format!("the TPM device {DEVICE} did not open: {err}")),
+        _ => TpmFailure::Failed(format!("the TPM device {device} did not open: {err}")),
     }
 }
 
-#[cfg(not(feature = "tpm-seal"))]
-impl TpmSeal for HostTpm {
-    fn seal(&self, _key: &[u8; KEY_LEN]) -> Result<Vec<u8>, TpmFailure> {
-        Err(not_built())
-    }
-
-    fn unseal(&self, _blob: &[u8]) -> Result<Key, TpmFailure> {
-        Err(not_built())
-    }
+fn failed(action: &str, err: impl std::fmt::Display) -> TpmFailure {
+    TpmFailure::Failed(format!("the TPM did not {action}: {err}"))
 }
 
-#[cfg(not(feature = "tpm-seal"))]
-fn not_built() -> TpmFailure {
-    TpmFailure::Absent("This build of Minimal does not use a TPM for its sealed store".into())
+fn not_a_blob() -> TpmFailure {
+    TpmFailure::Failed("the file is not a key that a TPM sealed for Minimal".into())
 }
 
-#[cfg(feature = "tpm-seal")]
-impl TpmSeal for HostTpm {
-    fn seal(&self, key: &[u8; KEY_LEN]) -> Result<Vec<u8>, TpmFailure> {
-        if let Some(absent) = self.absent() {
-            return Err(absent);
+/// The byte stream to a TPM.
+enum Transport {
+    /// A TPM character device. One write is one command, and one read is
+    /// its whole response.
+    Device(std::fs::File),
+    /// The command channel of an `swtpm`, which takes the same bytes.
+    Swtpm(std::net::TcpStream),
+}
+
+impl Transport {
+    fn open(tcti: &str) -> Result<Self, TpmFailure> {
+        if let Some(device) = tcti.strip_prefix("device:") {
+            return std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(device)
+                .map(Self::Device)
+                .map_err(|err| device_failure(device, &err));
         }
-        esapi::seal(&self.tcti, key)
+        let Some(conf) = tcti.strip_prefix("swtpm:") else {
+            return Err(failed("take its TCTI", tcti));
+        };
+        let mut host = "localhost";
+        let mut port: u16 = 2321;
+        for (name, value) in conf.split(',').filter_map(|pair| pair.split_once('=')) {
+            match name {
+                "host" => host = value,
+                "port" => port = value.parse().map_err(|err| failed("take its TCTI", err))?,
+                _ => {}
+            }
+        }
+        std::net::TcpStream::connect((host, port))
+            .map(Self::Swtpm)
+            .map_err(|err| failed("answer", err))
     }
 
-    fn unseal(&self, blob: &[u8]) -> Result<Key, TpmFailure> {
-        if let Some(absent) = self.absent() {
-            return Err(absent);
+    /// Sends one command, and gives the response to it.
+    fn transmit(&mut self, command: &[u8]) -> std::io::Result<Zeroizing<Vec<u8>>> {
+        let mut response = Zeroizing::new(vec![0u8; TPM_MAX_COMMAND_SIZE]);
+        let len = match self {
+            Self::Device(device) => {
+                device.write_all(command)?;
+                device.read(&mut response)?
+            }
+            Self::Swtpm(stream) => {
+                stream.write_all(command)?;
+                let mut header = [0u8; HEADER_LEN];
+                stream.read_exact(&mut header)?;
+                let [_, _, s0, s1, s2, s3, ..] = header;
+                let size = u32::from_be_bytes([s0, s1, s2, s3]);
+                let (head, body) = response.split_at_mut(HEADER_LEN);
+                head.copy_from_slice(&header);
+                let body = usize::try_from(size)
+                    .ok()
+                    .and_then(|size| size.checked_sub(HEADER_LEN))
+                    .and_then(|len| body.get_mut(..len))
+                    .ok_or(std::io::ErrorKind::InvalidData)?;
+                stream.read_exact(body)?;
+                HEADER_LEN + body.len()
+            }
+        };
+        response.truncate(len);
+        Ok(response)
+    }
+
+    /// Runs `command`, and gives the body of the response. `auth` is the
+    /// authorization value of the command's one handle that needs it, sent
+    /// in a password session.
+    fn run<C: TpmFrame, R: TpmUnmarshalBody>(
+        &mut self,
+        action: &str,
+        command: &C,
+        auth: Option<&[u8]>,
+    ) -> Result<R, TpmFailure> {
+        let failed = |err: &dyn std::fmt::Display| failed(action, err);
+        let sessions = match auth {
+            Some(auth) => vec![TpmsAuthCommand {
+                session_handle: TpmHandle::new(TpmRh::Pw.value()),
+                hmac: Tpm2bAuth::try_from(auth).map_err(|err| failed(&err))?,
+                ..TpmsAuthCommand::default()
+            }],
+            None => Vec::new(),
+        };
+        let tag = if sessions.is_empty() {
+            TpmSt::NoSessions
+        } else {
+            TpmSt::Sessions
+        };
+        let mut frame = Zeroizing::new([0u8; TPM_MAX_COMMAND_SIZE]);
+        let mut writer = TpmWriter::new(frame.as_mut_slice());
+        tpm_marshal_command(command, tag, &sessions, &mut writer).map_err(|err| failed(&err))?;
+        let response = self
+            .transmit(writer.as_bytes())
+            .map_err(|err| failed(&err))?;
+        let response = TpmResponse::cast(&response).map_err(|err| failed(&err))?;
+        let rc = response.rc().map_err(|err| failed(&err))?;
+        if rc != TpmRc::Fmt0(TpmRcBase::Success) {
+            return Err(failed(&rc));
         }
-        esapi::unseal(&self.tcti, blob)
+        response.unmarshal().map_err(|err| failed(&err))
     }
 }
 
-#[cfg(feature = "tpm-seal")]
-mod esapi {
-    use std::str::FromStr as _;
+/// The owner hierarchy's ECC storage key.
+fn storage_template() -> TpmtPublic {
+    TpmtPublic {
+        object_type: TpmAlgId::Ecc,
+        name_alg: TpmAlgId::Sha256,
+        object_attributes: TpmaObject::FIXED_TPM
+            | TpmaObject::FIXED_PARENT
+            | TpmaObject::SENSITIVE_DATA_ORIGIN
+            | TpmaObject::USER_WITH_AUTH
+            | TpmaObject::NO_DA
+            | TpmaObject::RESTRICTED
+            | TpmaObject::DECRYPT,
+        parameters: TpmuPublicParms::Ecc(TpmsEccParms {
+            symmetric: TpmtSymDefObject {
+                algorithm: TpmAlgId::Aes,
+                key_bits: TpmuSymKeyBits::Aes(TpmUint16::new(128)),
+                mode: TpmuSymMode::Aes(TpmAlgId::Cfb),
+            },
+            curve_id: TpmEccCurve::NistP256,
+            ..TpmsEccParms::default()
+        }),
+        unique: TpmuPublicId::Ecc(TpmsEccPoint::default()),
+        ..TpmtPublic::default()
+    }
+}
 
-    use tss_esapi::attributes::ObjectAttributesBuilder;
-    use tss_esapi::handles::{KeyHandle, ObjectHandle};
-    use tss_esapi::interface_types::algorithm::{HashingAlgorithm, PublicAlgorithm};
-    use tss_esapi::interface_types::ecc::EccCurve;
-    use tss_esapi::interface_types::resource_handles::Hierarchy;
-    use tss_esapi::interface_types::session_handles::AuthSession;
-    use tss_esapi::structures::{
-        Auth, Digest, EccPoint, KeyedHashScheme, Private, Public, PublicBuilder,
-        PublicEccParametersBuilder, PublicKeyedHashParameters, SensitiveData,
-        SymmetricDefinitionObject,
-    };
-    use tss_esapi::traits::{Marshall as _, UnMarshall as _};
-    use tss_esapi::{Context, TctiNameConf};
-    use zeroize::Zeroizing;
+/// A sealed data object that cannot leave this TPM or its parent.
+fn sealed_template() -> TpmtPublic {
+    TpmtPublic {
+        object_type: TpmAlgId::KeyedHash,
+        name_alg: TpmAlgId::Sha256,
+        object_attributes: TpmaObject::FIXED_TPM
+            | TpmaObject::FIXED_PARENT
+            | TpmaObject::USER_WITH_AUTH
+            | TpmaObject::NO_DA,
+        parameters: TpmuPublicParms::KeyedHash(TpmsKeyedhashParms::default()),
+        unique: TpmuPublicId::KeyedHash(Tpm2bDigest::default()),
+        ..TpmtPublic::default()
+    }
+}
 
-    use super::{KEY_LEN, Key, TpmFailure};
+/// A TPM with its storage key loaded. The storage key is flushed when this
+/// drops, because a TPM with no resource manager keeps what a caller
+/// leaves.
+struct Session {
+    tpm: Transport,
+    storage: TpmHandle,
+}
 
-    /// The length of the object's authorization value: the digest length
-    /// of its name algorithm, SHA-256.
-    const AUTH_LEN: usize = 32;
-
-    fn failed(action: &str, err: impl std::fmt::Display) -> TpmFailure {
-        TpmFailure::Failed(format!("the TPM did not {action}: {err}"))
+impl Session {
+    fn open(mut tpm: Transport) -> Result<Self, TpmFailure> {
+        let command = TpmCreatePrimaryCommand {
+            handles: [TpmHandle::new(TpmRh::Owner.value())],
+            in_public: storage_template().into(),
+            ..TpmCreatePrimaryCommand::default()
+        };
+        let made: TpmCreatePrimaryResponse =
+            tpm.run("make its storage key", &command, Some(&[]))?;
+        let [storage] = made.handles;
+        Ok(Self { tpm, storage })
     }
 
-    /// The owner hierarchy's ECC storage key.
-    fn storage_template() -> Result<Public, TpmFailure> {
-        let attributes = ObjectAttributesBuilder::new()
-            .with_fixed_tpm(true)
-            .with_fixed_parent(true)
-            .with_sensitive_data_origin(true)
-            .with_user_with_auth(true)
-            .with_no_da(true)
-            .with_restricted(true)
-            .with_decrypt(true)
-            .build()
-            .map_err(|err| failed("take the storage key template", err))?;
-        let parameters = PublicEccParametersBuilder::new_restricted_decryption_key(
-            SymmetricDefinitionObject::AES_128_CFB,
-            EccCurve::NistP256,
-        )
-        .build()
-        .map_err(|err| failed("take the storage key template", err))?;
-        PublicBuilder::new()
-            .with_public_algorithm(PublicAlgorithm::Ecc)
-            .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
-            .with_object_attributes(attributes)
-            .with_ecc_parameters(parameters)
-            .with_ecc_unique_identifier(EccPoint::default())
-            .build()
-            .map_err(|err| failed("take the storage key template", err))
-    }
-
-    /// A sealed data object that cannot leave this TPM or its parent.
-    fn sealed_template() -> Result<Public, TpmFailure> {
-        let attributes = ObjectAttributesBuilder::new()
-            .with_fixed_tpm(true)
-            .with_fixed_parent(true)
-            .with_user_with_auth(true)
-            .with_no_da(true)
-            .build()
-            .map_err(|err| failed("take the sealed object template", err))?;
-        PublicBuilder::new()
-            .with_public_algorithm(PublicAlgorithm::KeyedHash)
-            .with_name_hashing_algorithm(HashingAlgorithm::Sha256)
-            .with_object_attributes(attributes)
-            .with_keyed_hash_parameters(PublicKeyedHashParameters::new(KeyedHashScheme::Null))
-            .with_keyed_hash_unique_identifier(Digest::default())
-            .build()
-            .map_err(|err| failed("take the sealed object template", err))
-    }
-
-    /// A context on the TPM, with its storage key loaded. The storage key
-    /// is flushed when this drops, because a TPM with no resource manager
-    /// keeps what a context leaves.
-    struct Session {
-        context: Context,
-        storage: KeyHandle,
-    }
-
-    impl Session {
-        fn open(tcti: &str) -> Result<Self, TpmFailure> {
-            let conf = TctiNameConf::from_str(tcti).map_err(|err| failed("take its TCTI", err))?;
-            let mut context = Context::new(conf).map_err(|err| failed("answer", err))?;
-            context.set_sessions((Some(AuthSession::Password), None, None));
-            let storage = context
-                .create_primary(
-                    Hierarchy::Owner,
-                    storage_template()?,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-                .map_err(|err| failed("make its storage key", err))?
-                .key_handle;
-            Ok(Self { context, storage })
+    fn flush(&mut self, handle: TpmHandle) {
+        let command = TpmFlushContextCommand {
+            handles: [],
+            flush_handle: handle,
+        };
+        let flushed: Result<TpmFlushContextResponse, _> =
+            self.tpm.run("flush what it loaded", &command, None);
+        if let Err(err) = flushed {
+            tracing::debug!(?err, "the TPM kept an object of the sealed store");
         }
+    }
 
-        /// The data of the sealed object in `public` and `private`.
-        fn unseal(
-            &mut self,
-            auth: &Auth,
-            public: Public,
-            private: Private,
-        ) -> Result<Key, TpmFailure> {
-            let object = self
-                .context
-                .load(self.storage, private, public)
-                .map_err(|err| failed("load the sealed key", err))?;
-            let handle = ObjectHandle::from(object);
-            let unsealed = self
-                .context
-                .tr_set_auth(handle, auth.clone())
-                .and_then(|()| self.context.unseal(handle));
-            let _ = self.context.flush_context(handle);
-            let data: SensitiveData = unsealed.map_err(|err| failed("unseal the key", err))?;
-            let data = Zeroizing::new(data.value().to_vec());
-            let key: [u8; KEY_LEN] = data.as_slice().try_into().map_err(|_| {
+    /// The data of the sealed object in `public` and `private`.
+    fn unseal(
+        &mut self,
+        auth: &[u8],
+        public: TpmtPublic,
+        private: Tpm2bPrivate,
+    ) -> Result<Key, TpmFailure> {
+        let command = TpmLoadCommand {
+            handles: [self.storage],
+            in_private: private,
+            in_public: public.into(),
+        };
+        let loaded: TpmLoadResponse = self.tpm.run("load the sealed key", &command, Some(&[]))?;
+        let [object] = loaded.handles;
+        let command = TpmUnsealCommand { handles: [object] };
+        let unsealed: Result<TpmUnsealResponse, _> =
+            self.tpm.run("unseal the key", &command, Some(auth));
+        self.flush(object);
+        let key = <[u8; KEY_LEN]>::try_from(&*unsealed?.out_data)
+            .ok()
+            .ok_or_else(|| {
                 TpmFailure::Failed("the TPM unsealed data that is not the store's key".into())
             })?;
-            Ok(Zeroizing::new(key))
-        }
+        Ok(Zeroizing::new(key))
     }
+}
 
-    impl Drop for Session {
-        fn drop(&mut self) {
-            let _ = self.context.flush_context(self.storage.into());
-        }
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.flush(self.storage);
     }
+}
 
-    fn not_a_blob() -> TpmFailure {
-        TpmFailure::Failed("the file is not a key that a TPM sealed for Minimal".into())
-    }
-
-    pub(super) fn seal(tcti: &str, key: &[u8; KEY_LEN]) -> Result<Vec<u8>, TpmFailure> {
-        let mut auth_value = Zeroizing::new([0u8; AUTH_LEN]);
-        getrandom::fill(auth_value.as_mut())
+impl TpmSeal for HostTpm {
+    fn seal(&self, key: &[u8; KEY_LEN]) -> Result<Vec<u8>, TpmFailure> {
+        let mut auth = Zeroizing::new([0u8; AUTH_LEN]);
+        getrandom::fill(auth.as_mut())
             .map_err(|err| TpmFailure::Failed(format!("the random source failed: {err}")))?;
-        let auth = Auth::try_from(auth_value.to_vec())
-            .map_err(|err| failed("take the authorization", err))?;
-        let data =
-            SensitiveData::try_from(key.to_vec()).map_err(|err| failed("take the key", err))?;
 
-        let mut session = Session::open(tcti)?;
-        let created = session
-            .context
-            .create(
-                session.storage,
-                sealed_template()?,
-                Some(auth.clone()),
-                Some(data),
-                None,
-                None,
-            )
-            .map_err(|err| failed("seal the key", err))?;
+        let mut session = Session::open(Transport::open(&self.tcti)?)?;
+        let command = TpmCreateCommand {
+            handles: [session.storage],
+            in_sensitive: Tpm2bSensitiveCreate::from(TpmsSensitiveCreate {
+                user_auth: Tpm2bAuth::try_from(auth.as_slice())
+                    .map_err(|err| failed("take the authorization", err))?,
+                data: Tpm2bSensitiveData::try_from(key.as_slice())
+                    .map_err(|err| failed("take the key", err))?,
+            }),
+            in_public: sealed_template().into(),
+            outside_info: Tpm2bData::default(),
+            creation_pcr: TpmlPcrSelection::default(),
+        };
+        let created: TpmCreateResponse = session.tpm.run("seal the key", &command, Some(&[]))?;
         // The TPM is usable when it also loads and unseals what it made.
         let opened = session.unseal(
-            &auth,
-            created.out_public.clone(),
-            created.out_private.clone(),
+            auth.as_slice(),
+            created.out_public.inner.clone(),
+            created.out_private,
         )?;
         if opened.as_slice() != key.as_slice() {
             return Err(TpmFailure::Failed(
@@ -292,27 +338,37 @@ mod esapi {
             ));
         }
 
-        let public = created
+        let mut public = [0u8; TPM_MAX_COMMAND_SIZE];
+        let mut writer = TpmWriter::new(&mut public);
+        created
             .out_public
-            .marshall()
+            .inner
+            .marshal(&mut writer)
             .map_err(|err| failed("encode the sealed key", err))?;
+        let public = writer.as_bytes();
         let public_len = u16::try_from(public.len()).map_err(|_| not_a_blob())?;
-        let mut blob = auth_value.to_vec();
+        let mut blob = auth.to_vec();
         blob.extend_from_slice(&public_len.to_be_bytes());
-        blob.extend_from_slice(&public);
-        blob.extend_from_slice(created.out_private.value());
+        blob.extend_from_slice(public);
+        blob.extend_from_slice(&created.out_private);
         Ok(blob)
     }
 
-    pub(super) fn unseal(tcti: &str, blob: &[u8]) -> Result<Key, TpmFailure> {
+    fn unseal(&self, blob: &[u8]) -> Result<Key, TpmFailure> {
+        // A host with no TPM says so, whatever the file holds.
+        let tpm = Transport::open(&self.tcti)?;
         let (auth, rest) = blob.split_at_checked(AUTH_LEN).ok_or_else(not_a_blob)?;
         let (len, rest) = rest.split_at_checked(2).ok_or_else(not_a_blob)?;
         let len = usize::from(u16::from_be_bytes([len[0], len[1]]));
         let (public, private) = rest.split_at_checked(len).ok_or_else(not_a_blob)?;
-        let auth = Auth::try_from(auth.to_vec()).map_err(|_| not_a_blob())?;
-        let public = Public::unmarshall(public).map_err(|_| not_a_blob())?;
-        let private = Private::try_from(private.to_vec()).map_err(|_| not_a_blob())?;
-        Session::open(tcti)?.unseal(&auth, public, private)
+        let (public, rest) = TpmtPublic::unmarshal(public).ok().ok_or_else(not_a_blob)?;
+        if !rest.is_empty() {
+            return Err(not_a_blob());
+        }
+        let private = Tpm2bPrivate::try_from(private)
+            .ok()
+            .ok_or_else(not_a_blob)?;
+        Session::open(tpm)?.unseal(auth, public, private)
     }
 }
 
@@ -324,28 +380,29 @@ mod tests {
     fn a_tpm_device_that_does_not_open_says_why() {
         let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
         assert_eq!(
-            device_failure(&missing),
+            device_failure("/dev/tpmrm0", &missing),
             TpmFailure::Absent("This host has no TPM device at /dev/tpmrm0".into())
         );
         let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         assert_eq!(
-            device_failure(&denied),
+            device_failure("/dev/tpmrm0", &denied),
             TpmFailure::Absent(
                 "This user cannot open the TPM device /dev/tpmrm0, which belongs to another user and group".into()
             )
         );
         // A device that is there and fails is not a host with no TPM.
         let busy = std::io::Error::from(std::io::ErrorKind::ResourceBusy);
-        assert!(matches!(device_failure(&busy), TpmFailure::Failed(_)));
+        assert!(matches!(
+            device_failure("/dev/tpmrm0", &busy),
+            TpmFailure::Failed(_)
+        ));
     }
 
-    #[cfg(not(feature = "tpm-seal"))]
     #[test]
-    fn a_build_without_the_tpm_backend_says_so() {
-        let tpm = HostTpm::device();
-        let absent = TpmFailure::Absent(
-            "This build of Minimal does not use a TPM for its sealed store".into(),
-        );
+    fn a_host_with_no_tpm_device_has_no_tpm() {
+        let tpm = HostTpm::at("device:/nonexistent/tpmrm0");
+        let absent =
+            TpmFailure::Absent("This host has no TPM device at /nonexistent/tpmrm0".into());
         assert_eq!(tpm.seal(&[0; KEY_LEN]), Err(absent.clone()));
         assert_eq!(tpm.unseal(&[]).map(|_| ()), Err(absent));
     }

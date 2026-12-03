@@ -1,9 +1,8 @@
-//! Minimal's sealed store against a TPM, through `tss-esapi`.
+//! Minimal's sealed store against a TPM.
 //!
-//! Each test starts an `swtpm` of its own, so it needs `swtpm` on `PATH`
-//! and the `tpm2-tss` libraries with their `swtpm` TCTI. No test needs
-//! `tpm2-tools`. The tests are ignored by default, and this file builds
-//! only with the `tpm-seal` feature. `just test-tpm-seal` runs them.
+//! Each test starts an `swtpm` of its own, so it needs `swtpm` on `PATH`.
+//! No test needs `tpm2-tools` or the `tpm2-tss` libraries. The tests are
+//! ignored by default. `just test-tpm-seal` runs them.
 //!
 //! * `the_tpm_seals_the_store_key_and_opens_it_after_a_restart` stores an
 //!   item, and reads it from a second store over the same files, before

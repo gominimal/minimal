@@ -667,21 +667,13 @@ test-ignored: _nextest
 test-tpm: _nextest
     scripts/bep-tpm-integration.sh
 
-# The sealed store's TPM backend is behind `bep`'s `tpm-seal` feature, which
-# links the system's tpm2-tss (libtss2-dev), so no workspace recipe builds it.
-# CI: ci-linux-native, through scripts/bep-tpm-integration.sh.
+# CI: ci-linux-native, through scripts/bep-tpm-integration.sh (`just test-tpm`),
+# which runs the same proofs among its own.
 #
-# The sealed store's TPM proofs, each against a swtpm of its own (needs swtpm and libtss2-dev).
+# The sealed store's TPM proofs, each against a swtpm of its own (needs swtpm).
 [linux]
 test-tpm-seal: _nextest
     scripts/bep-tpm-seal.sh
-
-# CI: none. The default clippy does not build the `tpm-seal` feature.
-#
-# Clippy over `bep` with the sealed store's TPM backend, warnings denied (needs libtss2-dev).
-[linux]
-clippy-tpm-seal:
-    cargo clippy -p bep --features tpm-seal --all-targets --locked -- -D warnings
 
 # COST: the first run compiles the workspace under emulation and can take an
 # hour+; later runs are incremental. HOME=/tmp: the container has no HOME.

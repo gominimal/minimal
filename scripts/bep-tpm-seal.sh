@@ -2,24 +2,23 @@
 # Run the TPM proofs of Minimal's sealed store:
 # crates/bep/tests/sealed_store_tpm_integration.rs.
 #
-# The proofs are #[ignore] and build only with the `tpm-seal` feature of
-# `bep`, which links the system's tpm2-tss libraries through `tss-esapi`.
-# Each proof starts a userspace swtpm of its own and reaches it over its
-# TCP TCTI. Needs `swtpm` on PATH and the tpm2-tss development files
-# (Debian and Ubuntu: `apt-get install swtpm swtpm-tools libtss2-dev`).
-# Needs no tpm2-tools.
+# The proofs are #[ignore]. Each proof starts a userspace swtpm of its own
+# and sends its commands to the swtpm's TCP port. Needs `swtpm` on PATH
+# (Debian and Ubuntu: `apt-get install swtpm swtpm-tools`). Needs no
+# tpm2-tools and no tpm2-tss library.
 #
-# scripts/bep-tpm-integration.sh runs this script after its own proofs, so
-# the CI lane ci-linux-native runs it; `just test-tpm-seal` runs it here.
+# The file name ends in `_tpm_integration`, so scripts/bep-tpm-integration.sh
+# runs the same proofs, and the CI lane ci-linux-native with it. That script
+# also needs tpm2-tools; `just test-tpm-seal` runs these proofs alone.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
 if ! command -v swtpm >/dev/null; then
-    echo "error: swtpm is not on PATH. On Debian and Ubuntu: sudo apt-get install swtpm swtpm-tools libtss2-dev" >&2
+    echo "error: swtpm is not on PATH. On Debian and Ubuntu: sudo apt-get install swtpm swtpm-tools" >&2
     exit 1
 fi
 
 # --no-tests=fail reds the run if the filter ever matches nothing.
-cargo nextest run -p bep --features tpm-seal --locked --profile ci \
+cargo nextest run -p bep --locked --profile ci \
     --run-ignored all --no-tests=fail -E 'binary(sealed_store_tpm_integration)'

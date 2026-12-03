@@ -596,11 +596,10 @@ directory. Only your user can read the directory and its files. This
 section is here for the same reason as the last: the setting below is in
 `config.toml`.
 
-A build with the `tpm-seal` feature seals that key with the host's TPM 2.0,
-when your user can open `/dev/tpmrm0`. The key then opens only on this
-machine, so a copy of the files is of no use on another one. A program
-running as your user can still ask the TPM to open it. The release
-binaries do not carry this feature yet, so they find no TPM.
+Minimal seals that key with the host's TPM 2.0, when your user can open
+`/dev/tpmrm0`. The key then opens only on this machine, so a copy of the
+files is of no use on another one. A program running as your user can
+still ask the TPM to open it.
 
 With no TPM, Minimal refuses to keep a secret until you choose the other
 place for the key, a file beside the items:
