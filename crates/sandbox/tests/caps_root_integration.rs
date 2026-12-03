@@ -51,6 +51,16 @@
 //!   such a file through the descriptor it inherits, and a pipe and a pty
 //!   slave still open again as `/dev/stdout`.
 //!
+//! * `boxes_take_a_patch_whose_mount_point_is_missing` — a session patch
+//!   whose mount point is missing in the session's home: the box launches and
+//!   the mount point is made in the home, which under a root daemon is an
+//!   idmapped bind where only the box's filesystem ids can make an entry.
+//!
+//! * `boxes_take_a_read_only_file_below_a_rootfs_directory` — under a root
+//!   daemon, a read-only host file whose mount point is missing below a rootfs
+//!   directory: the box launches and the mount point is made in the rootfs
+//!   before the launch.
+//!
 //! These proofs launch a real box, which needs the unprivileged user namespace
 //! every sandbox starts by unsharing. A host that would deny it (stock Ubuntu
 //! 24.04 restricts it for unconfined processes) cannot run them at all, so they
@@ -575,18 +585,32 @@ async fn box_report(plan: NetPlan) -> BTreeMap<String, String> {
             std::iter::empty::<(&str, &str)>(),
         )
         .expect("building the probe command");
+    // stdin is /dev/null and stderr a pipe, not this test's own: the launch
+    // gives the box's streams to the box uid, and the test's are not the box's.
+    let null = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+        .expect("opening /dev/null for the probe's stdin");
+    command.stdin(hakoniwa::Stdio::from(null));
     command.stdout(hakoniwa::Stdio::MakePipe);
+    command.stderr(hakoniwa::Stdio::MakePipe);
     let child = command.spawn().expect("spawning the probe in the box");
 
     let ended = read_and_reap(child, PROBE_DEADLINE).await;
+    let probe_err = ended.err;
     let report = ended.out;
     let status = ended
         .status
-        .unwrap_or_else(|| panic!("the probe in the box did not end in time\nreport: {report}"))
+        .unwrap_or_else(|| {
+            panic!(
+                "the probe in the box did not end in time\nreport: {report}\nstderr: {probe_err}"
+            )
+        })
         .expect("waiting for the probe in the box");
     assert!(
         status.success(),
-        "the probe in the box failed: {status:?}\nreport: {report}"
+        "the probe in the box failed: {status:?}\nreport: {report}\nstderr: {probe_err}"
     );
 
     let mut report = parse_report(&report);
@@ -1377,6 +1401,167 @@ async fn boxes_leave_a_regular_file_stream_as_it_is() {
         on_pipe.out, "reopened\n",
         "the line written through /dev/stdout"
     );
+}
+
+/// A launch of the capability probe in a box whose configuration is passed
+/// through `configure` first, built from the production launch path. Hands
+/// back how the probe ended, the box's rootfs on the host, and the values that
+/// keep the box's directories alive until the caller has read them.
+async fn launch_configured_probe(
+    configure: impl FnOnce(Config, &Path) -> Config,
+) -> (Ended, PathBuf, Box<dyn std::any::Any>) {
+    let base_dir = base_dir();
+    let no_base_dir = format!("base temp dir under {}", base_dir.display());
+    let base = tempfile::tempdir_in(&base_dir).expect(&no_base_dir);
+    let probe = compile_cap_probe(base.path());
+    let source = base.path().join("rootfs-src");
+    probe_rootfs(&source, &probe);
+
+    // The name the socket room in `BELOW_BASE` is sized for.
+    let config = Config::new("cap-probe")
+        .with_rootfs(std::iter::once(SandboxMapped::Dir(source)))
+        .with_dns(false)
+        .with_plan(NetPlan::host());
+    let config = configure(config, base.path());
+    let no_sandbox_dir = format!("sandbox temp dir under {}", base_dir.display());
+    let sandbox_base = tempfile::tempdir_in(&base_dir).expect(&no_sandbox_dir);
+    let mut sandbox = config
+        .build(sandbox_base.path().join("sandbox"), ())
+        .await
+        .expect("building the box");
+    let plan = sandbox.built_in_plan();
+    let container = sandbox
+        .new_container(&plan)
+        .expect("building the box's container");
+    let mut command = sandbox
+        .command(
+            &container,
+            "/usr/bin/probe",
+            [""; 0],
+            std::iter::empty::<(&str, &str)>(),
+        )
+        .expect("building the probe command");
+    let null = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+        .expect("opening /dev/null for the probe's stdin");
+    command.stdin(hakoniwa::Stdio::from(null));
+    command.stdout(hakoniwa::Stdio::MakePipe);
+    command.stderr(hakoniwa::Stdio::MakePipe);
+    let child = command.spawn().expect("spawning the probe in the box");
+    let ended = read_and_reap(child, PROBE_DEADLINE).await;
+    let rootfs = sandbox.rootfs();
+    (ended, rootfs, Box::new((sandbox, sandbox_base, base)))
+}
+
+/// Asserts the probe in a box ran to a clean end: the launch, and every mount
+/// point it made, worked.
+fn assert_probe_ran(ended: &Ended, what: &str) {
+    let status = ended.status.as_ref().unwrap_or_else(|| {
+        panic!(
+            "{what}: the probe did not end in time\nstdout: {:?}\nstderr: {:?}",
+            ended.out, ended.err
+        )
+    });
+    let status = status.as_ref().expect("waiting for the probe in the box");
+    assert!(
+        status.success(),
+        "{what}: the box must launch and run its program: {status:?}\nstderr: {:?}",
+        ended.err
+    );
+}
+
+/// A session patch whose mount point does not exist yet in the session's
+/// home is made at launch, and the box runs. The home is an idmapped bind
+/// under a root daemon that maps only the box's ids, so the namespace's root
+/// cannot own a new entry there and the kernel refuses its create with
+/// `EOVERFLOW`; the launch closure makes the entry again under the box's
+/// filesystem ids. Under an unprivileged daemon the first create works, and
+/// the same proof holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boxes_take_a_patch_whose_mount_point_is_missing() {
+    if let Some(reason) = sandbox::user_namespaces_restriction() {
+        eprintln!(
+            "skipping boxes_take_a_patch_whose_mount_point_is_missing: this host \
+             denies the unprivileged user namespace every sandbox starts by \
+             unsharing: {reason}"
+        );
+        return;
+    }
+    announce_to_the_runner("boxes_take_a_patch_whose_mount_point_is_missing");
+
+    let trees = tempfile::tempdir_in(base_dir()).expect("a temp dir for the session's trees");
+    let home = trees.path().join("home");
+    let working = trees.path().join("working");
+    let outside = trees.path().join("outside");
+    for dir in [&home, &working, &outside] {
+        std::fs::create_dir_all(dir).expect("creating a session tree");
+    }
+    let patch = outside.join("patch");
+    std::fs::write(&patch, b"patched\n").expect("the patch's source");
+    let mapping = common::FsMapping {
+        host_path: patch.to_str().expect("a UTF-8 path").to_string(),
+        sandbox_path: Some("/home/patch-dir/patched".to_string()),
+        read_only: true,
+        is_file: true,
+        create_if_missing: false,
+    };
+    let (session_home, session_working) = (home.clone(), working.clone());
+    let (ended, _rootfs, keep_alive) = launch_configured_probe(move |config, _| {
+        config.with_session_dirs_mapped(session_home, session_working, vec![mapping])
+    })
+    .await;
+    assert_probe_ran(&ended, "a box with a patch whose mount point is missing");
+    assert!(
+        home.join("patch-dir").join("patched").is_file(),
+        "the patch's mount point was made in the session's home"
+    );
+    drop(keep_alive);
+}
+
+/// A read-only host file (`read_only_files`, a build box's) whose mount point
+/// does not exist yet below a rootfs directory is made before the launch, and
+/// the box runs. Under a root daemon the rootfs directories are idmapped binds
+/// that map only the box's ids, so hakoniwa, which makes a missing mount point
+/// as the namespace's root, would be refused; the daemon makes it in the
+/// rootfs first. An unprivileged daemon leaves the mount point to hakoniwa, and
+/// this proof is for the root daemon only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn boxes_take_a_read_only_file_below_a_rootfs_directory() {
+    if let Some(reason) = sandbox::user_namespaces_restriction() {
+        eprintln!(
+            "skipping boxes_take_a_read_only_file_below_a_rootfs_directory: this \
+             host denies the unprivileged user namespace every sandbox starts by \
+             unsharing: {reason}"
+        );
+        return;
+    }
+    if !nix::unistd::geteuid().is_root() {
+        eprintln!(
+            "skipping boxes_take_a_read_only_file_below_a_rootfs_directory: the \
+             mount point is made ahead of the launch only under a root daemon"
+        );
+        return;
+    }
+    announce_to_the_runner("boxes_take_a_read_only_file_below_a_rootfs_directory");
+
+    let (ended, rootfs, keep_alive) = launch_configured_probe(|config, base| {
+        let host = base.join("ro-source");
+        std::fs::write(&host, b"read-only\n").expect("the read-only file's source");
+        config.with_read_only_file(host, "/usr/lib/ro-probe-file")
+    })
+    .await;
+    assert_probe_ran(&ended, "a box with a read-only file below /usr/lib");
+    assert!(
+        rootfs
+            .join("usr")
+            .join("lib")
+            .join("ro-probe-file")
+            .is_file(),
+        "the read-only file's mount point was made in the box's rootfs"
+    );
+    drop(keep_alive);
 }
 
 /// What every box's report must show: the unprivileged box uid and gid, the
