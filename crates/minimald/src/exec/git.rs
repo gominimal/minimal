@@ -85,26 +85,31 @@ pub(super) async fn handle_git_receive(
         };
 
         let working = paths.working.as_utf8_path().as_std_path().to_path_buf();
-        // A `.git` of any kind (a directory, a file, a symlink, a dangling
-        // one) is the box's; only a workspace with none at all gets a new
-        // repository.
-        let no_repository = matches!(
-            tokio::fs::symlink_metadata(working.join(".git")).await,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound
-        );
-        if no_repository {
-            // The first push to populate the workspace: create an empty
-            // repository for it.
-            let mut init = tokio::process::Command::new("git");
-            init.arg("init").current_dir(&working);
-            for name in pack_drop_env() {
-                init.env_remove(name);
+        let init = {
+            let working = working.clone();
+            crate::traced::spawn_blocking(move || {
+                init_if_absent(&working, crate::box_git::git_supported)
+            })
+            .await
+        };
+        match init {
+            Ok(Ok(())) => {}
+            Ok(Err(InitError::Refused(refusal))) => {
+                tracing::warn!(
+                    %refusal,
+                    detail = refusal.detail().unwrap_or_default(),
+                    "git-receive-pack rejected"
+                );
+                refuse_repository(&channel, &refusal).await;
+                return;
             }
-            init.envs(crate::box_git::init_env());
-            let res = init.output().await;
-            if let Err(e) = res {
+            Ok(Err(InitError::Failed(e))) => {
                 tracing::warn!(error = %e, "git init failed");
-                channel.close().await.unwrap();
+                let _ = channel.close().await;
+                return;
+            }
+            Err(_) => {
+                let _ = channel.close().await;
                 return;
             }
         }
@@ -312,9 +317,12 @@ pub(super) const POST_RECEIVE: &str = r#"#!/bin/sh
                 g() { git --git-dir="$GIT_DIR_ABS" --work-tree="$WORK_TREE" "$@"; }
                 # The settings receive-pack was started with (no system or user
                 # configuration, no program the repository names) are in the
-                # environment, so every g below inherits them. A diff also
-                # leaves submodules out: their repositories are not checked.
-                nx="--no-ext-diff --no-textconv --ignore-submodules=all"
+                # environment, so every g below inherits them. A diff never
+                # looks into a submodule (its repository is not checked): the
+                # work tree diff leaves submodules out, and the index diff
+                # compares only the commit each gitlink records, which needs
+                # no submodule repository.
+                nx="--no-ext-diff --no-textconv"
                 # The branch currently checked out in the worktree, and
                 # whether HEAD resolves to a commit (`born`). The first push
                 # into a fresh workspace has no commit on HEAD, so the first
@@ -373,7 +381,8 @@ pub(super) const POST_RECEIVE: &str = r#"#!/bin/sh
                     # post-receive runs after the ref has already moved, so a
                     # plain `diff --cached` (index vs the NEW tip) would flag
                     # the pushed delta itself and skip every checkout.
-                    if ! g diff --quiet $nx "$old" || ! g diff --cached --quiet $nx "$old"; then
+                    if ! g diff --quiet $nx --ignore-submodules=all "$old" ||
+                        ! g diff --cached --quiet $nx --ignore-submodules=dirty "$old"; then
                         echo "remote worktree has uncommitted changes; skipping checkout of $branch" >&2
                         continue
                     fi
@@ -397,6 +406,38 @@ fn pack_env(repo: &BoxRepo, hooks_path: &str) -> BTreeMap<String, String> {
 /// ([`REMOVED_ENV`]).
 fn pack_drop_env() -> BTreeSet<String> {
     REMOVED_ENV.iter().map(|name| (*name).to_owned()).collect()
+}
+
+/// Why a push's workspace got no new repository.
+#[derive(Debug)]
+enum InitError {
+    /// The host's git is not one the daemon uses.
+    Refused(Refusal),
+    /// `git init` could not be started.
+    Failed(std::io::Error),
+}
+
+/// Creates an empty repository for the first push into a workspace with no
+/// `.git` at all, once `supported` (the host's git version) allows it: an
+/// older git would leave a repository behind that the push is then refused
+/// for. A `.git` of any kind (a directory, a file, a symlink, a dangling
+/// one) is the box's and is left alone. Blocking.
+fn init_if_absent(
+    working: &std::path::Path,
+    supported: impl FnOnce() -> Result<(), Refusal>,
+) -> Result<(), InitError> {
+    match std::fs::symlink_metadata(working.join(".git")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Ok(()),
+    }
+    supported().map_err(InitError::Refused)?;
+    let mut init = std::process::Command::new("git");
+    init.arg("init").current_dir(working);
+    for name in REMOVED_ENV {
+        init.env_remove(name);
+    }
+    init.envs(crate::box_git::init_env());
+    init.output().map(drop).map_err(InitError::Failed)
 }
 
 /// Checks the session's repository on the blocking pool; `None` when the
@@ -432,12 +473,47 @@ async fn refuse_repository(channel: &Channel<Msg>, refusal: &Refusal) {
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
-    use super::{POST_RECEIVE, RECEIVE_PACK_ARGV, pack_drop_env, pack_env};
-    use crate::box_git::BoxRepo;
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        InitError, POST_RECEIVE, RECEIVE_PACK_ARGV, init_if_absent, pack_drop_env, pack_env,
+    };
     use crate::box_git::test_fixture::{Hostile, RECEIVE_MARKERS, git_available, plain_git, run};
+    use crate::box_git::{BoxRepo, Refusal};
 
     fn sh_quote(s: &str) -> String {
         format!("'{}'", s.replace('\'', r"'\''"))
+    }
+
+    /// A receive-pack for `root` as the daemon starts it, with `hook` as
+    /// the post-receive in a hooks directory under `dir`: what `TokioExec`
+    /// runs (`/bin/sh -c` the argv in the workspace with the push's
+    /// environment, less the dropped names). A local push starts
+    /// receive-pack with the repository variables cleared, so a wrapper
+    /// sets them as the daemon does.
+    fn receive_pack(dir: &Path, root: &Path, hook: &str) -> PathBuf {
+        let hooks = dir.join("push-hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let post_receive = hooks.join("post-receive");
+        std::fs::write(&post_receive, hook).unwrap();
+        std::fs::set_permissions(&post_receive, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let repo = BoxRepo::open(root).unwrap();
+        let mut script = String::from("#!/bin/sh\n");
+        for name in pack_drop_env() {
+            script.push_str(&format!("unset {name}\n"));
+        }
+        for (key, value) in pack_env(&repo, hooks.to_str().unwrap()) {
+            script.push_str(&format!("export {key}={}\n", sh_quote(&value)));
+        }
+        script.push_str(&format!(
+            "cd {} || exit 1\nexec /bin/sh -c {}\n",
+            sh_quote(root.to_str().unwrap()),
+            sh_quote(RECEIVE_PACK_ARGV)
+        ));
+        let wrapper = dir.join("receive-pack");
+        std::fs::write(&wrapper, script).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        wrapper
     }
 
     /// A push into a workspace whose repository names a program for each
@@ -452,31 +528,7 @@ mod tests {
             return;
         }
         let fixture = Hostile::new();
-        let hooks = tempfile::tempdir().unwrap();
-        let hook = hooks.path().join("post-receive");
-        std::fs::write(&hook, POST_RECEIVE).unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let repo = BoxRepo::open(&fixture.root).unwrap();
-
-        // What `TokioExec` runs: `/bin/sh -c` the argv in the workspace with
-        // this environment, less the dropped names. A local push starts
-        // receive-pack with the repository variables cleared, so a wrapper
-        // sets them as the daemon does.
-        let mut script = String::from("#!/bin/sh\n");
-        for name in pack_drop_env() {
-            script.push_str(&format!("unset {name}\n"));
-        }
-        for (key, value) in pack_env(&repo, hooks.path().to_str().unwrap()) {
-            script.push_str(&format!("export {key}={}\n", sh_quote(&value)));
-        }
-        script.push_str(&format!(
-            "cd {} || exit 1\nexec /bin/sh -c {}\n",
-            sh_quote(fixture.root.to_str().unwrap()),
-            sh_quote(RECEIVE_PACK_ARGV)
-        ));
-        let wrapper = fixture.dir.path().join("receive-pack");
-        std::fs::write(&wrapper, script).unwrap();
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wrapper = receive_pack(fixture.dir.path(), &fixture.root, POST_RECEIVE);
 
         std::fs::write(fixture.client.join("a.txt"), "v3\n").unwrap();
         let mut commit = plain_git(&fixture.client);
@@ -519,5 +571,92 @@ mod tests {
                 "{marker} did not run: {ran:?}"
             );
         }
+    }
+
+    /// A push to the checked-out branch while the index stages a different
+    /// submodule commit than the old tip records: the hook leaves the
+    /// checkout alone, so the staged commit stays, and the push lands. The
+    /// control is the same push with the index diff leaving gitlinks out,
+    /// as before: its checkout puts the old commit back.
+    #[test]
+    fn a_push_keeps_a_staged_submodule_commit() {
+        if !git_available() {
+            eprintln!("skipping: no git binary in this environment");
+            return;
+        }
+        let (old, staged) = ("1".repeat(40), "2".repeat(40));
+        let fixed = "--cached --quiet $nx --ignore-submodules=dirty";
+        assert!(POST_RECEIVE.contains(fixed));
+        let control = POST_RECEIVE.replace(fixed, "--cached --quiet $nx --ignore-submodules=all");
+        for (hook, kept) in [(POST_RECEIVE, true), (control.as_str(), false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("workspace");
+            let client = dir.path().join("client");
+            std::fs::create_dir_all(root.join("sub")).unwrap();
+            let git = |cwd: &Path, args: &[&str]| {
+                let mut cmd = plain_git(cwd);
+                cmd.args(args);
+                run(cmd)
+            };
+            git(&root, &["init", "-q", "-b", "main"]);
+            std::fs::write(root.join("a.txt"), "v1\n").unwrap();
+            git(&root, &["add", "a.txt"]);
+            let gitlink = |commit: &str| format!("160000,{commit},sub");
+            git(
+                &root,
+                &["update-index", "--add", "--cacheinfo", &gitlink(&old)],
+            );
+            git(&root, &["commit", "-q", "-m", "one"]);
+            git(dir.path(), &["clone", "-q", "workspace", "client"]);
+            git(&root, &["update-index", "--cacheinfo", &gitlink(&staged)]);
+
+            let wrapper = receive_pack(dir.path(), &root, hook);
+            std::fs::write(client.join("a.txt"), "v2\n").unwrap();
+            git(&client, &["commit", "-q", "-am", "two"]);
+            let mut push = plain_git(&client);
+            push.args(["push", "-q", "--receive-pack"])
+                .arg(&wrapper)
+                .arg(&root)
+                .arg("main");
+            run(push);
+            assert_eq!(
+                git(&root, &["rev-parse", "main"]),
+                git(&client, &["rev-parse", "HEAD"]),
+                "the push landed"
+            );
+            let index = git(&root, &["ls-files", "-s", "sub"]);
+            assert_eq!(index.contains(&staged), kept, "kept {kept}: {index}");
+            assert_eq!(
+                std::fs::read_to_string(root.join("a.txt")).unwrap(),
+                if kept { "v1\n" } else { "v2\n" },
+                "the checkout ran only in the control"
+            );
+        }
+    }
+
+    /// The first push into a workspace with no repository creates one only
+    /// once the host's git is one the daemon uses: an old git's refusal
+    /// leaves no `.git` behind, so a later fetch still says the session has
+    /// no repository. A workspace with a `.git` is not checked or touched.
+    #[test]
+    fn an_old_git_leaves_no_repository_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = Refusal::OldGit("git version 2.31.0".to_owned());
+        let refused = init_if_absent(dir.path(), || Err(old.clone()));
+        assert!(
+            matches!(&refused, Err(InitError::Refused(r)) if *r == old),
+            "{refused:?}"
+        );
+        assert!(std::fs::symlink_metadata(dir.path().join(".git")).is_err());
+        if !git_available() {
+            eprintln!("skipping the control: no git binary in this environment");
+            return;
+        }
+        init_if_absent(dir.path(), || Ok(())).unwrap();
+        assert!(dir.path().join(".git").is_dir());
+        init_if_absent(dir.path(), || -> Result<(), Refusal> {
+            panic!("a workspace with a repository was checked")
+        })
+        .unwrap();
     }
 }
