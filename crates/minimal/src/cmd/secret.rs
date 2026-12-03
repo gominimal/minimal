@@ -916,6 +916,79 @@ fn injection(rule: &StoreRuleConfig) -> String {
     }
 }
 
+/// How a `[secret-store-rules]` rule compares with a stored-secret service of
+/// the library (gominimal/arch#209).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServiceRuleFit {
+    /// The rule registers an authority the service does not, or none at all.
+    pub(crate) adds_authority: bool,
+    /// The rule sends the value in another injection form than the
+    /// service's header and prefix.
+    pub(crate) other_form: bool,
+    /// The service's authorities that the rule does not register, as the
+    /// service writes them.
+    pub(crate) lacks: Vec<String>,
+}
+
+impl ServiceRuleFit {
+    /// Every authority the rule registers is the service's, in the
+    /// service's injection form.
+    pub(crate) fn within(&self) -> bool {
+        !self.adds_authority && !self.other_form
+    }
+}
+
+/// How `rule` compares with the stored-secret `service`. `None` when the
+/// service's secret is not a stored one. An authority is compared as the
+/// proxy reads it: the host in any case and with no trailing dot, and port
+/// 443 where none is written. A header name matches in any case, as HTTP
+/// compares it, and no prefix and an empty one send the same header.
+pub(crate) fn service_rule_fit(
+    service: &services::Service,
+    rule: &StoreRuleConfig,
+) -> Option<ServiceRuleFit> {
+    let ServiceSecret::Store {
+        authorities,
+        header,
+        prefix,
+    } = service.secret
+    else {
+        return None;
+    };
+    let key = |authority: &str| {
+        bep::handle::parse_authority(authority).map(|parsed| {
+            (
+                parsed.host.trim_end_matches('.').to_ascii_lowercase(),
+                parsed.port,
+            )
+        })
+    };
+    let entry_keys: Vec<_> = authorities.iter().filter_map(|a| key(a)).collect();
+    let rule_keys: Vec<_> = rule.authorities.iter().map(|a| key(a)).collect();
+    let adds_authority = rule_keys.is_empty()
+        || rule_keys
+            .iter()
+            .any(|a| a.as_ref().is_none_or(|a| !entry_keys.contains(a)));
+    let other_form = !rule
+        .header
+        .as_deref()
+        .is_some_and(|name| name.eq_ignore_ascii_case(header))
+        || rule.prefix.as_deref().unwrap_or("") != prefix.unwrap_or("")
+        || rule.basic_auth.is_some();
+    let lacks = authorities
+        .iter()
+        .filter(|a| {
+            key(a).is_none_or(|entry| !rule_keys.iter().any(|r| r.as_ref() == Some(&entry)))
+        })
+        .map(|a| (*a).to_owned())
+        .collect();
+    Some(ServiceRuleFit {
+        adds_authority,
+        other_form,
+        lacks,
+    })
+}
+
 /// The `service` row of `list` for the item `id` (gominimal/arch#209): the
 /// service whose name the item has, and whether `rule` lies within that
 /// entry. A rule lies within it when every authority it registers is one of
@@ -923,36 +996,14 @@ fn injection(rule: &StoreRuleConfig) -> String {
 /// stored-secret service has the item's name.
 fn service_mark(id: &str, rule: Option<&StoreRuleConfig>) -> Option<String> {
     let entry = services::service(id)?;
-    let ServiceSecret::Store {
-        authorities,
-        header,
-        prefix,
-    } = entry.secret
-    else {
+    let ServiceSecret::Store { .. } = entry.secret else {
         return None;
     };
     let Some(rule) = rule else {
         return Some(format!("{id}, with no rule"));
     };
-    // An authority is compared as the proxy reads it: the host in any case
-    // and with no trailing dot, and port 443 where none is written.
-    let key = |authority: &str| {
-        bep::handle::parse_authority(authority)
-            .map(|parsed| (parsed.host.trim_end_matches('.').to_owned(), parsed.port))
-    };
-    let within = !rule.authorities.is_empty()
-        && rule.authorities.iter().all(|a| {
-            key(a).is_some_and(|a| authorities.iter().any(|e| key(e).as_ref() == Some(&a)))
-        })
-        // A header name matches in any case, as HTTP compares it.
-        && rule
-            .header
-            .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(header))
-        // No prefix and an empty one send the same header.
-        && rule.prefix.as_deref().unwrap_or("") == prefix.unwrap_or("")
-        && rule.basic_auth.is_none();
-    Some(if within {
+    let fit = service_rule_fit(entry, rule)?;
+    Some(if fit.within() {
         format!(
             "{id}, and its rule sends the secret only to the service's hosts, in the service's header"
         )

@@ -1586,6 +1586,35 @@ pub enum GrantNotDelivered {
         /// The reference, `<store>:<id>` or `<id>`.
         item: String,
     },
+    /// A service that `network.uses` names derives a store reference, and
+    /// no rule in `[secret-store-rules]` names its item (gominimal/arch#209).
+    DerivedNoRule {
+        /// The service.
+        service: String,
+        /// The variable the grant delivers.
+        var: String,
+    },
+    /// A service's derived store reference reads an item that the host's
+    /// native store does not hold (gominimal/arch#209).
+    DerivedNotStored {
+        /// The service.
+        service: String,
+        /// The variable the grant delivers.
+        var: String,
+        /// The store as a message names it, such as "Secret Service".
+        place: String,
+    },
+    /// The rule for a service's item registers an authority the service
+    /// does not, or another injection form, so the item may have been
+    /// stored for other hosts (gominimal/arch#209).
+    DerivedRuleDiffers {
+        /// The service.
+        service: String,
+        /// The variable the grant delivers.
+        var: String,
+        /// The rule registers an authority the service does not.
+        adds_authority: bool,
+    },
     /// The item's rule sets `action = "ask"`, and the person answered no.
     StoreReferenceDeclined {
         /// The grant's name.
@@ -1611,6 +1640,44 @@ impl std::fmt::Display for GrantNotDelivered {
                 "Cannot create the box: no sealed value was made for the secret \
                  {grant}, so {grant} would be empty in the box. No box was created."
             ),
+            Self::DerivedNoRule { service, var } => write!(
+                f,
+                "Cannot create the box: the service {service}, which network.uses names, \
+                 delivers {var} from the item {service} in your secret store, and no rule in \
+                 [secret-store-rules] names that item. Store it with \
+                 `min secret set {service} --service {service}`, then create the box again."
+            ),
+            Self::DerivedNotStored {
+                service,
+                var,
+                place,
+            } => write!(
+                f,
+                "Cannot create the box: the service {service}, which network.uses names, \
+                 delivers {var} from the item {service} in your secret store, and no secret \
+                 named {service} is stored in {place}. Store it with \
+                 `min secret set {service} --service {service}`, then create the box again."
+            ),
+            Self::DerivedRuleDiffers {
+                service,
+                var,
+                adds_authority,
+            } => {
+                let differs = if *adds_authority {
+                    "sends it to a host the service does not use"
+                } else {
+                    "sends it in another form than the service's"
+                };
+                write!(
+                    f,
+                    "Cannot create the box: the service {service}, which network.uses names, \
+                     delivers {var} from the item {service} in your secret store, and the rule \
+                     for that item in [secret-store-rules] {differs}, so the item may hold a \
+                     secret for something else. Run `min secret set {service} --service \
+                     {service}` to store the service's secret under its own rule, or declare \
+                     {var} in [secrets] yourself."
+                )
+            }
             Self::NoStoreRule { grant, item, table } => write!(
                 f,
                 "Cannot create the box: the secret {grant} in {declared} \
@@ -1939,6 +2006,74 @@ pub(crate) fn unreached_derived_vars(
         .filter(|grant| !derived_grant_reaches_box(&grant.service, network, egress))
         .map(|grant| grant.var.clone())
         .collect()
+}
+
+/// Checks each store reference that a service of `uses` derived and that
+/// reaches the box, before the general store checks, so a refusal names the
+/// service and the command that supplies its secret (gominimal/arch#209):
+/// no rule for the item, a rule that registers an authority the service does
+/// not or another injection form, and an item the host's native store does
+/// not hold are refused. A rule that lacks one of the service's authorities
+/// is used as written, and the log says which.
+///
+/// # Errors
+///
+/// The [`GrantNotDelivered`] refusal of the first reference that fails.
+pub(crate) fn check_derived_store_grants(
+    derived: &[mfile::expand::DerivedGrant],
+    secrets: &boxes::core::bep::SecretGrants,
+    rules: &boxes::core::bep::StoreRules,
+    store: &dyn bep::store::SecretStore,
+) -> Result<(), GrantNotDelivered> {
+    for grant in derived {
+        let Some(service) = boxes::core::services::service(&grant.service) else {
+            continue;
+        };
+        // Only a derived store reference that is still in the box's grants.
+        let Some(boxes::core::bep::SecretGrant {
+            source: boxes::core::bep::GrantSource::Store { store: name, id },
+            ..
+        }) = secrets.get(&grant.var)
+        else {
+            continue;
+        };
+        let reference = boxes::core::bep::StoreReference {
+            grant: &grant.var,
+            store: name,
+            id,
+        };
+        let Some(rule) = reference.rule(rules) else {
+            return Err(GrantNotDelivered::DerivedNoRule {
+                service: grant.service.clone(),
+                var: grant.var.clone(),
+            });
+        };
+        if let Some(fit) = crate::cmd::secret::service_rule_fit(service, rule) {
+            if !fit.within() {
+                return Err(GrantNotDelivered::DerivedRuleDiffers {
+                    service: grant.service.clone(),
+                    var: grant.var.clone(),
+                    adds_authority: fit.adds_authority,
+                });
+            }
+            if !fit.lacks.is_empty() {
+                tracing::info!(
+                    service = %grant.service,
+                    lacks = ?fit.lacks,
+                    "the rule for the service's item lacks some of the service's hosts; \
+                     the box sends the secret only to the rule's"
+                );
+            }
+        }
+        if name == boxes::core::bep::NATIVE_STORE && matches!(store.holds(id), Ok(false)) {
+            return Err(GrantNotDelivered::DerivedNotStored {
+                service: grant.service.clone(),
+                var: grant.var.clone(),
+                place: store.place(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// `expansion`'s spec as the box stores it: without the grants its services
@@ -5478,11 +5613,8 @@ pub(crate) fn check_project(
     // gominimal/arch#209: a grant a service derived goes with its hosts, so
     // one whose hosts the flags left out (`--deny-all-egress`, `--network
     // none`) is not checked, minted or stored.
-    for var in unreached_derived_vars(
-        &project_derived_grants(project, entry)?,
-        network.into(),
-        egress.policy.as_ref(),
-    ) {
+    let derived = project_derived_grants(project, entry)?;
+    for var in unreached_derived_vars(&derived, network.into(), egress.policy.as_ref()) {
         project_secrets.remove(&var);
     }
     let mut policy = boxes::BoxPolicy {
@@ -5521,6 +5653,13 @@ pub(crate) fn check_project(
         box_zone_resolver,
         &project_env,
     )?;
+    // gominimal/arch#209: a store reference a service derived is checked
+    // first, so its refusal names the service and `min secret set
+    // <name> --service <name>`, not a [secrets] entry the file never wrote.
+    if !derived.is_empty() {
+        let (_, rules) = crate::config::read_client_config_and_store_rules(global)?;
+        check_derived_store_grants(&derived, &project_secrets, &rules, store)?;
+    }
     // BEP-034/035/036: each store reference needs a rule that admits
     // it, inside the box's egress, before anything is created.
     let can_ask = prompts == ProjectPrompts::Terminal
@@ -10511,5 +10650,181 @@ mod activation_step_tests {
             "status description: {:?}",
             seen.described[0].1
         );
+    }
+}
+
+#[cfg(test)]
+mod derived_grant_tests {
+    use super::*;
+    use bep::store::SecretStore as _;
+
+    fn derived(var: &str, service: &str) -> mfile::expand::DerivedGrant {
+        mfile::expand::DerivedGrant {
+            var: var.to_owned(),
+            service: service.to_owned(),
+        }
+    }
+
+    fn store_ref(id: &str) -> boxes::core::bep::SecretGrant {
+        boxes::core::bep::SecretGrant {
+            source: boxes::core::bep::GrantSource::Store {
+                store: boxes::core::bep::NATIVE_STORE.to_owned(),
+                id: id.to_owned(),
+            },
+            scopes: Vec::new(),
+            mode: None,
+        }
+    }
+
+    fn rule(
+        authorities: &[&str],
+        header: &str,
+        prefix: Option<&str>,
+    ) -> boxes::core::bep::StoreRuleConfig {
+        boxes::core::bep::StoreRuleConfig {
+            store: None,
+            authorities: authorities.iter().map(|a| (*a).to_owned()).collect(),
+            header: Some(header.to_owned()),
+            prefix: prefix.map(str::to_owned),
+            basic_auth: None,
+            action: None,
+        }
+    }
+
+    // gominimal/arch#209: a store reference that a service derived is
+    // refused with the command that supplies the secret when no rule names
+    // its item, when the rule adds a host or sends another form, and when
+    // the native store does not hold the item. A rule within the service,
+    // one that lacks one of its hosts included, is used.
+    #[test]
+    fn derived_store_reference_needs_the_service_rule_and_item() {
+        let grants = [derived("SENTRY_AUTH_TOKEN", "sentry-auth-token")];
+        let mut secrets = boxes::core::bep::SecretGrants::new();
+        secrets.insert(
+            "SENTRY_AUTH_TOKEN".to_owned(),
+            store_ref("sentry-auth-token"),
+        );
+        let store = bep::store::MemorySecretStore::default();
+        let check = |rules: &boxes::core::bep::StoreRules| {
+            check_derived_store_grants(&grants, &secrets, rules, &store)
+        };
+        let mut rules = boxes::core::bep::StoreRules::new();
+
+        let err = check(&rules).expect_err("no rule");
+        assert_eq!(
+            err,
+            GrantNotDelivered::DerivedNoRule {
+                service: "sentry-auth-token".into(),
+                var: "SENTRY_AUTH_TOKEN".into()
+            }
+        );
+        assert_eq!(
+            err.to_string(),
+            "Cannot create the box: the service sentry-auth-token, which network.uses names, \
+             delivers SENTRY_AUTH_TOKEN from the item sentry-auth-token in your secret store, \
+             and no rule in [secret-store-rules] names that item. Store it with \
+             `min secret set sentry-auth-token --service sentry-auth-token`, then create the \
+             box again."
+        );
+
+        // The service's own rule, before the item is stored.
+        rules.insert(
+            "sentry-auth-token".into(),
+            rule(
+                &["sentry.io", "us.sentry.io", "de.sentry.io"],
+                "Authorization",
+                Some("Bearer "),
+            ),
+        );
+        assert!(matches!(
+            check(&rules),
+            Err(GrantNotDelivered::DerivedNotStored { .. })
+        ));
+        store
+            .set("sentry-auth-token", b"tok", std::path::Path::new("/bep"))
+            .unwrap();
+        assert_eq!(check(&rules), Ok(()));
+
+        // A rule that lacks one of the service's hosts is used as written.
+        rules.insert(
+            "sentry-auth-token".into(),
+            rule(&["sentry.io"], "authorization", Some("Bearer ")),
+        );
+        assert_eq!(check(&rules), Ok(()));
+
+        // A rule that adds a host, or sends another form, is refused.
+        for (bad, adds) in [
+            (
+                rule(
+                    &["sentry.io", "evil.example"],
+                    "Authorization",
+                    Some("Bearer "),
+                ),
+                true,
+            ),
+            (rule(&["sentry.io"], "X-Api-Key", None), false),
+        ] {
+            rules.insert("sentry-auth-token".into(), bad);
+            let err = check(&rules).expect_err("refused");
+            assert_eq!(
+                err,
+                GrantNotDelivered::DerivedRuleDiffers {
+                    service: "sentry-auth-token".into(),
+                    var: "SENTRY_AUTH_TOKEN".into(),
+                    adds_authority: adds
+                }
+            );
+            assert!(
+                err.to_string().contains(
+                    "Run `min secret set sentry-auth-token --service sentry-auth-token` to store \
+                     the service's secret under its own rule, or declare SENTRY_AUTH_TOKEN in \
+                     [secrets] yourself."
+                ),
+                "{err}"
+            );
+        }
+    }
+
+    // gominimal/arch#209: a derived grant goes with its service's hosts. A
+    // box with no network, or one whose egress does not list the hosts (as
+    // under --deny-all-egress), drops it. A host_ip box with no egress
+    // section admits every name and keeps it. A declared grant is never in
+    // the derived list, so the rule never touches it.
+    #[test]
+    fn derived_grant_goes_with_its_service_hosts() {
+        let grants = [
+            derived("GH_TOKEN", "github"),
+            derived("LINEAR_API_KEY", "linear-api-key"),
+        ];
+        let egress = |hosts: &[&str]| boxes::EgressPolicy {
+            allow_dns_hosts: Some(hosts.iter().map(|h| (*h).to_owned()).collect()),
+            ..Default::default()
+        };
+        let none = unreached_derived_vars(&grants, boxes::NetworkMode::NoNet, None);
+        assert_eq!(none, ["GH_TOKEN", "LINEAR_API_KEY"]);
+        let deny_all =
+            unreached_derived_vars(&grants, boxes::NetworkMode::OwnIp, Some(&egress(&[])));
+        assert_eq!(deny_all, ["GH_TOKEN", "LINEAR_API_KEY"]);
+        assert!(unreached_derived_vars(&grants, boxes::NetworkMode::HostNet, None).is_empty());
+        let github_hosts = service_host_set(boxes::core::services::service("github").unwrap());
+        let refs: Vec<&str> = github_hosts.iter().map(String::as_str).collect();
+        let only_github =
+            unreached_derived_vars(&grants, boxes::NetworkMode::OwnIp, Some(&egress(&refs)));
+        assert_eq!(only_github, ["LINEAR_API_KEY"]);
+        // Every host of the set, not some: one GitHub host alone keeps no
+        // GitHub grant.
+        let one_host = unreached_derived_vars(
+            &grants[..1],
+            boxes::NetworkMode::OwnIp,
+            Some(&egress(&["api.github.com"])),
+        );
+        assert_eq!(one_host, ["GH_TOKEN"]);
+        // A box with no network drops the grant, whatever its egress lists.
+        let none_listing = unreached_derived_vars(
+            &grants[..1],
+            boxes::NetworkMode::NoNet,
+            Some(&egress(&refs)),
+        );
+        assert_eq!(none_listing, ["GH_TOKEN"]);
     }
 }
