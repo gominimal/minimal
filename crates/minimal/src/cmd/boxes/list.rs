@@ -1287,10 +1287,6 @@ Live execs:
         );
     }
 
-    /// BCLI-001, BCLI-051: the listing prints the id, name, type, state,
-    /// provider and host of each box, from every host. `-o json` writes
-    /// only the `min/v1/box` objects. A host that does not answer gets one
-    /// stderr line, and the other hosts still list.
     /// gominimal/minimal#3937: PROJECT reads `<name> (<root>)`, the root
     /// written from `~` under the home directory, and either part alone
     /// when the record keeps only one. ADDRESS and EGRESS come from the
@@ -1402,6 +1398,11 @@ Live execs:
         );
     }
 
+    /// BCLI-001, BCLI-051: the listing prints the id, type, name, entry,
+    /// state, address, egress and project of each box, from every host, and
+    /// `-o wide` adds the parent, provider, host and last activity. `-o json`
+    /// writes only the `min/v1/box` objects. A host that does not answer
+    /// gets one stderr line, and the other hosts still list.
     #[test]
     fn box_list_prints_columns_and_schema() {
         let mut task = entry(
