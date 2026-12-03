@@ -1878,7 +1878,16 @@ async fn fill_box_networks(
     mngr: &crate::box_manager::BoxManagerHandle,
     entries: &mut [minimald_rpc::BoxListingEntry],
 ) {
-    let ids: Vec<SessionId> = entries.iter().map(|entry| entry.box_id).collect();
+    // The listed id is a record's `box_id` where it has one; the views and
+    // the live attributes are keyed by the record id.
+    let listed: Vec<SessionId> = entries.iter().map(|entry| entry.box_id).collect();
+    let ids = match mngr.record_ids(&listed).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::debug!("the listed ids were not resolved to record ids: {e}");
+            listed
+        }
+    };
     for (entry, (enforcement, facts)) in entries
         .iter_mut()
         .zip(box_network_views(s, mngr, &ids).await)
@@ -1898,8 +1907,8 @@ async fn fill_box_networks(
             Default::default()
         }
     };
-    for entry in entries.iter_mut() {
-        if let Some(attrs) = attrs.get(&entry.box_id) {
+    for (entry, id) in entries.iter_mut().zip(&ids) {
+        if let Some(attrs) = attrs.get(id) {
             entry.title = attrs.title.as_ref().map(|(value, _)| value.clone());
             entry.last_activity = attrs.stdout_last.or(attrs.stdin_last).map(Into::into);
         }

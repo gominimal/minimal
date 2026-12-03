@@ -773,6 +773,34 @@ impl BoxManagerHandle {
         .await
     }
 
+    /// The record id of each box in `listed`, in order. A listing reports
+    /// a record's `box_id` where it has one (a VM guest's differs from its
+    /// `id`), so each id resolves as a `box_id` first and as an `id` second,
+    /// as [`show_box`](Self::show_box) resolves it. An id no record names
+    /// stays as it is. The registry and the live attributes are keyed by the
+    /// record id (gominimal/minimal#3937).
+    pub async fn record_ids(
+        &self,
+        listed: &[SessionId],
+    ) -> Result<Vec<SessionId>, BoxManagerError> {
+        let (send, recv) = Responder::channel();
+        // Ignore send errors - the recv will also fail.
+        let _ = self.sender.send(ManagerMessage::Listing(send)).await;
+        let records = recv
+            .await
+            .expect("corresponding sessions manager is dead")?;
+        Ok(listed
+            .iter()
+            .map(|id| {
+                records
+                    .iter()
+                    .find(|(record, _)| record.box_id == Some(*id))
+                    .or_else(|| records.iter().find(|(record, _)| record.id == *id))
+                    .map_or(*id, |(record, _)| record.id)
+            })
+            .collect())
+    }
+
     /// One box record with its state, the identity the box runs under and
     /// its live execs (BOX-159). `id` is the id a listing reports: it
     /// resolves as a record's `box_id` first and as its `id` second, so
