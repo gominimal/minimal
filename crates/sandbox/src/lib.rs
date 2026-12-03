@@ -1556,7 +1556,7 @@ fn bring_lo_up() -> std::io::Result<()> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     // SAFETY: socket(2) with valid arguments; async-signal-safe.
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -1878,11 +1878,118 @@ fn exec_box_program(
     if let Some(gate) = start_gate {
         wait_at_start_gate(gate);
     }
+    // Nothing past the standard streams goes with the exec (inbox#1341).
+    // hakoniwa closes the descriptors it does not keep before it builds the
+    // container, so this marks only what the container's own steps opened
+    // since; it is here so that what the box program holds is decided at the
+    // exec, not by every step before it.
+    // SAFETY: `mark_fds_cloexec_from` is async-signal-safe, and the
+    // descriptors it marks are this child's own copies.
+    if let Err(e) = unsafe { mark_fds_cloexec_from(FIRST_UNHANDED_FD) } {
+        exit_child("closing inherited descriptors", &e, closure_report);
+    }
     // `command_from_closure` replaces the program with this closure; exec
     // into the real program so the spawn runs what the caller asked for, now
     // with the box's credentials and its socket-family seal in place.
     let e = execv_in_child(program, args);
     exit_child(&format!("exec {program}"), &e, closure_report)
+}
+
+/// The first descriptor a box process is not handed on purpose: 0, 1 and 2
+/// are its standard streams, and every launch and injection hands it nothing
+/// else.
+#[cfg(target_os = "linux")]
+pub const FIRST_UNHANDED_FD: libc::c_int = 3;
+
+/// Marks every descriptor from `first` up close-on-exec, so the exec that
+/// follows hands the program none of them (inbox#1341).
+///
+/// A process forked from the daemon holds a copy of every descriptor the
+/// daemon had open at the fork, and the exec keeps each one that is not
+/// close-on-exec. The daemon creates its own descriptors close-on-exec, but a
+/// library can create one without the flag, and a box must not depend on
+/// every library getting that right: a descriptor the box was never meant to
+/// have is the box's to use. So the last step before a box's program runs
+/// marks the rest of the table, whatever it holds.
+///
+/// Marked, not closed: whatever runs between this and the exec still has its
+/// descriptors — the closure's report file, and the pipe the spawn reports a
+/// failed exec on — and the exec itself closes them all. `close_range(2)`
+/// with `CLOSE_RANGE_CLOEXEC` does it in one call on Linux 5.11 and later;
+/// an older kernel answers `ENOSYS` or `EINVAL`, and the fallback walks
+/// the descriptor table up to the process's open-file limit with `fcntl`.
+///
+/// # Errors
+///
+/// The error `close_range(2)` returned for any reason but an older kernel's,
+/// or the limit could not be read for the fallback.
+///
+/// # Safety
+///
+/// Only async-signal-safe syscalls (`close_range`, `getrlimit`, `fcntl`)
+/// are made and nothing is allocated, so this is safe to call from a
+/// pre-exec closure. It is `unsafe` because it changes descriptors the
+/// calling process may share with code that expects them to survive an exec.
+#[cfg(target_os = "linux")]
+pub unsafe fn mark_fds_cloexec_from(first: libc::c_int) -> std::io::Result<()> {
+    /// `CLOSE_RANGE_CLOEXEC`, `include/uapi/linux/close_range.h`.
+    const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+    let Ok(from) = libc::c_uint::try_from(first) else {
+        return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+    };
+    // SAFETY: `close_range(2)` reads only its three integer arguments.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            from,
+            libc::c_uint::MAX,
+            CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if !matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+        return Err(error);
+    }
+    // SAFETY: as this function's own contract.
+    unsafe { mark_fds_cloexec_by_walk(first) }
+}
+
+/// [`mark_fds_cloexec_from`] on a kernel without `CLOSE_RANGE_CLOEXEC`: one
+/// `fcntl` pair per descriptor number, up to the open-file limit.
+///
+/// # Safety
+///
+/// As [`mark_fds_cloexec_from`].
+#[cfg(target_os = "linux")]
+unsafe fn mark_fds_cloexec_by_walk(first: libc::c_int) -> std::io::Result<()> {
+    /// The kernel's default `fs.nr_open`: the most a hard limit can be
+    /// raised to unless that sysctl was raised too.
+    const NR_OPEN_DEFAULT: libc::rlim_t = 1 << 20;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit(2)` writes one `rlimit` that outlives the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // A descriptor is numbered below the soft limit it was opened under, and
+    // a limit lowered since never rises past the hard one, so the walk ends
+    // at the hard limit, or at the default `fs.nr_open` if that is lower.
+    let end =
+        libc::c_int::try_from(limit.rlim_max.min(NR_OPEN_DEFAULT)).unwrap_or(libc::c_int::MAX);
+    for fd in first..end {
+        // SAFETY: `fcntl(2)` on a descriptor number; a closed one is `EBADF`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+            // SAFETY: as above, on a descriptor the call just found open.
+            unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        }
+    }
+    Ok(())
 }
 
 /// Takes the credentials every box process execs with: sets `no_new_privs`,
@@ -9439,5 +9546,82 @@ int main(int argc, char **argv) {
         // owes the real tree both of the leaves it made in it.
         classifier::remove_box_leaf(&leaf).expect("removing the box's leaf");
         classifier::remove_box_leaf(&sibling).expect("removing the sibling's leaf");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod inherited_fd_tests {
+    //! What a program started after [`mark_fds_cloexec_from`] holds: its
+    //! standard streams, and none of the descriptors its parent held without
+    //! close-on-exec (inbox#1341).
+
+    use super::*;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::process::CommandExt as _;
+
+    /// A descriptor open in this process without close-on-exec, numbered
+    /// past every standard stream: what a library that forgets the flag
+    /// leaves behind.
+    fn inheritable_fd() -> OwnedFd {
+        let null = std::fs::File::open("/dev/null").expect("opening /dev/null");
+        // SAFETY: `F_DUPFD` copies a descriptor this test owns; the copy does
+        // not carry close-on-exec.
+        let raw = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD, 64) };
+        assert!(raw >= 64, "F_DUPFD: {}", std::io::Error::last_os_error());
+        // SAFETY: `raw` is the new descriptor `fcntl` just returned.
+        unsafe { OwnedFd::from_raw_fd(raw) }
+    }
+
+    /// The descriptors below 1024 a `sh` child holds, by its own report.
+    /// `[` is a shell builtin, so each probe reads the shell's own table and
+    /// the walk opens nothing itself.
+    fn held_by_child(mark: Option<unsafe fn(libc::c_int) -> std::io::Result<()>>) -> Vec<i32> {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "n=0; while [ $n -lt 1024 ]; do [ -e /proc/self/fd/$n ] && echo $n; n=$((n+1)); done",
+        ]);
+        if let Some(mark) = mark {
+            // SAFETY: both marking functions are async-signal-safe.
+            unsafe {
+                command.pre_exec(move || mark(FIRST_UNHANDED_FD));
+            }
+        }
+        let output = command.output().expect("running sh");
+        assert!(output.status.success(), "sh: {output:?}");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| line.parse().expect("a descriptor number"))
+            .collect()
+    }
+
+    #[test]
+    fn a_program_holds_only_its_standard_streams() {
+        let held = inheritable_fd();
+        let number = held.as_raw_fd();
+        // The control: without the mark, the child holds the descriptor, so
+        // the probe can see one.
+        assert!(
+            held_by_child(None).contains(&number),
+            "the control child must hold fd {number}"
+        );
+        assert_eq!(held_by_child(Some(mark_fds_cloexec_from)), [0, 1, 2]);
+        // The fallback for a kernel without CLOSE_RANGE_CLOEXEC, run directly.
+        assert_eq!(held_by_child(Some(mark_fds_cloexec_by_walk)), [0, 1, 2]);
+        drop(held);
+    }
+
+    /// Marked, not closed: the spawn's own pipe still carries a failed exec
+    /// back, so a missing program is `ENOENT` to the caller, not a child that
+    /// vanished.
+    #[test]
+    fn a_failed_exec_is_still_reported() {
+        let mut command = std::process::Command::new("/nonexistent/program-1341");
+        // SAFETY: `mark_fds_cloexec_from` is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| mark_fds_cloexec_from(FIRST_UNHANDED_FD));
+        }
+        let error = command.spawn().expect_err("the program does not exist");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
     }
 }
