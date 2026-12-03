@@ -224,6 +224,51 @@ fn write_target(path: &Path) -> Result<PathBuf, anyhow::Error> {
     write_target_outside(path, Path::new(ORGANIZATION_CONFIG_PATH))
 }
 
+/// Where a write to `path` lands, for comparing two paths. A path that does
+/// not exist yet is resolved through its longest existing ancestor, and the
+/// rest is applied by name: the write creates each missing directory as a
+/// real one, so a missing directory followed by `..` cancels out (#3983).
+/// The result is resolved again, so a symlink that the rest reaches after
+/// a `..` counts as well. A path with no existing ancestor is returned with
+/// its `.` and `..` applied by name.
+fn resolved_for_write(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut current = path.to_path_buf();
+    // Each pass either resolves the path or removes a `..` or `.`, so the
+    // loop ends; the bound only guards against a filesystem that changes
+    // under it.
+    for _ in 0..64 {
+        if let Ok(real) = std::fs::canonicalize(&current) {
+            return real;
+        }
+        let parts: Vec<Component<'_>> = current.components().collect();
+        let (base, rest) = (0..parts.len())
+            .rev()
+            .find_map(|at| {
+                let prefix: PathBuf = parts[..at].iter().collect();
+                std::fs::canonicalize(&prefix)
+                    .ok()
+                    .map(|real| (real, &parts[at..]))
+            })
+            .unwrap_or_else(|| (PathBuf::new(), &parts[..]));
+        let mut next = base;
+        for part in rest {
+            match part {
+                Component::ParentDir => {
+                    next.pop();
+                }
+                Component::CurDir => {}
+                other => next.push(other),
+            }
+        }
+        if next == current {
+            return next;
+        }
+        current = next;
+    }
+    current
+}
+
 /// [`write_target`], with the organization configuration at `organization`.
 fn write_target_outside(path: &Path, organization: &Path) -> Result<PathBuf, anyhow::Error> {
     let file = match std::fs::symlink_metadata(path) {
@@ -232,18 +277,7 @@ fn write_target_outside(path: &Path, organization: &Path) -> Result<PathBuf, any
         }
         _ => path.to_path_buf(),
     };
-    // A file that does not exist yet is resolved by its directory, so a
-    // directory that links to the organization's is caught before the
-    // write creates the file there.
-    let resolved = |path: &Path| {
-        std::fs::canonicalize(path).unwrap_or_else(|_| match (path.parent(), path.file_name()) {
-            (Some(dir), Some(name)) => {
-                std::fs::canonicalize(dir).map_or_else(|_| path.to_path_buf(), |dir| dir.join(name))
-            }
-            _ => path.to_path_buf(),
-        })
-    };
-    if resolved(&file) == resolved(organization) {
+    if resolved_for_write(&file) == resolved_for_write(organization) {
         anyhow::bail!(
             "`{}` is the organization configuration {}, and min secret changes only your own \
              rules. Make `{}` a file of your own, and run the command again",
@@ -706,6 +740,53 @@ mod tests {
         assert!(
             write_target_outside(&own.join("config.toml"), &org_dir.join("config.toml")).is_ok()
         );
+    }
+
+    // #3983: a path that reaches the organization file through a directory
+    // that does not exist yet and `..` is refused. The write creates the
+    // missing directory, so the path would land on the organization file.
+    // A symlink reached after the `..` counts too, and a missing directory
+    // of the user's own is still allowed.
+    #[test]
+    fn write_target_refuses_the_organization_file_through_a_missing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path().join("etc");
+        let org_dir = etc.join("minimal");
+        std::fs::create_dir_all(&org_dir).unwrap();
+        let organization = org_dir.join("config.toml");
+        std::fs::write(&organization, "# org\n").unwrap();
+        let through_missing = org_dir
+            .join("not-created")
+            .join("..")
+            .join("..")
+            .join("minimal")
+            .join("config.toml");
+        let deeper = org_dir
+            .join("a")
+            .join("b")
+            .join("..")
+            .join("..")
+            .join("config.toml");
+        let link = dir.path().join("org-link");
+        std::os::unix::fs::symlink(&org_dir, &link).unwrap();
+        let missing_then_link = dir
+            .path()
+            .join("not-created")
+            .join("..")
+            .join("org-link")
+            .join("config.toml");
+        for path in [&through_missing, &deeper, &missing_then_link] {
+            let err = write_target_outside(path, &organization).expect_err("refused");
+            assert!(
+                format!("{err:#}").contains("organization configuration"),
+                "{}: {err:#}",
+                path.display()
+            );
+        }
+        assert!(!org_dir.join("not-created").exists());
+        let own = dir.path().join("home").join("not-yet").join("config.toml");
+        assert!(write_target_outside(&own, &organization).is_ok());
+        assert_eq!(std::fs::read_to_string(&organization).unwrap(), "# org\n");
     }
 
     // `min secret rm`: the last rule goes with its table, other settings
