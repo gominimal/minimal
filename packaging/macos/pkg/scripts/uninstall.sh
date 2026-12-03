@@ -22,7 +22,7 @@ id=dev.minimal.min
 role=_minimal
 support="/Library/Application Support/minimal"
 if [ "$(id -u)" -ne 0 ]; then
-    echo "run it as root: sudo $0" >&2
+    echo "run it as root: sudo \"$0\"" >&2
     exit 1
 fi
 receipt=0
