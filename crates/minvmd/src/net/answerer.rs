@@ -7692,6 +7692,150 @@ mod tests {
             .expect("the gate's thread ends when its stop is set");
     }
 
+    /// The shared service's admission through the accept loop itself: a
+    /// member by group is judged on its connection's thread and its rows
+    /// are held; a user past the connection cap is refused on the loop
+    /// with the count, and a seat given back is free again; a peer in
+    /// neither the uid nor the group is refused from its thread with the
+    /// group and the way in.
+    #[test]
+    fn the_channel_admits_a_group_and_caps_each_user() {
+        fn serve(
+            dir: &tempfile::TempDir,
+            group: AdmittedGroup,
+        ) -> (
+            PathBuf,
+            Arc<RegisteredTables>,
+            Arc<AtomicBool>,
+            std::thread::JoinHandle<()>,
+        ) {
+            let channel = dir.path().join(CHANNEL_SOCK_FILE);
+            let listener = UnixListener::bind(&channel).expect("the channel binds");
+            let registered = Arc::new(RegisteredTables::shared());
+            let tables = Arc::clone(&registered);
+            let stop = Arc::new(AtomicBool::new(false));
+            let gate = Arc::clone(&stop);
+            // SAFETY: geteuid only reads the process's own uid.
+            let service_uid = unsafe { libc::geteuid() } ^ 1;
+            let handle = std::thread::Builder::new()
+                .name("test-zone-group-gate".to_string())
+                .spawn(move || {
+                    serve_channel(
+                        listener,
+                        registered,
+                        Admission::uid_and_group(service_uid, group),
+                        None,
+                        SERVICE_HOLDER,
+                        gate,
+                    );
+                })
+                .expect("the gate's thread spawns");
+            (channel, tables, stop, handle)
+        }
+        let _slots = hold_refusal_slots();
+        // SAFETY: geteuid only reads the process's own uid.
+        let own = unsafe { libc::geteuid() };
+        let (name, primary) = account_of(own).expect("the test process has an account");
+        let groups = account_group_list(&name, primary).expect("the account's groups read");
+        let no_such_group = (0..u32::MAX)
+            .rev()
+            .find(|g| !groups.contains(g) && !uid_in_group(own, *g))
+            .expect("a gid the account is not in");
+
+        // A member by its primary group, up to the cap.
+        let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
+        let (channel, tables, stop, handle) = serve(
+            &dir,
+            AdmittedGroup {
+                name: "members",
+                gid: primary,
+            },
+        );
+        let mut open: Vec<Published> = (0..PER_USER_CONNECTIONS)
+            .map(|i| {
+                let published = connect_and_publish(
+                    &channel,
+                    &format!("vm-{i}"),
+                    vec![published_row(&format!("member{i}"), Ipv4Addr::LOCALHOST)],
+                )
+                .unwrap_or_else(|e| panic!("member connection {i} is admitted: {e}"));
+                assert!(published.refused.is_empty(), "{:?}", published.refused);
+                published
+            })
+            .collect();
+        assert!(!tables.is_empty(), "the member's rows are held");
+        let past = connect_and_publish(&channel, "vm-past", Vec::new());
+        let Err(past) = past else {
+            panic!("a connection past the user's cap is refused");
+        };
+        assert_eq!(past.kind(), io::ErrorKind::PermissionDenied, "{past}");
+        assert!(
+            past.to_string().contains(&format!(
+                "holds {PER_USER_CONNECTIONS} channel connections for uid {own} already"
+            )),
+            "the refusal names the count and the uid: {past}"
+        );
+        // A connection that ends gives its seat back.
+        drop(open.pop());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match connect_and_publish(&channel, "vm-again", Vec::new()) {
+                Ok(published) => {
+                    open.push(published);
+                    break;
+                }
+                Err(error) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the seat never came back: {error}"
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        drop(open);
+        stop.store(true, Ordering::SeqCst);
+        handle
+            .join()
+            .expect("the gate's thread ends when its stop is set");
+
+        // A peer in a group it is not in, and not the service's uid.
+        let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
+        let (channel, tables, stop, handle) = serve(
+            &dir,
+            AdmittedGroup {
+                name: "nosuch",
+                gid: no_such_group,
+            },
+        );
+        let outside = connect_and_publish(
+            &channel,
+            "vm-out",
+            vec![published_row("outside", Ipv4Addr::LOCALHOST)],
+        );
+        if own == 0 {
+            // Root is admitted to the shared service outright.
+            assert!(outside.is_ok(), "root is admitted");
+        } else {
+            let Err(refused) = outside else {
+                panic!("a peer outside the group is refused");
+            };
+            assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");
+            let reason = refused.to_string();
+            assert!(
+                reason.contains(&format!("members of group nosuch (gid {no_such_group})"))
+                    && reason.contains(&format!("({name}, uid {own}) is refused"))
+                    && reason.ends_with(&add_to_group_command(&name, "nosuch")),
+                "the refusal names the group, the user and the way in: {reason}"
+            );
+            assert!(tables.is_empty(), "the refused peer's rows were never held");
+        }
+        stop.store(true, Ordering::SeqCst);
+        handle
+            .join()
+            .expect("the gate's thread ends when its stop is set");
+    }
+
     /// A channel socket whose mode refuses the connect itself (the
     /// owner-only socket of another account's service) is said in a plain
     /// sentence, the gate's own, never a bare `Permission denied`.
