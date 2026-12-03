@@ -354,7 +354,8 @@ fn service_rule(name: &str) -> anyhow::Result<StoreRuleConfig> {
         ),
         ServiceSecret::None => bail!(
             "min secret set refused --service {name}: {name} gives hosts only and has no secret \
-             to store."
+             to store. To let a box reach its hosts, add \"{name}\" to network.uses in \
+             minimal.toml, or start the box with --allow-service {name}."
         ),
     }
 }
@@ -1829,7 +1830,17 @@ mod tests {
                     "{}: no module {module}",
                     entry.name
                 );
-                assert!(entry.hosts.is_empty(), "{}", entry.name);
+                // gominimal/minimal#3972: the entry lists none of the
+                // module's own hosts, only hosts no credential is sent to.
+                let module_hosts: Vec<&str> =
+                    bep::module::GITHUB.hosts.iter().map(|a| a.host).collect();
+                for host in entry.hosts {
+                    assert!(
+                        !module_hosts.contains(host),
+                        "{} restates the module's host {host}",
+                        entry.name
+                    );
+                }
             }
         }
     }
@@ -2747,6 +2758,15 @@ attributes:
                 "github",
                 "min secret set refused --service github: the secret of github is your sign-in, \
                  not a stored value. Run `min auth login` to sign in."
+                    .to_owned(),
+            ),
+            // A host-only entry has no secret to store.
+            (
+                "claude-code",
+                "min secret set refused --service claude-code: claude-code gives hosts only and \
+                 has no secret to store. To let a box reach its hosts, add \"claude-code\" to \
+                 network.uses in minimal.toml, or start the box with --allow-service \
+                 claude-code."
                     .to_owned(),
             ),
         ];
