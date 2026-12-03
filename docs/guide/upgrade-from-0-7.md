@@ -1,0 +1,239 @@
+---
+description: Upgrade a Minimal 0.7 install to 0.8. This page lists what changes, says what the installer copies, and shows how to copy the box state by hand and how to go back to 0.7.
+---
+
+# Upgrade from 0.7
+
+In 0.8, every session and task is a [box](./glossary.md#box). Minimal keeps
+your boxes in one directory, the box state. 0.8 changes the format of the box
+state, and 0.7 cannot read what 0.8 writes. To go back to 0.7 with your boxes
+after the upgrade, you need a copy of the state from before it. The installer
+makes that copy for you when it upgrades a 0.7 install.
+
+Before you upgrade, run `min --version` and note the 0.7 version. You need
+that version to go back to 0.7. To upgrade, run the install command for your
+platform from [Install](./install.md).
+
+## What changes in 0.8
+
+- Every session and task is a box. A box stays after it stops or ends, until
+  `min box rm` or `min box prune` removes it.
+- 0.8 removes nine commands. `min session activate` is now
+  `min session start`. `min session destroy`, `exec`, `rename`, `policy` and
+  `hooks` are now `min box` commands. `min session run` is now
+  `min task run <task>`. `min stop` is now `min host stop <host>`.
+  `min task run --path <dir>` is now `min -C <dir> task run <task>`. When you
+  type an old command, `min` names the one to use in its place. Run
+  `min box --help` to see the `min box` commands.
+- A box without a name that you chose takes `<project>` for the default
+  [entry](./glossary.md#entry), or `<project>-<entry>` for another entry.
+  When a box already has that name, the new box takes the name with `-<n>`
+  added.
+- Minimal keeps a name that you choose with `--name` or with an entry's
+  `[box] name` exactly as you wrote it. When any box on the
+  [host](./glossary.md#box-host) has that name, in any state, the command
+  refuses and creates nothing.
+- One table, `env_vars`, sets environment variables in `minimal.toml` and in
+  [loadout](./glossary.md#loadout) files. A session, task or defaults table,
+  or a loadout file, that sets `vars` or `vars_lenient` fails with exit
+  code 3. The message names the file and the key. Rename `vars` to `env_vars`. Move each
+  `vars_lenient` entry into `env_vars` as `NAME = "value"`. Minimal refuses a
+  name in `env_vars` that starts with a digit, or that holds a character
+  other than a letter, a digit or `_`.
+- `min init` writes the session entry as `[sessions.default]`, which holds the
+  session's packages, and writes no `[boxes]` or `[defaults]` table.
+
+Your boxes from 0.7 stay after the upgrade. They stay stopped until you use
+them. `min box list --all` lists them. `min box attach <box>` starts a box
+again and opens a shell in it.
+
+## What the installer copies
+
+Minimal keeps its box state in `~/.local/state/minimal`, or in
+`$XDG_STATE_HOME/minimal` when `XDG_STATE_HOME` is an absolute path.
+
+When the installer upgrades a 0.7 install, it copies the box state next to the
+state directory. It makes the copy before it replaces any program. The
+installer names its copy after the 0.7 version, such as `minimal.0.7.3`. The
+summary that the installer prints when it finishes names the copy.
+
+When the disk does not have enough free space for the copy, the installer
+stops and replaces no program. Then free some space and run the installer
+again, or make the copy by hand on another disk.
+
+## Copy your box state by hand
+
+Make the copy by hand only in these cases:
+
+- You want the copy in another place.
+- The installer stopped because the disk did not have enough free space. Then
+  the copy must go to another disk that has enough free space. On Linux, a
+  copy on the same disk needs the same space that the installer did not find.
+
+After a copy by hand, run the installer with `--skip-state-archive`.
+
+On macOS, the state directory holds the data volume of the virtual machine, a
+large sparse file. The copy commands below keep it sparse.
+
+1. Stop [`minimald`](./glossary.md#minimald), the 0.7 daemon, so that nothing
+   writes to the state while you copy it. `min stop` is a 0.7 command, and
+   0.8 does not have it. When sessions are active, `min stop` refuses, and
+   `min stop --force` stops the daemon anyway:
+
+   ```shell
+   min stop
+   ```
+
+2. Set `state` to the state directory. Set `copy` to a path that does not
+   exist yet. When `copy` exists already, the copy command puts the state
+   inside that directory and does not replace it. These commands set both
+   and check them:
+
+   ```shell
+   case "${XDG_STATE_HOME:-}" in
+       /*) state="$XDG_STATE_HOME/minimal" ;;
+       *)  state="$HOME/.local/state/minimal" ;;
+   esac
+   source="$(cd -P "$state" && pwd -P)"
+   copy="$HOME/minimal-state-0.7"
+   test -n "$source" && test ! -e "$copy" && echo "ready to copy $source to $copy"
+   ```
+
+   `source` is the real directory, also when `state` is a symbolic link to
+   another disk. When the command prints nothing, `state` does not exist or
+   `copy` exists already. Correct the one that is wrong before you go on. For
+   another disk, set `copy` to a path on that disk.
+
+3. Copy what the state directory holds.
+
+   On macOS:
+
+   ```shell
+   mkdir "$copy" && cp -Rc "$source/." "$copy/"
+   ```
+
+   On Linux:
+
+   ```shell
+   mkdir "$copy" && cp -a --sparse=always "$source/." "$copy/"
+   ```
+
+   Run the install command only when the copy command exits with no error.
+
+4. Run the install command for your platform, with `--skip-state-archive`:
+
+   ```shell
+   curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --skip-state-archive
+   ```
+
+## Go back to 0.7
+
+A 0.7 daemon cannot read 0.8 state. It can fail to start, or it can start
+without the boxes that 0.8 changed. A 0.8 release that finds box state from a
+newer release stops and changes nothing. Its message says so. The boxes that
+you made on 0.8 are lost when you go back.
+
+1. Skip this step when the installer made the copy. That copy is beside the
+   state directory already. For a copy that you made by hand, copy it into a
+   new directory beside the state directory. Set `state` and `copy` as in
+   step 2 of [Copy your box state by hand](#copy-your-box-state-by-hand),
+   then:
+
+   On macOS:
+
+   ```shell
+   mkdir "$state.0.7.hand" && cp -Rc "$copy/." "$state.0.7.hand/" && echo ready
+   ```
+
+   On Linux:
+
+   ```shell
+   mkdir "$state.0.7.hand" && cp -a --sparse=always "$copy/." "$state.0.7.hand/" && echo ready
+   ```
+
+   When the command does not print `ready`, `$state.0.7.hand` exists already,
+   or the copy stopped partway. For a name that exists, choose another name
+   that starts with `$state.0.7.`, and run it again. When the disk is short
+   of space, move other files that you do not need off that disk, and run it
+   again. Do not delete the 0.8 state or the copy to make space. To stay on
+   0.8 instead, stop here.
+
+2. Replace `<0.7.x>` with the version that you noted before the upgrade. The
+   installer names its copy after that version, such as `minimal.0.7.3`. When
+   that name exists already, the installer adds the time in seconds after
+   it, such as `minimal.0.7.3.1795908300`. Run the installer, and give it the
+   0.7 release that you had:
+
+   ```shell
+   curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- --version <0.7.x>
+   ```
+
+   When the state directory holds 0.8 state, the installer stops before it
+   downloads or changes anything. It prints how to stop each 0.8 host:
+   `min host list`, then `min host stop <host>` for each host that is not
+   stopped. The installer then prints two `mv` commands. The last one moves
+   the 0.8 state aside and puts the newest copy in its place. You run that
+   command in step 3. When more than one copy is there, the installer says
+   how many others there are.
+
+   Only an installer from 0.8.0 on makes this check. The `stable` and
+   `unstable` URLs are channels, and each channel serves the installer of
+   the release that is on it. When you ran a 0.8 development build, use
+   `unstable` in place of `stable` in the command above.
+
+   An install or an uninstall by an installer from 0.8.0 on leaves a file
+   named `state-version` in the state directory. That file says that 0.8
+   wrote the state. So the installer also stops when you uninstalled 0.8
+   first.
+
+3. Run the stop commands that the installer printed, with each host name in
+   place of `<host>`. The installer printed two `mv` commands. Do not run the
+   first, shorter one. It only moves the 0.8 state aside. The last command
+   also puts the newest copy in the place of the state. Check which copy that
+   command names. When it names another copy than the one you mean, such as
+   an installer copy in place of `$state.0.7.hand`, replace that path with
+   the path of your copy. Run the command. Then run the install command from
+   step 2 again.
+
+## Get your 0.8 boxes back after a 0.7 install
+
+Follow these steps when you installed 0.7 after an `--uninstall` of 0.8 on
+macOS and your boxes are gone. After that uninstall, an installer from before
+0.8.0 cannot tell that 0.8 wrote the state, so it installs 0.7 over that
+state. Then 0.7 starts on the 0.8 state, and `min ls` does not show your
+boxes. 0.7 removes the 0.8 boxes from its list of
+boxes, but their files stay in the state directory. An install of 0.8 finds
+them again. Do not create or remove a box on 0.7 before you do these steps.
+
+1. Stop the 0.7 daemon with the 0.7 command `min stop`. When sessions are
+   active, use `min stop --force`:
+
+   ```shell
+   min stop
+   ```
+
+2. Copy the state directory before you change anything. Follow steps 2 and
+   3 of [Copy your box state by hand](#copy-your-box-state-by-hand), with
+   `copy="$HOME/minimal-state-0.8"`.
+
+3. Install the 0.8 build that you had, from the channel that you installed
+   it from. For a development build, that channel is `unstable`:
+
+   ```shell
+   curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/unstable | sh
+   ```
+
+4. Replace the DNS service with the one from this release:
+
+   ```shell
+   min finalize-install
+   ```
+
+5. List the boxes. They show as stopped:
+
+   ```shell
+   min box list --all
+   ```
+
+When the list is empty, do not create a box. Run `min bug --upload`, and send
+the link that it prints to the Minimal team.
