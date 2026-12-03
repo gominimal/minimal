@@ -21896,6 +21896,21 @@ async fn box_spec_box_renders_stored_copy() {
              Run min box spec {id_text} without --network."
         )
     );
+    // gominimal/arch#209: nor `--allow-service`.
+    let error = box_spec_text(
+        &global,
+        &["min", "box", "spec", &id_text, "--allow-service", "github"],
+    )
+    .await
+    .expect_err("--allow-service is refused for a box");
+    assert_eq!(spec_refusal_code(&error), 2);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "min box spec does not take --allow-service when it shows a box's stored spec. \
+             Run min box spec {id_text} without --allow-service."
+        )
+    );
 }
 
 /// Renames box `id` on `server` to `new_name`, as `min box rename` does.

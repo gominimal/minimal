@@ -182,7 +182,9 @@ with no `egress` already reaches every name, so `uses` adds nothing to it. A
 `--deny-all-egress` and `--network none` leave out the hosts of every
 service. A name that is not a service fails with exit code 3, and the error
 lists the services. The box's spec never holds `uses`. `min box spec` shows
-each host a service added and names the service.
+each host a service added and names the service. `uses` adds the service's
+hosts only. It does not deliver the service's secret yet, so a `[secrets]`
+entry still declares it (gominimal/inbox#1328).
 
 ```toml
 [sessions.agent.network]

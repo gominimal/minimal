@@ -2840,6 +2840,13 @@ attributes:
                     .to_owned(),
             ),
             (
+                &["min", "secret", "set", "claude", "--preset", "claude-code"],
+                "--preset is replaced by --service, and claude-code gives hosts only, with no \
+                 secret to store. To let a box reach its hosts, add \"claude-code\" to \
+                 network.uses in minimal.toml, or start the box with --allow-service claude-code"
+                    .to_owned(),
+            ),
+            (
                 &["min", "secret", "set", "claude", "--preset", "linear"],
                 format!(
                     "--preset is replaced by --service, and there is no service named linear. \

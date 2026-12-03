@@ -442,6 +442,7 @@ fn given_egress_flags(flags: &crate::EgressArgs) -> Vec<&'static str> {
     [
         (!flags.allow_subnets.is_empty(), "--allow-subnets"),
         (!flags.allow_dns_hosts.is_empty(), "--allow-dns-hosts"),
+        (!flags.allow_service.is_empty(), "--allow-service"),
         (!flags.allow_protocols.is_empty(), "--allow-protocols"),
         (!flags.deny_subnets.is_empty(), "--deny-subnets"),
         (flags.deny_all_egress, "--deny-all-egress"),
@@ -3860,6 +3861,21 @@ mod tests {
                 "{daemon} The box's egress rules come from --deny-subnets and \
                  --deny-all-egress. Run it with --network host_ip or --network own_ip, or \
                  without --deny-subnets and --deny-all-egress."
+            )
+        );
+        // gominimal/arch#209: `--allow-service` is an egress flag, and the
+        // refusal names it.
+        assert_eq!(
+            refusal(
+                &project,
+                crate::EgressArgs {
+                    allow_service: vec!["github".into()],
+                    ..crate::EgressArgs::default()
+                }
+            ),
+            format!(
+                "{daemon} The box's egress rules come from --allow-service. Run it with \
+                 --network host_ip or --network own_ip, or without --allow-service."
             )
         );
         for (body, layer) in [

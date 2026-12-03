@@ -390,6 +390,7 @@ fn given_override_flags(args: &BoxSpecArgs, network: bool) -> Vec<&'static str> 
         (!egress.allow_subnets.is_empty(), "--allow-subnets"),
         (!egress.deny_subnets.is_empty(), "--deny-subnets"),
         (!egress.allow_dns_hosts.is_empty(), "--allow-dns-hosts"),
+        (!egress.allow_service.is_empty(), "--allow-service"),
         (!egress.allow_protocols.is_empty(), "--allow-protocols"),
         (egress.deny_all_egress, "--deny-all-egress"),
         (!overrides.loadout.is_empty(), "--loadout"),
