@@ -457,6 +457,67 @@ async fn tar_zst_with_modes(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
     encoder.into_inner()
 }
 
+/// A workspace file keeps the mode it has on the host. `0o664` is the
+/// default under umask `002`; unpacking it as `0o644` would drop the
+/// group write bit the user set.
+#[tokio::test]
+async fn stream_workspace_files_preserves_entry_modes() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let session_id = client
+        .call::<CreateSession>(&req("stream-test", "/tmp"))
+        .await
+        .unwrap()
+        .id;
+
+    let payload = tar_zst_with_modes(&[
+        ("shared.txt", b"shared\n", 0o664),
+        ("open.txt", b"open\n", 0o666),
+        ("setup.sh", b"#!/bin/sh\n", 0o775),
+    ])
+    .await;
+
+    let channel = client
+        .open_subsystem(
+            STREAM_WORKSPACE_FILES,
+            &[(MINIMAL_SESSION_ID_ENV, &session_id.to_string())],
+        )
+        .await;
+    let mut stream = channel.into_stream();
+    stream.write_all(&payload).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut trailing = Vec::new();
+    stream.read_to_end(&mut trailing).await.unwrap();
+
+    let mngr = server.state.sessions_manager().await;
+    let handle = mngr
+        .get_session(BoxKeyPredicate::Id(session_id))
+        .await
+        .unwrap()
+        .expect("freshly-created session should be retrievable");
+    let paths = handle.paths().await.unwrap();
+    let working = paths.working.as_utf8_path();
+
+    let mode_of = async |rel: &str| {
+        tokio::fs::metadata(working.join(rel))
+            .await
+            .unwrap_or_else(|e| panic!("uploaded file `{rel}` should exist: {e}"))
+            .permissions()
+            .mode()
+            & 0o7777
+    };
+
+    assert_eq!(mode_of("shared.txt").await, 0o664, "group write survives");
+    assert_eq!(mode_of("open.txt").await, 0o666, "other write survives");
+    assert_eq!(
+        mode_of("setup.sh").await,
+        0o775,
+        "group write and exec survive"
+    );
+}
+
 /// An entry's permission bits reach the staged file, so a patched
 /// script stays executable and a patched secret stays private. The
 /// `0o600` case is the one that proves the mode is applied
