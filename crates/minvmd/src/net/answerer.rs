@@ -2650,6 +2650,8 @@ fn serve_channel(
     let foreign_warns = Arc::new(Mutex::new(ForeignWarns::default()));
     // The connections each uid holds open, for the shared service's cap.
     let seats = Arc::new(Mutex::new(BTreeMap::<u32, usize>::new()));
+    // Each uid's log budget, shared by its connections (see [`LineBudgets`]).
+    let line_budgets: LineBudgets = Arc::new(Mutex::new(BTreeMap::new()));
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -2715,6 +2717,7 @@ fn serve_channel(
                         let own = own.clone();
                         let stop = Arc::clone(&stop);
                         let foreign_warns = Arc::clone(&foreign_warns);
+                        let lines = UserLines::of(&line_budgets, uid);
                         let spawned = std::thread::Builder::new()
                             .name("minvmd-zone-publish".to_string())
                             .spawn(move || {
@@ -2734,7 +2737,7 @@ fn serve_channel(
                                     return;
                                 }
                                 serve_registration(
-                                    connection, uid, stream, registered, own, holder, stop,
+                                    connection, lines, stream, registered, own, holder, stop,
                                 )
                             });
                         if let Err(error) = spawned {
@@ -2785,23 +2788,25 @@ fn bound_connection(stream: &UnixStream) -> io::Result<()> {
     stream.set_write_timeout(Some(CHANNEL_REPLY_TIMEOUT))
 }
 
-/// How many log lines one connection's requests may write in one
-/// [`CONNECTION_LINES_WINDOW`]: well above what a daemon's boxes coming
-/// and going write, and a ceiling on what a member's loop of requests can
-/// add to the service's log.
-const CONNECTION_LINES_MAX: usize = 32;
+/// How many log lines one user's connections may write in one
+/// [`USER_LINES_WINDOW`], all of them together: their connects and
+/// disconnects, their hellos refused for the protocol, and their
+/// requests. Well above what a user's daemons and their boxes coming and
+/// going write, and a ceiling on what a member's loop of connections or
+/// requests can add to the service's log.
+const USER_LINES_MAX: usize = 32;
 
-/// The window [`CONNECTION_LINES_MAX`] is counted over.
-const CONNECTION_LINES_WINDOW: Duration = Duration::from_secs(10);
+/// The window [`USER_LINES_MAX`] is counted over.
+const USER_LINES_WINDOW: Duration = Duration::from_secs(10);
 
 /// The most refused rows one publish's log line names; the reply to the
 /// node names every one.
 const REFUSED_NAMES_LOGGED: usize = 8;
 
-/// One connection's budget of log lines ([`CONNECTION_LINES_MAX`]). Every
-/// request is still answered in full; only the service's own log of it is
-/// bounded, and the first line of the next window says how many were left
-/// out.
+/// One user's budget of log lines ([`USER_LINES_MAX`]), held for them by
+/// [`UserLines`]. Every request is still answered in full; only the
+/// service's own log of it is bounded, and the first line of the next
+/// window says how many were left out.
 #[derive(Debug)]
 struct LineBudget {
     window: Instant,
@@ -2822,13 +2827,13 @@ impl LineBudget {
     /// window that just ended left out (to be reported once).
     fn take(&mut self, now: Instant) -> (bool, usize) {
         let mut left_out = 0;
-        if now.saturating_duration_since(self.window) >= CONNECTION_LINES_WINDOW {
+        if now.saturating_duration_since(self.window) >= USER_LINES_WINDOW {
             left_out = self.dropped;
             self.window = now;
             self.written = 0;
             self.dropped = 0;
         }
-        if self.written < CONNECTION_LINES_MAX {
+        if self.written < USER_LINES_MAX {
             self.written = self.written.saturating_add(1);
             (true, left_out)
         } else {
@@ -2836,17 +2841,53 @@ impl LineBudget {
             (false, left_out)
         }
     }
+}
+
+/// The log budgets of the users with channel connections, one per uid,
+/// kept beside the seats for the life of the channel: a user's budget
+/// outlives each of their connections, so a loop of connections spends
+/// the one budget rather than a fresh one each. The map holds an entry per
+/// admitted uid, never per connection.
+type LineBudgets = Arc<Mutex<BTreeMap<u32, LineBudget>>>;
+
+/// One connection's handle on its user's [`LineBudget`].
+struct UserLines {
+    budgets: LineBudgets,
+    uid: u32,
+}
+
+impl UserLines {
+    fn of(budgets: &LineBudgets, uid: u32) -> Self {
+        Self {
+            budgets: Arc::clone(budgets),
+            uid,
+        }
+    }
+
+    /// [`LineBudget::take`] on the user's budget, which their first line
+    /// starts.
+    fn take(&self, now: Instant) -> (bool, usize) {
+        // A poisoned budget is still a budget: a line more or less is all
+        // a panic in another holder can have cost it.
+        self.budgets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(self.uid)
+            .or_insert_with(|| LineBudget::new(now))
+            .take(now)
+    }
 
     /// [`Self::take`], now, writing the left-out count when there is one.
-    fn allow(&mut self, node: &str) -> bool {
+    fn allow(&self, node: &str) -> bool {
         let (allowed, left_out) = self.take(Instant::now());
         if left_out > 0 {
             tracing::warn!(
                 component = COMPONENT,
                 node = %node,
+                uid = self.uid,
                 left_out,
-                "this connection's requests wrote more log lines than one connection \
-                 may; that many were left out (every request was still answered)"
+                "this user's channel connections wrote more log lines than one user may; \
+                 that many were left out (every connection and request was still answered)"
             );
         }
         allowed
@@ -2894,10 +2935,12 @@ fn holder_label(holder: &str, asker: &str) -> String {
 /// ends. The reads between publishes are polls ([`CONNECTION_POLL`], the
 /// stop handle's slice), resuming across them, so a harness can retire
 /// the loop without stranding a thread per connection; a node's exit —
-/// the one event that retires its rows — is the read's own EOF.
+/// the one event that retires its rows — is the read's own EOF. `lines`
+/// is the peer's uid with its log budget, which its connect and
+/// disconnect lines spend as its requests' do.
 fn serve_registration(
     connection: u64,
-    uid: u32,
+    lines: UserLines,
     mut stream: UnixStream,
     registered: Arc<RegisteredTables>,
     own: Option<Arc<BoxRegistry>>,
@@ -2938,14 +2981,16 @@ fn serve_registration(
             if let Err(error) = write_reply(&mut stream, &reply) {
                 tracing::debug!(component = COMPONENT, %error, "channel hello reply failed");
             }
-            tracing::warn!(
-                component = COMPONENT,
-                node = %hello.node,
-                said = hello.version,
-                speaks = CHANNEL_PROTOCOL_VERSION,
-                "refused a node speaking a different answerer channel protocol; \
-                 re-running the privileged step re-installs the answerer it speaks"
-            );
+            if lines.allow(&hello.node) {
+                tracing::warn!(
+                    component = COMPONENT,
+                    node = %hello.node,
+                    said = hello.version,
+                    speaks = CHANNEL_PROTOCOL_VERSION,
+                    "refused a node speaking a different answerer channel protocol; \
+                     re-running the privileged step re-installs the answerer it speaks"
+                );
+            }
             return;
         }
         Err(error) => {
@@ -2962,20 +3007,21 @@ fn serve_registration(
     // cannot replace or release this user's rows, and a name clash between
     // them is the ordinary first-publisher clash with the holder named.
     // Nothing is remembered across a restart, because nothing needs to be.
-    let node = qualified_node(&node, uid);
+    let node = qualified_node(&node, lines.uid);
     if let Err(error) = write_reply(&mut stream, &RegistrationReply::hello(holder)) {
         tracing::debug!(component = COMPONENT, %error, "channel hello reply failed");
         return;
     }
     // One info line per node connection — the observability contract's —
-    // naming the machine that connected.
-    tracing::info!(
-        component = COMPONENT,
-        node = %node,
-        "a node connected to the zone answerer channel"
-    );
+    // naming the machine that connected, inside the user's log budget.
+    if lines.allow(&node) {
+        tracing::info!(
+            component = COMPONENT,
+            node = %node,
+            "a node connected to the zone answerer channel"
+        );
+    }
     let mut partial = Vec::new();
-    let mut lines = LineBudget::new(Instant::now());
     if let Err(error) = stream.set_read_timeout(Some(CONNECTION_POLL)) {
         tracing::debug!(
             component = COMPONENT,
@@ -2997,7 +3043,7 @@ fn serve_registration(
                     &line,
                     &registered,
                     own.as_ref(),
-                    &mut lines,
+                    &lines,
                 ) {
                     break;
                 }
@@ -3025,21 +3071,24 @@ fn serve_registration(
     let withdrawn = registered.remove(connection);
     // One info line per node disconnection, naming the machine that left
     // and the rows that went with it — a node that exits never leaves
-    // names answering behind it.
-    tracing::info!(
-        component = COMPONENT,
-        node = %node,
-        rows = withdrawn
-            .map(|held| held
-                .rows
-                .iter()
-                .map(|row| row.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", "))
-            .unwrap_or_default(),
-        "a node disconnected from the zone answerer channel; its rows answer \
-         here no more"
-    );
+    // names answering behind it — inside the user's log budget, as the
+    // connect line is.
+    if lines.allow(&node) {
+        tracing::info!(
+            component = COMPONENT,
+            node = %node,
+            rows = withdrawn
+                .map(|held| held
+                    .rows
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "))
+                .unwrap_or_default(),
+            "a node disconnected from the zone answerer channel; its rows answer \
+             here no more"
+        );
+    }
 }
 
 /// Holds or refuses one publish line, answering it. Returns whether the
@@ -3053,7 +3102,7 @@ fn accept_publish(
     line: &str,
     registered: &RegisteredTables,
     own: Option<&Arc<BoxRegistry>>,
-    lines: &mut LineBudget,
+    lines: &UserLines,
 ) -> bool {
     let publish = match parse_node_line(line) {
         Ok(NodeLine::Publish(publish)) => Ok(publish),
@@ -5708,21 +5757,53 @@ mod tests {
         );
     }
 
-    /// One connection's log lines are budgeted per window: the lines past
-    /// the budget are left out and counted, and the next window reports
-    /// the count once and starts afresh.
+    /// A user's log lines are budgeted per window: the lines past the
+    /// budget are left out and counted, and the next window reports the
+    /// count once and starts afresh.
     #[test]
-    fn a_connections_log_lines_are_budgeted() {
+    fn a_users_log_lines_are_budgeted() {
         let t0 = Instant::now();
         let mut lines = LineBudget::new(t0);
-        for i in 0..CONNECTION_LINES_MAX {
+        for i in 0..USER_LINES_MAX {
             assert_eq!(lines.take(t0), (true, 0), "line {i} is inside the budget");
         }
         assert_eq!(lines.take(t0), (false, 0));
         assert_eq!(lines.take(t0), (false, 0));
-        let next = t0 + CONNECTION_LINES_WINDOW;
+        let next = t0 + USER_LINES_WINDOW;
         assert_eq!(lines.take(next), (true, 2), "the next window reports them");
         assert_eq!(lines.take(next), (true, 0), "once");
+    }
+
+    /// The budget is the user's, not a connection's: a second connection
+    /// of the same uid (a reconnect in a loop) spends the budget the first
+    /// one left, and another user's connections have their own.
+    #[test]
+    fn a_users_connections_share_one_log_budget() {
+        let t0 = Instant::now();
+        let budgets: LineBudgets = Arc::new(Mutex::new(BTreeMap::new()));
+        let first = UserLines::of(&budgets, 501);
+        for i in 0..USER_LINES_MAX {
+            assert_eq!(first.take(t0), (true, 0), "line {i} is inside the budget");
+        }
+        drop(first);
+        let again = UserLines::of(&budgets, 501);
+        assert_eq!(
+            again.take(t0),
+            (false, 0),
+            "a new connection of the same user starts no new budget"
+        );
+        let other = UserLines::of(&budgets, 502);
+        assert_eq!(
+            other.take(t0),
+            (true, 0),
+            "another user's budget is their own"
+        );
+        assert_eq!(
+            again.take(t0 + USER_LINES_WINDOW),
+            (true, 1),
+            "the user's next window reports what their connections left out"
+        );
+        assert_eq!(budgets.lock().unwrap().len(), 2, "one budget per uid");
     }
 
     /// The shared service's share of names per user: counted over all the
