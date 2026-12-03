@@ -433,6 +433,11 @@ impl Items for AgeItems {
             drop(std::fs::remove_file(&temporary));
             return Err(io("write", &path, &err));
         }
+        // The rename is in the directory, so the directory is synced too.
+        // Without it a power loss can bring the old item back.
+        std::fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|err| io("write", &path, &err))?;
         if let Some(replaced) = replaced {
             std::fs::remove_file(&replaced.path).map_err(|err| {
                 Cause::Unsettled(format!(
