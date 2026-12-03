@@ -233,15 +233,17 @@ fn write_target(path: &Path) -> Result<PathBuf, anyhow::Error> {
 /// is resolved again, so a symlink that the rest reaches after a `..` counts
 /// as well. A path with no existing ancestor is returned with
 /// its `.` and `..` applied by name.
-fn resolved_for_write(path: &Path) -> PathBuf {
+/// `None` when `passes` run out before the path settles: the guard then
+/// cannot tell where the write lands, and refuses it.
+fn resolved_for_write(path: &Path, passes: usize) -> Option<PathBuf> {
     use std::path::Component;
     let mut current = path.to_path_buf();
     // Each pass either resolves the path or removes a `..` or `.`, so the
-    // loop ends; the bound only guards against a filesystem that changes
-    // under it.
-    for _ in 0..64 {
+    // loop ends well within the bound; the bound only guards against a
+    // filesystem that changes under it.
+    for _ in 0..passes {
         if let Ok(real) = std::fs::canonicalize(&current) {
-            return real;
+            return Some(real);
         }
         let parts: Vec<Component<'_>> = current.components().collect();
         let (base, rest) = (0..parts.len())
@@ -271,15 +273,27 @@ fn resolved_for_write(path: &Path) -> PathBuf {
             }
         }
         if next == current {
-            return next;
+            return Some(next);
         }
         current = next;
     }
-    current
+    None
 }
+
+/// The passes [`resolved_for_write`] takes before the guard gives up.
+const RESOLVE_PASSES: usize = 64;
 
 /// [`write_target`], with the organization configuration at `organization`.
 fn write_target_outside(path: &Path, organization: &Path) -> Result<PathBuf, anyhow::Error> {
+    write_target_outside_within(path, organization, RESOLVE_PASSES)
+}
+
+/// [`write_target_outside`], resolving each path in at most `passes`.
+fn write_target_outside_within(
+    path: &Path,
+    organization: &Path,
+    passes: usize,
+) -> Result<PathBuf, anyhow::Error> {
     let file = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
@@ -297,7 +311,19 @@ fn write_target_outside(path: &Path, organization: &Path) -> Result<PathBuf, any
             organization.display()
         )
     })?;
-    if resolved_for_write(&absolute) == resolved_for_write(organization) {
+    let (Some(target), Some(organization_target)) = (
+        resolved_for_write(&absolute, passes),
+        resolved_for_write(organization, passes),
+    ) else {
+        anyhow::bail!(
+            "min secret refused to write `{}`: min could not work out where that path leads, \
+             so it cannot tell whether it is the organization configuration {}. Run the \
+             command again with --config-dir set to a full path with no `..` in it",
+            path.display(),
+            organization.display()
+        );
+    };
+    if target == organization_target {
         anyhow::bail!(
             "`{}` is the organization configuration {}, and min secret changes only your own \
              rules. Make `{}` a file of your own, and run the command again",
@@ -858,6 +884,19 @@ mod tests {
         );
         let own = dir.path().join("home").join("not-yet").join("config.toml");
         assert!(write_target_outside(&own, &organization).is_ok());
+        // A path the resolver cannot settle within its passes is refused:
+        // the guard does not compare a half-resolved path.
+        let err = write_target_outside_within(&own, &organization, 0).expect_err("refused");
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "min secret refused to write `{}`: min could not work out where that path \
+                 leads, so it cannot tell whether it is the organization configuration {}. Run \
+                 the command again with --config-dir set to a full path with no `..` in it",
+                own.display(),
+                organization.display()
+            )
+        );
         assert_eq!(std::fs::read_to_string(&organization).unwrap(), "# org\n");
     }
 
