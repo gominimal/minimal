@@ -1339,20 +1339,33 @@ pre_swap_sessions=
 # listed_box_ids prints the id of every box the installed min lists, one per
 # line. A min from 0.7 or from the 0.8 development line before #3937 has
 # `min ls --raw`. A later one removed it, so its ids come from
-# `min box list --all -o json`, kept to the running boxes, since the consent
+# `min box list --all -o json`, kept to the live boxes, since the consent
 # covers live sessions: a stopped box on a stopped VM is in that listing and
 # in no question the user answered. The JSON writes each object's keys one
 # per line, an object opening and closing at two spaces: a line that starts
-# with `"id": "` holds a box's id, and `"state": "running"` marks it live. A
+# with `"id": "` holds a box's id, and a `"state"` of `pending`,
+# `materializing` or `running` marks it live, as the daemon counts it. A
 # build box's id is null, and a string value cannot start a line, so neither
-# is read as an id. Fails when neither listing works, and when the JSON has a
-# layout this parser does not know.
+# is read as an id. Fails when neither listing works, when a host did not
+# answer, and when the JSON has a layout this parser does not know.
 listed_box_ids() {
     if _ids="$("$bindir/min" ls --raw 2>/dev/null </dev/null)"; then
         printf '%s\n' "$_ids"
         return 0
     fi
-    _json="$("$bindir/min" box list --all -o json 2>/dev/null </dev/null)" || return 1
+    # A host that did not answer leaves its boxes out of a listing that
+    # still exits 0, and a live session there would go unseen, so that
+    # listing proves nothing either.
+    _lerr="$(mktemp 2>/dev/null || mktemp -t minimal)" || return 1
+    _json="$("$bindir/min" box list --all -o json 2>"$_lerr" </dev/null)" || {
+        rm -f "$_lerr"
+        return 1
+    }
+    if grep -qF -e "$host_unreached_msg" "$_lerr"; then
+        rm -f "$_lerr"
+        return 1
+    fi
+    rm -f "$_lerr"
     # A layout this parser does not know fails rather than reading as no
     # live box: a listing with content but no `"id":` key it recognises, or
     # one whose objects do not each close where this parser expects, proves
@@ -1361,7 +1374,7 @@ listed_box_ids() {
         /^  \{/ { id = ""; running = 0 }
         /^ *"id": / { keys++ }
         /^ *"id": *"/ { id = $0; sub(/^ *"id": *"/, "", id); sub(/".*$/, "", id) }
-        /^ *"state": *"running"/ { running = 1 }
+        /^ *"state": *"(pending|materializing|running)"/ { running = 1 }
         /^  \}/ { closed++; if (id != "" && running) print id }
         !/^[[:space:]]*[][]*[[:space:]]*$/ { content = 1 }
         END { if ((content && keys == 0) || closed != keys) exit 1 }

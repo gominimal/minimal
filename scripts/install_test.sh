@@ -274,9 +274,13 @@ case "${1:-}" in
             # The ids in $HOME/sessions.ids, each a running box, with a
             # stopped box (a stopped VM's) and a build box whose id is null
             # beside them: neither is a live session.
+            # $HOME/boxlist.state: the state each listed session reports,
+            # for example `materializing`, a live state that is not `running`.
+            _bstate=running
+            [ -f "$HOME/boxlist.state" ] && _bstate="$(cat "$HOME/boxlist.state")"
             printf '['
             while read -r _sid; do
-                printf '\n  {\n    "id": "%s",\n    "state": "running"\n  },' "$_sid"
+                printf '\n  {\n    "id": "%s",\n    "state": "%s"\n  },' "$_sid" "$_bstate"
             done <"$HOME/sessions.ids"
             printf '\n  {\n    "id": "stopped-on-a-stopped-vm",\n    "state": "stopped"\n  },'
             printf '\n  {\n    "id": null,\n    "state": "running"\n  }\n]\n'
@@ -322,6 +326,11 @@ case "${1:-}" in
             # is one from after #3937, with no `ls --raw`, while the one before
             # the swap had it.
             if [ -f "$HOME/ls_raw.gone_after_respawn" ]; then : >"$HOME/ls_raw.gone"; fi
+            # $HOME/boxlist.unreached.after_respawn: after the swap, a host
+            # does not answer the box listing.
+            if [ -f "$HOME/boxlist.unreached.after_respawn" ]; then
+                : >"$HOME/boxlist.unreached"
+            fi
             # $HOME/respawn.notty names a terminal file that goes away at the
             # respawn: the user answered once, then left.
             if [ -s "$HOME/respawn.notty" ]; then rm -f "$(cat "$HOME/respawn.notty")"; fi
@@ -2197,6 +2206,42 @@ stop --force" "$(cat "$HL10R/stop.calls")" \
     check 0 "$rc" "an upgrade whose min lists boxes in an unknown JSON layout exits 0"
     check 2 "$(grep -c "Continue?" "$OUT")" \
         "an unknown JSON layout is no proof the live session was approved, so the closing stop asks again"
+
+    # The approved session is live again after the swap, but the listing
+    # also says a host did not answer: a session there could be one no yes
+    # covered, so the closing stop asks again.
+    HL10U="$root/hl10u"; mkdir -p "$HL10U"
+    stage_live_upgrade "$HL10U" liveunreachedhost
+    printf 'stale\n' >"$HL10U/daemon.running"
+    : >"$HL10U/daemon.reconnect"
+    : >"$HL10U/ls_raw.gone"
+    printf 'session-alpha\n' >"$HL10U/respawn.sessions"
+    printf 'y\n' >"$root/tty-yes10u"
+    TTY_FILE="$root/tty-yes10u"
+    : >"$HL10U/boxlist.unreached.after_respawn"
+    run liveunreachedhost "$HL10U"
+    TTY_FILE=
+    check 0 "$rc" "an upgrade whose closing listing missed a host exits 0"
+    check 2 "$(grep -c "Continue?" "$OUT")" \
+        "a listing that missed a host proves no yes covers its sessions, so the closing stop asks again"
+
+    # A session opened after the yes that is still materializing is live,
+    # as the daemon counts it: the closing stop asks about it instead of
+    # missing it because its state is not `running`.
+    HL10M="$root/hl10m"; mkdir -p "$HL10M"
+    stage_live_upgrade "$HL10M" livematerializing
+    printf 'stale\n' >"$HL10M/daemon.running"
+    : >"$HL10M/daemon.reconnect"
+    : >"$HL10M/ls_raw.gone"
+    printf 'session-beta\n' >"$HL10M/respawn.sessions"
+    printf 'materializing\n' >"$HL10M/boxlist.state"
+    printf 'y\n' >"$root/tty-yes10m"
+    TTY_FILE="$root/tty-yes10m"
+    run livematerializing "$HL10M"
+    TTY_FILE=
+    check 0 "$rc" "an upgrade with a materializing session exits 0"
+    check 2 "$(grep -c "Continue?" "$OUT")" \
+        "a materializing session opened after the yes is asked about again"
 
     # The same session, but the terminal is gone after the pre-swap yes: the
     # closing stop never forces it. The session survives, and the user is
