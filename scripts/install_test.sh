@@ -266,7 +266,11 @@ case "${1:-}" in
         if [ -f "$HOME/boxlist.unreached" ]; then
             echo "Could not reach host local1; its boxes are not listed." >&2
         fi
-        if [ -f "$HOME/sessions.live" ] && [ -s "$HOME/sessions.ids" ]; then
+        # $HOME/boxlist.compact: a min whose JSON is on one line, a layout
+        # the installer's parser does not know.
+        if [ -f "$HOME/boxlist.compact" ] && [ -f "$HOME/sessions.live" ]; then
+            printf '[{"id":"session-alpha","state":"running"}]\n'
+        elif [ -f "$HOME/sessions.live" ] && [ -s "$HOME/sessions.ids" ]; then
             # The ids in $HOME/sessions.ids, each a running box, with a
             # stopped box (a stopped VM's) and a build box whose id is null
             # beside them: neither is a live session.
@@ -2173,6 +2177,26 @@ stop --force
 stop
 stop --force" "$(cat "$HL10R/stop.calls")" \
         "with no ls --raw, the closing stop is graceful first, then forced on the second yes (#3937)"
+
+    # The same upgrade with a min whose `box list -o json` has a layout the
+    # installer does not know: the listing proves nothing, so the closing
+    # stop does not take the pre-swap yes as covering the live session and
+    # asks again, never reading the unknown layout as no live box.
+    HL10C="$root/hl10c"; mkdir -p "$HL10C"
+    stage_live_upgrade "$HL10C" livecompactjson
+    printf 'stale\n' >"$HL10C/daemon.running"
+    : >"$HL10C/daemon.reconnect"
+    : >"$HL10C/ls_raw.gone"
+    : >"$HL10C/boxlist.compact"
+    # The session the pre-swap yes covered is live again after the swap.
+    printf 'session-alpha\n' >"$HL10C/respawn.sessions"
+    printf 'y\n' >"$root/tty-yes10c"
+    TTY_FILE="$root/tty-yes10c"
+    run livecompactjson "$HL10C"
+    TTY_FILE=
+    check 0 "$rc" "an upgrade whose min lists boxes in an unknown JSON layout exits 0"
+    check 2 "$(grep -c "Continue?" "$OUT")" \
+        "an unknown JSON layout is no proof the live session was approved, so the closing stop asks again"
 
     # The same session, but the terminal is gone after the pre-swap yes: the
     # closing stop never forces it. The session survives, and the user is

@@ -1345,18 +1345,26 @@ pre_swap_sessions=
 # per line, an object opening and closing at two spaces: a line that starts
 # with `"id": "` holds a box's id, and `"state": "running"` marks it live. A
 # build box's id is null, and a string value cannot start a line, so neither
-# is read as an id. Fails when neither listing works.
+# is read as an id. Fails when neither listing works, and when the JSON has a
+# layout this parser does not know.
 listed_box_ids() {
     if _ids="$("$bindir/min" ls --raw 2>/dev/null </dev/null)"; then
         printf '%s\n' "$_ids"
         return 0
     fi
     _json="$("$bindir/min" box list --all -o json 2>/dev/null </dev/null)" || return 1
+    # A layout this parser does not know fails rather than reading as no
+    # live box: a listing with content but no `"id":` key it recognises, or
+    # one whose objects do not each close where this parser expects, proves
+    # nothing, and the post-swap check must then refuse to force a stop.
     printf '%s\n' "$_json" | awk '
         /^  \{/ { id = ""; running = 0 }
+        /^ *"id": / { keys++ }
         /^ *"id": *"/ { id = $0; sub(/^ *"id": *"/, "", id); sub(/".*$/, "", id) }
         /^ *"state": *"running"/ { running = 1 }
-        /^  \}/ { if (id != "" && running) print id }
+        /^  \}/ { closed++; if (id != "" && running) print id }
+        !/^[[:space:]]*[][]*[[:space:]]*$/ { content = 1 }
+        END { if ((content && keys == 0) || closed != keys) exit 1 }
     '
 }
 stop_running_daemon() {
