@@ -5,7 +5,7 @@ owner: mitodrummer
 epic: gominimal/inbox#731
 arch: https://github.com/gominimal/arch/blob/4f2eb87d5d12485906e73e2dcaeeae1c56e76d66/architecture.md
 arch_sha: "4f2eb87d5d12485906e73e2dcaeeae1c56e76d66"
-updated: 2026-12-01
+updated: 2026-12-02
 ---
 
 # BOX — Box — one record and one spec for every session and task on a stock install
@@ -382,7 +382,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p mfile entry_name_invalid_exit3_names_entry
 
-- **BOX-048** THE SYSTEM SHALL merge `[defaults]` into every entry and `[defaults.<type>]` into entries of that type, unioning lists and replacing scalars and tables with the more specific layer's, except `env_vars`, which BOX-180 merges by name, and `network`, which merges by key (gominimal/arch#188): each key below `network`, such as `mode`, `egress`, `ingress` or `bep`, comes whole from the most specific layer that sets it, and a layer that sets `mode = "none"` clears the `egress` and `ingress` that it inherits.
+- **BOX-048** THE SYSTEM SHALL merge `[defaults]` into every entry and `[defaults.<type>]` into entries of that type, unioning lists and replacing scalars and tables with the more specific layer's, except `env_vars`, which BOX-180 merges by name, and `network`, which merges by key (gominimal/arch#188): each key below `network`, such as `mode`, `egress`, `ingress`, `bep` or `uses`, comes whole from the most specific layer that sets it, and a layer that sets `mode = "none"` clears the `egress`, `ingress` and `uses` that it inherits.
   tier:     T1
   verify:   cargo nextest run -p mfile defaults_merge_lists_union_scalars_replace
   verify:   cargo nextest run -p mfile network_merges_by_sub_table
@@ -499,7 +499,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   verify:   cargo nextest run -p minimal build_box_listed_while_it_runs
   <!-- state-driven; the listing is NET-171's surface too -->
 
-- **BOX-064** THE SYSTEM SHALL expand an entry in the order `[upstream]`, type defaults, `[defaults]`, `[defaults.<type>]`, entry, selected loadouts, then command-line overrides where BCLI provides them, then the client configuration's `trusted_cas`, unioning lists in that order and replacing scalars and tables wholesale, except `env_vars`, which BOX-180 merges by name, and except that the command-line override layer merges as the sub-bullets below state. `trusted_cas` is one of the unioned lists: before the union, THE SYSTEM SHALL read each layer's `keychain`, `file` and `pem` items into one `pem` item per certificate, in that certificate's canonical PEM form, and union them by value. It SHALL fail the expansion with exit 3, naming the item and its layer, where an item names other than exactly one of those sources as a string, where a source holds anything but certificates, where a certificate is not a CA's or is outside its validity, where a type's defaults or the command-line override layer sets `trusted_cas`, and where any layer sets `infrastructure_cas`.
+- **BOX-064** THE SYSTEM SHALL expand an entry in the order `[upstream]`, type defaults, `[defaults]`, `[defaults.<type>]`, entry, selected loadouts, then command-line overrides where BCLI provides them, then the client configuration's `trusted_cas`, unioning lists in that order and replacing scalars and tables wholesale, except `env_vars`, which BOX-180 merges by name and except that the command-line override layer merges as the sub-bullets below state. `trusted_cas` is one of the unioned lists: before the union, THE SYSTEM SHALL read each layer's `keychain`, `file` and `pem` items into one `pem` item per certificate, in that certificate's canonical PEM form, and union them by value. It SHALL fail the expansion with exit 3, naming the item and its layer, where an item names other than exactly one of those sources as a string, where a source holds anything but certificates, where a certificate is not a CA's or is outside its validity, where a type's defaults or the command-line override layer sets `trusted_cas`, and where any layer sets `infrastructure_cas`.
   <!-- the trusted CAs (gominimal/inbox#1300). The client configuration's list (`config.toml`, user and organization) joins every box whatever its `loadout_mode`; a loadout's list joins at the selected-loadouts layer under BOX-167. A relative `file` path starts at the directory of the file that names it, and in a project layer the resolved path stays inside the project. `infrastructure_cas` is the provider's to add (BEP-011; spec 31) -->
   tier:     T1
   verify:   cargo nextest run -p mfile expansion_order_and_merge_rules
@@ -574,6 +574,78 @@ After this ships, a developer on a stock install with no identity plane runs ses
 - **BOX-167** WHERE the `loadout_mode` that BOX-064's layers up to and including the entry set is `open` THE SYSTEM SHALL apply each selected loadout's packages, config-file patches, `env_vars`, lifecycle hooks and `trusted_cas` at BOX-064's selected-loadouts layer, with its config-file patches read under the client's `[loadout-file-rules]`.
   tier:     T0
   verify:   cargo nextest run -p mfile open_spec_applies_whole_loadout
+
+- **BOX-239** THE SYSTEM SHALL accept in a loadout file a `[network]` table that holds `uses` and the two lists `egress.allow_dns_hosts` and `egress.allow_subnets`, and no other key.
+  tier:     T0
+  verify:   cargo nextest run -p mfile loadout_network_table_holds_uses_and_two_egress_lists
+  <!-- ubiquitous; gominimal/inbox#1327, gominimal/arch#209 (Grants from a loadout, Egress from a loadout). The rulings of 2026-12-02 bring the hosts that a loadout's tool reaches with the tool. A loadout writes no `mode`, no `ingress`, no `bep` key, no `allow_protocols` and no `deny_subnets`, because a restriction is a limit that a project, a type or policy states -->
+  - IF a loadout's `[network]` table holds another key THEN THE SYSTEM SHALL refuse the expansion with exit 3 and name the loadout and the key.
+    tier:   T0
+    verify: cargo nextest run -p mfile loadout_network_other_key_refused_exit3
+  - IF a loadout names a service that the library does not hold THEN THE SYSTEM SHALL refuse the expansion with exit 3 and name the loadout and the names the library holds.
+    tier:   T0
+    verify: cargo nextest run -p mfile loadout_unknown_service_refused_exit3
+
+- **BOX-240** WHERE the `loadout_mode` that BOX-064's layers up to and including the entry set is `open` THE SYSTEM SHALL add the hosts and subnets that a selected loadout's `[network]` table gives to the box's egress at BOX-064's selected-loadouts layer, after the keys of every earlier layer and before the command-line overrides, and add to what the layers gave and replace none of it.
+  tier:     T0
+  verify:   cargo nextest run -p mfile open_loadout_network_joins_egress_after_last_layer
+  <!-- optional-feature; the lists are no key of a layer, so BOX-064's rule for a key of `network` does not apply to them. An item joins its list unless the egress already admits it. A name is admitted by the test of BEP-102. A subnet is admitted where the egress admits every address or `allow_subnets` covers it. A project's `deny_subnets` holds against a subnet that a loadout allows -->
+  - WHERE the `loadout_mode` is `sealed` or `upstream-only`, THE SYSTEM SHALL ignore the `[network]` table of every selected loadout.
+    tier:   T0
+    verify: cargo nextest run -p mfile non_open_loadout_mode_ignores_loadout_network
+    <!-- optional-feature; the mode is the one lever a project file has over a loadout's network. BOX-166 covers `sealed`. `upstream-only` allows packages from the upstream registry and no more -->
+  - THE SYSTEM SHALL give an item that a loadout adds the protocols that the box allows, and never widen `allow_protocols`.
+    tier:   T0
+    verify: cargo nextest run -p mfile loadout_egress_item_never_widens_allow_protocols
+    <!-- ubiquitous; where no layer sets the list, the box allows TCP and UDP. A tool that needs UDP in a box held to `tcp` waits on the project -->
+  - THE SYSTEM SHALL leave out the lists of a loadout where the mode is `none` or the command line gives `--deny-all-egress`, and SHALL leave out only the hostnames of the lists where the box can declare no name rule, and still add the subnets.
+    tier:   T0
+    verify: cargo nextest run -p mfile loadout_egress_lists_left_out_in_none_deny_all_and_names_only_without_name_rules
+    <!-- optional-feature; the lists give reach with no credential. The reasons of BOX-241 that concern a grant, a layer that delivers the variable name and a host that cannot carry the grant, do not apply to them -->
+
+- **BOX-241** WHERE a selected loadout names a service, THE SYSTEM SHALL resolve the service as the box's own `uses` resolves it (BEP-102 and BEP-103), and leave the service out whole, with its hosts and its grant, where the box cannot take it.
+  tier:     T0
+  verify:   cargo nextest run -p mfile loadout_service_resolves_like_box_uses_or_is_left_out
+  <!-- optional-feature; gominimal/arch#209. One rule separates what happens where a service does not fit. What the box cannot take is left out with a notice, and that refuses no creation. What the box could take and lacks leave for is refused, as for the box's own `uses`. The sub-bullets are the reasons to leave it out. The notice names the reason and the fix -->
+  - THE SYSTEM SHALL leave the service out where a layer below the loadouts delivers the variable name of its grant, as a plain value, a `client_env` entry, or a declared or derived sealed grant, and say which layer.
+    tier:   T0
+    verify: cargo nextest run -p mfile loadout_grant_yields_to_layer_that_delivers_the_name
+    <!-- optional-feature; gominimal/inbox#1327 and the ruling of 2026-12-02. The ticket made a project's plain value of the name an exit 3. The project's value reaches the box whether or not a loadout offers the name, so a refusal protects nothing, and it stops a default loadout in every project that passes such a variable -->
+  - THE SYSTEM SHALL leave the service out where the mode is `none` or the command line gives `--deny-all-egress`.
+    tier:   T0
+    verify: cargo nextest run -p mfile loadout_service_left_out_in_none_or_deny_all_egress
+  - THE SYSTEM SHALL leave the service out where it would add a name to a box that can declare no name rule.
+    tier:   T0
+    verify: cargo nextest run -p mfile loadout_service_left_out_for_box_without_name_rules
+  - THE SYSTEM SHALL leave the service out where the host cannot carry the grant: no proxy serves the box, a store reference needs a native store that the host lacks, or the steering is `dns` or `both` on a host with no box DNS resolver.
+    tier:   T0
+    verify: cargo nextest run -p mfile loadout_service_left_out_where_host_cannot_carry_grant
+    <!-- optional-feature; for the last case the fix is `steering = "proxy_env"` in a project layer -->
+  - WHERE two selected loadouts name one service, THE SYSTEM SHALL give one host set and one grant.
+    tier:   T0
+    verify: cargo nextest run -p mfile two_loadouts_naming_one_service_give_one_grant
+
+- **BOX-242** THE SYSTEM SHALL treat `uses` as a key of `network`, as BOX-048 states, and let a layer that sets `uses = []` drop the services it inherits.
+  tier:     T0
+  verify:   cargo nextest run -p mfile uses_merges_as_a_whole_network_key
+  <!-- ubiquitous; gominimal/arch#209 (Named services). BOX-048 merges `network` by key, and `uses` is one more key. BOX-048 also clears `uses` where a layer sets `mode = "none"`, so a `uses` that an earlier layer set never refuses a `none` entry. A layer that sets `uses` replaces the earlier list, and a layer that does not set it keeps it, as every key of `network` does. An entry that sets only `egress` keeps the services that an earlier layer named, so the creation output and `min box spec` name each host and grant that an inherited `uses` added. `[secrets]` is replaced whole by a later layer while `uses` is kept, so an entry that sets its own `[secrets]` drops a narrowed grant of `[defaults]`, and an inherited `uses = ["github"]` then derives the un-narrowed grant. The creation says so, and the approval asks again, because the wider scope is a different credential -->
+
+- **BOX-243** IF the merged result holds a variable name in both `[env_vars]` and `[secrets]`, or the layers ask for it as a plain value and as a sealed grant, THEN THE SYSTEM SHALL refuse the expansion with exit 3 and name both. This requirement SHALL NOT refuse a grant that a selected loadout's service derives, because BOX-241 leaves that grant out in favour of the value of a layer.
+  tier:     T0
+  verify:   cargo nextest run -p mfile one_name_two_deliveries_refused_exit3
+  <!-- unwanted; gominimal/arch#209 (One name, one delivery). A plain value is an `[env_vars]` variable or a `client_env` entry. A sealed grant is a `broker` or `store` entry, declared or derived. A plaintext value must never stand silently where a sealed one was meant. Today `min` expands a spec that names one variable in `[env_vars]` and in a `client_env` entry, and nothing checks it, so this refusal is new for a configuration that expands today. The author can ask for a warning in the first release and the refusal after it -->
+  - IF a variable of a selected loadout has the name of a grant of a layer or of any loadout THEN THE SYSTEM SHALL refuse the expansion with exit 3 before it leaves any loadout grant out.
+    tier:   T0
+    verify: cargo nextest run -p mfile loadout_variable_named_like_grant_refused_exit3
+    <!-- unwanted; a grant that BOX-241 would leave out still holds its name against a loadout's variable -->
+  - WHERE two sealed grants of one name come from the layers, THE SYSTEM SHALL keep the declared grant, leave out the derived one and say so.
+    tier:   T0
+    verify: cargo nextest run -p mfile declared_sealed_grant_beats_derived_one
+
+- **BOX-244** THE SYSTEM SHALL give the grant checks, the mint and the Box Spec that `min box spec` renders one expansion that includes the selected loadouts.
+  tier:     T0
+  verify:   cargo nextest run -p mfile grant_checks_mint_and_render_read_one_expansion
+  <!-- ubiquitous; gominimal/inbox#1327. Three readers of two expansions would let the render show a grant that the mint does not issue, or the reverse -->
 
 - **BOX-168** THE SYSTEM SHALL supply `loadout_mode = "open"` as the type default of the `session` built-in root.
   tier:     T0
