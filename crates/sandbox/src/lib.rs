@@ -381,22 +381,20 @@ impl<C: Channel> Sandbox<C> {
         let sock_path = run_dir.join("minenv_sock");
         let listener = listener::Listener::new(&sock_path, &rootfs, channel)
             .map_err(|e| Error::IO("creating env socket", sock_path, e))?;
-        // Under a root daemon the box runs as the box kernel ids, and `/run`
+        // When the box runs as the box kernel ids (`BoxIds::Kernel`), `/run`
         // is the one bind it uses that is not idmapped (the launch closure
         // writes below it, in `/run/.minimal`, as the namespace's root, which
         // no idmap maps). The directory and the socket are given to the box
-        // kernel ids, so the box can still reach the socket and owns the
-        // directory as it did when it ran as the daemon's own uid.
+        // kernel ids, so the box reaches the socket and owns the directory.
         #[cfg(target_os = "linux")]
-        if nix::unistd::geteuid().is_root() {
-            for owned in [run_dir.clone(), run_dir.join("minenv_sock")] {
-                std::os::unix::fs::chown(
-                    &owned,
-                    Some(config::BOX_KERNEL_UID),
-                    Some(config::BOX_KERNEL_GID),
-                )
-                .map_err(|e| Error::IO("giving /run to the box kernel ids", owned.clone(), e))?;
-            }
+        if box_ids()? == BoxIds::Kernel {
+            give_run_dir_to(
+                &run_dir,
+                c"minenv_sock",
+                config::BOX_KERNEL_UID,
+                config::BOX_KERNEL_GID,
+            )
+            .map_err(|e| Error::IO("giving /run to the box kernel ids", run_dir.clone(), e))?;
         }
         // The daemon run directory (`DAEMON_RUN_DIR_NAME`): where the closure
         // report and the start gates live, out of the box's reach under a root
@@ -1576,11 +1574,11 @@ fn install_box_credentials(
 /// `rename(2)` is atomic, and the temp sits in the same directory, the one
 /// both sides share.
 ///
-/// Under a root daemon the closure can write here only while it is still the
-/// namespace's root: once `assume_box_credentials` has switched it to the box
-/// kernel ids, the directory is closed to it, so a failure after the switch
-/// (the socket-family filter, the exec) reaches the box's stderr and the 127
-/// but not this report.
+/// Under a root daemon the closure can open files here only while it is still
+/// the namespace's root: once `assume_box_credentials` has switched it to the
+/// box kernel ids, the directory is closed to it. So the closure opens the
+/// report before the switch ([`hold_closure_report`]), and a failure from the
+/// switch on is appended through that descriptor ([`exit_child_held`]).
 ///
 /// Best-effort by design: a box that cannot say what it did still runs, and
 /// the daemon says so when the report never appears.
@@ -1992,17 +1990,34 @@ fn exec_box_program(
     // (`/run/.minimal`), which under a root daemon the box uid cannot open.
     // Waited on only after the seal is in, the last step before the exec.
     let start_gate = start_gate.and_then(open_start_gate);
+    // The closure report, held open from here for the same reason: once the
+    // credentials switch, the box uid cannot open the daemon run directory,
+    // so a failure from the switch on (the credentials themselves, the
+    // socket-family filter, the exec) is appended through this descriptor.
+    // It closes at the exec (`O_CLOEXEC`), so the program never holds it.
+    let held_report = hold_closure_report(closure_report);
+    let held_report = held_report.as_ref();
     // SAFETY: `assume_box_credentials` is async-signal-safe; this is the
     // pre-exec moment it is for, with the namespace built and CAP_SETPCAP in
     // it still held.
     if let Err(e) = unsafe { assume_box_credentials() } {
-        exit_child("taking the box credentials", &e, closure_report);
+        exit_child_held(
+            "taking the box credentials",
+            &e,
+            held_report,
+            closure_report,
+        );
     }
     {
         // SAFETY: `install_socket_family_filter` is async-signal-safe, and
         // `socket_family_filter` is `&'static`, so it stays valid for the call.
         if let Err(e) = unsafe { install_socket_family_filter(socket_family_filter) } {
-            exit_child("installing the socket-family filter", &e, closure_report);
+            exit_child_held(
+                "installing the socket-family filter",
+                &e,
+                held_report,
+                closure_report,
+            );
         }
     }
     // Held here until the daemon releases the gate (see
@@ -2017,7 +2032,7 @@ fn exec_box_program(
     // into the real program so the spawn runs what the caller asked for, now
     // with the box's credentials and its socket-family seal in place.
     let e = execv_in_child(program, args);
-    exit_child(&format!("exec {program}"), &e, closure_report)
+    exit_child_held(&format!("exec {program}"), &e, held_report, closure_report)
 }
 
 /// Takes the credentials every box process execs with: sets `no_new_privs`,
@@ -2462,13 +2477,72 @@ fn exit_child_hinted(
     hint: Option<&str>,
     report: Option<&Path>,
 ) -> ! {
-    write_closure_report(
-        report,
-        &format!(
-            "failed {what} errno {}",
-            session_bind::errno_of(err).unwrap_or(0)
-        ),
-    );
+    write_closure_report(report, &failure_line(what, err));
+    exit_127(what, err, hint)
+}
+
+/// [`exit_child`] for a failure past the credentials switch: the line goes
+/// through `held`, the report opened before the switch
+/// ([`hold_closure_report`]), and is appended below the lines already there,
+/// where the daemon reads it as the box's fate. Without a held report it is
+/// written by path, as [`exit_child`] does.
+#[cfg(target_os = "linux")]
+fn exit_child_held(
+    what: &str,
+    err: &std::io::Error,
+    held: Option<&fs::File>,
+    report: Option<&Path>,
+) -> ! {
+    let line = failure_line(what, err);
+    match held {
+        Some(file) => append_held_report(file, &line),
+        None => write_closure_report(report, &line),
+    }
+    exit_127(what, err, None)
+}
+
+/// The closure report's line for a failed step: `failed <what> errno <n>`,
+/// the one shape the daemon parses.
+#[cfg(target_os = "linux")]
+fn failure_line(what: &str, err: &std::io::Error) -> String {
+    format!(
+        "failed {what} errno {}",
+        session_bind::errno_of(err).unwrap_or(0)
+    )
+}
+
+/// Opens the closure report for appending, while the closure can still open
+/// files in the daemon run directory: before the credentials switch. Only
+/// the regular file the closure wrote is held: the open does not follow a
+/// symlink (`O_NOFOLLOW`), does not wait on a FIFO (`O_NONBLOCK`), and does
+/// not create the file, which a cover line has made by now. `None` when
+/// there is no report or it cannot be held, and a later failure is then
+/// written by path, best-effort, as before the switch.
+#[cfg(target_os = "linux")]
+fn hold_closure_report(report: Option<&Path>) -> Option<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = fs::OpenOptions::new()
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(report?)
+        .ok()?;
+    file.metadata().ok()?.file_type().is_file().then_some(file)
+}
+
+/// Appends `line` to the held closure report in one `write(2)`, so the
+/// daemon never reads half of it. Best-effort, as every report write is.
+#[cfg(target_os = "linux")]
+fn append_held_report(file: &fs::File, line: &str) {
+    use std::os::fd::AsRawFd as _;
+    let line = format!("{line}\n");
+    // SAFETY: `write(2)` on a live descriptor, with a buffer that outlives
+    // the call; async-signal-safe.
+    let _ = unsafe { libc::write(file.as_raw_fd(), line.as_ptr().cast(), line.len()) };
+}
+
+/// Writes the failure of `what` to the closure's stderr and exits with 127.
+#[cfg(target_os = "linux")]
+fn exit_127(what: &str, err: &std::io::Error, hint: Option<&str>) -> ! {
     let msg = match hint {
         Some(hint) => format!("minimal: sandbox: {what} failed: {err}: {hint}\n"),
         None => format!("minimal: sandbox: {what} failed: {err}\n"),
@@ -2479,6 +2553,220 @@ fn exit_child_hinted(
         libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len());
         libc::_exit(127)
     }
+}
+
+/// The ids a box runs under, decided from what the daemon can do ([`box_ids`]).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoxIds {
+    /// The box's user namespace maps only the box ids, onto the daemon's own
+    /// uid and gid, and its binds are plain: a daemon that is not the
+    /// kernel's root, whose own uid is then the box's kernel uid.
+    Daemon,
+    /// The box's user namespace maps the box ids onto
+    /// [`config::BOX_KERNEL_UID`] and [`config::BOX_KERNEL_GID`], and every
+    /// bind it owns is idmapped: a daemon that is the kernel's root, whose
+    /// own uid must never be a box's.
+    Kernel,
+}
+
+/// What [`decide_box_ids`] reads about the daemon, each from `/proc/self`
+/// or the kernel.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+struct DaemonPowers<'a> {
+    /// The daemon's effective uid is 0.
+    euid_root: bool,
+    /// `/proc/self/uid_map` and `/proc/self/gid_map`, `None` when unreadable.
+    uid_map: Option<&'a str>,
+    gid_map: Option<&'a str>,
+    /// The `CapEff` mask from `/proc/self/status`, `None` when unreadable.
+    cap_eff: Option<u64>,
+    /// The kernel has `mount_setattr(2)` (Linux 5.12), which idmapped
+    /// mounts need.
+    mount_setattr: bool,
+}
+
+/// `CAP_SYS_ADMIN`'s bit in a capability mask: idmapping a mount needs it
+/// over the filesystem the mount is on.
+#[cfg(target_os = "linux")]
+const CAP_SYS_ADMIN_BIT: u64 = 1 << 21;
+
+/// The id `id` of this namespace, translated through `map` (a
+/// `/proc/self/uid_map` or `gid_map`) into the parent namespace's id, or
+/// `None` when no line of the map covers it.
+#[cfg(target_os = "linux")]
+fn map_id_outward(map: &str, id: u32) -> Option<u64> {
+    map.lines().find_map(|line| {
+        let mut fields = line.split_whitespace().map(str::parse::<u64>);
+        let (Some(Ok(inner)), Some(Ok(outer)), Some(Ok(count))) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            return None;
+        };
+        let id = u64::from(id);
+        (inner <= id && id < inner.saturating_add(count)).then(|| outer + (id - inner))
+    })
+}
+
+/// Decides which ids a box runs under from what the daemon can do, and
+/// refuses the launch when it can do neither safely.
+///
+/// A daemon whose effective uid is not 0 maps the box onto its own uid
+/// ([`BoxIds::Daemon`]). So does a root daemon whose uid 0 is not the
+/// kernel's uid 0, root in a user namespace whose map sends 0 elsewhere (a
+/// rootless container): its own uid is not the kernel's root, so a box that
+/// holds it passes no root check.
+///
+/// A daemon whose uid 0 is the kernel's must not give that uid to a box, so
+/// the box runs as the box kernel ids ([`BoxIds::Kernel`]). That needs the
+/// box kernel uid and gid mapped in the daemon's own namespace, for the box
+/// namespace's map lines to name them; `CAP_SYS_ADMIN` in the daemon's
+/// effective set, for the idmapped mounts; and `mount_setattr(2)` in the
+/// kernel. A root daemon without one of them (a container with the default
+/// capability set, a kernel older than 5.12) is refused with an error that
+/// names what is missing, rather than run a box as kernel uid 0 or fail
+/// later inside the launch. A map that cannot be read is read as the
+/// kernel's root, so the refusal is the safe answer.
+#[cfg(target_os = "linux")]
+fn decide_box_ids(powers: DaemonPowers<'_>) -> Result<BoxIds, String> {
+    if !powers.euid_root {
+        return Ok(BoxIds::Daemon);
+    }
+    let kernel_root = powers
+        .uid_map
+        .is_none_or(|map| map_id_outward(map, 0) == Some(0));
+    if !kernel_root {
+        return Ok(BoxIds::Daemon);
+    }
+    let mut missing = Vec::new();
+    let mapped = |map: Option<&str>, id: u32| map.is_some_and(|m| map_id_outward(m, id).is_some());
+    if !mapped(powers.uid_map, config::BOX_KERNEL_UID) {
+        missing.push(format!(
+            "uid {} is not mapped in the daemon's user namespace",
+            config::BOX_KERNEL_UID
+        ));
+    }
+    if !mapped(powers.gid_map, config::BOX_KERNEL_GID) {
+        missing.push(format!(
+            "gid {} is not mapped in the daemon's user namespace",
+            config::BOX_KERNEL_GID
+        ));
+    }
+    if powers
+        .cap_eff
+        .is_none_or(|caps| caps & CAP_SYS_ADMIN_BIT == 0)
+    {
+        missing.push("CAP_SYS_ADMIN is not in the daemon's effective set".to_string());
+    }
+    if !powers.mount_setattr {
+        missing.push("the kernel has no mount_setattr(2), which needs Linux 5.12".to_string());
+    }
+    if missing.is_empty() {
+        return Ok(BoxIds::Kernel);
+    }
+    Err(format!(
+        "this daemon runs as the kernel's root, and a box must not run as kernel uid 0, so \
+         it runs as uid {} through idmapped mounts, which this daemon cannot do: {}. Run the \
+         daemon as an unprivileged user, or as root with what is missing",
+        config::BOX_KERNEL_UID,
+        missing.join("; ")
+    ))
+}
+
+/// [`decide_box_ids`] for this process, read once: what it reads (the
+/// daemon's id maps, its capabilities, the kernel's syscalls) does not change
+/// while the daemon runs.
+///
+/// # Errors
+///
+/// A root daemon that cannot run a box as the box kernel ids; the error
+/// says what is missing.
+#[cfg(target_os = "linux")]
+fn box_ids() -> Result<BoxIds, Error> {
+    static DECIDED: std::sync::OnceLock<Result<BoxIds, String>> = std::sync::OnceLock::new();
+    let decided = DECIDED.get_or_init(|| {
+        let uid_map = fs::read_to_string("/proc/self/uid_map").ok();
+        let gid_map = fs::read_to_string("/proc/self/gid_map").ok();
+        let cap_eff = fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("CapEff:"))
+                    .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+            });
+        decide_box_ids(DaemonPowers {
+            euid_root: nix::unistd::geteuid().is_root(),
+            uid_map: uid_map.as_deref(),
+            gid_map: gid_map.as_deref(),
+            cap_eff,
+            mount_setattr: kernel_has_mount_setattr(),
+        })
+    });
+    decided.clone().map_err(|why| {
+        Error::IO(
+            "choosing the ids a box runs under",
+            PathBuf::from("/proc/self/uid_map"),
+            std::io::Error::other(why),
+        )
+    })
+}
+
+/// Whether the kernel has `mount_setattr(2)`: a call with a descriptor that
+/// is never valid fails with `ENOSYS` on a kernel without it and with
+/// another errno on one that has it.
+#[cfg(target_os = "linux")]
+fn kernel_has_mount_setattr() -> bool {
+    // SAFETY: `mount_setattr(2)` with descriptor -1, an empty path, no flags
+    // and a null attribute of size 0: the kernel rejects the descriptor or the
+    // size before it reads anything, and the call changes no mount.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            -1,
+            c"".as_ptr(),
+            0,
+            std::ptr::null_mut::<libc::c_void>(),
+            0,
+        )
+    };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS)
+}
+
+/// Gives the directory `dir` and its entry `entry` to `uid` and `gid`,
+/// following a symlink at neither: the directory is opened with
+/// `O_NOFOLLOW` and changed through that descriptor, and the entry is changed
+/// relative to it with `AT_SYMLINK_NOFOLLOW`, so a link the box put at
+/// either name is what changes owner, never what it points to.
+///
+/// # Errors
+///
+/// The open or either change of owner; a symlink at `dir` is `ELOOP`.
+#[cfg(target_os = "linux")]
+fn give_run_dir_to(dir: &Path, entry: &std::ffi::CStr, uid: u32, gid: u32) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    std::os::unix::fs::fchown(&dir, Some(uid), Some(gid))?;
+    // SAFETY: `fchownat(2)` with a live directory descriptor and a
+    // NUL-terminated name; `AT_SYMLINK_NOFOLLOW` changes a link itself.
+    if unsafe {
+        libc::fchownat(
+            dir.as_raw_fd(),
+            entry.as_ptr(),
+            uid,
+            gid,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == -1
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// The user namespace every box's idmapped binds map through: on-disk id 0
@@ -2574,9 +2862,11 @@ impl std::fmt::Debug for RunOptions {
 /// they read `/dev/null`.
 ///
 /// A command whose stdin is left unset inherits the daemon's own descriptor
-/// 0, which is not the box's: under a root daemon the launch would offer it
-/// to the box uid with the streams it does own (`give_stdio_to_box_user`).
-/// So every invocation's stdin is one this function chose.
+/// 0, which is not the box's under any daemon: it may be the terminal the
+/// daemon was started from, and a box must not read it. Under a root daemon
+/// the launch would also offer it to the box uid with the streams it does own
+/// (`give_stdio_to_box_user`). So every invocation's stdin is one this
+/// function chose, under an unprivileged daemon too.
 ///
 /// # Errors
 ///
@@ -2636,7 +2926,7 @@ impl<C: Channel> Sandbox<C> {
     /// on-disk root reads as the box's kernel uid inside it and the box's
     /// writes land on disk as root, and the bind is recorded in `owned` for
     /// [`precreate_mount_target`](Self::precreate_mount_target). Without it
-    /// this is [`bind_mount`](Self::bind_mount), unchanged.
+    /// this is a plain [`bind_mount`](Self::bind_mount).
     ///
     /// hakoniwa's idmapped binds take no flags: they are always recursive and
     /// `nosuid`, so a file mapping's non-recursive bind becomes a recursive
@@ -2680,9 +2970,9 @@ impl<C: Channel> Sandbox<C> {
     /// The host directories are ones a box writes, and this runs as root, so
     /// the walk never follows a symlink: each component is opened with
     /// `O_NOFOLLOW` below the bind's source and made with `mkdirat` or an
-    /// exclusive `openat`. A target behind a symlink is left to hakoniwa, as
-    /// it was before the binds were idmapped, with a warning, since the
-    /// launch will fail if the target does not already exist.
+    /// exclusive `openat`. A target behind a symlink is not made here: it is
+    /// left to hakoniwa, with a warning, since the launch fails if the target
+    /// does not already exist.
     fn precreate_mount_target(
         &self,
         owned: &[(String, PathBuf)],
@@ -2826,12 +3116,13 @@ impl<C: Channel> Sandbox<C> {
     #[cfg(target_os = "linux")]
     pub fn new_container(&self, plan: &network::NetPlan) -> Result<Container, Error> {
         let mut container = hakoniwa::Container::new();
-        // Under a root daemon the box must not run as kernel uid 0 (see
-        // `config::BOX_KERNEL_UID`), so every bind it owns is idmapped and its
-        // root and `/dev/shm` are opened up for a uid that does not own them.
-        // Under an unprivileged daemon none of this applies and the container
-        // is built exactly as before.
-        let box_kernel_ids = nix::unistd::geteuid().is_root();
+        // A daemon that is the kernel's root must not run a box as kernel uid
+        // 0 (see `config::BOX_KERNEL_UID`), so the box runs as the box kernel
+        // ids: every bind it owns is idmapped and its root and `/dev/shm` are
+        // opened up for a uid that does not own them. Any other daemon maps
+        // only the box ids, onto its own, and uses plain binds. `box_ids`
+        // decides which, and refuses the launch when neither is possible.
+        let box_kernel_ids = box_ids()? == BoxIds::Kernel;
         if box_kernel_ids {
             // The box uid and gid inside its user namespace, mapped onto the
             // box kernel ids, with the namespace's root mapped onto the
@@ -2847,8 +3138,9 @@ impl<C: Channel> Sandbox<C> {
             // provider's guest, which runs the guest kernel the release pins,
             // so the documented 5.10 floor, which is for the host, does not
             // reach this path: there the daemon runs unprivileged and takes the
-            // plain binds below. A daemon started as root on an older kernel
-            // fails each launch here rather than map the box onto kernel uid 0.
+            // plain binds below. `box_ids` refuses a root daemon whose kernel
+            // has no `mount_setattr(2)`; a filesystem that cannot be idmapped
+            // fails the bind below, with the path in the error.
             container.idmap(box_idmap_userns()?);
             container.rootfs_idmapped(self.rootfs()).map_err(|e| {
                 Error::IO(
@@ -8082,6 +8374,241 @@ int main(void) {
                 .file_type()
                 .is_symlink(),
             "the link is left as the box made it"
+        );
+    }
+
+    /// Which ids a box runs under follows from what the daemon can do, not
+    /// from its effective uid alone. A daemon that is not root, or is root
+    /// only in a user namespace whose uid 0 is not the kernel's, maps the box
+    /// onto its own uid. The kernel's root runs the box as the box kernel ids
+    /// when it can, and is refused with what is missing when it cannot: the
+    /// box kernel ids unmapped (a container's `0 0 65536`), no
+    /// `CAP_SYS_ADMIN` (a container's default set), no `mount_setattr(2)`
+    /// (a kernel before 5.12), or a map it cannot read.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn box_ids_follow_what_the_daemon_can_do() {
+        const INIT: &str = "         0          0 4294967295\n";
+        const ROOTLESS: &str = "         0     100000      65536\n";
+        const SHORT: &str = "         0          0      65536\n";
+        let root = DaemonPowers {
+            euid_root: true,
+            uid_map: Some(INIT),
+            gid_map: Some(INIT),
+            cap_eff: Some(u64::MAX),
+            mount_setattr: true,
+        };
+        assert_eq!(decide_box_ids(root), Ok(BoxIds::Kernel));
+        assert_eq!(
+            decide_box_ids(DaemonPowers {
+                euid_root: false,
+                ..root
+            }),
+            Ok(BoxIds::Daemon),
+            "an unprivileged daemon maps the box onto its own uid"
+        );
+        assert_eq!(
+            decide_box_ids(DaemonPowers {
+                uid_map: Some(ROOTLESS),
+                gid_map: Some(ROOTLESS),
+                cap_eff: Some(0),
+                mount_setattr: false,
+                ..root
+            }),
+            Ok(BoxIds::Daemon),
+            "root whose uid 0 is not the kernel's maps the box onto its own uid"
+        );
+        let kernel_uid = format!("uid {}", config::BOX_KERNEL_UID);
+        let kernel_gid = format!("gid {}", config::BOX_KERNEL_GID);
+        for (powers, names) in [
+            (
+                DaemonPowers {
+                    uid_map: Some(SHORT),
+                    gid_map: Some(SHORT),
+                    ..root
+                },
+                vec![kernel_uid.as_str(), kernel_gid.as_str()],
+            ),
+            (
+                DaemonPowers {
+                    cap_eff: Some(!CAP_SYS_ADMIN_BIT),
+                    ..root
+                },
+                vec!["CAP_SYS_ADMIN"],
+            ),
+            (
+                DaemonPowers {
+                    cap_eff: None,
+                    ..root
+                },
+                vec!["CAP_SYS_ADMIN"],
+            ),
+            (
+                DaemonPowers {
+                    mount_setattr: false,
+                    ..root
+                },
+                vec!["mount_setattr(2)"],
+            ),
+            (
+                DaemonPowers {
+                    uid_map: None,
+                    ..root
+                },
+                vec![kernel_uid.as_str()],
+            ),
+        ] {
+            let refusal = decide_box_ids(powers)
+                .expect_err("the kernel's root that cannot idmap is refused, not run as uid 0");
+            assert!(refusal.contains("kernel uid 0"), "{refusal}");
+            for name in names {
+                assert!(refusal.contains(name), "{name} missing from: {refusal}");
+            }
+        }
+    }
+
+    /// An id map's lines translate an id of this namespace into the parent's,
+    /// and an id no line covers has no translation.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_id_map_translates_only_the_ids_it_covers() {
+        let map = "         0       1000          1\n         1     100000      65536\n";
+        assert_eq!(map_id_outward(map, 0), Some(1000));
+        assert_eq!(map_id_outward(map, 5), Some(100_004));
+        assert_eq!(map_id_outward(map, 65536), Some(165_535));
+        assert_eq!(map_id_outward(map, 65537), None);
+        assert_eq!(map_id_outward("", 0), None);
+    }
+
+    /// `Sandbox::new` gives `/run` and its socket entry to the box kernel ids
+    /// as root, in a directory the box can write. A symlink the box left at
+    /// the entry's name is changed itself: its target keeps its ctime, which
+    /// any change of owner, even to the same owner, would move. A symlink at
+    /// the directory's own name is refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_run_dir_handover_follows_no_symlink() {
+        use std::os::unix::fs::MetadataExt as _;
+        let tmp = tempfile::tempdir().expect("a temp dir");
+        let run = tmp.path().join("run");
+        fs::create_dir(&run).expect("the run directory");
+        let target = tmp.path().join("not-the-box's");
+        fs::write(&target, b"x").expect("the link's target");
+        std::os::unix::fs::symlink(&target, run.join("minenv_sock")).expect("the link");
+        let ctime = |path: &Path| {
+            let meta = fs::metadata(path).expect("the target's metadata");
+            (meta.ctime(), meta.ctime_nsec())
+        };
+        let before = ctime(&target);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let (uid, gid) = (
+            nix::unistd::getuid().as_raw(),
+            nix::unistd::getgid().as_raw(),
+        );
+        give_run_dir_to(&run, c"minenv_sock", uid, gid).expect("the handover");
+        assert_eq!(
+            ctime(&target),
+            before,
+            "the link's target is untouched: the handover changed the link"
+        );
+        assert!(
+            fs::symlink_metadata(run.join("minenv_sock"))
+                .expect("the link")
+                .file_type()
+                .is_symlink()
+        );
+        let linked = tmp.path().join("run-link");
+        std::os::unix::fs::symlink(&run, &linked).expect("a link to the directory");
+        let refused = give_run_dir_to(&linked, c"minenv_sock", uid, gid)
+            .expect_err("a link at the directory's name is refused");
+        assert_eq!(refused.raw_os_error(), Some(libc::ELOOP), "{refused}");
+    }
+
+    /// A failure past the credentials switch still reaches the closure
+    /// report: the closure opens the report before the switch and appends the
+    /// failure below its cover line, where the daemon reads the box's fate.
+    /// Under a root daemon the switch closes the daemon run directory to the
+    /// box uid, so a write by path there is refused; the held descriptor is
+    /// the one path under either daemon, so this runs wherever a box can.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_exec_is_appended_to_the_closure_report() {
+        if let Some(reason) = user_namespaces_restriction() {
+            eprintln!(
+                "skipping a_failed_exec_is_appended_to_the_closure_report: this \
+                 host denies the unprivileged user namespace every sandbox \
+                 starts by unsharing: {reason}"
+            );
+            return;
+        }
+        let name = "exec-fails";
+        let box_tree = tempfile::tempdir().expect("a temp dir standing in for the box's tree");
+        let boxes = box_tree.path().join(classifier::BOXES_DIR);
+        for subtree in [config::DENY_DIR, config::ALLOW_DIR] {
+            fs::create_dir_all(boxes.join(subtree)).expect("creating the cohort's subtrees");
+        }
+        let leaf = config::ClassifierLeaf::new(
+            classifier::create_box_leaf(box_tree.path(), name, config::Verdict::Deny)
+                .expect("creating the box's leaf"),
+        );
+        model_cgroup_files(leaf.dir());
+
+        let base_dir = box_base_dir(name);
+        let build = tempfile::tempdir_in(&base_dir)
+            .unwrap_or_else(|e| panic!("a temp dir under {}: {e}", base_dir.display()));
+        let probe = compile_cgroup_probe(build.path());
+        let source = build.path().join("rootfs-src");
+        probe_rootfs(&source, &probe);
+        let sandbox_home = tempfile::tempdir_in(&base_dir)
+            .unwrap_or_else(|e| panic!("a temp dir under {}: {e}", base_dir.display()));
+        let mut sandbox = Config::new(name)
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(source)))
+            .with_dns(false)
+            .with_classifier_leaf(leaf)
+            .build(sandbox_home.path().join("sandbox"), ())
+            .await
+            .expect("building the box");
+        let plan = sandbox.built_in_plan();
+        let container = sandbox
+            .new_container(&plan)
+            .expect("building the box's container");
+        let mut command = sandbox
+            .command(
+                &container,
+                "/usr/bin/no-such-program",
+                std::iter::empty::<String>(),
+                std::iter::empty::<(&str, &str)>(),
+            )
+            .expect("building the command");
+        command.stdout(hakoniwa::Stdio::MakePipe);
+        command.stderr(hakoniwa::Stdio::MakePipe);
+        let mut child = command.spawn().expect("spawning the box");
+        let status = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            tokio::task::spawn_blocking(move || child.wait()),
+        )
+        .await
+        .expect("the box ends in time")
+        .expect("spawn_blocking join")
+        .expect("waiting for the box");
+        assert!(
+            !status.success(),
+            "a missing program cannot run: {status:?}"
+        );
+
+        let report = fs::read_to_string(
+            daemon_run_dir(&sandbox.base_dir).join(classifier::closure_report_name(name)),
+        )
+        .expect("the closure report");
+        let lines: Vec<&str> = report.lines().collect();
+        assert!(
+            lines.first().is_some_and(|line| line.starts_with("cover ")),
+            "the cover line stays first: {report:?}"
+        );
+        assert_eq!(
+            lines.last().copied(),
+            Some("failed exec /usr/bin/no-such-program errno 2"),
+            "the exec's failure is appended, with its errno: {report:?}"
         );
     }
 
