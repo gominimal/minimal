@@ -28610,6 +28610,15 @@ network = { mode = "own_ip", uses = ["github"] }
     ] {
         assert!(allowed.iter().any(|h| h == host), "{host} in {allowed:?}");
     }
+    // The spec the request stores, which the projection (BOX-071) reads,
+    // carries the hosts in `egress` and never `uses`.
+    let spec = request.spec.clone().expect("a stamped spec");
+    assert!(spec["network"].get("uses").is_none(), "{spec}");
+    let sent: mfile::spec::BoxSpec = serde_json_lenient::from_value(spec).unwrap();
+    assert_eq!(
+        sent.network.policy.egress.and_then(|e| e.allow_dns_hosts),
+        Some(allowed.clone())
+    );
 
     // An unknown name refuses the start with exit 3 and names the services.
     std::fs::write(
@@ -28618,10 +28627,50 @@ network = { mode = "own_ip", uses = ["github"] }
     )
     .unwrap();
     let err = project_egress(root, None).expect_err("openai is no service");
+    // A project file refusal, which `min` ends with exit 3.
+    assert!(
+        err.downcast_ref::<ProjectFileInvalid>().is_some(),
+        "{err:#}"
+    );
     let text = format!("{err:#}");
     assert!(text.contains("network.uses"), "{text}");
     assert!(text.contains("openai"), "{text}");
     assert!(text.contains("anthropic-api-key"), "{text}");
+}
+
+/// gominimal/arch#209: `uses` merges as a `network` key. A more specific
+/// place replaces the list whole, `uses = []` drops what a less specific
+/// place named, and a place that sets no `uses` keeps the inherited list.
+#[test]
+fn network_uses_merges_as_a_network_key() {
+    let uses = |entry: &str| {
+        let toml = format!(
+            "[defaults.network]\nmode = \"own_ip\"\nuses = [\"github\", \"claude-code\"]\n\n[sessions.default]\n{entry}\n"
+        );
+        let project = tempfile::tempdir().expect("a project dir");
+        std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
+        let root = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 project path");
+        let egress = project_egress(root, None).expect("the project loads");
+        (egress.uses, egress.uses_layer)
+    };
+    assert_eq!(
+        uses("env_vars = {}"),
+        (
+            vec!["github".to_owned(), "claude-code".to_owned()],
+            Some("[defaults]".to_owned())
+        )
+    );
+    assert_eq!(
+        uses("network = { uses = [\"linear-api-key\"] }"),
+        (
+            vec!["linear-api-key".to_owned()],
+            Some("[sessions.default]".to_owned())
+        )
+    );
+    assert_eq!(
+        uses("network = { uses = [] }"),
+        (Vec::new(), Some("[sessions.default]".to_owned()))
+    );
 }
 
 /// gominimal/arch#209: the session start resolves the services its entry

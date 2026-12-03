@@ -1195,9 +1195,32 @@ both send it to `api.anthropic.com`. A token for a gateway that
 for the gateway's host.
 
 The library also has `github`, whose secret is your GitHub sign-in, read from
-`GH_TOKEN`, and whose hosts are those of the GitHub module.
-`min secret set` refuses `--service github` and names `min auth login`. It
-refuses an unknown name and lists the services. Both refusals come before the
+`GH_TOKEN`, and whose hosts are those of the GitHub module. Its hosts also
+include `release-assets.githubusercontent.com`, where a release download from
+github.com redirects. The proxy does not send a secret to that host.
+`min secret set` refuses `--service github` and names `min auth login`.
+
+These services give hosts only. They do not hold a secret.
+
+| Service | Hosts |
+|---|---|
+| `claude-code` | `api.anthropic.com`, `platform.claude.com` |
+| `claude-ai-connectors` | `mcp-proxy.anthropic.com` |
+
+`claude-code` gives the hosts that Claude Code calls in a box after `/login`
+in that box, Remote Control included. `claude-ai-connectors` gives the host
+through which Claude Code reaches the connectors of your claude.ai account,
+such as Google Drive, Slack or Notion. Name it only for a box that must
+reach that data. `min secret set` refuses both, and names `network.uses` and
+`--allow-service`, which let a box reach their hosts.
+
+A `/login` inside a box writes its credentials to
+`~/.claude/.credentials.json` in the box, in plain text that any process in
+the box can read. The proxy does not hold them. The
+`anthropic-oauth-token` service stores the token of a Claude subscription,
+and the proxy sends it to `api.anthropic.com` for the box.
+
+`min secret set` refuses an unknown name and lists the services. Both refusals come before the
 command reads the value. `--service` replaces `--preset`, which is now a usage error that names
 `--service`. For the old `anthropic` preset it names `--service anthropic-oauth-token`, the
 token of a Claude subscription, which writes the same rule. For `github` it names `min auth login`. For any other preset it lists the

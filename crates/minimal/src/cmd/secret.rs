@@ -354,7 +354,8 @@ fn service_rule(name: &str) -> anyhow::Result<StoreRuleConfig> {
         ),
         ServiceSecret::None => bail!(
             "min secret set refused --service {name}: {name} gives hosts only and has no secret \
-             to store."
+             to store. To let a box reach its hosts, add \"{name}\" to network.uses in \
+             minimal.toml, or start the box with --allow-service {name}."
         ),
     }
 }
@@ -2763,7 +2764,9 @@ attributes:
             (
                 "claude-code",
                 "min secret set refused --service claude-code: claude-code gives hosts only and \
-                 has no secret to store."
+                 has no secret to store. To let a box reach its hosts, add \"claude-code\" to \
+                 network.uses in minimal.toml, or start the box with --allow-service \
+                 claude-code."
                     .to_owned(),
             ),
         ];
