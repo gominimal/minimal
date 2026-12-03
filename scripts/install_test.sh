@@ -1250,6 +1250,26 @@ EOF
     want_ok "the remedy takes the recorded membership back" \
         grep -qx "gpasswd -d alice kvm" "$remedy_calls"
 
+    # The TPM device group membership, by its record: the group and the user.
+    HNS5T="$root/hns5t"; mkdir -p "$HNS5T"
+    run ns5t_seed "$HNS5T"
+    fake_ns5t="$root/fake net root-5t \$HOME"
+    mkdir -p "$fake_ns5t/var/lib/minimal"
+    printf 'tss alice\n' >"$fake_ns5t/var/lib/minimal/finalize-install-tpm-group"
+    FINALIZE_INSTALL_ROOT="$fake_ns5t"
+    run ns5t_run "$HNS5T" --uninstall
+    FINALIZE_INSTALL_ROOT=
+    check 0 "$rc" "uninstall with the TPM group record exits 0"
+    want_ok "the TPM device group membership is advised" \
+        grep -q "still installed on this host.*TPM device group membership" "$OUT"
+    want_ok "non-interactive uninstall never elevates (the TPM record survives)" \
+        test -f "$fake_ns5t/var/lib/minimal/finalize-install-tpm-group"
+    apply_remedies 1
+    want_err "the printed remedy removes the TPM group record" \
+        test -e "$fake_ns5t/var/lib/minimal/finalize-install-tpm-group"
+    want_ok "the remedy takes the recorded TPM group membership back" \
+        grep -qx "gpasswd -d alice tss" "$remedy_calls"
+
     # Everything at once, an unrecorded profile included: one advisory, one list.
     HNS6="$root/hns6"; mkdir -p "$HNS6"
     run ns6_seed "$HNS6"
