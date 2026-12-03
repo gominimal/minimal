@@ -816,11 +816,6 @@ pub fn mirror_collision_row(vm: &str, ports: &[u16]) -> Option<String> {
 /// in listing order. The header ends with one `MIRROR PORTS` row per VM
 /// that reports any ([`mirror_collision_row`]), or per running VM host that
 /// gave no answer ([`mirror_collision_unread_row`]).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "each slice is one read per VM, in listing order, and the renderer \
-              pairs them by index; a bundle would only rename the members"
-)]
 pub fn format_ls_across_vms_with_mirrors_on(
     out: &mut impl std::io::Write,
     listings: &[VmListing],
