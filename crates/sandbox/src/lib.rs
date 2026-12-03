@@ -2742,7 +2742,8 @@ fn kernel_has_mount_setattr() -> bool {
 ///
 /// # Errors
 ///
-/// The open or either change of owner; a symlink at `dir` is `ELOOP`.
+/// The open or either change of owner; a symlink at `dir` is refused by the
+/// open (`ENOTDIR`: `O_DIRECTORY` with `O_NOFOLLOW` does not take a link).
 #[cfg(target_os = "linux")]
 fn give_run_dir_to(dir: &Path, entry: &std::ffi::CStr, uid: u32, gid: u32) -> std::io::Result<()> {
     use std::os::fd::AsRawFd as _;
@@ -8484,7 +8485,7 @@ int main(void) {
     /// as root, in a directory the box can write. A symlink the box left at
     /// the entry's name is changed itself: its target keeps its ctime, which
     /// any change of owner, even to the same owner, would move. A symlink at
-    /// the directory's own name is refused.
+    /// the directory's own name is refused by the open.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_run_dir_handover_follows_no_symlink() {
@@ -8521,7 +8522,12 @@ int main(void) {
         std::os::unix::fs::symlink(&run, &linked).expect("a link to the directory");
         let refused = give_run_dir_to(&linked, c"minenv_sock", uid, gid)
             .expect_err("a link at the directory's name is refused");
-        assert_eq!(refused.raw_os_error(), Some(libc::ELOOP), "{refused}");
+        // `O_NOFOLLOW` alone refuses a link with `ELOOP`; with `O_DIRECTORY`
+        // Linux answers `ENOTDIR`, since the link itself is not a directory.
+        assert!(
+            matches!(refused.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)),
+            "{refused}"
+        );
     }
 
     /// A failure past the credentials switch still reaches the closure
