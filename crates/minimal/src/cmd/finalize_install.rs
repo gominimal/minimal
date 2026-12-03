@@ -23,6 +23,11 @@ pub(crate) const NEEDS_LOGIN: &str = "KVM group membership starts at your next l
 pub(crate) const SCRIPT_POINTER: &str =
     "f=$(mktemp) && min finalize-install --show --script > \"$f\" && sudo sh \"$f\"";
 
+/// The same route for a run with `--secret-store`, so the script it writes
+/// carries the secret store item too.
+pub(crate) const SECRET_STORE_SCRIPT_POINTER: &str =
+    "f=$(mktemp) && min finalize-install --secret-store --show --script > \"$f\" && sudo sh \"$f\"";
+
 /// The same route for `--undo`: the removal script, never the install's.
 pub(crate) const UNDO_SCRIPT_POINTER: &str =
     "f=$(mktemp) && min finalize-install --undo --show --script > \"$f\" && sudo sh \"$f\"";
@@ -436,7 +441,12 @@ pub async fn cmd_finalize_install(
         eprintln!("min finalize-install: {refusal}");
         exit(1);
     }
-    let status = run_script_as_root(&script, SCRIPT_POINTER)?;
+    let pointer = if args.secret_store {
+        SECRET_STORE_SCRIPT_POINTER
+    } else {
+        SCRIPT_POINTER
+    };
+    let status = run_script_as_root(&script, pointer)?;
     if !status.success() {
         // A step that refuses ends the script, and a step that ran ahead of
         // it can still have installed its item. The host is read again, so
@@ -3022,6 +3032,18 @@ mod tests {
         assert_eq!(
             SCRIPT_POINTER,
             "f=$(mktemp) && min finalize-install --show --script > \"$f\" && sudo sh \"$f\""
+        );
+        // A run with `--secret-store` is pointed at a script that carries it.
+        let RunDecision::Refuse { message, .. } =
+            run_decision(false, false, SECRET_STORE_SCRIPT_POINTER)
+        else {
+            panic!("no terminal and a password prompt must refuse");
+        };
+        assert!(
+            message.ends_with(
+                "min finalize-install --secret-store --show --script > \"$f\" && sudo sh \"$f\""
+            ),
+            "{message}"
         );
         // `--undo` refused the same way points at its own script, never
         // at the install's: following the pointer must remove, not install.
