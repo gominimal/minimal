@@ -248,6 +248,13 @@ pub struct TestServer {
 }
 
 impl TestServer {
+    /// Records `port` as the port the hostname proxy serves on, as a daemon
+    /// that started its proxy does, so `ListSessions` reports it. A harness
+    /// server never starts the proxy itself.
+    pub async fn set_hostname_proxy_port(&self, port: u16) {
+        self.state.set_hostname_proxy_port(port).await;
+    }
+
     /// Spins up a fresh server backed by an empty tempdir. The tempdir
     /// lives as long as the [`TestServer`].
     pub async fn new() -> Self {

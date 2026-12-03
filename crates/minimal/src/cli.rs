@@ -578,6 +578,17 @@ pub enum HostCommand {
 pub struct HostShowArgs {
     /// The host, as `min host list` prints it (`local0`, `local-minvmd0`)
     pub host: String,
+    /// The format to write the host in (default: text)
+    #[arg(short = 'o', long = "output", value_enum)]
+    pub output: Option<HostShowOutputFormat>,
+}
+
+/// The rendering `min host show` writes, beside the text default.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum HostShowOutputFormat {
+    /// One `min/v1/host` JSON object, with the port the host's hostname
+    /// proxy serves boxes on
+    Json,
 }
 
 // BCLI-049: `min host stop <host> [--force]`.

@@ -1124,6 +1124,19 @@ The default is yes. It does not ask on a host that needs nothing. If you
 decline, or there is no terminal, it prints
 ``run `min finalize-install` when you're ready``.
 
+### `host show`
+
+```
+min host show [-o json] <HOST>
+```
+
+Shows one local host: its name, provider and state, the socket that `min`
+reaches its daemon on, and the daemon's version. `-o json` writes one JSON
+object with the same fields, and `hostname_proxy_port`, the port that the
+host's daemon serves its hostname proxy on for its boxes. A script that sends
+requests through the proxy reads the port there. It is `null` when the daemon
+is not running.
+
 ### `host stop`
 
 ```

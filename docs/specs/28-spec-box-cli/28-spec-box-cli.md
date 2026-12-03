@@ -654,6 +654,10 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 - **BCLI-048** WHEN `min host show <host>` runs THE SYSTEM SHALL add the host-side socket path and the daemon version.
   tier:     T0
   verify:   cargo nextest run -p minimal host_show_socket_and_version
+  - WHEN `min host show <host> -o json` runs THE SYSTEM SHALL write one `"schema": "min/v1/host"` object with the host's name, provider, state, socket and daemon version, and `hostname_proxy_port`, the port the host's daemon reports for its hostname proxy, or `null` when the daemon is not running or reports none.
+    <!-- event-driven; Karl's ruling on gominimal/minimal#3937: `min ls --json` carried the port until `min ls` became the shortcut for `min box list --all`, and a script, the session e2e among them, reads the port the host's boxes dial (NET-026) here. On a VM host the `HOSTNAME PROXY:` row of `min ls` names the host ports the VM host serves on, which can differ -->
+    tier:   T0
+    verify: cargo nextest run -p minimal host_show_socket_and_version
 
 - **BCLI-049** WHEN `min host stop <host>` runs THE SYSTEM SHALL stop each running box on that host as BOX-013 defines. It SHALL then stop that daemon, and its VM where one exists.
   tier:     T0

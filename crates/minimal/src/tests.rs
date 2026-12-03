@@ -313,6 +313,7 @@ fn every_daemon_connection_is_classified() {
             // `min host stop` stops the daemon, as `min stop` does: the
             // remedy the version check names, so it is never gated by it.
             "cmd/hosts.rs::cmd_host_stop = ungated",
+            "cmd/hosts.rs::hostname_proxy_port = ungated",
             "cmd/hosts.rs::probe_host = ungated",
             "cmd/list.rs::cmd_bare = gated",
             // `min ls` reaches past the selected VM, and the two halves carry
@@ -388,6 +389,7 @@ fn every_daemon_connection_is_classified() {
             "tests.rs::grant_box_registers_its_declared_egress_with_the_proxy_until_the_creation_fails = ungated",
             // Not a product path: the host show test's own connection to
             // the harness daemon, to read the version it expects.
+            "tests.rs::host_show_socket_and_version = ungated",
             "tests.rs::host_show_socket_and_version = ungated",
             // Not a product path: the host stop test's own connection to the
             // harness daemon, to list the boxes it expects stopped.
@@ -9652,6 +9654,7 @@ async fn host_list_name_and_state_notes_unread_vms() {
         &host_globals(state.path()),
         &crate::cli::HostShowArgs {
             host: "alpha.local-minvmd0".into(),
+            output: None,
         },
         &mut Vec::new(),
     )
@@ -9683,6 +9686,7 @@ async fn host_show_socket_and_version() {
     let sock = state.path().join("providers/local-minimald0/ssh.sock");
     let server = minimald::test_harness::TestServer::new().await;
     server.listen_on_uds(&sock).await;
+    server.set_hostname_proxy_port(7654).await;
     let version = {
         let mut client = client::Client::connect(&sock).await.expect("connect");
         client
@@ -9698,6 +9702,7 @@ async fn host_show_socket_and_version() {
     let mut out = Vec::new();
     let args = HostShowArgs {
         host: "local0".to_owned(),
+        output: None,
     };
     cmd::hosts::cmd_host_show(&global, &args, &mut out)
         .await
@@ -9717,6 +9722,7 @@ async fn host_show_socket_and_version() {
     let mut out = Vec::new();
     let args = HostShowArgs {
         host: "local-minvmd0".to_owned(),
+        output: None,
     };
     cmd::hosts::cmd_host_show(&global, &args, &mut out)
         .await
@@ -9740,6 +9746,7 @@ async fn host_show_socket_and_version() {
         state: cmd::hosts::HostState::Unreachable,
         socket: stopped_sock.clone(),
         daemon_version: None,
+        hostname_proxy_port: None,
     };
     let mut out = Vec::new();
     cmd::output::Rendered::text(&unanswered, &mut out).unwrap();
@@ -9750,8 +9757,47 @@ async fn host_show_socket_and_version() {
         "{text}"
     );
 
+    // gominimal/minimal#3937: `-o json` writes one `min/v1/host` object
+    // whose `hostname_proxy_port` is the port the daemon reports in its
+    // `ListSessions` reply, the one its boxes dial, and `null` for a host
+    // whose daemon is not running.
+    let reported = {
+        let mut client = client::Client::connect(&sock).await.expect("connect");
+        client
+            .oneshot_rpc::<minimald_rpc::ListSessions>(())
+            .await
+            .expect("ListSessions")
+            .hostname_proxy_port
+    };
+    let json_of = async |host: &str| {
+        let mut out = Vec::new();
+        let args = HostShowArgs {
+            host: host.to_owned(),
+            output: Some(crate::HostShowOutputFormat::Json),
+        };
+        cmd::hosts::cmd_host_show(&global, &args, &mut out)
+            .await
+            .expect("host show -o json runs");
+        serde_json_lenient::from_slice::<serde_json_lenient::Value>(&out).expect("one JSON object")
+    };
+    let running = json_of("local0").await;
+    assert_eq!(running["schema"], "min/v1/host", "{running}");
+    assert_eq!(running["name"], "local0", "{running}");
+    assert_eq!(reported, Some(7654));
+    assert_eq!(running["hostname_proxy_port"], 7654, "{running}");
+    let stopped = json_of("local-minvmd0").await;
+    assert!(stopped["hostname_proxy_port"].is_null(), "{stopped}");
+    assert!(
+        stopped
+            .as_object()
+            .unwrap()
+            .contains_key("hostname_proxy_port"),
+        "the key is there, null: {stopped}"
+    );
+
     let args = HostShowArgs {
         host: "local-minimald0".to_owned(),
+        output: None,
     };
     let err = cmd::hosts::cmd_host_show(&global, &args, &mut Vec::new())
         .await
@@ -10127,6 +10173,7 @@ async fn hosts_and_providers_end_to_end() {
         let show = async |out: &mut Vec<u8>| {
             let args = HostShowArgs {
                 host: "local-minvmd0".to_owned(),
+                output: None,
             };
             cmd::hosts::cmd_host_show(&global, &args, out).await
         };

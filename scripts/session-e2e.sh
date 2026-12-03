@@ -1103,8 +1103,9 @@ else
 fi
 
 # The port this run's daemon serves its hostname proxy on: `hostname_proxy_port`
-# in `min ls --json`, the port the daemon itself reports, with the HOSTNAME
-# PROXY row's text (NET-026) as the fallback only where jq is not available.
+# in `min host show $E2E_HOST -o json`, the port the daemon itself reports
+# (#3937 moved it there from `min ls --json`), with the HOSTNAME PROXY row's
+# text (NET-026) as the fallback only where the host gave none.
 # The default is 7654 (DEFAULT_EGRESS_PROXY_PORT, crates/minimald/src/net/proxy.rs),
 # but an unpinned daemon whose default is busy — a dev box already running its
 # own minimald — selects a free port instead (NET-025), so every proof that
@@ -1118,9 +1119,9 @@ fi
 # PROXY_PORT set; 1 when the row still says the proxy is not serving (a pinned
 # port another process owns — the daemon retries that by design, so the caller
 # degrades or fails by lane); 2 when no row named an address at all; 3 when
-# the row names several ports and jq is not available to read the one the
-# daemon reports — said once and returned at once, since waiting changes
-# nothing about that.
+# the row names several ports and `min host show -o json` gave none to say
+# which one the daemon reports — said once and returned at once, since
+# waiting changes nothing about that.
 PROXY_PORT=""
 PROXY_LS_OUT=""
 proxy_port_from_ls() {
@@ -1132,17 +1133,20 @@ proxy_port_from_ls() {
     case "$PROXY_LS_OUT" in
       *"the hostname proxy is not serving"*) ;;
       *)
-        # The port the daemon itself reports (`hostname_proxy_port` in the
-        # JSON listing): on a VM lane the row also names every host port the
-        # VM host's proxy serves on (NET-154), and the first of those is not
-        # the one a box dials. The row's text is the fallback without jq.
-        PROXY_PORT="$(mnl ls --json 2>/dev/null \
-          | jq -r 'first(.. | objects | select(has("hostname_proxy_port")) | .hostname_proxy_port | numbers)' 2>/dev/null || true)"
+        # The port the daemon itself reports (`hostname_proxy_port` in
+        # `min host show -o json`): on a VM lane the row also names every
+        # host port the VM host's proxy serves on (NET-154), and the first of
+        # those is not the one a box dials. The row's text is the fallback.
+        PROXY_PORT="$(mnl host show "$E2E_HOST" -o json 2>/dev/null | python3 -c '
+import json, sys
+port = json.load(sys.stdin).get("hostname_proxy_port")
+print(port if isinstance(port, int) else "")' 2>/dev/null || true)"
         case "$PROXY_PORT" in *[!0-9]*|"") PROXY_PORT="" ;; esac
         # The text fallback takes the row's port only when the row names one:
         # a row naming several (a VM host's served ports) is read through
-        # jq alone, since the first listed is not the one a box dials, and a
-        # lane without jq fails here rather than probe a port no box dials.
+        # `min host show -o json` alone, since the first listed is not the one
+        # a box dials, and the run fails here rather than probe a port no box
+        # dials.
         if [ -z "$PROXY_PORT" ]; then
           local row_ports
           row_ports="$(printf '%s\n' "$PROXY_LS_OUT" | grep -F -- 'HOSTNAME PROXY' \
@@ -1151,7 +1155,7 @@ proxy_port_from_ls() {
             1) PROXY_PORT="$row_ports" ;;
             0) ;;
             *)
-              echo "hostname proxy: the row names several ports ($(printf '%s' "$row_ports" | tr '\n' ' ')) and jq is not available to read the reported one; not guessing"
+              echo "hostname proxy: the row names several ports ($(printf '%s' "$row_ports" | tr '\n' ' ')) and 'min host show $E2E_HOST -o json' gave no hostname_proxy_port to say which one boxes dial; not guessing"
               ambiguous=1
               ;;
           esac
@@ -1177,12 +1181,12 @@ proxy_port_from_ls() {
   return 0
 }
 
-# proxy_port_from_ls returned 3: the row names several ports and jq is not
-# there to read the reported one. Says so and fails; every caller of the
+# proxy_port_from_ls returned 3: the row names several ports and
+# `min host show -o json` gave no reported one. Says so and fails; every caller of the
 # helper routes code 3 here so the transcript names the real cause, not "no
 # address".
-proxy_port_fail_without_jq() {
-  echo "::error::'min ls' names several HOSTNAME PROXY ports for this run's daemon (a VM host's served ports) and jq is not available to read the one the daemon reports (hostname_proxy_port in min ls --json); install jq on this lane"
+proxy_port_fail_unreported() {
+  echo "::error::'min ls' names several HOSTNAME PROXY ports for this run's daemon (a VM host's served ports), and 'min host show $E2E_HOST -o json' gave no hostname_proxy_port to say which one its boxes dial"
   echo "--- min ls ---"; printf '%s\n' "${1:-}"
   fail
 }
@@ -25112,8 +25116,8 @@ proof_min_internal_names_through_proxy() {
   #    host that already runs a minimald — a dev box serving its own sessions
   #    — has it taken. This run's daemon does not fight for it: an unpinned
   #    daemon whose default is busy selects a free port (NET-025) and reports
-  #    the one it serves as `hostname_proxy_port` in `min ls --json` (the
-  #    HOSTNAME PROXY row's text, NET-026, is the fallback without jq). Every
+  #    the one it serves as `hostname_proxy_port` in `min host show -o json`
+  #    (the HOSTNAME PROXY row's text, NET-026, is the fallback). Every
   #    probe below goes through THAT port, read here, never through the
   #    literal default: a request sent to :7654 on such a host reaches the
   #    other daemon, which knows nothing about this run's boxes and answers
@@ -25126,7 +25130,7 @@ proof_min_internal_names_through_proxy() {
   #    then degrades to the one name requirement that needs no listener.
   proxy_port_from_ls; proxy_bind_taken=$?
   proxy_ls_out="$PROXY_LS_OUT"
-  [ "$proxy_bind_taken" -eq 3 ] && proxy_port_fail_without_jq "$proxy_ls_out"
+  [ "$proxy_bind_taken" -eq 3 ] && proxy_port_fail_unreported "$proxy_ls_out"
   if [ "$proxy_bind_taken" -eq 2 ]; then
     echo "::error::'min ls' shows no HOSTNAME PROXY address for this run's daemon, so there is no proxy port to send the probes through (NET-026)"
     echo "--- min ls ---"; printf '%s\n' "${proxy_ls_out:-}"
@@ -25861,7 +25865,7 @@ proof_own_ip_deny_all_box_answers_published_port() {
   # never the literal default: see proxy_port_from_ls.
   proxy_port_from_ls; da_bind_taken=$?
   da_ls_out="$PROXY_LS_OUT"
-  [ "$da_bind_taken" -eq 3 ] && proxy_port_fail_without_jq "$da_ls_out"
+  [ "$da_bind_taken" -eq 3 ] && proxy_port_fail_unreported "$da_ls_out"
   if [ "$da_bind_taken" -eq 1 ]; then
     if da_gate_can_skip; then
       echo "::warning::deny-all answer proof SKIPPED — this run's daemon reports its hostname proxy as not serving (a pinned port another process owns)"
@@ -26394,7 +26398,7 @@ proof_port_publishes_on_listen_and_box_outlives_client() {
     # (NET-026), never the literal default: see proxy_port_from_ls.
     proxy_port_from_ls; po_bind_taken=$?
     po_ls="$PROXY_LS_OUT"
-    [ "$po_bind_taken" -eq 3 ] && proxy_port_fail_without_jq "$po_ls"
+    [ "$po_bind_taken" -eq 3 ] && proxy_port_fail_unreported "$po_ls"
     if [ "$po_bind_taken" -eq 1 ]; then
       if po_can_skip; then
         echo "::warning::port-publish half SKIPPED — this run's daemon reports its hostname proxy as not serving (a pinned port another process owns)"
@@ -30012,7 +30016,7 @@ proof_proxy_refuses_like_direct() {
   #    See proxy_port_from_ls.
   proxy_port_from_ls; par_bind_taken=$?
   par_ls_out="$PROXY_LS_OUT"
-  [ "$par_bind_taken" -eq 3 ] && proxy_port_fail_without_jq "$par_ls_out"
+  [ "$par_bind_taken" -eq 3 ] && proxy_port_fail_unreported "$par_ls_out"
   if [ "$par_bind_taken" -eq 1 ]; then
     if par_gate_can_skip; then
       echo "::warning::proxy parity proof SKIPPED — this run's daemon reports its hostname proxy as not serving (a pinned port another process owns)"

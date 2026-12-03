@@ -764,6 +764,11 @@ fn machine_output_mode(cli: &minimal::Cli) -> bool {
         Some(minimal::Command::Box(minimal::BoxArgs {
             command: minimal::BoxCommand::Wait(args),
         })) => args.output.is_some(),
+        // gominimal/minimal#3937: a `min host show -o json` failure is one
+        // `min/v1/error` object.
+        Some(minimal::Command::Host(minimal::HostArgs {
+            command: minimal::HostCommand::Show(args),
+        })) => args.output.is_some(),
         // BCLI-019, BCLI-020: `min type list|show -o json|yaml|toml`.
         Some(minimal::Command::Type(minimal::TypeArgs {
             command: minimal::TypeCommand::List(minimal::TypeListArgs { output }),
