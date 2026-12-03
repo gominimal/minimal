@@ -448,6 +448,30 @@ pub(crate) fn type_unresolved_refusal(entry: &mfile::entry::BoxEntry) -> anyhow:
     .into()
 }
 
+/// Refuses a run of `entry` in the project at `project` whose type resolves
+/// to no built-in root (BOX-059), with [`type_unresolved_refusal`], exit 3,
+/// as a start refuses it. A broken `[box_types]` so refuses the run of an
+/// entry of every type that is not built in. A `[tasks.<name>]` entry's
+/// type is built in, so it is never refused here.
+///
+/// # Errors
+///
+/// That refusal, and an invalid `minimal.toml` (exit 3).
+pub(crate) fn refuse_unresolved_run_entry(
+    project: &camino::Utf8Path,
+    entry: &str,
+) -> anyhow::Result<()> {
+    let Some(bytes) = project_file_bytes(project)? else {
+        return Ok(());
+    };
+    let entries =
+        mfile::entry::read_entries(&bytes).map_err(|error| ProjectFileInvalid { error })?;
+    match entries.iter().find(|found| found.name == entry) {
+        Some(found) if type_unresolved(found) => Err(type_unresolved_refusal(found)),
+        _ => Ok(()),
+    }
+}
+
 /// The entries a refusal lists: the [`start_candidates`], else the
 /// project's own entries when a type is unresolved.
 pub(crate) fn listed_entries(entries: &[mfile::entry::BoxEntry]) -> Vec<mfile::entry::BoxEntry> {
@@ -574,17 +598,6 @@ pub enum StartEntryRefusal {
     /// (<https://github.com/gominimal/minimal/issues/3163> for `--ingress`,
     /// <https://github.com/gominimal/minimal/issues/3237> for `--loadout`).
     FlagUnsupported { entry: String, flag: &'static str },
-    /// A task entry declared as `[boxes.<name>]`, with `type = "task"` or a
-    /// project Box Type that extends `task`: the run path finds its task in
-    /// `[tasks]` only. This refusal is an interim.
-    /// <https://github.com/gominimal/minimal/issues/3213> tracks those
-    /// entries. Remove this refusal when `declared_task` reads the task
-    /// entries of `[boxes]`.
-    TaskNotInTasks {
-        entry: String,
-        /// The entry's type: `task`, or the project type that extends it.
-        box_type: String,
-    },
     /// `min box start` named an entry whose type's built-in root is
     /// `agent`, `service`, `build` or `container-build`. The refusal for an
     /// `agent` or `service` root is an interim.
@@ -612,7 +625,6 @@ impl StartEntryRefusal {
             Self::Several { .. }
             | Self::DefaultBlocked { .. }
             | Self::FlagUnsupported { .. }
-            | Self::TaskNotInTasks { .. }
             | Self::UnsupportedType { .. } => 2,
         }
     }
@@ -703,25 +715,6 @@ impl std::fmt::Display for StartEntryRefusal {
                 "Cannot start {entry} with {flag}. A box from a task entry does not \
                  take {flag}. Run min box start {entry} without {flag}.",
                 entry = printable(entry),
-            ),
-            // A `[tasks.<name>]` entry cannot name a project type, so the
-            // move to `[tasks]` is the remedy for a `task` entry only.
-            Self::TaskNotInTasks { entry, box_type } if box_type == boxes::TASK_BOX_TYPE => {
-                write!(
-                    f,
-                    "Cannot start {entry}. min box start runs only the tasks declared as \
-                     [tasks.<name>] in {file}, and {entry} is declared as [boxes.{entry}]. \
-                     Declare it as [tasks.{entry}] to start it.",
-                    entry = printable(entry),
-                )
-            }
-            Self::TaskNotInTasks { entry, box_type } => write!(
-                f,
-                "Cannot start {entry}. min box start runs only the tasks declared as \
-                 [tasks.<name>] in {file}, and {entry} is declared as [boxes.{entry}] \
-                 with the type \"{box_type}\", which extends task.",
-                entry = printable(entry),
-                box_type = printable(box_type),
             ),
             Self::UnsupportedType {
                 entry,
@@ -1124,20 +1117,9 @@ pub(crate) fn plan_start(
         // A task box never has a terminal (BOX-054), so the start detaches.
         // `--name` reaches the run path as the requested name (BCLI-069).
         // Without it the run sends the entry's `[box] name`, else no name
-        // (BCLI-079, BCLI-080).
+        // (BCLI-079, BCLI-080). The run path finds the task in `[tasks]`
+        // and in `[boxes]` alike, by its root (BCLI-090).
         //
-        // The run path finds its task in `[tasks]` only, so a `[boxes]`
-        // task entry is refused first. That refusal is the #3213 interim:
-        // remove it when `declared_task` reads the task entries of `[boxes]`.
-        Some(boxes::TASK_BOX_TYPE) if entry.table != mfile::entry::EntryTable::Tasks => {
-            Err(StartEntryRefusal::TaskNotInTasks {
-                box_type: entry
-                    .box_type
-                    .unwrap_or_else(|| boxes::TASK_BOX_TYPE.to_owned()),
-                entry: entry.name,
-            }
-            .into())
-        }
         // The run path takes `--network` and the egress flags, as `min box
         // run` does, but neither `--ingress` (#3163) nor `--loadout`
         // (#3237). The start refuses those two rather than drop them.
@@ -2125,10 +2107,11 @@ pub(crate) fn project_egress(
 }
 
 /// The [`ProjectEgress`] of task `task` in the project: as
-/// [`project_egress`] reads it for a session, with the layers `[defaults]`,
-/// `[defaults.task]` and the task's entry. The policy is `None` when there
-/// is no project file, the file declares no entry of type `task` named
-/// `task`, or no layer declares egress.
+/// [`project_egress`] reads it for a session, with the layers of the
+/// defaults of each type in the entry's type chain, `[defaults]`,
+/// `[defaults.<type>]` and the task's entry. The policy is `None` when there
+/// is no project file, the file declares no entry named `task` whose type's
+/// built-in root is `task` (BCLI-090), or no layer declares egress.
 pub(crate) fn task_project_egress(
     project: &camino::Utf8Path,
     task: &str,
@@ -2217,9 +2200,10 @@ fn task_egress_from(bytes: &[u8], task: &str) -> anyhow::Result<ProjectEgress> {
     })?;
     let entries =
         mfile::entry::read_entries(bytes).map_err(|error| ProjectFileInvalid { error })?;
-    let Some(entry) = entries.into_iter().find(|entry| {
-        entry.name == task && entry.box_type.as_deref() == Some(boxes::TASK_BOX_TYPE)
-    }) else {
+    let Some(entry) = entries
+        .into_iter()
+        .find(|entry| entry.name == task && entry.root == Some(boxes::TASK_BOX_TYPE))
+    else {
         return Ok(ProjectEgress::default());
     };
     refuse_unapplied_task_network(&file, &entry)?;
@@ -2768,8 +2752,10 @@ pub(crate) fn session_box_expansion_with_rules(
     box_entry(project, &bytes, picked, hooks_enabled, selected, global).map(Some)
 }
 
-/// The expanded `[tasks.<task>]` entry of the project at `project`, for the
-/// daemon to compose the task box from (BOX-068), with the expanded spec
+/// The expanded task entry `task` of the project at `project`: a
+/// `[tasks.<task>]` entry, or a `[boxes.<task>]` entry whose type's built-in
+/// root is `task` (BCLI-090). It is for the daemon to compose the task box
+/// from (BOX-068), with the expanded spec
 /// that the stored spec reads its `[[file_exports]]` and `[secrets]` from
 /// (BOX-203, BOX-071). With `global`, the client's `[secret-store-rules]`
 /// are read for a task with a store reference. `None` when the project
@@ -2790,9 +2776,10 @@ pub(crate) fn task_box_entry(
     };
     let entries =
         mfile::entry::read_entries(&bytes).map_err(|error| ProjectFileInvalid { error })?;
-    let Some(entry) = entries.into_iter().find(|entry| {
-        entry.name == task && entry.box_type.as_deref() == Some(boxes::TASK_BOX_TYPE)
-    }) else {
+    let Some(entry) = entries
+        .into_iter()
+        .find(|entry| entry.name == task && entry.root == Some(boxes::TASK_BOX_TYPE))
+    else {
         return Ok(None);
     };
     // Gap (BOX-183, issue #3302): `min task run` does not pass its gated
@@ -6849,14 +6836,6 @@ mod tests {
             StartEntryRefusal::NotSession {
                 entry: bad.clone(),
                 box_type: Some(boxes::TASK_BOX_TYPE.to_owned()),
-            },
-            StartEntryRefusal::TaskNotInTasks {
-                entry: bad.clone(),
-                box_type: boxes::TASK_BOX_TYPE.to_owned(),
-            },
-            StartEntryRefusal::TaskNotInTasks {
-                entry: bad.clone(),
-                box_type: bad.clone(),
             },
             StartEntryRefusal::UnsupportedType {
                 entry: bad.clone(),

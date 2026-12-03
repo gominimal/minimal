@@ -469,6 +469,8 @@ fn every_create_session_asserts_the_daemon_build() {
             // A unit test's request, never sent: it checks the task box's
             // network and egress.
             "task.rs::task_box_network_flags_reach_the_create_request = asserts nothing",
+            // A unit test's request, never sent: it checks the stored spec.
+            "task.rs::task_type_entry_run_takes_its_type_network = asserts nothing",
             // A unit test's request, never sent: it reads the spec a
             // `min box start` stores, and only that spec reaches the daemon.
             "tests.rs::box_start_detach_then_wait_copies_declared_file_exports = asserts nothing",
@@ -4206,24 +4208,22 @@ fn project_type_entry_starts_by_its_root() {
         "{error:#}"
     );
 
-    // A `task`-rooted project type: `min box start` reaches the `[boxes]`
-    // task refusal (#3213), which names the type and no move to `[tasks]`.
-    // `min session start` finds no session entry by that name.
-    let ci = "[box_types.ci]\nextends = \"task\"\n\n[boxes.check]\ntype = \"ci\"\n";
-    let refusal = refused_start(StartVerb::Box, ci, "check");
-    assert_eq!(
-        refusal,
-        StartEntryRefusal::TaskNotInTasks {
-            entry: "check".into(),
-            box_type: "ci".into(),
-        }
+    // A `task`-rooted project type (BCLI-090): `min box start` plans the
+    // detached run of the entry, as for a `[tasks.<name>]` entry. `min
+    // session start` finds no session entry by that name.
+    let ci = "[box_types.ci]\nextends = \"task\"\n\n[boxes.check]\ntype = \"ci\"\necho = 'x'\n";
+    let plan = plan_start(
+        &typed_start(StartVerb::Box, Some("check")),
+        &start_entries(ci),
+        false,
     );
-    assert_eq!(refusal.exit_code(), 2);
-    assert_eq!(
-        refusal.to_string(),
-        "Cannot start check. min box start runs only the tasks declared as [tasks.<name>] \
-         in minimal.toml, and check is declared as [boxes.check] with the type \"ci\", \
-         which extends task."
+    assert!(
+        matches!(
+            plan,
+            Ok(StartPlan::Detached { ref entry, ref run })
+                if entry == "check" && run.entry == "check" && run.detach
+        ),
+        "{plan:?}"
     );
     let refusal = refused_start(StartVerb::Session, ci, "check");
     assert_eq!(refusal.exit_code(), 4);
@@ -4963,29 +4963,13 @@ fn box_start_without_entry_picks_default_else_sole() {
         Ok(StartPlan::Detached { ref entry, .. }) if entry == "default"
     ));
 
-    // A task entry declared under `[boxes]` is refused with exit 2, before
-    // anything is created: the run finds its task in `[tasks]` only.
+    // A task entry declared under `[boxes]` starts detached too (BCLI-090,
+    // #3213): the run finds its task in `[boxes]` as in `[tasks]`.
     let entries = start_entries("[boxes.build]\ntype = \"task\"\necho = 'x'\n");
-    let error = plan_start(&typed_start(verb, Some("build")), &entries, false)
-        .expect_err("a [boxes] task entry is refused");
-    let refusal = error
-        .downcast_ref::<StartEntryRefusal>()
-        .expect("a start refusal");
-    assert_eq!(
-        refusal,
-        &StartEntryRefusal::TaskNotInTasks {
-            entry: "build".into(),
-            box_type: "task".into(),
-        }
-    );
-    assert_eq!(refusal.exit_code(), 2);
-    assert_eq!(
-        refusal.to_string(),
-        "Cannot start build. min box start runs only the tasks declared as [tasks.<name>] \
-         in minimal.toml, and build is declared as [boxes.build]. Declare it as \
-         [tasks.build] to start it."
-    );
-    assert_eq!(refusal.to_string().lines().count(), 1, "one line");
+    assert!(matches!(
+        plan_start(&typed_start(verb, Some("build")), &entries, false),
+        Ok(StartPlan::Detached { ref entry, .. }) if entry == "build"
+    ));
 }
 
 // BCLI-072: several entries and none named `default`: exit 2, listing

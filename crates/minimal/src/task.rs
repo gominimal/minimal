@@ -937,15 +937,20 @@ pub(crate) fn declared_task(
         // keeps its own text.
         Err(error) => return Err(TaskFileInvalid { error }.into()),
     };
-    match file.task(task) {
-        Some(t) => Ok(t),
-        // BCLI-034: a task name the file does not declare is a thing not
-        // found (exit 4). The text is the same as before.
-        None => Err(TaskNotFound {
-            message: unknown_task_message(&file, task),
-        }
-        .into()),
+    if let Some(t) = file.task(task) {
+        return Ok(t);
     }
+    // BCLI-090: a `[boxes.<name>]` task entry that does not read as a task
+    // is invalid configuration (exit 3), not an unknown task.
+    if let Some(error) = file.task_entry_refusal(task) {
+        return Err(TaskFileInvalid { error }.into());
+    }
+    // BCLI-034: a task name the file does not declare is a thing not found
+    // (exit 4). The text is the same as before.
+    Err(TaskNotFound {
+        message: unknown_task_message(&file, task),
+    }
+    .into())
 }
 
 /// Resolve a task's declared `env_vars` against the invoking shell, so the
@@ -1589,11 +1594,18 @@ pub(crate) async fn run_entry(
             // unknown-field warnings print here, on stderr, each once.
             file.print_diagnostics();
             refuse_terminal_entry(Some(&file), &args.entry)?;
+            // BOX-059: an entry whose type does not resolve is invalid
+            // configuration, exit 3, not an unknown task.
+            if file.task(&args.entry).is_none() {
+                crate::refuse_unresolved_run_entry(&utf8_path, &args.entry)?;
+            }
         }
         Err(mfile::Error::NotFound) => refuse_terminal_entry(None, &args.entry)?,
         Err(_) => {}
     }
     // A declared task is never interactive: the load refuses one (BOX-054).
+    // It is a `[tasks.<name>]` entry, or a `[boxes.<name>]` entry whose
+    // type's built-in root is `task` (BCLI-090).
     let declared = declared_task(&utf8_path, &args.entry)?;
     // NET-060: the box's network and egress, refused here, before the
     // daemon, when the run cannot honour them.
@@ -3548,6 +3560,148 @@ mod tests {
              which is not available to `min box run` on a host that runs boxes in a VM. Run it \
              with --network host_ip."
         );
+    }
+
+    /// A project whose `[boxes.check]` entry has the type `ci`, which
+    /// extends `task` and sets an egress default.
+    const CI_TASK_PROJECT: &str = "[box_types.ci]\nextends = \"task\"\n\n\
+        [box_types.ci.defaults.network.egress]\nallow_dns_hosts = [\"t.example\"]\n\n\
+        [boxes.check]\ntype = \"ci\"\nexec = \"make check\"\n";
+
+    // BCLI-090, BOX-233: `min task run` and `min box run` (which `min box
+    // start` runs detached) of an entry whose project Box Type extends
+    // `task` find the task, and the box takes the type's network defaults.
+    // The create request's policy and the stored spec carry the type's
+    // egress, and the task root's constraints fix no terminal and the
+    // `until_complete` lifetime. A `[boxes.<name>]` entry of the type
+    // `task` runs the same way (#3213).
+    #[test]
+    fn task_type_entry_run_takes_its_type_network() {
+        let (_dir, project) = project_with(CI_TASK_PROJECT);
+        let mut specs = Vec::new();
+        for verb in [RunVerb::Task, RunVerb::Box] {
+            let net = task_box_network(
+                &project,
+                "check",
+                verb,
+                None,
+                &crate::EgressArgs::default(),
+                paths::HostKind::Minimald,
+            )
+            .expect("the entry's network resolves");
+            let egress = Some(vec!["t.example".to_owned()]);
+            assert_eq!(
+                net.policy
+                    .egress
+                    .as_ref()
+                    .and_then(|e| e.allow_dns_hosts.clone()),
+                egress,
+                "{verb:?}: the type's egress is the box's policy"
+            );
+            let mut request = minimald_rpc::CreateSessionRequest::new(
+                String::new(),
+                paths::HostAbsPath::try_new(project.clone()).unwrap(),
+                net.mode,
+                net.policy,
+            );
+            let declared = declared_task(&project, "check").expect("the entry is a task");
+            let mut spec = task_box_spec("check", &declared, crate::spec_flags(&request), &[])
+                .expect("a task has a spec");
+            let expanded = crate::task_box_entry(&project, "check", true, None)
+                .expect("the entry expands")
+                .expect("the project declares the entry");
+            put_task_spec(
+                &mut request,
+                "check",
+                Some(&mut spec),
+                Some(&expanded.spec),
+                &[],
+            )
+            .expect("the spec encodes");
+            let stored: mfile::spec::BoxSpec =
+                serde_json_lenient::from_value(request.spec.clone().expect("a spec"))
+                    .expect("the spec reads");
+            assert_eq!(stored.entry, "check", "{verb:?}");
+            assert!(
+                !stored.pty_enabled,
+                "{verb:?}: the task root has no terminal"
+            );
+            assert_eq!(stored.lifetime, mfile::spec::Lifetime::UntilComplete);
+            assert_eq!(
+                stored.entrypoint,
+                mfile::spec::Entrypoint::for_task("check"),
+                "{verb:?}"
+            );
+            assert_eq!(
+                stored
+                    .network
+                    .policy
+                    .egress
+                    .as_ref()
+                    .and_then(|e| e.allow_dns_hosts.clone()),
+                egress,
+                "{verb:?}: the stored spec carries the type's egress"
+            );
+            specs.push(stored);
+        }
+        assert_eq!(specs[0], specs[1], "both verbs store the same spec");
+
+        let (_dir, project) = project_with("[boxes.build]\ntype = \"task\"\nexec = \"make\"\n");
+        declared_task(&project, "build").expect("a [boxes] task entry is a task");
+        assert!(
+            crate::task_box_entry(&project, "build", true, None)
+                .expect("the entry expands")
+                .is_some()
+        );
+    }
+
+    // BOX-059: with a broken `[box_types]`, a run of an entry of a project
+    // type refuses with the first Box Type error, exit 3, and not as an
+    // unknown task. A `[tasks.<name>]` entry beside it still runs.
+    #[test]
+    fn task_type_entry_run_refuses_a_broken_box_type() {
+        let (_dir, project) = project_with(
+            "[box_types.ci]\nextends = \"task\"\n\n[box_types.loop]\nextends = \"loop\"\n\n\
+             [boxes.check]\ntype = \"ci\"\nexec = \"true\"\n\n[tasks.build]\nexec = \"true\"\n",
+        );
+        let error = crate::refuse_unresolved_run_entry(&project, "check")
+            .expect_err("a broken [box_types] refuses the entry");
+        let invalid = error
+            .downcast_ref::<crate::ProjectFileInvalid>()
+            .unwrap_or_else(|| panic!("an invalid minimal.toml: {error:#}"));
+        assert!(
+            matches!(invalid.error, mfile::Error::BoxType(_)),
+            "{error:#}"
+        );
+        assert_eq!(invalid.error.exit_code(), Some(3));
+        assert_eq!(
+            invalid.to_string(),
+            "Cannot start the box: the project's minimal.toml does not load: \
+             `[box_types.loop]` extends itself through `loop` -> `loop`. Change one \
+             `extends` so that the chain ends at a built-in type."
+        );
+        crate::refuse_unresolved_run_entry(&project, "build").expect("a built-in type resolves");
+        declared_task(&project, "build").expect("the [tasks] entry still runs");
+
+        // BCLI-090: a task entry with no action, as `min init <entry> --type
+        // task` writes it, leaves the file loading, and its run refuses it
+        // with exit 3.
+        let (_dir, project) = project_with(
+            "[box_types.ci]\nextends = \"task\"\n\n[boxes.check]\ntype = \"ci\"\n\n\
+             [tasks.build]\nexec = \"true\"\n",
+        );
+        let error = declared_task(&project, "check").expect_err("no action");
+        let invalid = error
+            .downcast_ref::<TaskFileInvalid>()
+            .unwrap_or_else(|| panic!("an invalid minimal.toml: {error:#}"));
+        assert_eq!(invalid.error.exit_code(), Some(3));
+        assert_eq!(
+            error.to_string(),
+            "found a broken minimal.toml while resolving tasks: `[boxes.check]` in \
+             minimal.toml declares a task, and it sets no action. Set one of `exec`, \
+             `bash`, `cmdcmd` or `echo` in `[boxes.check]`."
+        );
+        declared_task(&project, "build").expect("the other task still runs");
     }
 
     /// NET-060: the network flag and the egress flags reach the create

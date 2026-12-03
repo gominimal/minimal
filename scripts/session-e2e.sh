@@ -122,6 +122,11 @@
 #                                    defaults.network: example.com reached,
 #                                    example.org refused at resolution
 #                                    (N176, gominimal/minimal#3990)
+#   project_task_box_type            a [boxes] entry of a project Box Type
+#                                    that extends task runs by min task run
+#                                    and min box start, and its box takes
+#                                    the type's defaults.network (BCLI-090,
+#                                    gominimal/minimal#3996)
 #   hooks                            lifecycle hooks, loadouts, patches, shells
 #   skip_scaffold                    the daemon-scaffolded blueprint upload lane
 #   sandbox                          interactive attach: in-sandbox `min add`
@@ -8021,6 +8026,93 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   fi
   echo "::endgroup::"
   fi
+fi
+}
+
+# ---------------------------------------------------------------------------
+# An entry of a project Box Type that extends `task` runs (BCLI-090,
+# BOX-233, gominimal/minimal#3996). The seed declares `ci`, a type that
+# extends `task` and whose `defaults.network` sets mode none, and the entry
+# `e2e-pt-check` of that type, declared as `[boxes.e2e-pt-check]`. Both
+# `min task run` and `min box start` run the entry: the daemon finds the
+# task in `[boxes]`, the run prints the task's output and exits 0, and each
+# box's stored spec has the type's network mode. No switch is needed: the
+# box has no network.
+proof_project_task_box_type() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  echo "::group::project task Box Type proof (BCLI-090)"
+  PK_SEED_DIR="$(mktemp -d /tmp/mnlk.XXXXXX)"
+  {
+    awk '
+      /^\[upstream\]/            { grab = 1; print; next }
+      grab && (/^$/ || /^\[/)    { exit }
+      grab                       { print }
+    ' "$ROOT/.minimal/minimal.toml"
+    printf '\n[stack]\nuse = "shell"\n'
+    printf '\n[box_types.ci]\nextends = "task"\n'
+    printf '\n[box_types.ci.defaults.network]\nmode = "none"\n'
+    printf '\n[boxes.e2e-pt-check]\ntype = "ci"\necho = "PT_TASK_OK"\n'
+  } > "$PK_SEED_DIR/minimal.toml"
+  mkdir "$PK_SEED_DIR/.git"
+  pk_cleanup() {
+    for pk_box in e2e-pk-run e2e-pk-start; do
+      mnl box rm --force "$pk_box" </dev/null >/dev/null 2>&1 || true
+    done
+    rm -rf "$PK_SEED_DIR"; PK_SEED_DIR=""
+  }
+  # pk_mode_check <box>: the box's stored spec has the type's network mode.
+  pk_mode_check() {
+    local pk_spec pk_mode
+    pk_spec="$(mnl box spec "$1" -o json </dev/null 2>"$WORK/pk-spec.err")" || {
+      echo "::error::'min box spec $1 -o json' failed"
+      cat "$WORK/pk-spec.err" 2>/dev/null || true
+      pk_cleanup
+      fail
+    }
+    pk_mode="$(jq -r '.spec.network.mode' <<<"$pk_spec")"
+    if [ "$pk_mode" != "none" ]; then
+      echo "::error::BOX-233: the stored spec of $1 has network mode '$pk_mode', want 'none' from the defaults.network of its type ci"
+      printf '%s\n' "$pk_spec"
+      pk_cleanup
+      fail
+    fi
+  }
+
+  pk_out="$(cd "$PK_SEED_DIR" && mnl task run --name e2e-pk-run e2e-pt-check \
+    </dev/null 2>"$WORK/pk-run.err")" || {
+    echo "::error::'min task run e2e-pt-check' did not run the [boxes] entry of the type ci, which extends task"
+    echo "--- stderr ---"; cat "$WORK/pk-run.err" 2>/dev/null || true
+    pk_cleanup
+    fail
+  }
+  if [[ "$pk_out" != *PT_TASK_OK* ]]; then
+    echo "::error::'min task run e2e-pt-check' printed no PT_TASK_OK"
+    printf '%s\n' "$pk_out"
+    pk_cleanup
+    fail
+  fi
+  pk_mode_check e2e-pk-run
+  echo "min task run e2e-pt-check: PT_TASK_OK, network mode none"
+
+  pk_id="$(cd "$PK_SEED_DIR" && mnl box start --name e2e-pk-start e2e-pt-check \
+    </dev/null 2>"$WORK/pk-start.err")" || {
+    echo "::error::'min box start e2e-pt-check' did not start the [boxes] entry of the type ci, which extends task"
+    echo "--- stderr ---"; cat "$WORK/pk-start.err" 2>/dev/null || true
+    pk_cleanup
+    fail
+  }
+  pk_id="$(printf '%s\n' "$pk_id" | tail -n1 | tr -d '\r')"
+  if ! mnl box wait "$pk_id" </dev/null >/dev/null 2>"$WORK/pk-wait.err"; then
+    echo "::error::'min box wait $pk_id' did not end 0 for the task box of e2e-pt-check"
+    cat "$WORK/pk-wait.err" 2>/dev/null || true
+    pk_cleanup
+    fail
+  fi
+  pk_mode_check "$pk_id"
+  echo "min box start e2e-pt-check: box $pk_id ended 0, network mode none"
+  pk_cleanup
+  echo "project task Box Type proof OK (min task run and min box start run a [boxes] entry of a type that extends task; its box takes the type's defaults.network)"
+  echo "::endgroup::"
 fi
 }
 
@@ -33967,6 +34059,7 @@ case "${1:-}" in
     proof_task_run
     proof_task_network_inherits_session
     proof_project_box_type_network
+    proof_project_task_box_type
     proof_hooks
     proof_skip_scaffold
     proof_tty_relay
@@ -34090,7 +34183,7 @@ case "${1:-}" in
     proof_daemon_fetch_under_deny_all_host_address_box
     ;;
   lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_network_inherits_session | hooks \
-    | project_box_type_network \
+    | project_box_type_network | project_task_box_type \
     | skip_scaffold | tty_relay | sandbox | restart | fresh_install_own_ip_ingress_publishes_loopback \
     | own_ip_box_registers_with_the_vm_host_without_a_provider_flag \
     | vm_host_row_read_tracks_create_and_destroy \
@@ -34173,7 +34266,7 @@ case "${1:-}" in
     echo "usage: $0 [case]"
     echo "  no argument: every proof, in the whole-lane order"
     echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_network_inherits_session hooks"
-    echo "         project_box_type_network"
+    echo "         project_box_type_network project_task_box_type"
     echo "         skip_scaffold tty_relay sandbox restart fresh_install_own_ip_ingress_publishes_loopback"
     echo "         own_ip_box_registers_with_the_vm_host_without_a_provider_flag"
     echo "         vm_host_row_read_tracks_create_and_destroy"

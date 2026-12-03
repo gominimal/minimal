@@ -54,9 +54,20 @@ pub enum Error {
         path: Option<PathBuf>,
         legacy: crate::legacy::LegacyTable,
     },
-    /// A `[tasks.<name>]` entry sets `interactive = true` (BOX-054). Carries
-    /// the task name. Exits 3.
-    InteractiveTask(String),
+    /// A task entry sets `interactive = true` (BOX-054). Carries the table
+    /// that declares it, `tasks` or `boxes`, and the task name. Exits 3.
+    InteractiveTask {
+        table: &'static str,
+        name: String,
+    },
+    /// A `[boxes.<name>]` entry whose type's built-in root is `task` does
+    /// not read as a task (BOX-063), and a run names it. Carries the entry
+    /// name, and the reader's error, or `None` when the entry sets no
+    /// action key. Exits 3.
+    BoxTaskEntry {
+        name: String,
+        source: Option<String>,
+    },
     /// A task or `[defaults.task]` sets a non-empty `state_key` that is not
     /// one directory name. Carries the table header, the value, and why
     /// [`crate::File::validate_state_component`] refused it. Exits 3.
@@ -248,7 +259,8 @@ impl Error {
             Error::InvalidEntryName { .. }
             | Error::InvalidSpecKey { .. }
             | Error::LegacyTable { .. }
-            | Error::InteractiveTask(_)
+            | Error::InteractiveTask { .. }
+            | Error::BoxTaskEntry { .. }
             | Error::InvalidStateKey { .. }
             | Error::LoadoutSetsLoadoutMode { .. }
             | Error::NamedLoadoutOnSealedBox { .. }
@@ -439,13 +451,29 @@ impl fmt::Display for Error {
                     legacy.what()
                 )
             }
-            Error::InteractiveTask(name) => write!(
+            Error::InteractiveTask { table, name } => write!(
                 f,
                 "`{}` in minimal.toml sets `interactive = true`, and a task \
                  cannot be interactive. Declare the entry as `{}` instead.",
-                EntryHeader("tasks", name),
+                EntryHeader(table, name),
                 EntryHeader("sessions", name)
             ),
+            Error::BoxTaskEntry { name, source } => {
+                let header = EntryHeader("boxes", name);
+                match source {
+                    None => write!(
+                        f,
+                        "`{header}` in minimal.toml declares a task, and it sets no \
+                         action. Set one of `exec`, `bash`, `cmdcmd` or `echo` in `{header}`."
+                    ),
+                    Some(source) => write!(
+                        f,
+                        "`{header}` in minimal.toml declares a task, and it does not \
+                         read as one: {}. Fix the entry.",
+                        source.trim_end_matches('.')
+                    ),
+                }
+            }
             Error::InvalidStateKey {
                 entry,
                 value,
@@ -635,7 +663,9 @@ impl std::error::Error for Error {
             Error::InvalidEntryName { .. } => None,
             Error::InvalidSpecKey { .. } => None,
             Error::LegacyTable { .. } => None,
-            Error::InteractiveTask(_) => None,
+            Error::InteractiveTask { .. } => None,
+            // `Display` prints the reader's error.
+            Error::BoxTaskEntry { .. } => None,
             Error::InvalidStateKey { .. } => None,
             Error::LoadoutSetsLoadoutMode { .. } => None,
             Error::NamedLoadoutOnSealedBox { .. } => None,

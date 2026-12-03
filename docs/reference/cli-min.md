@@ -395,7 +395,12 @@ min task run [OPTIONS] <TASK> [ARGS]...
 ```
 
 Runs a task that the project's `minimal.toml` declares, in a box of its own.
-The command exits with the task's exit code. The task runs without a
+A task is a `[tasks.<name>]` entry, or a `[boxes.<name>]` entry whose type is
+`task` or a `[box_types]` type that extends `task`. The box takes the
+`network` that the `defaults` of the entry's type set. A `[box_types]`
+type that does not resolve refuses the run of an entry of any other
+`[box_types]` type with exit code 3. The command exits with the task's exit
+code. The task runs without a
 terminal. Its stdin, stdout and stderr are the command's. The box takes the
 name given with `--name`, else the task's `[box] name`. Without either, the
 host names the box `<project>-<TASK>`, and adds `-<n>` when a box already holds
@@ -469,10 +474,9 @@ with exit code 2 before the command creates a box. An entry whose type does
 not resolve, or that has no `type`, is an invalid `minimal.toml`: the command
 refuses it with exit code 3 and says why, before it creates a box. A
 `[box_types]` type that does not resolve also refuses the start of an entry
-of any other `[box_types]` type with exit code 3. A
-`[boxes.<name>]`
-entry of the `task` type, or of a type that extends `task`, is refused with
-exit code 2 too: the command runs only the tasks declared as `[tasks.<name>]`.
+of any other `[box_types]` type with exit code 3. A `[boxes.<name>]` entry
+of the `task` type, or of a type that extends `task`, starts as a
+`[tasks.<name>]` entry does.
 
 | Flag | Description |
 |------|-------------|
