@@ -562,11 +562,22 @@ pub struct StartGate {
     /// opened it by then finds no gate and runs at once, which is what a
     /// released gate means anyway.
     path: PathBuf,
+    /// Never sent on: it is dropped with the gate, after the writer, which is
+    /// how [`Self::released`] learns that the program may exec.
+    released: tokio::sync::watch::Sender<()>,
 }
 
 impl StartGate {
     /// Lets the gated program exec.
     pub fn release(self) {}
+
+    /// Resolves once this gate is released or dropped: the moment from which
+    /// the gated program may exec. It holds nothing of the gate, so it can
+    /// outlive it, and resolves at once when awaited after the gate is gone.
+    pub fn released(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut gate = self.released.subscribe();
+        async move { while gate.changed().await.is_ok() {} }
+    }
 }
 
 impl Drop for StartGate {
@@ -659,6 +670,7 @@ impl Container {
             // SAFETY: `fd` is a fresh descriptor nothing else owns.
             _writer: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
             path,
+            released: tokio::sync::watch::channel(()).0,
         })
     }
 
