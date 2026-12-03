@@ -2182,6 +2182,10 @@ fn reap_and_prune_requests_round_trip() {
     assert_eq!(bare, PruneBoxesRequest::default());
 
     let entry = BoxListingEntry {
+        title: None,
+        last_activity: None,
+        network: None,
+        host_ip_enforcement: None,
         box_id: id,
         name: Some("dev".to_string()),
         box_type: Some("session".to_string()),
@@ -2238,6 +2242,10 @@ fn reap_and_prune_requests_round_trip() {
 fn preview_prune_and_show_disk_round_trip() {
     let id = SessionId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
     let entry = BoxListingEntry {
+        title: None,
+        last_activity: None,
+        network: None,
+        host_ip_enforcement: None,
         box_id: id,
         name: Some("dev".to_string()),
         box_type: Some("session".to_string()),

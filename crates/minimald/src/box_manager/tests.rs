@@ -3415,6 +3415,10 @@ async fn show_returns_record_state_identity_and_live_execs() {
     assert_eq!(
         shown.record,
         minimald_rpc::BoxListingEntry {
+            title: None,
+            last_activity: None,
+            network: None,
+            host_ip_enforcement: None,
             box_id: id,
             name: Some("shown".to_string()),
             box_type: Some(boxes::SESSION_BOX_TYPE.to_string()),
@@ -3486,6 +3490,16 @@ async fn show_box_finds_a_box_by_the_id_list_prints() {
         .unwrap()
         .expect("the record id still finds the box");
     assert_eq!(by_record_id.record.box_id, box_id);
+
+    // gominimal/minimal#3937: the listed id resolves to the record id that
+    // the registry and the live attributes are keyed by, so `ListBoxes` and
+    // `ShowBox` fill a VM guest's network fields. The record id resolves to
+    // itself, and an id no record names stays as it is.
+    let stranger = SessionId::mint();
+    assert_eq!(
+        mngr.record_ids(&[box_id, id, stranger]).await.unwrap(),
+        [id, id, stranger]
+    );
 }
 
 /// BCLI-068: the listing and the read carry whether the box's stored spec

@@ -867,6 +867,9 @@ pub struct TypedBoxListArgs {
 pub enum BoxListOutputFormat {
     /// One JSON array of box objects
     Json,
+    /// The table, with the PARENT, PROVIDER, HOST and LAST ACTIVITY columns
+    /// too
+    Wide,
 }
 
 // BOX-159 (BCLI-003): `min box show <box>`, and BCLI-025's `--network`.

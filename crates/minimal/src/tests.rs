@@ -10533,6 +10533,10 @@ fn address_host(provider: &'static str, host: &str, selected: bool) -> LocalHost
 /// One box record for the box address tests.
 fn address_entry(id: &str, name: &str, state: &str) -> minimald_rpc::BoxListingEntry {
     minimald_rpc::BoxListingEntry {
+        title: None,
+        last_activity: None,
+        network: None,
+        host_ip_enforcement: None,
         box_id: boxes::SessionId::parse_str(id).expect("a valid box id"),
         name: Some(name.to_owned()),
         box_type: Some("session".to_owned()),
@@ -11409,10 +11413,17 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
                 record,
             })
             .collect();
-        render_box_list(out, &listed, false)?;
+        render_box_list(out, &listed, false, cmd::BoxListView::Wide, None)?;
         Ok(())
     };
-    let exit = run_box_command(&mut runs, "list", "min box list --all".into(), &id, list).await;
+    let exit = run_box_command(
+        &mut runs,
+        "list",
+        "min box list --all -o wide".into(),
+        &id,
+        list,
+    )
+    .await;
     let transcript = box_transcript(&runs);
     assert_eq!(exit, 0, "{transcript}");
     let listing = &runs[0].stdout;
@@ -11431,7 +11442,7 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
         .split_whitespace()
         .collect();
     assert_eq!(row.first(), Some(&id.as_str()), "{transcript}");
-    assert_eq!(row.get(1), Some(&"web"), "{transcript}");
+    assert_eq!(row.get(2), Some(&"web"), "{transcript}");
     let type_column = header.iter().position(|column| *column == "TYPE");
     assert_eq!(
         type_column.and_then(|column| row.get(column)),
@@ -11439,12 +11450,11 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
         "the TYPE cell\n{transcript}"
     );
     assert!(row.contains(&"running"), "{transcript}");
-    assert_eq!(
-        row.get(row.len().wrapping_sub(2)),
-        Some(&"local"),
-        "{transcript}"
+    assert!(row.contains(&"local"), "the PROVIDER cell\n{transcript}");
+    assert!(
+        row.contains(&host.host.as_str()),
+        "the HOST cell\n{transcript}"
     );
-    assert_eq!(row.last(), Some(&host.host.as_str()), "{transcript}");
     assert_eq!(lines.next(), None, "one box, one row\n{transcript}");
 
     // `min box show web`: the record with its state and identity, and the
@@ -15166,6 +15176,10 @@ impl EventLines for FakeLines {
 
 fn fake_listed(id: boxes::BoxId, parent: Option<boxes::BoxId>) -> minimald_rpc::BoxListingEntry {
     minimald_rpc::BoxListingEntry {
+        title: None,
+        last_activity: None,
+        network: None,
+        host_ip_enforcement: None,
         box_id: id,
         name: None,
         box_type: None,
@@ -16833,7 +16847,7 @@ async fn task_list_shows_exited_until_pruned() {
     assert!(lines[1].contains("  build  "), "{text}");
     assert!(lines[1].contains("  exited (exit 3)  "), "{text}");
     assert!(lines[1].contains("  task  "), "{text}");
-    assert!(lines[1].ends_with("local0"), "{text}");
+    assert!(lines[0].ends_with("PROJECT"), "{text}");
     assert!(
         !text.contains("  web  "),
         "a session is not a task:\n{text}"
@@ -16920,7 +16934,14 @@ async fn task_list_in_a_session_only_project_says_no_task_boxes() {
         })
         .collect();
     let mut box_list = Vec::new();
-    cmd::render_box_list(&mut box_list, &listed, true).unwrap();
+    cmd::render_box_list(
+        &mut box_list,
+        &listed,
+        true,
+        cmd::BoxListView::Default,
+        None,
+    )
+    .unwrap();
     let box_list = String::from_utf8(box_list).unwrap();
     let rows: Vec<&str> = box_list.lines().collect();
     assert_eq!(rows.len(), 2, "a header and the session box:\n{box_list}");
@@ -17043,7 +17064,7 @@ async fn type_noun_verbs_alias_box_forms() {
         }));
     }
     let mut box_list = Vec::new();
-    cmd::render_box_list(&mut box_list, &all, false).unwrap();
+    cmd::render_box_list(&mut box_list, &all, false, cmd::BoxListView::Default, None).unwrap();
     let box_list = String::from_utf8(box_list).unwrap();
     let columns = |text: &str| -> Vec<String> {
         let header = text.lines().next().expect("a header");
