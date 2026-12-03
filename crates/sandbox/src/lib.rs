@@ -3195,15 +3195,6 @@ impl<C: Channel> Sandbox<C> {
                 &mut container,
             )?;
         }
-        // Under a root daemon a file's mount point inside the rootfs's
-        // idmapped binds is made by the daemon before the launch, as a file
-        // mapping's is below (`precreate_mount_target`): hakoniwa would make
-        // it as the namespace's root, which those binds do not map.
-        if box_kernel_ids {
-            for (_, target) in &self.config.read_only_files {
-                self.precreate_mount_target(&owned_binds, target, true)?;
-            }
-        }
 
         if self.needs_bin_symlink()? && !bound_host_path("/bin") {
             container.symlink("/usr/bin", "/bin");
@@ -3360,6 +3351,14 @@ impl<C: Channel> Sandbox<C> {
                     continue;
                 }
                 self.precreate_mount_target(&owned_binds, target, m.is_file)?;
+            }
+            // A read-only file's mount point (`read_only_files`) inside an
+            // idmapped bind is made the same way, and only now, with every
+            // bind the box owns recorded: one under `/build`, the session's
+            // home or workbench lands in that bind's source, which hakoniwa
+            // mounts first, and not in the rootfs beneath it.
+            for (_, target) in &self.config.read_only_files {
+                self.precreate_mount_target(&owned_binds, target, true)?;
             }
         }
         let session_binds = mounts.binds;
