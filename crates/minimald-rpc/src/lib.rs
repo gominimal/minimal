@@ -4009,7 +4009,7 @@ pub enum SessionDeltaResponse {
         /// One row per file with uncommitted changes (untracked renders
         /// as `A`).
         uncommitted: Vec<String>,
-        /// Commits on any branch that no remote has.
+        /// Commits on any branch, or on a detached HEAD, that no remote has.
         unpushed_commits: u64,
     },
     /// No usable VCS state (no root `.git`, git missing or failing): the

@@ -35,14 +35,31 @@ pub(crate) struct CheckFailure {
 }
 
 impl CheckFailure {
-    /// The sentence that names the path and the failure.
+    /// The sentence that names the path and the failure. A control
+    /// character in either is printed escaped, so a directory name cannot
+    /// move the cursor or clear the warning it is printed in.
     pub(crate) fn sentence(&self) -> String {
         format!(
             "Checking {} failed: {}.",
-            self.path,
-            self.error.trim_end_matches('.')
+            escape_controls(&self.path),
+            escape_controls(self.error.trim_end_matches('.'))
         )
     }
+}
+
+/// `text` with each control character written as its escape (`\u{1b}`,
+/// `\n`), and every other character as it is.
+fn escape_controls(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            let escaped: Vec<char> = if c.is_control() {
+                c.escape_default().collect()
+            } else {
+                vec![c]
+            };
+            escaped
+        })
+        .collect()
 }
 
 /// Classifies the daemon's [`minimald_rpc::SessionDeltaResponse`] (or its
@@ -2020,6 +2037,27 @@ mod tests {
         assert_eq!(
             PruneNeedsYes.to_string(),
             "Prune removes boxes. Pass --yes to confirm, or --dry-run to see what it would remove."
+        );
+    }
+
+    /// A check failure prints a control character in its path escaped.
+    #[test]
+    fn check_failure_escapes_control_characters() {
+        let failure = super::CheckFailure {
+            path: "/s/boxes/web/tree/\u{1b}[2Jlocked".to_owned(),
+            error: "permission denied".to_owned(),
+        };
+        assert_eq!(
+            failure.sentence(),
+            "Checking /s/boxes/web/tree/\\u{1b}[2Jlocked failed: permission denied."
+        );
+        let plain = super::CheckFailure {
+            path: "/s/boxes/web/tree/my dir".to_owned(),
+            error: "permission denied.".to_owned(),
+        };
+        assert_eq!(
+            plain.sentence(),
+            "Checking /s/boxes/web/tree/my dir failed: permission denied."
         );
     }
 }

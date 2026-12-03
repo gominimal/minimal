@@ -398,12 +398,20 @@ async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaRes
     let status = run_git(root, &["status", "--porcelain=v1", "-unormal"])
         .await
         .map_err(VcsDecline::GitFailed)?;
-    let count = run_git(
-        root,
-        &["rev-list", "--branches", "--not", "--remotes", "--count"],
-    )
-    .await
-    .map_err(VcsDecline::GitFailed)?;
+    // A commit reachable only from a detached HEAD is unpushed too, so HEAD
+    // is counted beside the branches when the repository has one. A
+    // repository with no commit yet has no HEAD to name.
+    let has_head = run_git(root, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .await
+        .is_ok();
+    let mut rev_list = vec!["rev-list"];
+    if has_head {
+        rev_list.push("HEAD");
+    }
+    rev_list.extend(["--branches", "--not", "--remotes", "--count"]);
+    let count = run_git(root, &rev_list)
+        .await
+        .map_err(VcsDecline::GitFailed)?;
     let unpushed_commits = count.trim().parse::<u64>().map_err(|e| {
         VcsDecline::GitFailed(format!(
             "git rev-list printed a count that is not a number: {e}"
@@ -929,6 +937,57 @@ mod tests {
         assert_eq!(plain_io_error(&e), "permission denied");
         let e = std::io::Error::other("Disk on fire");
         assert_eq!(plain_io_error(&e), "disk on fire");
+    }
+
+    /// A commit reachable only from a detached HEAD counts as unpushed, and
+    /// a repository with no commit yet still answers.
+    #[tokio::test]
+    async fn a_detached_head_commit_counts_as_unpushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("git runs")
+        };
+        if !git(&["init", "-q"]).status.success() {
+            eprintln!("skipping: git is not available");
+            return;
+        }
+        assert!(
+            matches!(
+                vcs_at_risk_or_why(&root).await,
+                Ok(minimald_rpc::SessionDeltaResponse::Vcs {
+                    unpushed_commits: 0,
+                    ..
+                })
+            ),
+            "a repository with no commit answers"
+        );
+        write(&root, "a.txt", "1");
+        assert!(git(&["add", "a.txt"]).status.success());
+        assert!(git(&["commit", "-q", "-m", "one"]).status.success());
+        assert!(git(&["checkout", "-q", "--detach"]).status.success());
+        assert!(
+            git(&["branch", "-q", "-D", "master"]).status.success()
+                || git(&["branch", "-q", "-D", "main"]).status.success()
+        );
+        write(&root, "b.txt", "2");
+        assert!(git(&["add", "b.txt"]).status.success());
+        assert!(git(&["commit", "-q", "-m", "two"]).status.success());
+        assert!(
+            matches!(
+                vcs_at_risk_or_why(&root).await,
+                Ok(minimald_rpc::SessionDeltaResponse::Vcs {
+                    unpushed_commits: 2,
+                    ..
+                })
+            ),
+            "both commits are only on the detached HEAD"
+        );
     }
 
     /// gominimal/minimal#3994: for a box that is not running, a first-launch
