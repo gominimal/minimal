@@ -13,6 +13,15 @@
 //! * `a_copy_of_the_store_does_not_open_on_another_tpm` reads the same
 //!   files against a second TPM, and checks that the read fails, that the
 //!   key file stays, and that no key in a file is made.
+//! * `processes_that_write_at_once_make_one_key` starts writers as
+//!   separate processes, some with the TPM and some with none, and checks
+//!   that they make one key and that each writer that can open it wrote
+//!   an item that reads.
+//! * `a_writer_killed_at_any_moment_leaves_a_store_that_reads` kills a
+//!   writer process at different moments, and checks that the store still
+//!   reads and takes a write.
+//!
+//! The last two run this test binary again as the writers.
 
 #![cfg(target_os = "linux")]
 
@@ -39,8 +48,23 @@ struct OwnTpm {
 
 impl OwnTpm {
     /// Starts an `swtpm` over the state in `state`, and waits until it
-    /// seals a key.
+    /// seals a key. The ports are free when they are chosen, and another
+    /// test can take one before `swtpm` binds it. An `swtpm` that exits
+    /// before it answers is started again on other ports.
     fn start(state: &Path) -> Self {
+        const ATTEMPTS: usize = 5;
+        for attempt in 1..=ATTEMPTS {
+            match Self::try_start(state) {
+                Some(tpm) => return tpm,
+                None => eprintln!("swtpm exited before it answered, attempt {attempt}"),
+            }
+        }
+        panic!("swtpm exited before it answered, {ATTEMPTS} times");
+    }
+
+    /// [`start`](Self::start) on one pair of ports. `None` when `swtpm`
+    /// exits before it answers.
+    fn try_start(state: &Path) -> Option<Self> {
         let port = free_port_pair();
         let child = Command::new("swtpm")
             .arg("socket")
@@ -66,10 +90,11 @@ impl OwnTpm {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(status) = tpm.child.try_wait().expect("wait for swtpm") {
-                panic!("swtpm on port {port} exited before it answered: {status}");
+                eprintln!("swtpm on port {port} exited before it answered: {status}");
+                return None;
             }
             match tpm.tpm().seal(&[0; 32]) {
-                Ok(_) => return tpm,
+                Ok(_) => return Some(tpm),
                 Err(err) => assert!(
                     Instant::now() < deadline,
                     "swtpm at {} sealed no key in 30 s: {err:?}",
@@ -341,4 +366,229 @@ fn a_tpm_with_an_owner_password_is_one_minimal_cannot_use() {
         sealed
     );
     assert!(!sealed_before.key_file(FILE_KEY_FILE).exists());
+}
+
+/// The variable that makes this test binary a writer for
+/// [`processes_that_write_at_once_make_one_key`]: the store's directory,
+/// the TPM's TCTI, the go file and the item's account, with a line feed
+/// between them.
+const WRITER: &str = "BEP_FILE_STORE_WRITER";
+
+/// The test that the writers run, by name.
+const RACE: &str = "processes_that_write_at_once_make_one_key";
+
+/// The account of a writer that writes until it is killed.
+const KILLED: &str = "killed";
+
+/// A writer: waits for the go file, writes its own item, and exits. A
+/// failure exits with status 1 and says why.
+fn write_as_a_process(spec: &str) {
+    let [dir, tcti, go, account] = spec.split('\n').collect::<Vec<_>>()[..] else {
+        panic!("not a writer's spec: {spec:?}");
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !Path::new(go).exists() {
+        assert!(Instant::now() < deadline, "no go file in 30 s");
+        std::thread::yield_now();
+    }
+    let dir = PathBuf::from(dir);
+    let store = FileItems::new(dir.clone(), HostKeys::new(&dir, HostTpm::at(tcti)));
+    let attributes = [("service", "dev.minimal.test"), ("account", account)];
+    // Writes one item again and again, until the test kills it.
+    if account == KILLED {
+        for round in 0u64.. {
+            let value = round.to_string().repeat(4096);
+            if let Err(cause) = store.store("an item", &attributes, value.as_bytes()) {
+                eprintln!("the writer failed: {cause}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if let Err(cause) = store.store("an item", &attributes, account.as_bytes()) {
+        eprintln!("writer {account} failed: {cause}");
+        std::process::exit(1);
+    }
+}
+
+// `min` and the proxy are separate processes that share one store, and
+// either can make its key. Processes that write their first items at the
+// same moment make one key between them, when some of them can use the
+// TPM and the others cannot. The lock is `flock`, so separate processes
+// are the case it is for. Each round is a new store.
+#[test]
+#[ignore = "needs swtpm on PATH: run `just test-tpm-seal`"]
+fn processes_that_write_at_once_make_one_key() {
+    if let Ok(spec) = std::env::var(WRITER) {
+        write_as_a_process(&spec);
+        return;
+    }
+    const ROUNDS: usize = 5;
+    const WRITERS: usize = 8;
+    let host = Host::new();
+    let tpm = OwnTpm::start(&host.tpm_state("tpm"));
+    let mut sealed = 0;
+    for round in 0..ROUNDS {
+        let dir = host.dir.path().join(format!("round-{round}"));
+        fs::create_dir(&dir).expect("mkdir");
+        let secrets = dir.join("secrets");
+        let go = dir.join("go");
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                let tcti = if writer % 2 == 0 {
+                    tpm.tcti()
+                } else {
+                    "device:/nonexistent/tpmrm0".to_owned()
+                };
+                let spec = format!("{}\n{tcti}\n{}\n{writer}", secrets.display(), go.display());
+                Command::new(std::env::current_exe().expect("this test binary"))
+                    .args(["--exact", RACE, "--include-ignored", "--nocapture"])
+                    .env(WRITER, spec)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("start a writer")
+            })
+            .collect();
+        fs::write(&go, b"").expect("write the go file");
+        // Every writer ends before a check, so none is still writing when
+        // a failed check removes the directory.
+        let ended: Vec<_> = writers
+            .into_iter()
+            .map(|writer| writer.wait_with_output().expect("wait for a writer"))
+            .collect();
+
+        let tpm_key = dir.join(format!("secrets{TPM_KEY_FILE}"));
+        let file_key = dir.join(format!("secrets{FILE_KEY_FILE}"));
+        assert!(
+            tpm_key.exists() != file_key.exists(),
+            "round {round}: not one key: {:?}",
+            fs::read_dir(&dir).map(|entries| entries.count())
+        );
+        let tpm_won = tpm_key.exists();
+        sealed += usize::from(tpm_won);
+        // When the TPM sealed the key, a writer with no TPM cannot open it
+        // and makes no key of its own. Every other writer wrote its item.
+        let mut written = Vec::new();
+        for (writer, output) in ended.iter().enumerate() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if tpm_won && writer % 2 == 1 {
+                assert!(
+                    !output.status.success(),
+                    "round {round}: writer {writer} wrote"
+                );
+                assert!(
+                    stderr.contains(&format!(
+                        "writer {writer} failed: This host has no TPM device at /nonexistent/tpmrm0, and a TPM seals the key of the encrypted file store"
+                    )),
+                    "round {round}: {stderr}"
+                );
+            } else {
+                assert!(output.status.success(), "round {round}: {stderr}");
+                written.push(writer);
+            }
+        }
+        let store = FileItems::new(secrets.clone(), HostKeys::new(&secrets, tpm.tpm()));
+        for &writer in &written {
+            let account = writer.to_string();
+            let attributes = [
+                ("service", "dev.minimal.test"),
+                ("account", account.as_str()),
+            ];
+            assert_eq!(
+                store
+                    .lookup(&attributes)
+                    .expect("lookup")
+                    .expect("the writer's item")
+                    .as_slice(),
+                account.as_bytes(),
+                "round {round}"
+            );
+        }
+        let items = fs::read_dir(&secrets)
+            .expect("read the store")
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .is_ok_and(|entry| entry.path().extension().is_some_and(|ext| ext == "item"))
+            })
+            .count();
+        assert_eq!(items, written.len(), "round {round}");
+    }
+    eprintln!("{sealed} of {ROUNDS} rounds sealed the key with the TPM");
+}
+
+// A process can die at any moment: a killed `min`, or a proxy that its
+// supervisor stops. A writer that is killed while it makes the key or
+// writes an item leaves a store that reads: the key opens, and the item
+// is absent or holds a whole value that the writer wrote. A temporary
+// file that it leaves is not read. This kills the process. It does not
+// cut the power, which the syncs are for.
+#[test]
+#[ignore = "needs swtpm on PATH: run `just test-tpm-seal`"]
+fn a_writer_killed_at_any_moment_leaves_a_store_that_reads() {
+    if let Ok(spec) = std::env::var(WRITER) {
+        write_as_a_process(&spec);
+        return;
+    }
+    const KILLS: u64 = 20;
+    let host = Host::new();
+    let mut tpm = OwnTpm::start(&host.tpm_state("tpm"));
+    for kill in 0..KILLS {
+        // Half the stores are new, so some kills land while the key is
+        // made. The others go on from the store before.
+        let dir = host.dir.path().join(format!("store-{}", kill / 2));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let secrets = dir.join("secrets");
+        let go = dir.join("go");
+        fs::write(&go, b"").expect("write the go file");
+        let tcti = if kill % 4 < 2 {
+            tpm.tcti()
+        } else {
+            "device:/nonexistent/tpmrm0".to_owned()
+        };
+        let mut writer = Command::new(std::env::current_exe().expect("this test binary"))
+            .args([
+                "--exact",
+                "a_writer_killed_at_any_moment_leaves_a_store_that_reads",
+                "--include-ignored",
+                "--nocapture",
+            ])
+            .env(
+                WRITER,
+                format!("{}\n{tcti}\n{}\n{KILLED}", secrets.display(), go.display()),
+            )
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("start the writer");
+        std::thread::sleep(Duration::from_millis(5 + 7 * kill));
+        writer.kill().expect("kill the writer");
+        writer.wait().expect("reap the writer");
+        // The kernel's resource manager flushes what a dead process left
+        // in the TPM. An `swtpm` over TCP has none, so it restarts.
+        tpm = tpm.restart();
+
+        let store = FileItems::new(secrets.clone(), HostKeys::new(&secrets, tpm.tpm()));
+        let attributes = [("service", "dev.minimal.test"), ("account", KILLED)];
+        match store.lookup(&attributes) {
+            Ok(None) => {}
+            // The write after the kill before, or a whole value of the
+            // writer: one round's number, 4096 times.
+            Ok(Some(value)) if value.as_slice() == b"after" => {}
+            Ok(Some(value)) => {
+                let round = value.len() / 4096;
+                assert!(
+                    round > 0
+                        && value.len() % 4096 == 0
+                        && value.chunks(round).all(|chunk| value.starts_with(chunk)),
+                    "kill {kill}: a part of a value, {} bytes",
+                    value.len()
+                );
+            }
+            Err(cause) => panic!("kill {kill}: the store does not read: {cause}"),
+        }
+        // The store takes a write after the kill.
+        store
+            .store("an item", &attributes, b"after")
+            .unwrap_or_else(|cause| panic!("kill {kill}: no write after the kill: {cause}"));
+    }
 }

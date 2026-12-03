@@ -146,6 +146,12 @@ fn bep_on_a_host_with_no_tpm_and_no_secret_service_keeps_its_keys_in_the_file_st
 // keyring holds them, and reach the host over SSH.
 #[test]
 fn bep_with_a_published_key_that_no_store_in_reach_holds_keeps_it() {
+    // The first start makes the keys in the file store, and the TPM of a
+    // host that has one would seal its key. The TPM proofs run apart.
+    if Path::new("/dev/tpmrm0").exists() {
+        eprintln!("skipped: this host has a TPM device, which the file store would use");
+        return;
+    }
     let host = Host::new();
     let (out, stderr) = host.start();
     assert!(out.status.success(), "bep did not start:\n{stderr}");
