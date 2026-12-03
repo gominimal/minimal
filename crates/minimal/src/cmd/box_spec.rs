@@ -527,6 +527,7 @@ fn session_defaults_rows(
         box_type: Some(boxes::SESSION_BOX_TYPE.to_owned()),
         body: toml::Table::new(),
         implicit: true,
+        root: Some(boxes::SESSION_BOX_TYPE),
     };
     let expanded = crate::box_entry(
         project,
@@ -578,6 +579,7 @@ fn session_defaults_egress(project: &Path) -> anyhow::Result<crate::ProjectEgres
         box_type: Some(boxes::SESSION_BOX_TYPE.to_owned()),
         body: toml::Table::new(),
         implicit: true,
+        root: Some(boxes::SESSION_BOX_TYPE),
     };
     super::box_verbs::entry_egress(&file, entry)
 }

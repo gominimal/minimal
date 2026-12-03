@@ -470,6 +470,17 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     tier:   T0
     verify: cargo nextest run -p minimal box_start_without_entry_ambiguous_exit2_lists_entries
 
+- **BCLI-089** WHEN `min box start <entry>` or `min session start <entry>` names an entry whose type is a project Box Type with the built-in root `session` THE SYSTEM SHALL start the entry as a session entry, and BCLI-071 SHALL count it as a session entry.
+  tier:     T0
+  verify:   cargo nextest run -p minimal project_type_entry_starts_by_its_root
+  <!-- event-driven; the architecture's Addressing: a built-in type noun narrows the search to entries whose type's built-in root is that type, and `min box` searches every entry regardless of type (gominimal/minimal#3990). The box's terminal, lifetime and network follow its expanded spec, the type's defaults included (BOX-064, BOX-233), and the root's constraints fix its `pty_enabled` (BOX-160). A `task`-rooted entry is declared as `[boxes.<name>]`, so its start waits on gominimal/minimal#3213, as a `[boxes.<name>] type = "task"` entry does -->
+  - WHEN `min box start <entry>` or `min session start <entry>` starts an entry whose project Box Type's defaults set `network` THE SYSTEM SHALL send the create request with that network, as BOX-233 states.
+    tier:   T0
+    verify: cargo nextest run -p minimal project_type_entry_start_takes_its_type_network
+  - IF `min box start` names an entry whose type has a built-in root other than `session` and `task`, or resolves to no built-in root, THEN THE SYSTEM SHALL fail before it creates the box, and create nothing. It SHALL name the entry's type, and say that it starts the entries whose type is `session` or `task` or extends one of them.
+    tier:   T0
+    verify: cargo nextest run -p minimal project_type_entry_starts_by_its_root
+
 - **BCLI-030** THE SYSTEM SHALL provide `min session list|start|attach|logs|stop|rm` and `min task run|list|logs|stop|rm` as aliases of the `min box` forms, filtered to boxes of that type, `min session attach` included (BCLI-032).
   tier:     T0
   verify:   cargo nextest run -p minimal type_noun_verbs_alias_box_forms
@@ -739,6 +750,8 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 **A bare attach resolves within the project, and an unreachable host refuses rather than guesses.** The architecture's `min box attach` takes an optional address, and so does `session attach`. With none, it attaches the project's running PTY box, else the project's only retained one (BCLI-068, BCLI-032). It resolves by the project root BOX-001 records. So a developer enters their project's session from its directory, and the bare form is permanent. An ambiguous match fails with exit 2 listing the candidates instead of opening a picker. Design principle 3 admits a prompt only for destructive or file-access decisions. Resolving an unqualified name across hosts refuses with exit 7 when a host does not answer (BCLI-002). A match on the hosts that answered is not known to be the only one, and picking it bypasses BOX-005's ambiguity refusal.
 
 **A bare `start` picks `default`, else the only entry.** The architecture states this rule (gominimal/arch#124). `min session start` with no entry starts the `default` session entry, else the only session entry (BCLI-071). `min box start` with no entry starts the `default` entry, whatever its type, else the only entry (BCLI-072). Entry names are unique across a project (BOX-046), so at most one entry has the name `default`. More than one candidate is exit 2 listing them. `min box start` picks by name and never by type, as design principle 8 requires, and the preference for sessions lives in the type noun. A project with no session entry has BOX-165's implicit `default`, so bare `min session start` keeps working for every `[session]`-only project. A non-session `default` entry blocks the implicit one, and bare `min session start` then fails with exit 2 naming the fix.
+
+**An entry starts by its type's built-in root.** The architecture narrows a type noun's search to the entries whose type's built-in root is that type. So an entry of a project Box Type that extends `session` is a session entry: `min session start` and `min box start` start it, and its box takes the network, terminal and lifetime of its expanded spec (BCLI-089). Branching on the root, not the type's name, keeps one start path per root. The root's constraints fix whether the box has a terminal, which is how the two paths differ. Before this amendment, `min box start` and `min session start` refused every entry of a project Box Type, so a type's defaults reached `min box spec <entry>` but no box.
 
 **`min host stop` stops the boxes first.** BCLI-049 stops each running box as BOX-013 defines, then the daemon. `--force` forces both. So a host shuts down in one step. Each stopped PTY box can resume later, and an `until_stopped` box comes back with `min box restart`. The architecture's `host stop` paragraph says every record resumes later, and gominimal/arch#148 corrects it. Refusing while any box runs makes the caller stop each box by hand first, for no gain in safety. A record left `running` by a daemon that did not get to stop it becomes `stopped` on restart (BOX-154).
 

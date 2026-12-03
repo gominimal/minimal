@@ -92,6 +92,13 @@ pub struct BoxEntry {
     /// Whether the file does not declare the entry: the implicit default
     /// session entry (BOX-165) that [`implicit_default_entry`] gives.
     pub implicit: bool,
+    /// The built-in root of the entry's type (BOX-059): the type itself for
+    /// a built-in type, else the built-in type that a project type reaches
+    /// through the `extends` chain of the file's `[box_types]`. `None` for
+    /// an entry with no type, for a type that is neither built in nor
+    /// declared, and for a project type when the file's `[box_types]` does
+    /// not resolve. [`read_entries`] sets it.
+    pub root: Option<&'static str>,
 }
 
 /// The name of the implicit default session entry.
@@ -103,8 +110,9 @@ pub const DEFAULT_ENTRY_NAME: &str = "default";
 /// A project needs one when none of `entries` has the type `session` or a
 /// type whose built-in root is `session`, and no entry is named `default`.
 /// A project with no `minimal.toml` has no entries, so it needs one.
-/// `builtin_root` gives the built-in root of a type: for a built-in type,
-/// the type itself, and `None` for a type it cannot resolve.
+/// An entry's root is its [`BoxEntry::root`], or what `builtin_root` gives
+/// for its type: for a built-in type, the type itself, and `None` for a
+/// type it cannot resolve.
 ///
 /// The entry has an empty body: it sets no value of its own, so every
 /// value of its expansion comes from the project's other layers.
@@ -115,6 +123,7 @@ pub fn implicit_default_entry(
 ) -> Option<BoxEntry> {
     let blocks = |e: &BoxEntry| {
         e.name == DEFAULT_ENTRY_NAME
+            || e.root == Some("session")
             || e.box_type
                 .as_deref()
                 .is_some_and(|t| t == "session" || builtin_root(t) == Some("session"))
@@ -128,6 +137,7 @@ pub fn implicit_default_entry(
         box_type: Some("session".to_owned()),
         body: toml::Table::new(),
         implicit: true,
+        root: Some("session"),
     })
 }
 
@@ -171,6 +181,11 @@ impl EntryTables {
 /// `vars` or `vars_lenient`.
 pub fn read_entries(bytes: &[u8]) -> Result<Vec<BoxEntry>, Error> {
     let mut tables: EntryTables = toml::from_slice(bytes).map_err(Error::Format)?;
+    // Each entry's built-in root. A `[box_types]` that does not resolve
+    // leaves only the built-in types: the expansion refuses such a file
+    // with its own error (BOX-059), so an entry is never refused here.
+    let doc: toml::Table = toml::from_slice(bytes).map_err(Error::Format)?;
+    let types = crate::box_types::BoxTypes::from_file(&doc).unwrap_or_default();
     let mut seen: BTreeMap<String, EntryTable> = BTreeMap::new();
     let mut entries = Vec::new();
     for table in EntryTable::ALL {
@@ -197,12 +212,14 @@ pub fn read_entries(bytes: &[u8]) -> Result<Vec<BoxEntry>, Error> {
             if let Some(t) = &box_type {
                 body.insert("type".to_owned(), toml::Value::String(t.clone()));
             }
+            let root = box_type.as_deref().and_then(|t| types.root(t));
             entries.push(BoxEntry {
                 name,
                 table,
                 box_type,
                 body,
                 implicit: false,
+                root,
             });
         }
     }
@@ -404,6 +421,53 @@ mod tests {
 
         // A file with no entry tables has no entries.
         assert!(read_entries(b"[defaults]\n").expect("reads").is_empty());
+    }
+
+    // BOX-059: each entry carries its type's built-in root, a project Box
+    // Type's through its `extends` chain, so a start can pick the verb's
+    // entries by root (gominimal/minimal#3990).
+    #[test]
+    fn read_entries_resolves_each_entry_root() {
+        let entries = read_entries(
+            b"[box_types.netsess]\nextends = \"session\"\n\
+              [box_types.web-dev]\nextends = \"netsess\"\n\
+              [box_types.ci]\nextends = \"task\"\n\
+              [boxes.web]\ntype = \"web-dev\"\n\
+              [boxes.check]\ntype = \"ci\"\n\
+              [boxes.bot]\ntype = \"agent\"\n\
+              [boxes.odd]\ntype = \"nope\"\n\
+              [boxes.bare]\n\
+              [sessions.dev]\n\
+              [tasks.build]\n",
+        )
+        .expect("reads");
+        let roots: Vec<(&str, Option<&str>)> =
+            entries.iter().map(|e| (e.name.as_str(), e.root)).collect();
+        assert_eq!(
+            roots,
+            [
+                ("bare", None),
+                ("bot", Some("agent")),
+                ("check", Some("task")),
+                ("odd", None),
+                ("web", Some("session")),
+                ("dev", Some("session")),
+                ("build", Some("task")),
+            ]
+        );
+        // A session-rooted project type blocks the implicit default.
+        assert!(implicit_default_entry(&entries, |_| None).is_none());
+
+        // A `[box_types]` that does not resolve leaves the built-in roots,
+        // and no project type has one. The entries still read.
+        let entries = read_entries(
+            b"[box_types.loop]\nextends = \"loop\"\n\
+              [boxes.web]\ntype = \"loop\"\n\
+              [sessions.dev]\n",
+        )
+        .expect("reads");
+        let roots: Vec<Option<&str>> = entries.iter().map(|e| e.root).collect();
+        assert_eq!(roots, [None, Some("session")]);
     }
 
     // BOX-046: a name that is not DNS-safe, not unique, or `self` exits 3
