@@ -1059,6 +1059,11 @@ The script holds only what this host is missing from:
   nothing until an association adds the reserved addresses
 - membership of the `kvm` group, for the Linux VM provider. A command that
   does not name a provider also gets it where `/dev/kvm` does not open for you
+- membership of the group of the TPM device `/dev/tpmrm0`, on a host
+  where the device is there and does not open for you. The step reads the
+  group from the device and adds you to it. The TPM then seals the key of an
+  [encrypted file store](#the-encrypted-file-store-on-linux) that `min` makes
+  after your next login. A host with no TPM device does not get this item
 
 On macOS the step installs the box-name service's program in an app bundle,
 `/Library/PrivilegedHelperTools/Minimal.app`, that root owns. The service and
@@ -1095,11 +1100,14 @@ copy.
 script to a temporary file that only you can read (mode `0600`) and runs it
 with `sudo sh`, so `sudo` asks for your password once. It then removes the
 file and exits with the script's status. A completed run that installed
-anything other than the `kvm` group membership ends with
+anything other than a group membership ends with
 `Running boxes pick this up on their next start.`. A run that added you to
 the `kvm` group ends with
 `KVM group membership starts at your next login: log out and back in, or restart the daemon from a new login.`
-When both apply, both lines print, the login line last. When the step that
+When both apply, both lines print, the login line last. A run that added you
+to the group of the TPM device prints one more line after them,
+`TPM device group membership starts at your next login: log out and back in.`
+When the step that
 enforces deny-all egress installs while a daemon is running, on a host with
 systemd, the script also prints `note: a Minimal daemon is running. If a box you start next still says this machine cannot enforce its egress yet, restart the daemon. Run min host stop local0 --provider local, which stops each running box and then the daemon. Then run min ls --provider local, which starts the daemon again.`
 When `min finalize-install` runs with `--minimal-dir`, both commands in the
@@ -1141,7 +1149,8 @@ that user, and exits 1. `--show` still prints.
 
 `--undo` works without a daemon, and it succeeds on a host that holds none of
 the install. It removes the user-namespace profile, the classifier tree with
-its units and step copy, and the group membership the step added. A profile
+its units and step copy, and the `kvm` and TPM device group memberships the
+step added. A profile
 or a classifier tree installed another way stays, with a note. It also removes the box-name
 service and its program copy, the resolver hook, and on macOS the local range
 unit. On macOS the program copy is the app bundle, and `--undo` also removes
@@ -1318,7 +1327,9 @@ A locked keyring, and a Secret Service that does not answer in time, stay
 errors. Nothing is written to a file then.
 
 `min` reads both stores. When both hold an item, it uses the one in Secret
-Service. `min auth logout` and `min secret rm` remove the item from both.
+Service. `min auth logout` and `min secret rm` remove the item from each store
+that the session reaches. A session that cannot reach Secret Service leaves
+the copy there, so run the removal again from the desktop session.
 An item stays in the store that took it: nothing moves between the stores.
 
 A session bus that does not answer does not prove that the host has no
@@ -1327,18 +1338,43 @@ and reach the same host over SSH. So when the proxy has published its keys
 and finds one of them in neither store it can reach, it does not start and it
 does not make a new key. Start it from the desktop session that holds the keyring.
 
+#### After Secret Service held your secrets
+
+The first time Secret Service takes an item for you, or shows one that it
+holds, `min` writes the file `$XDG_DATA_HOME/minimal/secret-service-used`.
+The file records that your keyring held secrets on this machine.
+
+While the file exists, a session that cannot reach Secret Service does not
+use the file store. Such a session is an SSH session on a machine where you
+also have a desktop session. `min secret set`, `min secret rm`,
+`min secret list`, `min auth login` and `min auth logout` fail there. The
+error says that a Secret Service keyring has held your secrets and that this
+session cannot reach it. It tells you to run the command from the desktop
+session. A read still returns an item that the file store itself holds.
+
+A machine can lose its desktop keyring for good, such as one that became a
+headless server. The error gives the command that removes the file,
+`rm '<PATH>'` with the path filled in. After that, `min` keeps secrets in the
+file store. The secrets that were in the keyring stay there, so sign in and
+set them again.
+
+The file does not apply when Secret Service answers and has no default
+keyring. A write goes to the file store there.
+
 #### The files
 
-Each item is one file, encrypted with [age](https://age-encryption.org/v1).
-The directory has mode 0700 and each file 0600. `min` refuses a directory or
-a file that another user owns, or that group or others can reach, and it
-follows no symbolic link. A file's name is a hash of the item's name and kind.
+Each item is one file, encrypted with AES-256-GCM. The encryption covers the
+label and the name of the item with its value. The directory has mode 0700
+and each file 0600. `min` refuses a directory or
+a file that another user owns, or that group or others can reach. It also
+refuses a symbolic link in place of the directory or of a file. A file's name
+is a hash of the item's name and kind.
 The hash has no key, so someone who guesses the name of a secret can tell from
 the file name that the store holds it.
 
-`min` encrypts each file to one key, which it makes on the first write. The
-key is a post-quantum age identity, which combines ML-KEM-768 with X25519.
-`min` asks for no passphrase, because a headless host has nobody to type one.
+`min` encrypts each file under one random key of 256 bits, which it makes on
+the first write. Each write takes a new random nonce. `min` asks for no
+passphrase, because a headless host has nobody to type one.
 Where the key is kept depends on the host.
 
 #### A host with a TPM
@@ -1351,11 +1387,28 @@ key. Only the sealed key is on disk, in
   of it, decrypts nothing on another machine.
 - A program that runs as your user can ask the TPM for the key, as `min`
   does. The TPM does not protect against such a program.
-- The seal of the TPM is what protects the key, and the post-quantum
-  encryption does not help against someone who can use this TPM as your
-  user.
 - When the TPM is there and does not unseal the key, the command fails and
   says so. `min` keeps the sealed key and does not make another key.
+- Clearing the TPM loses the store, and so does replacing it. A firmware
+  update that resets a firmware TPM does the same. Nothing can unseal the key
+  after that. The error gives the two commands that remove the sealed key
+  file and the directory. Then run `min auth login`, and `min secret set` for
+  each secret.
+- The Box Egress Proxy asks the TPM for the key once and keeps it in memory
+  while it runs. It still reads the sealed key file and the item files at each
+  request. `min` asks the TPM in each command.
+
+A TPM whose owner hierarchy has a password is one that `min` cannot use. `min`
+has no way to take that password. A new store on such a host keeps its key in
+a file, as on a host with no TPM. A store whose key that TPM sealed earlier
+does not fall back, and the command fails.
+
+When the TPM device is there and does not open for your user,
+`min finalize-install` offers to add you to the group of the device.
+The membership starts at your next login. From then on the TPM seals the key
+of a store that `min` makes. A store that already has its key in a file keeps
+it there. `min secret set` and `min auth login` say this on the line that
+names the file store.
 
 #### A host with no TPM
 
@@ -1365,21 +1418,24 @@ directory. Each command that uses the key from that file writes a warning to
 its log.
 
 - The encryption protects an item file that leaves the host without the key
-  file, such as a stray copy or a backup of the directory alone. The
-  post-quantum key keeps that true against a later quantum computer.
+  file, such as a stray copy or a backup of the directory alone.
 - It does not protect against anyone who can read your home directory, or
   against a program that runs as your user. The key file is there, and it
-  decrypts every item.
-- The files are in the age format. Version 1.3.0 or later of the `age` program
-  reads the post-quantum key, and decrypts an item with
-  `age -d -i secrets-key.txt secrets/<FILE>.age`.
+  decrypts every item. Each line that names this store says so.
 
 A host keeps the key where it was first made. One that gains a TPM later
 keeps its key in the file.
 
 Without the key, nothing can read the items. `min` does not make a new key
-while item files remain, and the error names the command that removes them. Then
-sign in and set the secrets again.
+while item files remain. The error names the key files. Putting the key file
+back from a backup makes the items readable again. The error also gives the
+command that removes the items, which cannot be undone. After that, sign in
+and set the secrets again.
+
+`min` and the proxy share the store. Each takes a lock on
+`$XDG_DATA_HOME/minimal/secrets-key.lock` while it makes the key or writes an
+item, so two programs that start together make one key. The lock file is
+empty and stays in place.
 
 ### `loadout list` (alias: `ls`)
 
