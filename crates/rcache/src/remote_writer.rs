@@ -259,9 +259,11 @@ impl<S: StubStorage + 'static> RemoteCacheWriter<S> {
     /// The look is a one-byte ranged read over the JSON API: GCS answers it
     /// with the whole object's stored length and CRC32C in the headers, and
     /// the byte itself is dropped unread. Not `open_object`: the bidi read API
-    /// under it is enabled only for some projects and buckets, and on ours
-    /// every call failed, so every object read as absent and was written
-    /// again (gominimal/build-servers#581).
+    /// under it is enabled only for some projects and buckets, and with it
+    /// every object was written again (gominimal/build-servers#581). A failed
+    /// call there is the suspected cause, not a confirmed one: that path
+    /// logged nothing, so which branch returned absent is unknown. The `warn`
+    /// below names the error of any failed look once this is deployed.
     async fn object_present(&self, object: &str, len: u64, crc32c: u32) -> bool {
         match self
             .backend
