@@ -46,11 +46,10 @@ pub async fn cmd_session_start(
 ///
 /// # Errors
 ///
-/// [`SessionEntryUndecided::TypeUnresolved`] when the typed entry's own
-/// type is unresolved, or from [`start_candidates`] when the pick depends
-/// on the implicit `default` or on the session count: an entry of a project
-/// Box Type can be a session. Else a [`StartEntryRefusal`] when no session
-/// entry can be picked.
+/// The [`type_unresolved_refusal`], exit 3, when the typed entry's own type
+/// does not resolve, or from [`start_candidates`] when the pick depends on
+/// the implicit `default` or on the session count. Else a
+/// [`StartEntryRefusal`] when no session entry can be picked.
 pub(crate) fn pick_session_start_entry(
     entries: &[mfile::entry::BoxEntry],
     typed: Option<&str>,
@@ -60,7 +59,7 @@ pub(crate) fn pick_session_start_entry(
             return if is_session_entry(entry) {
                 Ok(entry.clone())
             } else if type_unresolved(entry) {
-                Err(type_unresolved_refusal(entry).into())
+                Err(type_unresolved_refusal(entry))
             } else {
                 Err(StartEntryRefusal::NotSession {
                     entry: entry.name.clone(),

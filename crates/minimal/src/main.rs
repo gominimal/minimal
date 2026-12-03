@@ -1471,11 +1471,18 @@ mod tests {
                 2,
             ),
             (StartEntryRefusal::DefaultBlocked { box_type: None }, 2),
-            (StartEntryRefusal::TaskNotInTasks { entry: entry() }, 2),
+            (
+                StartEntryRefusal::TaskNotInTasks {
+                    entry: entry(),
+                    box_type: "task".to_owned(),
+                },
+                2,
+            ),
             (
                 StartEntryRefusal::UnsupportedType {
                     entry: entry(),
-                    box_type: Some("agent".to_owned()),
+                    box_type: "agent".to_owned(),
+                    root: "agent",
                 },
                 2,
             ),

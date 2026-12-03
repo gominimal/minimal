@@ -339,10 +339,22 @@ tables is a shorter way to write `[boxes.<name>]` with its `type` set:
 | `[services.<name>]` | `[boxes.<name>]` with `type = "service"` |
 
 This release starts a box only from an entry whose type is `session` or
-`task`. `min box start` refuses any other entry with exit code 2. This
-includes an entry of a project type that extends `session` or `task`.
+`task`, or a `[box_types]` type that extends one of them. An entry of a
+`[box_types]` type starts as the type it extends, and its box takes the
+type's `defaults`, its `network` among them. So `min session start` and
+`min box start` start an entry whose type extends `session`.
+`min box start` refuses an entry of another built-in type, or of a type
+that extends one, with exit code 2. An entry whose type does not resolve,
+or that has no `type`, is invalid configuration: a start refuses it with
+exit code 3. A `[box_types]` type that does not resolve also refuses the
+start of an entry of any other `[box_types]` type with exit code 3. An
+entry of type `session` or `task` still starts when the start names it. A
+start that names no entry and has to count the entries refuses on the broken
+one.
 `min box start` also refuses a `[boxes.<name>]` entry with `type = "task"`
-with exit code 2. Declare that task in `[tasks.<name>]` instead.
+with exit code 2. Declare that task in `[tasks.<name>]` instead. A
+`[boxes.<name>]` entry of a type that extends `task` is refused the same
+way, and cannot be declared in `[tasks.<name>]`, so it cannot start yet.
 `min session start` starts only session entries. It refuses an entry from
 `[agents.<name>]` or `[services.<name>]` with exit code 4.
 

@@ -4138,6 +4138,242 @@ async fn start_typed_session_entry_stores_its_own_body() {
     ));
 }
 
+/// The project of gominimal/minimal#3990's test plan (N176): a project Box
+/// Type that extends `session` and gives an egress default, and one entry
+/// of that type.
+const NETSESS_PROJECT: &str = "[box_types.netsess]\nextends = \"session\"\n\n\
+    [box_types.netsess.defaults.network.egress]\nallow_dns_hosts = [\"t.example\"]\n\n\
+    [boxes.web]\ntype = \"netsess\"\n";
+
+/// The text of `error`, a refusal of an entry whose type does not resolve:
+/// an invalid `minimal.toml` that carries the Box Type error, exit 3.
+fn box_type_refusal(error: &anyhow::Error) -> String {
+    let invalid = error
+        .downcast_ref::<crate::ProjectFileInvalid>()
+        .unwrap_or_else(|| panic!("an invalid minimal.toml: {error:#}"));
+    assert!(
+        matches!(invalid.error, mfile::Error::BoxType(_)),
+        "{error:#}"
+    );
+    assert_eq!(invalid.error.exit_code(), Some(3), "{error:#}");
+    invalid.to_string()
+}
+
+/// The refusal of a start by `verb` of `entry` in the project `toml`.
+fn refused_start(verb: StartVerb, toml: &str, entry: &str) -> StartEntryRefusal {
+    let error = plan_start(&typed_start(verb, Some(entry)), &start_entries(toml), true)
+        .expect_err("the start is refused");
+    error
+        .downcast::<StartEntryRefusal>()
+        .unwrap_or_else(|e| panic!("a start refusal: {e:#}"))
+}
+
+// BCLI-089: an entry of a project Box Type starts through the verbs of its
+// type's built-in root. A `session`-rooted entry starts with `min box
+// start` and `min session start`, typed or picked as the only session
+// entry, and plans the session start. Any other root is refused before
+// anything is created, and the refusal names the roots that start.
+#[test]
+fn project_type_entry_starts_by_its_root() {
+    let entries = start_entries(NETSESS_PROJECT);
+    for verb in [StartVerb::Session, StartVerb::Box] {
+        for typed in [Some("web"), None] {
+            let plan = plan_start(&typed_start(verb, typed), &entries, true);
+            assert!(
+                matches!(
+                    plan,
+                    Ok(StartPlan::Session { ref entry, ref options, .. })
+                        if entry == "web" && options.entry.as_deref() == Some("web")
+                ),
+                "{verb:?} {typed:?}: {plan:?}"
+            );
+        }
+    }
+    // A derived type of a derived type keeps the root.
+    let entries = start_entries(&format!(
+        "{NETSESS_PROJECT}\n[box_types.web-dev]\nextends = \"netsess\"\n\n\
+         [boxes.api]\ntype = \"web-dev\"\n"
+    ));
+    assert!(matches!(
+        plan_start(&typed_start(StartVerb::Session, Some("api")), &entries, true),
+        Ok(StartPlan::Session { ref entry, .. }) if entry == "api"
+    ));
+    // Off a terminal, the session root's terminal needs `--detach`.
+    let error = plan_start(&typed_start(StartVerb::Box, Some("api")), &entries, false)
+        .expect_err("a terminal is needed");
+    assert!(
+        error.downcast_ref::<StartNeedsTerminal>().is_some(),
+        "{error:#}"
+    );
+
+    // A `task`-rooted project type: `min box start` reaches the `[boxes]`
+    // task refusal (#3213), which names the type and no move to `[tasks]`.
+    // `min session start` finds no session entry by that name.
+    let ci = "[box_types.ci]\nextends = \"task\"\n\n[boxes.check]\ntype = \"ci\"\n";
+    let refusal = refused_start(StartVerb::Box, ci, "check");
+    assert_eq!(
+        refusal,
+        StartEntryRefusal::TaskNotInTasks {
+            entry: "check".into(),
+            box_type: "ci".into(),
+        }
+    );
+    assert_eq!(refusal.exit_code(), 2);
+    assert_eq!(
+        refusal.to_string(),
+        "Cannot start check. min box start runs only the tasks declared as [tasks.<name>] \
+         in minimal.toml, and check is declared as [boxes.check] with the type \"ci\", \
+         which extends task."
+    );
+    let refusal = refused_start(StartVerb::Session, ci, "check");
+    assert_eq!(refusal.exit_code(), 4);
+    assert_eq!(
+        refusal.to_string(),
+        "Cannot start check as a session. Its entry in minimal.toml has the type \"ci\"."
+    );
+
+    // Another built-in root is refused by `min box start` with exit 2.
+    for (toml, text) in [
+        (
+            "[box_types.helper]\nextends = \"agent\"\n\n[boxes.bot]\ntype = \"helper\"\n",
+            "Cannot start bot. Its entry in minimal.toml has the type \"helper\", which \
+             extends the built-in type \"agent\". min box start starts only entries whose type \
+             is session or task, or a [box_types] type that extends one of them.",
+        ),
+        (
+            "[boxes.bot]\ntype = \"agent\"\n",
+            "Cannot start bot. Its entry in minimal.toml has the type \"agent\". min box \
+             start starts only entries whose type is session or task, or a [box_types] type \
+             that extends one of them.",
+        ),
+    ] {
+        let refusal = refused_start(StartVerb::Box, toml, "bot");
+        assert!(
+            matches!(refusal, StartEntryRefusal::UnsupportedType { .. }),
+            "{toml}: {refusal:?}"
+        );
+        assert_eq!(refusal.exit_code(), 2, "{toml}");
+        assert_eq!(refusal.to_string(), text, "{toml}");
+    }
+
+    // A type that does not resolve, and a missing type, are invalid
+    // configuration: both verbs refuse with the Box Type error, exit 3. A
+    // broken `[box_types]` refuses the entries of every type that is not
+    // built in with its first error: `web`, of the valid type `netsess`
+    // beside the broken `loop`, too. Built-in entries still start.
+    let cycle = "Cannot start the box: the project's minimal.toml does not load: \
+                 `[box_types.loop]` extends itself through `loop` -> `loop`. Change one \
+                 `extends` so that the chain ends at a built-in type.";
+    let with_loop = format!(
+        "{NETSESS_PROJECT}\n[box_types.loop]\nextends = \"loop\"\n\n\
+         [boxes.cyc]\ntype = \"loop\"\n\n[sessions.dev]\n\n\
+         [tasks.build]\nbash = \"true\"\n"
+    );
+    for (toml, entry, text) in [
+        (with_loop.as_str(), "cyc", cycle),
+        (with_loop.as_str(), "web", cycle),
+        (
+            "[box_types.orphan]\nextends = \"nope\"\n\n[boxes.orph]\ntype = \"orphan\"\n",
+            "orph",
+            "Cannot start the box: the project's minimal.toml does not load: \
+             `[box_types.orphan]` extends `nope`, which is not a built-in type and not \
+             in `[box_types]`.",
+        ),
+        (
+            "[sessions.default]\n\n[boxes.odd]\ntype = \"nope\"\n",
+            "odd",
+            "Cannot start the box: the project's minimal.toml does not load: \
+             `[boxes.odd]` has the type `nope`, which is not a built-in type and not in \
+             `[box_types]`.",
+        ),
+        (
+            "[sessions.default]\n\n[boxes.bare]\n",
+            "bare",
+            "Cannot start the box: the project's minimal.toml does not load: \
+             `[boxes.bare]` sets no `type`. Set `type` to `session`, `task` or a type in \
+             `[box_types]`.",
+        ),
+    ] {
+        let entries = start_entries(toml);
+        for verb in [StartVerb::Box, StartVerb::Session] {
+            let error = plan_start(&typed_start(verb, Some(entry)), &entries, true)
+                .expect_err("an unresolved type is refused");
+            assert_eq!(box_type_refusal(&error), text, "{verb:?} {entry}");
+        }
+    }
+    let entries = start_entries(&with_loop);
+    for verb in [StartVerb::Box, StartVerb::Session] {
+        assert!(
+            matches!(
+                plan_start(&typed_start(verb, Some("dev")), &entries, true),
+                Ok(StartPlan::Session { ref entry, .. }) if entry == "dev"
+            ),
+            "{verb:?}: a built-in session entry beside the broken type starts"
+        );
+    }
+    assert!(
+        matches!(
+            plan_start(&typed_start(StartVerb::Box, Some("build")), &entries, false),
+            Ok(StartPlan::Detached { ref entry, .. }) if entry == "build"
+        ),
+        "a built-in task entry beside the broken type starts"
+    );
+}
+
+// BCLI-089, BOX-233 (N176 of gominimal/minimal#3990): a start of an entry
+// of a project Box Type that extends `session` and gives a
+// `defaults.network` egress sends that egress, by both verbs: on the
+// create request's policy and in the spec it stores. The daemon creates
+// the box and stores that spec.
+#[tokio::test]
+async fn project_type_entry_start_takes_its_type_network() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join(mfile::MFILE_NAME), NETSESS_PROJECT).unwrap();
+    let root = camino::Utf8Path::from_path(project.path()).unwrap();
+    let mut planned = Vec::new();
+    for verb in [StartVerb::Session, StartVerb::Box] {
+        let (request, spec) = planned_entry_spec(verb, "web", root);
+        assert_eq!(
+            request
+                .config
+                .policy
+                .egress
+                .as_ref()
+                .and_then(|egress| egress.allow_dns_hosts.clone()),
+            Some(vec!["t.example".to_owned()]),
+            "{verb:?}: the type's egress is the box's policy"
+        );
+        assert_eq!(spec.entry, "web", "{verb:?}");
+        assert!(spec.pty_enabled, "{verb:?}: the session root's terminal");
+        assert_eq!(
+            spec.network
+                .policy
+                .egress
+                .as_ref()
+                .and_then(|egress| egress.allow_dns_hosts.clone()),
+            Some(vec!["t.example".to_owned()]),
+            "{verb:?}: the stored spec carries the type's egress"
+        );
+        planned.push((request, spec));
+    }
+    assert_eq!(planned[0].1, planned[1].1, "both verbs store the same spec");
+
+    let (_state, mut global, server) = show_network_daemon().await;
+    global.repo_dir = Some(project.path().to_path_buf());
+    let request = &planned[0].0;
+    let id = create_box_from(&server, request).await;
+    let stored = box_spec_text(
+        &global,
+        &["min", "box", "spec", &id.to_string(), "-o", "json"],
+    )
+    .await
+    .expect("the stored spec renders");
+    let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&stored).unwrap();
+    assert_eq!(Some(doc["spec"].clone()), request.spec, "{stored}");
+    assert_eq!(doc["spec"]["entry"], "web", "{stored}");
+    assert!(stored.contains("t.example"), "{stored}");
+}
+
 // BCLI-029: a session entry whose `[box]` sets `lifetime = "until_stopped"`
 // stores `until_stopped` in its spec, by both verbs. One that sets none
 // stores `until_complete`.
@@ -4626,25 +4862,21 @@ fn session_start_without_entry_blocked_default_exit2_names_fix() {
          to minimal.toml, or rename the entry \"default\"."
     );
 
-    // An entry of a project Box Type can be a session, so it can block the
-    // implicit default too. The client cannot tell, so both verbs refuse
-    // with exit 2, and neither starts `default`.
+    // An entry whose type does not resolve could be a session, so it can
+    // block the implicit default too. It is invalid configuration, so both
+    // verbs refuse with its Box Type error, exit 3, and neither starts
+    // `default`.
     let entries = start_entries("[boxes.dev]\ntype = \"mydev\"\n");
     for verb in [StartVerb::Session, StartVerb::Box] {
         for typed in [None, Some("default")] {
             let error = plan_start(&typed_start(verb, typed), &entries, true)
-                .expect_err("a project Box Type is refused");
-            assert_eq!(
-                error.downcast_ref::<SessionEntryUndecided>(),
-                Some(&SessionEntryUndecided::TypeUnresolved {
-                    name: "dev".into(),
-                    box_type: Some("mydev".into()),
-                }),
+                .expect_err("an unresolved type is refused");
+            assert!(
+                box_type_refusal(&error).contains("`[boxes.dev]` has the type `mydev`"),
                 "{verb:?} {typed:?}: {error:#}"
             );
         }
     }
-    assert_eq!(SessionEntryUndecided::EXIT_CODE, 2);
 
     // The refusal applies only when the pick must count the entries. An
     // explicit `default` entry, or a typed entry, needs no unresolved type.
@@ -4694,13 +4926,10 @@ fn session_start_without_entry_blocked_default_exit2_names_fix() {
         "{refusal:?}"
     );
     assert_eq!(refusal.exit_code(), 4);
-    // A typed entry whose own type is unresolved still refuses, exit 2.
+    // A typed entry whose own type is unresolved still refuses, exit 3.
     let error = pick_session_start_entry(&entries, Some("dev")).expect_err("type unresolved");
     assert!(
-        matches!(
-            error.downcast_ref::<SessionEntryUndecided>(),
-            Some(SessionEntryUndecided::TypeUnresolved { name, .. }) if name == "dev"
-        ),
+        box_type_refusal(&error).contains("`[boxes.dev]` has the type `mydev`"),
         "{error:#}"
     );
 }
@@ -4745,7 +4974,8 @@ fn box_start_without_entry_picks_default_else_sole() {
     assert_eq!(
         refusal,
         &StartEntryRefusal::TaskNotInTasks {
-            entry: "build".into()
+            entry: "build".into(),
+            box_type: "task".into(),
         }
     );
     assert_eq!(refusal.exit_code(), 2);
@@ -21587,8 +21817,10 @@ async fn box_spec_bare_reads_defaults_network_bep_undecided_entry_own_ip_egress(
 }
 
 // D3598: bare `min box spec` falls back to the merged `[defaults]` rows
-// only for several session entries with no `default`. A `default` entry of
-// a project Box Type keeps the start's refusal and prints no proxy rows.
+// only for several session entries with no `default`. A `default` entry
+// whose type resolves to no built-in root keeps the start's refusal and
+// prints no proxy rows. One of a project Box Type that extends `session`
+// is the session entry, and renders (#3990).
 #[tokio::test]
 async fn box_spec_bare_reads_defaults_network_bep_project_type_refuses() {
     let (_project, global) = spec_project(
@@ -21596,14 +21828,28 @@ async fn box_spec_bare_reads_defaults_network_bep_project_type_refuses() {
          [box_types.mydev]\nextends = \"session\"\n\n\
          [boxes.default]\ntype = \"mydev\"\n",
     );
+    box_spec_text(&global, &["min", "box", "spec", "--network", "host_ip"])
+        .await
+        .expect("a session-rooted default entry renders");
+
+    let (_project, global) = spec_project(
+        "[defaults.network.bep]\nsteering = \"proxy_env\"\n\n\
+         [boxes.default]\ntype = \"mydev\"\n",
+    );
     let error = box_spec_text(&global, &["min", "box", "spec", "--network", "host_ip"])
         .await
-        .expect_err("a project Box Type keeps the refusal");
+        .expect_err("an unresolved type keeps the refusal");
     assert!(
         matches!(
-            error.downcast_ref::<crate::SessionEntryUndecided>(),
-            Some(crate::SessionEntryUndecided::TypeUnresolved { name, .. }) if name == "default"
+            error.downcast_ref::<crate::SpecFileInvalid>(),
+            Some(crate::SpecFileInvalid {
+                error: mfile::Error::BoxType(_)
+            })
         ),
+        "{error:#}"
+    );
+    assert!(
+        format!("{error:#}").contains("`[boxes.default]` has the type `mydev`"),
         "{error:#}"
     );
     assert!(!format!("{error:#}").contains("steering"), "{error:#}");

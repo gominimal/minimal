@@ -214,7 +214,9 @@ min session start [OPTIONS] [ENTRY]
 
 Creates a box from a session entry in the project's `minimal.toml`, and
 attaches this terminal to it. `ENTRY` names a `[sessions.<name>]` entry, or a
-`[boxes.<name>]` entry with `type = "session"`.
+`[boxes.<name>]` entry whose `type` is `session` or a `[box_types]` type that
+extends `session`. The box of a `[box_types]` type takes that type's
+`defaults`, its `network` among them.
 
 | Argument or flag | Description |
 |------------------|-------------|
@@ -270,10 +272,9 @@ The command refuses these starts before it creates a box:
 |---------|-----------|
 | `ENTRY` names no entry in `minimal.toml` | 4 |
 | `ENTRY` names an entry that is not a session entry | 4 |
-| `ENTRY` names a session entry other than `default`. The command cannot start one by name yet | 2 |
 | Without `ENTRY`: several session entries, and none of them is named `default` | 2 |
 | Without `ENTRY`: no session entry, and an entry of another type is named `default` | 2 |
-| An entry in `minimal.toml` has a type that is not built in, or a `[boxes.<name>]` entry has no `type`. The command refuses only when `ENTRY` names that entry, or when the start must count the entries to pick one | 2 |
+| An entry in `minimal.toml` has a type that does not resolve to a built-in type, or a `[boxes.<name>]` entry has no `type`. A type does not resolve when it is neither built in nor in `[box_types]`, or when its `extends` chain forms a cycle or names a type that does not exist. A `[box_types]` type that does not resolve also refuses the start of an entry of any other `[box_types]` type. The refusal names the entry or the type and says why. The command refuses only when `ENTRY` names that entry, or when the start must count the entries to pick one | 3 |
 | No terminal, and no `--detach` | 2 |
 | `--no-loadouts` and `--loadout` together | 2 |
 | A box on the host already has the name from `--name` or `[box] name`, in any state. Pass another `--name` to create the box | 2 |
@@ -459,6 +460,19 @@ box has a terminal, the command attaches this terminal to it. Any other box
 starts with no input, and the command prints the box's id and returns.
 Without `ENTRY`, the command starts the entry named `default`, whatever its
 type, else the project's only entry.
+
+The command starts an entry whose type is `session` or `task`, or a
+`[box_types]` type that extends one of them. An entry of a `[box_types]` type
+starts as the type it extends, and its box takes that type's `defaults`.
+An entry of another built-in type, or of a type that extends one, is refused
+with exit code 2 before the command creates a box. An entry whose type does
+not resolve, or that has no `type`, is an invalid `minimal.toml`: the command
+refuses it with exit code 3 and says why, before it creates a box. A
+`[box_types]` type that does not resolve also refuses the start of an entry
+of any other `[box_types]` type with exit code 3. A
+`[boxes.<name>]`
+entry of the `task` type, or of a type that extends `task`, is refused with
+exit code 2 too: the command runs only the tasks declared as `[tasks.<name>]`.
 
 | Flag | Description |
 |------|-------------|

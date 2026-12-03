@@ -116,6 +116,12 @@
 #                                    own_ip task run gets the deny-all
 #                                    default, and one whose entry allows a
 #                                    name reaches it and not another
+#   project_box_type_network         an entry of a project Box Type that
+#                                    extends session starts by both verbs,
+#                                    and its box takes the type's
+#                                    defaults.network: example.com reached,
+#                                    example.org refused at resolution
+#                                    (N176, gominimal/minimal#3990)
 #   hooks                            lifecycle hooks, loadouts, patches, shells
 #   skip_scaffold                    the daemon-scaffolded blueprint upload lane
 #   sandbox                          interactive attach: in-sandbox `min add`
@@ -515,6 +521,8 @@ SEED_DIR=""
 SEEDED_MFILE=""
 TASK_SEED_DIR="" # seeded by the `min task run` proof below; removed on teardown
 TN_SEED_DIR="" # seeded by the task-network proof below; removed on teardown
+PT_SEED_DIR="" # seeded by the project-Box-Type network proof below; removed on teardown
+PT_SIDS="" # the boxes the project-Box-Type network proof started; removed on teardown
 TN_LISTENER_PID="" # the task-network proof's host-side http.server; killed on teardown
 HOOK_SEED_DIR="" # seeded by the lifecycle-hooks proof below; removed on teardown
 AE_SEED_DIR="" # seeded by the attach-end proof's restart step; removed on teardown
@@ -1289,6 +1297,8 @@ teardown() {
   [ -n "$SEEDED_MFILE" ] && rm -f "$SEEDED_MFILE"
   [ -n "$TASK_SEED_DIR" ] && rm -rf "$TASK_SEED_DIR"
   [ -n "$TN_SEED_DIR" ] && rm -rf "$TN_SEED_DIR"
+  for pt_sid in $PT_SIDS; do mnl box rm --force "$pt_sid" >/dev/null 2>&1 || true; done
+  [ -n "$PT_SEED_DIR" ] && rm -rf "$PT_SEED_DIR"
   if [ -n "$TN_LISTENER_PID" ]; then
     kill "$TN_LISTENER_PID" 2>/dev/null || true
     TN_LISTENER_PID=""
@@ -7888,6 +7898,127 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   fi
   # On a VM lane no leg asserted anything, so the known_gap line above is the
   # whole report and the proof prints no OK line there.
+  echo "::endgroup::"
+  fi
+fi
+}
+
+# ---------------------------------------------------------------------------
+# A project Box Type's network reaches the box its entry starts (N176 of
+# gominimal/minimal#3990; BCLI-089, BOX-233). The seed declares `netsess`, a
+# type that extends `session` and whose `defaults.network` is own_ip with
+# one allowed name, and the entry `e2e-pt-web` of that type, which sets no
+# network of its own. Both `min session start` and `min box start` start the
+# entry. Each box's policy names example.com. The box reaches example.com,
+# and its relay refuses example.org at resolution (curl exit 6). The
+# refusal is asserted only once example.com answered, so a dead network is
+# a warning, never a false pass.
+proof_project_box_type_network() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  if [ -z "${MINVMD_GVPROXY_BIN:-}" ] && [ -z "$E2E_NATIVE_SWITCH" ]; then
+    not_run project_box_type_network "no switch staged: neither MINVMD_GVPROXY_BIN (VM) nor E2E_NATIVE_SWITCH (native) is set"
+  else
+  echo "::group::project Box Type network proof (N176)"
+  native_switch_daemon
+  PT_SEED_DIR="$(hook_mktemp /tmp/mnlpt.XXXXXX)"
+  {
+    hook_seed_preamble
+    printf '\n[box_types.netsess]\nextends = "session"\n'
+    printf '\n[box_types.netsess.defaults.network]\nmode = "own_ip"\negress = { allow_dns_hosts = ["example.com"] }\n'
+    printf '\n[boxes.e2e-pt-web]\ntype = "netsess"\n'
+  } > "$PT_SEED_DIR/minimal.toml"
+  mkdir "$PT_SEED_DIR/.git"
+  pt_cleanup() {
+    for pt_sid in $PT_SIDS; do mnl box rm --force "$pt_sid" >/dev/null 2>&1 || true; done
+    PT_SIDS=""
+    rm -rf "$PT_SEED_DIR"; PT_SEED_DIR=""
+  }
+
+  pt_sid=""
+  for pt_noun in session box; do
+    pt_sid="$(cd "$PT_SEED_DIR" && mnl "$pt_noun" start e2e-pt-web --detach --no-input \
+      --name "e2e-pt-$pt_noun" 2>"$WORK/pt-$pt_noun.err")" || {
+      echo "::error::'min $pt_noun start e2e-pt-web' did not start the entry of the project Box Type netsess"
+      echo "--- stderr ---"; cat "$WORK/pt-$pt_noun.err" 2>/dev/null || true
+      pt_cleanup
+      fail
+    }
+    pt_sid="$(printf '%s\n' "$pt_sid" | tail -n1 | tr -d '\r')"
+    PT_SIDS="$PT_SIDS $pt_sid"
+    echo "min $pt_noun start e2e-pt-web: box $pt_sid"
+    pt_policy="$(mnl box show "$pt_sid" --network 2>"$WORK/pt-$pt_noun-policy.err")" || {
+      echo "::error::'min box show --network' failed for the box of e2e-pt-web"
+      cat "$WORK/pt-$pt_noun-policy.err" 2>/dev/null || true
+      pt_cleanup
+      fail
+    }
+    printf '%s\n' "$pt_policy" | sed 's/^/  /'
+    if ! grep -qF "example.com" <<<"$pt_policy"; then
+      echo "::error::BOX-233: the box that 'min $pt_noun start e2e-pt-web' started does not show example.com, the allow_dns_hosts of its type's defaults.network"
+      pt_cleanup
+      fail
+    fi
+  done
+
+  # The box must run a command and have curl before any network probe, so
+  # an exec or setup failure fails the case and is never read as weather.
+  if ! mnl box exec "$pt_sid" -- sh -c 'command -v curl' >"$WORK/pt-curl.out" 2>"$WORK/pt-curl.err"; then
+    echo "::error::'min box exec $pt_sid -- sh -c \"command -v curl\"' failed: the box of e2e-pt-web cannot run a command, or has no curl, so its egress cannot be probed"
+    echo "--- stdout ---"; cat "$WORK/pt-curl.out" 2>/dev/null || true
+    echo "--- stderr ---"; cat "$WORK/pt-curl.err" 2>/dev/null || true
+    pt_cleanup
+    fail
+  fi
+
+  # The type's egress is enforced in the last box: example.com answers
+  # (three attempts), and only then must example.org fail at resolution.
+  # Only a resolve failure (curl 6) or a timeout (curl 28) of the allowed
+  # host is weather. Any other failure fails the case.
+  pt_reached=""
+  for pt_try in 1 2 3; do
+    mnl box exec "$pt_sid" -- curl -fsS --max-time 30 -o /dev/null https://example.com \
+      >/dev/null 2>"$WORK/pt-com.err"
+    pt_rc=$?
+    echo "exec: min box exec $pt_sid -- curl https://example.com (attempt $pt_try) -> exit $pt_rc"
+    if [ "$pt_rc" -eq 0 ]; then
+      pt_reached=1
+      break
+    fi
+    if [ "$pt_rc" -ne 6 ] && [ "$pt_rc" -ne 28 ]; then
+      echo "::error::the box of e2e-pt-web exited $pt_rc on https://example.com, which its type allows: not a resolve failure (6) or a timeout (28), so not weather"
+      cat "$WORK/pt-com.err" 2>/dev/null || true
+      pt_cleanup
+      fail
+    fi
+    [ "$pt_try" -lt 3 ] && sleep "$((pt_try * 3))"
+  done
+  pt_enforced=""
+  if [ -z "$pt_reached" ]; then
+    echo "::warning::the box of e2e-pt-web could not resolve or reach https://example.com, which its type allows, in 3 attempts (last exit $pt_rc); the refusal of example.org is skipped as weather"
+    cat "$WORK/pt-com.err" 2>/dev/null || true
+  else
+    mnl box exec "$pt_sid" -- curl -fsS --max-time 10 -o /dev/null https://example.org \
+      >/dev/null 2>"$WORK/pt-org.err"
+    pt_rc=$?
+    if [ "$pt_rc" -ne 6 ]; then
+      if [ "$pt_rc" -eq 0 ]; then
+        echo "::error::the box of e2e-pt-web reached https://example.org, which its type's allow_dns_hosts does not name: the type's egress is not enforced"
+      else
+        echo "::error::the box of e2e-pt-web exited $pt_rc on https://example.org, want 6 (curl: could not resolve)"
+        cat "$WORK/pt-org.err" 2>/dev/null || true
+      fi
+      pt_cleanup
+      fail
+    fi
+    echo "the box of e2e-pt-web: https://example.com reachable, https://example.org refused at resolution (exit 6)"
+    pt_enforced=1
+  fi
+  pt_cleanup
+  if [ -n "$pt_enforced" ]; then
+    echo "project Box Type network proof OK (min session start and min box start start an entry of a type that extends session; its box takes the type's defaults.network, and the box enforces it)"
+  else
+    echo "project Box Type network proof INCOMPLETE (both verbs start the entry and its policy names the type's egress; enforcement unverified: example.com did not answer, skipped as weather)"
+  fi
   echo "::endgroup::"
   fi
 fi
@@ -33835,6 +33966,7 @@ case "${1:-}" in
     proof_own_ip_egress_declared_and_enforced
     proof_task_run
     proof_task_network_inherits_session
+    proof_project_box_type_network
     proof_hooks
     proof_skip_scaffold
     proof_tty_relay
@@ -33958,6 +34090,7 @@ case "${1:-}" in
     proof_daemon_fetch_under_deny_all_host_address_box
     ;;
   lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_network_inherits_session | hooks \
+    | project_box_type_network \
     | skip_scaffold | tty_relay | sandbox | restart | fresh_install_own_ip_ingress_publishes_loopback \
     | own_ip_box_registers_with_the_vm_host_without_a_provider_flag \
     | vm_host_row_read_tracks_create_and_destroy \
@@ -34040,6 +34173,7 @@ case "${1:-}" in
     echo "usage: $0 [case]"
     echo "  no argument: every proof, in the whole-lane order"
     echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_network_inherits_session hooks"
+    echo "         project_box_type_network"
     echo "         skip_scaffold tty_relay sandbox restart fresh_install_own_ip_ingress_publishes_loopback"
     echo "         own_ip_box_registers_with_the_vm_host_without_a_provider_flag"
     echo "         vm_host_row_read_tracks_create_and_destroy"
