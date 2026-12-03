@@ -1142,7 +1142,7 @@ async fn attach_command(
     let here = match &scope {
         Some(scope) => Some(scope.clone()),
         None => crate::attach::cwd_host_path(global)
-            .and_then(|cwd| box_list_scope(cwd.as_ref()))
+            .and_then(|cwd| box_list_scope_quiet(cwd.as_ref()))
             .inspect_err(|e| tracing::info!("attach: no project root here: {e:#}"))
             .ok(),
     };

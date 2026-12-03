@@ -90,7 +90,8 @@ What changes in 0.8:
 - `min session activate`, `destroy`, `exec`, `rename`, `policy`, `hooks` and
   `run`, bare `min stop` and `min task run --path` are gone. Use
   `min session start`, the `min box` verbs, `min host stop <HOST>` and
-  `-C <DIR>`. Run `min box --help` to see the verbs.
+  `-C <DIR>`. When you type an old command, `min` names the one to use in
+  its place. Run `min box --help` to see the verbs.
 - A box without a name that you chose takes `<project>` for the default entry,
   or `<project>-<entry>` for another entry. When a box already has that name,
   the new box takes the name with `-<n>` added.
@@ -292,8 +293,14 @@ curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh -s -- -
 ```
 
 This removes every file a previous install placed, including the shell
-integration. It accepts these flags:
+integration. It stops your boxes and keeps them. Their files stay in the
+state directory of Minimal, and a later install of Minimal 0.8 or later finds
+them again. It accepts these flags:
 
 - `--force` also removes files that you changed.
 - `--purge` also deletes the data, state and cache directories of Minimal.
+  That deletes every box and its files. The command lists the directories
+  and asks before it deletes them. Without a terminal, it deletes them only
+  with `--yes`.
+- `--yes` answers the `--purge` question with yes.
 - `--dry-run` shows what the command removes, and removes nothing.

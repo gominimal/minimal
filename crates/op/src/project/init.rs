@@ -442,6 +442,13 @@ mod tests {
             .filter_map(|v| v.as_str())
             .collect();
         assert_eq!(packages, ["base", "vim", "git"], "{out}");
-        mfile::File::from_toml_bytes(out.as_bytes()).expect("the generated file loads");
+        let loaded =
+            mfile::File::from_toml_bytes(out.as_bytes()).expect("the generated file loads");
+        // #3949: the file loads with no hint, a legacy-table one included.
+        assert!(
+            loaded.diagnostics().is_empty(),
+            "{:?} for:\n{out}",
+            loaded.diagnostics()
+        );
     }
 }

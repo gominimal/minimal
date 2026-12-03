@@ -82,6 +82,7 @@ A theorem here says "if the caller and the world are as assumed". `axioms/REGIST
 - That the configuration a frame was routed with is the one its decision is finished with (NC20), that each call is handed the tables of the box it names and a true `published` (NC44, NC45), and that the configuration is changed only through its own operations (NC32).
 - That a DNS answer's addresses are put through the floor before `answer::answer` (NC40), and which DNS table a question and an answer go to (NC16, NC17).
 - That a DNS answer is taken under the configuration its frame was recorded under: the caller takes it in a later section of the lock (NC20).
+- What a row that declares DNS hosts can send its resolver (NC46). EP3 narrows the queries to the resolver only for a row without a declared subnet or DNS host. For a row that declares DNS hosts, the caller drops a query for an undeclared name by hand after the kernel's answer. For that row and a deny-all row, it drops TCP to port 53 of the resolver. Tests check it, and no theorem does.
 - What the caller's calls come to together. A theorem here is about one call. The caller composes the calls itself, across threads and across registry changes, and nothing proves that composition (NC21, NC24). Whether an outcome passes the frame the caller asks of `finish::admits` (FN4), and whether a frame toward a box is delivered of `ingress::delivers` (IG4); the kind of admit and the rule it reports are its own (RP1).
 
 Three things the tables do that a reader may not expect:
