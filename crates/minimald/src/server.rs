@@ -590,7 +590,7 @@ impl ServerState {
         // knows today (dirs). Additional flags (offline, stdlib
         // override, num-parallel-builds) will thread through from
         // the CLI as follow-up work; today the defaults hold.
-        let mctx_config = mctx::ConfigBuilder::new()
+        let mctx_config = crate::task_patches::config_builder()
             .with_cache_dir(minimal_cache_dir.as_utf8_path())
             .with_state_dir(minimal_state_dir.as_utf8_path())
             .with_daemon_id(daemon_id.clone())

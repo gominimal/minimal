@@ -20,7 +20,6 @@ use boxes::{
     wire::request::{BoxStep, ContributionVerdict, WireContribution},
 };
 use common::SpecHash;
-use mctx::ConfigBuilder;
 use ot::OpTracker;
 use paths::DaemonAbsPath;
 use russh::{Channel, server::Msg};
