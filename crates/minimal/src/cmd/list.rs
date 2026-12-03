@@ -275,7 +275,7 @@ fn stopped_vm_listing(vm: &client::VmSocket) -> Option<VmListing> {
         .into_iter()
         .map(|held| minimald_rpc::ListSessionsEntry {
             id: held.id,
-            name: Some(held.name),
+            name: held.name,
             project_path: None,
             status: boxes::BoxState::Stopped,
             git: None,

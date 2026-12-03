@@ -658,7 +658,7 @@ fn stopped_vm_entries(vm: &client::VmSocket) -> Vec<minimald_rpc::BoxListingEntr
             network: None,
             host_ip_enforcement: None,
             box_id: held.id,
-            name: Some(held.name),
+            name: held.name,
             box_type: None,
             parent: None,
             project_root: None,

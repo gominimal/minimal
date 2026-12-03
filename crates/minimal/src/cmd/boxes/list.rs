@@ -335,7 +335,7 @@ pub(crate) fn stopped_host_boxes(sock: &std::path::Path) -> Vec<minimald_rpc::Bo
     held.into_iter()
         .map(|held| minimald_rpc::BoxListingEntry {
             box_id: held.id,
-            name: Some(held.name),
+            name: held.name,
             box_type: None,
             parent: None,
             project_root: None,

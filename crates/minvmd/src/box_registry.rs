@@ -1358,12 +1358,14 @@ struct KeptBoxesFile {
 }
 
 /// One box in [`KEPT_BOXES_FILE`]: its id, and the name its last hold
-/// named it by.
+/// named it by. `None` for a box that holds no name: one the in-VM daemon
+/// minted an id for (`MintBoxId`) and that no hold named (#3988).
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KeptBoxEntry {
     box_id: boxes::BoxId,
-    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 /// Writes `file` to `path` the one way any of the registry's persisted
@@ -1441,8 +1443,9 @@ fn read_registry_file(path: &std::path::Path) -> Option<Vec<Creation>> {
 /// [`persisted_box_names`] reads them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedBox {
-    /// The box's name, as its creator registered or last held it.
-    pub name: String,
+    /// The box's name, as its creator registered or last held it. `None`
+    /// for a box that holds no name (#3988).
+    pub name: Option<String>,
     /// The box's id.
     pub id: minimald_rpc::BoxId,
 }
@@ -1484,7 +1487,7 @@ pub fn persisted_box_names(state_dir: &std::path::Path) -> Vec<PersistedBox> {
         // A build row is not a box (NET-169): no listing shows it.
         .filter(|creation| !build_rows.contains(&creation.box_id))
         .map(|creation| PersistedBox {
-            name: creation.name,
+            name: Some(creation.name),
             id: creation.box_id,
         })
         .chain(kept)
@@ -1619,7 +1622,7 @@ fn read_held_names_file(path: &std::path::Path) -> BTreeMap<String, Option<boxes
 /// with its name. `Err` names why a file this build cannot use is
 /// unusable: it does not parse, or it is of another version than
 /// [`KEPT_BOXES_FILE_VERSION`].
-fn parse_kept_boxes(bytes: &[u8]) -> Result<BTreeMap<boxes::BoxId, String>, String> {
+fn parse_kept_boxes(bytes: &[u8]) -> Result<BTreeMap<boxes::BoxId, Option<String>>, String> {
     match serde_json_lenient::from_slice::<KeptBoxesFile>(bytes) {
         Ok(file) if file.version == KEPT_BOXES_FILE_VERSION => Ok(file
             .boxes
@@ -1641,7 +1644,7 @@ fn parse_kept_boxes(bytes: &[u8]) -> Result<BTreeMap<boxes::BoxId, String>, Stri
 /// registry file, said as an error line, so the boxes it may still hold
 /// are there to recover. A rename that fails is a second error line, and
 /// the next write replaces the file.
-fn read_kept_boxes_file(path: &std::path::Path) -> BTreeMap<boxes::BoxId, String> {
+fn read_kept_boxes_file(path: &std::path::Path) -> BTreeMap<boxes::BoxId, Option<String>> {
     let why = match std::fs::read(path) {
         Ok(bytes) => match parse_kept_boxes(&bytes) {
             Ok(kept) => return kept,
@@ -3578,7 +3581,7 @@ pub struct BoxRegistry {
     /// named it by, until its destroy ([`Self::retire_host_ip_box`]).
     /// Persisted to [`KEPT_BOXES_FILE`], so a stopped VM's listing still
     /// has the box (NET-152). Shared by every clone.
-    kept_boxes: Arc<Mutex<BTreeMap<boxes::BoxId, String>>>,
+    kept_boxes: Arc<Mutex<BTreeMap<boxes::BoxId, Option<String>>>>,
     /// The table's change pings: one `()` to every live subscriber whenever
     /// a row lands, goes, or is marked stopped. The host answerer
     /// ([`crate::net::answerer`]) subscribes — a daemon that does not hold
@@ -4787,10 +4790,26 @@ impl BoxRegistry {
 
     /// The boxes with no row this registry keeps until their destroy
     /// ([`Self::kept_boxes`]'s field), locked.
-    fn kept_box_set(&self) -> MutexGuard<'_, BTreeMap<boxes::BoxId, String>> {
+    fn kept_box_set(&self) -> MutexGuard<'_, BTreeMap<boxes::BoxId, Option<String>>> {
         self.kept_boxes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Keeps the box `box_id`, minted for an in-VM create with no row
+    /// (`MintBoxId`), until its destroy, with no name: a hold names it if it
+    /// makes one (#3988). A box kept already keeps the name it has.
+    pub fn keep_minted_box(&self, box_id: boxes::BoxId) {
+        let added = match self.kept_box_set().entry(box_id) {
+            std::collections::btree_map::Entry::Occupied(_) => false,
+            std::collections::btree_map::Entry::Vacant(vacant) => {
+                vacant.insert(None);
+                true
+            }
+        };
+        if added {
+            self.persist_kept_boxes();
+        }
     }
 
     /// Writes the kept boxes to [`KEPT_BOXES_FILE`] beside the persisted
@@ -7400,8 +7419,8 @@ impl BoxRegistry {
         // destroy, since a rename releases the old name, so it leaves the
         // box kept.
         if let Some(owner) = owner {
-            let kept = self.kept_box_set().insert(owner, name.to_owned());
-            if kept.as_deref() != Some(name) {
+            let kept = self.kept_box_set().insert(owner, Some(name.to_owned()));
+            if kept.flatten().as_deref() != Some(name) {
                 self.persist_kept_boxes();
             }
         }
@@ -11859,7 +11878,7 @@ mod tests {
         assert_eq!(
             persisted_box_names(dir.path()),
             vec![PersistedBox {
-                name: "web".to_string(),
+                name: Some("web".to_string()),
                 id: minimald_rpc::BoxId::from_bytes(web.box_id()),
             }],
         );
@@ -12101,7 +12120,7 @@ mod tests {
         let beta = boxes::SessionId::mint();
         registry.hold_box_name("beta", Some(beta));
         let listed = |name: &str, id: boxes::BoxId| PersistedBox {
-            name: name.to_string(),
+            name: Some(name.to_string()),
             id,
         };
         let web_id = minimald_rpc::BoxId::from_bytes(web.box_id());
@@ -12145,6 +12164,42 @@ mod tests {
     /// NET-148, NET-152: a VM's persisted box records read without a daemon
     /// — each box's name and id — and a file of another version, or one that
     /// does not parse, reads as no boxes and is left exactly as it was.
+    /// #3988: a box the in-VM daemon minted an id for, with no row and no
+    /// name hold, is kept with no name until its destroy, so a stopped VM's
+    /// listing still holds it. A later hold names it, and its destroy ends it.
+    #[test]
+    fn persisted_box_names_keep_an_unnamed_minted_box_until_its_destroy() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let registry = persisted_registry(&dir);
+        let unnamed = boxes::SessionId::mint();
+        registry.keep_minted_box(unnamed);
+        assert_eq!(
+            persisted_box_names(dir.path()),
+            vec![PersistedBox {
+                name: None,
+                id: unnamed
+            }],
+            "an unnamed box with no row is listed"
+        );
+        // A second mint of a kept box changes nothing, and a hold names it.
+        registry.keep_minted_box(unnamed);
+        registry.hold_box_name("later", Some(unnamed));
+        registry.keep_minted_box(unnamed);
+        assert_eq!(
+            persisted_box_names(dir.path()),
+            vec![PersistedBox {
+                name: Some("later".to_owned()),
+                id: unnamed
+            }],
+            "a hold names it, and a later mint keeps the name"
+        );
+        registry.retire_host_ip_box(unnamed, minimald_rpc::HostIpBoxEnd::Destroyed);
+        assert!(
+            persisted_box_names(dir.path()).is_empty(),
+            "its destroy ends it"
+        );
+    }
+
     #[test]
     fn persisted_box_names_read_without_a_daemon() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -12167,11 +12222,11 @@ mod tests {
             read,
             vec![
                 PersistedBox {
-                    name: "api".to_string(),
+                    name: Some("api".to_string()),
                     id: minimald_rpc::BoxId::from_bytes(api.box_id()),
                 },
                 PersistedBox {
-                    name: "web".to_string(),
+                    name: Some("web".to_string()),
                     id: minimald_rpc::BoxId::from_bytes(web.box_id()),
                 },
             ],
@@ -14340,7 +14395,7 @@ mod tests {
         assert!(registry.row_by_name("web").is_none());
         let persisted: Vec<_> = persisted_box_names(dir.path())
             .into_iter()
-            .map(|persisted| persisted.name)
+            .filter_map(|persisted| persisted.name)
             .collect();
         assert!(
             persisted.contains(&"front".to_string()) && !persisted.contains(&"web".to_string()),

@@ -1792,7 +1792,13 @@ fn mint_box_id_reply(
             }
             (box_id, "host_ip registration")
         }
-        (None, None) => (crate::bep_attach::mint_record_box_id(), "fresh"),
+        (None, None) => {
+            // A box with no row: keep it until its destroy, so a stopped
+            // VM's listing holds it even when it holds no name (#3988).
+            let box_id = crate::bep_attach::mint_record_box_id();
+            boxes.keep_minted_box(::boxes::BoxId::from_bytes(box_id.to_bytes()));
+            (box_id, "fresh")
+        }
         (Some(switch_address), _) => {
             let row_id = boxes
                 .table()
