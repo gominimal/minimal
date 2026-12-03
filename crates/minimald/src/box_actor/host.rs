@@ -1655,6 +1655,54 @@ impl BoxActor {
         Ok(spec)
     }
 
+    /// On a microVM, adds the box's `trusted_cas` to the VM's own trust
+    /// store, so the fetches the activation makes for the box (the default
+    /// blueprint's package repo, the compose's checkouts) trust them. Reads
+    /// the stored spec without holding it: the launch reads it again and
+    /// refuses a spec it cannot read. Anything that goes wrong here is
+    /// logged, and the activation goes on.
+    pub(super) async fn add_trusted_cas_to_vm_store(&mut self) {
+        if !crate::guest::is_microvm_daemon() {
+            return;
+        }
+        let record = match self.record.record().await {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(
+                    box_id = %self.record.id(),
+                    %error,
+                    "could not read the record to add the box's trusted CAs to the VM's trust store"
+                );
+                return;
+            }
+        };
+        let stored = match self.record.object().await {
+            Ok(object) => object.load_spec(),
+            Err(error) => Err(error),
+        };
+        let spec = match stored {
+            Ok(Some(bytes)) => match box_runtime::stored_spec(&bytes) {
+                Ok(spec) => spec,
+                Err(_) => return,
+            },
+            Ok(None) | Err(_) => return,
+        };
+        let cas = box_runtime::launch_system_cas(&record, Some(&spec));
+        if cas.is_empty() {
+            return;
+        }
+        let box_id = self.record.id().to_string();
+        if let Err(error) =
+            crate::traced::spawn_blocking(move || box_runtime::add_system_cas(&box_id, &cas)).await
+        {
+            tracing::warn!(
+                box_id = %self.record.id(),
+                %error,
+                "could not add the box's trusted CAs to the VM's trust store"
+            );
+        }
+    }
+
     /// Hands back this session's host, launching one if none is running.
     ///
     /// Unlike [`Self::attach`] there is no channel: the host is minted with
@@ -3031,7 +3079,6 @@ mod quic443_cohort_tests {
             host_row_bound: false,
             bound_ports: std::collections::BTreeSet::new(),
             sealed_deliveries: Vec::new(),
-            root_certificate: None,
             ends_with_run: false,
             box_type: None,
             parent: None,

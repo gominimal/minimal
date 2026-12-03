@@ -3791,9 +3791,15 @@ fn task_create_request(project: &std::path::Path, run: &task::RunEntry) -> TaskC
         &run.args,
     )
     .expect("a non-interactive task has a spec");
-    let expanded = crate::task_box_entry(root, &run.entry, true, None)
-        .expect("the task entry expands")
-        .expect("the project declares the task");
+    let expanded = crate::task_box_entry(
+        root,
+        &run.entry,
+        true,
+        &crate::SelectedLoadouts::default(),
+        None,
+    )
+    .expect("the task entry expands")
+    .expect("the project declares the task");
     task::put_task_spec(
         &mut request,
         &run.entry,
@@ -15537,7 +15543,6 @@ fn hold_record(
         bound_ports: std::collections::BTreeSet::new(),
         ends_with_run: false,
         sealed_deliveries: Vec::new(),
-        root_certificate: None,
         box_type: None,
         parent: None,
         project_root: None,
@@ -18553,10 +18558,16 @@ echo = "ok"
         (session.name.as_str(), session.box_type.as_str()),
         ("default", "session")
     );
-    let task = crate::task_box_entry(root, "check", true, None)
-        .expect("the task entry expands")
-        .expect("the project declares the task")
-        .wire;
+    let task = crate::task_box_entry(
+        root,
+        "check",
+        true,
+        &crate::SelectedLoadouts::default(),
+        None,
+    )
+    .expect("the task entry expands")
+    .expect("the project declares the task")
+    .wire;
     assert_eq!(
         (task.name.as_str(), task.box_type.as_str()),
         ("check", "task")
@@ -18615,10 +18626,16 @@ echo = "ok"
     assert_eq!(entry.name, "default");
     let (legacy_vars, _) = start_from_entry(&mut daemon, "legacy", legacy.path(), entry).await;
     assert_eq!(legacy_vars, ["EDITOR=vi"]);
-    let legacy_task = crate::task_box_entry(legacy_root, "check", true, None)
-        .expect("the legacy project's task entry expands")
-        .expect("the legacy project declares the task")
-        .wire;
+    let legacy_task = crate::task_box_entry(
+        legacy_root,
+        "check",
+        true,
+        &crate::SelectedLoadouts::default(),
+        None,
+    )
+    .expect("the legacy project's task entry expands")
+    .expect("the legacy project declares the task")
+    .wire;
     let (legacy_task_vars, _) =
         start_from_entry(&mut daemon, "legacy-check", legacy.path(), legacy_task).await;
     assert_eq!(
@@ -26804,9 +26821,15 @@ fn run_spec(project: &std::path::Path, argv: &[&str]) -> serde_json_lenient::Val
         &run.args,
     )
     .expect("a non-interactive task has a spec");
-    let expanded = crate::task_box_entry(root, &run.entry, true, None)
-        .expect("the task entry expands")
-        .expect("the project declares the task");
+    let expanded = crate::task_box_entry(
+        root,
+        &run.entry,
+        true,
+        &crate::SelectedLoadouts::default(),
+        None,
+    )
+    .expect("the task entry expands")
+    .expect("the project declares the task");
     task::put_task_spec(
         &mut request,
         &run.entry,
@@ -26846,9 +26869,15 @@ fn task_spec_carries_expanded_secrets() {
         &run.args,
     )
     .expect("a non-interactive task has a spec");
-    let expanded = crate::task_box_entry(root, &run.entry, true, None)
-        .expect("the task entry expands")
-        .expect("the project declares the task");
+    let expanded = crate::task_box_entry(
+        root,
+        &run.entry,
+        true,
+        &crate::SelectedLoadouts::default(),
+        None,
+    )
+    .expect("the task entry expands")
+    .expect("the project declares the task");
     task::put_task_spec(
         &mut request,
         &run.entry,
@@ -29477,4 +29506,174 @@ async fn exit_code_table_box_host_client_host_unreachable() {
         "{err:#}"
     );
     assert_eq!(err.to_string(), "Could not reach host beta.local-minvmd0.");
+}
+
+// BCLI-021: `min box spec <entry>` lists each trusted CA beside the spec,
+// with the layer or the client configuration that named it: comment lines
+// after the TOML spec, and a `trusted_cas` key beside `spec` in JSON. The
+// spec itself carries each CA as one canonical `pem` item.
+#[tokio::test]
+async fn box_spec_entry_lists_trusted_cas_with_their_source() {
+    use crate::trusted_cas::test_certs::root;
+    let (project, global) = spec_project(
+        "[sessions.default]\n\
+         trusted_cas = [{ file = \"ca.pem\" }]\n",
+    );
+    let project_ca = root("Project Root");
+    let client_ca = root("Client Root");
+    std::fs::write(project.path().join("ca.pem"), &project_ca.pem).unwrap();
+    let config = global.config_dir.clone().unwrap().join("minimal");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("ca.pem"), &client_ca.pem).unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        "trusted_cas = [{ file = \"ca.pem\" }]\n",
+    )
+    .unwrap();
+
+    let toml = box_spec_text(&global, &["min", "box", "spec", "default"])
+        .await
+        .expect("the entry renders");
+    let block = toml
+        .split("\n# Trusted CAs:\n")
+        .nth(1)
+        .unwrap_or_else(|| panic!("a CA block: {toml}"));
+    let rows: Vec<&str> = block.lines().collect();
+    assert_eq!(rows.len(), 2, "{toml}");
+    assert!(
+        rows[0].starts_with("#   subject \"CN=Project Root\"")
+            && rows[0].ends_with("(from [sessions.default])"),
+        "{toml}"
+    );
+    assert!(
+        rows[1].starts_with("#   subject \"CN=Client Root\"")
+            && rows[1].ends_with("(from client configuration)"),
+        "{toml}"
+    );
+
+    let json = box_spec_text(&global, &["min", "box", "spec", "default", "-o", "json"])
+        .await
+        .expect("the entry renders");
+    let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
+    let pems: Vec<&str> = doc["spec"]["trusted_cas"]
+        .as_array()
+        .unwrap_or_else(|| panic!("trusted_cas in the spec: {json}"))
+        .iter()
+        .filter_map(|item| item["pem"].as_str())
+        .collect();
+    assert_eq!(
+        pems,
+        [
+            mfile::trusted_ca::canonical_pem(&project_ca.der),
+            mfile::trusted_ca::canonical_pem(&client_ca.der),
+        ]
+    );
+    let rows = doc["trusted_cas"]
+        .as_array()
+        .unwrap_or_else(|| panic!("rows beside the spec: {json}"));
+    assert_eq!(rows.len(), 2, "{json}");
+    assert_eq!(rows[0]["subject"], "CN=Project Root");
+    assert_eq!(rows[1]["source"], "client configuration");
+    assert_eq!(
+        rows[0]["fingerprint"],
+        mfile::trusted_ca::fingerprint(&project_ca.der)
+    );
+}
+
+// An open task's loadout `trusted_cas` reach the expanded spec that
+// `min task run` sends, as `min box spec <task>` shows them: the run
+// passes the task's gated loadouts to the expansion.
+#[test]
+fn task_entry_takes_its_loadouts_trusted_cas() {
+    use crate::trusted_cas::test_certs::root;
+    let project = tempfile::tempdir().expect("a project dir");
+    std::fs::write(
+        project.path().join(mfile::MFILE_NAME),
+        "[tasks.check]\nloadout_mode = \"open\"\necho = \"ok\"\n",
+    )
+    .unwrap();
+    let root_path = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 project path");
+    let ca = root("Loadout Root");
+    let selected = crate::SelectedLoadouts {
+        loadouts: vec![named_loadout(
+            "corp",
+            &format!("trusted_cas = [{{ pem = '''\n{}''' }}]\n", ca.pem),
+        )],
+        ignore: None,
+    };
+    let expanded = crate::task_box_entry(root_path, "check", true, &selected, None)
+        .expect("the task entry expands")
+        .expect("the project declares the task");
+    let pems: Vec<&str> = expanded.spec["trusted_cas"]
+        .as_array()
+        .unwrap_or_else(|| panic!("trusted_cas in the spec: {:?}", expanded.spec))
+        .iter()
+        .filter_map(|item| item["pem"].as_str())
+        .collect();
+    assert_eq!(pems, [mfile::trusted_ca::canonical_pem(&ca.der)]);
+
+    // With no loadouts selected, the spec names no CA.
+    let bare = crate::task_box_entry(
+        root_path,
+        "check",
+        true,
+        &crate::SelectedLoadouts::default(),
+        None,
+    )
+    .expect("the task entry expands")
+    .expect("the project declares the task");
+    assert!(!bare.spec.contains_key("trusted_cas"), "{:?}", bare.spec);
+}
+
+// A box started where no minimal.toml is still trusts the CAs of the
+// client configuration and of its selected loadouts: the spec the create
+// sends carries them, each once, in canonical form.
+#[test]
+fn no_project_box_trusts_client_and_loadout_cas() {
+    use crate::trusted_cas::test_certs::root;
+    let dir = tempfile::tempdir().expect("a directory with no minimal.toml");
+    let config = dir.path().join("config");
+    let global = GlobalArgs {
+        config_dir: Some(config.clone()),
+        ..Default::default()
+    };
+    let client_ca = root("Client Root");
+    let loadout_ca = root("Loadout Root");
+    std::fs::create_dir_all(config.join("minimal")).unwrap();
+    std::fs::write(config.join("minimal").join("ca.pem"), &client_ca.pem).unwrap();
+    std::fs::write(
+        config.join("minimal").join("config.toml"),
+        "trusted_cas = [{ file = \"ca.pem\" }]\n",
+    )
+    .unwrap();
+    let selected = crate::SelectedLoadouts {
+        loadouts: vec![named_loadout(
+            "corp",
+            &format!(
+                "packages = [\"ripgrep\"]\ntrusted_cas = [{{ pem = '''\n{}''' }}]\n",
+                loadout_ca.pem
+            ),
+        )],
+        ignore: None,
+    };
+    let dir_path = camino::Utf8Path::from_path(dir.path()).expect("a UTF-8 path");
+
+    let cas = crate::no_project_trusted_cas(dir_path, None, &selected, Some(&global))
+        .expect("the CAs read")
+        .expect("the box trusts CAs");
+    let pems: Vec<&str> = cas.iter().map(|ca| ca.pem.as_str()).collect();
+    assert_eq!(
+        pems,
+        [
+            mfile::trusted_ca::canonical_pem(&loadout_ca.der),
+            mfile::trusted_ca::canonical_pem(&client_ca.der),
+        ]
+    );
+
+    // With neither, the box trusts none.
+    assert_eq!(
+        crate::no_project_trusted_cas(dir_path, None, &crate::SelectedLoadouts::default(), None)
+            .expect("nothing to read"),
+        None
+    );
 }

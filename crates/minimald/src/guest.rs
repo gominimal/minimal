@@ -566,6 +566,24 @@ pub fn enter_rootfs(device: &str) -> std::io::Result<()> {
 
     stage_self_exe();
 
+    // The guest's trust store takes each box's `trusted_cas` later, as plain
+    // file writes. The rootfs is read-only, so the store moves to the /run
+    // tmpfs now, before any build box binds it. Best-effort: a guest that
+    // cannot do this boots with the store it shipped, and a box's trusted
+    // CAs then reach only the box itself.
+    match install_writable_trust_store() {
+        Ok(copied) => tracing::info!(
+            copied,
+            dir = GUEST_TRUST_DIR,
+            "moved the guest's CA directory to a writable copy"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            "could not make the guest's CA directory writable; a box's trusted CAs \
+             reach only the box, never the guest's own fetches"
+        ),
+    }
+
     tracing::info!(device, "switched to upstream rootfs (pivot_root)");
     Ok(())
 }
@@ -1470,6 +1488,44 @@ fn install_resolv_conf(nameserver: std::net::Ipv4Addr) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Where the guest's CA directory lives after boot: a copy of the rootfs's
+/// own `/etc/ssl/certs` on the `/run` tmpfs, bound over it.
+const GUEST_TRUST_DIR: &str = "/run/minimal-trust/certs";
+
+/// Copies the read-only rootfs's CA directory to [`GUEST_TRUST_DIR`],
+/// following each link, and bind-mounts the copy over the directory, once
+/// at boot. Every later addition is then a plain file write that every
+/// mount namespace sees, a build box's fetch sandbox included, since it
+/// binds the guest's `/etc/ssl` after this. Returns how many files it
+/// copied.
+fn install_writable_trust_store() -> std::io::Result<usize> {
+    let certs = std::path::Path::new(crate::box_runtime::BOX_CA_DIR);
+    if !certs.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("the rootfs has no {}", certs.display()),
+        ));
+    }
+    let copied =
+        crate::trust_store::copy_dereferenced(certs, std::path::Path::new(GUEST_TRUST_DIR))?;
+    let src = CString::new(GUEST_TRUST_DIR).expect("no NUL in the trust dir");
+    let dst = CString::new(crate::box_runtime::BOX_CA_DIR).expect("no NUL in the CA dir");
+    // SAFETY: bind-mount with valid C paths, MS_BIND, and no fs-type/data.
+    let rc = unsafe {
+        libc::mount(
+            src.as_ptr(),
+            dst.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(copied)
 }
 
 /// Brings the guest's `lo` up: the interface every loopback address the guest

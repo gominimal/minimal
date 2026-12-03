@@ -26,7 +26,6 @@ fn record(mode: boxes::NetworkMode, egress: Option<boxes::EgressPolicy>) -> boxe
         bound_ports: std::collections::BTreeSet::new(),
         ends_with_run: false,
         sealed_deliveries: Vec::new(),
-        root_certificate: None,
         box_type: None,
         parent: None,
         project_root: None,

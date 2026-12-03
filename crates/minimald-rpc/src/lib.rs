@@ -650,10 +650,11 @@ pub struct BoxConfig {
     /// A daemon that predates the field ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sealed_deliveries: Vec<boxes::SealedDelivery>,
-    /// The Box Egress Proxy's root certificate, PEM-encoded, for the box to
-    /// trust. `None` until the proxy publishes the certificate
-    /// (<https://github.com/gominimal/minimal/issues/2437>), and the daemon
-    /// reads nothing from it yet.
+    /// The Box Egress Proxy's root certificate, PEM-encoded, as the client
+    /// read it from the proxy's published identity, for a box with a grant
+    /// the proxy serves. The daemon checks it against the published root,
+    /// and adds it to the stored spec's `infrastructure_cas` when the box
+    /// takes the proxy's interception. `None` for a box with no such grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_certificate: Option<String>,
     /// The client verb that asked for the box. The daemon stamps the

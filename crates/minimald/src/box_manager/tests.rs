@@ -2679,15 +2679,23 @@ async fn sealed_deliveries_ride_the_record_to_the_host_params() {
     );
 }
 
-/// BEP-011: the root certificate a create request carries rides the box's
-/// stored record, and a host launch takes it from there, so every launch,
-/// after a daemon restart included, adds it to the box's trust store. A box
-/// with no grant, or with steering `off`, gets none.
+/// The spec stored beside the box `id`, as JSON.
+async fn stored_spec_json(mngr: &BoxManagerHandle, id: SessionId) -> serde_json_lenient::Value {
+    let spec_path = mngr.box_events(id).await.unwrap().object.spec_path();
+    let bytes = std::fs::read(spec_path.as_utf8_path()).expect("the spec is stored");
+    serde_json_lenient::from_slice(&bytes).expect("the stored spec is JSON")
+}
+
+/// BEP-011: the proxy's root a create request carries joins the stored
+/// spec's `infrastructure_cas`, in canonical PEM, when the box declares a
+/// credentialed upstream, its steering is not `off`, and the root passed
+/// the published-root check. Every launch reads it from there, so the
+/// record keeps no copy. Any other box gets no anchor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn record_carries_the_root_certificate_to_the_launch() {
+async fn the_stored_spec_carries_the_interception_anchor() {
+    use crate::trust_store::tests::{ROOT_FIXTURE, ROOT_FIXTURE_MIXED};
     use boxes::core::bep::{BepSettings, Steering};
-    let (_state, _cache, mngr) = manager().await;
-    let pem = "-----BEGIN CERTIFICATE-----\nUk9PVA==\n-----END CERTIFICATE-----\n".to_string();
+    let (state, _cache, mngr) = manager().await;
     let grant_policy = |steering: Steering| boxes::BoxPolicy {
         credentialed_upstream: Some(boxes::CredentialedUpstream {
             bep: BepSettings {
@@ -2698,65 +2706,175 @@ async fn record_carries_the_root_certificate_to_the_launch() {
         }),
         ..Default::default()
     };
-    let created =
-        |name: &str, policy: boxes::BoxPolicy, root: Option<String>| minimald_rpc::BoxConfig {
-            name: Some(name.to_string()),
-            policy,
-            root_certificate: root,
-            ..sample_config()
-        };
+    let created = |policy: boxes::BoxPolicy, root: Option<&str>| minimald_rpc::BoxConfig {
+        policy,
+        root_certificate: root.map(str::to_owned),
+        ..as_task(unnamed_config())
+    };
+    // The root in another line layout is stored in canonical PEM.
+    let wrapped = ROOT_FIXTURE.replace('\n', "\r\n");
 
     let id = mngr
-        .create_session(
-            created("grant", grant_policy(Steering::ProxyEnv), Some(pem.clone())),
+        .create_box_with_spec(
+            created(grant_policy(Steering::ProxyEnv), Some(wrapped.as_str())),
+            Some(task_spec("grant", None)),
+            None,
             None,
         )
         .await
         .unwrap();
-    let record = mngr
-        .get_record(BoxKeyPredicate::Id(id))
-        .await
-        .unwrap()
-        .expect("the created box has a record");
-    assert_eq!(record.root_certificate.as_deref(), Some(pem.as_str()));
+    let stored = stored_spec_json(&mngr, id).await;
     assert_eq!(
-        crate::box_runtime::launch_root_certificate(&record).as_deref(),
-        Some(pem.as_str())
+        stored["infrastructure_cas"],
+        serde_json_lenient::json!([{ "pem": ROOT_FIXTURE }]),
+        "{stored}"
     );
-    // The stored record reads back with it, as a restarted daemon reads it.
-    let wire = serde_json_lenient::to_string(&record).unwrap();
-    let reread: boxes::Record = serde_json_lenient::from_str(&wire).unwrap();
-    assert_eq!(reread.root_certificate, record.root_certificate);
-
-    // Steering `off` keeps the root out, whatever the record holds.
-    let id = mngr
-        .create_session(
-            created("off", grant_policy(Steering::Off), Some(pem.clone())),
-            None,
-        )
-        .await
-        .unwrap();
+    assert!(stored.get("trusted_cas").is_none(), "{stored}");
+    let spec: mfile::spec::BoxSpec = serde_json_lenient::from_value(stored).unwrap();
+    assert_eq!(
+        crate::box_runtime::launch_trust_cas(Some(&spec)),
+        [ROOT_FIXTURE]
+    );
     let record = mngr
         .get_record(BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the created box has a record");
-    assert_eq!(crate::box_runtime::launch_root_certificate(&record), None);
-
-    // A box with no grant carries no root and gets none.
-    let id = mngr
-        .create_session(created("no-grant", Default::default(), None), None)
-        .await
-        .unwrap();
-    let record = mngr
-        .get_record(BoxKeyPredicate::Id(id))
-        .await
-        .unwrap()
-        .expect("the created box has a record");
-    assert_eq!(record.root_certificate, None);
-    assert_eq!(crate::box_runtime::launch_root_certificate(&record), None);
+    assert!(
+        crate::box_runtime::launch_system_cas(&record, Some(&spec)).is_empty(),
+        "the anchor never joins the VM's own store"
+    );
     let wire = serde_json_lenient::to_string(&record).unwrap();
     assert!(!wire.contains("root_certificate"), "{wire}");
+    assert!(!wire.contains("BEGIN CERTIFICATE"), "{wire}");
+
+    // Steering `off`, a box with no grant, and a create with no root get
+    // no anchor.
+    for (entry, config) in [
+        (
+            "off",
+            created(grant_policy(Steering::Off), Some(ROOT_FIXTURE)),
+        ),
+        ("no-grant", created(Default::default(), Some(ROOT_FIXTURE))),
+        ("no-root", created(grant_policy(Steering::ProxyEnv), None)),
+    ] {
+        let id = mngr
+            .create_box_with_spec(config, Some(task_spec(entry, None)), None, None)
+            .await
+            .unwrap();
+        let stored = stored_spec_json(&mngr, id).await;
+        assert!(
+            stored.get("infrastructure_cas").is_none(),
+            "{entry}: {stored}"
+        );
+    }
+
+    // A root that is not the published one passed no check: no anchor.
+    publish_root(state.path(), ROOT_FIXTURE_MIXED);
+    let id = mngr
+        .create_box_with_spec(
+            created(grant_policy(Steering::ProxyEnv), Some(ROOT_FIXTURE)),
+            Some(task_spec("foreign", None)),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let stored = stored_spec_json(&mngr, id).await;
+    assert!(stored.get("infrastructure_cas").is_none(), "{stored}");
+}
+
+/// A client never sets `infrastructure_cas`, and a `trusted_cas` item must
+/// be one CA certificate in canonical PEM: the create is refused with exit
+/// 3 before any record exists. A spec whose `trusted_cas` passes is stored
+/// with it, and the box's launches read it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn create_refuses_client_cas_the_daemon_does_not_take() {
+    use crate::trust_store::tests::ROOT_FIXTURE;
+    let (_state, _cache, mngr) = manager().await;
+    let with = |entry: &str, key: &str, value: serde_json_lenient::Value| {
+        let mut spec = task_spec(entry, None);
+        spec.as_object_mut()
+            .expect("a spec is an object")
+            .insert(key.to_owned(), value);
+        spec
+    };
+    let cases = [
+        (
+            with(
+                "infra",
+                "infrastructure_cas",
+                serde_json_lenient::json!([{ "pem": ROOT_FIXTURE }]),
+            ),
+            "The box spec carries `infrastructure_cas`.",
+        ),
+        (
+            with(
+                "garbage",
+                "trusted_cas",
+                serde_json_lenient::json!([{ "pem": ROOT_FIXTURE }, { "pem": "garbage" }]),
+            ),
+            "Item 2 of the box spec's `trusted_cas` is not a CA the box can trust",
+        ),
+        (
+            with(
+                "two-keys",
+                "trusted_cas",
+                serde_json_lenient::json!([{ "pem": ROOT_FIXTURE, "file": "ca.pem" }]),
+            ),
+            "Item 1 of the box spec's `trusted_cas` is not a CA the box can trust: \
+             it is not a table with one `pem` string.",
+        ),
+        (
+            with(
+                "not-canonical",
+                "trusted_cas",
+                serde_json_lenient::json!([{ "pem": ROOT_FIXTURE.replace('\n', "\r\n") }]),
+            ),
+            "it is not one certificate in canonical PEM",
+        ),
+        (
+            with("not-a-list", "trusted_cas", serde_json_lenient::json!("x")),
+            "The box spec's `trusted_cas` is not a list.",
+        ),
+    ];
+    for (spec, words) in cases {
+        let before = mngr.list_boxes(None).await.unwrap().len();
+        let err = mngr
+            .create_box_with_spec(as_task(unnamed_config()), Some(spec), None, None)
+            .await
+            .expect_err("the create is refused");
+        assert_eq!(
+            crate::box_manager::admission_refusal(&err),
+            Some(3),
+            "{err}"
+        );
+        let text = err.to_string();
+        assert!(text.starts_with("No box was created."), "{text}");
+        assert!(text.contains(words), "{text}");
+        assert_eq!(
+            mngr.list_boxes(None).await.unwrap().len(),
+            before,
+            "a refused create files no record"
+        );
+    }
+
+    let trusted = with(
+        "trusted",
+        "trusted_cas",
+        serde_json_lenient::json!([{ "pem": ROOT_FIXTURE }]),
+    );
+    let id = mngr
+        .create_box_with_spec(as_task(unnamed_config()), Some(trusted.clone()), None, None)
+        .await
+        .expect("a spec with a valid trusted CA creates its box");
+    let stored = stored_spec_json(&mngr, id).await;
+    assert_eq!(stored, trusted);
+    let spec: mfile::spec::BoxSpec = serde_json_lenient::from_value(stored).unwrap();
+    assert_eq!(
+        crate::box_runtime::launch_trust_cas(Some(&spec)),
+        [ROOT_FIXTURE]
+    );
 }
 
 /// BOX-012: a restart reaps the pending record and keeps the running one.

@@ -1681,12 +1681,23 @@ pub(crate) async fn run_entry(
     // BOX-068: the task's expanded entry rides on the contribution, and the
     // daemon composes the project's part of the box from it. One span
     // covers the expansion and the compose call that sends it.
+    // An open task's loadouts are layers of the expansion, as `min box
+    // spec` shows them, so the spec sent carries their keys, their
+    // `trusted_cas` among them.
+    let selected = crate::task_selected_loadouts(
+        global,
+        &upload_root,
+        &args.entry,
+        args.other.no_loadouts,
+        amended_policy.vars().ignore().clone(),
+    )?;
     let entry_span = tracing::info_span!("box_entry", box_type = boxes::TASK_BOX_TYPE);
     let expanded = entry_span.in_scope(|| {
         crate::task_box_entry(
             &upload_root,
             &args.entry,
             request.config.hooks_enabled,
+            &selected,
             Some(global),
         )
     })?;

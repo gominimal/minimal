@@ -754,7 +754,6 @@ mod tests {
             bound_ports: BTreeSet::new(),
             ends_with_run: false,
             sealed_deliveries: Vec::new(),
-            root_certificate: None,
             box_type: None,
             parent: parent.map(id),
             project_root: None,

@@ -33,6 +33,7 @@ pub mod telemetry_forward;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_harness;
 pub mod traced;
+mod trust_store;
 mod workspace_delta;
 
 /// Env var that the client must set (via `env_request`) before the SFTP

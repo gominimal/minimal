@@ -253,6 +253,8 @@ unicode-width = "0.2"
 url = "2" # keep in sync with reqwest
 uuid = { version = "1.24", features = ["v4", "v7", "serde"] }
 vt100 = { version = "0.16.2" }
+# Reads and checks the CA certificates a box trusts (`mfile::trusted_ca`).
+x509-parser = "0.18"
 zeroize = "1"
 zstd = "0.14"
 

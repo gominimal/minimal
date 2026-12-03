@@ -19554,12 +19554,17 @@ proof_bep_proxy_env_sets_node_use_env_proxy() {
 }
 
 # Trust-store proofs (BEP-011). A GitHub grant box gets the proxy's root in
-# its own CA bundle copy and in /etc/ssl/certs under its subject hash, and
-# the trust variables point at them. A box with no grant, from the same
-# packages, gets none of it. Both seeds add ca-certificates, so the grant
-# box's bundle holds the system roots beside the root.
+# its own CA bundle copy, in the file of all its added CAs, and in
+# /etc/ssl/certs as a file of its own linked under its subject hash, and the
+# trust variables point at them. The grant box adds no other CA, so the file
+# of all its added CAs holds the root alone. A box with no grant, from the
+# same packages, gets none of it. Both seeds add ca-certificates, so the
+# grant box's bundle holds the system roots beside the root.
 BEP_TRUST_BUNDLE=/etc/ssl/certs/ca-certificates.crt
-BEP_TRUST_ROOT=/etc/ssl/certs/minimal-box-egress-proxy-root.pem
+BEP_TRUST_ROOT=/etc/ssl/certs/minimal-box-cas.pem
+# The file of its own each added CA gets, which its subject-hash link names:
+# the first 16 hex digits of the certificate's SHA-256.
+BEP_TRUST_ONE_CA='minimal-box-ca-[0-9a-f]{16}\.pem'
 
 # Records case $1 as NOT RUN and returns 1 when this target cannot start a
 # GitHub grant box: the same gates as the sealed-value proof.
@@ -19667,8 +19672,8 @@ proof_bep_root_ca_present_in_box_trust_store() {
   fi
   # The hashed directory links the root under its subject hash.
   tp_hash="$(openssl x509 -noout -subject_hash -in "$WORK/$tp_case.root")"
-  if ! grep -Eq "^$tp_hash\.[0-9] ${BEP_TRUST_ROOT##*/}\$" "$WORK/$tp_case.links"; then
-    echo "::error::the grant box's /etc/ssl/certs has no link $tp_hash.N to ${BEP_TRUST_ROOT##*/}"
+  if ! grep -Eq "^$tp_hash\.[0-9] $BEP_TRUST_ONE_CA\$" "$WORK/$tp_case.links"; then
+    echo "::error::the grant box's /etc/ssl/certs has no link $tp_hash.N to a minimal-box-ca-*.pem file"
     echo "--- links ---"; cat "$WORK/$tp_case.links"
     fail
   fi
@@ -19695,8 +19700,8 @@ proof_bep_root_ca_absent_from_box_without_credentialed_upstream() {
     echo "::error::the box with no grant has a file at $BEP_TRUST_ROOT"
     fail
   fi
-  if grep -q " ${BEP_TRUST_ROOT##*/}\$" "$WORK/$ta_case.links"; then
-    echo "::error::the box with no grant links ${BEP_TRUST_ROOT##*/} in /etc/ssl/certs"
+  if grep -Eq " $BEP_TRUST_ONE_CA\$" "$WORK/$ta_case.links"; then
+    echo "::error::the box with no grant links a minimal-box-ca-*.pem file in /etc/ssl/certs"
     fail
   fi
   if [ -n "$ta_grant" ] && grep -qFf <(grep -v -- '-----' "$ta_grant") "$WORK/$ta_case.bundle"; then

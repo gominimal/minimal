@@ -15,7 +15,7 @@ pub mod box_types;
 pub mod duration;
 pub mod entry;
 mod error;
-pub use error::{EntryNameRule, Error, SpecKeyProblem};
+pub use error::{EntryNameRule, Error, SpecKeyProblem, TrustedCaProblem};
 pub mod expand;
 pub mod legacy;
 pub mod network;
@@ -26,6 +26,7 @@ mod project_composable;
 pub use project_composable::ProjectComposable;
 pub mod spec;
 mod tasks;
+pub mod trusted_ca;
 use serde::{Deserializer, Serializer};
 pub use tasks::{Task, TaskAction};
 
@@ -1141,6 +1142,9 @@ fn unknown_entry_keys(extra: &HashMap<String, toml::Value>) -> Vec<&str> {
         // BOX-206: the expansion refuses a retired variable key, so it is
         // not reported as unknown.
         .filter(|key| !expand::RETIRED_VAR_KEYS.contains(key))
+        // The expansion refuses `infrastructure_cas` with its own message
+        // too, so it is not reported as unknown either.
+        .filter(|key| *key != expand::INFRASTRUCTURE_CAS_KEY)
         .collect();
     keys.sort_unstable();
     keys
@@ -2913,6 +2917,7 @@ impl File {
                 !type_defaults
                     && !expand::is_spec_key(key)
                     && !expand::RETIRED_VAR_KEYS.contains(&key.as_str())
+                    && key.as_str() != expand::INFRASTRUCTURE_CAS_KEY
             })
             .map(|(key, _)| key.as_str())
             .collect();
@@ -5465,6 +5470,30 @@ mod tests {
 
         // Another unknown key in the same entry is still reported, alone.
         let task: Task = toml::from_str("exec = [\"true\"]\ntimeout = 90\ncolour = 1\n").unwrap();
+        assert_eq!(unknown_entry_keys(&task.extra), ["colour"]);
+    }
+
+    /// `infrastructure_cas` is refused by the expansion with its own
+    /// message, so the load does not also report it as an unknown field,
+    /// in `[defaults]`, `[defaults.session]`, `[session]` or a task.
+    #[test]
+    fn infrastructure_cas_is_not_reported_unknown() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MFILE_NAME),
+            "[defaults]\ninfrastructure_cas = []\n\n\
+             [defaults.session]\ninfrastructure_cas = []\n\n\
+             [tasks.lint]\nexec = [\"true\"]\ninfrastructure_cas = []\n",
+        )
+        .unwrap();
+
+        let capture = Diags::of(&File::from_dir(dir.path()).expect("the file loads"));
+
+        let out = capture.contents();
+        assert!(!out.contains("unknown fields"), "{out}");
+
+        let task: Task =
+            toml::from_str("exec = [\"true\"]\ninfrastructure_cas = []\ncolour = 1\n").unwrap();
         assert_eq!(unknown_entry_keys(&task.extra), ["colour"]);
     }
 

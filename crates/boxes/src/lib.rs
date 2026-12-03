@@ -1535,13 +1535,6 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sealed_deliveries: Vec<SealedDelivery>,
 
-    /// The Box Egress Proxy's root certificate, PEM-encoded, as the
-    /// creating client handed it for a grant box (BEP-011). Every host
-    /// launch adds it to the box's own trust store. `None` for a box with
-    /// no grant and a record that predates the field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root_certificate: Option<String>,
-
     /// The Box Type this box was created as (BOX-001): the type the
     /// creating verb names: [`SESSION_BOX_TYPE`] for every box
     /// `min session activate` creates, and [`TASK_BOX_TYPE`] for every box
@@ -3031,7 +3024,6 @@ mod tests {
             // No run ever minted these records, so none ends with one.
             ends_with_run: false,
             sealed_deliveries: Vec::new(),
-            root_certificate: None,
             box_type: None,
             parent: None,
             project_root: None,

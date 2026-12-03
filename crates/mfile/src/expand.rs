@@ -49,6 +49,7 @@ use crate::box_types::{
 use crate::entry::{BoxEntry, EntryTable};
 use crate::error::{EntryHeader, SpecKeyProblem};
 use crate::spec::{DECLARED_BY, HookDeclarer};
+use crate::trusted_ca::TrustedCaSource;
 
 /// The built-in Box Types. A `[defaults.<name>]` table for one of these,
 /// or for a project type, is that type's defaults, not a `[defaults]` key.
@@ -108,11 +109,14 @@ pub enum Layer {
     Loadouts,
     /// The creating command's command-line overrides.
     Overrides,
+    /// The client configuration (config.toml): its `trusted_cas`, which
+    /// joins every box whatever its `loadout_mode`.
+    ClientConfig,
 }
 
 impl Layer {
     /// Every layer, in the order the fold applies them (BOX-064).
-    pub const ORDER: [Layer; 7] = [
+    pub const ORDER: [Layer; 8] = [
         Layer::Upstream,
         Layer::TypeDefaults,
         Layer::Defaults,
@@ -120,6 +124,7 @@ impl Layer {
         Layer::Entry,
         Layer::Loadouts,
         Layer::Overrides,
+        Layer::ClientConfig,
     ];
 }
 
@@ -369,6 +374,48 @@ pub struct Layers {
     /// "store"` reference to its item (BOX-071). The client fills this
     /// from its own configuration, never from the project file.
     pub store_rules: BTreeMap<String, StoreRule>,
+    /// The `trusted_cas` items of the client configuration, the
+    /// organization's file and the user's together, as written: each a
+    /// table with one of `keychain`, `file` or `pem`. They form the
+    /// [`Layer::ClientConfig`] layer, which applies whatever the box's
+    /// `loadout_mode`. The client writes a relative `file` against the
+    /// directory of the config.toml that names it before it fills this.
+    pub client_trusted_cas: Vec<toml::Value>,
+    /// Reads the `keychain` and `file` items of `trusted_cas`. `None`
+    /// reads only `pem` items, and refuses any other.
+    pub trusted_ca_resolver: Option<CaResolver>,
+}
+
+/// Reads the certificates that a `keychain` or `file` item of a layer's
+/// `trusted_cas` names. The client implements it with the host's files and
+/// native store, so the fold does no I/O of its own.
+pub trait TrustedCaResolver: Send + Sync {
+    /// The bytes of each source `item` names: PEM text with one or more
+    /// certificates, or one DER certificate. `origin` is the layer that
+    /// names the item, which a relative `file` is relative to. Expansion
+    /// checks and rewrites what this returns.
+    ///
+    /// # Errors
+    ///
+    /// Why the item cannot be read, in the user's words.
+    fn resolve(&self, origin: &Origin, item: &TrustedCaSource) -> Result<Vec<Vec<u8>>, String>;
+}
+
+/// A shared [`TrustedCaResolver`], as [`Layers`] holds one. Two are equal
+/// when they are the same resolver.
+#[derive(Clone)]
+pub struct CaResolver(pub std::sync::Arc<dyn TrustedCaResolver>);
+
+impl std::fmt::Debug for CaResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CaResolver")
+    }
+}
+
+impl PartialEq for CaResolver {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// The layer of one selected loadout.
@@ -559,10 +606,22 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
         ordered.push((Origin::loadout(&l.name), &l.table));
     }
     ordered.push((Origin::of(Layer::Overrides), &layers.overrides));
+    let client = client_config_layer(layers);
+    ordered.push((Origin::of(Layer::ClientConfig), &client));
     check_project_declarers(entry, &ordered)?;
     // BOX-206, BOX-207: every layer sets its variables in one `env_vars`
     // table, under a POSIX-shaped name. Both are checked before the fold.
     check_var_tables(entry, &ordered, loadouts)?;
+    // Each layer's `trusted_cas` sources become one `pem` item per
+    // certificate before the fold, so the union is by certificate and each
+    // item keeps the layer that named it.
+    refuse_infrastructure_cas(entry, &ordered)?;
+    let resolved = resolve_trusted_cas(entry, &ordered, layers, unix_now())?;
+    let ordered: Vec<(Origin, &toml::Table)> = ordered
+        .iter()
+        .zip(&resolved)
+        .map(|((origin, table), own)| (origin.clone(), own.as_ref().unwrap_or(*table)))
+        .collect();
     let mut expansion = fold(&ordered);
     merge_vars(entry, &ordered, &layers.host_vars, &mut expansion)?;
     secret_name_warnings(entry, loadouts, &mut expansion);
@@ -741,6 +800,166 @@ fn refuse_store_authorities(
         }
     }
     Ok(())
+}
+
+/// The key of the CAs a box trusts.
+pub const TRUSTED_CAS_KEY: &str = "trusted_cas";
+
+/// The key of the CAs the box's provider adds. No layer sets it.
+pub const INFRASTRUCTURE_CAS_KEY: &str = "infrastructure_cas";
+
+/// The [`Layer::ClientConfig`] layer: the client configuration's
+/// `trusted_cas`, and nothing else. Empty when it lists none.
+fn client_config_layer(layers: &Layers) -> toml::Table {
+    let mut table = toml::Table::new();
+    if !layers.client_trusted_cas.is_empty() {
+        table.insert(
+            TRUSTED_CAS_KEY.to_owned(),
+            toml::Value::Array(layers.client_trusted_cas.clone()),
+        );
+    }
+    table
+}
+
+/// The time now, in seconds since the Unix epoch, that each trusted CA's
+/// validity is checked against.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Refuses a layer that sets `infrastructure_cas`, which only the box's
+/// provider adds: the first in layer order. Exits 3.
+fn refuse_infrastructure_cas(
+    entry: &BoxEntry,
+    ordered: &[(Origin, &toml::Table)],
+) -> Result<(), Error> {
+    match ordered
+        .iter()
+        .find(|(_, layer)| layer.contains_key(INFRASTRUCTURE_CAS_KEY))
+    {
+        Some((origin, _)) => Err(Error::InfrastructureCasSet {
+            layer: layer_words(entry, Some(origin)),
+            in_project_file: in_project_file(Some(origin)),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Whether `layer` may add to `trusted_cas`: the project's layers, a
+/// selected loadout and the client configuration. A Box Type's defaults
+/// and the command line may not.
+fn may_trust_cas(layer: Layer) -> bool {
+    !matches!(layer, Layer::TypeDefaults | Layer::Overrides)
+}
+
+/// Each layer of `ordered` with its `trusted_cas` read: one `{ pem = ... }`
+/// item for each certificate its sources hold, each once, in the order of
+/// the sources and then of the certificates in each. `None` for a layer
+/// that sets no `trusted_cas`, which the fold reads as it is.
+///
+/// A `pem` item is read as it is. A `keychain` or `file` item is read by
+/// [`Layers::trusted_ca_resolver`]. Each certificate must be a CA within its
+/// validity at `now`, and is written in canonical PEM.
+fn resolve_trusted_cas(
+    entry: &BoxEntry,
+    ordered: &[(Origin, &toml::Table)],
+    layers: &Layers,
+    now: i64,
+) -> Result<Vec<Option<toml::Table>>, Error> {
+    let mut out = Vec::with_capacity(ordered.len());
+    for (origin, layer) in ordered {
+        let Some(value) = layer.get(TRUSTED_CAS_KEY) else {
+            out.push(None);
+            continue;
+        };
+        let words = || layer_words(entry, Some(origin));
+        if !may_trust_cas(origin.layer) {
+            return Err(Error::TrustedCasNotHere {
+                layer: words(),
+                in_project_file: in_project_file(Some(origin)),
+            });
+        }
+        let toml::Value::Array(items) = value else {
+            return Err(Error::InvalidSpecKey {
+                key: TRUSTED_CAS_KEY.to_owned(),
+                layer: words(),
+                problem: SpecKeyProblem::WrongShape {
+                    expected: Shape::List.words(),
+                    found: value_words(value),
+                },
+                in_project_file: in_project_file(Some(origin)),
+            });
+        };
+        let mut pems: Vec<String> = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            let refused = |problem: crate::TrustedCaProblem| Error::TrustedCaRefused {
+                layer: words(),
+                item: index + 1,
+                problem,
+                in_project_file: in_project_file(Some(origin)),
+            };
+            let source = TrustedCaSource::from_value(item)
+                .map_err(|why| refused(crate::TrustedCaProblem::Item(why)))?;
+            let texts = match (&source, &layers.trusted_ca_resolver) {
+                (TrustedCaSource::Pem(text), _) => vec![text.as_bytes().to_vec()],
+                (_, Some(resolver)) => resolver.0.resolve(origin, &source).map_err(|why| {
+                    refused(crate::TrustedCaProblem::Unread {
+                        source: source.words(),
+                        why,
+                    })
+                })?,
+                (_, None) => {
+                    return Err(refused(crate::TrustedCaProblem::Unread {
+                        source: source.words(),
+                        why: "this command reads only `pem` items".to_owned(),
+                    }));
+                }
+            };
+            for text in texts {
+                let canonical =
+                    crate::trusted_ca::canonical_cas(&text, now).map_err(|problem| {
+                        refused(crate::TrustedCaProblem::Invalid {
+                            source: source.words(),
+                            problem,
+                        })
+                    })?;
+                for pem in canonical {
+                    if !pems.contains(&pem) {
+                        pems.push(pem);
+                    }
+                }
+            }
+        }
+        let mut table = (*layer).clone();
+        let items = pems
+            .into_iter()
+            .map(|pem| {
+                let mut item = toml::Table::new();
+                item.insert("pem".to_owned(), toml::Value::String(pem));
+                toml::Value::Table(item)
+            })
+            .collect();
+        table.insert(TRUSTED_CAS_KEY.to_owned(), toml::Value::Array(items));
+        out.push(Some(table));
+    }
+    Ok(out)
+}
+
+/// The `pem` of each `trusted_cas` item of an expanded spec, in list
+/// order. `None` when the spec has no `trusted_cas` list.
+#[must_use]
+pub fn trusted_ca_pems(spec: &toml::Table) -> Option<Vec<String>> {
+    spec.get(TRUSTED_CAS_KEY)
+        .and_then(toml::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("pem").and_then(toml::Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        })
 }
 
 /// The one spec key `upstream` that the `[upstream]` table sets. It is the
@@ -1245,6 +1464,7 @@ fn var_place(
             (None, loadout_file(name, path))
         }
         Layer::Overrides => (None, "a command-line flag".to_owned()),
+        Layer::ClientConfig => (None, "config.toml".to_owned()),
     }
 }
 
@@ -1473,7 +1693,7 @@ fn secret_name_warnings(entry: &BoxEntry, loadouts: &[LoadoutLayer], expansion: 
                 .iter()
                 .find(|l| origin.loadout.as_deref() == Some(l.name.as_str()))
                 .and_then(|l| l.path.clone()),
-            Layer::Overrides => None,
+            Layer::Overrides | Layer::ClientConfig => None,
             Layer::TypeDefaults
                 if BUILTIN_BOX_TYPES.contains(&origin.box_type.as_deref().unwrap_or_default()) =>
             {
@@ -1762,6 +1982,7 @@ const SPEC_KEYS: &[(&str, Shape)] = &[
     ("secrets", Shape::Table),
     ("state_key", Shape::Str),
     ("timeout", Shape::Duration),
+    ("trusted_cas", Shape::List),
     ("type", Shape::Str),
     ("upstream", Shape::Table),
     ("volumes", Shape::StrList),
@@ -1891,7 +2112,7 @@ fn in_project_file(origin: Option<&Origin>) -> bool {
     };
     match origin.layer {
         Layer::Upstream | Layer::Defaults | Layer::DefaultsType | Layer::Entry => true,
-        Layer::Loadouts | Layer::Overrides => false,
+        Layer::Loadouts | Layer::Overrides | Layer::ClientConfig => false,
         Layer::TypeDefaults => {
             !BUILTIN_BOX_TYPES.contains(&origin.box_type.as_deref().unwrap_or_default())
         }
@@ -1930,6 +2151,7 @@ fn layer_words(entry: &BoxEntry, origin: Option<&Origin>) -> String {
             None => "a selected loadout".to_owned(),
         },
         Layer::Overrides => "a command-line flag".to_owned(),
+        Layer::ClientConfig => "config.toml".to_owned(),
     }
 }
 
@@ -2270,6 +2492,7 @@ mod tests {
                 Layer::Entry,
                 Layer::Loadouts,
                 Layer::Overrides,
+                Layer::ClientConfig,
             ]
         );
         let file = r#"
@@ -3706,16 +3929,39 @@ mod tests {
 
     /// A selected-loadouts layer that sets each part a loadout carries.
     fn whole_loadout() -> toml::Table {
-        table(
+        let mut t = table(
             "packages = [\"zellij\"]\n\
              patches = { \"~/.bashrc\" = \"alias l=ls\" }\n\
              env_vars = { EDITOR = \"hx\" }\n\
              lifecycle_hooks = [{ on = \"start\", run = \"echo hi\" }]\n",
-        )
+        );
+        t.insert(
+            TRUSTED_CAS_KEY.to_owned(),
+            toml::Value::Array(vec![pem_item(&LOADOUT_CA)]),
+        );
+        t
+    }
+
+    /// The CA that [`whole_loadout`] trusts, as PEM.
+    static LOADOUT_CA: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| crate::trusted_ca::test_certs::root("Loadout CA").pem);
+
+    /// A `trusted_cas` item `{ pem = <pem> }`.
+    fn pem_item(pem: &str) -> toml::Value {
+        toml::Value::Table(toml::Table::from_iter([(
+            "pem".to_owned(),
+            toml::Value::String(pem.to_owned()),
+        )]))
     }
 
     /// The keys of [`whole_loadout`].
-    const LOADOUT_KEYS: [&str; 4] = ["packages", "patches", "env_vars", "lifecycle_hooks"];
+    const LOADOUT_KEYS: [&str; 5] = [
+        "packages",
+        "patches",
+        "env_vars",
+        "lifecycle_hooks",
+        TRUSTED_CAS_KEY,
+    ];
 
     /// Asserts that `expansion` carries no part of [`whole_loadout`].
     fn assert_no_loadout(expansion: &Expansion, what: &str) {
@@ -5357,6 +5603,396 @@ mod tests {
         assert_eq!(
             file_export_paths(&ok.spec),
             vec!["dist/out.txt".to_owned(), "./reports".to_owned()]
+        );
+    }
+
+    // --- trusted_cas -----------------------------------------------------
+
+    use crate::trusted_ca::test_certs::{params, root, self_signed};
+    use crate::trusted_ca::{CaProblem, canonical_pem};
+
+    /// The `pem` of each `trusted_cas` item of `e`, and the origin of each.
+    fn trusted(e: &Expansion) -> (Vec<String>, Vec<Origin>) {
+        let pems = trusted_ca_pems(&e.spec).unwrap_or_default();
+        let origins = match e.report.values.get(TRUSTED_CAS_KEY) {
+            Some(ValueOrigin::List(origins)) => origins.clone(),
+            None => Vec::new(),
+            other => panic!("a list origin: {other:?}"),
+        };
+        assert_eq!(pems.len(), origins.len(), "one origin for each item");
+        (pems, origins)
+    }
+
+    /// A resolver that reads each `file` and `keychain` item from a map, by
+    /// the item's name, and records the layer of each read.
+    #[derive(Default)]
+    struct MapResolver {
+        texts: BTreeMap<String, Vec<u8>>,
+        asked: std::sync::Mutex<Vec<(Layer, String)>>,
+    }
+
+    impl TrustedCaResolver for MapResolver {
+        fn resolve(&self, origin: &Origin, item: &TrustedCaSource) -> Result<Vec<Vec<u8>>, String> {
+            let name = match item {
+                TrustedCaSource::File(n) | TrustedCaSource::Keychain(n) => n.clone(),
+                TrustedCaSource::Pem(_) => panic!("a pem item is read without the resolver"),
+            };
+            self.asked
+                .lock()
+                .unwrap()
+                .push((origin.layer, name.clone()));
+            self.texts
+                .get(&name)
+                .map(|t| vec![t.clone()])
+                .ok_or_else(|| format!("no such file: {name}"))
+        }
+    }
+
+    // Each layer's sources become one canonical `pem` item for each
+    // certificate before the fold. The lists add up in layer order, each
+    // certificate once, and each item keeps the layer that named it: the
+    // project, an open box's loadout and the client configuration.
+    #[test]
+    fn trusted_cas_add_up_one_item_per_certificate() {
+        let [a, b, c, d] = ["A", "B", "C", "D"].map(root);
+        let file = format!(
+            "[defaults]\ntrusted_cas = [{{ pem = '''{a}''' }}]\n\
+             [sessions.dev]\ntrusted_cas = [{{ file = \"bundle.pem\" }}, {{ pem = '''{a}''' }}]\n",
+            a = a.pem
+        );
+        let mut loadout = toml::Table::new();
+        loadout.insert(
+            TRUSTED_CAS_KEY.to_owned(),
+            toml::Value::Array(vec![pem_item(&c.pem), pem_item(&b.pem)]),
+        );
+        let resolver = std::sync::Arc::new(MapResolver {
+            texts: BTreeMap::from([
+                // A PEM bundle and a DER certificate.
+                (
+                    "bundle.pem".to_owned(),
+                    format!("{}{}", a.pem, b.pem).into_bytes(),
+                ),
+                ("Corp Root".to_owned(), d.der.clone()),
+            ]),
+            ..MapResolver::default()
+        });
+        let (entry, layers) = typed_layers(&file, "dev", |l| {
+            l.loadouts = one(loadout);
+            l.client_trusted_cas = vec![
+                toml::Value::Table(table("keychain = \"Corp Root\"")),
+                pem_item(&a.pem),
+            ];
+            l.trusted_ca_resolver = Some(CaResolver(resolver.clone()));
+        });
+        let e = expand(&entry, &layers).expect("expands");
+        let (pems, origins) = trusted(&e);
+        assert_eq!(
+            pems,
+            [&a, &b, &c, &d].map(|m| canonical_pem(&m.der)).to_vec(),
+            "layer order, then the order in each source, each once"
+        );
+        assert_eq!(
+            origins,
+            vec![
+                Origin::of(Layer::Defaults),
+                Origin::of(Layer::Entry),
+                Origin::loadout("l"),
+                Origin::of(Layer::ClientConfig),
+            ]
+        );
+        assert_eq!(
+            *resolver.asked.lock().unwrap(),
+            vec![
+                (Layer::Entry, "bundle.pem".to_owned()),
+                (Layer::ClientConfig, "Corp Root".to_owned()),
+            ]
+        );
+        // Each item is a table with its `pem` alone.
+        for item in e.spec[TRUSTED_CAS_KEY].as_array().unwrap() {
+            assert_eq!(item.as_table().map(toml::Table::len), Some(1));
+        }
+        // The same layers give the same bytes.
+        let again = expand(&entry, &layers).expect("expands");
+        assert_eq!(e.spec_bytes().unwrap(), again.spec_bytes().unwrap());
+    }
+
+    // A sealed box takes no loadout's CAs. The client configuration's CAs
+    // join every box, whatever its `loadout_mode`.
+    #[test]
+    fn client_cas_join_a_sealed_box_and_loadout_cas_do_not() {
+        let client = root("Client");
+        let file = "[sessions.locked]\nloadout_mode = \"sealed\"\n\
+                    [sessions.dev]\nloadout_mode = \"open\"\n";
+        for (name, want) in [("locked", 1), ("dev", 2)] {
+            let (entry, layers) = typed_layers(file, name, |l| {
+                l.loadouts = one(whole_loadout());
+                l.client_trusted_cas = vec![pem_item(&client.pem)];
+            });
+            let e = expand(&entry, &layers).expect("expands");
+            let (pems, origins) = trusted(&e);
+            assert_eq!(pems.len(), want, "{name}");
+            assert_eq!(pems.last(), Some(&canonical_pem(&client.der)), "{name}");
+            assert_eq!(
+                origins.last(),
+                Some(&Origin::of(Layer::ClientConfig)),
+                "{name}"
+            );
+            assert_eq!(
+                origins.iter().any(|o| o.layer == Layer::Loadouts),
+                name == "dev",
+                "{name}"
+            );
+        }
+    }
+
+    // A Box Type's defaults and the command line cannot add a CA.
+    #[test]
+    fn type_defaults_and_overrides_cannot_trust_cas() {
+        let ca = root("A");
+        let mut with_ca = toml::Table::new();
+        with_ca.insert(
+            TRUSTED_CAS_KEY.to_owned(),
+            toml::Value::Array(vec![pem_item(&ca.pem)]),
+        );
+        let file = "[sessions.dev]\n";
+        let cases: [(Layers, &str, bool); 3] = [
+            (
+                Layers {
+                    type_defaults: vec![("session".to_owned(), with_ca.clone())],
+                    ..Layers::default()
+                },
+                "the built-in `session` box type sets `trusted_cas`.",
+                false,
+            ),
+            (
+                Layers {
+                    type_defaults: vec![("ci".to_owned(), with_ca.clone())],
+                    ..Layers::default()
+                },
+                "the `defaults` table of `[box_types.ci]` sets `trusted_cas`.",
+                true,
+            ),
+            (
+                Layers {
+                    overrides: with_ca.clone(),
+                    ..Layers::default()
+                },
+                "a command-line flag sets `trusted_cas`.",
+                false,
+            ),
+        ];
+        for (layers, start, in_project) in cases {
+            let err = expand_in(file, "dev", layers).expect_err("refused");
+            assert!(matches!(err, Error::TrustedCasNotHere { .. }), "{err:?}");
+            assert_eq!(err.exit_code(), Some(3));
+            assert_eq!(err.is_in_project_file(), in_project, "{err}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{start} Only minimal.toml, a loadout and config.toml add \
+                     trusted CAs. Remove the key, and list the CA in one of those."
+                )
+            );
+        }
+    }
+
+    // No layer sets `infrastructure_cas`: the box's provider adds it.
+    #[test]
+    fn infrastructure_cas_is_refused_from_every_layer() {
+        let ca = root("A");
+        let mut infra = toml::Table::new();
+        infra.insert(
+            INFRASTRUCTURE_CAS_KEY.to_owned(),
+            toml::Value::Array(vec![pem_item(&ca.pem)]),
+        );
+        let file = format!(
+            "[sessions.dev]\nloadout_mode = \"open\"\n\n[sessions.own]\ninfrastructure_cas = [{{ pem = '''{}''' }}]\n\
+             [sessions.def]\n",
+            ca.pem
+        );
+        let def_file = format!("{file}[defaults.session]\ninfrastructure_cas = []\n");
+        let cases: Vec<(&str, &str, Layers, &str, bool)> = vec![
+            (
+                file.as_str(),
+                "own",
+                Layers::default(),
+                "`[sessions.own]` in minimal.toml",
+                true,
+            ),
+            (
+                def_file.as_str(),
+                "def",
+                Layers::default(),
+                "`[defaults.session]` in minimal.toml",
+                true,
+            ),
+            (
+                file.as_str(),
+                "dev",
+                Layers {
+                    loadouts: one(infra.clone()),
+                    ..Layers::default()
+                },
+                "the loadout `l`",
+                false,
+            ),
+            (
+                file.as_str(),
+                "dev",
+                Layers {
+                    overrides: infra.clone(),
+                    ..Layers::default()
+                },
+                "a command-line flag",
+                false,
+            ),
+            (
+                file.as_str(),
+                "dev",
+                Layers {
+                    type_defaults: vec![("session".to_owned(), infra.clone())],
+                    ..Layers::default()
+                },
+                "the built-in `session` box type",
+                false,
+            ),
+        ];
+        for (file, name, layers, layer, in_project) in cases {
+            let err = expand_in(file, name, layers).expect_err("refused");
+            assert!(matches!(err, Error::InfrastructureCasSet { .. }), "{err:?}");
+            assert_eq!(err.exit_code(), Some(3), "{layer}");
+            assert_eq!(err.is_in_project_file(), in_project, "{layer}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{layer} sets `infrastructure_cas`. `infrastructure_cas` is \
+                     added by the box's provider; no minimal.toml, loadout or \
+                     configuration may set it. Remove the key. To have the box \
+                     trust a CA, list it in `trusted_cas`."
+                )
+            );
+        }
+    }
+
+    // An item that names no single source, one that cannot be read, and
+    // one that holds no valid CA are each refused, naming the item and its
+    // layer.
+    #[test]
+    fn a_bad_trusted_ca_item_is_refused_exit3() {
+        let leaf = self_signed(params("leaf", false, (2020, 1, 1), (2040, 1, 1)));
+        let old = self_signed(params("old", true, (2010, 1, 1), (2011, 1, 1)));
+        let resolver = CaResolver(std::sync::Arc::new(MapResolver {
+            texts: BTreeMap::from([("leaf.pem".to_owned(), leaf.pem.clone().into_bytes())]),
+            ..MapResolver::default()
+        }));
+        let entry_with = |items: &str| format!("[sessions.dev]\ntrusted_cas = {items}\n");
+        let with_resolver = || Layers {
+            trusted_ca_resolver: Some(resolver.clone()),
+            ..Layers::default()
+        };
+        let cases: Vec<(String, Layers, String)> = vec![
+            (
+                entry_with("[{ file = \"a\", pem = \"b\" }]"),
+                Layers::default(),
+                "Item 1 of `trusted_cas` in `[sessions.dev]` in minimal.toml must set \
+                 exactly one of `keychain`, `file` or `pem`, and sets none or more than \
+                 one. Write the item as one of `{ keychain = \"<name>\" }`, \
+                 `{ file = \"<path>\" }` or `{ pem = \"<text>\" }`."
+                    .to_owned(),
+            ),
+            (
+                entry_with("[{ path = \"a\" }]"),
+                Layers::default(),
+                "Item 1 of `trusted_cas` in `[sessions.dev]` in minimal.toml sets `path`, \
+                 but an item sets only one of `keychain`, `file` or `pem`. Write the item \
+                 as one of `{ keychain = \"<name>\" }`, `{ file = \"<path>\" }` or \
+                 `{ pem = \"<text>\" }`."
+                    .to_owned(),
+            ),
+            (
+                entry_with("[{ file = \"leaf.pem\" }]"),
+                Layers::default(),
+                "`[sessions.dev]` in minimal.toml trusts `file = \"leaf.pem\"` in \
+                 `trusted_cas`, which cannot be read: this command reads only `pem` \
+                 items. Fix the item or remove it."
+                    .to_owned(),
+            ),
+            (
+                entry_with("[{ keychain = \"Missing\" }]"),
+                with_resolver(),
+                "`[sessions.dev]` in minimal.toml trusts `keychain = \"Missing\"` in \
+                 `trusted_cas`, which cannot be read: no such file: Missing. Fix the \
+                 item or remove it."
+                    .to_owned(),
+            ),
+            (
+                entry_with("[{ file = \"leaf.pem\" }]"),
+                with_resolver(),
+                "`[sessions.dev]` in minimal.toml trusts `file = \"leaf.pem\"` in \
+                 `trusted_cas`, but the certificate `CN=leaf` is not a CA certificate \
+                 (its basic constraints do not say `CA:TRUE`). Each item must hold only \
+                 CA certificates that are valid now. Fix the item or remove it."
+                    .to_owned(),
+            ),
+            (
+                entry_with(&format!("[{{ pem = '''{}''' }}]", old.pem)),
+                Layers::default(),
+                "`[sessions.dev]` in minimal.toml trusts a `pem` item in `trusted_cas`, \
+                 but the certificate `CN=old` expired at 2011-01-01T00:00:00Z. Each item \
+                 must hold only CA certificates that are valid now. Fix the item or \
+                 remove it."
+                    .to_owned(),
+            ),
+        ];
+        for (file, layers, msg) in cases {
+            let err = expand_in(&file, "dev", layers).expect_err("refused");
+            assert!(matches!(err, Error::TrustedCaRefused { .. }), "{err:?}");
+            assert_eq!(err.exit_code(), Some(3), "{msg}");
+            assert!(err.is_in_project_file(), "{msg}");
+            assert_eq!(err.to_string(), msg);
+        }
+
+        // A private key in a `pem` item is refused as such.
+        let ca = root("A");
+        let file = entry_with(&format!(
+            "[{{ pem = '''{}{}''' }}]",
+            ca.pem,
+            ca.key.serialize_pem()
+        ));
+        let err = expand_in(&file, "dev", Layers::default()).expect_err("refused");
+        assert!(
+            matches!(
+                &err,
+                Error::TrustedCaRefused {
+                    problem: crate::TrustedCaProblem::Invalid {
+                        problem: CaProblem::NotCertificate(_),
+                        ..
+                    },
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+
+        // A loadout's or the client configuration's bad item does not say
+        // that minimal.toml fails to load.
+        let (entry, layers) = typed_layers("[sessions.dev]\n", "dev", |l| {
+            l.client_trusted_cas = vec![toml::Value::String("ca.pem".to_owned())];
+        });
+        let err = expand(&entry, &layers).expect_err("refused");
+        assert!(!err.is_in_project_file());
+        assert!(
+            err.to_string()
+                .starts_with("Item 1 of `trusted_cas` in config.toml is a string, but"),
+            "{err}"
+        );
+
+        // A `trusted_cas` that is not a list is refused as a wrong shape.
+        let err =
+            expand_in(&entry_with("\"ca.pem\""), "dev", Layers::default()).expect_err("refused");
+        assert!(
+            matches!(&err, Error::InvalidSpecKey { key, .. } if key == TRUSTED_CAS_KEY),
+            "{err:?}"
         );
     }
 }

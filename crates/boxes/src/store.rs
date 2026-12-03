@@ -2527,7 +2527,6 @@ mod tests {
             // a dropped marker would strand a run box on resume (NET-131).
             ends_with_run: true,
             sealed_deliveries: Vec::new(),
-            root_certificate: None,
             // Set, so a field dropped on write shows up as a diff: `None` is
             // the serde default of all three.
             box_type: Some(crate::SESSION_BOX_TYPE.to_string()),
