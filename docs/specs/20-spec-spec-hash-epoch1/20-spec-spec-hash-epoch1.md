@@ -91,10 +91,13 @@ edge names, inline or by reference. A replace-on-cycle edge enters an
 encoding as every edge does: by its target's key, or by its target's
 member digest where the target is a member of the same cycle. Its target
 is never such a member. An inline `replace_on_cycle` spec names only
-other `replace_on_cycle` specs (EPOCH-035), and a reference in that
-position must meet the same constraint: the closure of its target does
-not reach the cycle. So a replace-on-cycle edge always enters by its
-target's key, which exists before the cycle is keyed.
+other `replace_on_cycle` specs (EPOCH-035), so for the inline form a
+replace-on-cycle edge always enters by its target's key, which exists
+before the cycle is keyed. A reference in that position is meant to meet
+the same constraint (the closure of its target does not reach the
+cycle), but no requirement enforces that yet: it is pending on the open
+question below, and until it closes this paragraph holds for the inline
+form only.
 The **epoch-1 context** is the Blake3 `derive_key` context string
 `minimal.dev spec-hash epoch 1`.
 
