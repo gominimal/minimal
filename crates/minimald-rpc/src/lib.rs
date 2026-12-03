@@ -3611,6 +3611,10 @@ pub struct ShowBoxResponse {
     /// predates the field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub missing_build_row: bool,
+    /// Whether a release before Minimal 0.8 created the box, so it has no
+    /// stored spec (#3936). `false` from a daemon that predates the field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub created_before_0_8: bool,
 }
 
 impl OneshotSshRpc for ShowBox {
@@ -4948,6 +4952,7 @@ mod box_listing_tests {
             }],
             disk_bytes: Some(4096),
             missing_build_row: false,
+            created_before_0_8: false,
         };
         let bytes = serde_json_lenient::to_vec(&Errorable::Ok(show.clone())).unwrap();
         match serde_json_lenient::from_slice::<Errorable<ShowBoxResponse>>(&bytes).unwrap() {

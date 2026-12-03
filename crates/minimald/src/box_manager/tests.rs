@@ -9178,6 +9178,152 @@ async fn legacy_record_lists_and_reads_missing_name_fields_as_absent() {
     assert_eq!(shown.record, *listed);
 }
 
+/// Rewrites box `id`'s `record.json` under `state` with only the keys a
+/// Minimal 0.7 record carries: `project_path`, and none of `project_root`,
+/// `project_name`, `entry`, `box_type`, `parent` or `name_origin`.
+fn rewrite_as_v07_record(state: &std::path::Path, id: SessionId) {
+    const V07_KEYS: [&str; 15] = [
+        "id",
+        "name",
+        "username",
+        "project_path",
+        "network",
+        "policy",
+        "status",
+        "hooks_enabled",
+        "box_addresses",
+        "task_addresses",
+        "box_id",
+        "host_ip_enforcement",
+        "host_row_bound",
+        "bound_ports",
+        "attrs",
+    ];
+    let path = record_file(state, id);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut value: serde_json_lenient::Value = serde_json_lenient::from_str(&text).unwrap();
+    let object = value.as_object_mut().unwrap();
+    object.retain(|key, _| V07_KEYS.contains(&key.as_str()));
+    assert!(object.contains_key("project_path"), "{object:?}");
+    std::fs::write(&path, serde_json_lenient::to_vec(&value).unwrap()).unwrap();
+}
+
+/// #3936: the daemon start completes the record of a box that Minimal 0.7
+/// created. The project root is the record's project path, the project
+/// name is the root directory's name, a session's entry is `default`, and
+/// a task's entry is the declared task its `task-<stem>-<hex>` name maps
+/// back to. The record says a release before 0.8 created it. A second
+/// start changes nothing, and the box lists in its project's scoped
+/// listing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrade_completes_record_of_box_from_0_7() {
+    let (state, cache, mngr) = manager().await;
+    let project = TempDir::new().unwrap();
+    let root = HostAbsPath::try_new(project.path().to_str().unwrap()).unwrap();
+    std::fs::write(
+        project.path().join("minimal.toml"),
+        "[tasks.check_all]\ncommand = \"true\"\n[tasks.build]\ncommand = \"true\"\n",
+    )
+    .unwrap();
+    let in_project = |name: &str| {
+        let mut config = sample_config();
+        config.name = Some(name.to_string());
+        config.project_path = root.clone();
+        config.project_root = None;
+        config
+    };
+    let session = create_active_session_with(&mngr, in_project("webapp")).await;
+    let task = create_active_session_with(&mngr, in_project("task-check-all-9c1e")).await;
+    let unmatched = create_active_session_with(&mngr, in_project("task-lint-0b3d")).await;
+    // A box that already has a root is left as it is.
+    let rooted =
+        create_active_session_with(&mngr, rooted_config("rooted", "/home/dev/elsewhere")).await;
+    drop(mngr);
+    for id in [session, task, unmatched] {
+        rewrite_as_v07_record(state.path(), id);
+    }
+    // The rooted box keeps its root but loses its project name and entry.
+    let path = record_file(state.path(), rooted);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut value: serde_json_lenient::Value = serde_json_lenient::from_str(&text).unwrap();
+    let object = value.as_object_mut().unwrap();
+    object.remove("project_name");
+    object.remove("entry");
+    std::fs::write(&path, serde_json_lenient::to_vec(&value).unwrap()).unwrap();
+
+    let mngr = manager_over(state.path(), cache.path()).await;
+    let project_name = boxes::box_name::project_name_of_dir(root.as_str());
+    for (id, entry) in [
+        (session, Some("default")),
+        (task, Some("check_all")),
+        (unmatched, None),
+    ] {
+        let record = stored_record(&mngr, id).await;
+        assert_eq!(record.project_root.as_ref(), Some(&root), "{record:?}");
+        assert_eq!(record.project_name.as_deref(), Some(project_name.as_str()));
+        assert_eq!(record.entry.as_deref(), entry, "{record:?}");
+        assert!(record.created_before_0_8, "{record:?}");
+        // Every 0.7 box keeps the type BOX-003 gave it, task boxes included,
+        // and the terminal that type gives (architecture.md lines 980-983).
+        assert_eq!(
+            record.box_type.as_deref(),
+            Some(boxes::SESSION_BOX_TYPE),
+            "{record:?}"
+        );
+        assert!(
+            crate::box_manager::record_has_pty(&record, None),
+            "{record:?}"
+        );
+        assert_eq!(record.name_origin, boxes::NameOrigin::Written);
+        let shown = mngr.show_box(id).await.unwrap().expect("retained");
+        assert_eq!(shown.record.project_root.as_ref(), Some(&root));
+        assert_eq!(
+            shown.record.project_name.as_deref(),
+            Some(project_name.as_str())
+        );
+        assert_eq!(shown.record.entry.as_deref(), entry);
+        assert!(shown.created_before_0_8);
+    }
+    let record = stored_record(&mngr, rooted).await;
+    assert_eq!(
+        record.project_root,
+        Some(HostAbsPath::try_new("/home/dev/elsewhere").unwrap())
+    );
+    assert_eq!(
+        record.project_name, None,
+        "a record with a root is left alone"
+    );
+    assert_eq!(record.entry, None, "a record with a root is left alone");
+    assert!(!record.created_before_0_8);
+    let shown = mngr.show_box(rooted).await.unwrap().expect("retained");
+    assert!(!shown.created_before_0_8);
+
+    // The scoped listing in the project's root lists the upgraded boxes.
+    let scoped: Vec<_> = mngr
+        .list_boxes(Some(&root))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.box_id)
+        .collect();
+    let mut expected = vec![session, task, unmatched];
+    expected.sort();
+    assert_eq!(scoped, expected);
+    drop(mngr);
+
+    // A second start changes nothing.
+    let files = |ids: &[SessionId]| -> Vec<String> {
+        ids.iter()
+            .map(|id| std::fs::read_to_string(record_file(state.path(), *id)).unwrap())
+            .collect()
+    };
+    let all = [session, task, unmatched, rooted];
+    let before = files(&all);
+    let mngr = manager_over(state.path(), cache.path()).await;
+    assert_eq!(files(&all), before, "a second start writes no record");
+    drop(mngr);
+}
+
 /// BOX-164: the name fields are the daemon's. A create request that asserts
 /// them in its attributes does not set them, and a record file written into
 /// the box's project directory, as a process in the box can, changes

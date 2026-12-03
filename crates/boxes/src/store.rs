@@ -2539,6 +2539,7 @@ mod tests {
             project_name: None,
             entry: None,
             name_origin: crate::NameOrigin::Written,
+            created_before_0_8: false,
         }
     }
 

@@ -60,6 +60,7 @@ walkdir.workspace = true
 
 tokio.workspace = true
 tokio-util.workspace = true
+toml.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
 mlog.workspace = true
