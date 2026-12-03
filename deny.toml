@@ -32,12 +32,6 @@ ignore = [
     # Drop this ignore once boringtun moves to x25519-dalek 3
     # (gominimal/minimal#3879).
     "RUSTSEC-2026-0620",
-    # basic-toml is unmaintained (a notice, not a vulnerability). Reached via
-    # age -> i18n-embed-fl -> i18n-config, a proc macro that reads the age
-    # crate's own i18n.toml when age is compiled. It parses no input at run
-    # time. age 0.13.0 is the latest release. Drop once age or i18n-config
-    # moves off basic-toml.
-    "RUSTSEC-2026-0374",
 ]
 
 [licenses]

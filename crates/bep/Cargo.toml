@@ -21,10 +21,10 @@ default = ["secret-service"]
 # workspace build or test) links the client. `just secret-service-links`
 # checks the single-package case.
 #
-# `age` and `tpm2-protocol` are with it: the encrypted file store
-# (`age_items`) stands in for Secret Service on a host that has none, so the
-# same programs link it.
-secret-service = ["dep:secret-service", "dep:zbus", "dep:zruntime", "dep:age", "dep:tpm2-protocol"]
+# `tpm2-protocol` is with it: the encrypted file store (`file_items`) stands
+# in for Secret Service on a host that has none, so the same programs link
+# the TPM that seals its key.
+secret-service = ["dep:secret-service", "dep:zbus", "dep:zruntime", "dep:tpm2-protocol"]
 
 [[bin]]
 name = "bep"
@@ -85,10 +85,6 @@ libc.workspace = true
 secret-service = { version = "6.0.0", optional = true, default-features = false, features = ["rt-default", "crypto-rust"] }
 zbus = { version = "6", optional = true, default-features = false, features = ["default-rt"] }
 zruntime = { version = "0.2", optional = true, default-features = false, features = ["helper"] }
-# The encrypted file store (`age_items`). Its key is the post-quantum hybrid
-# identity, `age::pq`, which needs no feature. `legacy` is off, so no X25519
-# or SSH recipient is built, and no passphrase, plugin or armor support.
-age = { version = "0.13", optional = true, default-features = false }
 # The TPM that seals the file store's key (`sealed_tpm`): the encoding of
 # TPM 2.0 commands and responses. It has no dependencies and links no system
 # library, so the static release build carries it.

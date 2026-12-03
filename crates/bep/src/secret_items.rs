@@ -8,7 +8,7 @@
 //! [`MemoryItems`] holds items in memory, for tests.
 //! [`HostItems`](crate::host_items::HostItems) is what a command uses: the
 //! user's Secret Service, and Minimal's encrypted file store
-//! ([`age_items`](crate::age_items)) on a host that has none.
+//! ([`file_items`](crate::file_items)) on a host that has none.
 //!
 //! No call unlocks a keyring or shows a prompt. A search returns the paths
 //! of locked and unlocked items apart, a secret is read from an unlocked
@@ -46,6 +46,11 @@ pub enum Cause {
     /// Secret Service answers, and it has no default collection to take a
     /// new item. Only [`store`](Items::store) ends this way.
     NoCollection(String),
+    /// Secret Service is absent in this session, and it has held an item
+    /// for this user, so the call did not go to Minimal's encrypted file
+    /// store ([`host_items`](crate::host_items)). The text names what to
+    /// do.
+    Elsewhere(String),
     /// Minimal's encrypted file store failed: a file of it is damaged or
     /// belongs to another user, or the TPM did not unseal its key.
     Files(String),
@@ -85,6 +90,7 @@ impl std::fmt::Display for Cause {
             | Self::Unreachable(detail)
             | Self::NoProvider(detail)
             | Self::NoCollection(detail)
+            | Self::Elsewhere(detail)
             | Self::Files(detail)
             | Self::Unsettled(detail)
             | Self::Other(detail) => f.write_str(detail),
@@ -141,7 +147,9 @@ impl Place {
         match self {
             Self::SecretService => "",
             Self::FileStoreTpm => ", with its key sealed by the TPM",
-            Self::FileStoreFile => ", with its key in a file beside it",
+            Self::FileStoreFile => {
+                ", whose key is in a file that lets any program running as this user read every item"
+            }
         }
     }
 

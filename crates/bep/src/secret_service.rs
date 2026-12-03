@@ -237,7 +237,17 @@ impl<I: Items> KeyStore for SecretService<I> {
             detail: format!("the random source failed: {err}"),
         })?;
         self.store(role, slot, &secret)?;
-        let place = self.place(role, slot)?;
+        // A failed generation leaves no key in the slot. The key is
+        // stored, so a failure to read where it went takes it out again.
+        let place = match self.place(role, slot) {
+            Ok(place) => place,
+            Err(err) => {
+                if let Err(kept) = self.clear(role, slot) {
+                    tracing::warn!(role = %role, error = %kept, "a proxy key that was not read back stays in its store");
+                }
+                return Err(err);
+            }
+        };
         let key = SecretServiceKey {
             role,
             secret,

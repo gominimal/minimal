@@ -303,8 +303,9 @@ pub enum SignInError {
     /// The account name is not a GitHub login.
     #[error("GitHub returned an account name that is not a GitHub login")]
     Account,
-    /// A Linux host with no Secret Service, where Minimal's encrypted
-    /// file store did not read or write the sign-in.
+    /// A Linux session with no Secret Service, where Minimal's encrypted
+    /// file store did not read or write the sign-in, or where Minimal did
+    /// not use it because the user's keyring has held secrets.
     #[error("Minimal did not {action}: {detail}")]
     FileStore {
         /// What was being done.
@@ -1168,7 +1169,7 @@ mod host {
             items
                 .store(label, &[("service", service)], secret.as_bytes())
                 .map_err(|cause| match cause {
-                    Cause::Files(detail) => SignInError::FileStore {
+                    Cause::Files(detail) | Cause::Elsewhere(detail) => SignInError::FileStore {
                         action: "write the sign-in",
                         detail,
                     },
@@ -1184,7 +1185,7 @@ mod host {
 
     fn refused(action: &'static str, cause: &Cause) -> SignInError {
         match cause {
-            Cause::Files(detail) => SignInError::FileStore {
+            Cause::Files(detail) | Cause::Elsewhere(detail) => SignInError::FileStore {
                 action,
                 detail: detail.clone(),
             },

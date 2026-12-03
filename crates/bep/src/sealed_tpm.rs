@@ -1,5 +1,5 @@
 //! The TPM that seals the key of Minimal's encrypted file store
-//! ([`age_items`](crate::age_items)).
+//! ([`file_items`](crate::file_items)).
 //!
 //! [`HostTpm`] speaks to the TPM itself, in the process that needs the key:
 //! it writes each TPM 2.0 command to the device and reads the response. The
@@ -7,8 +7,8 @@
 //! system library and no `tpm2-tools` command is involved, so every build
 //! has this backend.
 //!
-//! The key, as `age` writes it, is the data of a sealed data object under
-//! the owner hierarchy's ECC storage key, the parent that the proxy's own TPM keys have
+//! The key is the data of a sealed data object under the owner hierarchy's
+//! ECC storage key, the parent that the proxy's own TPM keys have
 //! ([`tpm`](crate::tpm)). The object is `fixedTPM` and `fixedParent`, so
 //! only the TPM that made it loads it, and `noDA`. A sealed data object
 //! takes at most [`SEALED_MAX`] bytes, and the key is shorter. Like each
@@ -45,7 +45,7 @@ use tpm2_protocol::frame::{
 use tpm2_protocol::{TpmMarshal as _, TpmUnmarshal as _, TpmWriter};
 use zeroize::Zeroizing;
 
-use crate::age_items::{SEALED_MAX, TpmFailure, TpmSeal};
+use crate::file_items::{SEALED_MAX, TpmFailure, TpmSeal};
 
 /// The length of the sealed object's authorization value: the digest
 /// length of its name algorithm, SHA-256.
@@ -98,6 +98,9 @@ fn not_a_blob() -> TpmFailure {
     TpmFailure::Failed("the file is not a key that a TPM sealed for Minimal".into())
 }
 
+/// The longest wait for one read from, or one write to, an `swtpm`.
+const SWTPM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The byte stream to a TPM.
 enum Transport {
     /// A TPM character device. One write is one command, and one read is
@@ -129,9 +132,15 @@ impl Transport {
                 _ => {}
             }
         }
-        std::net::TcpStream::connect((host, port))
-            .map(Self::Swtpm)
-            .map_err(|err| failed("answer", err))
+        let stream =
+            std::net::TcpStream::connect((host, port)).map_err(|err| failed("answer", err))?;
+        // A simulator that takes the connection and sends nothing must not
+        // hold the caller for ever.
+        stream
+            .set_read_timeout(Some(SWTPM_TIMEOUT))
+            .and_then(|()| stream.set_write_timeout(Some(SWTPM_TIMEOUT)))
+            .map_err(|err| failed("answer", err))?;
+        Ok(Self::Swtpm(stream))
     }
 
     /// Sends one command, and gives the response to it.
@@ -172,6 +181,18 @@ impl Transport {
         command: &C,
         auth: Option<&[u8]>,
     ) -> Result<R, TpmFailure> {
+        self.answer(action, command, auth)?
+            .map_err(|rc| failed(action, rc))
+    }
+
+    /// As [`run`](Self::run), with the response code of a command that
+    /// the TPM refused, for a caller that reads it.
+    fn answer<C: TpmFrame, R: TpmUnmarshalBody>(
+        &mut self,
+        action: &str,
+        command: &C,
+        auth: Option<&[u8]>,
+    ) -> Result<Result<R, TpmRc>, TpmFailure> {
         let failed = |err: &dyn std::fmt::Display| failed(action, err);
         let sessions = match auth {
             Some(auth) => vec![TpmsAuthCommand {
@@ -195,10 +216,23 @@ impl Transport {
         let response = TpmResponse::cast(&response).map_err(|err| failed(&err))?;
         let rc = response.rc().map_err(|err| failed(&err))?;
         if rc != TpmRc::Fmt0(TpmRcBase::Success) {
-            return Err(failed(&rc));
+            return Ok(Err(rc));
         }
-        response.unmarshal().map_err(|err| failed(&err))
+        response.unmarshal().map(Ok).map_err(|err| failed(&err))
     }
+}
+
+/// Why a TPM whose owner hierarchy has a password is not one Minimal uses,
+/// as the first words of a sentence.
+pub const OWNER_PASSWORD: &str =
+    "The owner hierarchy of this host's TPM has a password, which Minimal does not have";
+
+/// Whether `rc` is the TPM's answer to the empty owner password when the
+/// owner hierarchy has one: `TPM_RC_BAD_AUTH`. The owner hierarchy is
+/// exempt from dictionary-attack lockout, so a TPM answers a wrong owner
+/// password with this code and never with `TPM_RC_AUTH_FAIL`.
+fn owner_has_password(rc: TpmRc) -> bool {
+    rc.base() == TpmRcBase::BadAuth
 }
 
 /// The owner hierarchy's ECC storage key.
@@ -257,8 +291,17 @@ impl Session {
             in_public: storage_template().into(),
             ..TpmCreatePrimaryCommand::default()
         };
-        let made: TpmCreatePrimaryResponse =
-            tpm.run("make its storage key", &command, Some(&[]))?;
+        let action = "make its storage key";
+        let made: TpmCreatePrimaryResponse = match tpm.answer(action, &command, Some(&[]))? {
+            Ok(made) => made,
+            // The owner hierarchy has a password. Minimal has none to
+            // give, so this TPM is one it cannot use, as an absent one is.
+            // Every other refusal is a failure of a TPM that is there.
+            Err(rc) if owner_has_password(rc) => {
+                return Err(TpmFailure::Absent(OWNER_PASSWORD.into()));
+            }
+            Err(rc) => return Err(failed(action, rc)),
+        };
         let [storage] = made.handles;
         Ok(Self { tpm, storage })
     }

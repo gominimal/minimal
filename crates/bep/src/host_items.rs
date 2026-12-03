@@ -4,7 +4,7 @@
 //! A desktop session has a Secret Service with a default collection, and
 //! every item goes there, as before. A host with no Secret Service, such as
 //! a server reached over SSH, keeps its items in the encrypted file store
-//! ([`age_items`](crate::age_items)). [`HostItems`] is both, behind
+//! ([`file_items`](crate::file_items)). [`HostItems`] is both, behind
 //! [`Items`], and `bep` and `min` use it for every item they keep.
 //!
 //! Secret Service is absent when this process reaches no session bus
@@ -25,18 +25,36 @@
 //! [`Items::place`] names the store that holds an item, so a message never
 //! names a store that the item is not in.
 //!
+//! # A user who has used Secret Service
+//!
+//! The first time Secret Service takes an item, or shows one that it
+//! holds, [`HostItems`] writes a marker file, [`MARKER_FILE`], in Minimal's
+//! data directory. The marker says that this user's keyring has held
+//! secrets on this machine. While it exists, an absent Secret Service is a
+//! keyring that this session cannot reach, such as the desktop keyring
+//! seen from an SSH session, and not a host with none. So nothing moves to
+//! the file store ([`when_absent`]): a write, a removal and a listing are
+//! refused with [`Cause::Elsewhere`], and a read is refused unless the file
+//! store holds the item. An item that is in hand needs no refusal, and
+//! Secret Service removes the file store's copy whenever it takes a newer
+//! one. The refusal names the command that removes the marker, for a
+//! machine that no longer has the keyring.
+//!
 //! A session bus that this process cannot reach does not prove that the
 //! host has no keyring: the same user can have a desktop session whose
 //! keyring holds items, and reach the host over SSH.
 //! [`Items::lookup_everywhere`] is for the caller that must tell the two
 //! apart. It answers "no item" only when Secret Service said so.
 
-use std::path::Path;
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use zeroize::Zeroizing;
 
-use crate::age_items::{AgeItems, HostKeys, KeySource};
+use crate::file_items::{FileItems, HostKeys, Keeping, Kept, KeySource};
 use crate::sealed_tpm::HostTpm;
 use crate::secret_items::{Cause, Items, Place, SessionItems};
 
@@ -44,23 +62,133 @@ use crate::secret_items::{Cause, Items, Place, SessionItems};
 /// directory.
 const FILES_DIR: &str = "secrets";
 
-/// The encrypted file store of this host, or `None` when no home directory
-/// names its place.
-fn host_files() -> Option<AgeItems<HostKeys<HostTpm>>> {
-    let dir = paths::try_minimal_data_dir()?
-        .as_utf8_path()
-        .as_std_path()
-        .join(FILES_DIR);
-    let keys = HostKeys::new(&dir, HostTpm::device());
-    Some(AgeItems::new(dir, keys))
+/// The marker file, inside Minimal's data directory: Secret Service has
+/// held an item for this user.
+pub const MARKER_FILE: &str = "secret-service-used";
+
+/// What the marker file holds. Nothing reads it but a person.
+const MARKER_TEXT: &str = "Minimal has kept a secret for this user in a Secret Service keyring.\nWhile this file exists, a session that cannot reach Secret Service does not use Minimal's encrypted file store.\n";
+
+/// Where this process keeps the key that the TPM unsealed for the
+/// encrypted file store, once [`keep_store_key`] asked for that.
+static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+
+/// Keeps the store's unsealed key in this process's memory until it drops.
+#[derive(Debug)]
+#[must_use = "the key is kept only while this is held"]
+pub struct KeptStoreKey(());
+
+impl Drop for KeptStoreKey {
+    fn drop(&mut self) {
+        if let Some(kept) = KEPT.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            // Zeroes the key, whoever else still holds the place.
+            kept.lock().unwrap_or_else(PoisonError::into_inner).take();
+        }
+    }
+}
+
+/// From now on, every [`HostItems`] of this process asks the TPM for the
+/// key of the encrypted file store once, and keeps the answer in memory
+/// until the returned value drops, when the key is zeroed. The proxy asks
+/// for this: it reads items at each request, and a TPM is slow and serves
+/// one caller at a time. A command that runs once does not, so its key
+/// leaves memory with each call.
+///
+/// The key file is still read at each call. A file with other bytes is
+/// unsealed again, and a file that is removed is a store with no key.
+pub fn keep_store_key() -> KeptStoreKey {
+    KEPT.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(Kept::default);
+    KeptStoreKey(())
+}
+
+/// The encrypted file store of this host and the marker beside it, or
+/// `None` when no home directory names their place.
+fn host_files() -> Option<(FileItems<HostKeys<Keeping<HostTpm>>>, PathBuf)> {
+    let data = paths::try_minimal_data_dir()?;
+    let data = data.as_utf8_path().as_std_path();
+    let dir = data.join(FILES_DIR);
+    let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let keys = HostKeys::new(&dir, Keeping::new(HostTpm::device(), kept));
+    Some((FileItems::new(dir, keys), data.join(MARKER_FILE)))
+}
+
+/// A call that Secret Service did not take because it is absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Call {
+    /// A lookup of one item, or of the store that holds it.
+    Read,
+    /// A store of an item, or the check before one.
+    Write,
+    /// A removal.
+    Remove,
+    /// A listing of the items that match.
+    List,
+}
+
+/// Where a call goes when Secret Service is absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Absent {
+    /// To the encrypted file store.
+    Files,
+    /// To the encrypted file store, and the call is refused when the
+    /// store does not hold the item.
+    HeldOrRefuse,
+    /// Nowhere: the call is refused.
+    Refuse,
+}
+
+/// Where `call` goes when Secret Service is absent. `marked` says that the
+/// marker exists: Secret Service has held an item for this user.
+#[must_use]
+pub const fn when_absent(call: Call, marked: bool) -> Absent {
+    match (marked, call) {
+        (false, _) => Absent::Files,
+        (true, Call::Read) => Absent::HeldOrRefuse,
+        (true, Call::Write | Call::Remove | Call::List) => Absent::Refuse,
+    }
+}
+
+/// The refusal for a call that Secret Service did not take because of
+/// `cause`, on a host whose `marker` exists.
+fn elsewhere(cause: &Cause, marker: &Path) -> Cause {
+    Cause::Elsewhere(format!(
+        "a Secret Service keyring has held this user's secrets on this machine, and this session cannot reach it: {cause}. Run the command again from the desktop session. If this machine no longer has that keyring, run `rm '{}'`, and Minimal then keeps secrets in its encrypted file store",
+        marker.display()
+    ))
+}
+
+/// Writes the marker at `path`: mode 0600, through a temporary file and a
+/// rename.
+fn write_marker(path: &Path) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let temp = dir.join(format!(".{MARKER_FILE}.{}.tmp", std::process::id()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+        .and_then(|mut file| {
+            file.write_all(MARKER_TEXT.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temp, path));
+    if written.is_err() {
+        // Best effort: the temporary file is this call's own.
+        drop(std::fs::remove_file(&temp));
+    }
+    written
 }
 
 /// Secret Service, and the encrypted file store where Secret Service is
 /// absent.
 #[derive(Debug, Clone)]
-pub struct HostItems<P = SessionItems, K = HostKeys<HostTpm>> {
+pub struct HostItems<P = SessionItems, K = HostKeys<Keeping<HostTpm>>> {
     service: P,
-    files: Option<AgeItems<K>>,
+    files: Option<FileItems<K>>,
+    marker: Option<PathBuf>,
 }
 
 impl Default for HostItems {
@@ -75,13 +203,20 @@ impl HostItems {
     /// call.
     #[must_use]
     pub fn new() -> Self {
-        Self::over(SessionItems::new(), host_files())
+        Self::host(SessionItems::new())
     }
 
     /// The items of this host, with `timeout` for each Secret Service call.
     #[must_use]
     pub fn within(timeout: Duration) -> Self {
-        Self::over(SessionItems::within(timeout), host_files())
+        Self::host(SessionItems::within(timeout))
+    }
+
+    fn host(service: SessionItems) -> Self {
+        match host_files() {
+            Some((files, marker)) => Self::over(service, Some(files)).marked_at(marker),
+            None => Self::over(service, None),
+        }
     }
 }
 
@@ -96,14 +231,51 @@ const fn absent(cause: &Cause) -> bool {
 
 impl<P: Items, K: KeySource> HostItems<P, K> {
     /// The items in `service`, and in `files` where `service` is absent.
-    pub fn over(service: P, files: Option<AgeItems<K>>) -> Self {
-        Self { service, files }
+    /// No marker is kept, so an absent Secret Service always sends a call
+    /// to `files`.
+    pub fn over(service: P, files: Option<FileItems<K>>) -> Self {
+        Self {
+            service,
+            files,
+            marker: None,
+        }
+    }
+
+    /// The same items, with the marker file at `marker`.
+    #[must_use]
+    pub fn marked_at(mut self, marker: PathBuf) -> Self {
+        self.marker = Some(marker);
+        self
+    }
+
+    /// Records that Secret Service has held an item for this user. A
+    /// marker that is not written is logged, and the call that found the
+    /// item goes on.
+    fn mark(&self) {
+        let Some(marker) = &self.marker else { return };
+        if marker.symlink_metadata().is_ok() {
+            return;
+        }
+        if let Err(err) = write_marker(marker) {
+            tracing::warn!(
+                marker = %marker.display(),
+                error = %err,
+                "Secret Service holds an item, and the file that records it was not written"
+            );
+        }
+    }
+
+    /// The marker, when it exists.
+    fn marked(&self) -> Option<&Path> {
+        self.marker
+            .as_deref()
+            .filter(|marker| marker.symlink_metadata().is_ok())
     }
 
     /// The directory of the encrypted file store, or `None` on a host with
     /// no home directory.
     pub fn files_dir(&self) -> Option<&Path> {
-        self.files.as_ref().map(AgeItems::dir)
+        self.files.as_ref().map(FileItems::dir)
     }
 
     /// `place` as a message names it after "in" or "from", with the
@@ -127,7 +299,9 @@ impl<P: Items, K: KeySource> HostItems<P, K> {
     pub fn ready(&self) -> Result<(), Cause> {
         match self.service.attribute_values(&[(PROBE, "absent")], PROBE) {
             Ok(_) => Ok(()),
-            Err(cause) if absent(&cause) => self.files_after(cause)?.ready().map(|_| ()),
+            Err(cause) if absent(&cause) => {
+                self.files_after(Call::Write, cause)?.ready().map(|_| ())
+            }
             Err(cause) => Err(cause),
         }
     }
@@ -144,15 +318,32 @@ impl<P: Items, K: KeySource> HostItems<P, K> {
             Ok(_) => Ok(Place::SecretService.to_string()),
             Err(cause) if absent(&cause) => Ok(format!(
                 "the encrypted file store in {}",
-                self.files_after(cause)?.dir().display()
+                self.files_after(Call::List, cause)?.dir().display()
             )),
             Err(cause) => Err(cause),
         }
     }
 
-    /// The file store, for a call that Secret Service did not take because
-    /// of `cause`. With no file store, `cause` is the answer.
-    fn files_after(&self, cause: Cause) -> Result<&AgeItems<K>, Cause> {
+    /// The answer to a read that Secret Service did not take because of
+    /// `cause`, where the file store answered `held`. With the marker, "no
+    /// item" is not an answer: the keyring out of reach can hold it.
+    fn held_or_refused<T>(&self, held: Option<T>, cause: &Cause) -> Result<Option<T>, Cause> {
+        match (held, self.marked()) {
+            (None, Some(marker)) => Err(elsewhere(cause, marker)),
+            (held, _) => Ok(held),
+        }
+    }
+
+    /// The file store, for a `call` that Secret Service did not take
+    /// because of `cause`. With no file store, `cause` is the answer. With
+    /// the marker, a call that [`when_absent`] refuses is refused here.
+    fn files_after(&self, call: Call, cause: Cause) -> Result<&FileItems<K>, Cause> {
+        if let Some(marker) = self.marked()
+            && self.files.is_some()
+            && when_absent(call, true) == Absent::Refuse
+        {
+            return Err(elsewhere(&cause, marker));
+        }
         match &self.files {
             Some(files) => {
                 tracing::debug!(
@@ -170,12 +361,20 @@ impl<P: Items, K: KeySource> HostItems<P, K> {
 impl<P: Items, K: KeySource> Items for HostItems<P, K> {
     fn lookup(&self, attributes: &[(&str, &str)]) -> Result<Option<Zeroizing<Vec<u8>>>, Cause> {
         match self.service.lookup(attributes) {
-            Ok(Some(secret)) => Ok(Some(secret)),
+            Ok(Some(secret)) => {
+                self.mark();
+                Ok(Some(secret))
+            }
             Ok(None) => match &self.files {
                 Some(files) => files.lookup(attributes),
                 None => Ok(None),
             },
-            Err(cause) if absent(&cause) => self.files_after(cause)?.lookup(attributes),
+            Err(cause) if absent(&cause) => {
+                let held = self
+                    .files_after(Call::Read, cause.clone())?
+                    .lookup(attributes)?;
+                self.held_or_refused(held, &cause)
+            }
             Err(cause) => Err(cause),
         }
     }
@@ -185,36 +384,67 @@ impl<P: Items, K: KeySource> Items for HostItems<P, K> {
         attributes: &[(&str, &str)],
     ) -> Result<Option<Zeroizing<Vec<u8>>>, Cause> {
         match self.service.lookup(attributes) {
+            Ok(Some(secret)) => {
+                self.mark();
+                Ok(Some(secret))
+            }
+            Ok(None) => match &self.files {
+                Some(files) => files.lookup(attributes),
+                None => Ok(None),
+            },
             Err(cause) if absent(&cause) => {
                 // The file store holds none, and a keyring that this
                 // session cannot reach can hold it. So the absence is the
                 // answer, and never "no item".
-                match self.files_after(cause.clone())?.lookup(attributes)? {
+                match self
+                    .files_after(Call::Read, cause.clone())?
+                    .lookup(attributes)?
+                {
                     Some(secret) => Ok(Some(secret)),
                     None => Err(cause),
                 }
             }
-            _ => self.lookup(attributes),
+            Err(cause) => Err(cause),
         }
     }
 
     fn store(&self, label: &str, attributes: &[(&str, &str)], secret: &[u8]) -> Result<(), Cause> {
         match self.service.store(label, attributes, secret) {
             Ok(()) => {
+                self.mark();
                 // An older copy in the file store would outlive a later
-                // removal by a session that sees Secret Service alone.
-                if let Some(files) = &self.files
-                    && let Err(cause) = files.clear(attributes)
-                {
-                    tracing::warn!(
-                        cause = %cause,
-                        "Secret Service took an item, and the encrypted file store did not remove its older copy"
-                    );
+                // removal by a session that sees Secret Service alone, and
+                // a session that cannot reach Secret Service would read it.
+                // So a copy that stays is an error, though Secret Service
+                // holds the new value. The copy is one file under the
+                // item's own name, and its removal reads no other file.
+                match &self.files {
+                    Some(files) => files.forget(attributes).map_err(|cause| {
+                        Cause::Unsettled(format!(
+                            "Secret Service holds the new value, and the encrypted file store still holds an older copy: {cause}"
+                        ))
+                    }),
+                    None => Ok(()),
                 }
-                Ok(())
             }
-            Err(cause) if absent(&cause) || matches!(cause, Cause::NoCollection(_)) => {
-                self.files_after(cause)?.store(label, attributes, secret)
+            Err(cause) if absent(&cause) => self
+                .files_after(Call::Write, cause)?
+                .store(label, attributes, secret),
+            // Secret Service answers and has nowhere to put the item, so
+            // it is not a keyring out of reach, and the marker says
+            // nothing about it.
+            Err(cause @ Cause::NoCollection(_)) => {
+                let Some(files) = &self.files else {
+                    return Err(cause);
+                };
+                // A read asks Secret Service first. An item that it still
+                // holds, in a collection that is not the default one,
+                // would hide the value written to the file store. So the
+                // write is refused, and so is one whose check fails.
+                if self.service.lookup(attributes)?.is_some() {
+                    return Err(cause);
+                }
+                files.store(label, attributes, secret)
             }
             Err(cause) => Err(cause),
         }
@@ -226,7 +456,7 @@ impl<P: Items, K: KeySource> Items for HostItems<P, K> {
         let removed = match self.service.clear(attributes) {
             Ok(removed) => removed,
             Err(cause) if absent(&cause) => {
-                self.files_after(cause)?;
+                self.files_after(Call::Remove, cause)?;
                 0
             }
             Err(cause) => return Err(cause),
@@ -243,9 +473,14 @@ impl<P: Items, K: KeySource> Items for HostItems<P, K> {
         key: &str,
     ) -> Result<Vec<String>, Cause> {
         let mut values = match self.service.attribute_values(attributes, key) {
-            Ok(values) => values,
+            Ok(values) => {
+                if !values.is_empty() {
+                    self.mark();
+                }
+                values
+            }
             Err(cause) if absent(&cause) => {
-                self.files_after(cause)?;
+                self.files_after(Call::List, cause)?;
                 Vec::new()
             }
             Err(cause) => return Err(cause),
@@ -262,7 +497,10 @@ impl<P: Items, K: KeySource> Items for HostItems<P, K> {
             Ok(Some(place)) => return Ok(Some(place)),
             Ok(None) => {}
             Err(cause) if absent(&cause) => {
-                self.files_after(cause)?;
+                let held = self
+                    .files_after(Call::Read, cause.clone())?
+                    .place(attributes)?;
+                return self.held_or_refused(held, &cause);
             }
             Err(cause) => return Err(cause),
         }
@@ -276,7 +514,7 @@ impl<P: Items, K: KeySource> Items for HostItems<P, K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::age_items::testing::MemoryKeys;
+    use crate::file_items::testing::MemoryKeys;
     use crate::secret_items::MemoryItems;
 
     const A: [(&str, &str); 1] = [("service", "a")];
@@ -284,14 +522,14 @@ mod tests {
     struct Host {
         _dir: tempfile::TempDir,
         service: MemoryItems,
-        files: AgeItems<MemoryKeys>,
+        files: FileItems<MemoryKeys>,
         items: HostItems<MemoryItems, MemoryKeys>,
     }
 
     fn host() -> Host {
         let dir = tempfile::tempdir().unwrap();
         let service = MemoryItems::default();
-        let files = AgeItems::new(dir.path().join("secrets"), MemoryKeys::default());
+        let files = FileItems::new(dir.path().join("secrets"), MemoryKeys::default());
         Host {
             items: HostItems::over(service.clone(), Some(files.clone())),
             _dir: dir,
@@ -365,7 +603,7 @@ mod tests {
     #[test]
     fn a_secret_service_with_no_default_collection_sends_a_write_to_the_file_store() {
         let dir = tempfile::tempdir().unwrap();
-        let files = AgeItems::new(dir.path().join("secrets"), MemoryKeys::default());
+        let files = FileItems::new(dir.path().join("secrets"), MemoryKeys::default());
         let items = HostItems::over(NoCollection(MemoryItems::default()), Some(files));
         items.store("l", &A, b"value").unwrap();
         // Secret Service answers the read with no item, and the file
@@ -373,6 +611,72 @@ mod tests {
         assert_eq!(items.lookup(&A).unwrap().unwrap().as_slice(), b"value");
         assert_eq!(items.place(&A).unwrap(), Some(Place::FileStoreTpm));
         assert_eq!(items.clear(&A).unwrap(), 1);
+    }
+
+    // A Secret Service with no default collection can still hold the item
+    // in another collection. A read asks it first, so a write to the file
+    // store would be hidden, and it is refused.
+    #[test]
+    fn a_write_that_secret_service_would_hide_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = FileItems::new(dir.path().join("secrets"), MemoryKeys::default());
+        let service = MemoryItems::default();
+        service.store("l", &A, b"held elsewhere").unwrap();
+        let items = HostItems::over(NoCollection(service), Some(files.clone()));
+        assert!(matches!(
+            items.store("l", &A, b"new"),
+            Err(Cause::NoCollection(_))
+        ));
+        assert!(!files.dir().exists(), "the hidden value was written");
+        assert_eq!(
+            items.lookup(&A).unwrap().unwrap().as_slice(),
+            b"held elsewhere"
+        );
+    }
+
+    // Secret Service takes the new value. A copy in the file store that
+    // does not go is an error, because a session that cannot reach Secret
+    // Service would read it. A damaged file of another item does not stop
+    // the removal.
+    #[test]
+    fn an_older_copy_that_stays_in_the_file_store_is_an_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const B: [(&str, &str); 1] = [("service", "b")];
+
+        let host = host();
+        host.files.store("l", &A, b"old").unwrap();
+        host.files.store("l", &B, b"other").unwrap();
+        std::fs::write(
+            host.files.dir().join(
+                std::fs::read_dir(host.files.dir())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .max()
+                    .unwrap(),
+            ),
+            b"damaged",
+        )
+        .unwrap();
+        let open = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(host.files.dir(), open).unwrap();
+        match host.items.store("l", &A, b"new") {
+            Err(Cause::Unsettled(detail)) => assert!(
+                detail.starts_with(
+                    "Secret Service holds the new value, and the encrypted file store still holds an older copy: other users can read or write "
+                ),
+                "{detail}"
+            ),
+            other => panic!("the copy stayed without an error: {other:?}"),
+        }
+        assert_eq!(host.service.lookup(&A).unwrap().unwrap().as_slice(), b"new");
+
+        // With the directory closed again the write removes the copy,
+        // whichever of the two files is the damaged one.
+        let closed = std::fs::Permissions::from_mode(0o700);
+        std::fs::set_permissions(host.files.dir(), closed).unwrap();
+        host.items.store("l", &B, b"new").unwrap();
+        host.items.store("l", &A, b"new").unwrap();
+        assert_eq!(std::fs::read_dir(host.files.dir()).unwrap().count(), 0);
     }
 
     #[test]
@@ -445,8 +749,8 @@ mod tests {
     // no TPM keeps the item under a key in a file, and names that place.
     #[test]
     fn a_host_with_no_secret_service_and_no_tpm_needs_no_setting() {
-        use crate::age_items::testing::MemoryTpm;
-        use crate::age_items::{HostKeys, TpmFailure};
+        use crate::file_items::testing::MemoryTpm;
+        use crate::file_items::{HostKeys, TpmFailure};
 
         let dir = tempfile::tempdir().unwrap();
         let secrets = dir.path().join("secrets");
@@ -457,7 +761,10 @@ mod tests {
         service.set_failure(Some(unreachable()));
         let items = HostItems::over(
             service,
-            Some(AgeItems::new(secrets.clone(), HostKeys::new(&secrets, tpm))),
+            Some(FileItems::new(
+                secrets.clone(),
+                HostKeys::new(&secrets, tpm),
+            )),
         );
         assert_eq!(items.lookup(&A).unwrap(), None);
         items.ready().expect("the file store takes a write");
@@ -468,7 +775,7 @@ mod tests {
         assert_eq!(
             items.named(place),
             format!(
-                "the encrypted file store in {}, with its key in a file beside it",
+                "the encrypted file store in {}, whose key is in a file that lets any program running as this user read every item",
                 secrets.display()
             )
         );
@@ -515,6 +822,135 @@ mod tests {
             host.service.set_failure(Some(locked.clone()));
             assert_eq!(host.items.lookup_everywhere(&A), Err(locked));
         }
+    }
+
+    #[test]
+    fn the_marker_decides_where_a_call_goes_when_secret_service_is_absent() {
+        let table = [
+            (Call::Read, false, Absent::Files),
+            (Call::Write, false, Absent::Files),
+            (Call::Remove, false, Absent::Files),
+            (Call::List, false, Absent::Files),
+            (Call::Read, true, Absent::HeldOrRefuse),
+            (Call::Write, true, Absent::Refuse),
+            (Call::Remove, true, Absent::Refuse),
+            (Call::List, true, Absent::Refuse),
+        ];
+        for (call, marked, goes) in table {
+            assert_eq!(when_absent(call, marked), goes, "{call:?}, marked {marked}");
+        }
+    }
+
+    /// A host whose marker is kept in its temporary directory.
+    fn marked_host() -> (Host, PathBuf) {
+        let mut host = host();
+        let marker = host._dir.path().join(MARKER_FILE);
+        host.items = host.items.marked_at(marker.clone());
+        (host, marker)
+    }
+
+    fn refusal(absence: &Cause, marker: &Path) -> Cause {
+        Cause::Elsewhere(format!(
+            "a Secret Service keyring has held this user's secrets on this machine, and this session cannot reach it: {absence}. Run the command again from the desktop session. If this machine no longer has that keyring, run `rm '{}'`, and Minimal then keeps secrets in its encrypted file store",
+            marker.display()
+        ))
+    }
+
+    #[test]
+    fn a_user_who_has_used_secret_service_gets_no_file_store_when_it_is_absent() {
+        const B: [(&str, &str); 1] = [("service", "b")];
+        for absence in [unreachable(), no_provider()] {
+            let (host, marker) = marked_host();
+            // An item from before, stored with no Secret Service and no
+            // marker.
+            host.service.set_failure(Some(absence.clone()));
+            host.items.store("l", &B, b"from before").unwrap();
+            assert!(!marker.exists(), "the file store wrote the marker");
+
+            // Secret Service takes an item, and the marker is written.
+            host.service.set_failure(None);
+            host.items.store("l", &A, b"value").unwrap();
+            let mode = {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::metadata(&marker).unwrap().permissions().mode() & 0o777
+            };
+            assert_eq!(mode, 0o600);
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), MARKER_TEXT);
+
+            // Secret Service is absent: nothing goes to the file store.
+            host.service.set_failure(Some(absence.clone()));
+            let refused = refusal(&absence, &marker);
+            assert_eq!(host.items.lookup(&A), Err(refused.clone()));
+            assert_eq!(host.items.place(&A), Err(refused.clone()));
+            assert_eq!(host.items.store("l", &A, b"new"), Err(refused.clone()));
+            assert_eq!(host.items.clear(&A), Err(refused.clone()));
+            assert_eq!(host.items.clear(&B), Err(refused.clone()));
+            assert_eq!(
+                host.items.attribute_values(&[], "service"),
+                Err(refused.clone())
+            );
+            assert_eq!(host.items.ready(), Err(refused.clone()));
+            assert_eq!(host.items.searched(), Err(refused));
+            // The proxy's own guard still sees the absence itself.
+            assert_eq!(host.items.lookup_everywhere(&A), Err(absence.clone()));
+
+            // The item that the file store holds is read, and not removed.
+            assert_eq!(
+                host.items.lookup(&B).unwrap().unwrap().as_slice(),
+                b"from before"
+            );
+            assert_eq!(host.items.place(&B).unwrap(), Some(Place::FileStoreTpm));
+            assert_eq!(
+                host.items
+                    .lookup_everywhere(&B)
+                    .unwrap()
+                    .unwrap()
+                    .as_slice(),
+                b"from before"
+            );
+
+            // With the marker removed, the file store is used again.
+            std::fs::remove_file(&marker).unwrap();
+            host.items.store("l", &A, b"in a file").unwrap();
+            assert_eq!(
+                host.items.lookup(&A).unwrap().unwrap().as_slice(),
+                b"in a file"
+            );
+            assert!(!marker.exists());
+        }
+    }
+
+    #[test]
+    fn an_item_that_secret_service_shows_writes_the_marker() {
+        // A keyring that an older `min` filled: no store ever ran here.
+        let (host, marker) = marked_host();
+        host.service.store("l", &A, b"value").unwrap();
+        assert_eq!(host.items.lookup(&[("service", "none")]).unwrap(), None);
+        assert_eq!(
+            host.items
+                .attribute_values(&[("service", "none")], "service")
+                .unwrap(),
+            Vec::<String>::new()
+        );
+        assert!(!marker.exists(), "an empty answer wrote the marker");
+        assert!(host.items.lookup(&A).unwrap().is_some());
+        assert!(marker.exists());
+
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(host.items.attribute_values(&A, "service").unwrap(), ["a"]);
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn a_secret_service_with_no_default_collection_is_not_a_keyring_out_of_reach() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(MARKER_FILE);
+        std::fs::write(&marker, MARKER_TEXT).unwrap();
+        let files = FileItems::new(dir.path().join("secrets"), MemoryKeys::default());
+        let items =
+            HostItems::over(NoCollection(MemoryItems::default()), Some(files)).marked_at(marker);
+        items.store("l", &A, b"value").unwrap();
+        assert_eq!(items.lookup(&A).unwrap().unwrap().as_slice(), b"value");
     }
 
     #[test]

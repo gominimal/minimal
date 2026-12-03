@@ -119,8 +119,8 @@ fn bep_on_a_host_with_no_tpm_and_no_secret_service_keeps_its_keys_in_the_file_st
         assert_eq!(mode(&path), 0o600);
         let item = fs::read(&path).expect("read an item");
         assert!(
-            item.starts_with(b"age-encryption.org/v1\n-> mlkem768x25519 "),
-            "{} is not encrypted to a post-quantum recipient",
+            item.starts_with(bep::file_items::MAGIC),
+            "{} is not an item of the encrypted file store",
             path.display()
         );
         items += 1;

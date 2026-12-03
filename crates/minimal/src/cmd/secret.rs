@@ -777,8 +777,9 @@ pub(crate) fn run_set_with_rule(
     if let (Some(target), Some(place)) = (target, store.item_file_store(&args.id)) {
         writeln!(
             target.notice,
-            "This session has no Secret Service keyring to hold {}, so it is in {place}.",
-            args.id
+            "This session has no Secret Service keyring to hold {}, so it is in {place}.{}",
+            args.id,
+            crate::cmd::finalize_install::tpm_access_sentence()
         )?;
     }
     Ok(())
@@ -1693,7 +1694,7 @@ mod tests {
         }
         fn item_file_store(&self, id: &str) -> Option<String> {
             self.0.0.value(id).map(|_| {
-                "the encrypted file store in /home/u/.local/share/minimal/secrets, with its key in a file beside it".to_owned()
+                "the encrypted file store in /home/u/.local/share/minimal/secrets, whose key is in a file that lets any program running as this user read every item".to_owned()
             })
         }
         fn binds_program(&self) -> bool {
@@ -1728,7 +1729,7 @@ mod tests {
         assert_eq!(out, b"claude\n");
         assert_eq!(
             String::from_utf8(notice).unwrap(),
-            "This session has no Secret Service keyring to hold claude, so it is in the encrypted file store in /home/u/.local/share/minimal/secrets, with its key in a file beside it.\n"
+            "This session has no Secret Service keyring to hold claude, so it is in the encrypted file store in /home/u/.local/share/minimal/secrets, whose key is in a file that lets any program running as this user read every item.\n"
         );
         let proxy = anyhow::anyhow!("no proxy");
 
@@ -1738,7 +1739,7 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "claude
   store:                 keychain
-  kept in:               the encrypted file store in /home/u/.local/share/minimal/secrets, with its key in a file beside it
+  kept in:               the encrypted file store in /home/u/.local/share/minimal/secrets, whose key is in a file that lets any program running as this user read every item
   authorities:           none (no [secret-store-rules] rule)
   injection:             none
   consent:               none
@@ -1755,7 +1756,7 @@ mod tests {
         run_rm(&store, &args, &mut out).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "Removed claude from the encrypted file store in /home/u/.local/share/minimal/secrets, with its key in a file beside it.\n"
+            "Removed claude from the encrypted file store in /home/u/.local/share/minimal/secrets, whose key is in a file that lets any program running as this user read every item.\n"
         );
         let mut out = Vec::new();
         run_list(&store, &StoreRules::new(), Err(&proxy), &mut out).unwrap();

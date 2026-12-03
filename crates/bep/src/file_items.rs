@@ -1,52 +1,51 @@
-//! Minimal's encrypted file store: items in files encrypted with `age`, for
-//! a Linux host with no Secret Service.
+//! Minimal's encrypted file store: items in encrypted files, for a Linux
+//! host with no Secret Service.
 //!
 //! A host with no Secret Service, such as a server reached over SSH, keeps
 //! its items here ([`HostItems`](crate::host_items::HostItems) decides
-//! when). [`AgeItems`] keeps each item in one file of the directory
+//! when). [`FileItems`] keeps each item in one file of the directory
 //! `<data>/minimal/secrets`.
 //!
 //! # The files
 //!
 //! An item's file name is the SHA-256 of its sorted attributes, in hex,
-//! with `.age` after it. The hash has no key, so someone who guesses an
+//! with `.item` after it. The hash has no key, so someone who guesses an
 //! item's attributes can confirm from a file name that the item exists.
-//! The file is in the age v1 format. Its plaintext is one line of JSON that
-//! holds the label and the attributes, a line feed, and then the value as
-//! it was given, of any bytes. So a search decrypts each file, and needs
-//! the store's key.
+//! The file holds [`MAGIC`], a nonce, and the item encrypted with
+//! AES-256-GCM under the store's key. Each write takes a new random nonce.
+//! The plaintext is one line of JSON that holds the label and the
+//! attributes, a line feed, and then the value as it was given, of any
+//! bytes. So the label and the attributes are encrypted and authenticated
+//! with the value, no file tells a secret's name, and a search decrypts
+//! each file and needs the store's key.
 //!
 //! The directory has mode 0700 and each file 0600. A directory or a file
 //! that another user owns, or that group or others can reach, is refused
 //! and never read, and a symbolic link is not followed. A write goes to a
 //! temporary file in the directory and is renamed over the item, so a
-//! reader sees the old item or the new one.
+//! reader sees the old item or the new one. The directory is synced after
+//! each change of a name in it.
 //!
 //! # The key
 //!
-//! Every file is encrypted to one age identity, the store's key. It is a
-//! post-quantum hybrid identity ([`age::pq::Identity`], ML-KEM-768 with
-//! X25519), 32 bytes that `age` writes as one line of 77 characters. A
-//! headless host has nobody to type a passphrase, so the key is made on
-//! the first write and kept beside the directory. A [`KeySource`] holds it,
-//! and [`HostKeys`] is the one a host uses:
+//! One random key of 256 bits encrypts every item of the directory.
+//! Whoever reads or writes an item holds that key, so a symmetric cipher
+//! protects as well here as a public-key scheme would. A headless host has
+//! nobody to type a passphrase, so the key is made on the first write and
+//! kept beside the directory. A [`KeySource`] holds it, and [`HostKeys`]
+//! is the one a host uses:
 //!
 //! * [`Backend::Tpm`]: the TPM seals the key ([`TpmSeal`]), and only the
 //!   sealed blob is on disk, in [`TPM_KEY_FILE`]. Only that TPM opens it,
 //!   so a copy of the home directory opens on no other machine. The
 //!   process that needs the key asks the TPM for it, so a program running
-//!   as the user can ask too. What protects the key is the TPM's seal. The
-//!   post-quantum encryption adds nothing against someone who can use that
-//!   TPM as this user.
-//! * [`Backend::File`]: the key is in [`FILE_KEY_FILE`], in the form that
-//!   `age -i` reads. This protects an item file that leaves the host
-//!   without the key file: a stray copy, or a backup of the directory
-//!   alone. Such a file gives up no label, attribute or value, and the
-//!   post-quantum hybrid keeps that true against a later quantum computer.
-//!   It does not protect against someone who reads the whole home
-//!   directory, or a program that runs as the user: the key is there, and
-//!   it decrypts every item. Each process that uses a key from the file
-//!   logs one warning.
+//!   as the user can ask too.
+//! * [`Backend::File`]: the key is in [`FILE_KEY_FILE`]. This protects an
+//!   item file that leaves the host without the key file: a stray copy, or
+//!   a backup of the directory alone. It does not protect against someone
+//!   who reads the whole home directory, or a program that runs as the
+//!   user: the key is there, and it decrypts every item. Each process that
+//!   uses a key from the file logs one warning.
 //!
 //! The backend is chosen when the key is made ([`decide`]): the TPM when
 //! it is usable, and otherwise the file. After that the store uses the
@@ -55,20 +54,36 @@
 //! there and fails is an error. A host that gains a TPM later keeps its
 //! key in the file. No key is made while item files are there without one,
 //! since a new key would hide that those items are lost.
+//!
+//! Two programs share one store, `min` and the proxy. A key is made under
+//! an exclusive lock on [`LOCK_FILE`], and the maker looks for a key again
+//! once it holds the lock, so two programs that start on an empty store
+//! make one key between them, whatever backend each would choose. Every
+//! write takes the same lock and syncs the directory that holds the key
+//! before it uses the key, so no write is acknowledged under a key whose
+//! name a power loss could still take away.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use age::pq::Identity;
-use age::secrecy::ExposeSecret as _;
+use aes_gcm::aead::{Aead as _, KeyInit as _, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
 use crate::secret_items::{Cause, Items, Place};
+
+/// The length of the store's key, in bytes.
+pub const KEY_LEN: usize = 32;
+
+/// The store's key.
+pub type Key = Zeroizing<[u8; KEY_LEN]>;
 
 /// What comes after the directory's path in the path of the file that
 /// holds the key as the TPM sealed it.
@@ -78,19 +93,33 @@ pub const TPM_KEY_FILE: &str = "-key.tpm";
 /// holds the key itself.
 pub const FILE_KEY_FILE: &str = "-key.txt";
 
+/// What comes after the directory's path in the path of the file that a
+/// program locks while it makes the key or writes an item. The file is
+/// empty and is never removed.
+pub const LOCK_FILE: &str = "-key.lock";
+
 /// The most bytes a TPM seals in one data object: `MAX_SYM_DATA` of the
-/// TPM 2.0 specification. The key as `age` writes it is shorter.
+/// TPM 2.0 specification.
 pub const SEALED_MAX: usize = 128;
 
 /// The extension of an item's file.
-const EXTENSION: &str = "age";
+const EXTENSION: &str = "item";
 
-/// The first characters of the line that holds the key, as `age-keygen
-/// -pq` writes it.
-const IDENTITY_PREFIX: &str = "AGE-SECRET-KEY-PQ-";
+/// The first bytes of every item file, and the associated data of its
+/// encryption.
+pub const MAGIC: &[u8; 16] = b"minimal-item-v1\n";
+
+/// The length of the nonce of an item's encryption.
+const NONCE_LEN: usize = 12;
+
+/// The length of the tag that AES-GCM puts after the ciphertext.
+const TAG_LEN: usize = 16;
+
+/// The first line of the file that holds the key itself.
+const KEY_FILE_COMMENT: &str = "# The key of Minimal's encrypted file store.";
 
 /// The most an item file or a key file can hold. A file past it is not
-/// read whole.
+/// read whole, and a value that would make one is not written.
 const FILE_MAX: u64 = 16 * 1024 * 1024;
 
 /// What holds the store's key.
@@ -133,8 +162,8 @@ pub const fn decide(held: Option<Backend>, tpm_usable: bool) -> Backend {
 /// Why the TPM did not seal or unseal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TpmFailure {
-    /// This process has no TPM to use. The text says why, as the first
-    /// words of a sentence for a person.
+    /// This process has no TPM that it can use. The text says why, as the
+    /// first words of a sentence for a person.
     Absent(String),
     /// A TPM is there and did not do it.
     Failed(String),
@@ -158,6 +187,57 @@ pub trait TpmSeal {
     fn unseal(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, TpmFailure>;
 }
 
+/// The secret that a TPM unsealed, kept with the blob it came from.
+pub type Unsealed = (Vec<u8>, Zeroizing<Vec<u8>>);
+
+/// Where a [`Keeping`] keeps what the TPM unsealed.
+pub type Kept = Arc<Mutex<Option<Unsealed>>>;
+
+/// A TPM whose last unsealed secret can stay in memory, for a program
+/// that runs long and reads the store at each request: the proxy.
+///
+/// With a place to keep it, the TPM unseals a blob once. A later
+/// [`unseal`](TpmSeal::unseal) of the same bytes answers from memory and
+/// sends the TPM nothing. The caller still reads the blob's file each
+/// time, so a file that is replaced is unsealed again, and a file that is
+/// removed is a store with no key at the next read. The secret is zeroed
+/// when the place drops. With no place, every call goes to the TPM.
+#[derive(Debug, Clone)]
+pub struct Keeping<T> {
+    tpm: T,
+    kept: Option<Kept>,
+}
+
+impl<T> Keeping<T> {
+    /// `tpm`, keeping what it unseals in `kept` when there is one.
+    pub const fn new(tpm: T, kept: Option<Kept>) -> Self {
+        Self { tpm, kept }
+    }
+}
+
+impl<T: TpmSeal> TpmSeal for Keeping<T> {
+    fn seal(&self, secret: &[u8]) -> Result<Vec<u8>, TpmFailure> {
+        self.tpm.seal(secret)
+    }
+
+    fn unseal(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, TpmFailure> {
+        let Some(kept) = &self.kept else {
+            return self.tpm.unseal(blob);
+        };
+        // The lock is held across the unseal, so two requests that start
+        // together send the TPM one command.
+        let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((sealed, secret)) = kept.as_ref()
+            && sealed == blob
+        {
+            return Ok(secret.clone());
+        }
+        let secret = self.tpm.unseal(blob)?;
+        *kept = Some((blob.to_vec(), secret.clone()));
+        Ok(secret)
+    }
+}
+
 /// What holds the key of one store directory.
 pub trait KeySource {
     /// The backend that holds a key now, or `None` when no key is made
@@ -173,23 +253,31 @@ pub trait KeySource {
     /// # Errors
     ///
     /// [`Cause::Files`] when the key is not read.
-    fn open(&self) -> Result<Option<(Identity, Backend)>, Cause>;
+    fn open(&self) -> Result<Option<(Key, Backend)>, Cause>;
 
-    /// The held key, or a new one in the backend that [`decide`] chooses.
+    /// The key for a write: the held key, or a new one in the backend
+    /// that [`decide`] chooses. The key's own name is on disk when this
+    /// returns, so a write under it can be acknowledged.
     ///
     /// # Errors
     ///
     /// As [`open`](KeySource::open), and when a TPM that is there does not
     /// seal the new key.
-    fn open_or_create(&self) -> Result<(Identity, Backend), Cause>;
+    fn open_or_create(&self) -> Result<(Key, Backend), Cause>;
+
+    /// The files that can hold the key, for a message about a key that is
+    /// gone.
+    fn files(&self) -> Vec<PathBuf>;
 }
 
 /// The key of a host's store: sealed by the TPM, or in a file on a host
 /// with no usable TPM.
 #[derive(Debug, Clone)]
 pub struct HostKeys<T> {
+    dir: PathBuf,
     tpm_file: PathBuf,
     key_file: PathBuf,
+    lock_file: PathBuf,
     tpm: T,
 }
 
@@ -200,62 +288,118 @@ fn beside(dir: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
+/// `path` as one word of a shell command, in single quotes.
+fn quoted(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
+/// A new random key.
+fn new_key() -> Result<Key, Cause> {
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    getrandom::fill(key.as_mut_slice())
+        .map_err(|err| Cause::Files(format!("the random source failed: {err}")))?;
+    Ok(key)
+}
+
+/// An exclusive lock on a lock file, held until this drops.
+struct Locked {
+    _file: fs::File,
+}
+
+impl Locked {
+    fn take(path: &Path) -> Result<Self, Cause> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|err| io_cause("lock", path, &err))?;
+        loop {
+            // SAFETY: `flock` takes a file descriptor that `file` keeps
+            // open, and changes no memory.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(Self { _file: file });
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(io_cause("lock", path, &err));
+            }
+        }
+    }
+}
+
 impl<T: TpmSeal> HostKeys<T> {
     /// The key of the store in `dir`, sealed by `tpm` when it is usable.
     /// The key files are beside `dir`: its path with [`TPM_KEY_FILE`] or
     /// [`FILE_KEY_FILE`] after it.
     pub fn new(dir: &Path, tpm: T) -> Self {
         Self {
+            dir: dir.to_path_buf(),
             tpm_file: beside(dir, TPM_KEY_FILE),
             key_file: beside(dir, FILE_KEY_FILE),
+            lock_file: beside(dir, LOCK_FILE),
             tpm,
         }
     }
 
-    fn open_tpm(&self) -> Result<(Identity, Backend), Cause> {
+    /// What a person does when the TPM that sealed the key is cleared or
+    /// replaced: the key cannot come back, so the items are removed and
+    /// stored again.
+    fn recovery(&self) -> String {
+        format!(
+            "Minimal keeps the file and makes no other key. If the TPM was cleared or replaced, the items are lost: run `rm {tpm}` and `rm -r {dir}`, then `min auth login`, and `min secret set <name>` for each secret",
+            tpm = quoted(&self.tpm_file),
+            dir = quoted(&self.dir),
+        )
+    }
+
+    fn open_tpm(&self) -> Result<(Key, Backend), Cause> {
         let path = &self.tpm_file;
         let blob = read_private(path)?.ok_or_else(|| gone(path))?;
-        let kept = "Minimal keeps the file and makes no other key";
-        let text = match self.tpm.unseal(&blob) {
-            Ok(text) => text,
+        let secret = match self.tpm.unseal(&blob) {
+            Ok(secret) => secret,
             Err(TpmFailure::Absent(why)) => {
                 return Err(Cause::Files(format!(
-                    "{why}, and a TPM seals the key of the encrypted file store, in {}. {kept}",
-                    path.display()
+                    "{why}, and a TPM seals the key of the encrypted file store, in {}. {}",
+                    path.display(),
+                    self.recovery()
                 )));
             }
             Err(TpmFailure::Failed(why)) => {
                 return Err(Cause::Files(format!(
-                    "the TPM did not unseal the key of the encrypted file store, in {}: {why}. {kept}",
-                    path.display()
+                    "the TPM did not unseal the key of the encrypted file store, in {}: {why}. {}",
+                    path.display(),
+                    self.recovery()
                 )));
             }
         };
-        std::str::from_utf8(&text)
-            .ok()
-            .and_then(|text| text.parse::<Identity>().ok())
-            .map(|identity| (identity, Backend::Tpm))
-            .ok_or_else(|| {
-                Cause::Files(format!(
-                    "the TPM unsealed {}, and it holds no key of the encrypted file store",
-                    path.display()
-                ))
-            })
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
+        if secret.len() != KEY_LEN {
+            return Err(Cause::Files(format!(
+                "the TPM unsealed {}, and it holds no key of the encrypted file store",
+                path.display()
+            )));
+        }
+        key.copy_from_slice(&secret);
+        Ok((key, Backend::Tpm))
     }
 
-    fn open_file(&self) -> Result<(Identity, Backend), Cause> {
+    fn open_file(&self) -> Result<(Key, Backend), Cause> {
         // Once for each process: one command opens the key several times.
         static WARNED: std::sync::Once = std::sync::Once::new();
         let path = &self.key_file;
         let bytes = Zeroizing::new(read_private(path)?.ok_or_else(|| gone(path))?);
-        let identity = std::str::from_utf8(&bytes)
+        let key = std::str::from_utf8(&bytes)
             .ok()
             .and_then(|text| {
                 text.lines()
                     .map(str::trim)
-                    .find(|line| line.starts_with(IDENTITY_PREFIX))
+                    .find(|line| !line.is_empty() && !line.starts_with('#'))
             })
-            .and_then(|line| line.parse::<Identity>().ok())
+            .and_then(key_from_hex)
             .ok_or_else(|| {
                 Cause::Files(format!(
                     "{} holds no key of the encrypted file store",
@@ -268,15 +412,76 @@ impl<T: TpmSeal> HostKeys<T> {
                 "the encrypted file store used its key from a file: anyone who reads this user's files, and any program running as this user, can decrypt its items"
             );
         });
-        Ok((identity, Backend::File))
+        Ok((key, Backend::File))
     }
 
-    fn open_held(&self, held: Backend) -> Result<(Identity, Backend), Cause> {
+    fn open_held(&self, held: Backend) -> Result<(Key, Backend), Cause> {
         match decide(Some(held), false) {
             Backend::Tpm => self.open_tpm(),
             Backend::File => self.open_file(),
         }
     }
+
+    /// Makes a key. The caller holds the lock and found no key under it.
+    fn create(&self) -> Result<(), Cause> {
+        let key = new_key()?;
+        let sealed = match self.tpm.seal(key.as_slice()) {
+            Ok(blob) => Some(blob),
+            Err(TpmFailure::Absent(why)) => {
+                tracing::info!(
+                    why = %why,
+                    "no TPM seals the key of the encrypted file store, so the key is in a file"
+                );
+                None
+            }
+            // A TPM that is there and fails can work at the next call, so
+            // the key does not go to a file in its place.
+            Err(TpmFailure::Failed(why)) => {
+                return Err(Cause::Files(format!(
+                    "the TPM did not seal a key for the encrypted file store: {why}"
+                )));
+            }
+        };
+        let text;
+        let (path, bytes) = match (decide(None, sealed.is_some()), &sealed) {
+            (Backend::Tpm, Some(blob)) => (&self.tpm_file, blob.as_slice()),
+            _ => {
+                text = Zeroizing::new(format!(
+                    "{KEY_FILE_COMMENT}\n{}\n",
+                    hex(key.as_slice()).as_str()
+                ));
+                (&self.key_file, text.as_bytes())
+            }
+        };
+        if write_new(path, bytes)? {
+            tracing::info!(key = %path.display(), "made the key of the encrypted file store");
+        }
+        Ok(())
+    }
+}
+
+fn hex(bytes: &[u8]) -> Zeroizing<String> {
+    use std::fmt::Write as _;
+    let mut text = Zeroizing::new(String::with_capacity(bytes.len() * 2));
+    for byte in bytes {
+        write!(text, "{byte:02x}").expect("a write to a string");
+    }
+    text
+}
+
+fn key_from_hex(text: &str) -> Option<Key> {
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    if text.len() != KEY_LEN * 2 || !text.is_ascii() {
+        return None;
+    }
+    let (pairs, []) = text.as_bytes().as_chunks::<2>() else {
+        return None;
+    };
+    for (byte, pair) in key.iter_mut().zip(pairs) {
+        let pair = std::str::from_utf8(pair).ok()?;
+        *byte = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some(key)
 }
 
 fn gone(path: &Path) -> Cause {
@@ -303,60 +508,33 @@ impl<T: TpmSeal> KeySource for HostKeys<T> {
         Ok(None)
     }
 
-    fn open(&self) -> Result<Option<(Identity, Backend)>, Cause> {
+    fn open(&self) -> Result<Option<(Key, Backend)>, Cause> {
         self.held()?.map(|held| self.open_held(held)).transpose()
     }
 
-    fn open_or_create(&self) -> Result<(Identity, Backend), Cause> {
-        if let Some(held) = self.held()? {
-            return self.open_held(held);
-        }
-        let identity = Identity::generate();
-        let secret = identity.to_string();
-        let sealed = match self.tpm.seal(secret.expose_secret().as_bytes()) {
-            Ok(blob) => Some(blob),
-            Err(TpmFailure::Absent(why)) => {
-                tracing::info!(
-                    why = %why,
-                    "no TPM seals the key of the encrypted file store, so the key is in a file"
-                );
-                None
-            }
-            // A TPM that is there and fails can work at the next call, so
-            // the key does not go to a file in its place.
-            Err(TpmFailure::Failed(why)) => {
-                return Err(Cause::Files(format!(
-                    "the TPM did not seal a key for the encrypted file store: {why}"
-                )));
-            }
-        };
-        let text;
-        let (path, bytes) = match (decide(None, sealed.is_some()), &sealed) {
-            (Backend::Tpm, Some(blob)) => (&self.tpm_file, blob.as_slice()),
-            _ => {
-                text = Zeroizing::new(format!(
-                    "# The key of Minimal's encrypted file store.\n# public key: {}\n{}\n",
-                    identity.to_public(),
-                    secret.expose_secret()
-                ));
-                (&self.key_file, text.as_bytes())
-            }
-        };
-        let parent = path.parent().unwrap_or(Path::new("/"));
+    fn open_or_create(&self) -> Result<(Key, Backend), Cause> {
+        let parent = self.lock_file.parent().unwrap_or(Path::new("/"));
         fs::create_dir_all(parent).map_err(|err| io_cause("make", parent, &err))?;
-        if write_new(path, bytes)? {
-            tracing::info!(key = %path.display(), "made the key of the encrypted file store");
+        // One lock for both backends: a program that would seal the key
+        // and one that would put it in a file make one key between them.
+        let _locked = Locked::take(&self.lock_file)?;
+        if self.held()?.is_none() {
+            self.create()?;
         }
-        // The key file is a new name in its directory, so the directory is
-        // synced too. Without it a power loss can lose the key of items
-        // that are written after it.
+        // The key file is a name in its directory, so the directory is
+        // synced before any write uses the key. This program can have
+        // made the key, or another can have, and stopped before its own
+        // sync. Without it a power loss can lose the key of items that
+        // are written after it.
         sync_dir(parent).map_err(|err| io_cause("sync", parent, &err))?;
-        // Another process can have made the key first. Then that key is
-        // the store's, and this one is dropped.
         match self.held()? {
             Some(held) => self.open_held(held),
-            None => Err(gone(path)),
+            None => Err(gone(&self.key_file)),
         }
+    }
+
+    fn files(&self) -> Vec<PathBuf> {
+        vec![self.tpm_file.clone(), self.key_file.clone()]
     }
 }
 
@@ -382,16 +560,16 @@ impl Item {
     }
 }
 
-/// The items of one store directory, encrypted to the key that `K` holds.
-/// Each call reads the files again, so two programs that use one directory
-/// see each other's writes.
+/// The items of one store directory, encrypted under the key that `K`
+/// holds. Each call reads the files again, so two programs that use one
+/// directory see each other's writes.
 #[derive(Debug, Clone)]
-pub struct AgeItems<K> {
+pub struct FileItems<K> {
     dir: PathBuf,
     keys: K,
 }
 
-impl<K: KeySource> AgeItems<K> {
+impl<K: KeySource> FileItems<K> {
     /// The items in `dir`, under the key that `keys` holds.
     pub fn new(dir: PathBuf, keys: K) -> Self {
         Self { dir, keys }
@@ -443,18 +621,36 @@ impl<K: KeySource> AgeItems<K> {
         Ok(entries)
     }
 
+    /// The refusal for a directory that holds items and no key. It says
+    /// first what would bring the items back, and only then how to remove
+    /// them.
     fn no_key(&self) -> Cause {
+        let dir = self.dir.display();
+        let files: Vec<String> = self
+            .keys
+            .files()
+            .iter()
+            .map(|file| file.display().to_string())
+            .collect();
+        let was = if files.is_empty() {
+            "the key that decrypts them is gone".to_owned()
+        } else {
+            format!(
+                "the key that decrypts them is gone: it was in {}",
+                files.join(" or ")
+            )
+        };
         Cause::Files(format!(
-            "{dir} holds items, and the key that decrypts them is gone, so nothing can read them. Minimal makes no new key while they are there. Run `rm -r '{dir}'` to remove them",
-            dir = self.dir.display()
+            "{dir} holds items, and {was}. Minimal makes no new key while the items are there. The items can be read again once that file is back where it was, from a backup. To remove the items instead, which cannot be undone, run `rm -r {}`",
+            quoted(&self.dir)
         ))
     }
 
     /// The key that decrypts the items in the directory. An item without
     /// it cannot be read, so its absence is an error here.
-    fn key_of_items(&self) -> Result<Identity, Cause> {
+    fn key_of_items(&self) -> Result<Key, Cause> {
         match self.keys.open()? {
-            Some((identity, _)) => Ok(identity),
+            Some((key, _)) => Ok(key),
             None => Err(self.no_key()),
         }
     }
@@ -462,36 +658,41 @@ impl<K: KeySource> AgeItems<K> {
     /// The key for a write: the held one, or a new one when the store is
     /// empty. A directory that holds items without their key gets no new
     /// key, since a second one would hide that the items are lost.
-    fn key_for_write(&self) -> Result<(Identity, Backend), Cause> {
-        if let Some(held) = self.keys.open()? {
-            return Ok(held);
-        }
-        if !self.entries()?.is_empty() {
+    fn key_for_write(&self) -> Result<(Key, Backend), Cause> {
+        // The listing checks the directory too, so a directory that the
+        // store may not use is refused before a key is opened or made.
+        let entries = self.entries()?;
+        if self.keys.held()?.is_none() && !entries.is_empty() {
             return Err(self.no_key());
         }
         self.keys.open_or_create()
     }
 
     /// Decrypts the item in `path`, or `None` when the file is not there.
-    fn open(&self, identity: &Identity, path: &Path) -> Result<Option<Item>, Cause> {
-        let Some(ciphertext) = read_private(path)? else {
+    fn open(key: &Key, path: &Path) -> Result<Option<Item>, Cause> {
+        let Some(bytes) = read_private(path)? else {
             return Ok(None);
         };
         let undecrypted = || {
             Cause::Files(format!(
-                "{} does not decrypt with the key of the encrypted file store: the file was changed, or it was encrypted to another key",
+                "{} does not decrypt with the key of the encrypted file store: the file was changed, or it was encrypted under another key",
                 path.display()
             ))
         };
-        // The plaintext is shorter than the file, so this buffer never
-        // grows, and no copy of the plaintext is left behind unzeroed.
-        let mut plaintext = Zeroizing::new(Vec::with_capacity(ciphertext.len()));
-        age::Decryptor::new_buffered(ciphertext.as_slice())
-            .and_then(|decryptor| {
-                decryptor.decrypt(std::iter::once(identity as &dyn age::Identity))
-            })
-            .map_err(|_err| undecrypted())?
-            .read_to_end(&mut plaintext)
+        let (nonce, ciphertext) = bytes
+            .strip_prefix(MAGIC.as_slice())
+            .and_then(|rest| rest.split_at_checked(NONCE_LEN))
+            .ok_or_else(undecrypted)?;
+        let nonce: [u8; NONCE_LEN] = nonce.try_into().map_err(|_err| undecrypted())?;
+        let plaintext = cipher(key)
+            .decrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: MAGIC,
+                },
+            )
+            .map(Zeroizing::new)
             .map_err(|_err| undecrypted())?;
         let not_an_item = || {
             Cause::Files(format!(
@@ -505,6 +706,15 @@ impl<K: KeySource> AgeItems<K> {
             .ok_or_else(not_an_item)?;
         let (first, rest) = plaintext.split_at(end);
         let header: Header = serde_json::from_slice(first).map_err(|_err| not_an_item())?;
+        // The name says which item the file holds. A file under another
+        // item's name, as a restore can leave, is not that item, and a
+        // search that took it would list its item twice.
+        if path.file_name().and_then(|name| name.to_str()) != Some(&name_of(&header.attributes)) {
+            return Err(Cause::Files(format!(
+                "{} holds another item than its name says",
+                path.display()
+            )));
+        }
         Ok(Some(Item {
             path: path.to_path_buf(),
             attributes: header.attributes,
@@ -513,20 +723,20 @@ impl<K: KeySource> AgeItems<K> {
         }))
     }
 
-    /// Every item that carries each of `attributes`, in the order of the
-    /// file names. One file that does not decrypt fails the search: a
-    /// search that skipped it could miss the item it was asked for.
-    fn matching(&self, attributes: &[(&str, &str)]) -> Result<Vec<Item>, Cause> {
-        let entries = self.entries()?;
-        if entries.is_empty() {
-            return Ok(Vec::new());
-        }
-        let identity = self.key_of_items()?;
+    /// Every item among `entries` that carries each of `attributes`, in
+    /// the order of the file names. One file that does not decrypt fails
+    /// the search: a search that skipped it could miss the item it was
+    /// asked for.
+    fn matching(
+        key: &Key,
+        entries: Vec<PathBuf>,
+        attributes: &[(&str, &str)],
+    ) -> Result<Vec<Item>, Cause> {
         let mut items = Vec::new();
         for path in entries {
             // `None` is an item that another process removed since the
             // listing.
-            if let Some(item) = self.open(&identity, &path)?
+            if let Some(item) = Self::open(key, &path)?
                 && item.matches(attributes)
             {
                 items.push(item);
@@ -535,40 +745,58 @@ impl<K: KeySource> AgeItems<K> {
         Ok(items)
     }
 
-    /// The item whose attributes are `attributes` and no others, when its
-    /// file is there. This reads one file, and no other file's damage
-    /// stops it.
-    fn exact(&self, attributes: &[(&str, &str)]) -> Result<Option<Item>, Cause> {
-        if !check_dir(&self.dir)? {
-            return Ok(None);
+    /// Every item that carries each of `attributes`. A store with no item
+    /// file needs no key and reads none.
+    fn search(&self, attributes: &[(&str, &str)]) -> Result<Vec<Item>, Cause> {
+        let entries = self.entries()?;
+        if entries.is_empty() {
+            return Ok(Vec::new());
         }
-        let path = self.dir.join(file_name(attributes));
-        match fs::symlink_metadata(&path) {
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(io_cause("read", &path, &err)),
-        }
-        let Some(item) = self.open(&self.key_of_items()?, &path)? else {
-            return Ok(None);
-        };
-        // The name says which item the file holds. A file under another
-        // item's name, as a restore can leave, is not that item.
-        if item.attributes != sorted(attributes) {
-            return Err(Cause::Files(format!(
-                "{} holds another item than its name says",
-                path.display()
-            )));
-        }
-        Ok(Some(item))
+        Self::matching(&self.key_of_items()?, entries, attributes)
     }
 
     /// The first item under `attributes`: the one with these attributes
-    /// alone, or else the first that carries more.
+    /// alone, or else the first that carries more. The key is opened
+    /// once. The item with these attributes alone is one file, and no
+    /// other file's damage stops its read.
     fn first(&self, attributes: &[(&str, &str)]) -> Result<Option<Item>, Cause> {
-        if let Some(item) = self.exact(attributes)? {
+        let entries = self.entries()?;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let key = self.key_of_items()?;
+        let path = self.dir.join(file_name(attributes));
+        if entries.contains(&path)
+            && let Some(item) = Self::open(&key, &path)?
+        {
             return Ok(Some(item));
         }
-        Ok(self.matching(attributes)?.into_iter().next())
+        Ok(Self::matching(&key, entries, attributes)?
+            .into_iter()
+            .next())
+    }
+
+    /// Removes the item with these attributes and no others, when the
+    /// store holds one. It reads no file and needs no key, so a file that
+    /// does not decrypt, and a TPM that is gone, do not stop it.
+    ///
+    /// # Errors
+    ///
+    /// When the directory is not one the store may use, and when the file
+    /// is not removed. [`Cause::Unsettled`] when it is removed and the
+    /// directory is not synced.
+    pub fn forget(&self, attributes: &[(&str, &str)]) -> Result<(), Cause> {
+        if !check_dir(&self.dir)? {
+            return Ok(());
+        }
+        let path = self.dir.join(file_name(attributes));
+        match fs::remove_file(&path) {
+            Ok(()) => self.settle("the item is removed"),
+            // An earlier call can have removed the file and failed the
+            // sync, so the directory is synced here too.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => self.settle("the item is removed"),
+            Err(err) => Err(io_cause("remove", &path, &err)),
+        }
     }
 
     /// Syncs the directory after a change that is made in it. `done` says
@@ -583,59 +811,57 @@ impl<K: KeySource> AgeItems<K> {
     }
 }
 
-impl<K: KeySource> Items for AgeItems<K> {
+impl<K: KeySource> Items for FileItems<K> {
     fn lookup(&self, attributes: &[(&str, &str)]) -> Result<Option<Zeroizing<Vec<u8>>>, Cause> {
         Ok(self.first(attributes)?.map(|item| item.secret))
     }
 
+    /// Writes the item with these attributes and no others, in place of
+    /// the one the store holds. An item that carries more attributes is
+    /// another item and stays: every item of Minimal is written and read
+    /// under one fixed set of attributes. So a write reads no other file,
+    /// and no other file's damage stops it.
     fn store(&self, label: &str, attributes: &[(&str, &str)], secret: &[u8]) -> Result<(), Cause> {
-        // The key first, so a write that has no key makes no directory.
-        let (identity, _) = self.key_for_write()?;
-        make_dir(&self.dir)?;
-        let path = self.dir.join(file_name(attributes));
-        // As Secret Service does, the write replaces one item that carries
-        // every one of these attributes. The item with these attributes
-        // alone is replaced by the rename. With none, the first item that
-        // carries more goes once the new one is written.
-        let replaced = match fs::symlink_metadata(&path) {
-            Ok(_) => None,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                self.matching(attributes)?.into_iter().next()
-            }
-            Err(err) => return Err(io_cause("read", &path, &err)),
-        };
         let header = serde_json::to_vec(&Header {
             label: label.to_owned(),
             attributes: sorted(attributes),
         })
         .map_err(|err| Cause::Files(format!("the item did not encode: {err}")))?;
+        // The size first: a file past the limit is never read again, so a
+        // value that would make one must not replace the item held now.
+        let size = MAGIC.len() + NONCE_LEN + header.len() + 1 + secret.len() + TAG_LEN;
+        if size as u64 > FILE_MAX {
+            return Err(Cause::Files(format!(
+                "the value is too long for the encrypted file store: its file would hold {size} bytes, and the most is {FILE_MAX}"
+            )));
+        }
+        // The key next, so a write that has no key makes no directory.
+        let (key, _) = self.key_for_write()?;
+        make_dir(&self.dir)?;
+        let path = self.dir.join(file_name(attributes));
         let mut plaintext = Zeroizing::new(Vec::with_capacity(header.len() + 1 + secret.len()));
         plaintext.extend_from_slice(&header);
         plaintext.push(b'\n');
         plaintext.extend_from_slice(secret);
-        let ciphertext = encrypt(&identity, &plaintext)
-            .map_err(|err| Cause::Files(format!("the item did not encrypt: {err}")))?;
-        let temporary = write_temporary(&self.dir, &ciphertext)?;
+        let file = encrypt(&key, &plaintext)?;
+        let temporary = write_temporary(&self.dir, &file)?;
         if let Err(err) = fs::rename(&temporary, &path) {
             discard(&temporary);
             return Err(io_cause("write", &path, &err));
         }
-        if let Some(replaced) = replaced {
-            remove(&replaced.path).map_err(|cause| {
-                Cause::Unsettled(format!(
-                    "the new item is written, and the item it replaces is still there: {cause}"
-                ))
-            })?;
-        }
-        // The rename and the removal are in the directory, so the directory
-        // is synced too. Without it a power loss can bring the old item
-        // back.
+        // The rename is in the directory, so the directory is synced too.
+        // Without it a power loss can bring the old item back.
         self.settle("the item is written")
     }
 
     fn clear(&self, attributes: &[(&str, &str)]) -> Result<usize, Cause> {
-        let matching = self.matching(attributes)?;
+        let matching = self.search(attributes)?;
         if matching.is_empty() {
+            // An earlier call can have removed the items and failed the
+            // sync, so a directory that is there is synced here too.
+            if check_dir(&self.dir)? {
+                self.settle("the items are removed")?;
+            }
             return Ok(0);
         }
         for (removed, item) in matching.iter().enumerate() {
@@ -661,7 +887,7 @@ impl<K: KeySource> Items for AgeItems<K> {
         key: &str,
     ) -> Result<Vec<String>, Cause> {
         let mut values: Vec<String> = self
-            .matching(attributes)?
+            .search(attributes)?
             .into_iter()
             .filter_map(|mut item| item.attributes.remove(key))
             .collect();
@@ -675,6 +901,32 @@ impl<K: KeySource> Items for AgeItems<K> {
         }
         Ok(self.keys.held()?.map(Backend::place))
     }
+}
+
+fn cipher(key: &Key) -> Aes256Gcm {
+    Aes256Gcm::new_from_slice(key.as_slice()).expect("the key is an AES-256 key")
+}
+
+/// An item file for `plaintext`: [`MAGIC`], a new random nonce, and the
+/// ciphertext with its tag.
+fn encrypt(key: &Key, plaintext: &[u8]) -> Result<Vec<u8>, Cause> {
+    let mut nonce = [0u8; NONCE_LEN];
+    getrandom::fill(&mut nonce)
+        .map_err(|err| Cause::Files(format!("the random source failed: {err}")))?;
+    let ciphertext = cipher(key)
+        .encrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: plaintext,
+                aad: MAGIC,
+            },
+        )
+        .map_err(|_err| Cause::Files("the item did not encrypt".into()))?;
+    let mut file = Vec::with_capacity(MAGIC.len() + NONCE_LEN + ciphertext.len());
+    file.extend_from_slice(MAGIC);
+    file.extend_from_slice(&nonce);
+    file.extend_from_slice(&ciphertext);
+    Ok(file)
 }
 
 fn io_cause(action: &str, path: &Path, err: &io::Error) -> Cause {
@@ -737,7 +989,12 @@ fn make_dir(dir: &Path) -> Result<(), Cause> {
         fs::create_dir_all(parent).map_err(|err| io_cause("make", parent, &err))?;
     }
     match fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => Ok(()),
+        // The directory is a new name in its parent, so the parent is
+        // synced before an item is written in it.
+        Ok(()) => match dir.parent() {
+            Some(parent) => sync_dir(parent).map_err(|err| io_cause("sync", parent, &err)),
+            None => Ok(()),
+        },
         // Another process made it first. It is checked like any other.
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => check_dir(dir).map(|_| ()),
         Err(err) => Err(io_cause("make", dir, &err)),
@@ -749,7 +1006,9 @@ fn make_dir(dir: &Path) -> Result<(), Cause> {
 fn read_private(path: &Path) -> Result<Option<Vec<u8>>, Cause> {
     let file = match fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        // A FIFO with no writer would block the open, before the check
+        // below can refuse it.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => file,
@@ -851,8 +1110,13 @@ fn sorted(attributes: &[(&str, &str)]) -> BTreeMap<String, String> {
 /// of the sorted attributes as JSON, in hex. An attribute's value can be
 /// one that a file name cannot hold, and the name tells nothing of it.
 fn file_name(attributes: &[(&str, &str)]) -> String {
+    name_of(&sorted(attributes))
+}
+
+/// [`file_name`] for attributes that are sorted already.
+fn name_of(attributes: &BTreeMap<String, String>) -> String {
     use std::fmt::Write as _;
-    let encoded = serde_json::to_vec(&sorted(attributes)).expect("a map of strings encodes");
+    let encoded = serde_json::to_vec(attributes).expect("a map of strings encodes");
     let mut name = String::new();
     for byte in Sha256::digest(&encoded) {
         write!(name, "{byte:02x}").expect("a write to a string");
@@ -862,30 +1126,21 @@ fn file_name(attributes: &[(&str, &str)]) -> String {
     name
 }
 
-fn encrypt(identity: &Identity, plaintext: &[u8]) -> io::Result<Vec<u8>> {
-    let recipient = identity.to_public();
-    let encryptor =
-        age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
-            .map_err(io::Error::other)?;
-    let mut ciphertext = Vec::with_capacity(plaintext.len() + 2048);
-    let mut writer = encryptor.wrap_output(&mut ciphertext)?;
-    writer.write_all(plaintext)?;
-    writer.finish()?;
-    Ok(ciphertext)
-}
-
 /// A key source and a TPM held in memory, for tests.
 #[cfg(test)]
 pub(crate) mod testing {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use super::{Backend, Cause, Identity, KeySource, TpmFailure, TpmSeal};
+    use std::path::PathBuf;
+
+    use super::{Backend, Cause, Key, KeySource, TpmFailure, TpmSeal, new_key};
     use zeroize::Zeroizing;
 
     /// A key source that holds its key in memory, as a TPM-sealed one.
     #[derive(Clone, Default)]
     pub(crate) struct MemoryKeys {
-        key: Arc<Mutex<Option<Identity>>>,
+        key: Arc<Mutex<Option<Key>>>,
     }
 
     impl std::fmt::Debug for MemoryKeys {
@@ -895,7 +1150,7 @@ pub(crate) mod testing {
     }
 
     impl MemoryKeys {
-        fn key(&self) -> std::sync::MutexGuard<'_, Option<Identity>> {
+        fn key(&self) -> std::sync::MutexGuard<'_, Option<Key>> {
             self.key
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -907,13 +1162,21 @@ pub(crate) mod testing {
             Ok(self.key().as_ref().map(|_| Backend::Tpm))
         }
 
-        fn open(&self) -> Result<Option<(Identity, Backend)>, Cause> {
+        fn open(&self) -> Result<Option<(Key, Backend)>, Cause> {
             Ok(self.key().clone().map(|key| (key, Backend::Tpm)))
         }
 
-        fn open_or_create(&self) -> Result<(Identity, Backend), Cause> {
-            let key = self.key().get_or_insert_with(Identity::generate).clone();
+        fn open_or_create(&self) -> Result<(Key, Backend), Cause> {
+            let mut held = self.key();
+            let key = match held.as_ref() {
+                Some(key) => key.clone(),
+                None => held.insert(new_key()?).clone(),
+            };
             Ok((key, Backend::Tpm))
+        }
+
+        fn files(&self) -> Vec<PathBuf> {
+            Vec::new()
         }
     }
 
@@ -923,6 +1186,8 @@ pub(crate) mod testing {
     pub(crate) struct MemoryTpm {
         pub(crate) mask: u8,
         pub(crate) failure: Option<TpmFailure>,
+        /// How many blobs this TPM, and each clone of it, unsealed.
+        pub(crate) unseals: Arc<AtomicUsize>,
     }
 
     impl MemoryTpm {
@@ -930,6 +1195,15 @@ pub(crate) mod testing {
             Self {
                 mask: 0x5a,
                 failure: None,
+                unseals: Arc::default(),
+            }
+        }
+
+        /// A usable TPM that seals under another key than [`usable`](Self::usable).
+        pub(crate) fn other() -> Self {
+            Self {
+                mask: 0x33,
+                ..Self::usable()
             }
         }
 
@@ -937,6 +1211,7 @@ pub(crate) mod testing {
             Self {
                 mask: 0x5a,
                 failure: Some(failure),
+                unseals: Arc::default(),
             }
         }
     }
@@ -952,9 +1227,12 @@ pub(crate) mod testing {
         fn unseal(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, TpmFailure> {
             match &self.failure {
                 Some(failure) => Err(failure.clone()),
-                None => Ok(Zeroizing::new(
-                    blob.iter().map(|byte| byte ^ self.mask).collect(),
-                )),
+                None => {
+                    self.unseals.fetch_add(1, Ordering::SeqCst);
+                    Ok(Zeroizing::new(
+                        blob.iter().map(|byte| byte ^ self.mask).collect(),
+                    ))
+                }
             }
         }
     }
@@ -972,9 +1250,9 @@ mod tests {
     const SERVICE: &[(&str, &str)] = &[("service", "dev.minimal.test")];
     const NO_TPM: &str = "This host has no TPM device at /dev/tpmrm0";
 
-    fn store() -> (tempfile::TempDir, AgeItems<MemoryKeys>) {
+    fn store() -> (tempfile::TempDir, FileItems<MemoryKeys>) {
         let root = tempfile::tempdir().unwrap();
-        let items = AgeItems::new(root.path().join("minimal/secrets"), MemoryKeys::default());
+        let items = FileItems::new(root.path().join("minimal/secrets"), MemoryKeys::default());
         (root, items)
     }
 
@@ -1031,8 +1309,8 @@ mod tests {
         assert_eq!(items.place(ONE).unwrap(), Some(Place::FileStoreTpm));
     }
 
-    // The file holds no label, attribute or value in the clear, its name
-    // is a hash, and it is encrypted to the post-quantum hybrid recipient.
+    // The file holds no label, attribute or value in the clear, and its
+    // name is a hash. Two writes of one item share no nonce.
     #[test]
     fn an_item_file_tells_nothing_without_the_key() {
         let (_root, items) = store();
@@ -1041,9 +1319,19 @@ mod tests {
             .unwrap();
         let path = items.dir().join(file_name(ONE));
         let name = path.file_name().unwrap().to_str().unwrap();
-        assert_eq!(name.len(), 64 + ".age".len(), "{name}");
+        assert_eq!(name.len(), 64 + ".item".len(), "{name}");
         let bytes = fs::read(&path).unwrap();
-        assert!(bytes.starts_with(b"age-encryption.org/v1\n-> mlkem768x25519 "));
+        assert!(bytes.starts_with(MAGIC));
+        assert_eq!(
+            bytes.len(),
+            MAGIC.len()
+                + NONCE_LEN
+                + r#"{"label":"a label to find","attributes":{"id":"one","service":"dev.minimal.test"}}"#
+                    .len()
+                + 1
+                + b"a value to find".len()
+                + TAG_LEN
+        );
         for clear in ["a label to find", "a value to find", "dev.minimal.test"] {
             assert!(
                 !bytes
@@ -1052,46 +1340,100 @@ mod tests {
                 "{clear} is in the file"
             );
         }
+        items
+            .store("a label to find", ONE, b"a value to find")
+            .unwrap();
+        let again = fs::read(&path).unwrap();
+        let nonce = MAGIC.len()..MAGIC.len() + NONCE_LEN;
+        assert_ne!(bytes[nonce.clone()], again[nonce]);
     }
 
-    // The key as `age` writes it is what the TPM seals, so it must fit in
-    // one sealed data object.
+    // The key is what the TPM seals, so it must fit in one sealed data
+    // object. The file that holds a key holds it as one line of hex.
     #[test]
-    fn the_key_fits_in_a_sealed_data_object() {
-        let key = Identity::generate().to_string();
-        let key = key.expose_secret();
-        assert!(key.starts_with("AGE-SECRET-KEY-PQ-1"), "the key's form");
-        assert_eq!(key.len(), 77);
-        assert!(key.len() <= SEALED_MAX);
+    fn the_key_fits_in_a_sealed_data_object_and_reads_back_from_hex() {
+        const { assert!(KEY_LEN <= SEALED_MAX) };
+        let key = new_key().unwrap();
+        let text = hex(key.as_slice());
+        assert_eq!(text.len(), 64);
+        assert_eq!(key_from_hex(&text).unwrap().as_slice(), key.as_slice());
+        for not_a_key in ["", "00", &text[1..], &format!("{}g", &text[1..])] {
+            assert!(key_from_hex(not_a_key).is_none(), "{not_a_key}");
+        }
     }
 
-    // A store replaces the item with the same attributes, and one item
-    // that carries more, as Secret Service does. A subset of the attributes
-    // finds the items, and their values come in order.
+    // A store replaces the item with the same attributes and no other
+    // item. A subset of the attributes finds the items, and their values
+    // come in order.
     #[test]
-    fn a_store_replaces_and_a_subset_of_the_attributes_matches() {
+    fn a_store_replaces_its_own_item_and_a_subset_of_the_attributes_matches() {
         let (_root, items) = store();
-        let written = [
+        let wider = [
             ("service", "dev.minimal.test"),
             ("id", "one"),
             ("xdg:schema", "org.freedesktop.Secret.Generic"),
         ];
-        items.store("old", &written, b"old").unwrap();
+        items.store("wider", &wider, b"wider").unwrap();
         items.store("two", TWO, b"2").unwrap();
         items.store("one", ONE, b"first").unwrap();
-        assert_eq!(files(items.dir()).len(), 2);
-        assert_eq!(items.lookup(&written).unwrap(), None);
+        assert_eq!(files(items.dir()).len(), 3);
         items.store("one", ONE, b"second").unwrap();
-        assert_eq!(files(items.dir()).len(), 2);
+        assert_eq!(files(items.dir()).len(), 3);
         assert_eq!(items.lookup(ONE).unwrap().unwrap().as_slice(), b"second");
+        assert_eq!(items.lookup(&wider).unwrap().unwrap().as_slice(), b"wider");
         assert_eq!(items.lookup(TWO).unwrap().unwrap().as_slice(), b"2");
         assert_eq!(
             items.attribute_values(SERVICE, "id").unwrap(),
-            vec!["one", "two"]
+            vec!["one", "one", "two"]
         );
         assert!(items.lookup(SERVICE).unwrap().is_some());
         assert_eq!(items.lookup(&[("id", "absent")]).unwrap(), None);
         assert_eq!(items.place(&[("id", "absent")]).unwrap(), None);
+    }
+
+    // A value whose file would pass the limit is refused before anything
+    // is written, so the item held now stays.
+    #[test]
+    fn a_value_too_long_to_read_back_does_not_replace_the_item() {
+        let (_root, items) = store();
+        items.store("one", ONE, b"kept").unwrap();
+        let long = vec![0u8; usize::try_from(FILE_MAX).unwrap()];
+        let refusal = text(items.store("one", ONE, &long));
+        assert!(
+            refusal.starts_with(
+                "the value is too long for the encrypted file store: its file would hold "
+            ) && refusal.ends_with(" bytes, and the most is 16777216"),
+            "{refusal}"
+        );
+        assert_eq!(items.lookup(ONE).unwrap().unwrap().as_slice(), b"kept");
+        assert_eq!(files(items.dir()).len(), 1);
+    }
+
+    // The removal of one item by its own name reads no file and needs no
+    // key.
+    #[test]
+    fn an_item_is_forgotten_without_the_key() {
+        let (_root, items) = store();
+        items.forget(ONE).unwrap();
+        assert!(!items.dir().exists());
+        items.store("one", ONE, b"1").unwrap();
+        items.store("two", TWO, b"2").unwrap();
+        fs::write(items.dir().join(file_name(TWO)), b"damaged").unwrap();
+        let keyless = FileItems::new(items.dir().to_path_buf(), MemoryKeys::default());
+        keyless.forget(ONE).unwrap();
+        keyless.forget(ONE).unwrap();
+        assert_eq!(files(items.dir()), vec![items.dir().join(file_name(TWO))]);
+    }
+
+    // A write reads no other item, so a damaged file beside it does not
+    // stop it.
+    #[test]
+    fn a_write_does_not_read_the_other_items() {
+        let (_root, items) = store();
+        items.store("one", ONE, b"1").unwrap();
+        fs::write(items.dir().join(file_name(ONE)), b"damaged").unwrap();
+        items.store("two", TWO, b"2").unwrap();
+        assert_eq!(items.lookup(TWO).unwrap().unwrap().as_slice(), b"2");
     }
 
     #[test]
@@ -1182,12 +1524,47 @@ mod tests {
 
         let link = root.path().join("link");
         std::os::unix::fs::symlink(items.dir(), &link).unwrap();
-        let linked = AgeItems::new(link.clone(), MemoryKeys::default());
+        let linked = FileItems::new(link.clone(), MemoryKeys::default());
         assert_eq!(
             text(linked.lookup(ONE)),
             format!(
                 "{} is not a directory, so the encrypted file store does not use it",
                 link.display()
+            )
+        );
+    }
+
+    // A check before a person types a secret refuses a directory that the
+    // write would refuse.
+    #[test]
+    fn a_directory_open_to_other_users_is_refused_before_a_write() {
+        let (_root, items) = store();
+        items.store("one", ONE, b"1").unwrap();
+        set_mode(items.dir(), 0o755);
+        let refusal = text(items.ready());
+        assert!(
+            refusal.contains("other users can read or write"),
+            "{refusal}"
+        );
+    }
+
+    // A FIFO with no writer blocks an open that waits for one. The store
+    // refuses it and does not wait.
+    #[test]
+    fn a_fifo_in_place_of_an_item_is_refused_and_does_not_block() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let (_root, items) = store();
+        items.store("two", TWO, b"2").unwrap();
+        let fifo = items.dir().join(file_name(ONE));
+        let name = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a C string that lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            text(items.lookup(ONE)),
+            format!(
+                "{} is not a regular file, so the encrypted file store does not use it",
+                fifo.display()
             )
         );
     }
@@ -1200,9 +1577,9 @@ mod tests {
         items.store("one", ONE, b"1").unwrap();
         items.store("two", TWO, b"2").unwrap();
         let damaged = items.dir().join(file_name(ONE));
-        fs::write(&damaged, b"not an age file").unwrap();
+        fs::write(&damaged, b"not an item file").unwrap();
         let refusal = format!(
-            "{} does not decrypt with the key of the encrypted file store: the file was changed, or it was encrypted to another key",
+            "{} does not decrypt with the key of the encrypted file store: the file was changed, or it was encrypted under another key",
             damaged.display()
         );
         assert_eq!(text(items.lookup(ONE)), refusal);
@@ -1215,8 +1592,8 @@ mod tests {
         items.store("one", ONE, b"new").unwrap();
         assert_eq!(items.lookup(ONE).unwrap().unwrap().as_slice(), b"new");
 
-        // An item encrypted to another key does not decrypt either.
-        let foreign = encrypt(&Identity::generate(), b"{}\nvalue").unwrap();
+        // An item encrypted under another key does not decrypt either.
+        let foreign = encrypt(&new_key().unwrap(), b"{}\nvalue").unwrap();
         fs::write(&damaged, foreign).unwrap();
         assert_eq!(text(items.lookup(ONE)), refusal);
 
@@ -1224,6 +1601,14 @@ mod tests {
         fs::copy(items.dir().join(file_name(TWO)), &damaged).unwrap();
         assert_eq!(
             text(items.lookup(ONE)),
+            format!(
+                "{} holds another item than its name says",
+                damaged.display()
+            )
+        );
+        // A search refuses it too, and does not list the item twice.
+        assert_eq!(
+            text(items.attribute_values(SERVICE, "id")),
             format!(
                 "{} holds another item than its name says",
                 damaged.display()
@@ -1237,9 +1622,9 @@ mod tests {
     fn items_with_no_key_are_refused_and_no_key_is_made() {
         let (_root, items) = store();
         items.store("one", ONE, b"1").unwrap();
-        let keyless = AgeItems::new(items.dir().to_path_buf(), MemoryKeys::default());
+        let keyless = FileItems::new(items.dir().to_path_buf(), MemoryKeys::default());
         let refusal = format!(
-            "{dir} holds items, and the key that decrypts them is gone, so nothing can read them. Minimal makes no new key while they are there. Run `rm -r '{dir}'` to remove them",
+            "{dir} holds items, and the key that decrypts them is gone. Minimal makes no new key while the items are there. The items can be read again once that file is back where it was, from a backup. To remove the items instead, which cannot be undone, run `rm -r '{dir}'`",
             dir = items.dir().display()
         );
         assert_eq!(text(keyless.lookup(ONE)), refusal);
@@ -1248,6 +1633,29 @@ mod tests {
         assert_eq!(text(keyless.clear(ONE)), refusal);
         assert_eq!(text(keyless.ready()), refusal);
         assert_eq!(keyless.backend().unwrap(), None);
+    }
+
+    // On a host, the refusal names the files that held the key, and the
+    // command quotes a path that a shell would split.
+    #[test]
+    fn a_host_store_with_no_key_names_the_key_files() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("it's here/secrets");
+        let host = |tpm| FileItems::new(dir.clone(), HostKeys::new(&dir, tpm));
+        host(MemoryTpm::usable()).store("one", ONE, b"1").unwrap();
+        let sealed = root.path().join("it's here/secrets-key.tpm");
+        fs::remove_file(&sealed).unwrap();
+        let shown = dir.display().to_string();
+        assert_eq!(
+            text(host(MemoryTpm::usable()).store("two", TWO, b"2")),
+            format!(
+                "{shown} holds items, and the key that decrypts them is gone: it was in {} or {}. Minimal makes no new key while the items are there. The items can be read again once that file is back where it was, from a backup. To remove the items instead, which cannot be undone, run `rm -r '{}'`",
+                sealed.display(),
+                root.path().join("it's here/secrets-key.txt").display(),
+                shown.replace('\'', "'\\''"),
+            )
+        );
+        assert!(!sealed.exists(), "a refused write made a key");
     }
 
     // Two sets of attributes never share a file name, whatever their
@@ -1309,11 +1717,11 @@ mod tests {
             self.root.path().join("minimal/secrets-key.txt")
         }
 
-        fn items(&self, tpm: MemoryTpm) -> AgeItems<HostKeys<MemoryTpm>> {
-            AgeItems::new(self.secrets(), HostKeys::new(&self.secrets(), tpm))
+        fn items(&self, tpm: MemoryTpm) -> FileItems<HostKeys<MemoryTpm>> {
+            FileItems::new(self.secrets(), HostKeys::new(&self.secrets(), tpm))
         }
 
-        fn no_tpm(&self) -> AgeItems<HostKeys<MemoryTpm>> {
+        fn no_tpm(&self) -> FileItems<HostKeys<MemoryTpm>> {
             self.items(MemoryTpm::failing(TpmFailure::Absent(NO_TPM.into())))
         }
     }
@@ -1330,15 +1738,22 @@ mod tests {
         assert_eq!(mode(&host.tpm_file()), 0o600);
         assert!(!host.key_file().exists());
         let blob = fs::read(host.tpm_file()).unwrap();
-        assert!(
-            !blob
-                .windows(IDENTITY_PREFIX.len())
-                .any(|window| window == IDENTITY_PREFIX.as_bytes()),
-            "the sealed file holds the key in the clear"
+        assert_eq!(blob.len(), KEY_LEN);
+        // The memory TPM seals under a mask, so its blob opens the item
+        // only once the mask is off.
+        let masked: Key = Zeroizing::new(<[u8; KEY_LEN]>::try_from(blob.as_slice()).unwrap());
+        let item = host.secrets().join(file_name(ONE));
+        assert!(FileItems::<MemoryKeys>::open(&masked, &item).is_err());
+        // Nothing but the store, the sealed key and the lock file is in
+        // the data directory: no temporary file is left.
+        assert_eq!(
+            files(host.secrets().parent().unwrap()),
+            vec![
+                host.secrets(),
+                host.root.path().join("minimal/secrets-key.lock"),
+                host.tpm_file(),
+            ]
         );
-        // Nothing but the store and the sealed key is in the data
-        // directory: no temporary file is left.
-        assert_eq!(files(host.secrets().parent().unwrap()).len(), 2);
 
         // A later process reads the item through the TPM, and makes no
         // second key.
@@ -1355,15 +1770,15 @@ mod tests {
         host.items(MemoryTpm::usable())
             .store("one", ONE, b"value")
             .unwrap();
-        let other = MemoryTpm {
-            mask: 0x33,
-            failure: None,
-        };
+        // The memory TPM unseals any blob, to other bytes: the item then
+        // does not decrypt. A real TPM refuses the blob, which is the
+        // next test.
+        let item = host.secrets().join(file_name(ONE));
         assert_eq!(
-            text(host.items(other).lookup(ONE)),
+            text(host.items(MemoryTpm::other()).lookup(ONE)),
             format!(
-                "the TPM unsealed {}, and it holds no key of the encrypted file store",
-                host.tpm_file().display()
+                "{} does not decrypt with the key of the encrypted file store: the file was changed, or it was encrypted under another key",
+                item.display()
             )
         );
     }
@@ -1377,8 +1792,13 @@ mod tests {
         let sealed = fs::read(host.tpm_file()).unwrap();
 
         let gone = host.no_tpm();
+        let recovery = format!(
+            "Minimal keeps the file and makes no other key. If the TPM was cleared or replaced, the items are lost: run `rm '{}'` and `rm -r '{}'`, then `min auth login`, and `min secret set <name>` for each secret",
+            host.tpm_file().display(),
+            host.secrets().display()
+        );
         let refusal = format!(
-            "{NO_TPM}, and a TPM seals the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key",
+            "{NO_TPM}, and a TPM seals the key of the encrypted file store, in {}. {recovery}",
             host.tpm_file().display()
         );
         assert_eq!(text(gone.lookup(ONE)), refusal);
@@ -1389,7 +1809,7 @@ mod tests {
         assert_eq!(
             text(failed.lookup(ONE)),
             format!(
-                "the TPM did not unseal the key of the encrypted file store, in {}: 0x9a2. Minimal keeps the file and makes no other key",
+                "the TPM did not unseal the key of the encrypted file store, in {}: 0x9a2. {recovery}",
                 host.tpm_file().display()
             )
         );
@@ -1410,17 +1830,13 @@ mod tests {
         assert!(!host.tpm_file().exists());
         assert_eq!(items.backend().unwrap(), Some(Backend::File));
         assert_eq!(items.place(ONE).unwrap(), Some(Place::FileStoreFile));
-        // The key file is in the form that `age -i` reads.
+        // The key file is a comment and the key, as one line of hex.
         let key = fs::read_to_string(host.key_file()).unwrap();
         let lines: Vec<&str> = key.lines().collect();
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], "# The key of Minimal's encrypted file store.");
-        assert!(
-            lines[1].starts_with("# public key: age1pq1"),
-            "{}",
-            lines[1]
-        );
-        assert!(lines[2].starts_with("AGE-SECRET-KEY-PQ-1"));
+        assert_eq!(lines[1].len(), KEY_LEN * 2);
+        assert!(key_from_hex(lines[1]).is_some());
         assert_eq!(
             host.no_tpm().lookup(ONE).unwrap().unwrap().as_slice(),
             b"value"
@@ -1479,5 +1895,173 @@ mod tests {
         assert!(!write_new(&path, b"second").unwrap());
         assert_eq!(fs::read(&path).unwrap(), b"first");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    // The proxy's TPM keeps what it unsealed: several reads send the TPM
+    // one unseal, while the item files are read each time. A sealed file
+    // that is replaced is unsealed again, and one that is removed is a
+    // store with no key at the next read.
+    #[test]
+    fn a_keeping_tpm_unseals_once_for_many_reads() {
+        let host = Host::new();
+        let tpm = MemoryTpm::usable();
+        let unseals = || tpm.unseals.load(std::sync::atomic::Ordering::SeqCst);
+        let kept = Kept::default();
+        let keeping = || {
+            let tpm = Keeping::new(tpm.clone(), Some(Arc::clone(&kept)));
+            FileItems::new(host.secrets(), HostKeys::new(&host.secrets(), tpm))
+        };
+
+        // Without a place to keep it, each read is an unseal.
+        let plain = host.items(tpm.clone());
+        plain.store("one", ONE, b"first").unwrap();
+        assert_eq!(unseals(), 1);
+        plain.lookup(ONE).unwrap();
+        plain.lookup(ONE).unwrap();
+        assert_eq!(unseals(), 3);
+
+        for _ in 0..5 {
+            assert_eq!(keeping().lookup(ONE).unwrap().unwrap().as_slice(), b"first");
+        }
+        assert_eq!(unseals(), 4);
+        // Another program's write is seen: the item file is read again.
+        plain.store("one", ONE, b"second").unwrap();
+        assert_eq!(unseals(), 5);
+        assert_eq!(
+            keeping().lookup(ONE).unwrap().unwrap().as_slice(),
+            b"second"
+        );
+        keeping().store("two", TWO, b"2").unwrap();
+        assert_eq!(unseals(), 5);
+
+        // A sealed file with other bytes is unsealed again, and the old
+        // key is not used for it.
+        let sealed = fs::read(host.tpm_file()).unwrap();
+        let mut replaced = sealed.clone();
+        replaced[0] ^= 0xff;
+        fs::write(host.tpm_file(), &replaced).unwrap();
+        text(keeping().lookup(ONE));
+        assert_eq!(unseals(), 6);
+        fs::write(host.tpm_file(), &sealed).unwrap();
+        assert_eq!(
+            keeping().lookup(ONE).unwrap().unwrap().as_slice(),
+            b"second"
+        );
+        assert_eq!(unseals(), 7);
+
+        // A sealed file that is removed is a store with no key, though
+        // the key is still in memory.
+        fs::remove_file(host.tpm_file()).unwrap();
+        assert!(text(keeping().lookup(ONE)).contains("the key that decrypts them is gone"));
+        assert_eq!(unseals(), 7);
+    }
+
+    /// Runs a first write from each of `tpms` at once, each from its own
+    /// store over the one directory, as separate programs do. Gives each
+    /// write's result.
+    fn race(host: &Host, tpms: Vec<MemoryTpm>) -> Vec<Result<(), Cause>> {
+        let start = Arc::new(std::sync::Barrier::new(tpms.len()));
+        let writers: Vec<_> = tpms
+            .into_iter()
+            .enumerate()
+            .map(|(number, tpm)| {
+                let items = host.items(tpm);
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    let id = number.to_string();
+                    start.wait();
+                    items.store("raced", &[("id", id.as_str())], id.as_bytes())
+                })
+            })
+            .collect();
+        writers
+            .into_iter()
+            .map(|writer| writer.join().unwrap())
+            .collect()
+    }
+
+    // Many first writes at once make one key, and every item is written
+    // under it.
+    #[test]
+    fn first_writes_at_once_make_one_key() {
+        for _ in 0..20 {
+            let host = Host::new();
+            let results = race(&host, vec![MemoryTpm::usable(); 8]);
+            assert!(results.iter().all(Result::is_ok), "{results:?}");
+            assert!(host.tpm_file().exists());
+            assert!(!host.key_file().exists());
+            let reader = host.items(MemoryTpm::usable());
+            for number in 0..8 {
+                let id = number.to_string();
+                assert_eq!(
+                    reader
+                        .lookup(&[("id", id.as_str())])
+                        .unwrap()
+                        .unwrap()
+                        .as_slice(),
+                    id.as_bytes()
+                );
+            }
+        }
+    }
+
+    // A program that would seal the key and one that would put it in a
+    // file still make one key between them. A writer with no TPM, on a
+    // store whose key the TPM took, is refused and writes nothing under a
+    // second key.
+    #[test]
+    fn first_writes_at_once_with_and_without_a_tpm_make_one_key() {
+        for _ in 0..20 {
+            let host = Host::new();
+            let absent = || MemoryTpm::failing(TpmFailure::Absent(NO_TPM.into()));
+            let tpms = (0..8)
+                .map(|number| {
+                    if number % 2 == 0 {
+                        MemoryTpm::usable()
+                    } else {
+                        absent()
+                    }
+                })
+                .collect();
+            let results = race(&host, tpms);
+            let sealed = host.tpm_file().exists();
+            assert_ne!(sealed, host.key_file().exists(), "one key, in one place");
+            let reader = host.items(MemoryTpm::usable());
+            for (number, result) in results.into_iter().enumerate() {
+                let id = number.to_string();
+                let held = reader.lookup(&[("id", id.as_str())]).unwrap();
+                match result {
+                    Ok(()) => assert_eq!(held.unwrap().as_slice(), id.as_bytes()),
+                    Err(cause) => {
+                        assert!(sealed && number % 2 == 1, "{cause:?}");
+                        assert!(text::<()>(Err(cause)).starts_with(NO_TPM));
+                        assert_eq!(held, None);
+                    }
+                }
+            }
+        }
+    }
+
+    // The lock file is private, is left in place, and a symbolic link in
+    // its place is refused.
+    #[test]
+    fn the_lock_file_is_private_and_is_not_followed() {
+        let host = Host::new();
+        let lock = host.root.path().join("minimal/secrets-key.lock");
+        host.no_tpm().store("one", ONE, b"1").unwrap();
+        assert_eq!(mode(&lock), 0o600);
+        assert_eq!(fs::read(&lock).unwrap(), b"");
+
+        fs::remove_file(&lock).unwrap();
+        std::os::unix::fs::symlink(host.root.path().join("elsewhere"), &lock).unwrap();
+        let refusal = text(host.no_tpm().store("two", TWO, b"2"));
+        assert!(
+            refusal.starts_with(&format!(
+                "the encrypted file store did not lock {}: ",
+                lock.display()
+            )),
+            "{refusal}"
+        );
+        assert!(!host.root.path().join("elsewhere").exists());
     }
 }

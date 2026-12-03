@@ -335,6 +335,16 @@ pub enum StoreError {
         /// What the bus said.
         detail: String,
     },
+    /// This session cannot reach Secret Service, and its keyring has held
+    /// this user's secrets, so Minimal's encrypted file store was not
+    /// used.
+    #[error("Minimal did not {action}: {detail}.")]
+    KeyringElsewhere {
+        /// What was not done.
+        action: &'static str,
+        /// Why, and what to do.
+        detail: String,
+    },
     /// The Secret Service keyring is locked.
     #[error(
         "`min secret` keeps secrets in Secret Service on Linux, and its keyring is locked: {detail}. Unlock the login keyring, then run the command again."
@@ -1680,6 +1690,7 @@ mod host {
                 action,
                 detail,
             },
+            Cause::Elsewhere(detail) => StoreError::KeyringElsewhere { action, detail },
             // No answer is not a refusal.
             Cause::NoAnswer(_) => StoreError::Unanswered {
                 detail: cause.to_string(),
@@ -2668,7 +2679,7 @@ access: 1 entries
         // Service, or Minimal's encrypted file store on a host that has
         // none.
         let place = HostStore.place();
-        if cfg!(target_os = "linux") {
+        if cfg!(all(target_os = "linux", feature = "secret-service")) {
             assert!(
                 place == "Secret Service" || place.starts_with("the encrypted file store in /"),
                 "{place}"

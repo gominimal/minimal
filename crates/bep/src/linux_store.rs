@@ -515,12 +515,12 @@ mod tests {
         crate::secret_service::SecretService<
             crate::host_items::HostItems<
                 crate::secret_items::MemoryItems,
-                crate::age_items::testing::MemoryKeys,
+                crate::file_items::testing::MemoryKeys,
             >,
         >,
     > {
-        use crate::age_items::AgeItems;
-        use crate::age_items::testing::MemoryKeys;
+        use crate::file_items::FileItems;
+        use crate::file_items::testing::MemoryKeys;
         use crate::host_items::HostItems;
         use crate::secret_items::{Cause, MemoryItems};
         use crate::secret_service::SecretService;
@@ -530,7 +530,7 @@ mod tests {
         // The key of the file store is in memory, so each start gets the
         // same one only through the files. A test that starts twice keeps
         // one `MemoryKeys`.
-        let files = AgeItems::new(dir.join("secrets"), MemoryKeys::default());
+        let files = FileItems::new(dir.join("secrets"), MemoryKeys::default());
         let tpm = MemoryStore::default();
         tpm.fail_generation();
         LinuxStore::new(
@@ -591,8 +591,8 @@ mod tests {
     // them from there.
     #[test]
     fn a_host_with_no_tpm_and_no_secret_service_uses_the_encrypted_file_store() {
-        use crate::age_items::AgeItems;
-        use crate::age_items::testing::MemoryKeys;
+        use crate::file_items::FileItems;
+        use crate::file_items::testing::MemoryKeys;
         use crate::host_items::HostItems;
         use crate::secret_items::{Cause, MemoryItems};
         use crate::secret_service::SecretService;
@@ -600,7 +600,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let service = MemoryItems::default();
         service.set_failure(Some(Cause::Unreachable("no session bus".into())));
-        let files = AgeItems::new(dir.path().join("secrets"), MemoryKeys::default());
+        let files = FileItems::new(dir.path().join("secrets"), MemoryKeys::default());
         let host = || {
             let tpm = MemoryStore::default();
             tpm.fail_generation();

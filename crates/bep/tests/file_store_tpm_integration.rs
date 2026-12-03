@@ -6,8 +6,10 @@
 //!
 //! * `the_tpm_seals_the_store_key_and_opens_it_after_a_restart` stores an
 //!   item, and reads it from a second store over the same files, before
-//!   and after the TPM restarts. The key is the store's post-quantum age
-//!   identity, so this proves that a TPM seals a secret of that length.
+//!   and after the TPM restarts.
+//! * `a_tpm_with_an_owner_password_is_one_minimal_cannot_use` gives the
+//!   TPM an owner password, and checks that a new store keeps its key in a
+//!   file and that a store with a sealed key is refused.
 //! * `a_copy_of_the_store_does_not_open_on_another_tpm` reads the same
 //!   files against a second TPM, and checks that the read fails, that the
 //!   key file stays, and that no key in a file is made.
@@ -21,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use bep::age_items::{AgeItems, FILE_KEY_FILE, HostKeys, TPM_KEY_FILE, TpmSeal as _};
+use bep::file_items::{FILE_KEY_FILE, FileItems, HostKeys, TPM_KEY_FILE, TpmFailure, TpmSeal as _};
 use bep::sealed_tpm::HostTpm;
 use bep::secret_items::{Cause, Items as _, Place};
 use tempfile::TempDir;
@@ -76,6 +78,35 @@ impl OwnTpm {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// Gives the owner hierarchy of this TPM a password, as an
+    /// administrator who takes ownership does. The command is
+    /// `TPM2_HierarchyChangeAuth`, written out as its bytes.
+    fn set_owner_password(&self, password: &[u8]) {
+        use std::io::{Read as _, Write as _};
+
+        let mut command = vec![0x80, 0x02, 0, 0, 0, 0];
+        // TPM_CC_HierarchyChangeAuth on TPM_RH_OWNER.
+        command.extend_from_slice(&[0x00, 0x00, 0x01, 0x29, 0x40, 0x00, 0x00, 0x01]);
+        // One password session with the empty password that the owner
+        // hierarchy has until now.
+        command.extend_from_slice(&[0, 0, 0, 9, 0x40, 0x00, 0x00, 0x09, 0, 0, 0, 0, 0]);
+        command.extend_from_slice(&u16::try_from(password.len()).unwrap().to_be_bytes());
+        command.extend_from_slice(password);
+        let size = u32::try_from(command.len()).unwrap().to_be_bytes();
+        command[2..6].copy_from_slice(&size);
+
+        let mut stream =
+            std::net::TcpStream::connect(("localhost", self.port)).expect("connect to swtpm");
+        stream.write_all(&command).expect("send the command");
+        let mut header = [0u8; 10];
+        stream.read_exact(&mut header).expect("read the response");
+        assert_eq!(
+            header[6..10],
+            [0, 0, 0, 0],
+            "the TPM did not take the owner password"
+        );
     }
 
     fn tcti(&self) -> String {
@@ -147,8 +178,8 @@ impl Host {
     }
 
     /// A store over this host's files and `tpm`, as a new process has.
-    fn store(&self, tpm: &OwnTpm) -> AgeItems<HostKeys<HostTpm>> {
-        AgeItems::new(self.secrets(), HostKeys::new(&self.secrets(), tpm.tpm()))
+    fn store(&self, tpm: &OwnTpm) -> FileItems<HostKeys<HostTpm>> {
+        FileItems::new(self.secrets(), HostKeys::new(&self.secrets(), tpm.tpm()))
     }
 }
 
@@ -172,12 +203,7 @@ fn the_tpm_seals_the_store_key_and_opens_it_after_a_restart() {
         !host.key_file(FILE_KEY_FILE).exists(),
         "a key in a file was made on a host with a TPM"
     );
-    // The key is nowhere on disk in the form that `age` reads.
     let sealed = fs::read(&key_file).expect("read the key file");
-    assert!(
-        !String::from_utf8_lossy(&sealed).contains("AGE-SECRET-KEY-"),
-        "the sealed key file holds the key in the clear"
-    );
 
     // A second process finds the item, and names where it is.
     let second = host.store(&tpm);
@@ -228,7 +254,11 @@ fn a_copy_of_the_store_does_not_open_on_another_tpm() {
     };
     assert!(
         detail.starts_with("the TPM did not unseal the key of the encrypted file store, in ")
-            && detail.ends_with("Minimal keeps the file and makes no other key"),
+            && detail.ends_with(&format!(
+                "Minimal keeps the file and makes no other key. If the TPM was cleared or replaced, the items are lost: run `rm '{}'` and `rm -r '{}'`, then `min auth login`, and `min secret set <name>` for each secret",
+                key_file.display(),
+                host.secrets().display()
+            )),
         "{detail}"
     );
 
@@ -250,4 +280,65 @@ fn a_copy_of_the_store_does_not_open_on_another_tpm() {
             .as_slice(),
         b"value"
     );
+}
+
+// A TPM whose owner hierarchy has a password refuses the storage key that
+// Minimal asks for with the empty password. That TPM is one Minimal cannot
+// use, as an absent one is: a new store keeps its key in a file. A store
+// whose key the TPM sealed before does not fall back, and keeps its key.
+#[test]
+#[ignore = "needs swtpm on PATH: run `just test-tpm-seal`"]
+fn a_tpm_with_an_owner_password_is_one_minimal_cannot_use() {
+    let sealed_before = Host::new();
+    let tpm = OwnTpm::start(&sealed_before.tpm_state("tpm"));
+    sealed_before
+        .store(&tpm)
+        .store("an item", &ITEM, b"value")
+        .expect("store");
+    let sealed = fs::read(sealed_before.key_file(TPM_KEY_FILE)).expect("read the key file");
+
+    tpm.set_owner_password(b"an owner password");
+
+    // The response code is the one the store reads: TPM_RC_BAD_AUTH for
+    // the first session, and nothing else.
+    assert_eq!(
+        tpm.tpm().seal(&[0; 32]),
+        Err(TpmFailure::Absent(
+            "The owner hierarchy of this host's TPM has a password, which Minimal does not have"
+                .into()
+        ))
+    );
+
+    // A new store on this host keeps its key in a file.
+    let new = Host::new();
+    new.store(&tpm)
+        .store("an item", &ITEM, b"value")
+        .expect("store with the key in a file");
+    assert!(new.key_file(FILE_KEY_FILE).exists());
+    assert!(!new.key_file(TPM_KEY_FILE).exists());
+    assert_eq!(
+        new.store(&tpm).place(&ITEM).expect("place"),
+        Some(Place::FileStoreFile)
+    );
+
+    // The store whose key the TPM sealed is refused, and keeps its key.
+    let detail = match sealed_before.store(&tpm).lookup(&ITEM) {
+        Err(Cause::Files(detail)) => detail,
+        other => panic!("the store opened, or failed another way: {other:?}"),
+    };
+    assert!(
+        detail.starts_with(
+            "The owner hierarchy of this host's TPM has a password, which Minimal does not have, and a TPM seals the key of the encrypted file store, in "
+        ),
+        "{detail}"
+    );
+    assert!(matches!(
+        sealed_before.store(&tpm).store("an item", &ITEM, b"other"),
+        Err(Cause::Files(_))
+    ));
+    assert_eq!(
+        fs::read(sealed_before.key_file(TPM_KEY_FILE)).expect("read the key file"),
+        sealed
+    );
+    assert!(!sealed_before.key_file(FILE_KEY_FILE).exists());
 }

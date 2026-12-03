@@ -260,6 +260,9 @@ fn host_delete_in(items: &impl bep::secret_items::Items) -> anyhow::Result<()> {
             Err(cause @ (Cause::NoAnswer(_) | Cause::Unsettled(_))) => bail!(
                 "min auth logout cannot tell whether the host keychain deleted the GitHub sign-in: {cause}. Run `min auth logout` again."
             ),
+            Err(Cause::Elsewhere(detail)) => {
+                bail!("min auth logout did not delete the GitHub sign-in: {detail}.")
+            }
             Err(cause) => bail!(
                 "the host keychain refused to delete the GitHub sign-in: {}",
                 cause.with_next_step()
@@ -519,7 +522,8 @@ fn note_file_store(keychain: &dyn Keychain, err: &mut (dyn Write + Send)) -> any
     if let Ok(Some(store)) = keychain.file_store() {
         writeln!(
             err,
-            "This session has no Secret Service keyring to hold the GitHub sign-in, so it is in {store}."
+            "This session has no Secret Service keyring to hold the GitHub sign-in, so it is in {store}.{}",
+            crate::cmd::finalize_install::tpm_access_sentence()
         )?;
     }
     Ok(())
@@ -3067,7 +3071,7 @@ mod tests {
                 report(&sealed),
                 format!(
                     "{sign_in}\
-                     The proxy's sealing key is a software key in the encrypted file store, with its key in a file beside it. A program running as your user can copy it.\n\
+                     The proxy's sealing key is a software key in the encrypted file store, whose key is in a file that lets any program running as this user read every item. A program running as your user can copy it.\n\
                      The proxy's root key is a software key in the encrypted file store, with its key sealed by the TPM. A program running as your user can copy it.\n"
                 )
             );
