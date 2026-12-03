@@ -123,7 +123,7 @@ check prints the command that fixes it.
   and is only a "recommends" of `protobuf-compiler`). The musl cross image
   pins protoc 25.1 in [Cross.toml](Cross.toml) because its base image's apt
   protoc is too old.
-- **Linux build deps** (per [README.md](README.md)):
+- **Linux build deps** (per [CONTRIBUTING.md](CONTRIBUTING.md#building-and-testing)):
   `build-essential openssl pkg-config libssl-dev git protobuf-compiler`.
 - **VM bring-up on Linux** (`just up-kvm`, `just test-vm`, `just e2e`): a KVM
   host with durable `kvm` group membership, plus `jq`, `cpio`, and `zstd`; `cross`
