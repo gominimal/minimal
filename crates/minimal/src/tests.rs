@@ -9276,6 +9276,52 @@ async fn box_list_lists_boxes_on_stopped_vm() {
     );
 }
 
+/// NET-152 (#3985): a host-address box that exited before its VM stopped
+/// is still listed by `min box list --all`, `stopped` on that VM's host.
+/// The VM host daemon's own registry writes the stopped VM's state dir: the
+/// activation held the box's name, the box's exit sent the host nothing,
+/// and its hold is not what keeps it listed.
+#[tokio::test]
+async fn box_list_lists_exited_box_on_stopped_vm() {
+    let (state, _default_vm) = running_default_vm().await;
+    let dir = state.path().join("providers/local-minvmd0/alpha");
+    std::fs::create_dir_all(&dir).expect("the stopped VM's dir");
+    let beta = boxes::SessionId::mint();
+    {
+        let registry = minvmd::box_registry::BoxRegistry::new(switch::SwitchSubnet::default())
+            .persisting_to(dir.join(minvmd::box_registry::REGISTRY_FILE));
+        registry.hold_box_name("beta", Some(beta));
+        // The box exited: no verb reaches the host. Its name hold may go,
+        // as an unconfirmed hold does after a restart.
+        registry.release_held_name("beta", Some(beta));
+    }
+    drop(std::os::unix::net::UnixListener::bind(dir.join("ssh.sock")).expect("a stale socket"));
+    let global = vm_globals(state.path(), None);
+
+    let mut err = Vec::new();
+    let listed = cmd::listed_boxes_on_hosts(local_hosts(&global).unwrap(), None, &mut err)
+        .await
+        .expect("listing past a stopped VM succeeds");
+    assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+    let stopped = listed
+        .iter()
+        .find(|listed| listed.record.box_id == beta)
+        .expect("alpha's exited box is listed");
+    assert_eq!(stopped.record.name.as_deref(), Some("beta"));
+    assert_eq!(stopped.record.state, "stopped");
+    assert_eq!(stopped.host, "alpha.local-minvmd0");
+
+    let mut table = Vec::new();
+    cmd::render_box_list(&mut table, &listed, false, cmd::BoxListView::Wide, None).unwrap();
+    let table = String::from_utf8(table).unwrap();
+    let row = table
+        .lines()
+        .find(|line| line.starts_with(&beta.to_string()))
+        .expect("a row for alpha's exited box");
+    assert!(row.contains("  stopped  "), "{row}");
+    assert!(row.contains("  alpha.local-minvmd0  "), "{row}");
+}
+
 /// NET-152: the listing `min ls` reads for its header takes a stopped VM's
 /// boxes from its persisted records, each `stopped`, and a stopped VM with
 /// no box adds no listing. Its table is `min box list --all`'s, which

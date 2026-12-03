@@ -32214,11 +32214,13 @@ exit' python3 "$ROOT/scripts/e2e-attach-pty.py" - \
   echo "stop: minvmd --vm $tw_name stop -> '$(minvmd --vm "$tw_name" status --json 2>/dev/null || true)'"
   two_vm_diag_forwarders after-stop
   # The stopped VM changes the one listing silently: exit 0 and no warning.
-  # Its proxy's discovery line is gone, because no daemon serves it. The stop
-  # is the only thing that ran between the two listings. And the default VM did
-  # not move: its box is still listed, its daemon still running, its
-  # published port still routing its box's name. The default's row is
-  # asserted by its id alone, the identity no stop can move.
+  # Its proxy's discovery line is gone, because no daemon serves it. Box B
+  # stays listed, marked stopped, from the VM's persisted box records
+  # (NET-152, persisted_box_names in crates/minvmd/src/box_registry.rs). The
+  # stop is the only thing that ran between the two listings. And the
+  # default VM did not move: its box is still listed, its daemon still
+  # running, its published port still routing its box's name. The default's
+  # row is asserted by its id alone, the identity no stop can move.
   tw_ls_after="$(mnl ls -o wide 2>"$WORK/two-vm-ls-after.err")" \
     || { echo "::error::'min ls' failed with $tw_name stopped — a listing spanning every VM cannot error on one that is down (NET-055)"
          echo "--- min ls stdout ---"; printf '%s\n' "$tw_ls_after"
@@ -32231,9 +32233,16 @@ exit' python3 "$ROOT/scripts/e2e-attach-pty.py" - \
     fail
   fi
   # An exited box keeps its record until `min box rm` or `min box prune`, so
-  # NET-152 lists box B, marked stopped, on its stopped VM. The listing reads
-  # a stopped VM's boxes from its name registry, which an exited box has
-  # left, so this row is asserted once #3985 lists it.
+  # NET-152 lists box B, marked stopped, on its stopped VM. Box B exited
+  # before the stop: the VM host daemon keeps a box with no row in its
+  # persisted records until the box's destroy, whatever its name hold does.
+  if ! printf '%s\n' "$tw_ls_after" | awk -v vm="$tw_name" -v sid="$tw_b_sid" \
+       '$1 == sid { for (i = 2; i <= NF; i++) { if ($i == "stopped") s = 1; if (index($i, vm ".") == 1) v = 1 } }
+        END { exit !(s && v) }'; then
+    echo "::error::min ls does not list box B as a stopped box on the stopped VM $tw_name (NET-152)"
+    echo "--- min ls output ---"; printf '%s\n' "$tw_ls_after"
+    fail
+  fi
   if [ -n "$(two_vm_ls_proxy_port "$tw_name" "$tw_ls_after")" ]; then
     echo "::error::the stopped named VM's proxy discovery line is still in the listing — with no daemon serving it, it must be gone"
     echo "--- min ls output ---"; printf '%s\n' "$tw_ls_after"

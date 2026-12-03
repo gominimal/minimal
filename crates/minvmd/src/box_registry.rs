@@ -220,6 +220,23 @@ pub const HOST_IP_RULES_FILE: &str = "box-host-ip-rules.json";
 /// version is set aside and reloads no rules, like one that does not parse.
 const HOST_IP_RULES_FILE_VERSION: u32 = 1;
 
+/// The file the registry persists each box that has no row to, by box id
+/// with its name, beside [`REGISTRY_FILE`]: a `host_ip` or `none` box
+/// ([`BoxRegistry::hold_box_name`]). An own-address box's creation is in
+/// [`REGISTRY_FILE`] until its creator withdraws it. A box with no row has
+/// no creation, and its name hold is not a record of the box: a hold
+/// reloaded after a restart is dropped when nothing re-makes it. This file
+/// keeps the box from its first hold until its destroy
+/// ([`BoxRegistry::retire_host_ip_box`] with
+/// [`minimald_rpc::HostIpBoxEnd::Destroyed`]), so a stopped VM's listing
+/// still has a box that exited before its VM stopped (NET-152). A file of
+/// its own, for the same reason as [`HELD_NAMES_FILE`].
+pub const KEPT_BOXES_FILE: &str = "box-kept-boxes.json";
+
+/// The persisted kept boxes' format version. A file of any other version
+/// is set aside and reloads no box, like one that does not parse.
+const KEPT_BOXES_FILE_VERSION: u32 = 1;
+
 /// How long a hold reloaded from [`HELD_NAMES_FILE`] stands unconfirmed
 /// before it is dropped ([`BoxRegistry::expire_unconfirmed_holds`]). Only
 /// a host client re-makes a hold, over the host's control socket: the
@@ -1331,6 +1348,24 @@ struct HostIpRulesEntry {
     credentialed_upstream: bool,
 }
 
+/// The persisted kept boxes ([`KEPT_BOXES_FILE`]): its format version,
+/// then one entry per box with no row that is not yet destroyed.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeptBoxesFile {
+    version: u32,
+    boxes: Vec<KeptBoxEntry>,
+}
+
+/// One box in [`KEPT_BOXES_FILE`]: its id, and the name its last hold
+/// named it by.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeptBoxEntry {
+    box_id: boxes::BoxId,
+    name: String,
+}
+
 /// Writes `file` to `path` the one way any of the registry's persisted
 /// files — the box registry ([`REGISTRY_FILE`]), its held names
 /// ([`HELD_NAMES_FILE`]), its `host_ip` ids ([`HOST_IP_IDS_FILE`]) and its
@@ -1402,45 +1437,34 @@ fn read_registry_file(path: &std::path::Path) -> Option<Vec<Creation>> {
     }
 }
 
-/// One box a VM's persisted registry ([`REGISTRY_FILE`]) holds: its name
-/// and its box id, as [`persisted_box_names`] reads them.
+/// One box a VM's persisted box records hold: its name and its box id, as
+/// [`persisted_box_names`] reads them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedBox {
-    /// The box's name, as its creator registered it.
+    /// The box's name, as its creator registered or last held it.
     pub name: String,
     /// The box's id.
     pub id: minimald_rpc::BoxId,
 }
 
-/// Reads the boxes a VM's state dir `state_dir` holds in its persisted
-/// registry ([`REGISTRY_FILE`]), each one's name and id, with no daemon
-/// running: what the CLI reads for a stopped VM (NET-148, NET-152).
+/// Reads the boxes a VM's state dir `state_dir` holds in its persisted box
+/// records, each one's name and id, with no daemon running: what the CLI
+/// reads for a stopped VM (NET-148, NET-152). Two files hold them, and
+/// each keeps a box until it is destroyed: the registry ([`REGISTRY_FILE`])
+/// holds each own-address box's creation, live or dormant, and
+/// [`KEPT_BOXES_FILE`] holds each box with no row (`host_ip`, `none`). A
+/// box that exited before its VM stopped is in one of them.
 ///
 /// Read-only, unlike [`read_registry_file`]: a file that is missing, that
 /// cannot be read, that does not parse, or that is of another version than
-/// [`REGISTRY_FILE_VERSION`] reads as no boxes, and it is never written,
-/// renamed or set aside. The daemon that owns the file decides what to do
-/// with it on its next start. Each box id is listed once, in file order. A
-/// build row ([`BuildRow`]) is not a box and is not listed: the ids in
-/// [`BUILD_ROWS_FILE`] are left out, and a build rows file that cannot be
-/// used leaves nothing out.
+/// its build reads holds no boxes, and it is never written, renamed or set
+/// aside. The daemon that owns the file decides what to do with it on its
+/// next start. Each box id is listed once: the registry's boxes in file
+/// order, then the kept boxes in id order. A build row ([`BuildRow`]) is
+/// not a box and is not listed: the ids in [`BUILD_ROWS_FILE`] are left
+/// out, and a build rows file that cannot be used leaves nothing out.
 #[must_use]
 pub fn persisted_box_names(state_dir: &std::path::Path) -> Vec<PersistedBox> {
-    #[derive(serde::Deserialize)]
-    struct Version {
-        version: u32,
-    }
-    let path = state_dir.join(REGISTRY_FILE);
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Vec::new();
-    };
-    match serde_json_lenient::from_slice::<Version>(&bytes) {
-        Ok(Version { version }) if version == REGISTRY_FILE_VERSION => {}
-        _ => return Vec::new(),
-    }
-    let Ok(file) = serde_json_lenient::from_slice::<RegistryFile>(&bytes) else {
-        return Vec::new();
-    };
     let build_rows: std::collections::HashSet<minimald_rpc::BoxId> =
         std::fs::read(state_dir.join(BUILD_ROWS_FILE))
             .ok()
@@ -1448,17 +1472,44 @@ pub fn persisted_box_names(state_dir: &std::path::Path) -> Vec<PersistedBox> {
             .filter(|file| file.version == BUILD_ROWS_FILE_VERSION)
             .map(|file| file.build_rows.into_iter().map(|row| row.box_id).collect())
             .unwrap_or_default();
+    let kept = std::fs::read(state_dir.join(KEPT_BOXES_FILE))
+        .ok()
+        .and_then(|bytes| parse_kept_boxes(&bytes).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, name)| PersistedBox { name, id });
     let mut seen = std::collections::HashSet::new();
-    file.boxes
+    persisted_creations(state_dir)
         .into_iter()
         // A build row is not a box (NET-169): no listing shows it.
         .filter(|creation| !build_rows.contains(&creation.box_id))
-        .filter(|creation| seen.insert(creation.box_id))
         .map(|creation| PersistedBox {
             name: creation.name,
             id: creation.box_id,
         })
+        .chain(kept)
+        .filter(|held| seen.insert(held.id))
         .collect()
+}
+
+/// The creations a VM's persisted registry ([`REGISTRY_FILE`]) holds,
+/// read-only: none for a file that is missing, cannot be read, does not
+/// parse, or is of another version than [`REGISTRY_FILE_VERSION`].
+fn persisted_creations(state_dir: &std::path::Path) -> Vec<Creation> {
+    #[derive(serde::Deserialize)]
+    struct Version {
+        version: u32,
+    }
+    let Ok(bytes) = std::fs::read(state_dir.join(REGISTRY_FILE)) else {
+        return Vec::new();
+    };
+    match serde_json_lenient::from_slice::<Version>(&bytes) {
+        Ok(Version { version }) if version == REGISTRY_FILE_VERSION => {}
+        _ => return Vec::new(),
+    }
+    serde_json_lenient::from_slice::<RegistryFile>(&bytes)
+        .map(|file| file.boxes)
+        .unwrap_or_default()
 }
 
 /// Renames the unusable registry file at `path` aside, to the same name
@@ -1559,6 +1610,65 @@ fn read_held_names_file(path: &std::path::Path) -> BTreeMap<String, Option<boxes
             %error,
             "the persisted held box names are unusable and could not be set aside; \
              no hold is reloaded and the next hold writes over them"
+        ),
+    }
+    BTreeMap::new()
+}
+
+/// Parses the kept boxes file's `bytes` ([`KEPT_BOXES_FILE`]): each box id
+/// with its name. `Err` names why a file this build cannot use is
+/// unusable: it does not parse, or it is of another version than
+/// [`KEPT_BOXES_FILE_VERSION`].
+fn parse_kept_boxes(bytes: &[u8]) -> Result<BTreeMap<boxes::BoxId, String>, String> {
+    match serde_json_lenient::from_slice::<KeptBoxesFile>(bytes) {
+        Ok(file) if file.version == KEPT_BOXES_FILE_VERSION => Ok(file
+            .boxes
+            .into_iter()
+            .map(|entry| (entry.box_id, entry.name))
+            .collect()),
+        Ok(file) => Err(format!(
+            "version {}, this build reads {KEPT_BOXES_FILE_VERSION}",
+            file.version
+        )),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Reads the kept boxes persisted at `path`: none when there is no file
+/// yet. A file that cannot be read, does not parse, or is of another
+/// version than [`KEPT_BOXES_FILE_VERSION`] reloads no box and is renamed
+/// aside under the same `.unusable-<unix seconds>` suffix as an unusable
+/// registry file, said as an error line, so the boxes it may still hold
+/// are there to recover. A rename that fails is a second error line, and
+/// the next write replaces the file.
+fn read_kept_boxes_file(path: &std::path::Path) -> BTreeMap<boxes::BoxId, String> {
+    let why = match std::fs::read(path) {
+        Ok(bytes) => match parse_kept_boxes(&bytes) {
+            Ok(kept) => return kept,
+            Err(why) => why,
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
+        Err(error) => error.to_string(),
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(format!(".unusable-{stamp}"));
+    let aside = std::path::PathBuf::from(aside);
+    match std::fs::rename(path, &aside) {
+        Ok(()) => tracing::error!(
+            path = %path.display(),
+            aside = %aside.display(),
+            why,
+            "the persisted kept boxes are unusable; they are set aside and no box is reloaded"
+        ),
+        Err(error) => tracing::error!(
+            path = %path.display(),
+            why,
+            %error,
+            "the persisted kept boxes are unusable and could not be set aside; no box is \
+             reloaded and the next write replaces them"
         ),
     }
     BTreeMap::new()
@@ -3463,6 +3573,12 @@ pub struct BoxRegistry {
     /// of [`Self::held_names`], so a hold that re-confirms a name and the
     /// expiry that would drop it never interleave.
     unconfirmed_holds: Arc<Mutex<BTreeMap<String, Instant>>>,
+    /// Every box with no row this registry learned of by a hold that named
+    /// its box id ([`Self::hold_box_name`]), with the name the last hold
+    /// named it by, until its destroy ([`Self::retire_host_ip_box`]).
+    /// Persisted to [`KEPT_BOXES_FILE`], so a stopped VM's listing still
+    /// has the box (NET-152). Shared by every clone.
+    kept_boxes: Arc<Mutex<BTreeMap<boxes::BoxId, String>>>,
     /// The table's change pings: one `()` to every live subscriber whenever
     /// a row lands, goes, or is marked stopped. The host answerer
     /// ([`crate::net::answerer`]) subscribes — a daemon that does not hold
@@ -4014,6 +4130,7 @@ impl Clone for BoxRegistry {
             host_ip_boxes: Arc::clone(&self.host_ip_boxes),
             host_ip_ids: Arc::clone(&self.host_ip_ids),
             unconfirmed_holds: Arc::clone(&self.unconfirmed_holds),
+            kept_boxes: Arc::clone(&self.kept_boxes),
             table_pings: Arc::clone(&self.table_pings),
             withdrawal_reports: self.withdrawal_reports.clone(),
             withdrawal_reports_rx: Mutex::new(None),
@@ -4066,6 +4183,7 @@ impl BoxRegistry {
             host_ip_boxes: Arc::new(RwLock::new(HostIpBoxes::default())),
             host_ip_ids: Arc::new(Mutex::new(HostIpIds::default())),
             unconfirmed_holds: Arc::new(Mutex::new(BTreeMap::new())),
+            kept_boxes: Arc::new(Mutex::new(BTreeMap::new())),
             table_pings: Arc::new(Mutex::new(Vec::new())),
             withdrawal_reports: reports,
             withdrawal_reports_rx: Mutex::new(Some(reports_rx)),
@@ -4328,6 +4446,9 @@ impl BoxRegistry {
             *held = read_held_names_file(&path.with_file_name(HELD_NAMES_FILE));
             *self.unconfirmed_holds() = held.keys().map(|name| (name.clone(), now)).collect();
         }
+        // A kept box is no hold: nothing expires it. It stands until the
+        // box's destroy retires it.
+        *self.kept_box_set() = read_kept_boxes_file(&path.with_file_name(KEPT_BOXES_FILE));
         {
             // BEP-043: a reloaded id is held for the collision check, and a
             // reloaded credentialed id is revoked at its box's destroy.
@@ -4660,6 +4781,50 @@ impl BoxRegistry {
                 path = %path.display(),
                 %error,
                 "could not persist the held box names; they will not survive this process"
+            );
+        }
+    }
+
+    /// The boxes with no row this registry keeps until their destroy
+    /// ([`Self::kept_boxes`]'s field), locked.
+    fn kept_box_set(&self) -> MutexGuard<'_, BTreeMap<boxes::BoxId, String>> {
+        self.kept_boxes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Writes the kept boxes to [`KEPT_BOXES_FILE`] beside the persisted
+    /// registry, when this registry persists ([`Self::persisting_to`]).
+    /// Call it with no lock on the kept boxes held; the snapshot is taken
+    /// inside the write's turn, so the last write to land holds the newest
+    /// boxes. A write that fails is a warn line, and the boxes stay in this
+    /// process.
+    fn persist_kept_boxes(&self) {
+        let Some(path) = &self.persisted_at else {
+            return;
+        };
+        let path = path.with_file_name(KEPT_BOXES_FILE);
+        let _turn = self
+            .persist_turn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let file = KeptBoxesFile {
+            version: KEPT_BOXES_FILE_VERSION,
+            boxes: self
+                .kept_box_set()
+                .iter()
+                .map(|(box_id, name)| KeptBoxEntry {
+                    box_id: *box_id,
+                    name: name.clone(),
+                })
+                .collect(),
+        };
+        if let Err(error) = write_registry_file(&path, &file) {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "could not persist the kept boxes; a stopped VM's listing may miss the boxes \
+                 since the last write"
             );
         }
     }
@@ -7213,7 +7378,9 @@ impl BoxRegistry {
     /// already.
     ///
     /// The hold is persisted ([`Self::persisting_to`]), so it survives a
-    /// daemon restart.
+    /// daemon restart. A hold that names its session also keeps that box
+    /// in [`KEPT_BOXES_FILE`] under `name` until the box's destroy, which
+    /// no expiry of the hold ends.
     pub fn hold_box_name(&self, name: &str, owner: Option<boxes::SessionId>) -> bool {
         let old = {
             let mut held = self.held_names.write().expect(
@@ -7227,6 +7394,16 @@ impl BoxRegistry {
         };
         if old != Some(owner) {
             self.persist_held_names();
+        }
+        // The box is kept until its destroy, under the name it holds now:
+        // a rename's hold names the new one. A hold's release is no
+        // destroy, since a rename releases the old name, so it leaves the
+        // box kept.
+        if let Some(owner) = owner {
+            let kept = self.kept_box_set().insert(owner, name.to_owned());
+            if kept.as_deref() != Some(name) {
+                self.persist_kept_boxes();
+            }
         }
         let inserted = old.is_none();
         if inserted {
@@ -8031,8 +8208,9 @@ impl BoxRegistry {
     /// state already holding. Only a destroy revokes: a destroyed box that
     /// declared a credentialed upstream under an id this registry minted
     /// has its id revoked at the Box Egress Proxy (BEP-043). A stopped box
-    /// keeps its id, because a restart brings it back. Returns whether a
-    /// box's rules were dropped.
+    /// keeps its id, because a restart brings it back. A destroy also ends
+    /// the box's entry in [`KEPT_BOXES_FILE`], whatever its mode; a stop
+    /// keeps it. Returns whether a box's rules were dropped.
     pub fn retire_host_ip_box(
         &self,
         session_id: boxes::SessionId,
@@ -8098,6 +8276,13 @@ impl BoxRegistry {
         drop(ids);
         if ids_changed {
             self.persist_host_ip_ids();
+        }
+        // A destroy ends the box, so the host keeps it no longer. A stopped
+        // box is still kept.
+        if end == minimald_rpc::HostIpBoxEnd::Destroyed
+            && self.kept_box_set().remove(&session_id).is_some()
+        {
+            self.persist_kept_boxes();
         }
         // BEP-043: the destroy of a host_ip box with a credentialed lane
         // records a revocation of its minted id with the proxy, as the
@@ -11900,6 +12085,61 @@ mod tests {
     /// The registry a test persists at `dir`, under its default plan.
     fn persisted_registry(dir: &tempfile::TempDir) -> BoxRegistry {
         BoxRegistry::new(SUBNET).persisting_to(dir.path().join(REGISTRY_FILE))
+    }
+
+    /// NET-152 (#3985): a box with no row stays in a stopped VM's persisted
+    /// box records from its first hold until its destroy. Its box exiting
+    /// sends the host nothing, a stop keeps it, a rename keeps it under the
+    /// new name, and a restart reloads it. Only a destroy ends it.
+    #[test]
+    fn persisted_box_names_keep_a_box_with_no_row_until_its_destroy() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let registry = persisted_registry(&dir);
+        let web = registry
+            .register_client_box(client_spec("web"))
+            .expect("the plan has an address for the box");
+        let beta = boxes::SessionId::mint();
+        registry.hold_box_name("beta", Some(beta));
+        let listed = |name: &str, id: boxes::BoxId| PersistedBox {
+            name: name.to_string(),
+            id,
+        };
+        let web_id = minimald_rpc::BoxId::from_bytes(web.box_id());
+        assert_eq!(
+            persisted_box_names(dir.path()),
+            vec![listed("web", web_id), listed("beta", beta)],
+            "the own-address box from the registry, then the box with no row"
+        );
+
+        // A stop keeps the box, and a rename keeps it under its new name.
+        registry.retire_host_ip_box(beta, minimald_rpc::HostIpBoxEnd::Stopped);
+        registry.release_held_name("beta", Some(beta));
+        registry.hold_box_name("gamma", Some(beta));
+        drop(registry);
+        assert_eq!(
+            persisted_box_names(dir.path()),
+            vec![listed("web", web_id), listed("gamma", beta)],
+        );
+
+        // A restart reloads it. A release of its hold, as a hold's expiry
+        // drops it, does not end the box.
+        let registry = persisted_registry(&dir);
+        registry.release_held_name("gamma", Some(beta));
+        assert_eq!(
+            persisted_box_names(dir.path()),
+            vec![listed("web", web_id), listed("gamma", beta)],
+        );
+
+        // The destroy ends it.
+        registry.retire_host_ip_box(beta, minimald_rpc::HostIpBoxEnd::Destroyed);
+        assert_eq!(persisted_box_names(dir.path()), vec![listed("web", web_id)]);
+
+        // An unusable kept boxes file holds no box and is left as it was.
+        let path = dir.path().join(KEPT_BOXES_FILE);
+        let unusable = br#"{"version": 99, "boxes": []}"#;
+        std::fs::write(&path, unusable).expect("write the unusable file");
+        assert_eq!(persisted_box_names(dir.path()), vec![listed("web", web_id)]);
+        assert_eq!(std::fs::read(&path).expect("the file stays"), unusable);
     }
 
     /// NET-148, NET-152: a VM's persisted box records read without a daemon
