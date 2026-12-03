@@ -100,7 +100,7 @@
 # (a component plist with BundleIsRelocatable false), so Installer never
 # moves them to an older copy elsewhere on the disk.
 #
-# Requires: curl, shasum, pkgbuild, productbuild, codesign (Xcode CLT);
+# Requires: curl, shasum, file, pkgbuild, productbuild, codesign (Xcode CLT);
 # hdiutil for --dmg; xcrun notarytool and stapler for --notarize.
 # Env: MINIMAL_OVERRIDE_INSTALLER_BUCKET overrides the bucket, as for the
 # installer.
@@ -221,7 +221,15 @@ while read -r comp os arch _ want kind dest src; do
             curl --proto '=https' --tlsv1.2 -fsSL "$BUCKET/$src" -o "$target" || die "download of $src failed"
             got="$(shasum -a 256 "$target" | cut -d' ' -f1)"
             [ "$got" = "$want" ] || die "$comp: sha256 $got, the manifest says $want"
-            case "$dest" in bin/*) chmod 0755 "$target" ;; *) chmod 0644 "$target" ;; esac
+            # A program is executable, and nothing else is: inside an app
+            # bundle only Contents/MacOS holds programs; Info.plist, the
+            # icon, the profile and the seals are data.
+            case "$dest" in
+                bin/*.app/Contents/MacOS/*) chmod 0755 "$target" ;;
+                bin/*.app/*) chmod 0644 "$target" ;;
+                bin/*) chmod 0755 "$target" ;;
+                *) chmod 0644 "$target" ;;
+            esac
             ;;
         symlink)
             # A link's target is a path beside it in the payload, never one
@@ -245,12 +253,10 @@ printf '%s' "$links" | while IFS='	' read -r comp target; do
     [ -n "$comp" ] || continue
     [ -f "$target" ] || die "component $comp is a symlink to '$(readlink "$target")', which the manifest stages no file at"
 done || exit 1
-# The bundle's program is the only executable inside it; the rest are data.
-chmod 0755 "$root/usr/local/bin/Minimal.app/Contents/MacOS/minzoned" 2>/dev/null || true
 
 # --- 2. Local replacements: a test build of this tree ----------------------
 test_build=0
-min_replaced=0
+replaced=""
 for pair in ${WITH[@]+"${WITH[@]}"}; do
     dest="${pair%%=*}"
     path="${pair#*=}"
@@ -264,7 +270,7 @@ for pair in ${WITH[@]+"${WITH[@]}"}; do
     subpath="${dest#*/}"
     target="$(prefix_dir "$prefix")/$subpath"
     echo "==> replacing $dest with $path"
-    [ "$dest" != bin/min ] || min_replaced=1
+    replaced="$replaced $dest"
     rm -rf "$target"
     if [ -d "$path" ]; then
         cp -R "$path" "$target"
@@ -285,6 +291,40 @@ for pair in ${WITH[@]+"${WITH[@]}"}; do
     test_build=1
 done
 
+# --- 3. The signing team on every downloaded program -----------------------
+# A downloaded file matched the manifest's checksum, but the manifest came
+# from the same bucket: whoever could change one could change both. A
+# Developer ID signature is what they could not make, so every Mach-O the
+# manifest staged (min, minvmd, gvproxy-min, libkrun, and the programs of
+# bep.app and Minimal.app) must carry minimal's before this script runs
+# one or the package carries it. A program inside an app bundle is checked
+# as the bundle, whose signature names its Info.plist. What --with put in
+# place is the builder's own, and is not checked.
+team_requirement='=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "3G47C5HY64"'
+verified="|"
+while IFS= read -r -d '' f; do
+    rel="${f#"$root"/usr/local/}"
+    case "$rel" in
+        share/minimal/*) dest="data/${rel#share/minimal/}" ;;
+        *) dest="$rel" ;;
+    esac
+    mine=0
+    for r in $replaced; do
+        case "$dest" in "$r" | "$r"/*) mine=1 ;; esac
+    done
+    [ "$mine" -eq 0 ] || continue
+    case "$(file -b "$f")" in Mach-O*) ;; *) continue ;; esac
+    case "$f" in
+        *.app/*) subject="${f%%.app/*}.app" ;;
+        *) subject="$f" ;;
+    esac
+    case "$verified" in *"|$subject|"*) continue ;; esac
+    codesign --verify --strict -R "$team_requirement" "$subject" 2>/dev/null \
+        || die "the downloaded /usr/local/${subject#"$root"/usr/local/} does not carry minimal's Developer ID (team 3G47C5HY64); refusing to package it"
+    echo "==> /usr/local/${subject#"$root"/usr/local/}: minimal's Developer ID"
+    verified="$verified$subject|"
+done < <(find "$root/usr/local" -type f -print0)
+
 # A replaced bundle comes from build-app-bundle.sh, which never signs; the
 # postinstall accepts only a signed bundle, so a test build's is ad-hoc signed
 # here, with the identifier the release signs it under. So is a released
@@ -301,20 +341,12 @@ mkdir -p "$root/Library/PrivilegedHelperTools"
 mv "$bundle" "$root/Library/PrivilegedHelperTools/Minimal.app"
 bundle="$root/Library/PrivilegedHelperTools/Minimal.app"
 
-# --- 3. What the package adds: completions, pkg-info, the scripts ----------
+# --- 4. What the package adds: completions, pkg-info, the scripts ----------
 min="$root/usr/local/bin/min"
 [ -x "$min" ] || die "the payload has no executable at bin/min"
 # This script runs the payload's min, on the machine that holds the signing
-# identity. A downloaded min matched the manifest's checksum, but the
-# manifest came from the same bucket: whoever could change one could change
-# both. A Developer ID signature is what they could not make, so a
-# downloaded min runs only with minimal's. A min given with --with is the
-# builder's own.
-team_requirement='=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "3G47C5HY64"'
-if [ "$min_replaced" -eq 0 ]; then
-    codesign --verify --strict -R "$team_requirement" "$min" 2>/dev/null \
-        || die "the downloaded bin/min does not carry minimal's Developer ID (team 3G47C5HY64); refusing to run it here"
-fi
+# identity: a downloaded one only after step 3 found minimal's Developer ID
+# on it, a min given with --with as the builder's own.
 version="$("$min" --version 2>/dev/null | sed -n 's/^min //p')"
 [ -n "$version" ] || die "the payload's min --version said nothing (a build for another machine?)"
 mkdir -p "$root/usr/local/share/zsh/site-functions" \
@@ -395,7 +427,7 @@ seal() {
     fi
 }
 
-# --- 4. The package ---------------------------------------------------------
+# --- 5. The package ---------------------------------------------------------
 mkdir -p "$OUT"
 component="$work/minimal-component.pkg"
 pkg="$OUT/minimal-$version.pkg"
@@ -453,7 +485,7 @@ sed -i '' \
 seal "$distribution" "$pkg"
 du -h "$pkg"
 
-# --- 4b. The uninstaller package ---------------------------------------------
+# --- 5b. The uninstaller package ---------------------------------------------
 # macOS has no command that removes a package, and an MDM that can push a
 # package cannot always push a script. So removal ships as a package too:
 # no payload, one postinstall that runs this build's uninstall.sh from the
@@ -483,7 +515,7 @@ sed -i '' \
     "$un_distribution"
 seal "$un_distribution" "$un_pkg"
 du -h "$un_pkg"
-# --- 5. The disk image, for a download page ---------------------------------
+# --- 6. The disk image, for a download page ---------------------------------
 # One volume, one package at its top: nothing else for a person to
 # double-click. Read-only and compressed (UDZO), checksummed on attach.
 # The image is a wrapper: the package inside carries the signature and
