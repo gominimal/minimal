@@ -324,6 +324,42 @@ pub fn read_config_or_default(path: &Path) -> Result<Config, ConfigError> {
     }
 }
 
+/// Read only the `trusted_cas` of the client config at `path`. Every other
+/// section is left unread, so a fault in one of them cannot stop a create
+/// that the file names no CA for. A missing file names none.
+///
+/// # Errors
+///
+/// A file that exists but is not read or does not parse as TOML, or whose
+/// `trusted_cas` is not a list of items that each set exactly one of
+/// `keychain`, `file` or `pem`.
+pub fn read_trusted_cas(path: &Path) -> Result<Vec<TrustedCaItem>, ConfigError> {
+    #[derive(serde::Deserialize)]
+    struct TrustedCasOnly {
+        #[serde(default)]
+        trusted_cas: Vec<TrustedCaItem>,
+    }
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let read: TrustedCasOnly = toml::from_str(&contents).map_err(|source| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    check_trusted_cas(&read.trusted_cas).map_err(|source| ConfigError::Validation {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(read.trusted_cas)
+}
+
 /// The organization-level client configuration. An administrator writes it,
 /// and it applies to every user of this machine.
 pub const ORGANIZATION_CONFIG_PATH: &str = "/etc/minimal/config.toml";
@@ -480,10 +516,15 @@ impl Config {
     /// Returns [`ValidationError`] when a section is invalid.
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.session_keys.to_session_keys()?;
-        if let Some(index) = self.trusted_cas.iter().position(|i| i.sources() != 1) {
-            return Err(ValidationError::TrustedCaSources { item: index + 1 });
-        }
-        Ok(())
+        check_trusted_cas(&self.trusted_cas)
+    }
+}
+
+/// Checks that each item of `items` sets exactly one source.
+fn check_trusted_cas(items: &[TrustedCaItem]) -> Result<(), ValidationError> {
+    match items.iter().position(|i| i.sources() != 1) {
+        Some(index) => Err(ValidationError::TrustedCaSources { item: index + 1 }),
+        None => Ok(()),
     }
 }
 
@@ -711,6 +752,40 @@ mod tests {
     }
 
     // --- trusted_cas -----------------------------------------------------
+
+    /// The `trusted_cas` read leaves every other section unread: a file
+    /// whose `[session-keys]` fails validation still gives its CAs, and a
+    /// file with an item that sets two sources is refused.
+    #[test]
+    fn trusted_cas_read_ignores_other_sections() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "trusted_cas = [{ pem = \"x\" }]\n\n[session-keys]\nleader = \"ctrl-c\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            read_config_parts(&path),
+            Err(ConfigError::Validation { .. })
+        ));
+        let items = read_trusted_cas(&path).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].pem.as_deref(), Some("x"));
+
+        std::fs::write(&path, "trusted_cas = [{ pem = \"x\", file = \"y\" }]\n").unwrap();
+        assert!(matches!(
+            read_trusted_cas(&path),
+            Err(ConfigError::Validation {
+                source: ValidationError::TrustedCaSources { item: 1 },
+                ..
+            })
+        ));
+        assert_eq!(
+            read_trusted_cas(&dir.path().join("absent.toml")).unwrap(),
+            Vec::new()
+        );
+    }
 
     /// `trusted_cas` reads as a top-level list or as `[[trusted_cas]]`
     /// tables, each item with its one source, and writes back the same.

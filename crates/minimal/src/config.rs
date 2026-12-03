@@ -538,10 +538,13 @@ pub fn acknowledged_in(paths: &[PathBuf]) -> Result<bool, anyhow::Error> {
 /// directory of the `config.toml` that names it. A missing file names
 /// none.
 ///
+/// Only `trusted_cas` is read, so a fault in another section of either
+/// file leaves the create to the read that needs that section.
+///
 /// # Errors
 ///
-/// A file that exists but is not read, does not parse or is not valid,
-/// naming its path.
+/// A file that exists but is not read or does not parse, or whose
+/// `trusted_cas` is not valid, naming its path.
 pub fn client_trusted_cas(global: &GlobalArgs) -> Result<Vec<toml::Value>, anyhow::Error> {
     trusted_cas_in(&[
         PathBuf::from(ORGANIZATION_CONFIG_PATH),
@@ -554,14 +557,15 @@ pub fn client_trusted_cas(global: &GlobalArgs) -> Result<Vec<toml::Value>, anyho
 ///
 /// # Errors
 ///
-/// A file that exists but is not read, does not parse or is not valid,
-/// naming its path.
+/// A file that exists but is not read or does not parse, or whose
+/// `trusted_cas` is not valid, naming its path.
 pub fn trusted_cas_in(paths: &[PathBuf]) -> Result<Vec<toml::Value>, anyhow::Error> {
     let mut items = Vec::new();
     for path in paths {
-        let (config, _) = read_config_parts(path)?;
+        let read =
+            boxes::client::config::read_trusted_cas(path).map_err(|e| anyhow::anyhow!("{e}"))?;
         let dir = path.parent().unwrap_or_else(|| Path::new("/"));
-        for mut item in config.trusted_cas {
+        for mut item in read {
             if let Some(file) = &item.file
                 && !file.starts_with('~')
                 && Path::new(file).is_relative()
