@@ -28,6 +28,10 @@ const TASK_BOX_NAME_HEX_LEN: usize = 4;
 /// The longest name component 0.7's sanitizer kept.
 const V07_NAME_COMPONENT_MAX: usize = 48;
 
+/// How long the start waits for one record's completion, which can read
+/// the project's `minimal.toml`.
+const COMPLETION_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Fills the project root, the project name and the entry of a record that
 /// has no project root. Answers whether it changed the record. A record
 /// with a project root is left as it is, except for one this pass completed
@@ -183,9 +187,36 @@ pub(crate) async fn complete_upgraded_records(store: &crate::store::StoreHandle)
                 continue;
             }
         };
-        if !complete_upgraded_record(&mut record) {
-            continue;
-        }
+        // The completion can read the project's `minimal.toml`, a blocking
+        // read that a stalled mount can hold. It runs off the async worker,
+        // bounded, so the daemon's start never waits on it for long: a record
+        // whose completion runs past the bound is left as it is, and a later
+        // start tries it again.
+        let completion = tokio::task::spawn_blocking(move || {
+            let changed = complete_upgraded_record(&mut record);
+            (changed, record)
+        });
+        let record = match tokio::time::timeout(COMPLETION_BOUND, completion).await {
+            Ok(Ok((true, record))) => record,
+            Ok(Ok((false, _))) => continue,
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    session_id = %handle.id(),
+                    %error,
+                    "upgrade: the completion of the record failed; it is left as it is",
+                );
+                continue;
+            }
+            Err(_elapsed) => {
+                tracing::warn!(
+                    session_id = %handle.id(),
+                    bound = ?COMPLETION_BOUND,
+                    "upgrade: the completion of the record did not finish in time; it is left \
+                     as it is",
+                );
+                continue;
+            }
+        };
         let entry = record.entry.clone();
         let project_name = record.project_name.clone();
         if let Err(error) = handle.write(record).await {
