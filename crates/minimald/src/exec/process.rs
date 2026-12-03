@@ -486,7 +486,7 @@ fn shell_word(s: &str) -> String {
 ///
 /// The box's copy of the file is one anything in the box can edit, and no
 /// policy judged the task's patches, so a task with a patch entry that is not
-/// under `~/`, the box's own home, is refused here, before anything is read
+/// under `~/`, the session's home, is refused here, before anything is read
 /// or mounted (inbox#602).
 ///
 /// # Errors

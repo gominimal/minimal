@@ -357,14 +357,16 @@ refuses the run and prints the `[patches] allow` snippet that would approve it, 
 prompt.
 
 A task the daemon runs (`min task run <task>`, or `min task run` / `min run` inside a box) may
-patch in only paths under `~/`, which expands to the box's own home. The daemon reads the task from
+patch in only paths under `~/`, which expands to the session's home. The daemon reads the task from
 the box's copy of `minimal.toml`, which anything in the box can edit, and holds no copy of your
 policy, so it does not mount host paths for a task. A task that declares any other entry, such as an
 absolute path, is refused before anything is read or mounted, with exit 3 and a message naming the
-task and the entry. Put a path from your machine in a [loadout](./loadouts.md) instead, where your
-`[patches]` policy judges it. A task a task's sandbox runs in turn with the in-sandbox
-`min run <task>` helper may declare no patches at all on the daemon, since `~/` there is not the
-box's home.
+task and the entry. A [loadout](./loadouts.md) copies host files in at activation, where your
+`[patches]` policy judges them: the session gets a copy taken then, not a live mount, so it does
+not stand in for a socket, a read-write host directory or a file that changes later. A task a
+task's sandbox runs in turn with the in-sandbox `min run <task>` helper may declare no patches at
+all on the daemon, since `~/` there is not the session's home. Its refusal suggests
+`min task run <task>` only when every entry is under `~/`.
 
 The daemon mounts a `~/` mapping inside the box's home or the project tree at the matching path
 under `/home` or `/workbench`. It mounts the mapping on top of the read-write session mounts, so a

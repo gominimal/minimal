@@ -5,11 +5,12 @@
 //! daemon reads is the one in the box's working tree, which anything in the box
 //! can edit. The daemon holds no copy of the user's `[patches]` policy to judge
 //! them against, so it allows only what stays inside the box: an entry under
-//! `~/`, which the daemon expands against the box's own home (see
+//! `~/`, which the daemon expands against the session's home (see
 //! [`mctx::PatchHome::Session`]; `mctx` refuses a link or a `..` on such a
 //! path). Any other entry names a path on the machine the daemon runs on, and
-//! the task is refused before anything is read or mounted. A path from the
-//! host belongs in a loadout, whose patches `min` judges against the policy.
+//! the task is refused before anything is read or mounted. A loadout's
+//! patches, which `min` judges against the policy, copy host files into the
+//! session at activation; they are not a live mount.
 //!
 //! A nested `run <task>` that a task's sandbox sends over its environment
 //! channel is judged by [`NestedTaskPatchGate`], set on every context the
@@ -46,9 +47,9 @@ pub(crate) fn refuse_patches_outside_home(
         return Ok(());
     };
     Err(format!(
-        "refused task '{task}': its `{kind}` entry `{entry}` is not under `~/`, the box's \
-         own home, and a task may patch in only paths there; put a path from the host in a \
-         loadout instead",
+        "refused task '{task}': its `{kind}` entry `{entry}` is not under `~/`, the session's \
+         home, and a task may patch in only paths there; a loadout copies host files in at \
+         activation, not as a live mount",
         task = task_name.escape_debug(),
         kind = kind(is_file),
         entry = entry.escape_debug(),
@@ -57,7 +58,8 @@ pub(crate) fn refuse_patches_outside_home(
 
 /// The gate of a nested `run <task>` sent over a task sandbox's environment
 /// channel, on a context the daemon built. It refuses a task that declares
-/// any patch entry.
+/// any patch entry. The refusal names `min task run <task>` only when every
+/// entry is under `~/`, since that run refuses any other entry too.
 #[derive(Debug, Default)]
 pub(crate) struct NestedTaskPatchGate;
 
@@ -75,14 +77,20 @@ impl mctx::TaskPatchGate for NestedTaskPatchGate {
                 task,
                 ignored: Vec::new(),
             }),
-            Some((entry, is_file)) => Err(mctx::Error::Other(anyhow::anyhow!(
-                "refused task '{task}': its `{kind}` entry `{entry}` cannot be patched in, since \
-                 a task run from inside another task may patch in nothing; run it with \
-                 `min task run {task}` instead",
-                task = task_name.escape_debug(),
-                kind = kind(is_file),
-                entry = entry.escape_debug(),
-            ))),
+            Some((entry, is_file)) => {
+                let task_name = task_name.escape_debug();
+                let remedy = if first_entry_outside_home(&task.patch).is_none() {
+                    format!("; run it with `min task run {task_name}` instead")
+                } else {
+                    String::new()
+                };
+                Err(mctx::Error::Other(anyhow::anyhow!(
+                    "refused task '{task_name}': its `{kind}` entry `{entry}` cannot be patched \
+                     in, since a task run from inside another task may patch in nothing{remedy}",
+                    kind = kind(is_file),
+                    entry = entry.escape_debug(),
+                )))
+            }
         }
     }
 }
@@ -158,9 +166,9 @@ mod tests {
             refuse_patches_outside_home("peek", &patches(&["~/ok", "/etc"], &[])).unwrap_err();
         assert_eq!(
             err,
-            "refused task 'peek': its `patch.dir` entry `/etc` is not under `~/`, the box's \
-             own home, and a task may patch in only paths there; put a path from the host in a \
-             loadout instead"
+            "refused task 'peek': its `patch.dir` entry `/etc` is not under `~/`, the session's \
+             home, and a task may patch in only paths there; a loadout copies host files in at \
+             activation, not as a live mount"
         );
         let err = refuse_patches_outside_home("peek", &patches(&[], &["/run/x.sock"])).unwrap_err();
         assert!(err.contains("`patch.file` entry `/run/x.sock`"), "{err}");
@@ -214,6 +222,8 @@ mod tests {
                     let err = gated.unwrap_err().to_string();
                     assert!(err.contains(&format!("entry `{entry}`")), "{name}: {err}");
                     assert!(err.contains("may patch in nothing"), "{name}: {err}");
+                    let remedy = format!("run it with `min task run {name}` instead");
+                    assert_eq!(err.contains(&remedy), name == "home", "{name}: {err}");
                 }
                 None => assert!(gated.is_ok(), "{name}"),
             }

@@ -2315,7 +2315,7 @@ impl BoxChannel {
 
         // inbox#602: the task comes from the box's own minimal.toml, which
         // anything in the box can edit, and no policy judged its patches. Only
-        // entries under `~/`, the box's own home, are mounted.
+        // entries under `~/`, the session's home, are mounted.
         if let Err(refusal) =
             crate::task_patches::refuse_patches_outside_home(task_name, &task.patch)
         {
@@ -6585,8 +6585,8 @@ exit $rc
             repo.path(),
         );
         let refusal = "error: refused task 'abs': its `patch.dir` entry `/etc` is not under \
-                       `~/`, the box's own home, and a task may patch in only paths there; put \
-                       a path from the host in a loadout instead";
+                       `~/`, the session's home, and a task may patch in only paths there; a \
+                       loadout copies host files in at activation, not as a live mount";
         for (line, want) in [
             ("run%abs", vec![refusal.to_string()]),
             (
