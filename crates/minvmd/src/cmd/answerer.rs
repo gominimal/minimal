@@ -304,11 +304,15 @@ fn bind_if_unbound(listener: &UdpSocket, hook: SocketAddrV4) -> Result<()> {
     if rc != 0 {
         let error = std::io::Error::last_os_error();
         bail!(
-            "the service manager handed the answerer a listener with no address,              and UDP {hook} could not be bound ({error}): another program holds              the port box names are answered on. Stop that program; the service              answers on its next start"
+            "the service manager handed the box-name service a listener with no address, \
+             and UDP {hook} could not be bound ({error}): another program holds the port \
+             box names are answered on. Stop that program; the service answers on its \
+             next start"
         );
     }
     eprintln!(
-        "minzoned: the service manager handed over a listener with no address;          bound UDP {hook} here"
+        "minzoned: the service manager handed over a listener with no address; \
+         bound UDP {hook} here"
     );
     Ok(())
 }
@@ -573,6 +577,11 @@ mod tests {
             error.to_string().contains(&hook.to_string()),
             "the error names the port: {error}"
         );
+        // One sentence on one line of the service log: no run of spaces
+        // where a source line ended, and no internal name.
+        let text = error.to_string();
+        assert!(!text.contains("  "), "a run of spaces: {text}");
+        assert!(!text.contains("answerer"), "an internal name: {text}");
     }
 
     /// A socket without `LISTEN_FDS` is not an activation: the service
