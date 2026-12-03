@@ -1063,7 +1063,8 @@ The script holds only what this host is missing from:
   where the device is there and does not open for you. The step reads the
   group from the device and adds you to it. The TPM then seals the key of an
   [encrypted file store](#the-encrypted-file-store-on-linux) that `min` makes
-  after your next login. A host with no TPM device does not get this item
+  after your next login, unless the TPM's owner hierarchy has a password.
+  A host with no TPM device does not get this item
 
 On macOS the step installs the box-name service's program in an app bundle,
 `/Library/PrivilegedHelperTools/Minimal.app`, that root owns. The service and

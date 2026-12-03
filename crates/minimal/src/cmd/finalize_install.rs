@@ -62,7 +62,8 @@ pub(crate) const TPM_ID: &str = "tpm-group";
 /// that changes it, and what that command does and does not change.
 pub(crate) const TPM_ACCESS_NOTE: &str = "`min finalize-install` adds you to the group that can \
      open this machine's TPM. From your next login, the TPM seals the key of each encrypted file \
-     store that Minimal makes. The store that exists now keeps its key in a file.";
+     store that Minimal makes, unless the TPM's owner hierarchy has a password. The store that \
+     exists now keeps its key in a file.";
 
 /// [`TPM_ACCESS_NOTE`] when `item`, this host's TPM device item, is
 /// missing: the device is there, it does not open for this user, and the
@@ -2309,8 +2310,9 @@ pub(crate) mod linux {
                     format!(
                         "adds {operator} to the {group} group, which owns {TPM_DEVICE} (it \
                          takes effect at your next login). The TPM then seals the key of an \
-                         encrypted file store that Minimal makes after that login. A store \
-                         that has its key in a file keeps it there"
+                         encrypted file store that Minimal makes after that login, unless the \
+                         TPM's owner hierarchy has a password. A store that has its key in a \
+                         file keeps it there"
                     ),
                     format!(
                         "# TPM access: the group of {TPM_DEVICE} may open the TPM, which seals \
@@ -5288,8 +5290,8 @@ mod tests {
             Some(
                 "adds alice to the tpmusers group, which owns /dev/tpmrm0 (it takes effect at \
                  your next login). The TPM then seals the key of an encrypted file store that \
-                 Minimal makes after that login. A store that has its key in a file keeps it \
-                 there"
+                 Minimal makes after that login, unless the TPM's owner hierarchy has a \
+                 password. A store that has its key in a file keeps it there"
             )
         );
         let script = missing.script.unwrap();
@@ -5376,7 +5378,8 @@ mod tests {
             Some(
                 "`min finalize-install` adds you to the group that can open this machine's TPM. \
                  From your next login, the TPM seals the key of each encrypted file store that \
-                 Minimal makes. The store that exists now keeps its key in a file."
+                 Minimal makes, unless the TPM's owner hierarchy has a password. The store \
+                 that exists now keeps its key in a file."
             )
         );
         assert_eq!(
