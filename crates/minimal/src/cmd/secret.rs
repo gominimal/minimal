@@ -948,7 +948,8 @@ fn service_mark(id: &str, rule: Option<&StoreRuleConfig>) -> Option<String> {
             .header
             .as_deref()
             .is_some_and(|name| name.eq_ignore_ascii_case(header))
-        && rule.prefix.as_deref() == prefix
+        // No prefix and an empty one send the same header.
+        && rule.prefix.as_deref().unwrap_or("") == prefix.unwrap_or("")
         && rule.basic_auth.is_none();
     Some(if within {
         format!(
@@ -1762,6 +1763,20 @@ mod tests {
                 "{authorities:?}"
             );
         }
+        // No prefix and an empty prefix send the same header, so both are
+        // within the service. A prefix the service does not send is not.
+        let with_prefix = |prefix: &str| StoreRuleConfig {
+            prefix: Some(prefix.to_owned()),
+            ..rule(&["api.anthropic.com"])
+        };
+        assert_eq!(
+            service_mark("anthropic-api-key", Some(&with_prefix(""))).as_deref(),
+            Some(within)
+        );
+        assert_ne!(
+            service_mark("anthropic-api-key", Some(&with_prefix("Bearer "))).as_deref(),
+            Some(within)
+        );
     }
 
     // gominimal/arch#209 (merged): `min` checks every library entry when
