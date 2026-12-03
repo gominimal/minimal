@@ -51,7 +51,7 @@ every error in the file.
 ### `[upstream]` - Where software comes from {#upstream}
 
 The `[upstream]` section defines the precise source of packages & stacks. This represents the
-preceding link in the [software supply chain](../concepts/software-supply-chain.md).
+preceding link in the [software supply chain](../concepts/supply-chain-and-sandboxing.md).
 
 ```toml
 [upstream]
@@ -97,7 +97,7 @@ build_packages = ["<additional build package>"]     # optional
 runtime_packages = ["<additional runtime package>"] # optional
 ```
 
-The `[stack]` section configures the [stack](../concepts/stacks.md) to use for building code, if any.
+The `[stack]` section configures the [stack](../concepts/supply-chain-and-sandboxing.md#stacks) to use for building code, if any.
 See [stack specs](./stack-specs.md) for how stacks themselves are defined.
 
 `use` is an accepted alias for the canonical `name` key, and both parse.
@@ -144,31 +144,8 @@ variables to `env_vars`. A name in `env_vars` holds only ASCII letters,
 digits and `_`, and does not start with a digit. Any other name fails with
 exit code 3 in the same way.
 
-The `network` table is the other exception, and it merges by key. A place
-that sets a key under `network`, such as `mode`, `egress`, `ingress` or
-`bep`, replaces the value of that key. Each key that it does not set keeps
-the value of a less specific place. Inside a key nothing merges, so an
-entry's `egress` replaces the `egress` of `[defaults]`. The flat keys
-`egress_allow_dns`, `egress_allow_subnets` and `egress_deny_subnets` count
-as `egress` here. A place that sets any of them replaces all of `egress`.
-
-A place that sets `mode = "none"` clears the `egress` and `ingress` that it
-inherits, because a box with no network cannot use them. An `egress` with
-`mode = "none"` fails with exit code 3, whether one place sets both or the
-`egress` comes after an inherited `mode = "none"`. To add `egress` below an
-inherited `mode = "none"`, set a `mode` in the same place. The start flag
-`--network none` also clears the `egress` and `ingress` of every place.
-`min` refuses an egress flag, such as `--allow-dns-hosts` or
-`--deny-all-egress`, on the same command as `--network none`.
-
-```toml
-[defaults.network]
-mode = "none"
-
-[sessions.web.network]
-mode = "host_ip"   # without this mode, the egress below fails with exit code 3
-egress = { allow_dns_hosts = ["registry.npmjs.org"] }
-```
+The `network` table also merges by key, not as one value.
+[`network`](#network) gives its rules.
 
 ```toml
 [defaults.task]
@@ -184,7 +161,7 @@ set `state_key`.
 
 ### `[defaults.session]` - What every contributor's session gets {#session}
 
-Contributes to [sessions](../concepts/sessions.md) started
+Contributes to [sessions](../guide/glossary.md#session) started
 on this project (`min session start`). It carries the same primitives as a
 [loadout](./loadouts.md) (packages, environment variables, patches, lifecycle hooks), scoped to
 the project rather than the developer: where a loadout says "what this
@@ -211,7 +188,7 @@ CARGO_TERM_COLOR = "always"
 DATABASE_URL     = { inherit = true, default = "postgres://localhost/dev" }
 # Inherit with no fallback: a developer who has not set this cannot
 # activate a session on this project.
-GITHUB_TOKEN     = { inherit = true }
+AWS_PROFILE      = { inherit = true }
 
 # Declared to warm the compile cache when a session comes up.
 [[defaults.session.lifecycle_hooks]]
@@ -231,7 +208,7 @@ on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&
   environment from that directory's project configuration failed, so no
   session was activated. ...
 
-  cause: could not resolve pending var `GITHUB_TOKEN`: environment variable
+  cause: could not resolve pending var `AWS_PROFILE`: environment variable
   not found
   ```
 
@@ -239,6 +216,10 @@ on_activate = { type = "inline", value = "cargo check --workspace >/dev/null 2>&
   optional. A loadout spells the bare form the same way but treats it
   as optional — see
   [Where `{ inherit = true }` differs](#inherit-divergence).
+
+  Do not pass a token through `env_vars`, because the
+  [Box Spec](../guide/glossary.md#box-spec) stores an `env_vars` value as written. Name the token's service in
+  [`network.uses`](#uses), or declare it in [`secrets`](#secrets).
 
   One name is read specially: setting `SHELL` to a supported, installed
   shell makes the session's attach shell that shell instead of bash. See
@@ -371,6 +352,159 @@ that you stop before its timeout ends as `stopped`.
 A `min task run` whose task runs past its timeout exits with code 124. It
 prints a line on stderr that says the task ran past its timeout. A task
 that exits with code 124 by itself gets no such line.
+
+### `network` - Mode, egress and services {#network}
+
+`network` is a key of an [entry](#entries) and of each
+[`[defaults]`](#defaults) table. It sets what the box can reach and which of
+its ports the host publishes.
+[What the network allows](../concepts/supply-chain-and-sandboxing.md#what-the-network-allows)
+explains the model.
+
+| Key | Value |
+|---|---|
+| `mode` | `"none"`, `"host_ip"` or `"own_ip"`. A `none` box has no network. A `host_ip` box shares the network of its host, and this is the default. An `own_ip` box has an address of its own and reaches only what `egress` and `uses` allow. |
+| `egress` | A table of the outbound connections the box can make. Its keys are `allow_dns_hosts`, `allow_subnets`, `deny_subnets` and `allow_protocols`. |
+| `ingress` | A list of the ports the box publishes, such as `[{ proto = "tcp", port = 8080 }]`. |
+| `uses` | A list of [service](../guide/glossary.md#service) names from the [Service Library](../guide/glossary.md#service-library). |
+| `bep` | A table of settings for the [Box Egress Proxy](../guide/glossary.md#box-egress-proxy). `steering` says how the box's requests reach the proxy, and its default is `"dns"`. `proxy_env = true` points the proxy environment variables of the box, such as `HTTPS_PROXY`, at the proxy. `no_proxy` lists extra `NO_PROXY` entries. A box with a [grant](../guide/glossary.md#grant) works without this table. |
+
+The `network` table merges by key across the places that set it. A place
+that sets a key under `network`, such as `mode`, `egress`, `ingress`, `uses`
+or `bep`, replaces the value of that key. Each key that it does not set keeps
+the value of a less specific place. Inside a key nothing merges, so an
+entry's `egress` replaces the `egress` of `[defaults]`. The flat keys
+`egress_allow_dns`, `egress_allow_subnets` and `egress_deny_subnets` count
+as `egress` here. A place that sets any of them replaces all of `egress`.
+
+A place that sets `mode = "none"` clears the `egress` and `ingress` that it
+inherits, because a box with no network cannot use them. An `egress` with
+`mode = "none"` fails with exit code 3, whether one place sets both or the
+`egress` comes after an inherited `mode = "none"`. To add `egress` below an
+inherited `mode = "none"`, set a `mode` in the same place. The start flag
+`--network none` also clears the `egress` and `ingress` of every place.
+`min` refuses an egress flag, such as `--allow-dns-hosts` or
+`--deny-all-egress`, on the same command as `--network none`.
+
+```toml
+[defaults.network]
+mode = "none"
+
+[sessions.web.network]
+mode = "host_ip"   # without this mode, the egress below fails with exit code 3
+egress = { allow_dns_hosts = ["registry.npmjs.org"] }
+```
+
+#### `uses` - Services the box reaches {#uses}
+
+`network.uses` names services of the
+[Service Library](../guide/glossary.md#service-library). The table under
+`min secret set` in the
+[`min` reference](./cli-min.md#secret-set-secret-list-and-secret-rm) lists
+the services and their hosts.
+
+```toml
+[sessions.default]
+network = { mode = "own_ip", uses = ["github", "claude-code", "anthropic-oauth-token"] }
+```
+
+This entry names three services:
+
+- `github` gives the box GitHub access through your GitHub sign-in.
+- `claude-code` opens the hosts that Claude Code calls.
+- `anthropic-oauth-token` delivers your stored Claude token as
+  `CLAUDE_CODE_OAUTH_TOKEN`.
+
+`uses` merges like the other `network` keys. A place that sets it replaces
+the list it inherits, and `uses = []` drops that list. `min` first applies
+every place and every start flag. It then adds each host of each service in
+`uses` to `egress.allow_dns_hosts`, unless `egress.allow_dns_hosts` already
+holds that host. A `host_ip` box with no `egress` already reaches every
+host, so `uses` adds no host to it. A `host_ip` box with an `egress` gets
+the hosts as if you listed them.
+`--deny-all-egress` and `--network none` leave out the hosts of every
+service. A name that is not a service fails with exit code 3, and the error
+lists the services. The [Box Spec](../guide/glossary.md#box-spec) never holds `uses`.
+`min box spec` shows each host a service added and names the service.
+
+For a service that holds a secret, `min` also derives the
+[grant](../guide/glossary.md#grant). The box then uses that secret under the
+service's variable, as if a [`secrets`](#secrets) table declared it. A
+service such as `claude-code` holds no secret and gives hosts only.
+
+A box with a grant needs a VM-backed host, because only that host has the
+[Box Egress Proxy](../guide/glossary.md#box-egress-proxy). That is macOS, or Linux where `/dev/kvm` opens for your
+user. On any other host, `min` refuses to create the box.
+
+### `secrets` - Credentials by reference {#secrets}
+
+`secrets` is a key of an [entry](#entries) and of a
+[`[defaults]`](#defaults) table such as `[defaults.session]`. Each table
+under it declares one [grant](../guide/glossary.md#grant). The table's name
+is the environment variable that the box gets. The variable holds a
+[sealed secret](../guide/glossary.md#sealed-secret), not the value. The table holds a
+reference to the value. The [Box Egress Proxy](../guide/glossary.md#box-egress-proxy) runs
+outside the box and replaces the sealed secret with the value in a request,
+as
+[Where secrets stay](../concepts/supply-chain-and-sandboxing.md#where-secrets-stay)
+explains.
+
+`source` says where the value comes from:
+
+| `source` | Value | Other keys |
+|---|---|---|
+| `"store"` | A secret that `min secret set` stored in the host keychain. | `store = "keychain"`, and `id`, the identifier you gave `min secret set`. A store reference takes no `scopes`. |
+| `"broker"` | Your GitHub sign-in, which `min auth login` stores. | `scopes`, a list in which every scope starts with `github:`. |
+
+This table is a [store reference](../guide/glossary.md#store-reference):
+
+```toml
+[sessions.default.secrets.MY_TOKEN]
+source = "store"
+store = "keychain"
+id = "my-token"
+```
+
+The [secret rule](../guide/glossary.md#secret-rule) in your `config.toml` names the hosts
+the proxy sends `my-token` to. [`min secret set`](./cli-min.md#secret-set-secret-list-and-secret-rm)
+writes that rule.
+
+This table grants the GitHub sign-in to every session of the project:
+
+```toml
+[defaults.session.secrets.GH_TOKEN]
+source = "broker"
+scopes = ["github:user-token"]
+```
+
+Write `github:user-token`, which grants the whole sign-in. A `github:repo:`
+scope asks to limit the sign-in to fewer repositories. `min` 0.8 cannot
+apply that limit on any host. It refuses every `github:repo:` scope except
+`github:repo:full` with exit code 3, and the error says that the host is not
+enrolled. To accept the whole sign-in for such a grant, set
+`acknowledge_full_breadth_unenrolled = true` under `[secrets]` in your
+`config.toml`. `min` warns about that key in `minimal.toml` and ignores it
+there.
+
+These rules apply to every `secrets` table:
+
+- `min` does not read a top-level `[secrets]` table. It warns that the
+  field is unknown, and no box gets a grant from it. Write the table under
+  an entry or under `[defaults]`.
+- `secrets` does not merge by name. The most specific place that sets
+  `secrets` gives the whole table.
+- A grant that a `secrets` table declares wins over a grant that
+  [`uses`](#uses) derives for the same variable.
+- A box with `mode = "none"` and a grant fails with exit code 3, because
+  a box with no network sends no request that can carry the secret.
+- The box's egress must allow each host that the proxy sends a secret to.
+  For a store reference those are the hosts of its rule. For a GitHub grant they
+  are the GitHub hosts. On an `own_ip` box, list them in
+  `network.egress.allow_dns_hosts` or name the service in `uses`.
+  Otherwise the box fails with exit code 3, and the error lists the
+  missing hosts. A `host_ip` box with no `egress` reaches every host, so
+  it passes this check.
+- A box with a grant needs a VM-backed host, as [`uses`](#uses) says.
 
 
 
