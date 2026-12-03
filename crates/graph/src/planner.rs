@@ -270,7 +270,7 @@ fn make_reachable<BP: BinProvider>(
         // We need to build this build-spec. Bring in not only its runtime deps,
         // but its build_deps as well (so we can do da build).
         if !seen_before {
-            for bsr in build
+            for dep in build
                 .build_deps
                 .iter()
                 .filter_map(|i| match i {
@@ -282,7 +282,7 @@ fn make_reachable<BP: BinProvider>(
                 .chain(build.runtime_deps.iter().map(|dep| dep.bsr()))
             {
                 path.push(*bsr);
-                let result = make_reachable(bsr, graph, bin_provider, builds, path);
+                let result = make_reachable(dep, graph, bin_provider, builds, path);
                 path.pop();
                 result?;
             }
@@ -1909,16 +1909,12 @@ mod tests {
         let dp = shadow_graph(SHADOW_ACYCLIC);
         let run = shadow_run("acyclic", &dp, "p", &[]);
 
-        // Today: the replace_on_cycle spec of "c" is brought in and built (fetched), though no
-        // cycle exists. No box uses it.
-        assert_eq!(run.eager_breakers, 1);
+        // With the fix: no cycle, no replace_on_cycle spec.
+        assert_eq!(run.eager_breakers, 0);
         assert_eq!(run.used, 0);
         assert_eq!(
             run.plan.unwrap(),
-            vec![
-                vec!["c (prebuilt) <- (nothing)", "c <- (nothing)"],
-                vec!["p <- c"],
-            ],
+            vec![vec!["c <- (nothing)"], vec!["p <- c"]],
         );
     }
 
@@ -1927,16 +1923,12 @@ mod tests {
         let dp = shadow_graph(SHADOW_CHAIN3);
         let run = shadow_run("chain3", &dp, "top", &[]);
 
-        // Today: as with one level, the depth of "y" does not matter.
-        assert_eq!(run.eager_breakers, 1);
+        // With the fix: no cycle, no replace_on_cycle spec.
+        assert_eq!(run.eager_breakers, 0);
         assert_eq!(run.used, 0);
         assert_eq!(
             run.plan.unwrap(),
-            vec![
-                vec!["y (prebuilt) <- (nothing)", "y <- (nothing)"],
-                vec!["x <- y"],
-                vec!["top <- x"],
-            ],
+            vec![vec!["y <- (nothing)"], vec!["x <- y"], vec!["top <- x"]],
         );
     }
 
@@ -1948,16 +1940,19 @@ mod tests {
         // Today: the replace_on_cycle spec of "y" is ready one phase before "y", so "x" gets a
         // first build with it in the place of "y", and "top" is built once, on that first
         // build of "x". No cycle exists.
-        assert_eq!(run.eager_breakers, 1);
-        assert_eq!(run.used, 1);
-        assert_eq!(run.first_builds, 1);
-        assert_eq!(run.built_on_first, 1);
+        //
+        // With the fix: no replace_on_cycle spec, no first build, and four plain builds.
+        assert_eq!(run.eager_breakers, 0);
+        assert_eq!(run.used, 0);
+        assert_eq!(run.first_builds, 0);
+        assert_eq!(run.built_on_first, 0);
         assert_eq!(
             run.plan.unwrap(),
             vec![
-                vec!["y (prebuilt) <- (nothing)", "z <- (nothing)"],
-                vec!["x <- y (prebuilt) [in place of y]", "y <- z"],
-                vec!["top <- x [first build]", "x <- y"],
+                vec!["z <- (nothing)"],
+                vec!["y <- z"],
+                vec!["x <- y"],
+                vec!["top <- x"],
             ],
         );
     }
@@ -1973,7 +1968,9 @@ mod tests {
         // build in the first phase. "top" is then built on that first build of "x", and the
         // plan ends without a second build of "x": finished() looks only at the top-levels
         // and their runtime_deps, and "x" is a build_dep.
-        assert_eq!(run.eager_breakers, 1);
+        //
+        // With the fix: make_reachable no longer brings it in, and the plan is the same.
+        assert_eq!(run.eager_breakers, 0);
         assert_eq!(run.used, 1);
         assert_eq!(run.first_builds, 1);
         assert_eq!(
@@ -1990,23 +1987,20 @@ mod tests {
         let dp = shadow_graph(SHADOW_TWO_CYCLE);
         let run = shadow_run("two-cycle", &dp, "t", &[]);
 
-        // Today: both replace_on_cycle specs are brought in, and "a", "b" and "t" are each
-        // built two times.
-        assert_eq!(run.eager_breakers, 2);
+        // With the fix: only the replace_on_cycle spec of "a", where the walk from "t" closes
+        // the cycle, is brought in. "a" is built once, on the first build of "b"; "b" and "t"
+        // are built two times, and the plan takes one phase more.
+        assert_eq!(run.eager_breakers, 1);
         assert_eq!(
             run.plan.unwrap(),
             vec![
-                vec!["a (prebuilt) <- (nothing)", "b (prebuilt) <- (nothing)"],
+                vec!["a (prebuilt) <- (nothing)"],
                 vec![
-                    "a <- b (prebuilt) [in place of b]",
                     "b <- a (prebuilt) [in place of a]",
                     "t <- a (prebuilt) [in place of a]",
                 ],
-                vec![
-                    "a <- b [first build]",
-                    "b <- a [first build]",
-                    "t <- a [first build]",
-                ],
+                vec!["a <- b [first build]"],
+                vec!["b <- a", "t <- a"],
             ],
         );
     }
@@ -2766,21 +2760,46 @@ mod tests {
         assert_eq!(pkgs.len(), 49);
         assert_eq!(breakers.len(), 29);
 
-        // Nothing cached. Today make_reachable brings in all 29 replace_on_cycle specs.
+        // Nothing cached. With the fix make_reachable brings in 19 of the 29.
         let cold = shadow_run("bootstrap-cold", &dp, "leaf", &[]);
-        assert_eq!(cold.eager_breakers, 29);
+        assert_eq!(cold.eager_breakers, 19);
 
         // Only the 29 replace_on_cycle specs cached.
         let seeds = shadow_run("bootstrap-cold-seeds-cached", &dp, "leaf", &breakers);
-        assert_eq!(seeds.eager_breakers, 29);
+        assert_eq!(seeds.eager_breakers, 19);
 
-        // Everything cached but one package with a replace_on_cycle spec. Today its
-        // replace_on_cycle spec is always brought in.
+        // With the fix, the replace_on_cycle spec of the one package that is not cached is
+        // brought in only when that package reaches itself through the cached packages.
+        let reaches_itself = [
+            "acl",
+            "bash-bootstrap",
+            "binutils",
+            "bzip2",
+            "coreutils",
+            "diffutils",
+            "gawk-bootstrap",
+            "gcc",
+            "glibc",
+            "gmp",
+            "grep",
+            "gzip",
+            "linux_headers",
+            "make",
+            "mpfr",
+            "sed",
+            "tar",
+            "xz",
+            "zlib",
+            "zstd",
+        ];
+
+        // Everything cached but one package with a replace_on_cycle spec.
         for (name, ..) in SHADOW_BOOTSTRAP.iter().filter(|pkg| pkg.3.is_some()) {
+            let expected = usize::from(reaches_itself.contains(name));
             let missing = *dp.by_name(name).unwrap();
             let rest: Vec<BuildSpecRef> = pkgs.iter().copied().filter(|b| *b != missing).collect();
             let run = shadow_run(&format!("bootstrap-all-but-{name}"), &dp, "leaf", &rest);
-            assert_eq!(run.eager_breakers, 1, "{name}");
+            assert_eq!(run.eager_breakers, expected, "{name}");
 
             let with_seeds: Vec<BuildSpecRef> = rest.iter().chain(&breakers).copied().collect();
             let run = shadow_run(
@@ -2789,7 +2808,7 @@ mod tests {
                 "leaf",
                 &with_seeds,
             );
-            assert_eq!(run.eager_breakers, 1, "{name}");
+            assert_eq!(run.eager_breakers, expected, "{name}");
         }
     }
 }
