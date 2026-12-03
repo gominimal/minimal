@@ -9,24 +9,95 @@ description: "Reference for the min session CLI: create, attach to, and manage s
 [minimald](./cli-minimald.md)) to create, attach to, and manage sandboxed
 development sessions. Most commands start the daemon automatically when it
 is not running, with `bug`, `host stop`, and `version` being the exceptions. On
-macOS the daemon starts inside the [`minvmd`](./cli-minvmd.md) microVM host
-daemon. On Linux the provider decides where it starts, as
+macOS the daemon starts inside the micro-VM that
+[`minvmd`](./cli-minvmd.md) boots. On Linux the provider decides where it
+starts, as
 [Choosing the provider on Linux](#choosing-the-provider-on-linux) describes.
-Running bare `min` with no subcommand routes you into a session when stdin
-and stdout are both a terminal: it follows the smart-resolution rules of
-`min session attach` with no argument (cwd match → attach, only session →
-attach, ambiguity → picker), and when no sessions exist it creates one from
-the current directory and attaches. Without a terminal it instead prints a
-read-only state report on stderr and exits successfully. Use `min --help` to print this
-help.
 
-Commands are spelled `min <noun> <verb>`, and every noun accepts its singular
-and plural form (`session`/`sessions`, `loadout`/`loadouts`). A handful of
-bare verbs (`ls`,
-`init`, `add`, `update`) survive at the top level as deliberate ergonomic
-exceptions, called out as such below; see
-[the CLI convention](./cli.md#command-naming-convention) for the rule and the
-full list of exceptions.
+When stdin and stdout are both a terminal, `min` with no subcommand attaches
+to a session box or starts one. It picks the box in this order:
+
+1. When exactly one session box matches the current directory, `min`
+   attaches to it. When several match, it opens the session picker with
+   them.
+2. When none matches, `min` attaches to the only session box. With more
+   than one, it opens the session picker with all of them.
+3. When no session box exists, `min` starts one from the current directory
+   and attaches to it.
+
+With `--no-input`, a choice that needs the session picker ends with an error
+that lists the boxes. Without a terminal, `min` prints a read-only state
+report on stderr and exits 0. `min --help` prints the help.
+
+A command has the form `min <noun> <verb>`.
+[Command naming convention](#command-naming-convention) gives the rule and
+lists the bare forms that are exceptions to it.
+
+## Programs
+
+Minimal installs up to four programs. This page documents `min`.
+
+| Program | Role | Reference |
+|---------|------|-----------|
+| `min` | Session CLI. It creates sandboxed development boxes, attaches to them and manages them | This page |
+| `mip` | Package and build CLI, on Linux only. It builds packages and runs tasks without the daemon | [mip](./cli-mip.md) |
+| `minimald` | Host daemon. It creates and supervises boxes, and serves them to `min` over SSH on a Unix domain socket | [minimald](./cli-minimald.md) |
+| `minvmd` | VM daemon. It boots the Linux [micro-VM](../guide/glossary.md#micro-vm) that hosts `minimald` | [minvmd](./cli-minvmd.md) |
+
+`mip` is the command line of the package and build engine that `min` uses.
+The engine evaluates `minimal.toml` and the project's Nickel files. It builds
+each package in its own sandbox, runs tasks in sandboxes, and keeps a cache of
+built packages keyed by the hash of each package's build spec. Most users
+reach the engine only through `min` and their `minimal.toml`.
+
+On Linux, the installer puts all four programs on the host, on amd64 and
+arm64. The [provider](../guide/glossary.md#local-provider) decides where
+`minimald` runs, and your boxes run in the same place. With `local`, that is
+the host. With `local-minvmd`, that is the micro-VM.
+[Choosing the provider on Linux](#choosing-the-provider-on-linux) gives the
+order in which `min` chooses it.
+
+On macOS, the installer puts `min` and `minvmd` on the host, without `mip` or
+a native `minimald`. `minimald` always runs inside the micro-VM, and the
+package and build engine runs there with it. `mip run` runs tasks in Linux
+sandboxes, so `mip` is on Linux only.
+
+## Command naming convention
+
+A command has the form `<noun> <verb>`: `min box start`,
+`min session start`, `min loadout list`, `mip package build`. The noun names
+the thing that the command acts on. The verb names the action.
+
+The convention has these rules:
+
+1. **A noun for a kind of thing accepts the singular and the plural.** In
+   `min`, `--help` shows both forms of each such noun, as in `box`/`boxes`
+   and `host`/`hosts`. In `mip`, `package` also accepts `packages` and `pkg`, which
+   `--help` does not show.
+2. **A verb means the same thing under every noun.** `list` lists and
+   `stop` stops, so you can guess `<noun> list` for any noun that lists.
+3. **New commands get a noun.** Use an existing noun when one fits. A new
+   kind of thing gets a new noun. Do not add a bare verb at the top level
+   for it.
+
+### Documented exceptions
+
+This table lists the bare forms that do the job of a noun form, and the
+passthroughs to `mip`. They are intentional exceptions to the convention.
+
+| Form | What it does, and why it stays |
+|------|--------------|
+| `min` | With no subcommand, `min` attaches to a session box or starts one. It stays because it is the shortest way into a box. The start of this page gives the order in which it picks the box. |
+| `min ls` | The most-used command keeps its bare form, with the `--raw` and `--json` flags that scripts read. It is not an alias of `min session list`, which is `min box list` limited to session boxes. |
+| `min init`, `min add`, `min update` | They pass through to the `mip` commands of the same name. The same spelling in the two CLIs is more useful than the noun form. |
+| `min login` | It is the same command as `min auth login`. |
+| `min bug` | It is the same command as `min diag collect`. It keeps its name because bug reports ask for it. |
+
+## min inside a box
+
+Inside a box, `/usr/bin/min` is a helper with its own small set of commands,
+not the session CLI. Run `min --help` inside the box to list them.
+[Sandbox operations](./sandbox-operations.md) describes each one.
 
 ## Global flags
 
@@ -37,7 +108,7 @@ These apply to every subcommand.
 | `--repo-dir <PATH>` | `-C` | Use the given directory as the repository root, instead of the current working directory |
 | `--minimal-dir <PATH>` | | Override the base directory for minimal's state; the session store, provider instances, and other on-disk state live under `<minimal_dir>/`. Defaults to `$XDG_STATE_HOME/minimal` on Linux (or `$HOME/.local/state/minimal`); macOS also uses `$HOME/.local/state/minimal` |
 | `--config-dir <PATH>` | | Override the user config directory. Everything under `<config_dir>/minimal/` (`config.toml`, `loadouts/`, ...) resolves relative to it. Defaults to `$XDG_CONFIG_HOME` when it is an absolute path, else `$HOME/.config`. Linux and macOS use the same rule |
-| `--provider <PROVIDER>` | | Daemon backend that hosts sessions: `local` (`minimald` natively on the host) or `local-minvmd` (`minimald` inside the `minvmd` microVM). Without the flag, Linux uses `MIN_PROVIDER`, then the `provider` key of `config.toml`, then `local-minvmd` where `/dev/kvm` opens for you and `local` where it does not. No effect on macOS, where `minvmd` is the only backend |
+| `--provider <PROVIDER>` | | Daemon backend that hosts sessions: `local` (`minimald` natively on the host) or `local-minvmd` (`minimald` inside the `minvmd` micro-VM). Without the flag, Linux uses `MIN_PROVIDER`, then the `provider` key of `config.toml`, then `local-minvmd` where `/dev/kvm` opens for you and `local` where it does not. No effect on macOS, where `minvmd` is the only backend |
 | `--no-input` | | Skip interactive prompts that need a terminal (such as the session picker); ambiguous choices error with a list of candidates instead. Implied when stdin/stdout is not a terminal |
 
 ### Choosing the provider on Linux
@@ -192,7 +263,7 @@ min dash
 
 Opens a full-screen TUI for browsing, inspecting, and managing sessions
 across every running provider on the host (native minimald and the minvmd
-microVM). The left pane lists sessions grouped by provider; the right pane
+micro-VM). The left pane lists sessions grouped by provider; the right pane
 stacks the focused session's Info, networking Policy, and a read-only live
 Preview of its terminal screen (no attach, no PTY resize). Requires a
 terminal.
@@ -1174,6 +1245,58 @@ installation, `min auth login` gives the install URL again.
 `min login` is the same command as `min auth login`. It takes the same flags
 and prints the same prompts.
 
+### `auth status`
+
+```
+min auth status
+```
+
+Prints whether you are signed in to GitHub. It reads the record of the
+sign-in in the host keychain and never prints the token. It takes no flags.
+It prints one of these lines:
+
+| State of the sign-in | Line |
+|----------------------|------|
+| No sign-in | ``Not signed in to GitHub. Run `min auth login` to sign in.`` |
+| The token has not expired | `Signed in to GitHub as <account>. The token expires at <time>.` |
+| The token expired, and the sign-in can still renew it | `Signed in to GitHub as <account>. The token renews at the proxy on the next request that uses it.` |
+| The token expired, and the sign-in can no longer renew it | ``The GitHub sign-in for <account> expired at <time>. Run `min auth login` to sign in again.`` |
+
+A time has the form `2026-12-03 14:05 UTC`. The command exits 0 in each
+state.
+
+On Linux, the [Box Egress Proxy](../guide/glossary.md#box-egress-proxy)
+creates each of its keys in the TPM, the hardware key store of the machine.
+When the TPM cannot create a key, the proxy keeps that key in Secret Service,
+the keyring service of the Linux desktop. The command prints one more line for
+each key in Secret Service:
+`The proxy's <role> key is a software key in Secret Service. A program running as your user can copy it.`
+The role is `sealing`, `root` or `signing`.
+
+### `auth logout`
+
+```
+min auth logout
+```
+
+Signs out of GitHub. It deletes the sign-in from the host keychain, then asks
+GitHub to revoke the token. It takes no flags. It prints
+`Signed out of GitHub. Boxes created before now lose GitHub access at their next request.`
+The processes in those boxes keep running. A later `min auth login` does not
+restore GitHub access to those boxes.
+
+With no sign-in, it prints `Not signed in to GitHub.` and exits 0.
+
+Deleting the sign-in from the host keychain ends the access. If GitHub does not
+confirm the revocation, the command still exits 0 and prints this on stderr:
+
+```
+GitHub did not confirm the sign-out. The sign-in is removed from this machine. To be sure GitHub revoked it, revoke the app at https://github.com/settings/apps/authorizations.
+```
+
+If the keychain still holds the token after the delete, the command fails
+with `The GitHub sign-in was not removed, so you are still signed in`.
+
 ### `secret set`, `secret list` and `secret rm`
 
 ```
@@ -1515,3 +1638,23 @@ conversation across it; no external `ssh` or `socat` involved. Only the
 two pack services (`git-upload-pack`, `git-receive-pack`) are accepted.
 If the daemon is not running, the helper starts it, using default global
 flags (git invokes helpers without any of `min`'s own flags).
+
+## More reference
+
+These pages are not in the sidebar of the docs site.
+
+- [mip CLI](./cli-mip.md) documents the package and build CLI, which runs on
+  Linux.
+- [Build specs](./build-specs.md) gives the Nickel schema of a package build.
+- [Stack specs](./stack-specs.md) gives the Nickel schema of a build system
+  stack.
+- [Build reproducibility](./reproducibility.md) shows how to make a package
+  build give the same bytes each time.
+- [Linux host setup](./linux-host-setup.md) lists the user namespace settings
+  that `minimald` needs on a Linux host.
+- [Sandbox operations](./sandbox-operations.md) documents the commands of the
+  `min` helper inside a box.
+- [Telemetry](./telemetry.md) describes the opt-in traces and logs of `min`,
+  `minimald` and `minvmd`.
+- [minimald daemon](./cli-minimald.md) shows how to run the host daemon.
+- [minvmd daemon](./cli-minvmd.md) shows how to run the VM daemon.
