@@ -18378,6 +18378,21 @@ async fn box_spec_loadout_0_7_vars_read_as_env_vars() {
     box_spec_text(&global, &argv)
         .await
         .expect("a 0.7 loadout renders");
+    let json = [
+        "min",
+        "box",
+        "spec",
+        "default",
+        "--loadout",
+        "ed",
+        "-o",
+        "json",
+    ];
+    let doc = box_spec_text(&global, &json)
+        .await
+        .expect("a 0.7 loadout renders as JSON");
+    serde_json_lenient::from_str::<serde_json_lenient::Value>(&doc)
+        .expect("stdout is the JSON document only");
 
     std::fs::write(
         &file,
