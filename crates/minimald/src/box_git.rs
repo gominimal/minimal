@@ -901,35 +901,48 @@ mod tests {
             eprintln!("skipping: no git binary in this environment");
             return;
         }
-        let fixture = Promisor::new();
-        let repo = BoxRepo::open(&fixture.root).unwrap();
-        assert!(
-            repo.settings("/dev/null")
-                .contains(&("protocol.markvcs.allow".to_owned(), "never".to_owned())),
-            "{:?}",
-            repo.settings("/dev/null")
-        );
-        let git = |args: &[&str]| {
+        // Each command runs in a fixture of its own: a failed `checkout -f`
+        // still moves HEAD to `side`, after which a diff of HEAD and `side`
+        // compares one tree with itself and needs no object at all.
+        let commands: [&[&str]; 3] = [
+            &["status", "--porcelain=v1", "-unormal"],
+            &["checkout", "-qf", "side"],
+            &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "side"],
+        ];
+        for args in commands {
+            let fixture = Promisor::new();
+            let repo = BoxRepo::open(&fixture.root).unwrap();
+            assert!(
+                repo.settings("/dev/null")
+                    .contains(&("protocol.markvcs.allow".to_owned(), "never".to_owned())),
+                "{:?}",
+                repo.settings("/dev/null")
+            );
+            let head = |repo: &BoxRepo| {
+                let mut cmd = repo.command();
+                cmd.args(["rev-parse", "HEAD"]);
+                run(cmd).trim().to_owned()
+            };
+            let before = head(&repo);
             let mut cmd = repo.command();
             cmd.env("PATH", &fixture.path).args(args);
-            cmd.output().expect("git runs")
-        };
-        let status = git(&["status", "--porcelain=v1", "-unormal"]);
-        assert!(
-            status.status.success(),
-            "{}",
-            String::from_utf8_lossy(&status.stderr)
-        );
-        for args in [
-            &["checkout", "-qf", "side"][..],
-            &["diff", "--no-ext-diff", "--no-textconv", "HEAD", "side"][..],
-        ] {
-            assert!(!git(args).status.success(), "{args:?} found the object");
+            let out = cmd.output().expect("git runs");
+            let report = format!(
+                "{args:?}: {}, HEAD {before} then {}, ran {:?}\nstdout: {}\nstderr: {}",
+                out.status,
+                head(&repo),
+                fixture.ran(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            // Status needs no missing object; checkout and diff need one.
+            assert_eq!(out.status.success(), args[0] == "status", "{report}");
+            assert_eq!(fixture.ran(), Vec::<String>::new(), "{report}");
         }
-        assert_eq!(fixture.ran(), Vec::<String>::new());
 
         // Control: plain git fetches the object through each promisor
         // remote in turn, and pushes through the configured receive-pack.
+        let fixture = Promisor::new();
         let plain = |args: &[&str]| {
             let mut cmd = plain_git(&fixture.root);
             cmd.env("PATH", &fixture.path).args(args);
