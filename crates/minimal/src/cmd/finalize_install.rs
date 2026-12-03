@@ -800,15 +800,17 @@ async fn names_item_on_this_host(global: &GlobalArgs) -> Item {
     let (port, bound) = match answerer {
         Some(found) => found,
         None => {
-            // No daemon of this user's reports a port. A system install (the
-            // macOS package) serves the zone with no user daemon at all: the
-            // host's hook names the port, and the service answers there. That
-            // is the port to judge by. Otherwise there is no port to point a
-            // script at yet: the item waits on a daemon, and never blocks the
-            // items the script can carry without one.
-            match detection.0.port {
-                Some(port) if crate::resolver::answerer_bound_at(port).await => (port, true),
-                _ => {
+            // No daemon of this user's reports a port. An installed service
+            // serves the zone with no user daemon at all (the macOS
+            // package's shared one, or one operator's own on Linux or
+            // macOS): the host's hook names the port, and the service
+            // answers there. That is the port to judge by. Otherwise there
+            // is no port to point a script at yet: the item waits on a
+            // daemon, and never blocks the items the script can carry
+            // without one.
+            match hook_port_answering(detection.0.port, crate::resolver::answerer_bound_at).await {
+                Some(found) => found,
+                None => {
                     let cause = match held_no_channel {
                         Some(port) => crate::resolver::port_held_no_channel_warning(port),
                         None => NO_PORT.to_string(),
@@ -841,6 +843,20 @@ async fn names_item_on_this_host(global: &GlobalArgs) -> Item {
         blocker.as_deref(),
     );
     names_item(verdict, port)
+}
+
+/// The port the names item judges by when no daemon reports one: the
+/// host hook's `hook_port`, bound, when the zone answers there
+/// (`answers_at`, [`crate::resolver::answerer_bound_at`] on a host). No
+/// hook port is no port, and nothing is asked; a port where nothing
+/// answers is none either.
+async fn hook_port_answering<F, Fut>(hook_port: Option<u16>, answers_at: F) -> Option<(u16, bool)>
+where
+    F: FnOnce(u16) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let port = hook_port?;
+    answers_at(port).await.then_some((port, true))
 }
 
 /// The names item when no daemon reports a port its channel reaches — no
@@ -2908,6 +2924,33 @@ mod tests {
         assert_eq!(undo_flags_refusal(&args(true, true, true)), None);
         assert_eq!(undo_flags_refusal(&args(false, false, true)), None);
         assert_eq!(undo_flags_refusal(&args(true, false, false)), None);
+    }
+
+    /// With no daemon reporting a port, the names item judges by the host
+    /// hook's port when the zone answers there, as an installed service
+    /// answers with no daemon running, on either platform; with no hook
+    /// port nothing is asked, and a silent port is no port.
+    #[tokio::test]
+    async fn names_item_judges_by_the_hook_port_where_the_zone_answers() {
+        let asked = std::cell::Cell::new(None::<u16>);
+        let answers = |port: u16| {
+            asked.set(Some(port));
+            async { true }
+        };
+        assert_eq!(
+            hook_port_answering(Some(5354), answers).await,
+            Some((5354, true))
+        );
+        assert_eq!(asked.get(), Some(5354), "the hook's port is the one asked");
+        asked.set(None);
+        let answers = |port: u16| {
+            asked.set(Some(port));
+            async { true }
+        };
+        assert_eq!(hook_port_answering(None, answers).await, None);
+        assert_eq!(asked.get(), None, "no hook port, nothing asked");
+        let silent = |_: u16| async { false };
+        assert_eq!(hook_port_answering(Some(5354), silent).await, None);
     }
 
     /// On a host whose service is the shared one, `--undo` refuses with or
