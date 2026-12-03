@@ -198,6 +198,7 @@ const CAP_PROBE_C: &str = r#"
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
+#include <sys/statvfs.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -313,7 +314,30 @@ static int nested_procfs_mount_errno(void) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : 255;
 }
 
-int main(void) {
+/* What the box reads in the file at `path`, its first line, and whether the
+   mount it sits on is read-only: a file a test bound into the box. */
+static void report_bound_file(const char *path) {
+    char content[256] = {0};
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        printf("bound_file_errno: %d\n", errno);
+    } else {
+        ssize_t n = read(fd, content, sizeof content - 1);
+        printf("bound_file_errno: %d\n", n < 0 ? errno : 0);
+        content[n > 0 ? n : 0] = '\0';
+        content[strcspn(content, "\n")] = '\0';
+        printf("bound_file: %s\n", content);
+        close(fd);
+    }
+    struct statvfs vfs;
+    if (statvfs(path, &vfs) == 0) {
+        printf("bound_file_read_only: %d\n", (vfs.f_flag & ST_RDONLY) != 0);
+    } else {
+        printf("bound_file_read_only: -%d\n", errno);
+    }
+}
+
+int main(int argc, char **argv) {
     FILE *status = fopen("/proc/self/status", "r");
     if (!status) { perror("fopen /proc/self/status"); return 1; }
     char line[256];
@@ -360,6 +384,9 @@ int main(void) {
        mounts a fresh procfs on its private /proc. The errno of that mount
        comes back as the grandchild's exit status, 0 for a mount that took. */
     printf("nested_procfs_mount_errno: %d\n", nested_procfs_mount_errno());
+
+    /* The file a test bound into the box, named by the first argument. */
+    if (argc > 1) report_bound_file(argv[1]);
     return 0;
 }
 "#;
@@ -1408,6 +1435,7 @@ async fn boxes_leave_a_regular_file_stream_as_it_is() {
 /// back how the probe ended, the box's rootfs on the host, and the values that
 /// keep the box's directories alive until the caller has read them.
 async fn launch_configured_probe(
+    args: &[&str],
     configure: impl FnOnce(Config, &Path) -> Config,
 ) -> (Ended, PathBuf, Box<dyn std::any::Any>) {
     let base_dir = base_dir();
@@ -1437,7 +1465,7 @@ async fn launch_configured_probe(
         .command(
             &container,
             "/usr/bin/probe",
-            [""; 0],
+            args.iter().copied(),
             std::iter::empty::<(&str, &str)>(),
         )
         .expect("building the probe command");
@@ -1508,14 +1536,32 @@ async fn boxes_take_a_patch_whose_mount_point_is_missing() {
         create_if_missing: false,
     };
     let (session_home, session_working) = (home.clone(), working.clone());
-    let (ended, _rootfs, keep_alive) = launch_configured_probe(move |config, _| {
-        config.with_session_dirs_mapped(session_home, session_working, vec![mapping])
-    })
-    .await;
-    assert_probe_ran(&ended, "a box with a patch whose mount point is missing");
+    let (ended, _rootfs, keep_alive) =
+        launch_configured_probe(&["/home/patch-dir/patched"], move |config, _| {
+            config.with_session_dirs_mapped(session_home, session_working, vec![mapping])
+        })
+        .await;
+    let what = "a box with a patch whose mount point is missing";
+    assert_probe_ran(&ended, what);
     assert!(
         home.join("patch-dir").join("patched").is_file(),
         "the patch's mount point was made in the session's home"
+    );
+    let report = parse_report(&ended.out);
+    assert_eq!(
+        reported_errno(&report, "bound_file_errno", what),
+        0,
+        "{what}: the box opens and reads the patch"
+    );
+    assert_eq!(
+        reported(&report, "bound_file", what),
+        "patched",
+        "{what}: the box reads the patch, not the empty mount point"
+    );
+    assert_eq!(
+        reported(&report, "bound_file_read_only", what),
+        "1",
+        "{what}: the read-only patch is bound read-only"
     );
     drop(keep_alive);
 }
@@ -1546,13 +1592,31 @@ async fn boxes_take_a_read_only_file_below_a_rootfs_directory() {
     }
     announce_to_the_runner("boxes_take_a_read_only_file_below_a_rootfs_directory");
 
-    let (ended, rootfs, keep_alive) = launch_configured_probe(|config, base| {
-        let host = base.join("ro-source");
-        std::fs::write(&host, b"read-only\n").expect("the read-only file's source");
-        config.with_read_only_file(host, "/usr/lib/ro-probe-file")
-    })
-    .await;
-    assert_probe_ran(&ended, "a box with a read-only file below /usr/lib");
+    let (ended, rootfs, keep_alive) =
+        launch_configured_probe(&["/usr/lib/ro-probe-file"], |config, base| {
+            let host = base.join("ro-source");
+            std::fs::write(&host, b"read-only\n").expect("the read-only file's source");
+            config.with_read_only_file(host, "/usr/lib/ro-probe-file")
+        })
+        .await;
+    let what = "a box with a read-only file below /usr/lib";
+    assert_probe_ran(&ended, what);
+    let report = parse_report(&ended.out);
+    assert_eq!(
+        reported_errno(&report, "bound_file_errno", what),
+        0,
+        "{what}: the box opens and reads the bound file"
+    );
+    assert_eq!(
+        reported(&report, "bound_file", what),
+        "read-only",
+        "{what}: the box reads the host file, not the empty mount point"
+    );
+    assert_eq!(
+        reported(&report, "bound_file_read_only", what),
+        "1",
+        "{what}: the file is bound read-only"
+    );
     assert!(
         rootfs
             .join("usr")
