@@ -216,8 +216,8 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   tier:     T0
   verify:   cargo nextest run -p minimal type_show_matches_shipped_table_with_sources
 
-- **BCLI-021** WHEN `min box spec <entry>` runs THE SYSTEM SHALL render the entry's expanded spec in the format `-o toml|json|yaml` names, with secrets as references only. Beside each value it SHALL name the layer and type BOX-161 reports for it. For an entry that declares a credentialed upstream, it SHALL include the rows BEP-038 renders.
-  <!-- `min box spec [path]` (BEP-038) renders a project's Box Egress Proxy rows; this spec adds the entry and box forms and `-o` on top of it, and moves the path form to `--repo-dir` (gominimal/minimal#2878) -->
+- **BCLI-021** WHEN `min box spec <entry>` runs THE SYSTEM SHALL render the entry's expanded spec in the format `-o toml|json|yaml` names, with secrets as references only. Beside each value it SHALL name the layer and type BOX-161 reports for it. For an entry that declares a credentialed upstream, it SHALL include the rows BEP-038 renders. Beside the spec, and never in it, it SHALL render one row for each certificate of the expanded spec's `trusted_cas`, giving its subject, its issuer, its expiry, its SHA-256 fingerprint and the layer that named it, and it SHALL print on stderr a warning for each intermediate whose issuer is not in that list.
+  <!-- `min box spec [path]` (BEP-038) renders a project's Box Egress Proxy rows; this spec adds the entry and box forms and `-o` on top of it, and moves the path form to `--repo-dir` (gominimal/minimal#2878). The trusted CA rows (gominimal/inbox#1300) follow the spec as a comment block in TOML and sit under a `trusted_cas` key beside `spec` in JSON and YAML, as the Box Egress Proxy rows do; the layer is a table of `minimal.toml`, a loadout or the client configuration (BOX-064) -->
   tier:     T0
   verify:   cargo nextest run -p minimal box_spec_renders_formats_secrets_as_refs
   - WHEN `min box spec` runs with no argument THE SYSTEM SHALL render BEP-038's rows for the project that the global `--repo-dir <dir>` names, else the current one.
@@ -268,7 +268,8 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   tier:     T0
   verify:   cargo nextest run -p minimal expansion_refusals_exit3_on_spec_and_create_verbs
 
-- **BCLI-022** WHEN `min box spec <box>` addresses a box (BCLI-002) THE SYSTEM SHALL render the spec stored in that box's record.
+- **BCLI-022** WHEN `min box spec <box>` addresses a box (BCLI-002) THE SYSTEM SHALL render the spec stored in that box's record. Its TOML form SHALL list each certificate of the stored spec's `trusted_cas` and `infrastructure_cas` with its subject, its issuer, its expiry and its SHA-256 fingerprint, and SHALL label each certificate of `infrastructure_cas` as added by the box's provider.
+  <!-- the stored spec names every CA that the host wrote into the box's trust store (BEP-011), the Box Egress Proxy's root among `infrastructure_cas` where the box takes one -->
   tier:     T0
   verify:   cargo nextest run -p minimal box_spec_box_renders_stored_copy
   - WHEN `min box spec` runs with an argument THE SYSTEM SHALL read it as an entry of the project that `--repo-dir` names, else as a box address. Without `--repo-dir`, it SHALL read it as an entry of the current project, else as a box address. It SHALL never read the argument as a directory.

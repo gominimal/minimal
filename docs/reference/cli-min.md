@@ -855,6 +855,16 @@ names the layer that set that value. With no `--loadout` and no
 file, or the built-in `default` loadout when there is no such file. An entry
 with `loadout_mode = "sealed"` applies no loadout.
 
+The spec holds each CA certificate of
+[`trusted_cas`](./minimal-dot-toml.md#trusted_cas) as PEM text. Beside the
+spec, and never in it, one row per certificate gives its subject, its
+issuer, its expiry, its SHA-256 fingerprint and the place that named it: a
+table of `minimal.toml` such as `[defaults]` or `[tasks.fetch-inputs]`, a
+loadout such as `loadout dev`, or `client configuration`. The TOML form
+prints the rows as a comment block after the spec. The JSON and YAML forms
+put them under a `trusted_cas` key beside `spec`. An intermediate whose
+issuer is not in the list gets a warning on stderr.
+
 A variable whose name looks like a secret's, such as `GITHUB_TOKEN`, gets a
 warning on stderr. The warning names the layer that set the variable, and
 the loadout file for a variable from a loadout. Put a secret value in a
@@ -896,6 +906,13 @@ The spec of a box lists its
 each with the loadout or project that declared it. A box started with
 `--no-hooks` lists none. To read a box and not an entry of the same name,
 give the box's id.
+
+In the TOML form of a box, a comment block above the spec, after the hook
+list, lists the CA certificates the host wrote into the box's trust store, each with its
+subject, its issuer, its expiry and its SHA-256 fingerprint. It lists the
+box's `trusted_cas`, and then its `infrastructure_cas`, which the box's
+provider added. On a box that takes the Box Egress Proxy's root
+certificate, that root is one of its `infrastructure_cas`.
 
 `min box spec` with no argument shows how the box of the project reaches
 GitHub through the local Box Egress Proxy. The rows are the proxy's root
