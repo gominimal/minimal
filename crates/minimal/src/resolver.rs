@@ -4818,23 +4818,49 @@ pub(crate) fn shared_service_undo_refusal(unit_text: &str) -> Option<String> {
 }
 
 /// What `min finalize-install --show` says of the names item when no daemon
-/// reports a port and nothing answers on the one the host's hook names,
-/// on a host whose installed answerer unit is a shared service's (the
-/// minimal package's): that service is the one not running, and an
-/// administrator is who looks. "No daemon is reachable" sends a user to
-/// their own daemons, which a package install does not use for names; the
-/// commonest cause is a service an administrator switched off. `None`
-/// when no unit is installed, it cannot be read, or it is one operator's:
-/// the caller keeps its own wording.
-pub(crate) fn shared_service_not_running_on_this_host() -> Option<String> {
+/// reports a port and box names get no answer, on a host whose installed
+/// answerer unit is a shared service's (the minimal package's). "No daemon
+/// is reachable" sends a user to their own daemons, which a package install
+/// does not use for names. `None` when no unit is installed, it cannot be
+/// read, or it is one operator's: the caller keeps its own wording.
+pub(crate) fn shared_service_silent_on_this_host(hook: &Hook) -> Option<String> {
     #[cfg(target_os = "macos")]
     let path = ANSWERER_PLIST_PATH;
     #[cfg(not(target_os = "macos"))]
     let path = ANSWERER_UNIT_SERVICE_PATH;
     match read_installed_unit(path) {
-        UnitRead::Text(text) => shared_service_not_running(&text),
+        UnitRead::Text(text) => shared_service_silent(&text, hook),
         UnitRead::Absent | UnitRead::Unreadable(_) => None,
     }
+}
+
+/// [`shared_service_silent_on_this_host`] over a unit's text and the
+/// host's hook. Pure. Two causes, told apart by the hook: when it names a
+/// port, that port was probed and did not answer, so the service is the one
+/// not running ([`shared_service_not_running`]); when it names none, no
+/// probe ran and the lookups never reach the service
+/// ([`shared_service_hook_missing`]).
+pub(crate) fn shared_service_silent(unit_text: &str, hook: &Hook) -> Option<String> {
+    match hook.port {
+        Some(_) => shared_service_not_running(unit_text),
+        None => shared_service_hook_missing(unit_text, hook),
+    }
+}
+
+/// The shared service's names wording when the host's hook names no port:
+/// the resolver file is missing or names no port, so lookups of box names
+/// never reach the service, whatever its state. The package's postinstall
+/// writes the file, so installing the package again is the repair.
+pub(crate) fn shared_service_hook_missing(unit_text: &str, hook: &Hook) -> Option<String> {
+    let group = unit_admit_group(unit_text)?;
+    Some(format!(
+        "{source} does not send box names to the DNS service the minimal package \
+         installed for the group {group} ({detail}), so box names do not resolve; \
+         installing the package again writes it \
+         (sudo installer -pkg minimal-VERSION.pkg -target /)",
+        source = hook.source,
+        detail = hook.detail,
+    ))
 }
 
 /// [`shared_service_not_running_on_this_host`] over a unit's text. Pure.
@@ -8425,6 +8451,30 @@ exit 0
             );
             assert!(stopped.contains("an administrator sees why"), "{stopped}");
             assert_eq!(shared_service_not_running(text), None);
+            // Only a hook that names a port had a port probed: with none,
+            // the wording says the resolver file is missing and names no
+            // stopped service.
+            let probed = Hook::configured(RESOLVER_FILE, Some(7656), "routes the zone");
+            assert_eq!(
+                shared_service_silent(&shared, &probed),
+                Some(stopped.clone())
+            );
+            let missing = resolver_file_hook(None);
+            let unrouted = shared_service_silent(&shared, &missing)
+                .expect("a shared service's unit has its own wording for a missing hook");
+            assert!(unrouted.starts_with(RESOLVER_FILE), "{unrouted}");
+            assert!(
+                unrouted.contains("no resolver file for the zone"),
+                "{unrouted}"
+            );
+            assert!(
+                unrouted.contains("installing the package again"),
+                "{unrouted}"
+            );
+            assert!(!unrouted.contains("not answering"), "{unrouted}");
+            assert!(!unrouted.contains("launchctl"), "{unrouted}");
+            assert_eq!(shared_service_silent(text, &missing), None);
+            assert_eq!(shared_service_silent(text, &probed), None);
             assert_eq!(
                 unit_admit_group("ExecStart=/x/minzoned --admit-group minimal --bindings /f"),
                 Some("minimal")
