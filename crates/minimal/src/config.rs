@@ -226,10 +226,12 @@ fn write_target(path: &Path) -> Result<PathBuf, anyhow::Error> {
 
 /// Where a write to `path` lands, for comparing two paths. A path that does
 /// not exist yet is resolved through its longest existing ancestor, and the
-/// rest is applied by name: the write creates each missing directory as a
-/// real one, so a missing directory followed by `..` cancels out (#3983).
-/// The result is resolved again, so a symlink that the rest reaches after
-/// a `..` counts as well. A path with no existing ancestor is returned with
+/// rest is applied part by part: the write creates each missing directory
+/// as a real one, so a missing directory followed by `..` cancels out
+/// (#3983), and a part that exists is resolved before a `..` is applied to
+/// it, so a symlink followed by `..` goes where the kernel goes. The result
+/// is resolved again, so a symlink that the rest reaches after a `..` counts
+/// as well. A path with no existing ancestor is returned with
 /// its `.` and `..` applied by name.
 fn resolved_for_write(path: &Path) -> PathBuf {
     use std::path::Component;
@@ -254,7 +256,14 @@ fn resolved_for_write(path: &Path) -> PathBuf {
         let mut next = base;
         for part in rest {
             match part {
+                // The kernel follows a symlink before it applies the `..`
+                // after it, so a part that exists is resolved first. A
+                // missing directory is not a symlink, and the write creates
+                // it as a real one, so its `..` cancels it by name.
                 Component::ParentDir => {
+                    if let Ok(real) = std::fs::canonicalize(&next) {
+                        next = real;
+                    }
                     next.pop();
                 }
                 Component::CurDir => {}
@@ -786,7 +795,20 @@ mod tests {
             .join("..")
             .join("org-link")
             .join("config.toml");
-        for path in [&through_missing, &deeper, &missing_then_link] {
+        // A symlink followed by `..`: the kernel follows the link first, so
+        // `link-to-child/..` is the organization directory, not `dir`.
+        let child = org_dir.join("child");
+        std::fs::create_dir(&child).unwrap();
+        let link_to_child = dir.path().join("link-to-child");
+        std::os::unix::fs::symlink(&child, &link_to_child).unwrap();
+        let link_then_up = dir
+            .path()
+            .join("not-created")
+            .join("..")
+            .join("link-to-child")
+            .join("..")
+            .join("config.toml");
+        for path in [&through_missing, &deeper, &missing_then_link, &link_then_up] {
             let err = write_target_outside(path, &organization).expect_err("refused");
             assert!(
                 format!("{err:#}").contains("organization configuration"),
