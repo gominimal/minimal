@@ -23,7 +23,8 @@ pub(super) enum Message {
     GetAttrs(oneshot::Sender<HostAttrs>),
     /// Compute the workspace's at-risk report (VCS-exact when the tree is a
     /// git repository, the changed-since-activation delta otherwise) and
-    /// reply with it; `Unavailable` when neither can be computed.
+    /// reply with it; `Unchecked` with what failed when neither can be
+    /// computed.
     GetAtRisk(oneshot::Sender<minimald_rpc::SessionDeltaResponse>),
     /// Build a command that runs `program` inside this session's sandbox, for
     /// the caller to give stdio to and spawn. The host builds it because only

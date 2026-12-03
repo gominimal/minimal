@@ -2584,10 +2584,10 @@ async fn serve_get_session_hooks(
 
 /// `SessionDelta`: the session workspace's at-risk report — VCS-exact
 /// (uncommitted files, unpushed commits) when the tree is a git repository,
-/// the changed-since-activation rows otherwise. Best-effort by contract: an
-/// unknown session, a session without a running host, and a failed
-/// computation all answer `Unavailable` rather than an error — the client's
-/// destroy confirm renders with or without the listing.
+/// the changed-since-activation rows otherwise. A box without a running
+/// host is read from its kept tree. Best-effort by contract: an unknown
+/// box answers `Unavailable`, and a failed computation answers `Unchecked`
+/// with what failed, rather than an error.
 async fn serve_session_delta(
     s: ServerStateHandle,
     c: RuChannel<Msg>,

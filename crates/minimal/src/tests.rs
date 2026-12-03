@@ -2545,6 +2545,17 @@ fn assess_at_risk_classifies_clean_dirty_and_unknowable() {
         assess_at_risk(Some(R::Unavailable)),
         AtRiskState::Unknowable
     );
+    // A failed check keeps what failed, for the gate to name.
+    assert_eq!(
+        assess_at_risk(Some(R::Unchecked {
+            path: "/s/tree/locked".to_owned(),
+            error: "permission denied".to_owned(),
+        })),
+        AtRiskState::Unreadable(CheckFailure {
+            path: "/s/tree/locked".to_owned(),
+            error: "permission denied".to_owned(),
+        })
+    );
 
     // Committed and pushed: proven clean.
     assert_eq!(
@@ -11281,14 +11292,60 @@ async fn box_rm_without_force_gates_changed_files() {
         )]
     );
 
+    // gominimal/minimal#3991: a check that failed names the path and the
+    // failure, on a terminal and in the refusal off one.
+    let unreadable = AtRiskState::Unreadable(CheckFailure {
+        path: "/s/boxes/web/tree/locked".to_owned(),
+        error: "permission denied".to_owned(),
+    });
+    let mut asked = Vec::new();
+    let mut prompt = RmPrompt {
+        no_input: false,
+        stdin_is_terminal: true,
+        ask: Box::new(|lines: &[String], question: &str| {
+            asked.push((lines.to_vec(), question.to_owned()));
+            Ok(true)
+        }),
+    };
+    rm_gate("web", false, &unreadable, &mut prompt).expect("yes removes the box");
+    drop(prompt);
+    assert_eq!(
+        asked,
+        vec![(
+            vec![
+                "The files of web could not be checked for changes.".to_owned(),
+                "Checking /s/boxes/web/tree/locked failed: permission denied.".to_owned(),
+            ],
+            question.clone()
+        )]
+    );
+    let err = rm_gate("web", false, &unreadable, &mut headless_rm()).expect_err("refused headless");
+    assert_eq!(
+        box_command_ending(&Err(err)),
+        (
+            "The files of web could not be checked for changes, \
+             so it was not removed. \
+             Checking /s/boxes/web/tree/locked failed: permission denied. \
+             Run min box rm web --force to remove it anyway."
+                .to_owned(),
+            2
+        )
+    );
+
     // `--force`: removed, and nobody is asked.
-    for state in [AtRiskState::Clean, dirty, AtRiskState::Unknowable] {
+    for state in [
+        AtRiskState::Clean,
+        dirty,
+        AtRiskState::Unknowable,
+        unreadable,
+    ] {
         rm_gate("web", true, &state, &mut headless_rm()).expect("--force removes the box");
     }
 
-    // Over a harness daemon: the daemon cannot read the files of a stopped
-    // box, so a headless `min box rm` refuses it with exit 2 and the box
-    // stays. `min box rm --force` removes it.
+    // Over a harness daemon: a box that never launched has no record of
+    // its files from its start, and its tree is not a git repository. So
+    // a headless `min box rm` refuses it with exit 2, names why, and the
+    // box stays. `min box rm --force` removes it.
     let state = tempfile::tempdir().expect("a temp minimal state dir");
     let global = GlobalArgs {
         repo_dir: None,
@@ -11311,8 +11368,9 @@ async fn box_rm_without_force_gates_changed_files() {
         "web",
         project.path().to_str().expect("a UTF-8 project path"),
     )
-    .await
-    .to_string();
+    .await;
+    let tree = server.workspace_dir(id).await;
+    let id = id.to_string();
     let listed = async || -> Vec<String> {
         let mut client = connect_daemon(&global).await.expect("the daemon");
         list_box_records(&mut client, None)
@@ -11337,10 +11395,14 @@ async fn box_rm_without_force_gates_changed_files() {
     assert_eq!(
         box_command_ending(&result),
         (
-            "The files of web could not be checked for changes, \
-             so it was not removed. \
-             Run min box rm web --force to remove it anyway."
-                .to_owned(),
+            format!(
+                "The files of web could not be checked for changes, \
+                 so it was not removed. \
+                 Checking {} failed: it is not a git repository, \
+                 and there is no readable record of the files from when the box started. \
+                 Run min box rm web --force to remove it anyway.",
+                tree.display()
+            ),
             2
         )
     );
@@ -11355,6 +11417,109 @@ async fn box_rm_without_force_gates_changed_files() {
     .await
     .expect("--force removes the box");
     assert!(!listed().await.contains(&id), "the box is removed");
+}
+
+// gominimal/minimal#3991: a stopped box keeps its tree, and the daemon
+// checks it with no host running. When nothing in it is at risk, a plain
+// `min box rm` off a terminal removes the box, with no `--force`. This
+// crate's harness daemon cannot launch a box, so the tree is a git
+// repository whose work is committed and pushed, which the check reads as
+// unchanged. minimald's own tests read a launched box against the record
+// of its files from its launch.
+#[tokio::test]
+async fn box_rm_removes_an_unchanged_stopped_box_without_force() {
+    if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipping: no git binary in this environment");
+        return;
+    }
+    let state = tempfile::tempdir().expect("a temp minimal state dir");
+    let global = GlobalArgs {
+        repo_dir: None,
+        minimal_dir: Some(state.path().to_path_buf()),
+        config_dir: None,
+        provider: Some(Provider::LocalMinimald),
+        no_input: true,
+        vm: None,
+    };
+    let sock = client::resolve_socket_path(global.minimal_dir.as_deref(), global.use_minvmd())
+        .expect("the native daemon's socket path");
+    std::fs::create_dir_all(sock.parent().expect("the socket has a dir"))
+        .expect("the native daemon's state dir");
+    let server = minimald::test_harness::TestServer::new().await;
+    server.listen_on_uds(&sock).await;
+    let project = tempfile::tempdir().expect("a temp project dir");
+    let mut daemon = server.connect().await;
+    let id = minimald::test_harness::create_configured_session(
+        &mut daemon,
+        "web",
+        project.path().to_str().expect("a UTF-8 project path"),
+    )
+    .await;
+
+    // The box's tree: one file, committed and pushed.
+    let tree = server.workspace_dir(id).await;
+    std::fs::write(tree.join("notes.txt"), "kept").expect("a file in the box's tree");
+    let remote = tempfile::tempdir().expect("a temp remote");
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(remote.path(), &["init", "--bare", "-b", "main"]);
+    git(&tree, &["init", "-b", "main"]);
+    git(&tree, &["add", "-A"]);
+    git(&tree, &["commit", "-m", "initial"]);
+    git(
+        &tree,
+        &[
+            "remote",
+            "add",
+            "origin",
+            remote.path().to_str().expect("a UTF-8 remote path"),
+        ],
+    );
+    git(&tree, &["push", "origin", "main"]);
+
+    stop_box_on_hosts(local_hosts(&global).unwrap(), &mut Vec::new(), "web", false)
+        .await
+        .expect("the box stops");
+
+    rm_box_on_hosts(
+        local_hosts(&global).unwrap(),
+        "web",
+        false,
+        &mut headless_rm(),
+    )
+    .await
+    .expect("an unchanged stopped box is removed without --force");
+    let mut client = connect_daemon(&global).await.expect("the daemon");
+    let listed = list_box_records(&mut client, None)
+        .await
+        .expect("the listing");
+    assert!(
+        !listed.iter().any(|entry| entry.box_id == id),
+        "the box is removed: {listed:?}"
+    );
 }
 
 // The first slice end to end (BCLI-001, BCLI-003, BCLI-004, BCLI-051,

@@ -4017,6 +4017,11 @@ pub enum SessionDeltaResponse {
     /// which may include work that was committed during the session. An
     /// empty vec means nothing changed since activation.
     ChangedSinceActivation { rows: Vec<String> },
+    /// The workspace exists, but reading it failed: `path` is what could not
+    /// be checked, and `error` says why in plain words, lower-case, for the
+    /// client to print after the path. A client that predates this variant
+    /// fails to decode it and treats the answer as [`Self::Unavailable`].
+    Unchecked { path: String, error: String },
     /// Neither VCS state nor a baseline delta could be computed — no such
     /// session, no running host, no baseline, or the bounded computation
     /// failed. The caller cannot claim anything about the workspace.

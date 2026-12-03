@@ -394,8 +394,9 @@ enum BoxMessage {
         String,
     ),
     /// The workspace's at-risk report (what a destroy would lose), served
-    /// to the `SessionDelta` RPC for the destroy confirm. `Unavailable`
-    /// without a running host, or when the host cannot compute it.
+    /// to the `SessionDelta` RPC for the removal gate. A box without a
+    /// running host is read from its kept tree. `Unchecked` when it cannot
+    /// be computed, and `Unavailable` for a `Draft`.
     GetWorkspaceDelta(oneshot::Sender<minimald_rpc::SessionDeltaResponse>),
     /// Snapshot the running host's terminal screen for a read-only preview
     /// (`min dash`'s `GetSessionScreen`). `None` when no host is running.
@@ -2659,7 +2660,38 @@ impl BoxActor {
                         let _ = r.send(h.at_risk().await);
                     });
                 }
-                _ => {
+                // A stopped or exited box keeps its tree until it is
+                // removed, so the daemon reads it here, against the
+                // baseline its first launch recorded. A box this actor
+                // never launched reads the persisted baseline. It never
+                // arms one now: a baseline of a tree the box has changed
+                // would call those changes clean.
+                BoxInner::Active { host: None, .. } => {
+                    let root = self
+                        .paths()
+                        .await
+                        .working
+                        .as_utf8_path()
+                        .as_std_path()
+                        .to_path_buf();
+                    let armed = match &self.workspace_baseline {
+                        WorkspaceBaseline::Armed(delta) => Some(delta.clone()),
+                        WorkspaceBaseline::Unarmed => None,
+                    };
+                    let record = self.record.clone();
+                    crate::traced::spawn(async move {
+                        let delta = match armed {
+                            Some(delta) => delta,
+                            None => persisted_baseline(&record, &root).await,
+                        };
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "a caller that gave up on the answer needs no reply"
+                        )]
+                        let _ = r.send(workspace_delta::assess(root, delta).await);
+                    });
+                }
+                BoxInner::Draft { .. } => {
                     let _ = r.send(minimald_rpc::SessionDeltaResponse::Unavailable);
                 }
             },

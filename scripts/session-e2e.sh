@@ -7461,11 +7461,9 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   #
   # The dirty gate: a file written into the box puts its work at risk. Once
   # the box is stopped, a headless `min box rm` without --force exits 2,
-  # names --force and keeps the box (BCLI-004). The daemon cannot read the
-  # files of a stopped box, so the gate refuses it as unchecked, which is
-  # the same refusal a changed box gets. When gominimal/inbox#1295 lets the
-  # daemon read a stopped box's files, this step asserts the
-  # `has changed files` text.
+  # names --force and keeps the box (BCLI-004). The daemon reads the files
+  # of the stopped box against its first launch, so the refusal says the
+  # box has changed files (gominimal/minimal#3991).
   sr_sid="$(cd "$TASK_SEED_DIR" && mnl session start --detach --no-input \
     --name e2e-task-sr 2>"$WORK/session-rm-start.err")" || {
     echo "::error::'min session start' for the box rm refusal step failed"
@@ -7486,8 +7484,9 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     || { echo "::error::'min box stop $sr_sid' failed"; cat "$WORK/dirty-stop.out" 2>/dev/null || true; fail; }
   mnl box rm "$sr_sid" </dev/null >/dev/null 2>"$WORK/dirty-refuse.err"
   rc=$?
-  if [ "$rc" -ne 2 ] || ! grep -q -- "--force" "$WORK/dirty-refuse.err"; then
-    echo "::error::headless 'min box rm $sr_sid' of a stopped box with a changed file exited $rc (expected 2 and a refusal that names --force)"
+  if [ "$rc" -ne 2 ] || ! grep -q -- "--force" "$WORK/dirty-refuse.err" \
+    || ! grep -q -- "has changed files" "$WORK/dirty-refuse.err"; then
+    echo "::error::headless 'min box rm $sr_sid' of a stopped box with a changed file exited $rc (expected 2 and a refusal that says it has changed files and names --force)"
     cat "$WORK/dirty-refuse.err" 2>/dev/null || true
     fail
   fi
