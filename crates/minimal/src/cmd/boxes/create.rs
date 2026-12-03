@@ -2953,7 +2953,7 @@ pub(crate) struct SelectedLoadouts {
     /// What decides whether a service that a loadout names fits the box
     /// (BOX-241). `check_project` fills it, so the grant checks, the mint and
     /// the stored spec read one expansion (BOX-244).
-    pub(crate) service_facts: mfile::expand::LoadoutServiceFacts,
+    pub(crate) service_facts: mfile::expand::ServiceFacts,
 }
 
 impl SelectedLoadouts {
@@ -3204,7 +3204,7 @@ pub(crate) fn task_selected_loadouts(
     Ok(SelectedLoadouts {
         loadouts: active.loadouts,
         ignore: Some(ignore),
-        service_facts: mfile::expand::LoadoutServiceFacts::default(),
+        service_facts: mfile::expand::ServiceFacts::default(),
     })
 }
 
@@ -3320,7 +3320,7 @@ pub(crate) fn box_entry(
     // read.
     crate::trusted_cas::set_layers(&mut whole, Some(project.as_std_path()), global)?;
     layers.trusted_ca_resolver = whole.trusted_ca_resolver.clone();
-    whole.loadout_service_facts = selected.service_facts;
+    whole.service_facts = selected.service_facts;
     whole.host_vars = host_vars(&whole);
     let (mut full, _) = crate::cmd::box_spec::expand_with_store_rules(global, &entry, &mut whole)?;
     // With hooks off (`--no-hooks`), the spec carries no hook.
@@ -5801,14 +5801,14 @@ pub(crate) fn network_override_policy(
 /// (BOX-241), read from the command and the host. `proxy_serves` says whether
 /// a proxy serves the box, where `None` asks the host. `min box spec` reads
 /// the same facts, so it shows what the creation does.
-pub(crate) fn loadout_service_facts(
+pub(crate) fn service_facts_for(
     global: &GlobalArgs,
     deny_all_egress: bool,
     store: &dyn bep::store::SecretStore,
     network: boxes::NetworkMode,
     proxy_serves: Option<bool>,
-) -> mfile::expand::LoadoutServiceFacts {
-    mfile::expand::LoadoutServiceFacts {
+) -> mfile::expand::ServiceFacts {
+    mfile::expand::ServiceFacts {
         deny_all_egress,
         proxy_serves: proxy_serves.unwrap_or_else(|| host_proxy_absence(global).is_none()),
         native_store_usable: store.check_available().is_ok(),
@@ -5835,7 +5835,7 @@ fn selected_loadouts_for(
     Ok(SelectedLoadouts {
         loadouts: loadouts::resolve_active_loadouts(selection, &cfg, global)?.loadouts,
         ignore: Some(config::read_user_policy(global)?.vars().ignore().clone()),
-        service_facts: mfile::expand::LoadoutServiceFacts::default(),
+        service_facts: mfile::expand::ServiceFacts::default(),
     })
 }
 
@@ -5912,7 +5912,7 @@ pub(crate) struct ProjectChecks {
     pub(crate) store_grants: Vec<crate::mint::StoreGrant>,
     /// The facts the loadouts' services were judged by (BOX-241), for the
     /// later expansion that stores the spec (BOX-244).
-    pub(crate) service_facts: mfile::expand::LoadoutServiceFacts,
+    pub(crate) service_facts: mfile::expand::ServiceFacts,
 }
 
 /// The `CheckProject` step of a create from the entry `entry` of the
@@ -5982,7 +5982,7 @@ pub(crate) fn check_project_with(
     // BOX-241, BOX-244: what decides whether a loadout's service fits the
     // box, then the one expansion that includes the selected loadouts. The
     // grant checks below, the mint and the stored spec read it.
-    let service_facts = loadout_service_facts(
+    let service_facts = service_facts_for(
         global,
         args.egress.deny_all_egress,
         store,

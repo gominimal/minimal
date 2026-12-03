@@ -1251,7 +1251,7 @@ fn expand_entry(
                 .ignore()
                 .clone(),
         ),
-        service_facts: super::box_verbs::loadout_service_facts(
+        service_facts: super::box_verbs::service_facts_for(
             global,
             overrides.egress.deny_all_egress,
             &bep::store::HostStore,
