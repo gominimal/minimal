@@ -32,10 +32,10 @@ Run this on the host:
 min auth login
 ```
 
-The command opens GitHub in your browser and keeps the sign-in in the host
-keychain. It writes the token to no file. On a machine with no browser, run
-`min auth login --device`. That form prints a code, and you enter the code at
-github.com on any device.
+The command opens GitHub in your browser and keeps the sign-in in the
+[host keychain](../guide/glossary.md#host-keychain). It writes the token to
+no file. On a machine with no browser, run `min auth login --device`. That
+form prints a code, and you enter the code at github.com on any device.
 
 After the sign-in, the command names the accounts that have an installation
 of the Minimal GitHub App. Your boxes reach only the repositories that an
@@ -88,11 +88,9 @@ sign-in.
 ## What the box holds
 
 `GH_TOKEN` in the box holds a
-[sealed secret](../guide/glossary.md#sealed-secret), not your token. `gh` and
-`git` send the sealed secret to GitHub as if it were the token. The Box
-Egress Proxy runs outside the box. It replaces the sealed secret with the
-real token in each request to a GitHub host. A program that copies `GH_TOKEN`
-out of the box gets a value that no other machine can exchange.
+[sealed secret](../guide/glossary.md#sealed-secret), not your token. The Box
+Egress Proxy replaces the sealed secret with the real token in each request
+to a GitHub host.
 [Where secrets stay](../concepts/supply-chain-and-sandboxing.md#where-secrets-stay)
 explains the mechanism.
 

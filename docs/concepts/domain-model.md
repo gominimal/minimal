@@ -118,13 +118,12 @@ applies your `deny`, `ignore` and `allow` rules.
 These pass without a question:
 
 - A variable that the project or a package sets to a fixed value.
-- A variable, a patch or a hook from your own loadout. Your `deny` and
-  `ignore` rules still apply to the variables and patches.
+- A variable, a file patch or a hook from your own loadout. Your `deny` and
+  `ignore` rules still apply to the variables and file patches.
 
-Without a terminal, or with `--no-input`, `min` does not ask. It stops
-before it creates the box and prints the rules to add.
 [Approve variables and file patches](../how-to/loadouts.md#approve-variables-and-file-patches)
-shows the prompt and the policy file.
+shows the prompt and the policy file. It also says what `min` does when it
+cannot ask.
 
 When you start a box with `--no-hooks`, the box runs no hooks. This covers
 the hooks of your loadouts and the hooks in `minimal.toml`. Later attaches to

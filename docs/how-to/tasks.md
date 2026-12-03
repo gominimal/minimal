@@ -91,19 +91,22 @@ next section explains.
 
 ## Use a service in a task
 
-Name a [service](../guide/glossary.md#service) in the `network.uses` key of
-the task:
+`network.uses` changes a task that declares `egress`. The `egress` table
+lists the hosts that the task may reach, and `uses` adds the hosts of each
+[service](../guide/glossary.md#service) that it names. A task with no
+`egress` shares the network of its host and already reaches every host, so
+`uses` adds nothing to it.
+
+Name the service beside the `egress` table:
 
 ```toml
 [tasks.remote-tags]
 packages = ["git"]
 exec = "git ls-remote --tags https://github.com/gominimal/pkgs"
-network = { uses = ["github"] }
+network = { egress = { allow_dns_hosts = ["git.example.com"] }, uses = ["github"] }
 ```
 
-`min` adds the hosts of each service in the list to the hosts the task may
-reach. A box that shares the network of its host and has no `egress`
-already reaches every host, so `uses` adds nothing to it.
+This task may reach `git.example.com` and the hosts of `github`.
 
 A task cannot use your GitHub sign-in in this release. `min task run`
 refuses a task that declares a [grant](../guide/glossary.md#grant) for the
@@ -124,7 +127,7 @@ any file that is in the project. Put an input file in the project before
 you run the task.
 
 A task table also has a `patches` key, which maps a file or a directory into
-the box. In `min task run` it copies no file from your machine. A `~/` path
+the box. In `min task run` it copies no file from the host. A `~/` path
 in that key names the home directory of the box, not your home directory on
 the host. The [tasks reference](../reference/tasks.md) describes the key.
 

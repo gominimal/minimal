@@ -12,14 +12,14 @@ dotfiles and your hooks to a [box](../guide/glossary.md#box).
 
 The project's `[sessions.default]` table is in the repository, and every
 contributor gets what it lists. [Run an agent](./run-an-agent.md) shows how
-to change it. A loadout stays on your machine, and it changes only the boxes
+to change it. A loadout stays on the host, and it changes only the boxes
 that you start.
 
 `min` adds a loadout to what the project lists. A loadout replaces no
-project value. When a loadout and the project set one variable to two
-different values, the start fails and names the conflict.
+project value.
 [How a box is put together](../concepts/domain-model.md#how-a-box-is-put-together)
-gives the order in which `min` combines loadouts with the project.
+gives the order in which `min` combines loadouts with the project, and the
+rule for a variable that both set.
 
 ## Create a loadout
 
@@ -51,7 +51,7 @@ on_activate = { type = "inline", value = "hx --grammar fetch >/dev/null 2>&1 || 
 A loadout holds four kinds of settings:
 
 - `packages` lists tools that the box gets beside the project's packages.
-- `patches` copies files from your machine into the box. `source` is a
+- `patches` copies files from the host into the box. `source` is a
   path or a glob on the host, and `dest` is a path under the home directory
   of the box user. `min` skips a `source` that does not exist.
 - `[env_vars]` sets variables. `{ inherit = true }` copies the value from
@@ -109,7 +109,8 @@ prompt and a banner and adds no package.
 Your [user policy](../guide/glossary.md#user-policy) is the file
 `~/.config/minimal/user_policy.toml`. `min` checks every variable and every
 file patch of a box against it before it creates the box. The policy
-matches a variable by its name and a patch by the host paths that it reads.
+matches a variable by its name and a file patch by the host paths that it
+reads.
 
 ```toml
 [vars]
@@ -128,10 +129,10 @@ ignore = ["**/.DS_Store"]
 2. `ignore` drops the variable or the file, and the box starts without it.
 3. `allow` lets it into the box.
 
-A variable or a patch from your own loadout needs no `allow` rule, because
-you wrote it. `deny` and `ignore` still apply to it. A variable or a patch
-from the project needs an `allow` rule. When no rule matches it, `min` asks
-you at the terminal. The prompt has six choices:
+A variable or a file patch from your own loadout needs no `allow` rule,
+because you wrote it. `deny` and `ignore` still apply to it. A variable or a
+file patch from the project needs an `allow` rule. When no rule matches it,
+`min` asks you at the terminal. The prompt has six choices:
 
 | Choice | What it does |
 |---|---|
@@ -162,8 +163,8 @@ min loadout ls
 
 The command prints one row for each loadout. The `NAME` and `DESCRIPTION`
 columns identify it. The `CONTRIBUTES` column counts its packages, variables
-and patches, such as `2 pkg / 1 var / 2 patch`. The table also has a row for
-the built-in `default` loadout unless you define your own `default`.
+and file patches, such as `2 pkg / 1 var / 2 patch`. The table also has a
+row for the built-in `default` loadout unless you define your own `default`.
 
 A leading `*` marks a loadout that `default_loadouts` names. A loadout that
 fails to load stays out of the table. Its error goes to stderr, and the

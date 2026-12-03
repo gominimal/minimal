@@ -31,7 +31,7 @@ platform from [Install](./install.md).
   added.
 - Minimal keeps a name that you choose with `--name` or with an entry's
   `[box] name` exactly as you wrote it. When any box on the
-  [host](./glossary.md#box-host) has that name, in any state, the command
+  [Box Host](./glossary.md#box-host) has that name, in any state, the command
   refuses and creates nothing.
 - One table, `env_vars`, sets environment variables in `minimal.toml` and in
   [loadout](./glossary.md#loadout) files. A session, task or defaults table,
@@ -169,9 +169,9 @@ you made on 0.8 are lost when you go back.
    ```
 
    When the state directory holds 0.8 state, the installer stops before it
-   downloads or changes anything. It prints how to stop each 0.8 host:
-   `min host list`, then `min host stop <host>` for each host that is not
-   stopped. The installer then prints two `mv` commands. The last one moves
+   downloads or changes anything. It prints how to stop each 0.8 Box Host:
+   `min host list`, then `min host stop <host>` for each Box Host that is
+   not stopped. The installer then prints two `mv` commands. The last one moves
    the 0.8 state aside and puts the newest copy in its place. You run that
    command in step 3. When more than one copy is there, the installer says
    how many others there are.

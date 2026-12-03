@@ -39,10 +39,11 @@ platform.
 min auth login
 ```
 
-The command opens GitHub in your browser and keeps the sign-in in the host
-keychain. It then asks you to install the Minimal GitHub App on your account.
-Open the URL it prints and choose the repositories your boxes can reach.
-Include the repository of this project.
+The command opens GitHub in your browser and keeps the sign-in in the
+[host keychain](./glossary.md#host-keychain). It then asks you to install
+the Minimal GitHub App on your account. Open the URL it prints and choose
+the repositories your boxes can reach. Include the repository of this
+project.
 [GitHub access](../how-to/github-access.md) covers a machine with no browser
 and the errors of the sign-in.
 
@@ -105,11 +106,11 @@ does not allow a table to be defined twice.
 with the Minimal session plugin.
 
 `uses` lists three [services](./glossary.md#service). `github` gives the box
-GitHub access through your sign-in. `claude-code` opens the addresses that
+GitHub access through your sign-in. `claude-code` opens the hosts that
 Claude Code needs. `anthropic-oauth-token` sets `CLAUDE_CODE_OAUTH_TOKEN` in
 the box to a [sealed secret](./glossary.md#sealed-secret) that stands for the
 stored Claude token. With `mode = "own_ip"`, the box connects to the
-addresses of these three services and to nothing else.
+hosts of these three services and to nothing else.
 
 Commit `minimal.toml`, so that everyone who clones the repository starts the
 same box.

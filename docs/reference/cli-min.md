@@ -306,7 +306,7 @@ attaches this terminal to it. `ENTRY` names a `[sessions.<name>]` entry, or a
 | `--vpn-network-names <NAME>` | Adds a name to the box's `network.vpn_network_names`. Repeatable. The box keeps the names, but `minimald` does not connect the box to a VPN yet |
 | `--loadout <NAME>` | Apply the named loadout. Repeatable. With any `--loadout`, the config file's `default_loadouts` are not applied |
 | `--no-loadouts` | Apply no loadouts, and not the config file's `default_loadouts` either. Cannot be combined with `--loadout` |
-| `--no-hooks` | Run none of the box's [lifecycle hooks](./loadouts.md#lifecycle_hooks---scripts-at-session-transition-points), from the loadouts or from `minimal.toml`. The box keeps hooks off, so the choice also holds when the box is attached or detached, and when it ends |
+| `--no-hooks` | Run none of the box's [lifecycle hooks](./loadouts.md#lifecycle_hooks), from the loadouts or from `minimal.toml`. The box keeps hooks off, so the choice also holds when the box is attached or detached, and when it ends |
 
 Each override flag changes only the key it names. The other
 `network.egress` keys of the entry stay as the entry declares them. With no
@@ -937,7 +937,7 @@ entry asks each new box from it to take. The form labels it so, because
 it is not the name of the box.
 
 The spec of a box lists its
-[lifecycle hooks](./loadouts.md#lifecycle_hooks---scripts-at-session-transition-points),
+[lifecycle hooks](./loadouts.md#lifecycle_hooks),
 each with the loadout or project that declared it. A box started with
 `--no-hooks` lists none. To read a box and not an entry of the same name,
 give the box's id.

@@ -28,7 +28,7 @@ in Secret Service.
 
 ## Store a secret
 
-Store the token of a Claude subscription under the name of its service:
+Store your Claude subscription token under the name of its service:
 
 ```shell
 min secret set anthropic-oauth-token --service anthropic-oauth-token
@@ -62,15 +62,15 @@ Each name does one job:
 
 - `github` gives the box GitHub access through your GitHub sign-in.
 - `claude-code` opens the hosts that Claude Code calls. It holds no secret.
-- `anthropic-oauth-token` delivers your stored Claude token as
+- `anthropic-oauth-token` delivers the stored Claude token as
   `CLAUDE_CODE_OAUTH_TOKEN`.
 
 For each service, `min` adds the service's hosts to the box's
 [egress](../guide/glossary.md#egress). For a service that holds a secret,
 `min` also gives the box a [grant](../guide/glossary.md#grant) under the
-service's variable. You write
-no host list and no `secrets` table. A name that is not a service fails with
-exit code 3, and the error lists the services.
+service's variable. You write no host list and no `secrets` table. A name
+that is not a service fails with exit code 3, and the error lists the
+services.
 
 Start a box with `min session start`. The
 [`uses` reference](../reference/minimal-dot-toml.md#uses) gives the merge
@@ -154,11 +154,8 @@ A box holds no copy of the value, so a replaced value needs no change in
 ## What the box sees
 
 The variable in the box holds a
-[sealed secret](../guide/glossary.md#sealed-secret), not the value. A tool in
-the box sends the sealed secret in its request as if it were the value. The
-Box Egress Proxy runs outside the box. It checks that the request goes to a
-host of the secret's rule, replaces the sealed secret with the value, and
-sends the request on. The proxy sends the value to no other host, and no
-other machine can exchange the sealed secret.
+[sealed secret](../guide/glossary.md#sealed-secret), not the value. The Box
+Egress Proxy replaces the sealed secret with the value in each request to a
+host of the secret's rule.
 [Where secrets stay](../concepts/supply-chain-and-sandboxing.md#where-secrets-stay)
 explains the mechanism.

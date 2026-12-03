@@ -56,9 +56,10 @@ inside the box.
 
 ## Bring in host files
 
-A box holds a copy of the project and no other file from your machine. A
-patch copies one host file or directory into the box. Each patch names a
-`source` on the host and a `dest` under the home directory of the box user:
+A box holds a copy of the project and no other file from the host. A
+[file patch](../guide/glossary.md#file-patch) copies one host file or
+directory into the box. Each file patch names a `source` on the host and a
+`dest` under the home directory of the box user:
 
 ```toml
 [sessions.default]
@@ -76,9 +77,9 @@ The agent, and every program it runs, can read a patched file. Do not patch
 reaches a box through a [service](./secrets-and-services.md), and the box
 then holds no copy of it.
 
-`min` checks each patch against your
+`min` checks each file patch against your
 [user policy](../reference/user-policy.md) when it creates the box. When the
-policy does not decide a patch, `min` asks you to allow it or drop it.
+policy does not decide a file patch, `min` asks you to allow it or drop it.
 
 ## Set environment variables
 

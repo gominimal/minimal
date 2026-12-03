@@ -90,12 +90,13 @@ use = "rust"
 ```
 
 The project's tasks then get the stack's packages and environment variables,
-and a session gets the stack's packages. `min init` reads the project's files and writes the
-stack that matches them.
+and a session gets the stack's packages. `min init` reads the project's
+files and writes the stack that matches them.
 
 The [`stacks` directory of gominimal/pkgs](https://github.com/gominimal/pkgs/tree/main/stacks)
-lists the stacks in the public registry. The [stack specs reference](../reference/stack-specs.md) gives
-the keys of a stack file, for when you write your own.
+lists the stacks in the public registry. The
+[stack specs reference](../reference/stack-specs.md) gives the keys of a
+stack file, for when you write your own.
 
 ## How a box is isolated
 
@@ -117,7 +118,8 @@ sandbox. Where `minimald` runs depends on your machine:
   on the host's kernel.
 
 With the micro-VM, two boundaries separate a box from your machine: the box's
-sandbox and the micro-VM. This page calls a host with the micro-VM a VM-backed host.
+sandbox and the micro-VM. This page calls a host with the micro-VM a
+VM-backed host.
 [Choosing the provider on Linux](../reference/cli-min.md#choosing-the-provider-on-linux)
 gives the order in which `min` decides.
 
@@ -126,7 +128,8 @@ gives the order in which `min` decides.
 Each package build runs in a build box. A build box is a box of its own, made
 for one build. It holds the package's source, its declared build inputs and
 their runtime dependencies. It holds nothing of your machine and nothing of
-the box that asked for the package. Minimal checks each source against the `sha256` in the build spec.
+the box that asked for the package. Minimal checks each source against the
+`sha256` in the build spec.
 
 A build has no network unless its build spec asks for one. A build spec asks
 with `needs.dns` or `needs.internet`. A package from your upstream or a
@@ -178,7 +181,7 @@ add to the entry's rules for one box.
 ## Where secrets stay
 
 A box never holds the value of a credential that Minimal manages. The values
-stay in the host keychain. Your
+stay in the [host keychain](../guide/glossary.md#host-keychain). Your
 [GitHub sign-in](../guide/glossary.md#github-sign-in) is there after
 `min auth login`, and so is each secret you store with
 [`min secret set`](../reference/cli-min.md#secret-set-secret-list-and-secret-rm).

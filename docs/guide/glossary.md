@@ -100,6 +100,12 @@ The setting of a box, `loadout_mode`, that says whether `min` may add
 loadouts. A `sealed` box takes none and an `open` box takes them. Sessions are
 `open` by default and tasks are `sealed` by default.
 
+### File patch
+
+A row of the `patches` key in an entry or a loadout. For a session, `min`
+copies the file or directory that the row names on your computer to a path
+in the box.
+
 ### User policy
 
 The file `user_policy.toml` in the `min` configuration directory, where you
@@ -179,6 +185,12 @@ and subnets.
 
 A credential that a box may use. An entry declares it by reference, so its
 value is not written in `minimal.toml`.
+
+### Host keychain
+
+The credential store of your computer, where `min` keeps your GitHub sign-in
+and the secrets you store. It is the macOS Keychain on macOS and Secret
+Service on Linux.
 
 ### Store reference
 

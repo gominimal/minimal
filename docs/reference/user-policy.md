@@ -28,7 +28,7 @@ Only the client enforces the policy, never the daemon (see
 
 The first two exist to stop a project pulling *your data* into a session. The
 third exists for a different reason: a [lifecycle
-hook](./loadouts.md#lifecycle_hooks---scripts-at-session-transition-points) is
+hook](./loadouts.md#lifecycle_hooks) is
 arbitrary code the project asks to run inside your session, so the risk is
 execution rather than disclosure. A project must be allow-listed before any
 hook it declares will run. Hooks declared in your own loadouts are not gated —

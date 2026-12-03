@@ -1,5 +1,5 @@
 ---
-description: Install Minimal on Linux (x86_64/aarch64) or macOS (Apple Silicon).
+description: Install Minimal on Linux with an x86_64 or aarch64 processor, or on macOS with Apple Silicon.
 ---
 
 # Install Minimal
@@ -8,7 +8,7 @@ description: Install Minimal on Linux (x86_64/aarch64) or macOS (Apple Silicon).
 
 ### Requirements
 
-- **x86_64** or **aarch64** architecture
+- An x86_64 or aarch64 processor.
 - Kernel 5.10 or later with unprivileged user namespaces enabled. Ubuntu 24.04
   and later restrict them by default. The
   [Linux host setup guide](../reference/linux-host-setup.md) has the fix.
@@ -25,22 +25,21 @@ curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh
 min --version
 ```
 
-If installed correctly, it prints the version. The installer adds its `bin`
+A working install prints the version. The installer adds its `bin`
 directory to `PATH` for new shells. When that directory is not on `PATH` in
 the shell that ran the installer, the installer says so. Start a new shell, or
 run the `export PATH=...` line that it prints.
 
 ## macOS
 
-On macOS, Minimal boots a lightweight Linux microVM via libkrun on Apple's Hypervisor.framework.
+On macOS, Minimal runs a Linux micro-VM with libkrun on Apple's
+Hypervisor.framework.
 
 ### Requirements
 
-- **Apple Silicon** (M1 or later). Intel Macs are not supported
+- Apple Silicon, M1 or later. Minimal does not support Intel Macs.
 
 ### Install
-
-Copy and paste the following into your terminal:
 
 ```shell
 curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh
@@ -52,21 +51,21 @@ curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh
 min --version
 ```
 
-If installed correctly, it prints the version. The installer adds its `bin`
+A working install prints the version. The installer adds its `bin`
 directory to `PATH` for new shells. When that directory is not on `PATH` in
 the shell that ran the installer, the installer says so. Start a new shell, or
 run the `export PATH=...` line that it prints.
 
 ## Upgrade
 
-Re-run the install command for your platform. The installer checks each
-installed component against the current release and re-downloads only the ones
-that changed, swapping them into place atomically.
+Run the install command for your platform again. The installer checks each
+installed component against the current release and downloads only the ones
+that changed. It moves each new file into place with one rename.
 
-Note: an upgrade that replaces a Minimal program stops the Minimal daemon,
-which ends any active sessions. The next `min` command that needs the daemon
-starts it again. When sessions are running, the installer lists them and asks
-on your terminal before ending them. If you answer no, nothing changes.
+An upgrade that replaces a Minimal program stops the Minimal daemon, which
+ends every running box. The next `min` command that needs the daemon starts
+it again. When boxes are running, the installer lists them and asks on your
+terminal before it ends them. If you answer no, nothing changes.
 A scripted upgrade can skip the question. Set `MINIMAL_INSTALL_FORCE_STOP=1`,
 or give the installer the flag:
 

@@ -58,7 +58,7 @@ packages = ["base", "git", "gh", "claude"]
 network = { mode = "own_ip", uses = ["github", "claude-code", "anthropic-oauth-token"] }
 ```
 
-In `uses`, `github` gives the box GitHub access through your sign-in. `claude-code` opens the hosts that Claude Code needs. `anthropic-oauth-token` delivers the stored Claude subscription token to the box as `CLAUDE_CODE_OAUTH_TOKEN`.
+In `uses`, `github` gives the box GitHub access through your sign-in. `claude-code` opens the hosts that Claude Code needs. `anthropic-oauth-token` delivers the stored Claude token as `CLAUDE_CODE_OAUTH_TOKEN`.
 
 `min auth login` asks you to install the Minimal GitHub App on your account. `min session start` creates the box and attaches your terminal to it. Run `claude` in the box to start Claude Code.
 
