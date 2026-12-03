@@ -501,6 +501,7 @@ offer_package_removal() {
         read -r _pk_ans <"$_pk_tty" || _pk_ans=
         case "$_pk_ans" in
             [Yy]*)
+                # shellcheck disable=SC2024 # the terminal is the user's, opened by their shell on purpose
                 if sudo "$_pk_un" <"$_pk_tty" >&2; then
                     return 0
                 fi

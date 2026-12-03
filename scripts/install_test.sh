@@ -1130,6 +1130,7 @@ EOF
     printf '#!/bin/sh\nprintf sudo-ran >>"%s/pk.sudo"\nexec "$@"\n' "$root" >"$pk_sudo/sudo"
     chmod +x "$pk_sudo/sudo"
     pk_un="$fake_nsp/Library/Application Support/minimal/uninstall.sh"
+    # shellcheck disable=SC2016 # the stand-in's own $(cat), not expanded here
     printf '#!/bin/sh\necho "minimal: removed from this Mac"\nprintf ran >>"%s/pk.ran"\nexit "$(cat "%s/pk.rc")"\n' "$root" "$root" >"$pk_un"
     chmod +x "$pk_un"
     PLAT_S=Darwin; PLAT_M=arm64
