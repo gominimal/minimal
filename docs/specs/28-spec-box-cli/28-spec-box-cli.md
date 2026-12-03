@@ -480,10 +480,10 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   - IF `min box start` names an entry whose type has a built-in root other than `session` and `task` THEN THE SYSTEM SHALL fail with exit 2 before it creates the box, and create nothing. It SHALL name the entry's type, and say that it starts the entries whose type is `session` or `task` or extends one of them.
     tier:   T0
     verify: cargo nextest run -p minimal project_type_entry_starts_by_its_root
-  - IF `min box start` or `min session start` needs the built-in root of an entry whose type resolves to none, or that has no type, THEN THE SYSTEM SHALL fail with exit 3 and the error BOX-059's resolution gives, before it creates the box, and create nothing. A type that does not resolve SHALL fail only the entries whose type chain reaches it.
+  - IF `min box start` or `min session start` needs the built-in root of an entry whose type resolves to none, or that has no type, THEN THE SYSTEM SHALL fail with exit 3 and the error BOX-059's resolution gives, before it creates the box, and create nothing. A `[box_types]` type that does not resolve SHALL fail, with exit 3 and the first such error, the start of an entry of any `[box_types]` type, a type that resolves included, so the start of a typed entry and the pick that counts the entries refuse alike.
     tier:   T0
     verify: cargo nextest run -p minimal project_type_entry_starts_by_its_root
-    <!-- unwanted; architecture.md Box Types and its exit-code table: a type that does not resolve, a cycle, an unknown `extends` or a missing `type` is invalid configuration, exit 3 (arch condition C1 on gominimal/minimal#3998) -->
+    <!-- unwanted; architecture.md Box Types (line 1502) and its exit-code table (line 371): a type that does not resolve, a cycle, an unknown `extends` or a missing `type` is invalid configuration, exit 3, and a file with a broken `[box_types]` resolves no project type, as the expansion reads it (`BoxTypes::from_file`). An entry of a built-in type still starts -->
 
 - **BCLI-030** THE SYSTEM SHALL provide `min session list|start|attach|logs|stop|rm` and `min task run|list|logs|stop|rm` as aliases of the `min box` forms, filtered to boxes of that type, `min session attach` included (BCLI-032).
   tier:     T0

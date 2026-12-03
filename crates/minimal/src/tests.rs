@@ -4247,56 +4247,66 @@ fn project_type_entry_starts_by_its_root() {
 
     // A type that does not resolve, and a missing type, are invalid
     // configuration: both verbs refuse with the Box Type error, exit 3. A
-    // broken type fails only its own entries: `web`, of the valid type
-    // `netsess` beside it, still starts.
-    let broken = format!(
+    // broken `[box_types]` refuses the entries of every type that is not
+    // built in with its first error: `web`, of the valid type `netsess`
+    // beside the broken `loop`, too. Built-in entries still start.
+    let cycle = "Cannot start the box: the project's minimal.toml does not load: \
+                 `[box_types.loop]` extends itself through `loop` -> `loop`. Change one \
+                 `extends` so that the chain ends at a built-in type.";
+    let with_loop = format!(
         "{NETSESS_PROJECT}\n[box_types.loop]\nextends = \"loop\"\n\n\
-         [box_types.orphan]\nextends = \"nope\"\n\n\
-         [boxes.cyc]\ntype = \"loop\"\n\n[boxes.orph]\ntype = \"orphan\"\n\n\
-         [boxes.odd]\ntype = \"nope\"\n\n[boxes.bare]\n"
+         [boxes.cyc]\ntype = \"loop\"\n\n[sessions.dev]\n\n\
+         [tasks.build]\nbash = \"true\"\n"
     );
-    let entries = start_entries(&broken);
-    for (entry, text) in [
+    for (toml, entry, text) in [
+        (with_loop.as_str(), "cyc", cycle),
+        (with_loop.as_str(), "web", cycle),
         (
-            "cyc",
-            "Cannot start the box: the project's minimal.toml does not load: \
-             `[box_types.loop]` extends itself through `loop` -> `loop`. Change one \
-             `extends` so that the chain ends at a built-in type.",
-        ),
-        (
+            "[box_types.orphan]\nextends = \"nope\"\n\n[boxes.orph]\ntype = \"orphan\"\n",
             "orph",
             "Cannot start the box: the project's minimal.toml does not load: \
              `[box_types.orphan]` extends `nope`, which is not a built-in type and not \
              in `[box_types]`.",
         ),
         (
+            "[sessions.default]\n\n[boxes.odd]\ntype = \"nope\"\n",
             "odd",
             "Cannot start the box: the project's minimal.toml does not load: \
              `[boxes.odd]` has the type `nope`, which is not a built-in type and not in \
              `[box_types]`.",
         ),
         (
+            "[sessions.default]\n\n[boxes.bare]\n",
             "bare",
             "Cannot start the box: the project's minimal.toml does not load: \
              `[boxes.bare]` sets no `type`. Set `type` to `session`, `task` or a type in \
              `[box_types]`.",
         ),
     ] {
+        let entries = start_entries(toml);
         for verb in [StartVerb::Box, StartVerb::Session] {
             let error = plan_start(&typed_start(verb, Some(entry)), &entries, true)
                 .expect_err("an unresolved type is refused");
             assert_eq!(box_type_refusal(&error), text, "{verb:?} {entry}");
         }
     }
+    let entries = start_entries(&with_loop);
     for verb in [StartVerb::Box, StartVerb::Session] {
         assert!(
             matches!(
-                plan_start(&typed_start(verb, Some("web")), &entries, true),
-                Ok(StartPlan::Session { ref entry, .. }) if entry == "web"
+                plan_start(&typed_start(verb, Some("dev")), &entries, true),
+                Ok(StartPlan::Session { ref entry, .. }) if entry == "dev"
             ),
-            "{verb:?}: the valid entry beside the broken types starts"
+            "{verb:?}: a built-in session entry beside the broken type starts"
         );
     }
+    assert!(
+        matches!(
+            plan_start(&typed_start(StartVerb::Box, Some("build")), &entries, false),
+            Ok(StartPlan::Detached { ref entry, .. }) if entry == "build"
+        ),
+        "a built-in task entry beside the broken type starts"
+    );
 }
 
 // BCLI-089, BOX-233 (N176 of gominimal/minimal#3990): a start of an entry

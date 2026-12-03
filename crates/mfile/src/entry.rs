@@ -99,8 +99,9 @@ pub struct BoxEntry {
     /// why. [`read_entries`] sets it.
     pub root: Option<&'static str>,
     /// Why the entry's type resolves to no built-in root: no type, a type
-    /// that is neither built in nor declared, or a chain that does not reach
-    /// a built-in root. Each is invalid configuration, exit 3. `None` when
+    /// that is neither built in nor declared, or, for any type that is not
+    /// built in, the first error of a `[box_types]` that does not resolve.
+    /// Each is invalid configuration, exit 3. `None` when
     /// [`BoxEntry::root`] is set, and for an entry [`read_entries`] did not
     /// read.
     pub type_error: Option<crate::box_types::BoxTypeError>,
@@ -187,9 +188,10 @@ impl EntryTables {
 /// `vars` or `vars_lenient`.
 pub fn read_entries(bytes: &[u8]) -> Result<Vec<BoxEntry>, Error> {
     let mut tables: EntryTables = toml::from_slice(bytes).map_err(Error::Format)?;
-    // Each entry's built-in root, or why it has none. A broken type fails
-    // only the entries whose chain reaches it. The read never refuses for
-    // it: a start of such an entry refuses with its error (BOX-059).
+    // Each entry's built-in root, or why it has none. A broken
+    // `[box_types]` fails every entry of a type that is not built in with
+    // its first error. The read never refuses for it: a start of such an
+    // entry refuses with that error (BOX-059).
     let doc: toml::Table = toml::from_slice(bytes).map_err(Error::Format)?;
     let roots = crate::box_types::EntryRoots::from_file(&doc);
     let mut seen: BTreeMap<String, EntryTable> = BTreeMap::new();
@@ -470,9 +472,10 @@ mod tests {
         // A session-rooted project type blocks the implicit default.
         assert!(implicit_default_entry(&entries, |_| None).is_none());
 
-        // A broken type fails only the entries whose chain reaches it, each
-        // with the error that says why. A valid type beside it keeps its
-        // root, and the entries still read.
+        // A broken `[box_types]` fails every entry of a type that is not
+        // built in with its first error in name order, a valid type's entry
+        // included. A built-in entry keeps its root, and the entries still
+        // read.
         let entries = read_entries(
             b"[box_types.loop]\nextends = \"loop\"\n\
               [box_types.bad]\nextends = \"session\"\nnope = 1\n\
@@ -485,6 +488,10 @@ mod tests {
               [sessions.dev]\n",
         )
         .expect("reads");
+        let first = BoxTypeError::UnknownKey {
+            name: "bad".into(),
+            key: "nope".into(),
+        };
         let roots: Vec<(&str, Option<&str>, Option<&BoxTypeError>)> = entries
             .iter()
             .map(|e| (e.name.as_str(), e.root, e.type_error.as_ref()))
@@ -500,20 +507,9 @@ mod tests {
                         entry: "bare".into()
                     })
                 ),
-                (
-                    "cyc",
-                    None,
-                    Some(&BoxTypeError::Cycle(vec!["loop".into(), "loop".into()]))
-                ),
-                (
-                    "sub",
-                    None,
-                    Some(&BoxTypeError::UnknownKey {
-                        name: "bad".into(),
-                        key: "nope".into()
-                    })
-                ),
-                ("web", Some("session"), None),
+                ("cyc", None, Some(&first)),
+                ("sub", None, Some(&first)),
+                ("web", None, Some(&first)),
                 ("dev", Some("session"), None),
             ]
         );
