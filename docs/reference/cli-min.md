@@ -1177,20 +1177,23 @@ text before it, such as `"Bearer "`. `--basic-auth user` or
 `min` holds. The rule is a copy, so a later change to the library
 does not change it. The entries are:
 
-| Service | Authorities | Injection |
-|---|---|---|
-| `anthropic-api-key` | `api.anthropic.com` | `x-api-key: <value>` |
-| `anthropic-auth-token` | `api.anthropic.com` | `Authorization: Bearer <value>` |
-| `anthropic-oauth-token` | `api.anthropic.com` | `Authorization: Bearer <value>` |
-| `cloudflare-api-token` | `api.cloudflare.com` | `Authorization: Bearer <value>` |
-| `linear-api-key` | `api.linear.app` | `Authorization: <value>` |
-| `sentry-auth-token` | `sentry.io`, `us.sentry.io`, `de.sentry.io` | `Authorization: Bearer <value>` |
+| Service | Variable | Authorities | Injection |
+|---|---|---|---|
+| `anthropic-api-key` | `ANTHROPIC_API_KEY` | `api.anthropic.com` | `x-api-key: <value>` |
+| `anthropic-auth-token` | `ANTHROPIC_AUTH_TOKEN` | `api.anthropic.com` | `Authorization: Bearer <value>` |
+| `anthropic-oauth-token` | `CLAUDE_CODE_OAUTH_TOKEN` | `api.anthropic.com` | `Authorization: Bearer <value>` |
+| `cloudflare-api-token` | `CLOUDFLARE_API_TOKEN` | `api.cloudflare.com` | `Authorization: Bearer <value>` |
+| `linear-api-key` | `LINEAR_API_KEY` | `api.linear.app` | `Authorization: <value>` |
+| `sentry-auth-token` | `SENTRY_AUTH_TOKEN` | `sentry.io`, `us.sentry.io`, `de.sentry.io` | `Authorization: Bearer <value>` |
+
+`Variable` is the environment variable the provider's tools read the secret
+from. It tells apart the services that send a secret the same way.
 
 The three `anthropic-` services are three forms of one provider's credential,
 and all three send it to `api.anthropic.com`.
 
-The library also has `github`, whose secret is your GitHub sign-in and whose
-hosts are those of the GitHub module.
+The library also has `github`, whose secret is your GitHub sign-in, read from
+`GH_TOKEN`, and whose hosts are those of the GitHub module.
 `min secret set` refuses `--service github` and names `min auth login`. It
 refuses an unknown name and lists the services. Both refusals come before the
 command reads the value. `--service` replaces `--preset`, which is now a usage error that names

@@ -46,6 +46,10 @@ pub struct Service {
     pub hosts: &'static [&'static str],
     /// The service's secret form.
     pub secret: ServiceSecret,
+    /// The variable the secret is delivered under in a box, a `[secrets]`
+    /// entry's name, for an entry that holds a secret (gominimal/arch#209).
+    /// Spec 24's roster names it. `None` for an entry with hosts only.
+    pub env: Option<&'static str>,
     /// The other entries whose stored secret goes to an authority this
     /// entry's goes to: alternate forms of one provider's credential.
     /// gominimal/arch#209 has an authority that two entries share marked in
@@ -62,6 +66,7 @@ pub struct Service {
 pub const SERVICE_LIBRARY: &[Service] = &[
     Service {
         name: "anthropic-api-key",
+        env: Some("ANTHROPIC_API_KEY"),
         hosts: &["api.anthropic.com"],
         secret: ServiceSecret::Store {
             authorities: &["api.anthropic.com"],
@@ -72,6 +77,7 @@ pub const SERVICE_LIBRARY: &[Service] = &[
     },
     Service {
         name: "anthropic-auth-token",
+        env: Some("ANTHROPIC_AUTH_TOKEN"),
         hosts: &["api.anthropic.com"],
         secret: ServiceSecret::Store {
             authorities: &["api.anthropic.com"],
@@ -85,6 +91,7 @@ pub const SERVICE_LIBRARY: &[Service] = &[
     // owner ruling of 2026-12-02 on spec 24's roster).
     Service {
         name: "anthropic-oauth-token",
+        env: Some("CLAUDE_CODE_OAUTH_TOKEN"),
         hosts: &["api.anthropic.com"],
         secret: ServiceSecret::Store {
             authorities: &["api.anthropic.com"],
@@ -95,6 +102,7 @@ pub const SERVICE_LIBRARY: &[Service] = &[
     },
     Service {
         name: "cloudflare-api-token",
+        env: Some("CLOUDFLARE_API_TOKEN"),
         hosts: &["api.cloudflare.com"],
         secret: ServiceSecret::Store {
             authorities: &["api.cloudflare.com"],
@@ -105,6 +113,7 @@ pub const SERVICE_LIBRARY: &[Service] = &[
     },
     Service {
         name: "github",
+        env: Some("GH_TOKEN"),
         // The GitHub module's hosts.
         hosts: &[],
         secret: ServiceSecret::Module { module: "github" },
@@ -112,6 +121,7 @@ pub const SERVICE_LIBRARY: &[Service] = &[
     },
     Service {
         name: "linear-api-key",
+        env: Some("LINEAR_API_KEY"),
         hosts: &["api.linear.app"],
         // A Linear personal API key goes in `Authorization` as it is,
         // with no scheme.
@@ -124,6 +134,7 @@ pub const SERVICE_LIBRARY: &[Service] = &[
     },
     Service {
         name: "sentry-auth-token",
+        env: Some("SENTRY_AUTH_TOKEN"),
         // `sentry.io`, and the API domain of each data storage location.
         hosts: SENTRY_HOSTS,
         secret: ServiceSecret::Store {
@@ -208,6 +219,62 @@ mod tests {
         }
     }
 
+    // gominimal/arch#209: `min` checks every entry's `env`. An entry that
+    // holds a secret names one, an entry with hosts only names none, and
+    // each name is one a `[secrets]` entry may have (a shell identifier),
+    // unique in the library, and no variable the box's runtime depends on:
+    // `PATH`, `LD_*`, the proxy and trust variables, and `GIT_*`.
+    #[test]
+    fn service_library_env_names_are_valid_unique_and_not_runtime() {
+        let runtime = |env: &str| {
+            let upper = env.to_ascii_uppercase();
+            upper == "PATH"
+                || upper.starts_with("LD_")
+                || upper.starts_with("GIT_")
+                || [
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "ALL_PROXY",
+                    "NO_PROXY",
+                    "SSL_CERT_FILE",
+                    "SSL_CERT_DIR",
+                    "CURL_CA_BUNDLE",
+                    "REQUESTS_CA_BUNDLE",
+                    "NODE_EXTRA_CA_CERTS",
+                    "GIT_SSL_CAINFO",
+                ]
+                .contains(&upper.as_str())
+        };
+        let identifier = |env: &str| {
+            let mut chars = env.chars();
+            chars
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        };
+        let mut seen = Vec::new();
+        for entry in SERVICE_LIBRARY {
+            let holds_secret = !matches!(entry.secret, ServiceSecret::None);
+            assert_eq!(entry.env.is_some(), holds_secret, "{}", entry.name);
+            let Some(env) = entry.env else { continue };
+            assert!(identifier(env), "{}: `{env}`", entry.name);
+            assert!(
+                !runtime(env),
+                "{}: `{env}` is a runtime variable",
+                entry.name
+            );
+            assert!(
+                !seen.contains(&env),
+                "{}: `{env}` is used twice",
+                entry.name
+            );
+            seen.push(env);
+        }
+        // The checks are not vacuous.
+        assert!(runtime("LD_PRELOAD") && runtime("https_proxy") && runtime("GIT_DIR"));
+        assert!(!identifier("1BAD") && !identifier("A-B"));
+    }
+
     // gominimal/arch#209: the library matches a reviewed list of each
     // name's host set, injection form and alternates, so a change to an
     // entry shows in review as a change to this list. Spec 24 has the
@@ -216,6 +283,7 @@ mod tests {
     fn service_library_matches_the_reviewed_list() {
         type Reviewed = (
             &'static str,
+            Option<&'static str>,
             &'static [&'static str],
             Option<(&'static str, Option<&'static str>)>,
             &'static [&'static str],
@@ -223,37 +291,43 @@ mod tests {
         let reviewed: &[Reviewed] = &[
             (
                 "anthropic-api-key",
+                Some("ANTHROPIC_API_KEY"),
                 &["api.anthropic.com"],
                 Some(("x-api-key", None)),
                 &["anthropic-auth-token", "anthropic-oauth-token"],
             ),
             (
                 "anthropic-auth-token",
+                Some("ANTHROPIC_AUTH_TOKEN"),
                 &["api.anthropic.com"],
                 Some(("Authorization", Some("Bearer "))),
                 &["anthropic-api-key", "anthropic-oauth-token"],
             ),
             (
                 "anthropic-oauth-token",
+                Some("CLAUDE_CODE_OAUTH_TOKEN"),
                 &["api.anthropic.com"],
                 Some(("Authorization", Some("Bearer "))),
                 &["anthropic-api-key", "anthropic-auth-token"],
             ),
             (
                 "cloudflare-api-token",
+                Some("CLOUDFLARE_API_TOKEN"),
                 &["api.cloudflare.com"],
                 Some(("Authorization", Some("Bearer "))),
                 &[],
             ),
-            ("github", &[], None, &[]),
+            ("github", Some("GH_TOKEN"), &[], None, &[]),
             (
                 "linear-api-key",
+                Some("LINEAR_API_KEY"),
                 &["api.linear.app"],
                 Some(("Authorization", None)),
                 &[],
             ),
             (
                 "sentry-auth-token",
+                Some("SENTRY_AUTH_TOKEN"),
                 &["sentry.io", "us.sentry.io", "de.sentry.io"],
                 Some(("Authorization", Some("Bearer "))),
                 &[],
@@ -266,7 +340,13 @@ mod tests {
                     ServiceSecret::Store { header, prefix, .. } => Some((header, prefix)),
                     _ => None,
                 };
-                (entry.name, entry.hosts, injection, entry.alternates)
+                (
+                    entry.name,
+                    entry.env,
+                    entry.hosts,
+                    injection,
+                    entry.alternates,
+                )
             })
             .collect();
         assert_eq!(actual, reviewed);

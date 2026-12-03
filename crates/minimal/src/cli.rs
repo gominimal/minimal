@@ -2410,6 +2410,30 @@ pub enum SecretCommand {
     Rm(SecretRmArgs),
 }
 
+/// The long help of `min secret set --service`: each service of the library
+/// that holds a stored secret, with the variable the provider's tools read
+/// it from (gominimal/minimal#3916), so two services with the same
+/// injection form are told apart by their variable.
+fn service_long_help() -> String {
+    use boxes::core::services::{SERVICE_LIBRARY, ServiceSecret};
+    let mut help = String::from(
+        "Write the secret's rule from a service of the built-in library. An unknown name \
+         lists the services. The services that hold a stored secret, each with the variable \
+         the provider's tools read it from:\n",
+    );
+    let width = SERVICE_LIBRARY
+        .iter()
+        .map(|service| service.name.len())
+        .max()
+        .unwrap_or(0);
+    for service in SERVICE_LIBRARY {
+        if let (ServiceSecret::Store { .. }, Some(env)) = (service.secret, service.env) {
+            help.push_str(&format!("\n  {:<width$}  {env}", service.name));
+        }
+    }
+    help
+}
+
 /// The parser of the retired `--preset`: it refuses every value, naming
 /// `--service`, so clap exits 2. A preset whose rule a stored-secret service
 /// gives as it was, under the same name or another, names that service. A
@@ -2490,7 +2514,12 @@ pub struct SecretSetArgs {
     pub basic_auth: Option<String>,
     /// Write the secret's rule from a service of the built-in library, such
     /// as anthropic-api-key. An unknown name lists the services
-    #[arg(long, value_name = "NAME", conflicts_with_all = ["header", "prefix", "basic_auth"])]
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with_all = ["header", "prefix", "basic_auth"],
+        long_help = service_long_help()
+    )]
     pub service: Option<String>,
     // `--service` replaced `--preset` of the 0.8 development line. The hidden
     // flag is here so that `--preset` is a usage error that names `--service`
