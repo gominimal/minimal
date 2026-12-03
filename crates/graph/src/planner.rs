@@ -1614,4 +1614,1169 @@ mod tests {
         assert_eq!(hash_of(&no_list, "d"), hash_of(&names_c, "d"));
         assert_eq!(hash_of(&names_c, "d"), hash_of(&c_names_d, "d"));
     }
+
+    // ---------------------------------------------------------------------------------------
+    // EXPERIMENT (draft PR, not for merge): which replace_on_cycle specs make_reachable brings
+    // into a plan, cycle or not.
+    //
+    // In the branch for a spec that is not cached, the loop over build_deps and runtime_deps
+    // pushes the CHILD onto `path` before it recurses into the child. The child then finds
+    // itself in `path`, so its "We've found a cycle!" check is true for every uncached child
+    // reached from an uncached parent, and its replace_on_cycle spec is brought in whether a
+    // cycle exists or not. The branch for a cached spec pushes the parent.
+    //
+    // Each test prints one line that starts with "SHADOW-EXP" (the nextest ci profile shows
+    // the output of these tests) and asserts what the planner does today:
+    //   breakers       replace_on_cycle specs in the plan when it ends
+    //   eager_breakers replace_on_cycle specs make_reachable brought in, before the first phase
+    //   used           replace_on_cycle specs that stand in for a package in some build box
+    //   builds         builds in all phases (a prebuilt that is not cached is a build)
+    //   first_builds   builds with a replace_on_cycle spec in the box (!Build::full_build)
+    //   built_on_first builds with a dependency that was itself built with breakers
+    //   extras         per first build: packages in the box beyond what the rule of D-29
+    //                  (gominimal/arch decisions.md, OQ-63) gives it, as min..max
+    // ---------------------------------------------------------------------------------------
+
+    /// A package of an experiment fixture: its name, build_deps, runtime_deps, and the
+    /// runtime_deps of its inline prebuilt replace_on_cycle spec (None: it has no such spec).
+    type ShadowPkg = (
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+        Option<&'static [&'static str]>,
+    );
+
+    /// Writes the fixture as Nickel and loads it as a package tree is loaded. The last
+    /// package is the value of the file. A replace_on_cycle spec is named "<package>
+    /// (prebuilt)".
+    fn shadow_graph(pkgs: &[ShadowPkg]) -> Graph {
+        let ident = |name: &str| name.replace('-', "_");
+        let list = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| ident(name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut src =
+            String::from("let {BuildSpec, Source, ..} = import \"minimal.ncl\" in\nlet rec\n");
+        for (name, build_deps, runtime_deps, breaker) in pkgs {
+            let breaker = match breaker {
+                Some(deps) => format!(
+                    "replace_on_cycle = {{ name = \"{name} (prebuilt)\", prebuilt = true, build_deps = [{{ url = \"http://uwu.com/{name}\", sha256 = \"aaaaaa\" }} | Source], runtime_deps = [{}] }} | BuildSpec,",
+                    list(deps)
+                ),
+                None => String::new(),
+            };
+            src.push_str(&format!(
+                "{} = {{ name = \"{name}\", build_deps = [{}], runtime_deps = [{}], cmd = \"\", {breaker} }} | BuildSpec,\n",
+                ident(name),
+                list(build_deps),
+                list(runtime_deps),
+            ));
+        }
+        src.push_str(&format!("in {}\n", ident(pkgs.last().unwrap().0)));
+
+        let layer = Layer::new_for_test(src).unwrap_or_else(|e| {
+            e.report_to_stderr();
+            panic!("spec parsing failed");
+        });
+        Graph::new().ingest(layer).unwrap()
+    }
+
+    /// What one plan of an experiment fixture did.
+    struct ShadowRun {
+        eager_breakers: usize,
+        breakers: usize,
+        used: usize,
+        builds: usize,
+        first_builds: usize,
+        built_on_first: usize,
+        extras: Vec<usize>,
+        /// The plan rendered as breaker_runtime_deps_plan renders it, or the planning error.
+        plan: Result<Vec<Vec<String>>, String>,
+    }
+
+    /// OQ-63: how many packages the box of a first build holds beyond what the rule of D-29
+    /// gives it. Under that rule a package that stands in as its replace_on_cycle spec brings
+    /// the closure of that spec's own runtime_deps, a name in such a list means the
+    /// replace_on_cycle spec of that package when it has one, and a package that was really
+    /// built brings its own runtime_deps.
+    fn oq63_extras(dp: &Graph, build: &Build) -> usize {
+        let stands_in: HashSet<BuildSpecRef> = build
+            .with_deps
+            .iter()
+            .filter_map(|dep| *dep.cycle_breaker())
+            .collect();
+        let in_box: HashSet<BuildSpecRef> = build
+            .with_deps
+            .iter()
+            .map(|dep| dep.cycle_breaker().unwrap_or(*dep.bsr()))
+            .collect();
+        let mut rule: HashSet<BuildSpecRef> = HashSet::new();
+        let mut todo: Vec<(BuildSpecRef, bool)> = dp
+            .get(&build.spec)
+            .unwrap()
+            .build_deps
+            .iter()
+            .filter_map(|dep| match dep {
+                BuildDep::Build(bsr) | BuildDep::Subset(SubsetInput { from: bsr, .. }) => {
+                    Some((*bsr, false))
+                }
+                _ => None,
+            })
+            .collect();
+        while let Some((pkg, via_breaker)) = todo.pop() {
+            if !rule.insert(pkg) {
+                continue;
+            }
+            let spec = dp.get(&pkg).unwrap();
+            let breaker = spec
+                .replace_on_cycle
+                .filter(|_| via_breaker || stands_in.contains(&pkg));
+            let lists = breaker.map(|b| dp.get(&b).unwrap()).unwrap_or(spec);
+            todo.extend(
+                lists
+                    .runtime_deps
+                    .iter()
+                    .map(|dep| (*dep.bsr(), breaker.is_some())),
+            );
+        }
+        in_box.difference(&rule).count()
+    }
+
+    /// Plans `top` with the given specs in the cache, prints the SHADOW-EXP line of `case`,
+    /// and returns what the plan did.
+    fn shadow_run(case: &str, dp: &Graph, top: &str, cached: &[BuildSpecRef]) -> ShadowRun {
+        let name = |bsr: &BuildSpecRef| dp.get(bsr).unwrap().name.clone();
+        let breaker_specs: HashSet<BuildSpecRef> = dp
+            .iter()
+            .filter_map(|(_, spec)| spec.replace_on_cycle)
+            .collect();
+        let count_breakers = |builds: &IndexMap<BuildSpecRef, BuildInfo>| {
+            builds
+                .keys()
+                .filter(|bsr| breaker_specs.contains(bsr))
+                .count()
+        };
+
+        let bp: BinProviderFake = cached
+            .iter()
+            .map(|bsr| (*bsr, ()))
+            .collect::<HashMap<_, _>>()
+            .into();
+        let top = *dp.by_name(top).unwrap();
+        let mut plan = ExecPlan::with_toplevels(bp, dp, &[top]);
+        let eager_breakers = count_breakers(&plan.builds);
+        let phases: Result<Vec<BuildPhase>, PlanErr> = plan.by_ref().collect();
+        let breakers = count_breakers(&plan.builds);
+
+        let all: Vec<&Build> = phases
+            .iter()
+            .flatten()
+            .flat_map(|phase| &phase.builds)
+            .collect();
+        let used = all
+            .iter()
+            .flat_map(|build| &build.with_deps)
+            .filter(|dep| dep.cycle_breaker().is_some())
+            .map(|dep| *dep.bsr())
+            .collect::<HashSet<_>>()
+            .len();
+        let first: Vec<&&Build> = all.iter().filter(|build| !build.full_build()).collect();
+        let built_on_first = all
+            .iter()
+            .filter(|build| {
+                build.with_deps.iter().any(|dep| {
+                    matches!(
+                        dep,
+                        Dep::Built {
+                            built_with_breakers: true,
+                            ..
+                        }
+                    )
+                })
+            })
+            .count();
+        let extras: Vec<usize> = first.iter().map(|build| oq63_extras(dp, build)).collect();
+        let builds = all.len();
+        let first_builds = first.len();
+
+        let plan = phases
+            .map(|phases| {
+                phases
+                    .iter()
+                    .map(|phase| {
+                        let mut builds: Vec<String> = phase
+                            .builds
+                            .iter()
+                            .map(|build| {
+                                let mut build_box: Vec<String> = build
+                                    .with_deps
+                                    .iter()
+                                    .map(|dep| {
+                                        let stands_in = match dep.cycle_breaker() {
+                                            Some(pkg) => format!(" [in place of {}]", name(pkg)),
+                                            None => String::new(),
+                                        };
+                                        let first_build = match dep {
+                                            Dep::Built {
+                                                built_with_breakers: true,
+                                                ..
+                                            } => " [first build]",
+                                            _ => "",
+                                        };
+                                        format!("{}{stands_in}{first_build}", name(dep.bsr()))
+                                    })
+                                    .collect();
+                                build_box.sort();
+                                if build_box.is_empty() {
+                                    build_box.push("(nothing)".to_string());
+                                }
+                                format!("{} <- {}", name(&build.spec), build_box.join(", "))
+                            })
+                            .collect();
+                        builds.sort();
+                        builds
+                    })
+                    .collect()
+            })
+            .map_err(|e| e.to_string());
+
+        let run = ShadowRun {
+            eager_breakers,
+            breakers,
+            used,
+            builds,
+            first_builds,
+            built_on_first,
+            extras,
+            plan,
+        };
+        let extras = match (run.extras.iter().min(), run.extras.iter().max()) {
+            (Some(min), Some(max)) => format!("{min}..{max}"),
+            _ => "-".to_string(),
+        };
+        let result = match &run.plan {
+            Ok(phases) => format!("ok phases={}", phases.len()),
+            Err(e) => format!("error {e}"),
+        };
+        eprintln!(
+            "SHADOW-EXP {case} breakers={} builds={} first_builds={} eager_breakers={} used={} built_on_first={} extras={extras} result={result}",
+            run.breakers,
+            run.builds,
+            run.first_builds,
+            run.eager_breakers,
+            run.used,
+            run.built_on_first,
+        );
+        if let Ok(phases) = &run.plan {
+            for (i, phase) in phases.iter().enumerate() {
+                eprintln!("SHADOW-EXP-PLAN {case} phase {i}: {}", phase.join(" | "));
+            }
+        }
+        run
+    }
+
+    /// No cycle: "p" needs "c", and "c" has a replace_on_cycle spec.
+    const SHADOW_ACYCLIC: &[ShadowPkg] = &[("c", &[], &[], Some(&[])), ("p", &["c"], &[], None)];
+
+    /// No cycle, one level deeper: "top" -> "x" -> "y", and "y" has a replace_on_cycle spec.
+    const SHADOW_CHAIN3: &[ShadowPkg] = &[
+        ("y", &[], &[], Some(&[])),
+        ("x", &["y"], &[], None),
+        ("top", &["x"], &[], None),
+    ];
+
+    /// No cycle: "top" -> "x" -> "y" -> "z", and "y" has a replace_on_cycle spec. "y" cannot
+    /// build in the first phase, so its replace_on_cycle spec is ready before it.
+    const SHADOW_CHAIN4: &[ShadowPkg] = &[
+        ("z", &[], &[], None),
+        ("y", &["z"], &[], Some(&[])),
+        ("x", &["y"], &[], None),
+        ("top", &["x"], &[], None),
+    ];
+
+    /// A real cycle: "a" <-> "b", each with a replace_on_cycle spec, and "t" needs "a".
+    const SHADOW_TWO_CYCLE: &[ShadowPkg] = &[
+        ("a", &["b"], &[], Some(&[])),
+        ("b", &["a"], &[], Some(&[])),
+        ("t", &["a"], &[], None),
+    ];
+
+    #[test]
+    fn shadow_exp_acyclic_child_with_breaker() {
+        let dp = shadow_graph(SHADOW_ACYCLIC);
+        let run = shadow_run("acyclic", &dp, "p", &[]);
+
+        // Today: the replace_on_cycle spec of "c" is brought in and built (fetched), though no
+        // cycle exists. No box uses it.
+        assert_eq!(run.eager_breakers, 1);
+        assert_eq!(run.used, 0);
+        assert_eq!(
+            run.plan.unwrap(),
+            vec![
+                vec!["c (prebuilt) <- (nothing)", "c <- (nothing)"],
+                vec!["p <- c"],
+            ],
+        );
+    }
+
+    #[test]
+    fn shadow_exp_chain3_no_cycle() {
+        let dp = shadow_graph(SHADOW_CHAIN3);
+        let run = shadow_run("chain3", &dp, "top", &[]);
+
+        // Today: as with one level, the depth of "y" does not matter.
+        assert_eq!(run.eager_breakers, 1);
+        assert_eq!(run.used, 0);
+        assert_eq!(
+            run.plan.unwrap(),
+            vec![
+                vec!["y (prebuilt) <- (nothing)", "y <- (nothing)"],
+                vec!["x <- y"],
+                vec!["top <- x"],
+            ],
+        );
+    }
+
+    #[test]
+    fn shadow_exp_chain4_no_cycle() {
+        let dp = shadow_graph(SHADOW_CHAIN4);
+        let run = shadow_run("chain4", &dp, "top", &[]);
+
+        // Today: the replace_on_cycle spec of "y" is ready one phase before "y", so "x" gets a
+        // first build with it in the place of "y", and "top" is built once, on that first
+        // build of "x". No cycle exists.
+        assert_eq!(run.eager_breakers, 1);
+        assert_eq!(run.used, 1);
+        assert_eq!(run.first_builds, 1);
+        assert_eq!(run.built_on_first, 1);
+        assert_eq!(
+            run.plan.unwrap(),
+            vec![
+                vec!["y (prebuilt) <- (nothing)", "z <- (nothing)"],
+                vec!["x <- y (prebuilt) [in place of y]", "y <- z"],
+                vec!["top <- x [first build]", "x <- y"],
+            ],
+        );
+    }
+
+    #[test]
+    fn shadow_exp_chain4_no_cycle_breaker_cached() {
+        let dp = shadow_graph(SHADOW_CHAIN4);
+        let cached = [*dp.by_name("y (prebuilt)").unwrap()];
+        let run = shadow_run("chain4-breaker-cached", &dp, "top", &cached);
+
+        // Today: with the replace_on_cycle spec of "y" in the cache, dep_candidate takes it in
+        // the place of "y" whether make_reachable brought it in or not, so "x" gets a first
+        // build in the first phase.
+        assert_eq!(run.eager_breakers, 1);
+        assert_eq!(run.used, 1);
+        assert_eq!(run.first_builds, 1);
+        assert_eq!(
+            run.plan.unwrap(),
+            vec![
+                vec!["x <- y (prebuilt) [in place of y]", "z <- (nothing)"],
+                vec!["top <- x [first build]", "y <- z"],
+                vec!["x <- y"],
+            ],
+        );
+    }
+
+    #[test]
+    fn shadow_exp_two_cycle() {
+        let dp = shadow_graph(SHADOW_TWO_CYCLE);
+        let run = shadow_run("two-cycle", &dp, "t", &[]);
+
+        // Today: both replace_on_cycle specs are brought in, and "a", "b" and "t" are each
+        // built two times.
+        assert_eq!(run.eager_breakers, 2);
+        assert_eq!(
+            run.plan.unwrap(),
+            vec![
+                vec!["a (prebuilt) <- (nothing)", "b (prebuilt) <- (nothing)"],
+                vec![
+                    "a <- b (prebuilt) [in place of b]",
+                    "b <- a (prebuilt) [in place of a]",
+                    "t <- a (prebuilt) [in place of a]",
+                ],
+                vec![
+                    "a <- b [first build]",
+                    "b <- a [first build]",
+                    "t <- a [first build]",
+                ],
+            ],
+        );
+    }
+
+    /// An approximation of the bootstrap cycle of gominimal/pkgs at origin/main of
+    /// 2026-12-02: the 29 packages with a replace_on_cycle spec and the 20 packages they reach,
+    /// with the names in build_deps and runtime_deps read from the text of each build.ncl
+    /// (outputs and subsets dropped, both arms of an arch match kept), and the runtime_deps of
+    /// each inline replace_on_cycle spec. "leaf" needs the 29.
+    const SHADOW_BOOTSTRAP: &[ShadowPkg] = &[
+        (
+            "acl",
+            &[
+                "bash-bootstrap",
+                "binutils",
+                "coreutils",
+                "gawk-bootstrap",
+                "gcc",
+                "grep",
+                "make",
+                "linux_headers",
+                "sed",
+            ],
+            &["attr", "glibc"],
+            Some(&[]),
+        ),
+        (
+            "attr",
+            &[
+                "bash-bootstrap",
+                "binutils",
+                "coreutils",
+                "gawk-bootstrap",
+                "gcc",
+                "glibc",
+                "grep",
+                "make",
+                "linux_headers",
+                "sed",
+            ],
+            &["glibc"],
+            Some(&[]),
+        ),
+        (
+            "bash-bootstrap",
+            &[
+                "bash-bootstrap",
+                "coreutils",
+                "gawk-bootstrap",
+                "grep",
+                "make",
+                "sed",
+                "binutils",
+                "gcc",
+                "linux_headers",
+            ],
+            &["glibc"],
+            Some(&["glibc"]),
+        ),
+        (
+            "binutils",
+            &[
+                "bash-bootstrap",
+                "coreutils",
+                "diffutils",
+                "gawk-bootstrap",
+                "grep",
+                "make",
+                "perl",
+                "sed",
+                "binutils",
+                "gcc",
+                "linux_headers",
+            ],
+            &["glibc", "zlib", "gcc"],
+            Some(&["zlib"]),
+        ),
+        (
+            "bison",
+            &["base", "make", "flex", "m4", "patch", "toolchain"],
+            &["bash", "glibc"],
+            Some(&[]),
+        ),
+        (
+            "bzip2",
+            &["base-bootstrap", "make", "patch", "toolchain"],
+            &["glibc"],
+            Some(&[]),
+        ),
+        (
+            "coreutils",
+            &[
+                "bash-bootstrap",
+                "bzip2",
+                "coreutils",
+                "diffutils",
+                "file",
+                "findutils",
+                "gawk-bootstrap",
+                "grep",
+                "gzip",
+                "make",
+                "perl",
+                "sed",
+                "tar",
+                "xz",
+                "binutils",
+                "gcc",
+                "glibc",
+                "linux_headers",
+                "attr",
+                "libcap",
+            ],
+            &["acl", "glibc", "gmp", "libcap"],
+            Some(&["acl", "glibc", "gmp", "libcap"]),
+        ),
+        (
+            "diffutils",
+            &[
+                "bash-bootstrap",
+                "binutils",
+                "coreutils",
+                "diffutils",
+                "gawk-bootstrap",
+                "gcc",
+                "glibc",
+                "grep",
+                "make",
+                "linux_headers",
+                "sed",
+                "tar",
+            ],
+            &["glibc"],
+            Some(&[]),
+        ),
+        (
+            "file",
+            &[
+                "bash-bootstrap",
+                "tar",
+                "make",
+                "sed",
+                "gawk-bootstrap",
+                "grep",
+                "coreutils",
+                "toolchain",
+                "bzip2",
+            ],
+            &["glibc", "lz4", "xz", "zlib", "zstd", "bzip2"],
+            Some(&[]),
+        ),
+        (
+            "findutils",
+            &[
+                "bash-bootstrap",
+                "binutils",
+                "coreutils",
+                "diffutils",
+                "gawk-bootstrap",
+                "gcc",
+                "glibc",
+                "grep",
+                "make",
+                "linux_headers",
+                "sed",
+                "tar",
+            ],
+            &["glibc"],
+            Some(&[]),
+        ),
+        (
+            "gawk-bootstrap",
+            &["base-bootstrap", "make", "toolchain"],
+            &["glibc", "mpfr"],
+            Some(&[]),
+        ),
+        (
+            "gcc",
+            &[
+                "bash-bootstrap",
+                "bzip2",
+                "coreutils",
+                "diffutils",
+                "file",
+                "findutils",
+                "gawk-bootstrap",
+                "grep",
+                "gzip",
+                "make",
+                "perl",
+                "sed",
+                "tar",
+                "xz",
+                "binutils",
+                "gcc",
+                "glibc",
+                "linux_headers",
+                "gmp",
+                "mpc",
+                "mpfr",
+                "zlib",
+                "zstd",
+            ],
+            &["gmp", "mpc", "mpfr", "zlib", "zstd"],
+            Some(&["gmp", "mpc", "mpfr", "zlib", "zstd"]),
+        ),
+        (
+            "glibc",
+            &[
+                "bash",
+                "bzip2",
+                "coreutils",
+                "diffutils",
+                "file",
+                "findutils",
+                "gawk",
+                "grep",
+                "gzip",
+                "make",
+                "perl",
+                "sed",
+                "tar",
+                "xz",
+                "binutils",
+                "gcc",
+                "glibc",
+                "linux_headers",
+                "bison",
+                "m4",
+                "patch",
+                "python",
+            ],
+            &[],
+            Some(&[]),
+        ),
+        (
+            "gmp",
+            &[
+                "bash-bootstrap",
+                "bzip2",
+                "coreutils",
+                "diffutils",
+                "file",
+                "findutils",
+                "gawk-bootstrap",
+                "grep",
+                "gzip",
+                "make",
+                "perl",
+                "sed",
+                "tar",
+                "xz",
+                "binutils",
+                "gcc",
+                "linux_headers",
+                "m4",
+            ],
+            &["glibc", "gcc"],
+            Some(&[]),
+        ),
+        (
+            "grep",
+            &[
+                "bash-bootstrap",
+                "bzip2",
+                "coreutils",
+                "diffutils",
+                "file",
+                "findutils",
+                "gawk-bootstrap",
+                "grep",
+                "gzip",
+                "make",
+                "perl",
+                "sed",
+                "tar",
+                "xz",
+                "binutils",
+                "gcc",
+                "linux_headers",
+            ],
+            &["pcre2", "glibc"],
+            Some(&["pcre2"]),
+        ),
+        (
+            "gzip",
+            &["base-bootstrap", "make", "toolchain"],
+            &["glibc"],
+            Some(&[]),
+        ),
+        (
+            "libcap",
+            &[
+                "bash-bootstrap",
+                "diffutils",
+                "grep",
+                "make",
+                "sed",
+                "linux_headers",
+                "coreutils",
+                "toolchain",
+            ],
+            &["glibc"],
+            Some(&[]),
+        ),
+        (
+            "linux_headers",
+            &[
+                "bash-bootstrap",
+                "coreutils",
+                "findutils",
+                "grep",
+                "make",
+                "sed",
+                "tar",
+                "xz",
+                "binutils",
+                "gcc",
+                "glibc",
+                "linux_headers",
+            ],
+            &[],
+            Some(&[]),
+        ),
+        (
+            "lz4",
+            &[
+                "bash-bootstrap",
+                "tar",
+                "make",
+                "sed",
+                "grep",
+                "coreutils",
+                "diffutils",
+                "findutils",
+                "toolchain",
+            ],
+            &["glibc"],
+            Some(&[]),
+        ),
+        (
+            "m4",
+            &["base-bootstrap", "make", "toolchain"],
+            &["glibc"],
+            Some(&[]),
+        ),
+        (
+            "make",
+            &[
+                "bash-bootstrap",
+                "bzip2",
+                "coreutils",
+                "diffutils",
+                "file",
+                "findutils",
+                "gawk-bootstrap",
+                "grep",
+                "gzip",
+                "make",
+                "perl",
+                "sed",
+                "tar",
+                "xz",
+                "binutils",
+                "gcc",
+                "linux_headers",
+            ],
+            &["glibc"],
+            Some(&[]),
+        ),
+        (
+            "mpc",
+            &[
+                "bash-bootstrap",
+                "bzip2",
+                "coreutils",
+                "diffutils",
+                "file",
+                "findutils",
+                "gawk-bootstrap",
+                "grep",
+                "gzip",
+                "make",
+                "perl",
+                "sed",
+                "tar",
+                "xz",
+                "binutils",
+                "gcc",
+                "glibc",
+                "linux_headers",
+            ],
+            &["glibc", "gmp", "mpfr"],
+            Some(&[]),
+        ),
+        (
+            "mpfr",
+            &[
+                "bash-bootstrap",
+                "bzip2",
+                "coreutils",
+                "diffutils",
+                "file",
+                "findutils",
+                "gawk-bootstrap",
+                "grep",
+                "gzip",
+                "make",
+                "perl",
+                "sed",
+                "tar",
+                "xz",
+                "binutils",
+                "gcc",
+                "glibc",
+                "linux_headers",
+                "m4",
+            ],
+            &["glibc", "gmp"],
+            Some(&[]),
+        ),
+        (
+            "pcre2",
+            &[
+                "bash-bootstrap",
+                "bzip2",
+                "coreutils",
+                "diffutils",
+                "file",
+                "findutils",
+                "gawk-bootstrap",
+                "grep",
+                "gzip",
+                "make",
+                "perl",
+                "sed",
+                "tar",
+                "xz",
+                "binutils",
+                "gcc",
+                "linux_headers",
+                "zlib",
+            ],
+            &["glibc", "bzip2", "zlib"],
+            Some(&[]),
+        ),
+        (
+            "sed",
+            &[
+                "acl",
+                "bash-bootstrap",
+                "binutils",
+                "coreutils",
+                "findutils",
+                "gawk-bootstrap",
+                "gcc",
+                "glibc",
+                "grep",
+                "linux_headers",
+                "make",
+                "sed",
+                "tar",
+            ],
+            &["acl"],
+            Some(&[]),
+        ),
+        (
+            "tar",
+            &["base-bootstrap", "make", "patch", "toolchain"],
+            &["acl", "glibc", "gzip", "xz"],
+            Some(&["acl", "glibc", "gzip", "xz"]),
+        ),
+        (
+            "xz",
+            &["base-bootstrap", "make", "toolchain"],
+            &["glibc"],
+            Some(&[]),
+        ),
+        (
+            "zlib",
+            &[
+                "bash-bootstrap",
+                "make",
+                "sed",
+                "tar",
+                "coreutils",
+                "toolchain",
+            ],
+            &["glibc"],
+            Some(&[]),
+        ),
+        (
+            "zstd",
+            &[
+                "bash-bootstrap",
+                "coreutils",
+                "diffutils",
+                "file",
+                "sed",
+                "grep",
+                "make",
+                "binutils",
+                "gcc",
+                "linux_headers",
+                "zlib",
+            ],
+            &["glibc", "lz4", "xz", "zlib"],
+            Some(&[]),
+        ),
+        (
+            "perl",
+            &[
+                "bash-bootstrap",
+                "bzip2",
+                "coreutils",
+                "diffutils",
+                "file",
+                "findutils",
+                "gawk-bootstrap",
+                "grep",
+                "gzip",
+                "make",
+                "sed",
+                "tar",
+                "xz",
+                "binutils",
+                "gcc",
+                "linux_headers",
+            ],
+            &["glibc", "zlib"],
+            None,
+        ),
+        (
+            "base",
+            &[],
+            &[
+                "bash",
+                "bzip2",
+                "coreutils",
+                "diffutils",
+                "file",
+                "findutils",
+                "gawk",
+                "grep",
+                "gzip",
+                "os-release",
+                "sed",
+                "tar",
+                "tzdata",
+                "xz",
+            ],
+            None,
+        ),
+        (
+            "flex",
+            &["base-bootstrap", "m4", "make", "toolchain"],
+            &["glibc"],
+            None,
+        ),
+        ("patch", &["base", "make", "toolchain"], &["attr"], None),
+        (
+            "toolchain",
+            &[],
+            &["binutils", "gcc", "glibc", "linux_headers"],
+            None,
+        ),
+        (
+            "bash",
+            &[
+                "bash-bootstrap",
+                "coreutils",
+                "gawk",
+                "grep",
+                "make",
+                "sed",
+                "binutils",
+                "gcc",
+                "linux_headers",
+            ],
+            &["glibc", "ncurses", "readline"],
+            None,
+        ),
+        (
+            "base-bootstrap",
+            &[],
+            &[
+                "bash-bootstrap",
+                "bzip2",
+                "coreutils",
+                "diffutils",
+                "file",
+                "findutils",
+                "gawk-bootstrap",
+                "grep",
+                "gzip",
+                "sed",
+                "tar",
+                "xz",
+            ],
+            None,
+        ),
+        (
+            "gawk",
+            &["base-bootstrap", "make", "toolchain"],
+            &["glibc", "mpfr", "readline"],
+            None,
+        ),
+        (
+            "python",
+            &[
+                "base",
+                "make",
+                "gdbm",
+                "ncurses",
+                "pkgconf",
+                "sqlite",
+                "patch",
+                "toolchain",
+                "util-linux",
+            ],
+            &[
+                "bash",
+                "libffi",
+                "expat",
+                "openssl",
+                "glibc",
+                "zlib",
+                "bzip2",
+                "util-linux",
+                "xz",
+            ],
+            None,
+        ),
+        ("os-release", &["bash-bootstrap", "coreutils"], &[], None),
+        (
+            "tzdata",
+            &["bash-bootstrap", "coreutils", "glibc"],
+            &[],
+            None,
+        ),
+        (
+            "ncurses",
+            &["base-bootstrap", "make", "toolchain"],
+            &["attr", "gcc"],
+            None,
+        ),
+        (
+            "readline",
+            &["base-bootstrap", "make", "toolchain"],
+            &["ncurses"],
+            None,
+        ),
+        (
+            "gdbm",
+            &["base-bootstrap", "make", "toolchain"],
+            &["glibc"],
+            None,
+        ),
+        (
+            "pkgconf",
+            &["base-bootstrap", "make", "toolchain"],
+            &["glibc"],
+            None,
+        ),
+        (
+            "sqlite",
+            &["base-bootstrap", "make", "patch", "toolchain"],
+            &["glibc", "zlib"],
+            None,
+        ),
+        (
+            "util-linux",
+            &["base-bootstrap", "make", "toolchain"],
+            &["glibc"],
+            None,
+        ),
+        (
+            "libffi",
+            &["base-bootstrap", "make", "toolchain"],
+            &["glibc"],
+            None,
+        ),
+        (
+            "expat",
+            &["base-bootstrap", "make", "toolchain"],
+            &["glibc"],
+            None,
+        ),
+        (
+            "openssl",
+            &["base-bootstrap", "perl", "make", "toolchain"],
+            &["glibc"],
+            None,
+        ),
+        (
+            "leaf",
+            &[
+                "acl",
+                "attr",
+                "bash-bootstrap",
+                "binutils",
+                "bison",
+                "bzip2",
+                "coreutils",
+                "diffutils",
+                "file",
+                "findutils",
+                "gawk-bootstrap",
+                "gcc",
+                "glibc",
+                "gmp",
+                "grep",
+                "gzip",
+                "libcap",
+                "linux_headers",
+                "lz4",
+                "m4",
+                "make",
+                "mpc",
+                "mpfr",
+                "pcre2",
+                "sed",
+                "tar",
+                "xz",
+                "zlib",
+                "zstd",
+            ],
+            &[],
+            None,
+        ),
+    ];
+
+    #[test]
+    fn shadow_exp_bootstrap_fixture() {
+        let dp = shadow_graph(SHADOW_BOOTSTRAP);
+        let pkgs: Vec<BuildSpecRef> = SHADOW_BOOTSTRAP
+            .iter()
+            .filter(|pkg| pkg.0 != "leaf")
+            .map(|pkg| *dp.by_name(pkg.0).unwrap())
+            .collect();
+        let breakers: Vec<BuildSpecRef> = dp
+            .iter()
+            .filter_map(|(_, spec)| spec.replace_on_cycle)
+            .collect();
+        assert_eq!(pkgs.len(), 49);
+        assert_eq!(breakers.len(), 29);
+
+        // Nothing cached. Today make_reachable brings in all 29 replace_on_cycle specs.
+        let cold = shadow_run("bootstrap-cold", &dp, "leaf", &[]);
+        assert_eq!(cold.eager_breakers, 29);
+
+        // Only the 29 replace_on_cycle specs cached.
+        let seeds = shadow_run("bootstrap-cold-seeds-cached", &dp, "leaf", &breakers);
+        assert_eq!(seeds.eager_breakers, 29);
+
+        // Everything cached but one package with a replace_on_cycle spec. Today its
+        // replace_on_cycle spec is always brought in.
+        for (name, ..) in SHADOW_BOOTSTRAP.iter().filter(|pkg| pkg.3.is_some()) {
+            let missing = *dp.by_name(name).unwrap();
+            let rest: Vec<BuildSpecRef> = pkgs.iter().copied().filter(|b| *b != missing).collect();
+            let run = shadow_run(&format!("bootstrap-all-but-{name}"), &dp, "leaf", &rest);
+            assert_eq!(run.eager_breakers, 1, "{name}");
+
+            let with_seeds: Vec<BuildSpecRef> = rest.iter().chain(&breakers).copied().collect();
+            let run = shadow_run(
+                &format!("bootstrap-all-but-{name}-seeds-cached"),
+                &dp,
+                "leaf",
+                &with_seeds,
+            );
+            assert_eq!(run.eager_breakers, 1, "{name}");
+        }
+    }
 }
