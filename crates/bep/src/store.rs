@@ -2686,14 +2686,24 @@ access: 1 entries
             Err(StoreError::InvalidId(_))
         ));
         #[cfg(not(all(target_os = "linux", feature = "secret-service")))]
-        assert_eq!(HostStore.place(), "the keychain store");
+        assert_eq!(
+            HostStore.place(),
+            if cfg!(target_os = "linux") {
+                "Secret Service"
+            } else {
+                "the keychain store"
+            }
+        );
         #[cfg(all(target_os = "linux", feature = "secret-service"))]
         assert_eq!(
             HostStore.place(),
-            format!(
-                "Secret Service or the encrypted file store in {}",
-                paths::minimal_data_dir().as_utf8_path().join("secrets")
-            )
+            match paths::try_minimal_data_dir() {
+                Some(data) => format!(
+                    "Secret Service or the encrypted file store in {}",
+                    data.as_utf8_path().join("secrets")
+                ),
+                None => "Secret Service".to_owned(),
+            }
         );
         assert_eq!(store.kept("claude").unwrap(), None);
         assert_eq!(Kept::SecretService.to_string(), "Secret Service");
@@ -2753,7 +2763,7 @@ access: 1 entries
         assert_eq!(
             err.to_string(),
             format!(
-                "the encrypted file store refused to read the secret: other users can read or write {dir} (mode 0755). Run `chmod 700 {dir}`, then run the command again",
+                "the encrypted file store refused to read the secret: other users can read or write {dir} (mode 0755). Run `chmod 700 '{dir}'`, then run the command again",
                 dir = dir.display()
             )
         );

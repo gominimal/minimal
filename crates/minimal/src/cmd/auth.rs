@@ -516,7 +516,7 @@ fn note_file_store(keychain: &dyn Keychain, err: &mut (dyn Write + Send)) -> any
     if let Ok(Some(dir)) = keychain.file_store() {
         writeln!(
             err,
-            "This session has no default Secret Service keyring, so the GitHub sign-in is in the encrypted file store in {}.",
+            "This session has no Secret Service keyring to hold the GitHub sign-in, so it is in the encrypted file store in {}.",
             dir.display()
         )?;
     }
@@ -1980,7 +1980,7 @@ mod tests {
         assert_eq!(out, "Signed in to GitHub as octocat.\n");
         assert!(
             err.ends_with(
-                "This session has no default Secret Service keyring, so the GitHub sign-in is in the encrypted file store in /home/u/.local/share/minimal/secrets.\n"
+                "This session has no Secret Service keyring to hold the GitHub sign-in, so it is in the encrypted file store in /home/u/.local/share/minimal/secrets.\n"
             ),
             "{err}"
         );

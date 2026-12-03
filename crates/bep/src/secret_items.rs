@@ -747,8 +747,9 @@ impl<S: Items, F: Items> Items for HostItems<S, F> {
     ) -> Result<Place, Cause> {
         match self.service.store_placed(label, attributes, secret) {
             Err(cause) if falls_back(Call::Write, &cause) => {
+                let place = self.files.store_placed(label, attributes, secret)?;
                 tracing::info!(cause = %cause, "stored an item in the encrypted file store, because this session has no Secret Service to hold it");
-                self.files.store_placed(label, attributes, secret)
+                Ok(place)
             }
             answer => answer,
         }

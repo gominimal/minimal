@@ -14,7 +14,9 @@
 //!
 //! - It protects an item file that leaves the host alone: a stray copy, a
 //!   backup of the directory without the identity file, a paste. Without
-//!   the identity, the file gives up no label, attribute or value.
+//!   the identity, the file's content gives up no label, attribute or
+//!   value. Its name is a hash of the attributes with no key, so someone
+//!   who guesses an item's attributes can confirm that the item exists.
 //! - It does not protect against someone who reads the whole home
 //!   directory, or a program that runs as the user. The identity is there,
 //!   and it decrypts every item. For that reader, the store is as open as
@@ -174,7 +176,7 @@ impl AgeItems {
         let mode = meta.mode() & 0o7777;
         if mode & 0o077 != 0 {
             return Err(Cause::Files(format!(
-                "other users can read or write {path} (mode {mode:04o}). Run `chmod {want} {path}`, then run the command again",
+                "other users can read or write {path} (mode {mode:04o}). Run `chmod {want} '{path}'`, then run the command again",
                 path = path.display(),
                 want = want.mode()
             )));
@@ -197,9 +199,12 @@ impl AgeItems {
     }
 
     /// The item files, in the order of their names. None when the
-    /// directory is not there.
+    /// directory is not there, and none on a host with no place for it:
+    /// such a store holds nothing, so a read of it finds nothing.
     fn entries(&self) -> Result<Vec<PathBuf>, Cause> {
-        let dir = &self.home()?.dir;
+        let Some(Home { dir, .. }) = &self.home else {
+            return Ok(Vec::new());
+        };
         if self.private(dir, Kind::Directory)?.is_none() {
             return Ok(Vec::new());
         }
@@ -358,7 +363,9 @@ impl AgeItems {
     /// file is there. This reads one file, and no other file's damage
     /// stops it.
     fn exact(&self, attributes: &[(&str, &str)]) -> Result<Option<Item>, Cause> {
-        let home = self.home()?;
+        let Some(home) = &self.home else {
+            return Ok(None);
+        };
         if self.private(&home.dir, Kind::Directory)?.is_none() {
             return Ok(None);
         }
@@ -366,7 +373,16 @@ impl AgeItems {
         if self.private(&path, Kind::File)?.is_none() {
             return Ok(None);
         }
-        self.open(&self.identity_of_items()?, &path).map(Some)
+        let item = self.open(&self.identity_of_items()?, &path)?;
+        // The name says which item the file holds. A file under another
+        // item's name, as a restore can leave, is not that item.
+        if item.attributes != sorted(attributes) {
+            return Err(Cause::Files(format!(
+                "{} holds another item than its name says",
+                path.display()
+            )));
+        }
+        Ok(Some(item))
     }
 
     /// The first item under `attributes`: the one with these attributes
@@ -789,7 +805,7 @@ mod tests {
 
         set_mode(&store.dir, 0o750);
         let refusal = format!(
-            "other users can read or write {dir} (mode 0750). Run `chmod 700 {dir}`, then run the command again",
+            "other users can read or write {dir} (mode 0750). Run `chmod 700 '{dir}'`, then run the command again",
             dir = store.dir.display()
         );
         assert_eq!(text(items.lookup(ONE)), refusal);
@@ -800,7 +816,7 @@ mod tests {
 
         set_mode(&item, 0o604);
         let refusal = format!(
-            "other users can read or write {item} (mode 0604). Run `chmod 600 {item}`, then run the command again",
+            "other users can read or write {item} (mode 0604). Run `chmod 600 '{item}'`, then run the command again",
             item = item.display()
         );
         assert_eq!(text(items.lookup(ONE)), refusal);
@@ -811,7 +827,7 @@ mod tests {
         assert_eq!(
             text(items.lookup(ONE)),
             format!(
-                "other users can read or write {identity} (mode 0640). Run `chmod 600 {identity}`, then run the command again",
+                "other users can read or write {identity} (mode 0640). Run `chmod 600 '{identity}'`, then run the command again",
                 identity = store.identity.display()
             )
         );
@@ -882,6 +898,16 @@ mod tests {
         let foreign = encrypt(&new_identity(), b"{}\nvalue").unwrap();
         std::fs::write(&damaged, foreign).unwrap();
         assert_eq!(text(items.lookup(ONE)), refusal);
+
+        // A whole item under another item's file name is not that item.
+        std::fs::copy(store.dir.join(file_name(TWO)), &damaged).unwrap();
+        assert_eq!(
+            text(items.lookup(ONE)),
+            format!(
+                "{} holds another item than its name says",
+                damaged.display()
+            )
+        );
     }
 
     // With items and no identity, nothing is read and nothing is written:
@@ -931,14 +957,16 @@ mod tests {
     }
 
     #[test]
-    fn a_host_with_no_home_directory_fails_each_call() {
+    fn a_host_with_no_home_directory_holds_nothing_and_takes_no_write() {
         let items = AgeItems {
             home: None,
             uid: effective_uid(),
         };
         let refusal =
             "the encrypted file store has no directory, because this user has no home directory";
-        assert_eq!(text(items.lookup(ONE)), refusal);
+        assert_eq!(items.lookup(ONE).unwrap(), None);
+        assert_eq!(items.attribute_values(ONE, "id").unwrap(), [""; 0]);
+        assert_eq!(items.clear(ONE).unwrap(), 0);
         assert_eq!(text(items.store("one", ONE, b"1")), refusal);
         assert_eq!(items.dir(), None);
     }

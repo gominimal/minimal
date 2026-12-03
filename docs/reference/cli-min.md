@@ -1217,7 +1217,9 @@ directory. `min` asks for no passphrase, because a headless host has nobody
 to type one. So the encryption has these limits:
 
 - It protects an item file that leaves the host without the identity file,
-  such as a stray copy or a backup of the directory alone.
+  such as a stray copy or a backup of the directory alone. A file's name is a
+  hash of the item's name and kind. Someone who guesses the name of a secret
+  can tell from the file name that the store holds it.
 - It does not protect against anyone who can read your home directory, or
   against a program that runs as your user. The identity file is there, and
   it decrypts every item.

@@ -805,7 +805,7 @@ pub(crate) fn run_set_with_rule(
     if let (Some(target), Ok(Some(Kept::Files(dir)))) = (target, store.kept(&args.id)) {
         writeln!(
             target.notice,
-            "This session has no default Secret Service keyring, so {} is in the encrypted file store in {}.",
+            "This session has no Secret Service keyring to hold {}, so it is in the encrypted file store in {}.",
             args.id,
             dir.display()
         )?;
@@ -1649,7 +1649,7 @@ mod tests {
         assert_eq!(out, b"claude\n");
         assert_eq!(
             String::from_utf8(notice).unwrap(),
-            "This session has no default Secret Service keyring, so claude is in the encrypted \
+            "This session has no Secret Service keyring to hold claude, so it is in the encrypted \
              file store in /home/u/.local/share/minimal/secrets.\n"
         );
 
