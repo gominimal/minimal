@@ -678,6 +678,67 @@ established for its disk/log/env/system helpers.
   disk/log/env/system helpers landed there with the host-bundle unit; this
   unit moves the remaining net/procs/power) — the crate rule holds at
   series end.
+<<<<<<< HEAD
+=======
+- **R5.6**: Wherever a bundle records an argv whose element boundaries are
+  known — the `argv` of an exec event in `sessions/<box>/events.jsonl`
+  (R6.7), a `proc.txt` or `process-tree.txt` row read from
+  `/proc/<pid>/cmdline`, and the exec record of R5.9 — it shall keep,
+  element by element, only:
+  - element 0, the command name, after the free-text scrub (R5.8);
+  - a flag name: `--[a-z0-9][a-z0-9-]{0,31}` that the free-text scrub leaves
+    unchanged (so no token prefix), or `-X` with `X` one ASCII letter.
+    For `--name=value` the name and its `=` are kept and the value is
+    judged alone by R5.7; for `-Xrest` the `-X` is kept and `rest` is
+    masked whole. `-` and a digit open a number, not a flag: the element is
+    a value, kept only when R5.7 keeps it;
+  - `--`, after which every element is a value;
+  - a value R5.7 keeps.
+
+  Every other element, or the part of one named above, shall be replaced by
+  `<redacted:len=N>`, N the length R1.5's placeholder records. The rule is
+  default-deny: what is not provably one of these shapes is masked. A shell
+  script given as an element (the script of `sh -c`) is a value like any
+  other and is masked whole. The masked argv has as many elements as the
+  argv. Where the boundaries are lost (a `ps` row), the row shall carry the
+  command name and `<argv withheld: boundaries unknown>` in place of the
+  arguments.
+- **R5.7**: A value shall be kept only when it is an integer of one to three
+  ASCII digits with an optional leading `-`, or exactly one of `-`,
+  `true`, `false`, `yes`, `no`, `on`, `off`. Each kept shape is a
+  public set of at most 2,220 members (an integer is kept as written, leading
+  zeros included), so a kept value tells under 12 bits. A kept value is shown
+  as it is: a secret of one to three digits (a PIN after a flag) is not
+  masked. A placeholder gives its value's length, and for `-Xrest` the
+  letter `X`, so a value that opens with `-` and a letter shows that one
+  letter. Two kept positions are not small sets and are stated as residual
+  risk, each pinned by a test so a change to it is noticed: a secret typed as
+  a lowercase flag name, and a secret typed as the command itself.
+- **R5.8**: Free text — log tails, the telemetry spool, the kernel boot line,
+  the panic extract, and any string in a bundle that is not an argv element —
+  shall keep the list scrub (`scrub_secrets`): a header's value under a
+  credential name, URL userinfo, the known token prefixes, a `key=value`
+  under a sensitive key, and the value after a sensitive long flag. A command
+  line whose boundaries are lost and that is no process row (the kernel boot
+  line) keeps the fail-closed `key=value` rule.
+- **R5.9**: The daemon's own exec record — the `command` field of the daemon
+  log's `exec request` record and of the `exec` span in the telemetry spool
+  — shall be masked by R5.6 when a bundle is built, parsed back to its argv
+  by the request forms the daemon logs: the words of `min://argv`, the
+  `argv` of `min://exec` (its `mode` kept when it names a mode, its
+  `timeout_secs` judged by R5.7, any other member masking the payload
+  whole), and a framed `min://task/run`, whose task name is element 0 and
+  whose args follow it (its cwd judged by R5.7). A bare `min://task/run
+  <task>` keeps its task name as a command, unless the payload holds
+  whitespace: that is a command line with no boundaries, masked whole. An
+  exec id
+  (`min://exec/attach`, `/output`, `/wait`) is kept when it is
+  UUID-shaped. Any other form — a shell command, a package build, a check, a
+  payload that does not parse — shall have its payload masked whole, and a
+  command outside the `min://` scheme is masked whole. The on-disk log and
+  the telemetry export are not changed: they keep the list scrub they are
+  written with.
+>>>>>>> f4770fa (fix(diagnostics): close what the review of the argv mask left open (#3922))
 
 **Proof Artifacts:**
 
