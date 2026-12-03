@@ -1544,6 +1544,15 @@ pub enum GrantNotDelivered {
         /// The minimal.toml table that declares the grant.
         table: String,
     },
+    /// The item is a stored-secret service's, and the rule for it registers
+    /// other authorities or another injection form than the service does
+    /// (BEP-104), so the item is not the service's secret.
+    ServiceRuleDiffers {
+        /// The grant's name.
+        grant: String,
+        /// The item, which is the service's name.
+        item: String,
+    },
     /// The reference reads the host's native store, and that store cannot
     /// be used on this host, so the proxy could read no value for it.
     StoreUnavailable {
@@ -1610,6 +1619,13 @@ impl std::fmt::Display for GrantNotDelivered {
                 "Cannot create the box: no sealed value was made for the secret \
                  {grant}, so {grant} would be empty in the box. No box was created."
             ),
+            Self::NoStoreRule { grant, item, .. } if is_stored_service(item) => write!(
+                f,
+                "Cannot create the box: the secret {grant} reads the item {item} from the \
+                 host's secret store, and no rule in [secret-store-rules] in your config.toml \
+                 names that item. Run `min secret set {item} --service {item}` to store the \
+                 item and write its rule."
+            ),
             Self::NoStoreRule { grant, item, table } => write!(
                 f,
                 "Cannot create the box: the secret {grant} in {declared} \
@@ -1618,6 +1634,13 @@ impl std::fmt::Display for GrantNotDelivered {
                  it, or remove the secret from {remove}. Run `min dirs` to find config.toml.",
                 declared = declared_in(table),
                 remove = remove_from(table),
+            ),
+            Self::ServiceRuleDiffers { grant, item } => write!(
+                f,
+                "Cannot create the box: the secret {grant} is the service {item}, and the \
+                 rule for {item} in [secret-store-rules] in your config.toml registers other \
+                 hosts or another injection form than the service. Run `min secret set {item} \
+                 --service {item}` to replace the rule."
             ),
             Self::StoreUnavailable {
                 grant,
@@ -1630,6 +1653,14 @@ impl std::fmt::Display for GrantNotDelivered {
                  item {item} from the host's secret store, and this host cannot use that \
                  store. {reason}",
                 declared = declared_in(table),
+            ),
+            Self::ItemNotStored {
+                grant, item, place, ..
+            } if is_stored_service(item) => write!(
+                f,
+                "Cannot create the box: the secret {grant} reads the item {item} from the \
+                 host's secret store, and no secret named {item} is stored in {place}. Run \
+                 `min secret set {item} --service {item}`, then create the box again."
             ),
             Self::ItemNotStored {
                 grant,
@@ -1671,6 +1702,64 @@ impl std::fmt::Display for GrantNotDelivered {
 }
 
 impl std::error::Error for GrantNotDelivered {}
+
+/// Whether `item` is the name of a Service Library entry whose secret is a
+/// stored value, so `min secret set <item> --service <item>` supplies it.
+fn is_stored_service(item: &str) -> bool {
+    use boxes::core::services::{ServiceSecret, service};
+    service(item).is_some_and(|entry| matches!(entry.secret, ServiceSecret::Store { .. }))
+}
+
+/// BEP-104: where a store reference is a stored-secret service's own grant,
+/// the rule for its item must register what the service does. A rule with an
+/// authority the service lacks, or another injection form, is refused. A rule
+/// that lacks authorities of the service is used as written, and the missing
+/// ones are returned for the person to see.
+fn check_service_rule(
+    grant: &str,
+    item: &str,
+    rule: &boxes::core::bep::StoreRuleConfig,
+) -> Result<Vec<String>, GrantNotDelivered> {
+    use boxes::core::services::{ServiceSecret, service};
+    let Some(entry) = service(item) else {
+        return Ok(Vec::new());
+    };
+    let ServiceSecret::Store {
+        authorities,
+        header,
+        prefix,
+    } = entry.secret
+    else {
+        return Ok(Vec::new());
+    };
+    if entry.env != Some(grant) {
+        return Ok(Vec::new());
+    }
+    let same_form = rule.header.as_deref() == Some(header)
+        && rule.prefix.as_deref() == prefix
+        && rule.basic_auth.is_none();
+    let foreign = rule.authorities.iter().any(|have| {
+        !authorities
+            .iter()
+            .any(|want| want.eq_ignore_ascii_case(have))
+    });
+    if !same_form || foreign {
+        return Err(GrantNotDelivered::ServiceRuleDiffers {
+            grant: grant.to_owned(),
+            item: item.to_owned(),
+        });
+    }
+    Ok(authorities
+        .iter()
+        .filter(|want| {
+            !rule
+                .authorities
+                .iter()
+                .any(|have| have.eq_ignore_ascii_case(want))
+        })
+        .map(|want| (*want).to_owned())
+        .collect())
+}
 
 /// Where the session entry `entry` of the project declares its grants, as
 /// a refusal names it: the minimal.toml table of the layer that set the
@@ -3694,6 +3783,21 @@ fn accept_store_references_in(
                 }
                 .into());
             };
+            // BEP-104: the rule is used as written. A host it lacks is logged.
+            let missing = if reference.store == boxes::core::bep::NATIVE_STORE {
+                check_service_rule(&grant, reference.id, rule).inspect_err(|_| {
+                    checked.push(format!("{item}: the rule differs from the service"));
+                })?
+            } else {
+                Vec::new()
+            };
+            if !missing.is_empty() {
+                tracing::warn!(
+                    %item,
+                    missing = %missing.join(", "),
+                    "the rule for the service's item lacks authorities of the service"
+                );
+            }
             match store_consent(rule, can_ask) {
                 StoreConsent::Allow => {}
                 StoreConsent::Deny if rule.action == Some(boxes::core::bep::StoreAction::Ask) => {
@@ -8962,6 +9066,124 @@ mod tests {
             jtis.push(read.jti.expect("the handle has a jti"));
         }
         assert_ne!(jtis[0], jtis[1], "each member is its own handle");
+    }
+
+    /// The service's own grant: `CLAUDE_CODE_OAUTH_TOKEN` reading the item
+    /// `anthropic-oauth-token`.
+    fn service_grant() -> boxes::core::bep::SecretGrants {
+        boxes::core::bep::SecretGrants::from([(
+            "CLAUDE_CODE_OAUTH_TOKEN".into(),
+            store_reference("anthropic-oauth-token"),
+        )])
+    }
+
+    fn service_rule(authorities: &[&str], prefix: Option<&str>) -> boxes::core::bep::StoreRules {
+        boxes::core::bep::StoreRules::from([(
+            "anthropic-oauth-token".into(),
+            boxes::core::bep::StoreRuleConfig {
+                store: None,
+                authorities: authorities.iter().map(|a| (*a).to_owned()).collect(),
+                header: Some("Authorization".into()),
+                prefix: prefix.map(str::to_owned),
+                basic_auth: None,
+                action: None,
+            },
+        )])
+    }
+
+    // BEP-104: a derived grant whose item, rule or sign-in the user lacks
+    // refuses the creation with exit 3 and names the command that supplies it.
+    #[test]
+    fn derived_grant_without_credential_names_command() {
+        let egress = egress_of(&["api.anthropic.com", "evil.example"]);
+        let accept = |store: &dyn bep::store::SecretStore, rules: &boxes::core::bep::StoreRules| {
+            accept_store_references_in(
+                &service_grant(),
+                boxes::NetworkMode::OwnIp,
+                Some(&egress),
+                rules,
+                false,
+                &mut never_ask,
+                store,
+                boxes::core::bep::SESSION_SECRETS_TABLE,
+            )
+        };
+        let command = "`min secret set anthropic-oauth-token --service anthropic-oauth-token`";
+        // No rule.
+        let err = accept(
+            &bep::store::MemorySecretStore::default(),
+            &boxes::core::bep::StoreRules::new(),
+        )
+        .expect_err("no rule");
+        let text = err
+            .downcast_ref::<GrantNotDelivered>()
+            .expect("exit 3")
+            .to_string();
+        assert!(text.contains(command), "{text}");
+        // A rule, and no item.
+        let rules = service_rule(&["api.anthropic.com"], Some("Bearer "));
+        let err = accept(&bep::store::MemorySecretStore::default(), &rules).expect_err("no item");
+        let text = err
+            .downcast_ref::<GrantNotDelivered>()
+            .expect("exit 3")
+            .to_string();
+        assert!(text.contains(command), "{text}");
+        // A rule that registers another host, or another form, is not the
+        // service's secret.
+        for rules in [
+            service_rule(&["api.anthropic.com", "evil.example"], Some("Bearer ")),
+            service_rule(&["api.anthropic.com"], None),
+        ] {
+            let err = accept(&EveryItemStore, &rules).expect_err("a different rule");
+            let refused = err.downcast_ref::<GrantNotDelivered>().expect("exit 3");
+            assert!(
+                matches!(refused, GrantNotDelivered::ServiceRuleDiffers { .. }),
+                "{refused}"
+            );
+            assert!(refused.to_string().contains(command), "{refused}");
+        }
+        // The GitHub sign-in names `min auth login` (BEP-003).
+        let github = boxes::core::bep::SecretGrants::from([(
+            "GH_TOKEN".into(),
+            boxes::core::bep::SecretGrant {
+                source: boxes::core::bep::GrantSource::Broker,
+                scopes: vec!["github:user-token".into()],
+                mode: None,
+            },
+        )]);
+        let err = boxes::core::bep::require_sign_in(&github, false).expect_err("no sign-in");
+        assert!(err.to_string().contains("`min auth login`"), "{err}");
+    }
+
+    // BEP-104: a rule that lacks an authority of the service is used as
+    // written, and the missing authority is found.
+    #[test]
+    fn derived_grant_uses_rule_as_written_and_names_missing_authority() {
+        let rules = service_rule(&[], Some("Bearer "));
+        let rule = &rules["anthropic-oauth-token"];
+        let missing = check_service_rule("CLAUDE_CODE_OAUTH_TOKEN", "anthropic-oauth-token", rule)
+            .expect("a rule that only lacks a host is not refused");
+        assert_eq!(missing, ["api.anthropic.com"]);
+        // The rule stands: the creation accepts it as it is.
+        let egress = egress_of(&["api.anthropic.com"]);
+        let accepted = accept_store_references_in(
+            &service_grant(),
+            boxes::NetworkMode::OwnIp,
+            Some(&egress),
+            &rules,
+            false,
+            &mut never_ask,
+            &EveryItemStore,
+            boxes::core::bep::SESSION_SECRETS_TABLE,
+        )
+        .expect("accepted as written");
+        assert_eq!(accepted, rules);
+        // A grant that is not the service's own is checked by no rule.
+        assert!(
+            check_service_rule("OTHER", "anthropic-oauth-token", rule)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     /// BEP-035: a store reference that no rule names is refused at

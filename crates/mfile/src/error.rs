@@ -120,6 +120,20 @@ pub enum Error {
         first: String,
         second: String,
     },
+    /// A grant that a service in `network.uses` derives has the variable
+    /// name of a `client_env` entry of `[secrets]` (BEP-103). Carries the
+    /// variable and the service. Exits 3.
+    DerivedGrantConflictsWithClientEnv {
+        variable: String,
+        service: String,
+    },
+    /// One variable name is delivered as a plain value and as a sealed grant
+    /// (BOX-243). Carries the name, and what delivers each. Exits 3.
+    OneNameTwoDeliveries {
+        name: String,
+        plain: String,
+        sealed: String,
+    },
     /// A layer sets `vars` or `vars_lenient` as one of its own keys
     /// (BOX-206). Carries the key, the table that sets it (`None` for the
     /// top level of a loadout file) and the file. Exits 3.
@@ -309,6 +323,8 @@ impl Error {
             | Error::ConstraintViolated { .. }
             | Error::BoxType(_)
             | Error::LoadoutVarConflict { .. }
+            | Error::DerivedGrantConflictsWithClientEnv { .. }
+            | Error::OneNameTwoDeliveries { .. }
             | Error::RetiredVarKey { .. }
             | Error::VarSetTwice { .. }
             | Error::InvalidVarName { .. }
@@ -619,6 +635,22 @@ impl fmt::Display for Error {
                 // The first layer starts a sentence. `second` is mid-sentence.
                 sentence_start(first)
             ),
+            Error::DerivedGrantConflictsWithClientEnv { variable, service } => write!(
+                f,
+                "The service {service} in network.uses gives the box a sealed secret under \
+                 the name {variable}, and [secrets] already copies {variable} from your \
+                 environment with source = \"client_env\". Remove the {variable} entry from \
+                 [secrets], or remove {service} from network.uses."
+            ),
+            Error::OneNameTwoDeliveries {
+                name,
+                plain,
+                sealed,
+            } => write!(
+                f,
+                "The name {name} is delivered two ways: {plain} gives it as a plain value, \
+                 and {sealed} gives it as a sealed secret. Keep one of them."
+            ),
             Error::RetiredVarKey {
                 key, table, file, ..
             } => match table {
@@ -769,6 +801,8 @@ impl std::error::Error for Error {
             // once.
             Error::BoxType(_) => None,
             Error::LoadoutVarConflict { .. } => None,
+            Error::DerivedGrantConflictsWithClientEnv { .. } => None,
+            Error::OneNameTwoDeliveries { .. } => None,
             Error::RetiredVarKey { .. } => None,
             Error::VarSetTwice { .. } => None,
             Error::InvalidVarName { .. } => None,

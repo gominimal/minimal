@@ -537,6 +537,22 @@ pub struct Expansion {
     /// with the layer that carried it, in layer order. The caller warns
     /// about each one. Never in the spec bytes or the report.
     pub ignored_sections: Vec<(String, Origin)>,
+    /// The sealed grants that a service in `network.uses` derived (BEP-103),
+    /// in service order, and each one that a declared grant of the same
+    /// variable beat.
+    pub derived_grants: Vec<DerivedGrant>,
+}
+
+/// A `[secrets]` grant that a service of `network.uses` derived (BEP-103).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedGrant {
+    /// The variable the grant is delivered under.
+    pub variable: String,
+    /// The service that derived it.
+    pub service: String,
+    /// Whether a declared `broker` or `store` entry of the same variable beat
+    /// the derived grant, so none was added (BEP-103, BOX-243).
+    pub declared_instead: bool,
 }
 
 impl Expansion {
@@ -639,6 +655,9 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
     let mut expansion = fold(&ordered);
     merge_vars(entry, &ordered, &layers.host_vars, &mut expansion)?;
     secret_name_warnings(entry, loadouts, &mut expansion);
+    // BEP-103: each service of `network.uses` that has a secret form derives
+    // one grant, before the store references take the client's authorities.
+    derive_service_grants(&mut expansion)?;
     // BOX-071: the store references carry the client's authorities, so
     // the daemon projects the same `secret_grants` from the spec it
     // receives. The omitted values the digest binds are filled by the
@@ -651,6 +670,141 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
     check_keys(entry, &expansion)?;
     check_file_exports(entry, &expansion)?;
     Ok(expansion)
+}
+
+/// Derives one `[secrets]` grant for each service of `network.uses` that has
+/// a secret form, under the variable of its library entry (BEP-103). A
+/// derived grant is a requirement as a declared one is. For a stored secret
+/// it is a store reference to the item named for the service, in the host's
+/// store. For a module's secret it is the module's broker grant at the
+/// breadth of the sign-in, `github:user-token`.
+///
+/// - A `broker` or `store` entry of the same variable is declared, and beats
+///   the derived grant: none is derived, and the service still adds its hosts.
+/// - A `client_env` entry of the variable is refused.
+/// - A variable that `env_vars` also sets is refused (BOX-243).
+///
+/// # Errors
+///
+/// [`Error::DerivedGrantConflictsWithClientEnv`] and
+/// [`Error::OneNameTwoDeliveries`]. Both exit 3.
+fn derive_service_grants(expansion: &mut Expansion) -> Result<(), Error> {
+    use boxes::core::services::{ServiceSecret, service};
+    let uses: Vec<String> = expansion
+        .spec
+        .get("network")
+        .and_then(toml::Value::as_table)
+        .and_then(|network| network.get("uses"))
+        .and_then(toml::Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let plain_names: Vec<String> = expansion
+        .spec
+        .get(ENV_VARS_KEY)
+        .and_then(toml::Value::as_table)
+        .map(|vars| vars.keys().cloned().collect())
+        .unwrap_or_default();
+    // BOX-243: one name, one delivery, for the grants the layers declare.
+    if let Some(secrets) = expansion
+        .spec
+        .get("secrets")
+        .and_then(toml::Value::as_table)
+    {
+        for (name, grant) in secrets {
+            if plain_names.contains(name) {
+                return Err(Error::OneNameTwoDeliveries {
+                    name: name.clone(),
+                    plain: "[env_vars]".to_owned(),
+                    sealed: format!(
+                        "a `{}` entry of [secrets]",
+                        grant
+                            .get("source")
+                            .and_then(toml::Value::as_str)
+                            .unwrap_or("secrets")
+                    ),
+                });
+            }
+        }
+    }
+    for name in uses {
+        let Some(entry) = service(&name) else {
+            continue;
+        };
+        let Some(variable) = entry.env else {
+            continue;
+        };
+        let grant = match entry.secret {
+            ServiceSecret::Store { .. } => {
+                let mut grant = toml::Table::new();
+                grant.insert("source".to_owned(), "store".into());
+                grant.insert("store".to_owned(), boxes::core::bep::NATIVE_STORE.into());
+                grant.insert("id".to_owned(), entry.name.into());
+                grant
+            }
+            ServiceSecret::Module { module } if module == "github" => {
+                let mut grant = toml::Table::new();
+                grant.insert("source".to_owned(), "broker".into());
+                grant.insert(
+                    "scopes".to_owned(),
+                    toml::Value::Array(vec!["github:user-token".into()]),
+                );
+                grant
+            }
+            ServiceSecret::Module { .. } | ServiceSecret::None => continue,
+        };
+        let declared = expansion
+            .spec
+            .get("secrets")
+            .and_then(toml::Value::as_table)
+            .and_then(|secrets| secrets.get(variable))
+            .and_then(|grant| grant.get("source"))
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned);
+        match declared.as_deref() {
+            Some("client_env") => {
+                return Err(Error::DerivedGrantConflictsWithClientEnv {
+                    variable: variable.to_owned(),
+                    service: name,
+                });
+            }
+            Some(_) => {
+                expansion.derived_grants.push(DerivedGrant {
+                    variable: variable.to_owned(),
+                    service: name,
+                    declared_instead: true,
+                });
+                continue;
+            }
+            None => {}
+        }
+        if plain_names.iter().any(|plain| plain == variable) {
+            return Err(Error::OneNameTwoDeliveries {
+                name: variable.to_owned(),
+                plain: "[env_vars]".to_owned(),
+                sealed: format!("the service {name} in network.uses"),
+            });
+        }
+        if let Some(secrets) = expansion
+            .spec
+            .entry("secrets".to_owned())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+        {
+            secrets.insert(variable.to_owned(), toml::Value::Table(grant));
+        }
+        expansion.derived_grants.push(DerivedGrant {
+            variable: variable.to_owned(),
+            service: name,
+            declared_instead: false,
+        });
+    }
+    Ok(())
 }
 
 /// The path of one `[[file_exports]]` item: its `path` key, or the item
@@ -1297,6 +1451,7 @@ fn fold(ordered: &[(Origin, &toml::Table)]) -> Expansion {
         spec,
         report,
         ignored_sections,
+        derived_grants: Vec::new(),
     }
 }
 
@@ -2925,6 +3080,7 @@ mod tests {
             spec: reversed,
             report: first.report.clone(),
             ignored_sections: Vec::new(),
+            derived_grants: Vec::new(),
         };
         assert_eq!(reversed.spec_bytes().expect("writes"), bytes);
     }
@@ -3202,6 +3358,7 @@ mod tests {
             spec: e.spec.clone(),
             report: ExpansionReport::default(),
             ignored_sections: Vec::new(),
+            derived_grants: Vec::new(),
         };
         assert_eq!(bytes, only_spec.spec_bytes().expect("writes"));
         for word in [
@@ -6017,5 +6174,161 @@ mod tests {
             matches!(&err, Error::InvalidSpecKey { key, .. } if key == TRUSTED_CAS_KEY),
             "{err:?}"
         );
+    }
+
+    // ---- BEP-103, BOX-243: the grants that `network.uses` derives ----
+
+    /// Expands the entry `name` of `file` with no other layers.
+    #[expect(
+        clippy::panic_in_result_fn,
+        clippy::unwrap_in_result,
+        reason = "a test helper: a file that does not read is a broken test"
+    )]
+    fn expand_uses(file: &str, name: &str) -> Result<Expansion, Error> {
+        let entries = crate::entry::read_entries(file.as_bytes()).expect("entries read");
+        let entry = entries
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap_or_else(|| panic!("entry {name} read"));
+        let layers = Layers::default().with_file_defaults(
+            &toml::Table::new(),
+            entry.box_type.as_deref(),
+            &std::collections::BTreeSet::new(),
+        );
+        expand(entry, &layers)
+    }
+
+    #[test]
+    fn uses_derives_one_grant_per_service_secret() {
+        let e = expand_uses(
+            "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"github\", \
+             \"anthropic-oauth-token\", \"claude-code\"] }\n",
+            "dev",
+        )
+        .unwrap();
+        let secrets = e.spec["secrets"].as_table().unwrap();
+        // A module's secret is the sign-in's grant, and a stored secret is a
+        // reference to the item named for the service. A hosts-only service
+        // derives none.
+        assert_eq!(
+            secrets["GH_TOKEN"],
+            toml::Value::try_from(toml::toml! {
+                source = "broker"
+                scopes = ["github:user-token"]
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            secrets["CLAUDE_CODE_OAUTH_TOKEN"],
+            toml::Value::try_from(toml::toml! {
+                source = "store"
+                store = "keychain"
+                id = "anthropic-oauth-token"
+            })
+            .unwrap()
+        );
+        assert_eq!(secrets.len(), 2, "{secrets:?}");
+        assert_eq!(
+            e.derived_grants
+                .iter()
+                .map(|g| (g.variable.as_str(), g.service.as_str(), g.declared_instead))
+                .collect::<Vec<_>>(),
+            [
+                ("GH_TOKEN", "github", false),
+                ("CLAUDE_CODE_OAUTH_TOKEN", "anthropic-oauth-token", false)
+            ]
+        );
+        // A service sets no key of `network` but its hosts and grant.
+        assert_eq!(e.spec["network"]["mode"].as_str(), Some("own_ip"));
+        assert_eq!(e.spec["network"].as_table().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn declared_grant_beats_derived_grant() {
+        let e = expand_uses(
+            "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"github\"] }\n\
+             [sessions.dev.secrets.GH_TOKEN]\nsource = \"broker\"\n\
+             scopes = [\"github:repo:acme/app:contents:ro\"]\n",
+            "dev",
+        )
+        .unwrap();
+        // The narrowed declared grant stays, and the service derives none.
+        assert_eq!(
+            e.spec["secrets"]["GH_TOKEN"]["scopes"],
+            toml::Value::Array(vec!["github:repo:acme/app:contents:ro".into()])
+        );
+        assert_eq!(
+            e.derived_grants,
+            [DerivedGrant {
+                variable: "GH_TOKEN".into(),
+                service: "github".into(),
+                declared_instead: true
+            }]
+        );
+        // The service still adds its hosts: `uses` stays in the spec for the
+        // client to resolve.
+        assert!(e.spec["network"]["uses"].as_array().is_some());
+    }
+
+    #[test]
+    fn derived_grant_conflicts_with_client_env_of_same_name() {
+        let err = expand_uses(
+            "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"github\"] }\n\
+             [sessions.dev.secrets.GH_TOKEN]\nsource = \"client_env\"\n",
+            "dev",
+        )
+        .expect_err("refused");
+        assert_eq!(err.exit_code(), Some(3));
+        let text = err.to_string();
+        assert!(
+            text.contains("GH_TOKEN") && text.contains("github"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn one_name_two_deliveries_refused_exit3() {
+        // A declared grant and a plain value of one name.
+        let err = expand_uses(
+            "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"github\"] }\n\
+             [sessions.dev.secrets.TOKEN]\nsource = \"broker\"\n\
+             scopes = [\"github:user-token\"]\n\
+             [sessions.dev.env_vars]\nTOKEN = \"plain\"\n",
+            "dev",
+        )
+        .expect_err("refused");
+        assert_eq!(err.exit_code(), Some(3));
+        let text = err.to_string();
+        assert!(
+            text.contains("TOKEN") && text.contains("[env_vars]"),
+            "{text}"
+        );
+        // A derived grant and a plain value of its variable.
+        let err = expand_uses(
+            "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"github\"] }\n\
+             [sessions.dev.env_vars]\nGH_TOKEN = \"plain\"\n",
+            "dev",
+        )
+        .expect_err("refused");
+        assert_eq!(err.exit_code(), Some(3));
+        assert!(err.to_string().contains("the service github"), "{err}");
+    }
+
+    #[test]
+    fn declared_sealed_grant_beats_derived_one() {
+        // Two sealed grants of one name: the declared one stays and the
+        // report says so.
+        let e = expand_uses(
+            "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"anthropic-oauth-token\"] }\n\
+             [sessions.dev.secrets.CLAUDE_CODE_OAUTH_TOKEN]\nsource = \"store\"\n\
+             store = \"keychain\"\nid = \"claude\"\n",
+            "dev",
+        )
+        .unwrap();
+        assert_eq!(
+            e.spec["secrets"]["CLAUDE_CODE_OAUTH_TOKEN"]["id"].as_str(),
+            Some("claude")
+        );
+        assert!(e.derived_grants.iter().all(|g| g.declared_instead));
     }
 }
