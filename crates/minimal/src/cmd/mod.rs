@@ -1895,6 +1895,7 @@ mod tests {
             project_name: None,
             entry: None,
             name_origin: boxes::NameOrigin::Written,
+            created_before_0_8: false,
         };
         super::withdraw_interrupted_box(Some(control_sock), &record, &guard.host_ip_box_id).await;
         let requests = server.join().unwrap();

@@ -3513,6 +3513,27 @@ pub struct BoxListingEntry {
     /// The build boxes running for this box now (NET-171).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build_boxes: Vec<RunningBuildBox>,
+    /// The box's address and egress posture, the facts [`ListSessions`]
+    /// reports for it in `box_networks` (T110). `None` from a daemon that
+    /// predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<BoxNetworkFacts>,
+    /// The egress enforcement shown beside the posture (NET-079), as
+    /// [`ListSessionsEntry::host_ip_enforcement`] gives it. `None` for a box
+    /// that is not a host-address box, and from a daemon that predates the
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ip_enforcement: Option<HostIpEnforcement>,
+    /// The title the box's terminal set, from the live attributes
+    /// [`ListSessions`] reports (gominimal/minimal#3937). `None` for a box
+    /// that set none or has no terminal, and from a daemon that predates the
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// When the box's terminal last wrote output, else when it last read
+    /// input, from the same live attributes. `None` when neither is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity: Option<chrono::DateTime<Utc>>,
 }
 
 /// A build box running for a box (NET-171). It keeps no record (BOX-210), so
@@ -3611,6 +3632,10 @@ pub struct ShowBoxResponse {
     /// predates the field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub missing_build_row: bool,
+    /// Whether a release before Minimal 0.8 created the box, so it has no
+    /// stored spec (#3936). `false` from a daemon that predates the field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub created_before_0_8: bool,
 }
 
 impl OneshotSshRpc for ShowBox {
@@ -4881,6 +4906,10 @@ mod box_listing_tests {
 
     fn entry(state: &str) -> BoxListingEntry {
         BoxListingEntry {
+            title: None,
+            last_activity: None,
+            network: None,
+            host_ip_enforcement: None,
             box_id: SessionId::mint(),
             name: Some("web".to_string()),
             box_type: Some("session".to_string()),
@@ -4948,6 +4977,7 @@ mod box_listing_tests {
             }],
             disk_bytes: Some(4096),
             missing_build_row: false,
+            created_before_0_8: false,
         };
         let bytes = serde_json_lenient::to_vec(&Errorable::Ok(show.clone())).unwrap();
         match serde_json_lenient::from_slice::<Errorable<ShowBoxResponse>>(&bytes).unwrap() {

@@ -9636,7 +9636,10 @@ mod tests {
         assert!(registry.admit_host_ip_box(held, Some(&declared)));
         let closed = boxes::SessionId::mint();
         assert!(registry.admit_host_ip_box(closed, Some(&boxes::EgressPolicy::deny_all())));
-        assert_eq!(registry.host_ip_build_row_egress(held), Some(declared));
+        assert_eq!(
+            registry.host_ip_build_row_egress(held),
+            Some(declared.clone())
+        );
         assert_eq!(registry.host_ip_build_row_egress(closed), None);
 
         let unknown = boxes::SessionId::mint();
@@ -9669,6 +9672,28 @@ mod tests {
             registry
                 .row_by_name(&minimald_rpc::requester_build_row_name(held))
                 .is_some()
+        );
+
+        // #3938: a box this host held no rules for, as after an upgrade
+        // from 0.7, gets its row once the host door admits its rules, which
+        // `min` does before it asks.
+        let admitted = control(
+            &sock_path,
+            &BoxControlRequest::AdmitHostIpBox(minimald_rpc::HostIpBoxRequest {
+                session_id: unknown,
+                egress: Some(declared.clone()),
+                credentialed_upstream: false,
+            }),
+        )
+        .expect("the host door answers");
+        assert!(
+            matches!(admitted, BoxControlReply::HostIpBox { resident: true, .. }),
+            "{admitted:?}"
+        );
+        let registered = control(&sock_path, &ask(unknown)).expect("the host door answers");
+        assert!(
+            matches!(registered, BoxControlReply::Registered(_)),
+            "{registered:?}"
         );
     }
 

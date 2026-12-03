@@ -163,7 +163,7 @@ impl crate::GraphBasedChecker for MissingRuntimeDeps {
         let cancel = ctx.cancel.clone();
         let span = tracing::Span::current();
 
-        tokio::task::spawn_blocking(move || {
+        crate::poll_timing::spawn_blocking(move || {
             let _enter = span.enter();
             (move || -> Result<CheckResult, Error> {
             crate::bail_if_cancelled(&cancel)?;
@@ -455,7 +455,7 @@ impl crate::GraphBasedChecker for OutputsFreeOfDetbuild {
         let span = tracing::Span::current();
         // The closure's error is a `String`: `Error` is not `Send`, and a
         // blocking task's result must be, as `MissingRuntimeDeps` does it.
-        tokio::task::spawn_blocking(move || {
+        crate::poll_timing::spawn_blocking(move || {
             let _enter = span.enter();
             scan.verdict(result).map_err(|e| format!("{e}"))
         })

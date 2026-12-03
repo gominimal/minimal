@@ -1197,7 +1197,7 @@ jobs:
         # release notes; then cut the GitHub Release — `release-<sha>` for a
         # nightly/plain build, or a DRAFT
         # `v<semver>` for a versioned one, which promote publishes later
-        # (publishing the draft is what creates the tag).
+        # (promote creates the annotated tag, then publishes the draft onto it).
         runs-on: ubuntu-latest
         timeout-minutes: 40
         needs:

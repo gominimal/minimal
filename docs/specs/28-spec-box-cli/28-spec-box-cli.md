@@ -5,7 +5,7 @@ owner: mitodrummer
 epic: gominimal/inbox#731
 arch: https://github.com/gominimal/arch/blob/4f2eb87d5d12485906e73e2dcaeeae1c56e76d66/architecture.md
 arch_sha: "4f2eb87d5d12485906e73e2dcaeeae1c56e76d66"
-updated: 2026-11-23
+updated: 2026-12-01
 ---
 
 # BCLI — The box grammar (`min box`, the type nouns, and the migration from the session verbs)
@@ -34,10 +34,14 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 
 ### Verbs that read and drive the box record and spec
 
-- **BCLI-001** WHEN `min box list` runs THE SYSTEM SHALL print at least the id, name, project name, entry, type, state, provider and host of each box BOX-158 lists. It SHALL scope the list to the current project unless the caller passes `--all`. Under `-o json` it SHALL write exactly the `"schema": "min/v1/box"` objects to stdout, and nothing else.
-  <!-- the architecture's "The project name": a listing shows the project name as the box's project. The entry column shows up front which entry a box came from. The list shows no name origin and no project root, for space. The root stays in the `-o json` `project` field -->
+- **BCLI-001** WHEN `min box list` runs THE SYSTEM SHALL print the id, type, name, entry, state, address, egress posture and project of each box BOX-158 lists, in that order, with the project as its name and its root. With `-o wide` it SHALL also print the parent, provider, host and last activity of each box, before the project. It SHALL scope the list to the current project unless the caller passes `--all`. Under `-o json` it SHALL write exactly the `"schema": "min/v1/box"` objects to stdout, and nothing else.
+  <!-- the architecture's "The project name": a listing shows the project name as the box's project. Karl's ruling 2026-12-02 (gominimal/minimal#3937): the columns `min ls` showed join this table, and `min ls` delegates to `min box list --all`. TYPE follows ID. The project is the last column and reads `<name> (<root>)`, with the home directory written as `~`, so the path `min ls` showed stays. Parent, provider and host move to `-o wide`, which also shows the last activity, when the box's terminal last wrote output or else read input (ruling E). The title and the last activity come from the live attributes `min ls` read; they are not in the record. The address and the posture are NET-147's and NET-146's. The list shows no name origin, for space -->
   tier:     T0
   verify:   cargo nextest run -p minimal box_list_prints_columns_and_schema
+  - WHEN `min box list` writes a `"schema": "min/v1/box"` object THE SYSTEM SHALL include `loopback_address`, `egress_posture`, `host_ip_enforcement`, `title` and `last_activity` as the host reports them for the box, and `null` for each one the host does not report.
+    <!-- event-driven; gominimal/minimal#3937. The names are the ones `min ls --json` used, so a script that read them there reads them here. A daemon that predates the fields reports none, so all three are `null` -->
+    tier:   T0
+    verify: cargo nextest run -p minimal box_list_shows_project_address_and_egress
   - WHEN `min box list` or `min box show` writes a `"schema": "min/v1/box"` object THE SYSTEM SHALL include `project_name`, the project's name, `entry`, the entry the box came from, and `name_origin`, which is `"written"` for a name a person wrote and `"derived"` for a name the host derived. A record that holds no origin reads as `"written"` (BOX-228). A record made before these fields writes `project_name` and `entry` as `null`, because BOX-158 returns them absent.
     <!-- event-driven; BOX-158, BOX-159 and BOX-228 carry these fields. New fields only, so an existing reader of `min/v1/box` keeps working. `project` stays the project root -->
     tier:   T0
@@ -238,6 +242,11 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     <!-- ubiquitous; the AGENTS.md rule for the box shell: the shell's first paint replaces anything printed before it, so an advisory goes to a surface that stays. `min box spec` is that surface -->
     tier:   T0
     verify: cargo nextest run -p minimal secret_name_warnings_print_only_from_box_spec
+
+- **BCLI-085** WHEN `min box spec <entry> -o json` runs THE SYSTEM SHALL name beside each value the principal that BOX-238 reports for it.
+  <!-- event-driven; decided 2026-12-01. BCLI-021 already names the layer and type beside each value. The principal says which project or loadout set it, and a value from `[upstream]` or a built-in Box Type's defaults has none -->
+  tier:     T0
+  verify:   cargo nextest run -p minimal box_spec_json_names_principal_per_value
 
 - **BCLI-078** IF expanding an entry fails under BOX-172, BOX-174, BOX-181, BOX-182, BOX-183, BOX-206 or BOX-207 THEN THE SYSTEM SHALL fail `min box spec <entry>`, `min box start`, `min box run`, `min session start` and `min task run` with exit 3, and print the error that requirement states. It SHALL create nothing and render nothing.
   <!-- unwanted; spec 29 states each refusal's content, and this requirement binds the commands that print it. What each error tells the person:
@@ -621,6 +630,10 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   <!-- ubiquitous; the owner ruled on 2026-11-09 that the old session verbs are removed with no alias and no window, and against compatibility shims for unfinished work. `min session list`, `min session attach` (BCLI-032), the filtered type-noun verbs (BCLI-030) and the shipped `--provider local-minimald` alias (BCLI-046) stay. The global `-C <dir>` takes the place of `task run --path`, and `min host stop` (BCLI-049) the place of bare `min stop`. The architecture removes `--new` (gominimal/arch#186): a second `start` of an entry whose name is derived makes a second box (BCLI-070), and `--name <other>` makes one from an entry whose name is written -->
   tier:     T0
   verify:   cargo nextest run -p minimal removed_session_verbs_fail_as_unknown_commands
+  - IF a command line uses one of these spellings THEN THE SYSTEM SHALL add a tip to the parser's refusal that names the command that replaced the spelling, and SHALL still exit 2 and run nothing.
+    tier:   T0
+    verify: cargo nextest run -p minimal removed_spellings_name_their_replacement
+    <!-- Owner ruling, Karl, 2026-12-02: the refusal names the replacement, and only names it; it never runs the new command, so the 2026-11-09 ruling against aliases and shims stands. The replacements are the ones the "Old command names" note in docs/concepts/sessions.md lists. -->
 
 - **BCLI-043** THE SYSTEM SHALL keep `session setup-zed` hidden and unchanged.
   tier:     T0
@@ -695,7 +708,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 
 **The grammar specifies the long forms, and leaves the daily shortcuts to design work.** This spec specifies the `min box` verbs and the type nouns, which tie to the domain model. It leaves out the daily shortcuts `min shell`, `min run`, `min attach` and `min ls`. Those are user-experience design built on this grammar from design work and user journeys. A requirement whose trigger included a shortcut keeps its long-form trigger. `min box attach` and its filtered form `min session attach` stand for `min attach` (BCLI-007, BCLI-009, BCLI-032, BCLI-068). `min task run` stands for `min run` (BCLI-010, BCLI-014). A shortcut with no long form, such as `min shell` or `min ls`, has no requirement here. Re-attaching a detached PTY exec gets a long form, `min box attach <box> --exec <exec-id>` (BCLI-068). Without it, nothing can re-attach a PTY exec whose client left. Without `--exec`, `min box attach <box>` re-attaches the box's own PTY, as the bare form of every other verb targets the box. With no address, it attaches the project's PTY box (BCLI-068). `min session attach` is its filtered form for the type noun (BCLI-032). The architecture's command tree has no shortcuts. It has `min box attach`, bare and with `--exec`, with `session attach` as its alias (gominimal/arch#114). It also has a per-exec `--timeout` on `min box exec` (BCLI-053). An exec can have its own timeout (BOX-149). A timed-out exec returns 124 from `min box exec` and `min box wait --exec`, the convention BCLI-014 uses for a task.
 
-**The listing's columns are a floor.** BCLI-001 names the minimum columns. A listing can add banners and more columns, as today's listing does. The `-o json` schema stays exact, so scripts can bind to it.
+**The listing's columns are set.** BCLI-001 names the default columns, their order and what `-o wide` adds (Karl's ruling, 2026-12-02, gominimal/minimal#3937). A listing can add banners. The `-o json` schema stays exact, and gains fields only, so scripts can bind to it.
 
 **`min init` names a type as the architecture does.** `--type <type>` is the general form and takes any type, a project-defined one included. `--session`, `--task`, `--agent` and `--service` are its aliases, and BCLI-018 keeps them mutually exclusive with each other and with `--type`, as the architecture's `min init` reference states. `min type list` shows the project's types beside the built-in ones, each with its source (BCLI-019).
 

@@ -509,9 +509,11 @@ jobs:
     publish:
         # A stable promotion of a versioned (semver) row publishes the DRAFT
         # GitHub Release `v<semver>` the versioned release build parked
-        # (release.yml). Publishing a draft is what creates the tag: v<semver>
-        # lands on the commit the draft targets — already built, staged,
-        # smoked, and promoted — and triggers no build. A release that is
+        # (release.yml). It first creates v<semver> as an annotated tag on the
+        # commit the draft targets — already built, staged, smoked, and
+        # promoted — then publishes the draft onto that tag. Neither step
+        # triggers a build. A release left to create its own tag gets a
+        # lightweight one, which plain `git describe` skips. A release that is
         # already public (a re-run, or a rollback) is left as it is, once its
         # tag checks out. A promoted NIGHTLY sha (not a semver) has nothing
         # versioned to publish and skips with a notice. A rehearsal promotion
@@ -521,9 +523,9 @@ jobs:
         runs-on: ubuntu-latest
         timeout-minutes: 10
         permissions:
-            contents: write # publishing the draft creates the tag
+            contents: write # creates the tag and publishes the draft
         steps:
-            - name: Publish the draft GitHub Release (creates the tag)
+            - name: Tag the release commit and publish the draft GitHub Release
               env:
                   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
                   VERSION: ${{ needs.promote.outputs.version }}
@@ -582,14 +584,36 @@ jobs:
                     *-*) make_latest=false
                          echo "::notice::$tag is a prerelease — published without the Latest badge" ;;
                   esac
+                  # Annotated, so plain `git describe` finds it. A rerun after
+                  # a failed publish finds the tag already there and keeps it,
+                  # as long as it is annotated and on the target.
+                  [[ "$target" =~ ^[0-9a-f]{40}$ ]] \
+                    || { echo "::error::draft $tag targets '$target', not a commit"; exit 1; }
+                  # git/ref/ matches the exact ref, never a prefix.
+                  if ref="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '"\(.object.type) \(.object.sha)"' 2>/dev/null)"; then
+                    read -r ref_type ref_sha <<<"$ref"
+                    [ "$ref_type" = tag ] \
+                      || { echo "::error::tag $tag already exists as a lightweight tag at $ref_sha; delete it and re-run so this job creates it annotated"; exit 1; }
+                    existing="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$ref_sha" --jq '"\(.object.type) \(.object.sha)"')"
+                    [ "$existing" = "commit $target" ] \
+                      || { echo "::error::tag $tag already exists at $existing, but the draft targets $target"; exit 1; }
+                    echo "::notice::annotated tag $tag already exists at $target; publishing onto it"
+                  else
+                    tag_object="$(gh api -X POST "repos/$GITHUB_REPOSITORY/git/tags" \
+                      -f tag="$tag" -f message="minimal $semver" -f object="$target" -f type=commit \
+                      --jq .sha)"
+                    gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                      -f ref="refs/tags/$tag" -f sha="$tag_object" --jq .ref >/dev/null
+                  fi
                   # Published by id, with the tag named: publishing a draft
                   # without tag_name tags it with the draft's placeholder
                   # (untagged-<hex>) instead of $tag.
                   gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" \
                     -f tag_name="$tag" -f target_commitish="$target" \
                     -F draft=false -f make_latest="$make_latest" --jq .tag_name >/dev/null
-                  # The tag now exists at the draft's target; say where.
-                  tagged="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)"
+                  # Say where the tag is. commits/ follows the annotated tag
+                  # to its commit; git/ref would name the tag object.
+                  tagged="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)"
                   echo "published $tag at $tagged (draft targeted $target)"
 
     report-release:

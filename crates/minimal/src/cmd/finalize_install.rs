@@ -441,11 +441,22 @@ pub async fn cmd_finalize_install(
         eprint!("{}", run_report(&plan, &after));
         exit(status.code().unwrap_or(1));
     }
+    print!("{}", installed_lines(&plan));
     print!(
         "{}",
         closing_lines(plan.installs_other_items(), plan.adds_kvm_group())
     );
     Ok(())
+}
+
+/// The lines a completed run prints before its closing lines: one `✓` line
+/// for each item the script carried, in the form [`run_report`] gives an
+/// installed item. The script is `set -e` and carries every missing item,
+/// so an exit of 0 means each one's step ran (#3939).
+pub(crate) fn installed_lines(ran: &Plan) -> String {
+    ran.missing()
+        .map(|item| format!("  ✓ {}: installed\n", item.label))
+        .collect()
 }
 
 /// What a run whose script stopped with an error reports: one line per
@@ -2880,6 +2891,43 @@ mod tests {
         };
         assert!(both.adds_kvm_group() && both.installs_other_items());
         assert_eq!(closing(&both), format!("{PICKED_UP}\n{NEEDS_LOGIN}\n"));
+    }
+
+    /// #3939: a completed run names each item it installed with a `✓` line,
+    /// in the form a stopped run gives an installed item, and names none
+    /// that was already done.
+    #[test]
+    fn finalize_install_success_names_each_installed_item() {
+        let plan = Plan {
+            items: vec![
+                Item::done("names", "a done item"),
+                Item::missing(
+                    "range",
+                    "the loopback IPs boxes use",
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+                Item::missing(
+                    KVM_ID,
+                    "KVM access for the Linux VM provider",
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+            ],
+        };
+        assert_eq!(
+            installed_lines(&plan),
+            "  ✓ the loopback IPs boxes use: installed\n  \
+             ✓ KVM access for the Linux VM provider: installed\n"
+        );
+        assert_eq!(
+            installed_lines(&Plan {
+                items: vec![done("names")]
+            }),
+            ""
+        );
     }
 
     /// `--undo` takes `--show` only with `--script`: `--undo --show` alone
