@@ -214,7 +214,8 @@ PLIST
 chown root:wheel /Library/LaunchDaemons/dev.minimal.local-range.plist
 chmod 0644 /Library/LaunchDaemons/dev.minimal.local-range.plist
 launchctl bootout system/dev.minimal.local-range 2>/dev/null || true
-launchctl bootstrap system /Library/LaunchDaemons/dev.minimal.local-range.plist
+launchctl bootstrap system /Library/LaunchDaemons/dev.minimal.local-range.plist \
+    || { echo "minimal: launchd did not load the boot-time job that adds 127.0.64.0/24 to lo0 (if it is switched off in System Settings > General > Login Items, switch it on there and install again)" >&2; exit 1; }
 
 # 5. The box-name service: launchd holds its UDP listener on 127.0.0.1:7656
 #    and its channel socket; the program runs as the role account. It keeps
