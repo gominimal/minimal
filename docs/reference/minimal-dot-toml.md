@@ -170,6 +170,28 @@ mode = "host_ip"   # without this mode, the egress below fails with exit code 3
 egress = { allow_dns_hosts = ["registry.npmjs.org"] }
 ```
 
+`network.uses` names services of the Service Library, such as
+`uses = ["github", "claude-code"]`. The table under `min secret set` in the
+[`min` reference](cli-min.md) lists the services and their hosts. `uses`
+merges like the other `network` keys: a place that sets it replaces the list
+it inherits, and `uses = []` drops that list. After every place and every
+start flag apply, `min` adds each host of each service in the list to
+`egress.allow_dns_hosts`, unless the list already holds it. A `host_ip` box
+with no `egress` already reaches every name, so `uses` adds nothing to it. A
+`host_ip` box with an `egress` gets the hosts as if you listed them.
+`--deny-all-egress` and `--network none` leave out the hosts of every
+service. A name that is not a service fails with exit code 3, and the error
+lists the services. The box's spec never holds `uses`. `min box spec` shows
+each host a service added and names the service. `uses` adds the service's
+hosts only. It does not deliver the service's secret yet, so a `[secrets]`
+entry still declares it (gominimal/inbox#1328).
+
+```toml
+[sessions.agent.network]
+mode = "own_ip"
+uses = ["claude-code", "github"]
+```
+
 ```toml
 [defaults.task]
 state_key = "<state key>"  # optional

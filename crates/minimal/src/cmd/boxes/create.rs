@@ -1845,6 +1845,8 @@ pub(crate) enum EgressSource {
     ProjectFile,
     /// A flag of the creating command.
     Flag,
+    /// A service the box `uses` (gominimal/arch#209).
+    Service,
 }
 
 /// A box's effective egress (NET-060): the policy, and the source of each
@@ -1853,6 +1855,99 @@ pub(crate) enum EgressSource {
 pub(crate) struct EffectiveEgress {
     pub(crate) policy: Option<boxes::EgressPolicy>,
     pub(crate) sources: Vec<(&'static str, EgressSource)>,
+    /// Each name that a service the box `uses` added to `allow_dns_hosts`,
+    /// with the service (gominimal/arch#209). Empty when the box names no
+    /// service, or its egress already admits every name.
+    pub(crate) service_hosts: Vec<ServiceHost>,
+}
+
+/// One name a service added to a box's `allow_dns_hosts`, for the
+/// provenance `min box spec` prints (gominimal/arch#209).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServiceHost {
+    /// The service, as `uses` names it.
+    pub(crate) service: String,
+    /// The name it added.
+    pub(crate) host: String,
+}
+
+/// A Service Library entry's host set (gominimal/arch#209): its hosts,
+/// the host of each authority its stored secret is sent to, and for a deep
+/// module's secret the module's host set, which the entry never restates.
+/// In the entry's order, each name once.
+pub(crate) fn service_host_set(service: &boxes::core::services::Service) -> Vec<String> {
+    use boxes::core::services::ServiceSecret;
+    let mut hosts: Vec<String> = service.hosts.iter().map(|h| (*h).to_owned()).collect();
+    let secret_hosts: Vec<String> = match service.secret {
+        ServiceSecret::Store { authorities, .. } => authorities
+            .iter()
+            .map(|authority| authority.split(':').next().unwrap_or(authority).to_owned())
+            .collect(),
+        ServiceSecret::Module { module } if module == bep::module::GITHUB.id => bep::module::GITHUB
+            .hosts
+            .iter()
+            .map(|authority| authority.host.to_owned())
+            .collect(),
+        ServiceSecret::Module { .. } | ServiceSecret::None => Vec::new(),
+    };
+    for host in secret_hosts {
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    hosts
+}
+
+/// Resolves the services a box `uses` against its effective egress, once,
+/// after every layer and every flag (gominimal/arch#209, Named services).
+/// Each name of a service's host set that the egress does not already
+/// admit joins `allow_dns_hosts`. Where the egress admits every name (a
+/// `host_ip` box with no egress section), a service adds nothing. A box
+/// with no network adds nothing either. `--deny-all-egress` empties `uses`
+/// with the allow lists, so no service adds anything then. A name the
+/// library does not hold never gets here: `mfile::network::canonicalize`
+/// refused it.
+pub(crate) fn resolve_services(
+    uses: &[String],
+    network: boxes::NetworkMode,
+    deny_all_egress: bool,
+    egress: &mut EffectiveEgress,
+) {
+    if uses.is_empty()
+        || deny_all_egress
+        || network == boxes::NetworkMode::NoNet
+        || boxes::core::bep::egress_admits_every_name(network, egress.policy.as_ref())
+    {
+        return;
+    }
+    let normal = |host: &str| host.trim_end_matches('.').to_ascii_lowercase();
+    for name in uses {
+        let Some(service) = boxes::core::services::service(name) else {
+            continue;
+        };
+        for host in service_host_set(service) {
+            let policy = egress.policy.get_or_insert_with(Default::default);
+            let allowed = policy.allow_dns_hosts.get_or_insert_with(Vec::new);
+            if allowed.iter().any(|have| normal(have) == normal(&host)) {
+                continue;
+            }
+            allowed.push(host.clone());
+            egress.service_hosts.push(ServiceHost {
+                service: name.clone(),
+                host,
+            });
+        }
+    }
+    if !egress.service_hosts.is_empty()
+        && !egress
+            .sources
+            .iter()
+            .any(|(field, _)| *field == "allow_dns_hosts")
+    {
+        egress
+            .sources
+            .push(("allow_dns_hosts", EgressSource::Service));
+    }
 }
 
 /// The `network.egress` table that the project's `minimal.toml` declares for
@@ -1882,6 +1977,12 @@ pub(crate) struct ProjectEgress {
     /// The table that set the expanded entry's `network.ingress`, named as
     /// [`ProjectEgress::layer`] names a table. `None` when no layer sets it.
     pub(crate) ingress_layer: Option<String>,
+    /// The services the expanded entry `uses` (gominimal/arch#209), each a
+    /// name the Service Library holds. Empty when no layer names one.
+    pub(crate) uses: Vec<String>,
+    /// The table that set `network.uses`, named as [`ProjectEgress::layer`]
+    /// names a table. `None` when no layer sets it.
+    pub(crate) uses_layer: Option<String>,
 }
 
 /// The loadout mode of the session box a start creates, from the project
@@ -2105,11 +2206,12 @@ fn task_egress_from(bytes: &[u8], task: &str) -> anyhow::Result<ProjectEgress> {
 }
 
 /// The `[network]` keys a task box takes from `minimal.toml`: the mode, the
-/// egress in its nested or its flat spelling, and `vpn_network_names`,
-/// which `put_task_spec` keeps on the stored spec. Every other key reaches
+/// egress in its nested or its flat spelling, `vpn_network_names`, which
+/// `put_task_spec` keeps on the stored spec, and `uses`, which the run
+/// resolves into the egress (gominimal/arch#209). Every other key reaches
 /// a task box only by its run flag. This list is interim (#3671): it goes
 /// with [`refuse_unapplied_task_network`].
-const TASK_NETWORK_KEYS: [&str; 3] = ["mode", "egress", "vpn_network_names"];
+const TASK_NETWORK_KEYS: [&str; 4] = ["mode", "egress", "vpn_network_names", "uses"];
 
 /// A `network` key that a task's own layers declare and that a task box
 /// does not apply, such as `quic443`, interim (#3671). The message names
@@ -2289,7 +2391,20 @@ pub(crate) fn entry_egress(
         .unwrap_or_else(|| last_layer.clone());
     let mode_layer = layer_of("mode");
     let ingress_layer = layer_of("ingress");
+    let uses_layer = layer_of("uses");
     let network = expansion.spec.get("network");
+    // `canonicalize` has checked each name against the Service Library.
+    let uses: Vec<String> = network
+        .and_then(|network| network.get("uses"))
+        .and_then(toml::Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
     // `canonicalize` has rewritten a legacy spelling and refused a value
     // that is not a mode, so the word is a current one.
     let mode = match network
@@ -2314,6 +2429,8 @@ pub(crate) fn entry_egress(
             layer: Some(layer),
             mode_layer,
             ingress_layer,
+            uses,
+            uses_layer,
         });
     };
     let mut egress: boxes::EgressPolicy =
@@ -2333,6 +2450,8 @@ pub(crate) fn entry_egress(
         layer: Some(layer),
         mode_layer,
         ingress_layer,
+        uses,
+        uses_layer,
     })
 }
 
@@ -2917,6 +3036,21 @@ fn network_key_invalid(
             _ => "another kind of value",
         }
     };
+    // gominimal/arch#209: a name the Service Library does not hold names
+    // the library's services.
+    if let NetworkError::UnknownService(name) = error {
+        return ProjectFileInvalid {
+            error: mfile::Error::InvalidSpecKey {
+                key: "network.uses".to_owned(),
+                layer: mfile::MFILE_NAME.to_owned(),
+                in_project_file: true,
+                problem: mfile::SpecKeyProblem::UnknownValue {
+                    found: name,
+                    accepted: boxes::core::services::service_names_slice(),
+                },
+            },
+        };
+    }
     const MODES: &str = "\"none\", \"host_ip\" or \"own_ip\"";
     let (key, expected, found) = match error {
         NetworkError::UnknownMode(_) => (
@@ -2932,6 +3066,7 @@ fn network_key_invalid(
         NetworkError::ModeNoneWithEgress { key } => {
             (key, "no value while `network.mode` is \"none\"", "a value")
         }
+        NetworkError::UnknownService(_) => unreachable!("returned above"),
     };
     ProjectFileInvalid {
         error: mfile::Error::InvalidSpecKey {
@@ -2959,7 +3094,8 @@ pub(crate) fn session_effective_egress(
     args: &crate::EgressArgs,
 ) -> anyhow::Result<EffectiveEgress> {
     let file_layer = project.layer.filter(|_| project.policy.is_some());
-    let egress = effective_egress(project.policy, flags, args.deny_all_egress);
+    let mut egress = effective_egress(project.policy, flags, args.deny_all_egress);
+    resolve_services(&project.uses, network, args.deny_all_egress, &mut egress);
     // A session's own_ip box is available on every host kind.
     crate::task::refuse_egress_on_none(
         network,
@@ -3056,6 +3192,7 @@ pub(crate) fn effective_egress(
             deny_subnets,
         }),
         sources,
+        service_hosts: Vec::new(),
     }
 }
 
@@ -4962,14 +5099,26 @@ pub(crate) fn flag_egress(
     // `None` — its allow-all/none-denied default — so `--deny-subnets` alone
     // records an allow-all policy that denies one range. `--deny-all-egress`
     // is not a rule: [`effective_egress`] applies it to the file's lists.
+    // gominimal/arch#209: `--allow-service` is `--allow-dns-hosts` with each
+    // host of the service's host set written out, each name once.
+    let mut allow_dns_hosts = args.allow_dns_hosts.clone();
+    for name in &args.allow_service {
+        if let Some(service) = boxes::core::services::service(name) {
+            for host in service_host_set(service) {
+                if !allow_dns_hosts.contains(&host) {
+                    allow_dns_hosts.push(host);
+                }
+            }
+        }
+    }
     let has_egress = !args.allow_subnets.is_empty()
         || !allow_protocols.is_empty()
-        || !args.allow_dns_hosts.is_empty()
+        || !allow_dns_hosts.is_empty()
         || !args.deny_subnets.is_empty();
     Ok(has_egress.then_some(boxes::EgressPolicy {
         allow_subnets: (!args.allow_subnets.is_empty())
             .then(|| normalize_subnets(&args.allow_subnets)),
-        allow_dns_hosts: (!args.allow_dns_hosts.is_empty()).then(|| args.allow_dns_hosts.clone()),
+        allow_dns_hosts: (!allow_dns_hosts.is_empty()).then_some(allow_dns_hosts),
         allow_protocols: (!allow_protocols.is_empty()).then_some(allow_protocols),
         deny_subnets: (!args.deny_subnets.is_empty())
             .then(|| normalize_subnets(&args.deny_subnets)),

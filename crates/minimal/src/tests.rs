@@ -18709,7 +18709,14 @@ fn planned_session_request_checked(
     let (port_mappings, flags) = flag_network_overrides(args).expect("the flags parse");
     let mut project = project_egress(root, options.entry.as_deref()).expect("the project loads");
     let (network, port_mappings) = session_box_network(args, &mut project, port_mappings)?;
-    let egress = effective_egress(project.policy, flags, args.egress.deny_all_egress);
+    let mut egress = effective_egress(project.policy, flags, args.egress.deny_all_egress);
+    // gominimal/arch#209: as `session_effective_egress` resolves them.
+    resolve_services(
+        &project.uses,
+        network.into(),
+        args.egress.deny_all_egress,
+        &mut egress,
+    );
     // As `activate_box` sets them, for a project with no secret grants.
     let policy = boxes::BoxPolicy {
         credentialed_upstream: args
@@ -22114,6 +22121,21 @@ async fn box_spec_box_renders_stored_copy() {
              Run min box spec {id_text} without --network."
         )
     );
+    // gominimal/arch#209: nor `--allow-service`.
+    let error = box_spec_text(
+        &global,
+        &["min", "box", "spec", &id_text, "--allow-service", "github"],
+    )
+    .await
+    .expect_err("--allow-service is refused for a box");
+    assert_eq!(spec_refusal_code(&error), 2);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "min box spec does not take --allow-service when it shows a box's stored spec. \
+             Run min box spec {id_text} without --allow-service."
+        )
+    );
 }
 
 /// Renames box `id` on `server` to `new_name`, as `min box rename` does.
@@ -23823,7 +23845,13 @@ async fn start_attach_resume_end_to_end() {
         );
         let (port_mappings, flags) = flag_network_overrides(&args).expect("the flags parse");
         let project = project_egress(root, options.entry.as_deref()).expect("the project loads");
-        let egress = effective_egress(project.policy, flags, args.egress.deny_all_egress);
+        let mut egress = effective_egress(project.policy, flags, args.egress.deny_all_egress);
+        resolve_services(
+            &project.uses,
+            args.network_mode().into(),
+            args.egress.deny_all_egress,
+            &mut egress,
+        );
         let policy = network_override_policy(&args, port_mappings, egress.policy);
         let mut request = minimald_rpc::CreateSessionRequest::new(
             String::new(),
@@ -28830,6 +28858,346 @@ fn secret_set_help_names_each_service_with_its_variable() {
         );
     }
     assert!(!help.contains("GH_TOKEN"), "github is a sign-in:\n{help}");
+}
+
+/// gominimal/arch#209: a service's host set is its own hosts, the host of
+/// each authority its stored secret goes to, and a deep module's hosts,
+/// each once. `github` takes the GitHub module's four hosts and adds
+/// `release-assets.githubusercontent.com`, which no credential goes to
+/// (#3972).
+#[test]
+fn service_host_set_joins_hosts_authorities_and_module_hosts() {
+    let set = |name: &str| service_host_set(boxes::core::services::service(name).unwrap());
+    assert_eq!(set("anthropic-api-key"), ["api.anthropic.com"]);
+    assert_eq!(
+        set("claude-code"),
+        ["api.anthropic.com", "platform.claude.com"]
+    );
+    assert_eq!(set("claude-ai-connectors"), ["mcp-proxy.anthropic.com"]);
+    assert_eq!(
+        set("github"),
+        [
+            "release-assets.githubusercontent.com",
+            "github.com",
+            "api.github.com",
+            "uploads.github.com",
+            "codeload.github.com",
+        ]
+    );
+    assert_eq!(
+        set("sentry-auth-token"),
+        ["sentry.io", "us.sentry.io", "de.sentry.io"]
+    );
+}
+
+/// gominimal/arch#209: resolution adds each host a named service needs and
+/// the egress does not admit yet, once, and records the service. A
+/// `host_ip` box with no egress section admits every name, so a service
+/// adds nothing there, and neither does a box with no network or a
+/// `--deny-all-egress` start. A `host_ip` box with an egress section gets
+/// the names, and then refuses them as it refuses a literal name.
+#[test]
+fn resolve_services_adds_each_missing_host_once() {
+    let uses = vec!["claude-code".to_owned(), "anthropic-api-key".to_owned()];
+    let with = |hosts: Option<Vec<&str>>| EffectiveEgress {
+        policy: hosts.map(|hosts| boxes::EgressPolicy {
+            allow_dns_hosts: Some(hosts.into_iter().map(str::to_owned).collect()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let hosts = |egress: &EffectiveEgress| {
+        egress
+            .policy
+            .as_ref()
+            .and_then(|p| p.allow_dns_hosts.clone())
+            .unwrap_or_default()
+    };
+
+    // An own-address box with no egress: both of claude-code's hosts, and
+    // api.anthropic.com once although anthropic-api-key names it too.
+    let mut egress = with(None);
+    resolve_services(&uses, boxes::NetworkMode::OwnIp, false, &mut egress);
+    assert_eq!(hosts(&egress), ["api.anthropic.com", "platform.claude.com"]);
+    assert_eq!(
+        egress
+            .service_hosts
+            .iter()
+            .map(|h| (h.service.as_str(), h.host.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("claude-code", "api.anthropic.com"),
+            ("claude-code", "platform.claude.com")
+        ]
+    );
+    assert!(
+        egress
+            .sources
+            .contains(&("allow_dns_hosts", EgressSource::Service))
+    );
+
+    // A name the egress already lists, in any case and with a trailing
+    // dot, is not added again, and the box's own names stay first.
+    let mut egress = with(Some(vec!["API.Anthropic.com.", "example.com"]));
+    resolve_services(&uses, boxes::NetworkMode::OwnIp, false, &mut egress);
+    assert_eq!(
+        hosts(&egress),
+        ["API.Anthropic.com.", "example.com", "platform.claude.com"]
+    );
+
+    // A host_ip box with no egress section admits every name.
+    let mut egress = with(None);
+    resolve_services(&uses, boxes::NetworkMode::HostNet, false, &mut egress);
+    assert_eq!(egress, with(None));
+    // A host_ip box with a section gets the names, as a literal list.
+    let mut egress = with(Some(vec![]));
+    resolve_services(&uses, boxes::NetworkMode::HostNet, false, &mut egress);
+    assert_eq!(hosts(&egress), ["api.anthropic.com", "platform.claude.com"]);
+    // No network, and --deny-all-egress, add nothing.
+    for (network, deny_all) in [
+        (boxes::NetworkMode::NoNet, false),
+        (boxes::NetworkMode::OwnIp, true),
+    ] {
+        let mut egress = with(Some(vec![]));
+        resolve_services(&uses, network, deny_all, &mut egress);
+        assert!(hosts(&egress).is_empty(), "{network:?} {deny_all}");
+        assert!(egress.service_hosts.is_empty());
+    }
+}
+
+/// gominimal/arch#209: a session entry that `uses` a service starts with
+/// the service's hosts in its egress, from the file's `network.uses`, and
+/// `min box spec` shows them with the service and the table that named it.
+#[test]
+fn session_start_takes_the_hosts_of_the_services_it_uses() {
+    let toml = r#"
+[sessions.default]
+network = { mode = "own_ip", uses = ["github"] }
+"#;
+    let project = tempfile::tempdir().expect("a project dir");
+    std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
+    let root = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 project path");
+    let egress = project_egress(root, None).expect("the project loads");
+    assert_eq!(egress.uses, ["github"]);
+    assert_eq!(egress.uses_layer.as_deref(), Some("[sessions.default]"));
+
+    let start = parsed_start(&["min", "box", "start"]);
+    let StartPlan::Session { args, options, .. } =
+        plan_start(&start, &start_entries(toml), true).expect("the start is planned")
+    else {
+        panic!("the default entry is a session");
+    };
+    let request = planned_session_request(&args, &options, root);
+    let allowed = request
+        .config
+        .policy
+        .egress
+        .as_ref()
+        .and_then(|e| e.allow_dns_hosts.clone())
+        .expect("the services' hosts");
+    for host in [
+        "github.com",
+        "api.github.com",
+        "codeload.github.com",
+        "release-assets.githubusercontent.com",
+    ] {
+        assert!(allowed.iter().any(|h| h == host), "{host} in {allowed:?}");
+    }
+    // The spec the request stores, which the projection (BOX-071) reads,
+    // carries the hosts in `egress` and never `uses`.
+    let spec = request.spec.clone().expect("a stamped spec");
+    assert!(spec["network"].get("uses").is_none(), "{spec}");
+    let sent: mfile::spec::BoxSpec = serde_json_lenient::from_value(spec).unwrap();
+    assert_eq!(
+        sent.network.policy.egress.and_then(|e| e.allow_dns_hosts),
+        Some(allowed.clone())
+    );
+
+    // An unknown name refuses the start with exit 3 and names the services.
+    std::fs::write(
+        project.path().join(mfile::MFILE_NAME),
+        "[sessions.default]\nnetwork = { mode = \"own_ip\", uses = [\"openai\"] }\n",
+    )
+    .unwrap();
+    let err = project_egress(root, None).expect_err("openai is no service");
+    // A project file refusal, which `min` ends with exit 3.
+    assert!(
+        err.downcast_ref::<ProjectFileInvalid>().is_some(),
+        "{err:#}"
+    );
+    let text = format!("{err:#}");
+    assert!(text.contains("network.uses"), "{text}");
+    assert!(text.contains("openai"), "{text}");
+    assert!(text.contains("anthropic-api-key"), "{text}");
+}
+
+/// gominimal/arch#209: `uses` merges as a `network` key. A more specific
+/// place replaces the list whole, `uses = []` drops what a less specific
+/// place named, and a place that sets no `uses` keeps the inherited list.
+#[test]
+fn network_uses_merges_as_a_network_key() {
+    let uses = |entry: &str| {
+        let toml = format!(
+            "[defaults.network]\nmode = \"own_ip\"\nuses = [\"github\", \"claude-code\"]\n\n[sessions.default]\n{entry}\n"
+        );
+        let project = tempfile::tempdir().expect("a project dir");
+        std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
+        let root = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 project path");
+        let egress = project_egress(root, None).expect("the project loads");
+        (egress.uses, egress.uses_layer)
+    };
+    assert_eq!(
+        uses("env_vars = {}"),
+        (
+            vec!["github".to_owned(), "claude-code".to_owned()],
+            Some("[defaults]".to_owned())
+        )
+    );
+    assert_eq!(
+        uses("network = { uses = [\"linear-api-key\"] }"),
+        (
+            vec!["linear-api-key".to_owned()],
+            Some("[sessions.default]".to_owned())
+        )
+    );
+    assert_eq!(
+        uses("network = { uses = [] }"),
+        (Vec::new(), Some("[sessions.default]".to_owned()))
+    );
+}
+
+/// gominimal/arch#209: the session start resolves the services its entry
+/// `uses` in `session_effective_egress`, after the flags, and
+/// `--deny-all-egress` leaves none of their hosts.
+#[test]
+fn session_effective_egress_resolves_the_entry_services() {
+    let project = ProjectEgress {
+        uses: vec!["claude-ai-connectors".to_owned()],
+        ..Default::default()
+    };
+    let egress = session_effective_egress(
+        project,
+        None,
+        boxes::NetworkMode::OwnIp,
+        &crate::EgressArgs::default(),
+    )
+    .expect("an own_ip box takes egress");
+    assert_eq!(
+        egress.policy.and_then(|p| p.allow_dns_hosts),
+        Some(vec!["mcp-proxy.anthropic.com".to_owned()])
+    );
+
+    let project = ProjectEgress {
+        uses: vec!["claude-ai-connectors".to_owned()],
+        ..Default::default()
+    };
+    let deny_all = crate::EgressArgs {
+        deny_all_egress: true,
+        ..Default::default()
+    };
+    let egress = session_effective_egress(project, None, boxes::NetworkMode::OwnIp, &deny_all)
+        .expect("deny-all is accepted");
+    assert!(egress.service_hosts.is_empty());
+    assert_eq!(
+        egress
+            .policy
+            .and_then(|p| p.allow_dns_hosts)
+            .unwrap_or_default(),
+        Vec::<String>::new()
+    );
+}
+
+/// gominimal/arch#209: `min box spec <entry>` renders the hosts a service
+/// added in `network.egress`, never `uses` itself, and names the service
+/// and the table that named it as the source of each, for a session entry
+/// and a task entry alike.
+#[tokio::test]
+async fn box_spec_entry_shows_the_hosts_each_service_added() {
+    for (file, entry, table) in [
+        (
+            "[sessions.default]\nnetwork = { mode = \"own_ip\", uses = [\"claude-code\"] }\n",
+            "default",
+            "[sessions.default]",
+        ),
+        (
+            "[tasks.ci]\necho = 'x'\nnetwork = { mode = \"own_ip\", uses = [\"claude-code\"] }\n",
+            "ci",
+            "[tasks.ci]",
+        ),
+    ] {
+        let (_project, global) = spec_project(file);
+        let json = box_spec_text(&global, &["min", "box", "spec", entry, "-o", "json"])
+            .await
+            .expect("the entry renders");
+        let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
+        let network = &doc["spec"]["network"];
+        assert!(network.get("uses").is_none(), "{entry}: {network}");
+        assert_eq!(
+            network["egress"]["allow_dns_hosts"],
+            serde_json_lenient::json!(["api.anthropic.com", "platform.claude.com"]),
+            "{entry}"
+        );
+        let label = format!("the service claude-code, which {table} uses");
+        assert_eq!(
+            doc["sources"]["network.egress.allow_dns_hosts[platform.claude.com]"],
+            serde_json_lenient::json!([label]),
+            "{entry}"
+        );
+        assert!(
+            doc["sources"]["network.egress"]
+                .as_array()
+                .is_some_and(|s| s.iter().any(|v| v == &serde_json_lenient::json!(label))),
+            "{entry}: {}",
+            doc["sources"]
+        );
+    }
+}
+
+/// gominimal/arch#209: `--allow-service <name>` is `--allow-dns-hosts` with
+/// the service's host set written out, and derives no secret. An unknown
+/// name, and the flag with `--deny-all-egress`, are usage errors.
+#[test]
+fn allow_service_writes_out_the_host_set() {
+    let args = |argv: &[&str]| {
+        let mut line = vec!["min", "box", "start"];
+        line.extend_from_slice(argv);
+        crate::Cli::try_parse_from(line)
+    };
+    let parsed = args(&[
+        "--allow-service",
+        "claude-code",
+        "--allow-dns-hosts",
+        "example.com",
+    ])
+    .expect("the flags parse");
+    let Some(crate::Command::Box(crate::BoxArgs {
+        command: crate::BoxCommand::Start(start),
+    })) = parsed.command
+    else {
+        panic!("a box start");
+    };
+    let egress = flag_egress(&start.overrides.egress)
+        .expect("the flags read")
+        .expect("an egress");
+    assert_eq!(
+        egress.allow_dns_hosts.as_deref(),
+        Some(
+            &[
+                "example.com".to_owned(),
+                "api.anthropic.com".to_owned(),
+                "platform.claude.com".to_owned()
+            ][..]
+        )
+    );
+    let err = args(&["--allow-service", "openai"])
+        .err()
+        .expect("openai is no service");
+    assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    assert!(err.to_string().contains("claude-code"), "{err}");
+    let err = args(&["--allow-service", "github", "--deny-all-egress"])
+        .err()
+        .expect("a conflict");
+    assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
 }
 
 /// The help that `min <argv> --help` prints, rendered from the command model.
