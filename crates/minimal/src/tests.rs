@@ -21269,7 +21269,10 @@ async fn box_spec_renders_formats_secrets_as_refs() {
     );
     assert!(
         toml.contains(
-            "# secrets: from [sessions.default]\n[secrets.API_KEY]\nsource = \"client_env\"\n"
+            "# secrets: from [sessions.default]\n\
+             # secrets.API_KEY: from [sessions.default]\n\
+             # secrets.API_KEY.approval: undecided\n\
+             [secrets.API_KEY]\nsource = \"client_env\"\n"
         ),
         "{toml}"
     );
@@ -21307,9 +21310,10 @@ async fn box_spec_renders_formats_secrets_as_refs() {
     .await
     .expect("the entry renders");
     assert!(
-        yaml.starts_with("entry: default\nloadouts:\n  - default\nschema: min/v1/spec\nsources:\n"),
+        yaml.starts_with("entry: default\nloadouts:\n  - default\nprincipals:\n"),
         "{yaml}"
     );
+    assert!(yaml.contains("\nschema: min/v1/spec\nsources:\n"), "{yaml}");
     // The built-in `default` loadout folds its `env_vars` into the spec
     // before `network` (BCLI-021).
     assert!(yaml.contains("\nspec:\n  env_vars:\n"), "{yaml}");
@@ -29832,6 +29836,161 @@ async fn box_spec_entry_shows_the_hosts_each_service_added() {
             doc["sources"]
         );
     }
+}
+
+/// A project whose default session `uses` the service of a stored secret and
+/// whose config holds a `dev` loadout with a `[network]` table.
+fn spec_project_with_loadout() -> (tempfile::TempDir, GlobalArgs) {
+    let (project, global) = spec_project(
+        "[sessions.default]\nnetwork = { mode = \"own_ip\", \
+         bep = { steering = \"proxy_env\" }, uses = [\"anthropic-oauth-token\"] }\n",
+    );
+    let config = global.config_dir.clone().unwrap().join("minimal");
+    std::fs::create_dir_all(config.join("loadouts")).unwrap();
+    std::fs::write(
+        config.join("loadouts/dev.toml"),
+        "[network]\nuses = [\"claude-code\"]\n[network.egress]\n\
+         allow_dns_hosts = [\"tool.example\"]\nallow_subnets = [\"10.9.0.0/16\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        "[secret-store-rules.anthropic-oauth-token]\nauthorities = [\"api.anthropic.com\"]\n\
+         header = \"Authorization\"\nprefix = \"Bearer \"\n",
+    )
+    .unwrap();
+    (project, global)
+}
+
+async fn spec_json(global: &GlobalArgs) -> serde_json_lenient::Value {
+    let json = box_spec_text(
+        global,
+        &[
+            "min",
+            "box",
+            "spec",
+            "default",
+            "--loadout",
+            "dev",
+            "-o",
+            "json",
+        ],
+    )
+    .await
+    .expect("the entry renders");
+    serde_json_lenient::from_str(&json).expect("JSON")
+}
+
+// BCLI-088: each host a service or a loadout's list added names who added
+// it, and each grant a service derived names the service.
+#[tokio::test]
+async fn box_spec_shows_service_hosts_and_derived_grants_with_source() {
+    let (_project, global) = spec_project_with_loadout();
+    let doc = spec_json(&global).await;
+    let sources = &doc["sources"];
+    // A host the loadout's own list added, and the subnet.
+    assert_eq!(
+        sources["network.egress.allow_dns_hosts[tool.example]"],
+        serde_json_lenient::json!(["the loadout dev"]),
+        "{doc}"
+    );
+    assert_eq!(
+        sources["network.egress.allow_subnets[10.9.0.0/16]"],
+        serde_json_lenient::json!(["the loadout dev"]),
+        "{doc}"
+    );
+    // A host a loadout's service added names the loadout, and a host the
+    // box's own `uses` added names its table.
+    assert_eq!(
+        sources["network.egress.allow_dns_hosts[platform.claude.com]"],
+        serde_json_lenient::json!(["the service claude-code, which the loadout dev names"]),
+        "{doc}"
+    );
+    assert_eq!(
+        sources["network.egress.allow_dns_hosts[api.anthropic.com]"],
+        serde_json_lenient::json!([
+            "the service anthropic-oauth-token, which [sessions.default] uses"
+        ]),
+        "{doc}"
+    );
+    // The grant the service derived names the service.
+    assert_eq!(
+        sources["secrets.CLAUDE_CODE_OAUTH_TOKEN"],
+        serde_json_lenient::json!([
+            "the service anthropic-oauth-token, which [sessions.default] uses"
+        ]),
+        "{doc}"
+    );
+    assert_eq!(
+        doc["spec"]["secrets"]["CLAUDE_CODE_OAUTH_TOKEN"]["id"],
+        "anthropic-oauth-token"
+    );
+}
+
+// BCLI-088: each grant says whether the project is approved, undecided or
+// denied for its credential.
+#[tokio::test]
+async fn box_spec_shows_each_grant_asker_and_approval_state() {
+    let (project, global) = spec_project_with_loadout();
+    let policy = global
+        .config_dir
+        .clone()
+        .unwrap()
+        .join("minimal/user_policy.toml");
+    let rule = |action: &str| {
+        format!(
+            "[credential-rules]\nrules = [{{ project = {:?}, credential = {{ source = \"store\", \
+             store = \"keychain\", id = \"anthropic-oauth-token\" }}, action = \"{action}\" }}]\n",
+            std::fs::canonicalize(project.path()).unwrap()
+        )
+    };
+    for (policy_text, state) in [
+        (None, "undecided"),
+        (Some(rule("allow")), "approved"),
+        (Some(rule("deny")), "denied"),
+    ] {
+        match &policy_text {
+            Some(text) => std::fs::write(&policy, text).unwrap(),
+            None => drop(std::fs::remove_file(&policy)),
+        }
+        let doc = spec_json(&global).await;
+        assert_eq!(
+            doc["sources"]["secrets.CLAUDE_CODE_OAUTH_TOKEN.approval"],
+            serde_json_lenient::json!([state]),
+            "{doc}"
+        );
+    }
+}
+
+// BCLI-085: `-o json` names beside each value the principal that BOX-238
+// reports: the project by its root, the loadout by its name.
+#[tokio::test]
+async fn box_spec_json_names_principal_per_value() {
+    let (project, global) = spec_project_with_loadout();
+    let doc = spec_json(&global).await;
+    let root = std::fs::canonicalize(project.path()).unwrap();
+    let principals = &doc["principals"];
+    assert_eq!(
+        principals["network.mode"],
+        serde_json_lenient::json!([{ "kind": "project", "path": root.display().to_string() }]),
+        "{doc}"
+    );
+    assert_eq!(
+        principals["network.egress.allow_dns_hosts[tool.example]"],
+        serde_json_lenient::json!([{ "kind": "loadout", "name": "dev" }]),
+        "{doc}"
+    );
+    // A derived grant is the project's: its `uses` asked for it.
+    assert_eq!(
+        principals["secrets.CLAUDE_CODE_OAUTH_TOKEN"][0]["kind"], "project",
+        "{doc}"
+    );
+    // The root is host-specific, so it is never in the spec.
+    assert!(
+        !doc["spec"]
+            .to_string()
+            .contains(&root.display().to_string())
+    );
 }
 
 /// gominimal/arch#209: `--allow-service <name>` is `--allow-dns-hosts` with

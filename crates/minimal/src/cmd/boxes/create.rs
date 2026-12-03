@@ -1950,6 +1950,20 @@ pub(crate) struct EffectiveEgress {
     /// with the service (gominimal/arch#209). Empty when the box names no
     /// service, or its egress already admits every name.
     pub(crate) service_hosts: Vec<ServiceHost>,
+    /// Each host and subnet a selected loadout's own lists added (BOX-240),
+    /// with the loadout, for the provenance `min box spec` prints.
+    pub(crate) loadout_items: Vec<LoadoutItem>,
+}
+
+/// A host or subnet that a loadout's `[network]` lists added to the egress.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LoadoutItem {
+    /// The loadout.
+    pub(crate) loadout: String,
+    /// The list it joined: `allow_dns_hosts` or `allow_subnets`.
+    pub(crate) list: &'static str,
+    /// The host or the subnet.
+    pub(crate) value: String,
 }
 
 /// One name a service added to a box's `allow_dns_hosts`, for the
@@ -2114,6 +2128,11 @@ pub(crate) fn resolve_loadout_network(
             let allowed = policy.allow_subnets.get_or_insert_with(Vec::new);
             if !subnet_covered(allowed, subnet) {
                 allowed.push(subnet.clone());
+                egress.loadout_items.push(LoadoutItem {
+                    loadout: table.loadout.clone(),
+                    list: "allow_subnets",
+                    value: subnet.clone(),
+                });
                 added = true;
             }
         }
@@ -2125,6 +2144,11 @@ pub(crate) fn resolve_loadout_network(
             let allowed = policy.allow_dns_hosts.get_or_insert_with(Vec::new);
             if !allowed.iter().any(|have| normal(have) == normal(host)) {
                 allowed.push(host.clone());
+                egress.loadout_items.push(LoadoutItem {
+                    loadout: table.loadout.clone(),
+                    list: "allow_dns_hosts",
+                    value: host.clone(),
+                });
                 added = true;
             }
         }
@@ -3607,6 +3631,7 @@ pub(crate) fn effective_egress(
         }),
         sources,
         service_hosts: Vec::new(),
+        loadout_items: Vec::new(),
     }
 }
 
@@ -5772,6 +5797,25 @@ pub(crate) fn network_override_policy(
 /// place of the client config's `default_loadouts`, or none under
 /// `--no-loadouts`. `min box spec <entry>` takes the same selection and
 /// folds each selected loadout into the spec it renders (BCLI-075).
+/// What decides whether a service that a loadout names fits the box
+/// (BOX-241), read from the command and the host. `proxy_serves` says whether
+/// a proxy serves the box, where `None` asks the host. `min box spec` reads
+/// the same facts, so it shows what the creation does.
+pub(crate) fn loadout_service_facts(
+    global: &GlobalArgs,
+    deny_all_egress: bool,
+    store: &dyn bep::store::SecretStore,
+    network: boxes::NetworkMode,
+    proxy_serves: Option<bool>,
+) -> mfile::expand::LoadoutServiceFacts {
+    mfile::expand::LoadoutServiceFacts {
+        deny_all_egress,
+        proxy_serves: proxy_serves.unwrap_or_else(|| host_proxy_absence(global).is_none()),
+        native_store_usable: store.check_available().is_ok(),
+        box_zone_resolver: host_resolves_box_names(daemon_host_kind(global), network),
+    }
+}
+
 /// The loadouts a start selects, gated by the entry's `loadout_mode`, for the
 /// checks that run before the loadouts are composed (BOX-244).
 ///
@@ -5938,13 +5982,13 @@ pub(crate) fn check_project_with(
     // BOX-241, BOX-244: what decides whether a loadout's service fits the
     // box, then the one expansion that includes the selected loadouts. The
     // grant checks below, the mint and the stored spec read it.
-    let (_, box_zone_resolver) = creation_host(daemon_host_kind(global), args);
-    let service_facts = mfile::expand::LoadoutServiceFacts {
-        deny_all_egress: args.egress.deny_all_egress,
-        proxy_serves: proxy_serves.unwrap_or_else(|| host_proxy_absence(global).is_none()),
-        native_store_usable: store.check_available().is_ok(),
-        box_zone_resolver,
-    };
+    let service_facts = loadout_service_facts(
+        global,
+        args.egress.deny_all_egress,
+        store,
+        network.into(),
+        proxy_serves,
+    );
     let selected = SelectedLoadouts {
         service_facts,
         ..selected.clone()
@@ -9333,8 +9377,7 @@ mod tests {
                 allow_subnets: Some(subnets.iter().map(|h| (*h).to_owned()).collect()),
                 ..boxes::EgressPolicy::default()
             }),
-            sources: Vec::new(),
-            service_hosts: Vec::new(),
+            ..Default::default()
         }
     }
 

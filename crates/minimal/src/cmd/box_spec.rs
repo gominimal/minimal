@@ -953,6 +953,11 @@ struct EntrySpec {
     box_type: String,
     spec: toml::Table,
     sources: std::collections::BTreeMap<String, Vec<String>>,
+    /// The principal beside each value (BOX-238, BCLI-085), by the key
+    /// `sources` uses: the project by its root, or the loadout by its name.
+    /// A value from `[upstream]`, a built-in type's defaults or a flag has
+    /// none.
+    principals: std::collections::BTreeMap<String, Vec<mfile::expand::Principal>>,
     proxy_rows: Vec<String>,
     /// The names of the loadouts `min box start` selects for the entry, in
     /// the order it applies them, for a task entry too. Empty for a sealed
@@ -1034,6 +1039,35 @@ fn entry_spec(
                 "sources".to_owned(),
                 serde_json_lenient::to_value(&rendered.sources)
                     .context("Cannot encode the sources")?,
+            );
+            // BCLI-085: the principal beside each value, by the key of
+            // `sources`.
+            let principals: std::collections::BTreeMap<_, Vec<serde_json_lenient::Value>> =
+                rendered
+                    .principals
+                    .iter()
+                    .map(|(key, list)| {
+                        let list = list
+                            .iter()
+                            .map(|principal| match principal {
+                                mfile::expand::Principal::Project(root) => {
+                                    serde_json_lenient::json!({
+                                        "kind": "project",
+                                        "path": root.display().to_string()
+                                    })
+                                }
+                                mfile::expand::Principal::Loadout(name) => {
+                                    serde_json_lenient::json!({ "kind": "loadout", "name": name })
+                                }
+                            })
+                            .collect();
+                        (key.clone(), list)
+                    })
+                    .collect();
+            doc.insert(
+                "principals".to_owned(),
+                serde_json_lenient::to_value(&principals)
+                    .context("Cannot encode the principals")?,
             );
             if !rendered.proxy_rows.is_empty() {
                 doc.insert(
@@ -1199,6 +1233,16 @@ fn expand_entry(
     // `min box start` builds its selected-loadouts layer. BOX-207: a
     // variable name that is not POSIX-shaped, a 0.7 key's included, fails
     // the start, so it fails the spec the same way.
+    // BOX-244, BCLI-088: the facts that decide whether a loadout's service
+    // fits the box are the creation's, so the render shows what a creation
+    // does. The network mode is the one a creation would settle on.
+    let early_mode: boxes::NetworkMode = match overrides.network {
+        Some(flag) => flag.into(),
+        None if box_type == boxes::TASK_BOX_TYPE => crate::cli::default_network_mode().into(),
+        None => super::box_verbs::project_egress(&root, Some(&entry.name))?
+            .mode
+            .unwrap_or_else(|| crate::cli::default_network_mode().into()),
+    };
     let selected = crate::SelectedLoadouts {
         loadouts: active.loadouts,
         ignore: Some(
@@ -1207,7 +1251,13 @@ fn expand_entry(
                 .ignore()
                 .clone(),
         ),
-        service_facts: mfile::expand::LoadoutServiceFacts::default(),
+        service_facts: super::box_verbs::loadout_service_facts(
+            global,
+            overrides.egress.deny_all_egress,
+            &bep::store::HostStore,
+            early_mode,
+            None,
+        ),
     };
     let loadout_layers = selected.layers()?;
     for layer in &loadout_layers {
@@ -1260,6 +1310,10 @@ fn expand_entry(
         .collect();
     let ca_warnings = crate::trusted_cas::unanchored_warnings(&ca_pems);
     let secret_name_warnings = expansion.report.secret_name_warnings.clone();
+    let loadout_network = expansion.loadout_network.clone();
+    let loadout_services = expansion.loadout_services.clone();
+    let derived_grants = expansion.derived_grants.clone();
+    let mut principals = expansion.report.principals(root.as_std_path());
     let mut spec = expansion.spec;
     let mut sources = std::collections::BTreeMap::new();
     for (key, origin) in &expansion.report.values {
@@ -1278,6 +1332,8 @@ fn expand_entry(
     if overrides.other.no_hooks {
         spec.remove("lifecycle_hooks");
         sources.retain(|key, _| key != "lifecycle_hooks" && !key.starts_with("lifecycle_hooks."));
+        principals
+            .retain(|key, _| key != "lifecycle_hooks" && !key.starts_with("lifecycle_hooks."));
     }
     // gominimal/arch#188: `network` merges by key, so each key below it
     // names its own layer, and `network` names every layer that set one of
@@ -1313,7 +1369,8 @@ fn expand_entry(
     let network_source = |key: &str| network_origins.get(key).cloned().unwrap_or_default();
     let mut ingress_sources = vec![COMMAND_LINE.to_owned()];
     let none_flag_cleared: bool;
-    let (mode, mode_source, egress, ingress, service_hosts, uses_layer) = if task_rooted {
+    let (mode, mode_source, egress, ingress, service_hosts, loadout_items, uses_layer) =
+        if task_rooted {
         let mut project_egress =
             super::box_verbs::task_project_egress(&root, &entry.name, overrides.network)?;
         // BCLI-024: as `min task run` does, `--network none` clears the
@@ -1349,6 +1406,7 @@ fn expand_entry(
             egress.policy,
             None,
             egress.service_hosts,
+            Vec::new(),
             project_egress.uses_layer,
         )
     } else {
@@ -1399,7 +1457,17 @@ fn expand_entry(
             activate.egress.deny_all_egress,
             &mut egress,
         );
+        // BOX-240, BOX-241: what the selected loadouts bring, as the start
+        // joins it after the box's own `uses`.
+        super::box_verbs::resolve_loadout_network(
+            &loadout_network,
+            &loadout_services,
+            mode,
+            activate.egress.deny_all_egress,
+            &mut egress,
+        );
         let service_hosts = std::mem::take(&mut egress.service_hosts);
+        let loadout_items = std::mem::take(&mut egress.loadout_items);
         let policy =
             super::box_verbs::network_override_policy(&activate, port_mappings, egress.policy);
         ingress_sources = ingress_source;
@@ -1409,6 +1477,7 @@ fn expand_entry(
             policy.egress,
             policy.ingress,
             service_hosts,
+            loadout_items,
             project_egress.uses_layer,
         )
     };
@@ -1442,13 +1511,43 @@ fn expand_entry(
             // gominimal/arch#209: each name a service added, with the
             // service and the table that named it in `uses`.
             let named_in = uses_layer.as_deref().unwrap_or(mfile::MFILE_NAME);
+            let uses_principals = principals.get("network.uses").cloned().unwrap_or_default();
             for added in &service_hosts {
-                let label = format!("the service {}, which {named_in} uses", added.service);
+                principals.insert(
+                    format!("network.egress.allow_dns_hosts[{}]", added.host),
+                    match &added.loadout {
+                        Some(loadout) => vec![mfile::expand::Principal::Loadout(loadout.clone())],
+                        None => uses_principals.clone(),
+                    },
+                );
+                // BCLI-088: a host a loadout's service added names the loadout.
+                let label = match &added.loadout {
+                    Some(loadout) => format!(
+                        "the service {}, which the loadout {loadout} names",
+                        added.service
+                    ),
+                    None => format!("the service {}, which {named_in} uses", added.service),
+                };
                 if !source.contains(&label) {
                     source.push(label.clone());
                 }
                 sources.insert(
                     format!("network.egress.allow_dns_hosts[{}]", added.host),
+                    vec![label],
+                );
+            }
+            // BCLI-088: each host and subnet a loadout's own lists added.
+            for item in &loadout_items {
+                principals.insert(
+                    format!("network.egress.{}[{}]", item.list, item.value),
+                    vec![mfile::expand::Principal::Loadout(item.loadout.clone())],
+                );
+                let label = format!("the loadout {}", item.loadout);
+                if !source.contains(&label) {
+                    source.push(label.clone());
+                }
+                sources.insert(
+                    format!("network.egress.{}[{}]", item.list, item.value),
                     vec![label],
                 );
             }
@@ -1506,6 +1605,73 @@ fn expand_entry(
     // a refusal here. `min task run` makes no such check, so a task entry is
     // checked only for a credentialed grant, as before. Only a credentialed
     // grant prints rows.
+    // BCLI-088: each grant names the layer, the loadout or the service that
+    // asked for it, and whether the project is approved, undecided or denied
+    // for its credential, by the tables that decide a creation (BEP-107).
+    {
+        use boxes::credential_rules::{CredentialAction, Table, decide};
+        let uses_label = uses_layer.as_deref().unwrap_or(mfile::MFILE_NAME);
+        let policy_path = crate::config::user_policy_path(global);
+        let organization = Path::new(crate::config::ORGANIZATION_CONFIG_PATH);
+        let (user, org) = crate::credential_approval::read_tables(
+            &policy_path,
+            organization,
+            &::dirs::home_dir().unwrap_or_default(),
+        )?;
+        let project = crate::credential_approval::project_of(root.as_std_path());
+        let (place_user, place_org) = (
+            policy_path.display().to_string(),
+            organization.display().to_string(),
+        );
+        let tables = [
+            Table {
+                place: &place_user,
+                rules: &user,
+            },
+            Table {
+                place: &place_org,
+                rules: &org,
+            },
+        ];
+        for (var, credential) in crate::credential_approval::credentials(&grants) {
+            let derived = derived_grants
+                .iter()
+                .find(|g| g.variable == var && !g.declared_instead);
+            let by_loadout = loadout_services
+                .iter()
+                .find(|l| l.grant.as_deref() == Some(var.as_str()));
+            let asker = if let Some(derived) = derived {
+                vec![format!(
+                    "the service {}, which {uses_label} uses",
+                    derived.service
+                )]
+            } else if let Some(l) = by_loadout {
+                principals.insert(
+                    format!("secrets.{var}"),
+                    vec![mfile::expand::Principal::Loadout(l.loadout.clone())],
+                );
+                vec![format!(
+                    "the service {}, which the loadout {} names",
+                    l.service, l.loadout
+                )]
+            } else {
+                sources.get("secrets").cloned().unwrap_or_default()
+            };
+            if derived.is_some() {
+                principals.insert(
+                    format!("secrets.{var}"),
+                    principals.get("network.uses").cloned().unwrap_or_default(),
+                );
+            }
+            sources.insert(format!("secrets.{var}"), asker);
+            let state = match decide(&tables, &credential, &project).action {
+                CredentialAction::Allow => "approved",
+                CredentialAction::Ask => "undecided",
+                CredentialAction::Deny => "denied",
+            };
+            sources.insert(format!("secrets.{var}.approval"), vec![state.to_owned()]);
+        }
+    }
     let credentialed = grants.values().any(SecretGrant::is_credentialed);
     if task_rooted && !credentialed {
         return Ok(EntrySpec {
@@ -1513,6 +1679,7 @@ fn expand_entry(
             box_type,
             spec,
             sources,
+            principals,
             proxy_rows: Vec::new(),
             loadouts,
             secret_name_warnings,
@@ -1563,6 +1730,7 @@ fn expand_entry(
         box_type,
         spec,
         sources,
+        principals,
         proxy_rows: rows_text,
         loadouts,
         secret_name_warnings,
@@ -1869,7 +2037,13 @@ fn write_toml(
             .iter()
             .filter(|(path, _)| *path == key || path.starts_with(&prefix))
         {
-            writeln!(out, "# {path}: from {}", labels.join(", "))?;
+            // BCLI-088: an approval state is not a source, so it reads as
+            // the state and not as "from" it.
+            if path.ends_with(".approval") {
+                writeln!(out, "# {path}: {}", labels.join(", "))?;
+            } else {
+                writeln!(out, "# {path}: from {}", labels.join(", "))?;
+            }
         }
         let one = toml::Table::from_iter([(key.clone(), value.clone())]);
         let text = toml::to_string(&one).context("Cannot write the spec as TOML")?;

@@ -173,6 +173,89 @@ impl Origin {
     }
 }
 
+/// Who set a value (BOX-238): the project, by its root path, or the loadout,
+/// by its name. It is host-specific, so it is reported beside the spec and
+/// never in the spec's bytes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Principal {
+    /// The project whose `minimal.toml` set the value, by its root.
+    Project(std::path::PathBuf),
+    /// The selected loadout that set the value.
+    Loadout(String),
+}
+
+impl Origin {
+    /// The principal that set a value of this origin in the project at
+    /// `root` (BOX-238). A value from `[upstream]` or from the defaults of a
+    /// built-in Box Type has none: neither layer has a project or a loadout.
+    /// A value from the command line has none either.
+    #[must_use]
+    pub fn principal(&self, root: &std::path::Path) -> Option<Principal> {
+        match self.layer {
+            // The client configuration is neither a project nor a loadout.
+            Layer::Upstream | Layer::Overrides | Layer::ClientConfig => None,
+            Layer::TypeDefaults => {
+                let builtin = self
+                    .box_type
+                    .as_deref()
+                    .is_some_and(|name| BUILTIN_BOX_TYPES.contains(&name));
+                (!builtin).then(|| Principal::Project(root.to_path_buf()))
+            }
+            Layer::Defaults | Layer::DefaultsType | Layer::Entry => {
+                Some(Principal::Project(root.to_path_buf()))
+            }
+            Layer::Loadouts => self.loadout.clone().map(Principal::Loadout),
+        }
+    }
+}
+
+impl ExpansionReport {
+    /// The principal of each value of the expansion, by the key the report
+    /// names it with: a top-level key of the spec, `env_vars.<NAME>`, or
+    /// `network.<key>` (BOX-238). A list of origins gives each one once. A
+    /// value with no principal has an empty list. The report is not in the
+    /// spec's bytes, and neither is this.
+    #[must_use]
+    pub fn principals(
+        &self,
+        root: &std::path::Path,
+    ) -> std::collections::BTreeMap<String, Vec<Principal>> {
+        let mut out: std::collections::BTreeMap<String, Vec<Principal>> =
+            std::collections::BTreeMap::new();
+        fn add(
+            out: &mut std::collections::BTreeMap<String, Vec<Principal>>,
+            root: &std::path::Path,
+            key: String,
+            origin: &Origin,
+        ) {
+            let list = out.entry(key).or_default();
+            if let Some(principal) = origin.principal(root)
+                && !list.contains(&principal)
+            {
+                list.push(principal);
+            }
+        }
+        for (key, value) in &self.values {
+            match value {
+                ValueOrigin::Value(origin) => add(&mut out, root, key.clone(), origin),
+                ValueOrigin::List(origins) => {
+                    out.entry(key.clone()).or_default();
+                    for origin in origins {
+                        add(&mut out, root, key.clone(), origin);
+                    }
+                }
+            }
+        }
+        for (name, origin) in &self.env_vars {
+            add(&mut out, root, format!("{ENV_VARS_KEY}.{name}"), origin);
+        }
+        for (key, origin) in &self.network {
+            add(&mut out, root, format!("network.{key}"), origin);
+        }
+        out
+    }
+}
+
 /// Where the value of one top-level key came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueOrigin {
@@ -7024,5 +7107,51 @@ mod tests {
         .expect_err("refused");
         assert_eq!(err.exit_code(), Some(3));
         assert!(err.to_string().contains("GH_TOKEN"), "{err}");
+    }
+
+    // ---- BOX-238: the principal of each value ----
+
+    #[test]
+    fn expansion_reports_principal_per_value_outside_spec_bytes() {
+        let root = std::path::Path::new("/work/app");
+        let e = expand_with_loadouts(
+            "[sessions.dev]\nloadout_mode = \"open\"\npackages = [\"git\"]\n\
+             network = { mode = \"own_ip\" }\n",
+            vec![loadout("tool", "[env_vars]\nFROM_TOOL = \"1\"\n")],
+            LoadoutServiceFacts::default(),
+        )
+        .unwrap();
+        let principals = e.report.principals(root);
+        // The project by its root, and the loadout by its name.
+        assert_eq!(
+            principals["packages"],
+            [Principal::Project(root.to_path_buf())]
+        );
+        assert_eq!(
+            principals["env_vars.FROM_TOOL"],
+            [Principal::Loadout("tool".into())]
+        );
+        assert_eq!(
+            principals["network.mode"],
+            [Principal::Project(root.to_path_buf())]
+        );
+        // The root is host-specific and is never in the spec's bytes.
+        let bytes = e.spec_bytes().unwrap();
+        assert!(!bytes.contains("/work/app"), "{bytes}");
+    }
+
+    #[test]
+    fn expansion_reports_no_principal_for_upstream_and_builtin_type_defaults() {
+        let root = std::path::Path::new("/work/app");
+        let upstream = Origin::of(Layer::Upstream);
+        assert_eq!(upstream.principal(root), None);
+        assert_eq!(Origin::type_defaults("session").principal(root), None);
+        // A type the project declares is the project's.
+        assert_eq!(
+            Origin::type_defaults("mine").principal(root),
+            Some(Principal::Project(root.to_path_buf()))
+        );
+        // A command-line flag is no project and no loadout.
+        assert_eq!(Origin::of(Layer::Overrides).principal(root), None);
     }
 }
