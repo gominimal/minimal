@@ -326,8 +326,9 @@ that extends one, with exit code 2. An entry whose type does not resolve,
 or that has no `type`, is invalid configuration: a start refuses it with
 exit code 3. A `[box_types]` type that does not resolve also refuses the
 start of an entry of any other `[box_types]` type with exit code 3. An
-entry of a built-in type still starts when the start names it. A start that
-names no entry and has to count the entries refuses on the broken one.
+entry of type `session` or `task` still starts when the start names it. A
+start that names no entry and has to count the entries refuses on the broken
+one.
 `min box start` also refuses a `[boxes.<name>]` entry with `type = "task"`
 with exit code 2. Declare that task in `[tasks.<name>]` instead. A
 `[boxes.<name>]` entry of a type that extends `task` is refused the same
