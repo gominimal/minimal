@@ -337,14 +337,24 @@ pub(crate) fn resolve_active_loadouts(
 /// # Errors
 ///
 /// Exit 3 ([`crate::ProjectFileInvalid`]) when this release no longer
-/// reads a 0.7 key, or when a loadout sets one variable to two values.
+/// reads a 0.7 key, or when a loadout sets one variable to two values. The
+/// hints of the loadouts read before it ride the error as a
+/// [`crate::FileRefusal`], so they print before it.
 fn settle_legacy_keys(
     mut loadouts: Vec<boxes::core::loadout::Loadout>,
 ) -> Result<(Vec<boxes::core::loadout::Loadout>, Vec<String>), anyhow::Error> {
     let mut hints = Vec::new();
     for loadout in &mut loadouts {
-        let found = mfile::legacy::settle_loadout(loadout, mfile::legacy::this_release())
-            .map_err(|error| crate::ProjectFileInvalid { error })?;
+        let found = mfile::legacy::settle_loadout(loadout, mfile::legacy::this_release()).map_err(
+            |error| {
+                let mut diagnostics = crate::FileDiagnostics::default();
+                diagnostics.add_lines(&hints);
+                crate::FileRefusal::with_lines(
+                    crate::ProjectFileInvalid { error }.into(),
+                    &diagnostics,
+                )
+            },
+        )?;
         for legacy in found {
             tracing::info!(
                 rule = "BOX-206",
@@ -865,7 +875,8 @@ pub(crate) fn prepare_activation_inputs_with_config(
         .iter()
         .map(|l| l.name().as_ref().to_owned())
         .collect();
-    let hook_scripts = stage_loadout_hook_scripts(&active, project, hooks_enabled)?;
+    let hook_scripts = stage_loadout_hook_scripts(&active, project, hooks_enabled)
+        .map_err(|error| refuse(error, &diagnostics))?;
     // The project's hooks reach the daemon inside the uploaded mfile, so they
     // never pass through the staging above; the checks a staging pass would
     // have made are still worth making here, for the callers that ask.

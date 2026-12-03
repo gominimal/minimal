@@ -18362,6 +18362,83 @@ fn loadout_0_7_vars_read_as_env_vars_with_hint() {
     assert_eq!(expanded.spec["env_vars"]["A"].as_str(), Some("1"));
 }
 
+// #3971: a refusal keeps the hints of the loadouts read before it. A
+// loadout read with a hint, then one that sets a variable to two values,
+// refuses with the first loadout's hint carried. So does a hook script that
+// fails to stage after a loadout was read with a hint.
+#[test]
+fn loadout_refusals_carry_earlier_0_7_hints() {
+    let (project, config, global) = loadout_project(
+        "[sessions.default]\nloadout_mode = \"open\"\n",
+        "",
+        &[
+            ("a.toml", "[vars]\nEXAMPLE = \"value\"\n"),
+            (
+                "b.toml",
+                "[env_vars]\nEDITOR = \"hx\"\n\n[vars]\nEDITOR = \"vi\"\n",
+            ),
+            (
+                "c.toml",
+                "[vars]\nEXAMPLE = \"value\"\n\n[[lifecycle_hooks]]\n\
+                 on_activate = { type = \"external\", value = \"./missing.sh\" }\n",
+            ),
+        ],
+    );
+    let dir = config.path().join("minimal/loadouts");
+    let hint = |name: &str| {
+        format!(
+            "hint: Rename `vars` to `env_vars` in the loadout file {}. \
+             Release 0.9.0 and later refuse `vars`.",
+            dir.join(name).display()
+        )
+    };
+    let root = utf8(&project);
+    let cfg = crate::config::read_client_config(&global).expect("the client config reads");
+    let both = || loadouts::LoadoutSelection::Cli(vec!["a".to_owned(), "b".to_owned()]);
+
+    let error =
+        loadouts::resolve_active_loadouts(both(), &cfg, &global).expect_err("b sets EDITOR twice");
+    let carried = error
+        .downcast_ref::<crate::FileRefusal>()
+        .unwrap_or_else(|| panic!("the refusal carries a's hint: {error:#}"));
+    assert_eq!(carried.diagnostics.lines(), [hint("a.toml")]);
+    assert_eq!(start_project_error(&carried.error).exit_code(), Some(3));
+
+    let prepare = |selection, hooks| {
+        loadouts::prepare_activation_inputs(
+            &global,
+            &root,
+            selection,
+            hooks,
+            Some(boxes::core::policy::UserPolicy::default()),
+        )
+    };
+    let Err(error) = prepare(both(), loadouts::HookPrep::Disabled) else {
+        panic!("b sets EDITOR twice");
+    };
+    let refusal = error
+        .downcast_ref::<crate::FileRefusal>()
+        .unwrap_or_else(|| panic!("the start's refusal carries a's hint: {error:#}"));
+    assert_eq!(refusal.diagnostics.lines(), [hint("a.toml")]);
+
+    // The hook script of c is missing, so staging it fails.
+    let Err(error) = prepare(
+        loadouts::LoadoutSelection::Cli(vec!["c".to_owned()]),
+        loadouts::HookPrep::StageOnly,
+    ) else {
+        panic!("c's hook script is missing");
+    };
+    let refusal = error
+        .downcast_ref::<crate::FileRefusal>()
+        .unwrap_or_else(|| panic!("the staging error carries c's hint: {error:#}"));
+    assert_eq!(refusal.diagnostics.lines(), [hint("c.toml")]);
+    assert!(
+        format!("{:#}", refusal.error).contains("missing.sh"),
+        "{:#}",
+        refusal.error
+    );
+}
+
 /// BOX-206, BOX-207, #3971: `min box spec <entry>` reads a selected 0.7
 /// loadout's `[vars]` as `env_vars`, as the start does, and refuses a
 /// `[[vars_lenient]]` name such as `my.var` with exit 3 and the text the

@@ -1131,7 +1131,17 @@ fn expand_entry(
         ),
         &cfg,
         global,
-    )?;
+    )
+    .map_err(|error| match error.downcast::<crate::FileRefusal>() {
+        // A loadout refused after others were read with a hint: the TOML
+        // format prints their hints before the error, as the start does.
+        Ok(refusal) => {
+            let (now, _) = split_hints(args.output, refusal.diagnostics.lines());
+            mfile::print_diagnostics(None, None, &now);
+            refusal.error
+        }
+        Err(error) => error,
+    })?;
     // #3971: the hints for a loadout's 0.7 keys print as the start prints
     // them, on stderr, beside minimal.toml's legacy-table hints. A machine
     // `-o` format keeps stderr free of plain lines on a failure, so it holds
