@@ -726,6 +726,15 @@ Removes a stopped or exited box: its record, its events and its files. The
 command refuses a running box. `--force` stops a running box at once and then
 removes it.
 
+Without `--force`, the command first checks the box's files for changes. In a
+git repository, a change is an uncommitted file or a commit that no remote
+has. Otherwise, it's a file that differs from when the box started. A box
+with no changes is removed. On a terminal, the command asks before it removes
+a box whose files changed or could not be checked. Off a terminal, or with
+`--no-input`, it refuses that box with exit code 2 and names `--force`. When
+the check fails, the message names the path it could not check and the
+failure.
+
 ### `box rename`
 
 ```
