@@ -1409,6 +1409,32 @@ fn expand_entry(
     if network_label.is_none() {
         sources.insert("network".to_owned(), sources["network.mode"].clone());
     }
+    // gominimal/arch#209: as the start does, a grant a service derived goes
+    // with its hosts, and each one that stays names its service and the
+    // table that named it in `uses`.
+    let derived = &expansion.report.derived_grants;
+    let unreached = super::box_verbs::unreached_derived_vars(derived, mode, egress.as_ref());
+    if let Some(toml::Value::Table(secrets)) = spec.get_mut("secrets") {
+        for var in &unreached {
+            secrets.remove(var);
+        }
+        if secrets.is_empty() {
+            spec.remove("secrets");
+            sources.remove("secrets");
+        }
+    }
+    let named_in = uses_layer.as_deref().unwrap_or(mfile::MFILE_NAME);
+    for grant in derived
+        .iter()
+        .filter(|grant| !unreached.contains(&grant.var))
+    {
+        let label = format!("the service {}, which {named_in} uses", grant.service);
+        sources.insert(format!("secrets.{}", grant.var), vec![label.clone()]);
+        let table = sources.entry("secrets".to_owned()).or_default();
+        if !table.contains(&label) {
+            table.push(label);
+        }
+    }
 
     // A secret shows as its reference only, never a value.
     // The grants parse first, so a grant that `min box start` refuses is

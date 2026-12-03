@@ -21444,6 +21444,47 @@ async fn box_spec_bare_reads_defaults_network_bep_project_type_refuses() {
     assert!(!format!("{error:#}").contains("steering"), "{error:#}");
 }
 
+/// gominimal/arch#209: `min box spec <entry>` shows the grant a service of
+/// `uses` derived as its reference, names the service and the table that
+/// named it as its source, and drops it with the service's hosts under
+/// `--deny-all-egress`, as the start does.
+#[tokio::test]
+async fn box_spec_entry_shows_derived_grants_with_their_service() {
+    let file = "[sessions.default]\nnetwork = { mode = \"own_ip\", uses = \
+                [\"linear-api-key\"], bep = { steering = \"proxy_env\" } }\n";
+    let (_project, global) = spec_project(file);
+    let json = box_spec_text(&global, &["min", "box", "spec", "default", "-o", "json"])
+        .await
+        .expect("the entry renders");
+    let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
+    assert_eq!(
+        doc["spec"]["secrets"]["LINEAR_API_KEY"],
+        serde_json_lenient::json!({"source": "store", "store": "keychain", "id": "linear-api-key"})
+    );
+    let label =
+        serde_json_lenient::json!(["the service linear-api-key, which [sessions.default] uses"]);
+    assert_eq!(doc["sources"]["secrets.LINEAR_API_KEY"], label);
+    assert_eq!(doc["sources"]["secrets"], label);
+
+    let json = box_spec_text(
+        &global,
+        &[
+            "min",
+            "box",
+            "spec",
+            "default",
+            "-o",
+            "json",
+            "--deny-all-egress",
+        ],
+    )
+    .await
+    .expect("the entry renders");
+    let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
+    assert!(doc["spec"].get("secrets").is_none(), "{}", doc["spec"]);
+    assert!(doc["sources"].get("secrets.LINEAR_API_KEY").is_none());
+}
+
 // BCLI-021: `min box spec <entry>` with the `[network]` override flags
 // renders the network that `min box start` sends with the same flags:
 // the mode, the egress and the ingress, each flag marked as the source.
@@ -29151,6 +29192,42 @@ async fn box_spec_entry_shows_the_hosts_each_service_added() {
             doc["sources"]
         );
     }
+}
+
+/// gominimal/arch#209: the spec a session start stores holds the grant a
+/// service of `uses` derived, so the daemon and its projection (BOX-071)
+/// see it, and holds none under `--deny-all-egress`, which leaves the
+/// service's hosts out.
+#[test]
+fn session_start_stores_derived_grants_that_reach_the_box() {
+    let toml = "[sessions.default]\nnetwork = { mode = \"own_ip\", uses = [\"linear-api-key\"] }\n";
+    let project = tempfile::tempdir().expect("a project dir");
+    std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
+    let root = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 project path");
+    let stored = |argv: &[&str]| {
+        let mut line = vec!["min", "box", "start"];
+        line.extend_from_slice(argv);
+        let StartPlan::Session { args, options, .. } =
+            plan_start(&parsed_start(&line), &start_entries(toml), true).expect("planned")
+        else {
+            panic!("the default entry is a session");
+        };
+        planned_session_request(&args, &options, root)
+            .spec
+            .expect("a stamped spec")
+    };
+    let spec = stored(&[]);
+    assert_eq!(
+        spec["secrets"]["LINEAR_API_KEY"]["id"],
+        serde_json_lenient::json!("linear-api-key"),
+        "{spec}"
+    );
+    let spec = stored(&["--deny-all-egress"]);
+    assert!(
+        spec.get("secrets")
+            .is_none_or(|s| s.get("LINEAR_API_KEY").is_none()),
+        "{spec}"
+    );
 }
 
 /// gominimal/arch#209: `--allow-service <name>` is `--allow-dns-hosts` with
