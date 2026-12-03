@@ -124,6 +124,11 @@ impl OwnTpm {
 
         let mut stream =
             std::net::TcpStream::connect(("localhost", self.port)).expect("connect to swtpm");
+        // An swtpm that stops answering fails the test, and does not hold it.
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(30))))
+            .expect("bound the wait for swtpm");
         stream.write_all(&command).expect("send the command");
         let mut header = [0u8; 10];
         stream.read_exact(&mut header).expect("read the response");
@@ -562,7 +567,13 @@ fn a_writer_killed_at_any_moment_leaves_a_store_that_reads() {
             .expect("start the writer");
         std::thread::sleep(Duration::from_millis(5 + 7 * kill));
         writer.kill().expect("kill the writer");
-        writer.wait().expect("reap the writer");
+        // A writer that stopped on its own did not prove anything.
+        let status = writer.wait().expect("reap the writer");
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(libc::SIGKILL),
+            "kill {kill}: the writer ended before the kill: {status}"
+        );
         // The kernel's resource manager flushes what a dead process left
         // in the TPM. An `swtpm` over TCP has none, so it restarts.
         tpm = tpm.restart();

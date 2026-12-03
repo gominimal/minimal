@@ -195,6 +195,12 @@ pub trait Items {
     /// item there that carries every one of these attributes is replaced,
     /// whatever others it carries, and the new item carries these alone.
     ///
+    /// Minimal's encrypted file store replaces only the item with these
+    /// attributes and no others
+    /// ([`FileItems`](crate::file_items::FileItems)). Every caller writes
+    /// and reads an item under one fixed set of attributes, so the two
+    /// rules replace the same item.
+    ///
     /// # Errors
     ///
     /// [`Cause::Locked`] when the default collection is locked. After
@@ -239,7 +245,8 @@ pub trait Items {
     /// The store that holds the item under `attributes`, the one a
     /// [`lookup`](Items::lookup) reads, or `None` when no item matches.
     /// Reads no secret. Secret Service, unless the items are in another
-    /// store.
+    /// store. `attributes` names at least one attribute: with none, the
+    /// answer is `None`, whatever the store holds.
     ///
     /// # Errors
     ///
@@ -445,8 +452,9 @@ impl Items for SessionItems {
 /// a Secret Service that refuses that is refused here. No call falls back
 /// to a session that carries secrets in the clear.
 /// The default collection, which takes a write. `CreateItem` on a locked
-/// collection answers with a prompt to unlock it, so a write asks first
-/// and never shows one.
+/// collection answers with a prompt to unlock it, so a write refuses a
+/// collection that is locked when it asks. A collection that locks
+/// between the question and the write can still show the prompt.
 async fn unlocked_default<'a>(
     ss: &'a SecretService<'static>,
 ) -> Result<secret_service::Collection<'a>, Cause> {

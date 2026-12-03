@@ -220,7 +220,10 @@ impl<T: KeyStore, S: KeyStore> KeyStore for LinuxStore<T, S> {
         let found = self.secret_service_answer(role, self.secret_service.find(role))?;
         match found.flatten() {
             Some(key) => {
-                tracing::info!(role = %role, store = SECRET_SERVICE, "found the proxy key");
+                // The store that holds it: Secret Service, or the encrypted
+                // file store on a host that has none.
+                let store = key.store().unwrap_or(SECRET_SERVICE);
+                tracing::info!(role = %role, store, "found the proxy key");
                 Ok(Some(LinuxKey::SecretService(key)))
             }
             None => {
@@ -251,7 +254,7 @@ impl<T: KeyStore, S: KeyStore> KeyStore for LinuxStore<T, S> {
             Ok(key) => {
                 tracing::info!(
                     role = %role,
-                    store = SECRET_SERVICE,
+                    store = key.store().unwrap_or(SECRET_SERVICE),
                     tpm = %tpm,
                     "chose the key store for a new proxy key, because the TPM did not make it"
                 );

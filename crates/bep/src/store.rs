@@ -1779,7 +1779,16 @@ mod host {
 
     pub(super) fn item_file_store(id: &str) -> Option<String> {
         let items = HostItems::within(TIMEOUT);
-        let place = SecretItems::new(items.clone()).place(id).ok().flatten()?;
+        // The command that asks has written or removed the item, and that
+        // stands. A failed read of where the item is leaves out the line
+        // that names the file store, and the log says why.
+        let place = SecretItems::new(items.clone())
+            .place(id)
+            .inspect_err(|err| {
+                tracing::warn!(id, error = %err, "the store that holds the secret was not read");
+            })
+            .ok()
+            .flatten()?;
         place.is_file_store().then(|| items.named(place))
     }
 }

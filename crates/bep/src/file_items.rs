@@ -69,7 +69,7 @@ use std::io::{self, Read as _, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use aes_gcm::aead::{Aead as _, KeyInit as _, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -202,16 +202,23 @@ pub type Kept = Arc<Mutex<Option<Unsealed>>>;
 /// time, so a file that is replaced is unsealed again, and a file that is
 /// removed is a store with no key at the next read. The secret is zeroed
 /// when the place drops. With no place, every call goes to the TPM.
+///
+/// A `Keeping` holds the place weakly. Once its owner drops it, every call
+/// goes to the TPM again and nothing is kept, so no secret outlives the
+/// owner in a `Keeping` made before.
 #[derive(Debug, Clone)]
 pub struct Keeping<T> {
     tpm: T,
-    kept: Option<Kept>,
+    kept: Option<Weak<Mutex<Option<Unsealed>>>>,
 }
 
 impl<T> Keeping<T> {
-    /// `tpm`, keeping what it unseals in `kept` when there is one.
-    pub const fn new(tpm: T, kept: Option<Kept>) -> Self {
-        Self { tpm, kept }
+    /// `tpm`, keeping what it unseals in `kept` while its owner holds it.
+    pub fn new(tpm: T, kept: Option<&Kept>) -> Self {
+        Self {
+            tpm,
+            kept: kept.map(Arc::downgrade),
+        }
     }
 }
 
@@ -221,7 +228,7 @@ impl<T: TpmSeal> TpmSeal for Keeping<T> {
     }
 
     fn unseal(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, TpmFailure> {
-        let Some(kept) = &self.kept else {
+        let Some(kept) = self.kept.as_ref().and_then(Weak::upgrade) else {
             return self.tpm.unseal(blob);
         };
         // The lock is held across the unseal, so two requests that start
@@ -471,7 +478,8 @@ fn hex(bytes: &[u8]) -> Zeroizing<String> {
 
 fn key_from_hex(text: &str) -> Option<Key> {
     let mut key = Zeroizing::new([0u8; KEY_LEN]);
-    if text.len() != KEY_LEN * 2 || !text.is_ascii() {
+    // `from_str_radix` takes a sign, so each character is checked here.
+    if text.len() != KEY_LEN * 2 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let (pairs, []) = text.as_bytes().as_chunks::<2>() else {
@@ -514,7 +522,7 @@ impl<T: TpmSeal> KeySource for HostKeys<T> {
 
     fn open_or_create(&self) -> Result<(Key, Backend), Cause> {
         let parent = self.lock_file.parent().unwrap_or(Path::new("/"));
-        fs::create_dir_all(parent).map_err(|err| io_cause("make", parent, &err))?;
+        make_dirs(parent).map_err(|err| io_cause("make", parent, &err))?;
         // One lock for both backends: a program that would seal the key
         // and one that would put it in a file make one key between them.
         let _locked = Locked::take(&self.lock_file)?;
@@ -599,7 +607,14 @@ impl<K: KeySource> FileItems<K> {
     /// As [`KeySource::open_or_create`], and when the directory holds
     /// items and no key.
     pub fn ready(&self) -> Result<Backend, Cause> {
-        self.key_for_write().map(|(_, backend)| backend)
+        let (_, backend) = self.key_for_write()?;
+        // A directory that is private and that this user cannot write in
+        // passes the checks above, and a write would fail after the
+        // person gave the secret.
+        if check_dir(&self.dir)? {
+            writable_dir(&self.dir)?;
+        }
+        Ok(backend)
     }
 
     /// The item files, in the order of their names. None when the
@@ -970,6 +985,33 @@ fn check_private(path: &Path, meta: &fs::Metadata, mode: &str) -> Result<(), Cau
     Ok(())
 }
 
+/// Refuses a directory that this user cannot make files in.
+fn writable_dir(dir: &Path) -> Result<(), Cause> {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .map_err(|err| Cause::Files(format!("{} is not a path: {err}", dir.display())))?;
+    // SAFETY: `path` is a NUL-terminated string that lives across the
+    // call, and `faccessat` only reads it.
+    let answer = unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::W_OK | libc::X_OK,
+            libc::AT_EACCESS,
+        )
+    };
+    if answer == 0 {
+        return Ok(());
+    }
+    Err(Cause::Files(format!(
+        "this user cannot write in {}, so the encrypted file store cannot take an item there: {}. Run `chmod 700 {}`, then run the command again",
+        dir.display(),
+        io::Error::last_os_error(),
+        quoted(dir)
+    )))
+}
+
 /// Whether the store's directory is there. A directory that is there is
 /// checked. A symbolic link is not followed, so it is not a directory.
 fn check_dir(dir: &Path) -> Result<bool, Cause> {
@@ -989,23 +1031,40 @@ fn check_dir(dir: &Path) -> Result<bool, Cause> {
 
 /// Makes the store's directory, for its user alone, when it is not there.
 fn make_dir(dir: &Path) -> Result<(), Cause> {
-    if check_dir(dir)? {
+    let parent = dir.parent().unwrap_or(Path::new("/"));
+    if !check_dir(dir)? {
+        make_dirs(parent).map_err(|err| io_cause("make", parent, &err))?;
+        match fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            // Another process made it first. It is checked like any other.
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                check_dir(dir)?;
+            }
+            Err(err) => return Err(io_cause("make", dir, &err)),
+        }
+    }
+    // The directory is a name in its parent. Another process can have
+    // made it and not yet synced the parent, or a sync can have failed
+    // before, so the parent is synced before each write in it.
+    sync_dir(parent).map_err(|err| io_cause("sync", parent, &err))
+}
+
+/// Makes `dir` and each directory above it that is not there, and syncs
+/// the parent of each one, so their names are on disk before a file in
+/// them is.
+pub(crate) fn make_dirs(dir: &Path) -> io::Result<()> {
+    if fs::metadata(dir).is_ok_and(|meta| meta.is_dir()) {
         return Ok(());
     }
-    if let Some(parent) = dir.parent() {
-        fs::create_dir_all(parent).map_err(|err| io_cause("make", parent, &err))?;
+    let parent = dir.parent().unwrap_or(Path::new("/"));
+    make_dirs(parent)?;
+    match fs::create_dir(dir) {
+        Ok(()) => {}
+        // Another process made it, and can have stopped before its sync.
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
     }
-    match fs::DirBuilder::new().mode(0o700).create(dir) {
-        // The directory is a new name in its parent, so the parent is
-        // synced before an item is written in it.
-        Ok(()) => match dir.parent() {
-            Some(parent) => sync_dir(parent).map_err(|err| io_cause("sync", parent, &err)),
-            None => Ok(()),
-        },
-        // Another process made it first. It is checked like any other.
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => check_dir(dir).map(|_| ()),
-        Err(err) => Err(io_cause("make", dir, &err)),
-    }
+    sync_dir(parent)
 }
 
 /// The bytes of a file of the store, or `None` when it is not there. The
@@ -1102,7 +1161,7 @@ fn remove(path: &Path) -> Result<(), Cause> {
 }
 
 /// Syncs a directory, so the names made and removed in it are on disk.
-fn sync_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     fs::File::open(dir)?.sync_all()
 }
 
@@ -1493,6 +1552,40 @@ mod tests {
         }
         set_mode(&item, 0o600);
         assert_eq!(items.lookup(ONE).unwrap().unwrap().as_slice(), b"1");
+    }
+
+    // A private directory that this user cannot write in is refused before
+    // a person gives a secret. Root writes in any directory, so the test
+    // says nothing as root.
+    #[test]
+    fn a_directory_this_user_cannot_write_in_is_refused_before_a_write() {
+        if euid() == 0 {
+            return;
+        }
+        let (_root, items) = store();
+        items.store("one", ONE, b"1").unwrap();
+        set_mode(items.dir(), 0o500);
+        let refusal = text(items.ready());
+        set_mode(items.dir(), 0o700);
+        assert_eq!(
+            refusal,
+            format!(
+                "this user cannot write in {dir}, so the encrypted file store cannot take an item there: Permission denied (os error 13). Run `chmod 700 '{dir}'`, then run the command again",
+                dir = items.dir().display()
+            )
+        );
+        items.ready().expect("the directory takes a write again");
+    }
+
+    // A key line is hex digits alone. A sign that `from_str_radix` would
+    // take is not one.
+    #[test]
+    fn a_key_line_with_a_sign_is_not_a_key() {
+        let key = "ab".repeat(KEY_LEN);
+        assert!(key_from_hex(&key).is_some());
+        assert!(key_from_hex(&key.to_uppercase()).is_some());
+        assert!(key_from_hex(&format!("+1{}", &key[2..])).is_none());
+        assert!(key_from_hex(&format!("1{}g", &key[2..])).is_none());
     }
 
     // A path with an apostrophe stays one word of the command printed.
@@ -1941,7 +2034,7 @@ mod tests {
         let unseals = || tpm.unseals.load(std::sync::atomic::Ordering::SeqCst);
         let kept = Kept::default();
         let keeping = || {
-            let tpm = Keeping::new(tpm.clone(), Some(Arc::clone(&kept)));
+            let tpm = Keeping::new(tpm.clone(), Some(&kept));
             FileItems::new(host.secrets(), HostKeys::new(&host.secrets(), tpm))
         };
 
@@ -1987,6 +2080,31 @@ mod tests {
         fs::remove_file(host.tpm_file()).unwrap();
         assert!(text(keeping().lookup(ONE)).contains("the key that decrypts them is gone"));
         assert_eq!(unseals(), 7);
+    }
+
+    // A store made while the place was held keeps nothing once its owner
+    // drops it: each read asks the TPM, and no secret stays in memory.
+    #[test]
+    fn a_keeping_tpm_keeps_nothing_once_its_place_is_dropped() {
+        let host = Host::new();
+        let tpm = MemoryTpm::usable();
+        let unseals = || tpm.unseals.load(std::sync::atomic::Ordering::SeqCst);
+        let kept = Kept::default();
+        let items = FileItems::new(
+            host.secrets(),
+            HostKeys::new(&host.secrets(), Keeping::new(tpm.clone(), Some(&kept))),
+        );
+        // The write unseals once, and the read after it uses the kept key.
+        items.store("one", ONE, b"1").unwrap();
+        items.lookup(ONE).unwrap();
+        assert_eq!(unseals(), 1);
+        let weak = Arc::downgrade(&kept);
+        drop(kept);
+        assert!(weak.upgrade().is_none(), "the place outlived its owner");
+        items.lookup(ONE).unwrap();
+        items.lookup(ONE).unwrap();
+        assert_eq!(unseals(), 3);
+        assert!(weak.upgrade().is_none(), "a read made a place again");
     }
 
     /// Runs a first write from each of `tpms` at once, each from its own

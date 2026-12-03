@@ -110,7 +110,7 @@ fn host_files() -> Option<(FileItems<HostKeys<Keeping<HostTpm>>>, PathBuf)> {
     let data = data.as_utf8_path().as_std_path();
     let dir = data.join(FILES_DIR);
     let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    let keys = HostKeys::new(&dir, Keeping::new(HostTpm::device(), kept));
+    let keys = HostKeys::new(&dir, Keeping::new(HostTpm::device(), kept.as_ref()));
     Some((FileItems::new(dir, keys), data.join(MARKER_FILE)))
 }
 
@@ -160,26 +160,49 @@ fn elsewhere(cause: &Cause, marker: &Path) -> Cause {
 }
 
 /// Writes the marker at `path`: mode 0600, through a temporary file and a
-/// rename.
+/// rename, and syncs its directory, so the marker is on disk when this
+/// returns.
 fn write_marker(path: &Path) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
-    let temp = dir.join(format!(".{MARKER_FILE}.{}.tmp", std::process::id()));
-    let written = std::fs::OpenOptions::new()
+    crate::file_items::make_dirs(dir)?;
+    // A random name: two threads of one process can write the marker at
+    // once, and neither removes the other's file.
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).map_err(|err| std::io::Error::other(err.to_string()))?;
+    let temp = dir.join(format!(
+        ".{MARKER_FILE}.{:016x}.tmp",
+        u64::from_le_bytes(random)
+    ));
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&temp)
-        .and_then(|mut file| {
-            file.write_all(MARKER_TEXT.as_bytes())?;
-            file.sync_all()
-        })
+        .open(&temp)?;
+    let written = file
+        .write_all(MARKER_TEXT.as_bytes())
+        .and_then(|()| file.sync_all())
         .and_then(|()| std::fs::rename(&temp, path));
     if written.is_err() {
-        // Best effort: the temporary file is this call's own.
+        // Best effort: this call made the temporary file.
         drop(std::fs::remove_file(&temp));
     }
-    written
+    written?;
+    crate::file_items::sync_dir(dir)
+}
+
+/// The failure of a write that Secret Service took, when the file store's
+/// older copy of the item was not removed for certain. A copy that was
+/// removed and whose removal was not synced is told apart from one that
+/// stays.
+fn stale_copy(cause: &Cause) -> Cause {
+    Cause::Unsettled(match cause {
+        Cause::Unsettled(_) => format!(
+            "Secret Service holds the new value, and the older copy is gone from the encrypted file store, though its removal may not be on disk yet: {cause}"
+        ),
+        _ => format!(
+            "Secret Service holds the new value, and the encrypted file store still holds an older copy: {cause}"
+        ),
+    })
 }
 
 /// Secret Service, and the encrypted file store where Secret Service is
@@ -425,17 +448,24 @@ impl<P: Items, K: KeySource> Items for HostItems<P, K> {
                 // holds the new value. The copy is one file under the
                 // item's own name, and its removal reads no other file.
                 match &self.files {
-                    Some(files) => files.forget(attributes).map_err(|cause| {
-                        Cause::Unsettled(format!(
-                            "Secret Service holds the new value, and the encrypted file store still holds an older copy: {cause}"
-                        ))
-                    }),
+                    Some(files) => files.forget(attributes).map_err(|cause| stale_copy(&cause)),
                     None => Ok(()),
                 }
             }
-            Err(cause) if absent(&cause) => self
-                .files_after(Call::Write, cause)?
-                .store(label, attributes, secret),
+            Err(cause) if absent(&cause) => {
+                let files = self.files_after(Call::Write, cause.clone())?;
+                files.store(label, attributes, secret)?;
+                // A desktop session can take a newer value into Secret
+                // Service, write the marker and remove the file store's
+                // copy while this write is under way. The marker comes
+                // before that removal, so a marker that is there now means
+                // this copy can be older, and it goes.
+                if let Some(marker) = self.marked() {
+                    files.forget(attributes)?;
+                    return Err(elsewhere(&cause, marker));
+                }
+                Ok(())
+            }
             // Secret Service answers and has nowhere to put the item, so
             // it is not a keyring out of reach, and the marker says
             // nothing about it.
@@ -472,7 +502,14 @@ impl<P: Items, K: KeySource> Items for HostItems<P, K> {
             Err(cause) => return Err(cause),
         };
         match &self.files {
-            Some(files) => Ok(removed + files.clear(attributes)?),
+            Some(files) => match files.clear(attributes) {
+                Ok(cleared) => Ok(removed + cleared),
+                // The caller learns that Secret Service removed its items.
+                Err(cause) if removed > 0 => Err(Cause::Unsettled(format!(
+                    "Secret Service removed {removed} matching items, and then the encrypted file store failed: {cause}"
+                ))),
+                Err(cause) => Err(cause),
+            },
             None => Ok(removed),
         }
     }
@@ -690,6 +727,123 @@ mod tests {
         host.items.store("l", &B, b"new").unwrap();
         host.items.store("l", &A, b"new").unwrap();
         assert_eq!(std::fs::read_dir(host.files.dir()).unwrap().count(), 0);
+    }
+
+    // A copy whose removal is not yet synced is gone from the directory,
+    // and the message says so rather than that the copy stays.
+    #[test]
+    fn a_removed_copy_that_is_not_synced_is_not_called_a_copy_that_stays() {
+        let unsynced = Cause::Unsettled(
+            "the item is removed, and /s was not synced to disk: I/O error".into(),
+        );
+        assert_eq!(
+            stale_copy(&unsynced).to_string(),
+            Cause::Unsettled(
+                "Secret Service holds the new value, and the older copy is gone from the encrypted file store, though its removal may not be on disk yet: the item is removed, and /s was not synced to disk: I/O error".into()
+            )
+            .to_string()
+        );
+        let stays = Cause::Files("the encrypted file store did not remove /s/x.item: busy".into());
+        assert_eq!(
+            stale_copy(&stays).to_string(),
+            Cause::Unsettled(
+                "Secret Service holds the new value, and the encrypted file store still holds an older copy: the encrypted file store did not remove /s/x.item: busy".into()
+            )
+            .to_string()
+        );
+    }
+
+    // A removal that Secret Service made is reported when the file store
+    // then fails, so the caller knows that the keyring's copy is gone.
+    #[test]
+    fn a_removal_that_secret_service_made_is_reported_when_the_file_store_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let host = host();
+        host.files.store("l", &A, b"old").unwrap();
+        host.service.store("l", &A, b"new").unwrap();
+        std::fs::set_permissions(host.files.dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        match host.items.clear(&A) {
+            Err(Cause::Unsettled(detail)) => assert!(
+                detail.starts_with(
+                    "Secret Service removed 1 matching items, and then the encrypted file store failed: other users can read or write "
+                ),
+                "{detail}"
+            ),
+            other => panic!("not reported as a removal half made: {other:?}"),
+        }
+        assert_eq!(host.service.len(), 0);
+        // With nothing removed from Secret Service, the file store's error
+        // is the answer as it is.
+        assert!(matches!(host.items.clear(&A), Err(Cause::Files(_))));
+    }
+
+    /// A key source that writes the marker while a write gets its key, as
+    /// a desktop session that takes a newer value at that moment does.
+    #[derive(Debug, Clone)]
+    struct MarkingKeys(MemoryKeys, PathBuf);
+
+    impl KeySource for MarkingKeys {
+        fn held(&self) -> Result<Option<crate::file_items::Backend>, Cause> {
+            self.0.held()
+        }
+        fn open(
+            &self,
+        ) -> Result<Option<(crate::file_items::Key, crate::file_items::Backend)>, Cause> {
+            self.0.open()
+        }
+        fn open_or_create(
+            &self,
+        ) -> Result<(crate::file_items::Key, crate::file_items::Backend), Cause> {
+            write_marker(&self.1).unwrap();
+            self.0.open_or_create()
+        }
+        fn files(&self) -> Vec<PathBuf> {
+            self.0.files()
+        }
+    }
+
+    // A write that goes to the file store while a desktop session writes
+    // the marker does not leave its copy, which can be older than the one
+    // in Secret Service.
+    #[test]
+    fn a_write_to_the_file_store_that_meets_a_new_marker_leaves_no_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(MARKER_FILE);
+        let service = MemoryItems::default();
+        service.set_failure(Some(unreachable()));
+        let files = FileItems::new(
+            dir.path().join("secrets"),
+            MarkingKeys(MemoryKeys::default(), marker.clone()),
+        );
+        let items = HostItems::over(service, Some(files.clone())).marked_at(marker.clone());
+        assert_eq!(
+            items.store("l", &A, b"older"),
+            Err(refusal(&unreachable(), &marker))
+        );
+        assert_eq!(files.lookup(&A).unwrap(), None);
+    }
+
+    // Two threads of one process that write the marker at once each use a
+    // temporary file of their own, and both succeed.
+    #[test]
+    fn the_marker_is_written_by_threads_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("data/minimal").join(MARKER_FILE);
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..8)
+                .map(|_| scope.spawn(|| write_marker(&marker)))
+                .collect();
+            for writer in writers {
+                writer.join().unwrap().unwrap();
+            }
+        });
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), MARKER_TEXT);
+        let names: Vec<_> = std::fs::read_dir(marker.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, [MARKER_FILE], "a temporary file stayed");
     }
 
     #[test]
