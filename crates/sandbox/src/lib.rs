@@ -2065,8 +2065,13 @@ fn exec_box_program(
 /// survives; under a root daemon the switch to the box kernel ids is a real
 /// change and clears it, which would let the process outlive the parent meant
 /// to end it. Arming it costs no privilege. Between the switch and the re-arm
-/// the signal is unset for a few instructions; a parent that dies in that
-/// window leaves the process to the box's PID namespace, which ends with it.
+/// the signal is unset for a few instructions, and a parent that dies in that
+/// window is not seen afterwards: both callers run in a PID namespace their
+/// parent sits outside of (the launch's program is that namespace's init, and
+/// the injected process joined it), so `getppid` reads 0 whether or not the
+/// parent lives, and no check here can tell. An abandoned launch does not rely
+/// on the signal: minimald kills the box's processes before it lets their
+/// supervisor go. An injected process ends with the box's PID namespace.
 ///
 /// The bounding set is the one capability set an exec does not clear, so a
 /// capability dropped from it can never be granted back — not by the process
