@@ -687,7 +687,17 @@ fn os_random(b: &mut [u8; 16]) -> bool {
 /// This process's resource; [`init`] builds it once and gives both
 /// providers a clone, so traces and logs name the same instance.
 fn resource(service_name: &str) -> opentelemetry_sdk::Resource {
-    opentelemetry_sdk::Resource::builder()
+    own_resource(opentelemetry_sdk::Resource::builder(), service_name)
+}
+
+/// `builder` with the attributes this process sets itself
+/// ([`OWN_RESOURCE_KEYS`]) added after whatever its detectors found, so
+/// they win over the same key in `OTEL_RESOURCE_ATTRIBUTES`.
+fn own_resource(
+    builder: opentelemetry_sdk::resource::ResourceBuilder,
+    service_name: &str,
+) -> opentelemetry_sdk::Resource {
+    builder
         .with_service_name(service_name.to_string())
         .with_attribute(opentelemetry::KeyValue::new(
             "service.instance.id",
@@ -710,6 +720,56 @@ fn resource(service_name: &str) -> opentelemetry_sdk::Resource {
             i64::from(std::process::id()),
         ))
         .build()
+}
+
+/// The resource keys [`resource`] sets itself ([`own_resource`]). On a
+/// host process these win over `OTEL_RESOURCE_ATTRIBUTES`, since the
+/// setters run after the SDK's detectors; `minvmd` keeps the same
+/// precedence when it stamps the host's attributes on a guest's records
+/// (TEL-034), so a guest record keeps the guest's own version and
+/// instance. The keys the SDK's detectors add (`telemetry.sdk.*`) are not
+/// listed: on the host `OTEL_RESOURCE_ATTRIBUTES` wins over those, and so
+/// it does on a guest's records.
+pub const OWN_RESOURCE_KEYS: &[&str] = &[
+    "service.name",
+    "service.instance.id",
+    "service.version",
+    "os.type",
+    "host.arch",
+    "process.pid",
+];
+
+/// This process's `OTEL_RESOURCE_ATTRIBUTES` as (key, value) pairs, read
+/// once ([`parse_resource_attributes`]): the caller-provided attributes the
+/// SDK's env detector puts on this process's resource. Nothing else is
+/// done to them here; a reader that passes them on bounds them itself.
+pub fn env_resource_attributes() -> &'static [(String, String)] {
+    static PAIRS: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    PAIRS.get_or_init(|| {
+        std::env::var("OTEL_RESOURCE_ATTRIBUTES")
+            .map(|v| parse_resource_attributes(&v))
+            .unwrap_or_default()
+    })
+}
+
+/// `value` (`k=v,k=v`) read the way the SDK's env detector reads
+/// `OTEL_RESOURCE_ATTRIBUTES`: entries split on `,`, each at its first
+/// `=`, key and value trimmed, an entry without `=` skipped. A key given
+/// twice keeps its last value, as the resource does. An empty key is kept,
+/// as the detector keeps it; a reader that passes the pairs on drops it.
+pub fn parse_resource_attributes(value: &str) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for entry in value.split_terminator(',') {
+        let Some((k, v)) = entry.split_once('=') else {
+            continue;
+        };
+        let (k, v) = (k.trim(), v.trim());
+        match pairs.iter_mut().find(|(have, _)| have == k) {
+            Some(pair) => v.clone_into(&mut pair.1),
+            None => pairs.push((k.to_owned(), v.to_owned())),
+        }
+    }
+    pairs
 }
 
 /// The span layer, already filtered by the export filter.
@@ -1584,6 +1644,52 @@ mod tests {
             .with_batch_exporter(sink.clone())
             .build();
         (provider, sink)
+    }
+
+    /// `OTEL_RESOURCE_ATTRIBUTES` is read as the SDK's env detector reads
+    /// it: split on `,`, at the first `=`, trimmed; an entry with no `=`
+    /// is skipped, an empty key is kept, and a repeated key keeps its last
+    /// value.
+    #[test]
+    fn resource_attributes_are_parsed_as_the_sdk_reads_them() {
+        let own = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            super::parse_resource_attributes("a=1,b=two"),
+            own(&[("a", "1"), ("b", "two")])
+        );
+        assert_eq!(
+            super::parse_resource_attributes(" a = 1 ,,novalue,=x,c=d=e,a=2,"),
+            own(&[("a", "2"), ("", "x"), ("c", "d=e")])
+        );
+        assert!(super::parse_resource_attributes("").is_empty());
+    }
+
+    /// Every key this process sets on its resource itself is in
+    /// `OWN_RESOURCE_KEYS` and every listed key is set, so the list
+    /// `minvmd` keeps a guest's own keys by cannot drift from `resource`.
+    /// Built on an empty builder, so no detector and no ambient
+    /// `OTEL_RESOURCE_ATTRIBUTES` take part.
+    #[test]
+    fn the_own_resource_keys_cover_the_resource() {
+        let resource = super::own_resource(opentelemetry_sdk::Resource::builder_empty(), "t");
+        let set: Vec<&str> = resource.iter().map(|(key, _)| key.as_str()).collect();
+        for key in &set {
+            assert!(
+                super::OWN_RESOURCE_KEYS.contains(key),
+                "{key} is set by the resource but not listed"
+            );
+        }
+        for key in super::OWN_RESOURCE_KEYS {
+            assert!(set.contains(key), "{key} is listed but not set");
+        }
+        for key in ["service.name", "service.version", "service.instance.id"] {
+            assert!(super::OWN_RESOURCE_KEYS.contains(&key), "{key}");
+        }
     }
 
     /// `flush` delivers what was recorded before it, and the provider keeps

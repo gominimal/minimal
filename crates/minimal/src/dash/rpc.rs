@@ -1622,6 +1622,7 @@ mod tests {
             project_name: None,
             entry: None,
             name_origin: boxes::NameOrigin::Written,
+            created_before_0_8: false,
         }
     }
 
@@ -1690,6 +1691,7 @@ mod tests {
             project_name: None,
             entry: None,
             name_origin: boxes::NameOrigin::Written,
+            created_before_0_8: false,
         };
         settle_destroyed_box(&ssh_sock, record.id, &record).await;
         let line = server.join().unwrap();

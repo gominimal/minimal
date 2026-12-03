@@ -43,7 +43,7 @@
 #
 # Sequential on purpose: -j once OOMed CBMC running four byte-level
 # harnesses at once; the whole suite solves in seconds sequentially.
-# netcore is the exception: its default set is 104 harnesses, none above
+# netcore is the exception: none of its default set's harnesses is above
 # 2.3 GB, so it runs with --jobs 4; its three heavy harnesses (8 to 8.7 GB
 # each) run one to a job, since one of them beside three others reached a
 # 14 GB ceiling.
@@ -64,7 +64,7 @@
 # ubuntu-24.04) all 27 harnesses passed, minvmd in about 66 s.
 # netcore (2026-11-27, Kani 0.68.0, a 4-CPU machine, a 14 GB scope
 # with swap off): the default set, 112/112 at --jobs 4 (the set had 112
-# harnesses then; it has 104 since the kernel's removals), in 933 s at a
+# harnesses then; scripts/kani-netcore-harnesses.txt is the set now), in 933 s at a
 # 9.1 GB peak; each heavy harness alone in 1130 s, 472 s and 379 s at
 # 8.1, 8.6 and 8.8 GB. With a heavy one among four at once the scope
 # reached 14 GB and was stopped.

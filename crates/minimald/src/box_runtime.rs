@@ -2774,6 +2774,7 @@ mod proxy_env_tests {
             project_name: None,
             entry: None,
             name_origin: boxes::NameOrigin::Written,
+            created_before_0_8: false,
         }
     }
 

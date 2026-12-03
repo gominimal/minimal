@@ -9772,7 +9772,7 @@ mod tests {
             }
         };
         assert_eq!(
-            report.iter().map(|&(addr, _)| addr).collect::<Vec<_>>(),
+            report.iter().map(|&(addr, _, _)| addr).collect::<Vec<_>>(),
             vec![LEASE],
             "the closed relay's report names the box whose traffic it carried"
         );
@@ -23055,7 +23055,7 @@ mod tests {
             }
         };
         assert_eq!(
-            report.iter().map(|&(addr, _)| addr).collect::<Vec<_>>(),
+            report.iter().map(|&(addr, _, _)| addr).collect::<Vec<_>>(),
             vec![LEASE],
             "the report names the box"
         );
@@ -23213,7 +23213,7 @@ mod tests {
             }
         };
         assert_eq!(
-            report.iter().map(|&(addr, _)| addr).collect::<Vec<_>>(),
+            report.iter().map(|&(addr, _, _)| addr).collect::<Vec<_>>(),
             vec![LEASE],
             "the withdrawal report names only the lease-run address"
         );
@@ -23272,7 +23272,7 @@ mod tests {
             }
         };
         assert_eq!(
-            report.iter().map(|&(addr, _)| addr).collect::<Vec<_>>(),
+            report.iter().map(|&(addr, _, _)| addr).collect::<Vec<_>>(),
             vec![carrier],
             "the report names the carrier alone: the refused query attributed nothing"
         );

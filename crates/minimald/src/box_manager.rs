@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) mod composables;
 mod handle;
+mod upgrade;
 #[cfg(test)]
 use composables::{
     ProjectResolution, build_composables, resolve_project_ctx_and_graph, run_compose, run_composer,
@@ -330,6 +331,7 @@ fn build_record(
         project_name: None,
         entry: None,
         name_origin: boxes::NameOrigin::Written,
+        created_before_0_8: false,
     };
     record
         .validate_new_policy()
@@ -734,9 +736,10 @@ impl BoxManagerHandle {
 impl BoxManagerHandle {
     /// Every retained box record on this host, in any state, in box id
     /// order (BOX-158). With `project_root`, only the records whose
-    /// project root, as the create recorded it, is that one. A record that
-    /// predates the field has no project root and is never in a scoped
-    /// listing.
+    /// project root, as the create recorded it, is that one. The daemon
+    /// start gives a record that predates the field the project path it
+    /// carries as its project root, so such a box is in its project's
+    /// scoped listing too.
     pub async fn list_boxes(
         &self,
         project_root: Option<&paths::HostAbsPath>,
@@ -856,6 +859,8 @@ impl BoxManagerHandle {
                 // the box's next attach or restart.
                 missing_build_row: record.network == boxes::NetworkMode::HostNet
                     && record.task_addresses.is_empty(),
+                // #3936: a box from before 0.8 has no stored spec.
+                created_before_0_8: record.created_before_0_8,
             }))
         }
         .instrument(span)
@@ -2607,6 +2612,18 @@ impl BoxManager {
             tracing::info!(
                 stopped,
                 "restart: set running records with no process left to stopped"
+            );
+        }
+
+        // A box that Minimal 0.7 created has no project root, project name
+        // or entry. Fill them once from what its record carries, so the
+        // listing, the read and an attach see the same values. A failure
+        // leaves a field absent and never stops the start.
+        let completed = upgrade::complete_upgraded_records(&store).await;
+        if completed > 0 {
+            tracing::info!(
+                completed,
+                "upgrade: completed the records of boxes created before Minimal 0.8"
             );
         }
 
