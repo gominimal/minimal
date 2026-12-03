@@ -44,6 +44,15 @@ const COMPLETION_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 /// the box's `task-<stem>-<hex>` name. Any field that cannot be filled
 /// stays absent: no failure here stops the daemon's start.
 pub(crate) fn complete_upgraded_record(record: &mut Record) -> bool {
+    complete_upgraded_record_reading(record, read_project_file)
+}
+
+/// [`complete_upgraded_record`] with `read` to read the project's
+/// `minimal.toml` from its root.
+fn complete_upgraded_record_reading(
+    record: &mut Record,
+    read: impl Fn(&std::path::Path) -> Option<Vec<u8>>,
+) -> bool {
     if let Some(root) = &record.project_root {
         // A record this pass completed on an earlier start, whose entry it
         // could not fill then: the project's `minimal.toml` may be readable
@@ -53,9 +62,7 @@ pub(crate) fn complete_upgraded_record(record: &mut Record) -> bool {
             return false;
         }
         let root = root.clone();
-        let entry = upgraded_entry(record, || {
-            read_project_file(root.as_utf8_path().as_std_path())
-        });
+        let entry = upgraded_entry(record, || read(root.as_utf8_path().as_std_path()));
         let filled = entry.is_some();
         record.entry = entry;
         return filled;
@@ -68,9 +75,7 @@ pub(crate) fn complete_upgraded_record(record: &mut Record) -> bool {
         ));
     }
     if record.entry.is_none() {
-        record.entry = upgraded_entry(record, || {
-            read_project_file(root.as_utf8_path().as_std_path())
-        });
+        record.entry = upgraded_entry(record, || read(root.as_utf8_path().as_std_path()));
     }
     record.project_root = Some(root);
     record.created_before_0_8 = true;
@@ -175,6 +180,12 @@ pub(crate) async fn complete_upgraded_records(store: &crate::store::StoreHandle)
         }
     };
     let mut completed = 0;
+    // The project roots whose `minimal.toml` read ran past the bound in this
+    // pass. A record on such a root is completed without the read, so one
+    // stalled mount costs the start one bound, not one for each of its
+    // boxes. Its entry is tried again on a later start.
+    let mut stalled: std::collections::BTreeSet<paths::HostAbsPath> =
+        std::collections::BTreeSet::new();
     for handle in handles {
         let mut record = match handle.record().await {
             Ok(record) => record,
@@ -192,31 +203,42 @@ pub(crate) async fn complete_upgraded_records(store: &crate::store::StoreHandle)
         // bounded, so the daemon's start never waits on it for long: a record
         // whose completion runs past the bound is left as it is, and a later
         // start tries it again.
-        let completion = crate::traced::spawn_blocking(move || {
-            let changed = complete_upgraded_record(&mut record);
-            (changed, record)
-        });
-        let record = match tokio::time::timeout(COMPLETION_BOUND, completion).await {
-            Ok(Ok((true, record))) => record,
-            Ok(Ok((false, _))) => continue,
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    session_id = %handle.id(),
-                    %error,
-                    "upgrade: the completion of the record failed; it is left as it is",
-                );
+        let root = record
+            .project_root
+            .clone()
+            .unwrap_or_else(|| record.project_path.clone());
+        if stalled.contains(&root) {
+            if !complete_upgraded_record_reading(&mut record, |_| None) {
                 continue;
             }
-            Err(_elapsed) => {
-                tracing::warn!(
-                    session_id = %handle.id(),
-                    bound = ?COMPLETION_BOUND,
-                    "upgrade: the completion of the record did not finish in time; it is left \
-                     as it is",
-                );
-                continue;
-            }
-        };
+        } else {
+            let completion = crate::traced::spawn_blocking(move || {
+                let changed = complete_upgraded_record(&mut record);
+                (changed, record)
+            });
+            record = match tokio::time::timeout(COMPLETION_BOUND, completion).await {
+                Ok(Ok((true, record))) => record,
+                Ok(Ok((false, _))) => continue,
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        session_id = %handle.id(),
+                        %error,
+                        "upgrade: the completion of the record failed; it is left as it is",
+                    );
+                    continue;
+                }
+                Err(_elapsed) => {
+                    tracing::warn!(
+                        session_id = %handle.id(),
+                        bound = ?COMPLETION_BOUND,
+                        "upgrade: the completion of the record did not finish in time; it is left \
+                         as it is",
+                    );
+                    stalled.insert(root);
+                    continue;
+                }
+            };
+        }
         let entry = record.entry.clone();
         let project_name = record.project_name.clone();
         if let Err(error) = handle.write(record).await {
@@ -357,6 +379,30 @@ mod tests {
         assert!(!complete_upgraded_record(&mut rooted));
         assert_eq!(rooted, before);
         assert!(!rooted.created_before_0_8);
+    }
+
+    /// A record on a project root whose read stalled earlier in the pass is
+    /// completed without the read: it gets its root and name, and only the
+    /// entry of a task box waits for a later start.
+    #[test]
+    fn a_record_on_a_stalled_root_is_completed_without_the_read() {
+        let mut task = v07_record("task-check-all-9c1e", "/home/dev/webapp");
+        assert!(complete_upgraded_record_reading(&mut task, |_| None));
+        assert_eq!(
+            task.project_root
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("/home/dev/webapp")
+        );
+        assert_eq!(task.project_name.as_deref(), Some("webapp"));
+        assert_eq!(task.entry, None);
+
+        let mut session = v07_record("webapp", "/home/dev/webapp");
+        assert!(complete_upgraded_record_reading(&mut session, |_| {
+            panic!("a session reads no minimal.toml")
+        }));
+        assert_eq!(session.entry.as_deref(), Some("default"));
     }
 
     /// A task box whose project's `minimal.toml` could not be read at the
