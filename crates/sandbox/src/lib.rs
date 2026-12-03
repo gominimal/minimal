@@ -2570,21 +2570,33 @@ impl std::fmt::Debug for RunOptions {
 /// Sets the [`RunOptions`] on the command of one invocation. The command
 /// starts in `current_dir` when it is set. The command gets a stdin pipe when
 /// `stdin` still holds a slot, and the slot moves out to the caller. So only
-/// the first invocation of a run gets the slot, and the later ones get none.
+/// the first invocation of a run gets the slot, and the later ones get none:
+/// they read `/dev/null`.
+///
+/// A command whose stdin is left unset inherits the daemon's own descriptor
+/// 0, which is not the box's: under a root daemon the launch would offer it
+/// to the box uid with the streams it does own (`give_stdio_to_box_user`).
+/// So every invocation's stdin is one this function chose.
+///
+/// # Errors
+///
+/// Opening `/dev/null` for an invocation without a slot.
 #[cfg(target_os = "linux")]
 fn apply_run_options(
     cmd: &mut hakoniwa::Command,
     current_dir: Option<&str>,
     stdin: &mut Option<StdinSlot>,
-) -> Option<StdinSlot> {
+) -> std::io::Result<Option<StdinSlot>> {
     if let Some(dir) = current_dir {
         cmd.current_dir(dir);
     }
     let slot = stdin.take();
     if slot.is_some() {
         cmd.stdin(hakoniwa::Stdio::piped());
+    } else {
+        cmd.stdin(hakoniwa::Stdio::from(fs::File::open("/dev/null")?));
     }
-    slot
+    Ok(slot)
 }
 
 // Sandbox usage
@@ -3532,7 +3544,10 @@ impl<C: Channel> Sandbox<C> {
             };
 
             let mut cmd = self.command(&container, &exec.executable, &exec.args, &exec.envs)?;
-            let stdin_slot = apply_run_options(&mut cmd, current_dir.as_deref(), &mut stdin);
+            let stdin_slot = apply_run_options(&mut cmd, current_dir.as_deref(), &mut stdin)
+                .map_err(|e| {
+                    Error::IO("opening /dev/null as a run's stdin", "/dev/null".into(), e)
+                })?;
             cmd.stderr(hakoniwa::Stdio::MakePipe);
             cmd.stdout(hakoniwa::Stdio::MakePipe);
             tracing::debug!("Executing: {} {}", &exec.executable, exec.args.join(" "));
@@ -6301,9 +6316,11 @@ int main(int argc, char **argv) {
         }));
 
         let mut first = container.command("/usr/bin/probe");
-        let first_slot = apply_run_options(&mut first, Some("/start/here"), &mut stdin);
+        let first_slot = apply_run_options(&mut first, Some("/start/here"), &mut stdin)
+            .expect("applying the first invocation's options");
         let mut second = container.command("/usr/bin/probe");
-        let second_slot = apply_run_options(&mut second, Some("/start/here"), &mut stdin);
+        let second_slot = apply_run_options(&mut second, Some("/start/here"), &mut stdin)
+            .expect("applying the second invocation's options");
 
         assert_eq!(first.get_current_dir(), Some(Path::new("/start/here")));
         assert_eq!(second.get_current_dir(), Some(Path::new("/start/here")));
@@ -6327,7 +6344,11 @@ int main(int argc, char **argv) {
 
         let mut plain = container.command("/usr/bin/probe");
         let mut none: Option<StdinSlot> = None;
-        assert!(apply_run_options(&mut plain, None, &mut none).is_none());
+        assert!(
+            apply_run_options(&mut plain, None, &mut none)
+                .expect("applying no options")
+                .is_none()
+        );
         assert_eq!(
             plain.get_current_dir(),
             None,
