@@ -1829,7 +1829,17 @@ mod tests {
                     "{}: no module {module}",
                     entry.name
                 );
-                assert!(entry.hosts.is_empty(), "{}", entry.name);
+                // gominimal/minimal#3972: the entry lists none of the
+                // module's own hosts, only hosts no credential is sent to.
+                let module_hosts: Vec<&str> =
+                    bep::module::GITHUB.hosts.iter().map(|a| a.host).collect();
+                for host in entry.hosts {
+                    assert!(
+                        !module_hosts.contains(host),
+                        "{} restates the module's host {host}",
+                        entry.name
+                    );
+                }
             }
         }
     }

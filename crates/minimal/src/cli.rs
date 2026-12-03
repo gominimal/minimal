@@ -223,6 +223,10 @@ pub struct SessionArgs {
 }
 
 #[derive(Debug, Subcommand)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one value per run, parsed once from the command line"
+)]
 pub enum SessionCommand {
     // BCLI-030: `min box list`, filtered to session boxes.
     /// List the session boxes of the current project, in any state, as
@@ -1796,6 +1800,12 @@ pub struct EgressArgs {
     /// named hosts by name and no address directly; see `--allow-subnets`.
     #[arg(long = "allow-dns-hosts", value_name = "HOST", value_parser = parse_dns_host)]
     pub allow_dns_hosts: Vec<String>,
+    /// Allow outbound traffic to every host of this service of the built-in
+    /// Service Library, e.g. `github`: the same as `--allow-dns-hosts` with
+    /// each of the service's hosts. Repeatable. It adds no secret. `min box
+    /// spec` shows the hosts it added
+    #[arg(long = "allow-service", value_name = "NAME", value_parser = parse_service_name)]
+    pub allow_service: Vec<String>,
     /// Allow this outbound transport protocol: tcp, udp, or icmp.
     /// Repeatable; unset allows every protocol. Replaces the
     /// `allow_protocols` that minimal.toml declares for the box. Narrows
@@ -1819,7 +1829,7 @@ pub struct EgressArgs {
     /// only on a host that can filter each box.
     #[arg(
         long = "deny-all-egress",
-        conflicts_with_all = ["allow_subnets", "allow_dns_hosts"]
+        conflicts_with_all = ["allow_subnets", "allow_dns_hosts", "allow_service"]
     )]
     pub deny_all_egress: bool,
 }
@@ -1954,6 +1964,19 @@ pub(crate) const START_NETWORK_LONG_HELP: &str = concat!(
 /// The value of one `--allow-dns-hosts`: a DNS hostname, checked as the
 /// egress policy checks it, so a bad host is a usage error (exit 2) before
 /// anything runs (BCLI-034). Clap quotes the value in front of this text.
+/// The parser of `--allow-service`: a name the Service Library holds
+/// (gominimal/arch#209). Any other name is a usage error that lists the
+/// services.
+pub(crate) fn parse_service_name(raw: &str) -> Result<String, String> {
+    if boxes::core::services::service(raw).is_some() {
+        return Ok(raw.to_owned());
+    }
+    Err(format!(
+        "there is no service named {raw}. The services are: {}",
+        boxes::core::services::service_names().join(", ")
+    ))
+}
+
 pub(crate) fn parse_dns_host(raw: &str) -> Result<String, String> {
     if boxes::is_valid_dns_host(raw) {
         return Ok(raw.to_owned());

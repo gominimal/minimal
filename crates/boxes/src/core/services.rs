@@ -40,9 +40,10 @@ pub enum ServiceSecret {
 pub struct Service {
     /// The name `--service` and `uses` take.
     pub name: &'static str,
-    /// The hosts the service needs. A deep-module entry lists none here:
-    /// its hosts are the module's (`bep::module`), and the entry never
-    /// restates them (gominimal/arch#209).
+    /// The service's un-credentialed hosts. A deep-module entry lists none
+    /// of the module's own hosts: those are the module's (`bep::module`), and
+    /// the entry never restates them (gominimal/arch#209). It can list a
+    /// host the module does not hold, which no credential is sent to.
     pub hosts: &'static [&'static str],
     /// The service's secret form.
     pub secret: ServiceSecret,
@@ -126,8 +127,13 @@ pub const SERVICE_LIBRARY: &[Service] = &[
     Service {
         name: "github",
         env: Some("GH_TOKEN"),
-        // The GitHub module's hosts.
-        hosts: &[],
+        // The GitHub module's hosts come from the module, which the entry
+        // never restates. `release-assets.githubusercontent.com` is not one
+        // of them: a release download on github.com redirects there with a
+        // pre-signed URL that needs no token, so it is an un-credentialed
+        // host of the entry, and the proxy never sends the GitHub token to
+        // it (gominimal/minimal#3972, Karl's ruling of 2026-12-03).
+        hosts: &["release-assets.githubusercontent.com"],
         secret: ServiceSecret::Module { module: "github" },
         alternates: &[],
     },
@@ -174,6 +180,14 @@ pub fn service_names() -> Vec<&'static str> {
     SERVICE_LIBRARY.iter().map(|service| service.name).collect()
 }
 
+/// [`service_names`] as one slice for the life of the process, for an
+/// error that carries the accepted names.
+#[must_use]
+pub fn service_names_slice() -> &'static [&'static str] {
+    static NAMES: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(service_names);
+    &NAMES
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,8 +203,11 @@ mod tests {
         sorted.dedup();
         assert_eq!(names, sorted);
         for entry in SERVICE_LIBRARY {
+            // Every entry but a deep module's names hosts of its own. A
+            // deep module's entry may name un-credentialed hosts too, and
+            // the minimal crate checks that none is one of the module's.
             let module = matches!(entry.secret, ServiceSecret::Module { .. });
-            assert_eq!(entry.hosts.is_empty(), module, "{}", entry.name);
+            assert!(module || !entry.hosts.is_empty(), "{}", entry.name);
             if let ServiceSecret::Store { authorities, .. } = entry.secret {
                 assert!(!authorities.is_empty(), "{}", entry.name);
                 for authority in authorities {
@@ -337,7 +354,13 @@ mod tests {
                 Some(("Authorization", Some("Bearer "))),
                 &[],
             ),
-            ("github", Some("GH_TOKEN"), &[], None, &[]),
+            (
+                "github",
+                Some("GH_TOKEN"),
+                &["release-assets.githubusercontent.com"],
+                None,
+                &[],
+            ),
             (
                 "linear-api-key",
                 Some("LINEAR_API_KEY"),

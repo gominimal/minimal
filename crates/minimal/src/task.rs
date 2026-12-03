@@ -281,7 +281,8 @@ fn task_box_network(
     // task's layers set, as it does for a session box.
     crate::clear_file_network_on_none_flag(&mut project_egress, network);
     let file_policy = project_egress.policy.is_some();
-    let egress = crate::effective_egress(project_egress.policy, flag_egress, flags.deny_all_egress);
+    let mut egress =
+        crate::effective_egress(project_egress.policy, flag_egress, flags.deny_all_egress);
     tracing::debug!(
         egress = ?egress.policy,
         sources = ?egress.sources,
@@ -297,6 +298,14 @@ fn task_box_network(
             None,
         ),
     };
+    // gominimal/arch#209: the services the task `uses`, once the mode and
+    // every flag are known.
+    crate::resolve_services(
+        &project_egress.uses,
+        mode,
+        flags.deny_all_egress,
+        &mut egress,
+    );
     let own_ip_available = kind != paths::HostKind::Minvmd;
     refuse_egress_on_none(
         mode,
@@ -3385,6 +3394,29 @@ mod tests {
         );
     }
 
+    /// gominimal/arch#209: a task that `uses` a service runs with the
+    /// service's hosts in its egress. On a `host_ip` task with no egress
+    /// section, which admits every name, it adds nothing.
+    #[test]
+    fn task_box_network_resolves_the_services_it_uses() {
+        let (_dir, project) = project_with(
+            "[tasks.build]\nexec = 'true'\nnetwork = { mode = \"own_ip\", uses = [\"linear-api-key\"] }\n",
+        );
+        let net = box_network(&project, "build", None, &crate::EgressArgs::default())
+            .expect("the task runs");
+        assert_eq!(
+            net.policy.egress.and_then(|e| e.allow_dns_hosts),
+            Some(vec!["api.linear.app".to_owned()])
+        );
+        let (_dir, project) = project_with(
+            "[tasks.build]\nexec = 'true'\nnetwork = { uses = [\"linear-api-key\"] }\n",
+        );
+        let net = box_network(&project, "build", None, &crate::EgressArgs::default())
+            .expect("the task runs");
+        assert_eq!(net.mode, boxes::NetworkMode::HostNet);
+        assert_eq!(net.policy, boxes::BoxPolicy::default());
+    }
+
     /// BCLI-024, gominimal/arch#200: `min task run --network none` clears
     /// the egress and the ingress that the task inherits, as a session
     /// start does, and is not refused. An egress flag on a `none` box is
@@ -3521,6 +3553,7 @@ mod tests {
     fn task_box_network_flags_reach_the_create_request() {
         let (_dir, project) = project_with("[tasks.build]\nexec = 'true'\n");
         let flags = crate::EgressArgs {
+            allow_service: Vec::new(),
             allow_subnets: vec!["10.0.0.1/8".into()],
             allow_dns_hosts: vec!["github.com".into()],
             allow_protocols: vec!["tcp".into()],
