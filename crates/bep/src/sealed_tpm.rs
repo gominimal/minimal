@@ -349,7 +349,7 @@ impl TpmSeal for HostTpm {
             .marshal(&mut writer)
             .map_err(|err| failed("encode the sealed key", err))?;
         let public = writer.as_bytes();
-        let public_len = u16::try_from(public.len()).map_err(|_| not_a_blob())?;
+        let public_len = u16::try_from(public.len()).ok().ok_or_else(not_a_blob)?;
         let mut blob = auth.to_vec();
         blob.extend_from_slice(&public_len.to_be_bytes());
         blob.extend_from_slice(public);
@@ -362,7 +362,8 @@ impl TpmSeal for HostTpm {
         let tpm = Transport::open(&self.tcti)?;
         let (auth, rest) = blob.split_at_checked(AUTH_LEN).ok_or_else(not_a_blob)?;
         let (len, rest) = rest.split_at_checked(2).ok_or_else(not_a_blob)?;
-        let len = usize::from(u16::from_be_bytes([len[0], len[1]]));
+        let len: [u8; 2] = len.try_into().ok().ok_or_else(not_a_blob)?;
+        let len = usize::from(u16::from_be_bytes(len));
         let (public, private) = rest.split_at_checked(len).ok_or_else(not_a_blob)?;
         let (public, rest) = TpmtPublic::unmarshal(public).ok().ok_or_else(not_a_blob)?;
         if !rest.is_empty() {
