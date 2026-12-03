@@ -1516,6 +1516,10 @@ pub struct ExposeDecisionReport {
 /// The host clamps a longer one, so a report cannot grow the host's log.
 pub const REFUSED_EGRESS_TEXT_MAX: usize = 64;
 
+/// The longest `name` a [`RefusedEgressReport`] carries: the longest DNS
+/// name in its text form. The host clamps a longer one.
+pub const REFUSED_NAME_MAX: usize = 253;
+
 /// The in-VM daemon's report of one refused own-address egress flow: the
 /// relay dropped a box's frame against its egress rules and said so in its
 /// rate-limited drop line, and the same event is reported to the host,
@@ -1537,6 +1541,12 @@ pub struct RefusedEgressReport {
     /// The rule that dropped it, as the drop line names it, at most
     /// [`REFUSED_EGRESS_TEXT_MAX`] bytes.
     pub rule: String,
+    /// The name the box looked up, when the refusal is of a name and not
+    /// of a flow (NET-172): its resolver answered NXDOMAIN (NET-141). At
+    /// most [`REFUSED_NAME_MAX`] bytes. Omitted for a flow, so a
+    /// host that predates the field reads a flow's report unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// The read-only row verb's key: the box's name, the identity a row is
@@ -3513,6 +3523,27 @@ pub struct BoxListingEntry {
     /// The build boxes running for this box now (NET-171).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub build_boxes: Vec<RunningBuildBox>,
+    /// The box's address and egress posture, the facts [`ListSessions`]
+    /// reports for it in `box_networks` (T110). `None` from a daemon that
+    /// predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<BoxNetworkFacts>,
+    /// The egress enforcement shown beside the posture (NET-079), as
+    /// [`ListSessionsEntry::host_ip_enforcement`] gives it. `None` for a box
+    /// that is not a host-address box, and from a daemon that predates the
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ip_enforcement: Option<HostIpEnforcement>,
+    /// The title the box's terminal set, from the live attributes
+    /// [`ListSessions`] reports (gominimal/minimal#3937). `None` for a box
+    /// that set none or has no terminal, and from a daemon that predates the
+    /// field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// When the box's terminal last wrote output, else when it last read
+    /// input, from the same live attributes. `None` when neither is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity: Option<chrono::DateTime<Utc>>,
 }
 
 /// A build box running for a box (NET-171). It keeps no record (BOX-210), so
@@ -3611,6 +3642,10 @@ pub struct ShowBoxResponse {
     /// predates the field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub missing_build_row: bool,
+    /// Whether a release before Minimal 0.8 created the box, so it has no
+    /// stored spec (#3936). `false` from a daemon that predates the field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub created_before_0_8: bool,
 }
 
 impl OneshotSshRpc for ShowBox {
@@ -4308,6 +4343,40 @@ pub struct BoxRuntimeFacts {
     /// same silence an empty list reads as.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_port_collisions: Vec<SharedPortCollision>,
+    /// The names this box looked up that its egress refused (NET-172):
+    /// one row per name, the most recent refusal first. Serde-defaulted and
+    /// omitted when empty, so a daemon that predates the field reads as a
+    /// box that was refused nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_names: Vec<RefusedName>,
+    /// How many refused names the daemon stopped keeping for this box,
+    /// because the box was refused more distinct names than it keeps
+    /// (NET-172). Omitted when zero.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub refused_names_not_kept: u64,
+}
+
+/// Serde helper: leave a zero count out.
+const fn is_zero_u64(count: &u64) -> bool {
+    *count == 0
+}
+
+/// One name a box looked up that its egress refused (NET-141), as the
+/// daemon keeps it for the box (NET-172). A repeat of the name is counted
+/// on this row, never kept as a row of its own.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RefusedName {
+    /// The name, lowercased and without the root dot.
+    pub name: String,
+    /// The record type of the last refused query for the name (`A`,
+    /// `AAAA`, ...).
+    pub query_type: String,
+    /// How many queries for the name were refused.
+    pub count: u64,
+    /// When the name was first refused: Unix seconds.
+    pub first_refused: i64,
+    /// When the name was last refused: Unix seconds.
+    pub last_refused: i64,
 }
 
 impl OneshotSshRpc for GetSessionRuntimeFacts {
@@ -4881,6 +4950,10 @@ mod box_listing_tests {
 
     fn entry(state: &str) -> BoxListingEntry {
         BoxListingEntry {
+            title: None,
+            last_activity: None,
+            network: None,
+            host_ip_enforcement: None,
             box_id: SessionId::mint(),
             name: Some("web".to_string()),
             box_type: Some("session".to_string()),
@@ -4948,6 +5021,7 @@ mod box_listing_tests {
             }],
             disk_bytes: Some(4096),
             missing_build_row: false,
+            created_before_0_8: false,
         };
         let bytes = serde_json_lenient::to_vec(&Errorable::Ok(show.clone())).unwrap();
         match serde_json_lenient::from_slice::<Errorable<ShowBoxResponse>>(&bytes).unwrap() {

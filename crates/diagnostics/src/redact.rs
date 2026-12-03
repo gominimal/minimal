@@ -1696,7 +1696,23 @@ mod tests {
             .spawn()
             .unwrap();
         let name = format!("minvmd-{}-1700000000000-2.jsonl", child.id());
-        let values = spool_file_header_values(&name, &[]);
+        // Right after the spawn, the kernel may not show the child's own
+        // environment yet (#3979). A real producer writes its spool file only
+        // once it runs, so wait, bounded, until its environment shows.
+        let shown_by = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let values = loop {
+            let values = spool_file_header_values(&name, &[]);
+            if values.iter().any(|value| value == "producerONLY4242") {
+                break values;
+            }
+            if std::time::Instant::now() >= shown_by {
+                // End the producer before failing, so no process outlives the test.
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("the producer's environment never showed its header");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(values, vec!["producerONLY4242".to_owned()]);

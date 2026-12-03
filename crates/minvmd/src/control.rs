@@ -3515,6 +3515,11 @@ struct RefusedEgressAudit {
     proto: String,
     /// The rule that refused it, clamped.
     rule: String,
+    /// The name the box looked up, for a refused name (NET-172): its
+    /// resolver answered NXDOMAIN, and no flow followed. Absent for a
+    /// refused flow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 /// The line that counts the records a box's audit window suppressed.
@@ -3755,7 +3760,18 @@ fn audit_refused_egress(
     let destination = request
         .destination
         .map_or_else(|| "none".to_string(), |d| d.to_string());
-    let flow = format!("{destination}/{proto}/{rule}");
+    // A refused name (NET-172) is clamped as a DNS name, and recorded once
+    // a window under the same cap as a refused flow.
+    let name = request.name.as_deref().map(|name| {
+        name.chars()
+            .filter(char::is_ascii_graphic)
+            .take(minimald_rpc::REFUSED_NAME_MAX)
+            .collect::<String>()
+    });
+    let flow = match &name {
+        Some(name) => format!("name/{name}/{rule}"),
+        None => format!("{destination}/{proto}/{rule}"),
+    };
     let admission = admit_guest_audit(
         audit_path,
         GuestAuditKey::Switch(request.switch_address),
@@ -3774,6 +3790,7 @@ fn audit_refused_egress(
             %destination,
             %proto,
             %rule,
+            name = ?name,
             reported_by = "guest",
             "recorded the box's refused egress in the host audit log"
         );
@@ -3788,6 +3805,7 @@ fn audit_refused_egress(
                 destination: request.destination,
                 proto,
                 rule,
+                name,
             },
         );
     }
@@ -9636,7 +9654,10 @@ mod tests {
         assert!(registry.admit_host_ip_box(held, Some(&declared)));
         let closed = boxes::SessionId::mint();
         assert!(registry.admit_host_ip_box(closed, Some(&boxes::EgressPolicy::deny_all())));
-        assert_eq!(registry.host_ip_build_row_egress(held), Some(declared));
+        assert_eq!(
+            registry.host_ip_build_row_egress(held),
+            Some(declared.clone())
+        );
         assert_eq!(registry.host_ip_build_row_egress(closed), None);
 
         let unknown = boxes::SessionId::mint();
@@ -9669,6 +9690,28 @@ mod tests {
             registry
                 .row_by_name(&minimald_rpc::requester_build_row_name(held))
                 .is_some()
+        );
+
+        // #3938: a box this host held no rules for, as after an upgrade
+        // from 0.7, gets its row once the host door admits its rules, which
+        // `min` does before it asks.
+        let admitted = control(
+            &sock_path,
+            &BoxControlRequest::AdmitHostIpBox(minimald_rpc::HostIpBoxRequest {
+                session_id: unknown,
+                egress: Some(declared.clone()),
+                credentialed_upstream: false,
+            }),
+        )
+        .expect("the host door answers");
+        assert!(
+            matches!(admitted, BoxControlReply::HostIpBox { resident: true, .. }),
+            "{admitted:?}"
+        );
+        let registered = control(&sock_path, &ask(unknown)).expect("the host door answers");
+        assert!(
+            matches!(registered, BoxControlReply::Registered(_)),
+            "{registered:?}"
         );
     }
 
@@ -10515,6 +10558,58 @@ mod tests {
         );
     }
 
+    /// NET-172: a name a box's resolver refused, which the in-VM daemon
+    /// reports, lands in the host's audit log beside the refused flows: one
+    /// record naming the box and the name, and a repeat of the name in the
+    /// window writes nothing more.
+    #[test]
+    fn refused_name_logged_on_host() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let (sock_path, _server, _registry, _answerer, _proxy_publish) =
+            spawn_server(dir.path()).expect("server binds");
+        let guest = sock_path.with_file_name(GUEST_CONTROL_SOCK_FILE);
+        let web = register_audited_box(&sock_path, "web");
+        let refused = |name: &str| {
+            control(
+                &guest,
+                &BoxControlRequest::ReportRefusedEgress(minimald_rpc::RefusedEgressReport {
+                    switch_address: web.switch_address,
+                    destination: None,
+                    proto: "A".to_string(),
+                    rule: "allow_dns_hosts".to_string(),
+                    name: Some(name.to_string()),
+                }),
+            )
+            .expect("the report is answered")
+        };
+        assert_eq!(
+            refused("telemetry.example.com"),
+            BoxControlReply::Audited { audited: true }
+        );
+        assert_eq!(
+            refused("telemetry.example.com"),
+            BoxControlReply::Audited { audited: false },
+            "the same name again in the window is not a second record"
+        );
+        assert_eq!(
+            refused("api.example.com"),
+            BoxControlReply::Audited { audited: true },
+            "another name is its own record"
+        );
+        let records: Vec<_> = host_audit_records(&guest)
+            .into_iter()
+            .filter(|record| record["event"] == "egress_refused")
+            .collect();
+        assert_eq!(records.len(), 2, "one record per refused name: {records:?}");
+        assert_eq!(records[0]["box"], "web");
+        assert_eq!(records[0]["name"], "telemetry.example.com");
+        assert_eq!(records[0]["rule"], "allow_dns_hosts");
+        assert_eq!(records[0]["proto"], "A");
+        assert!(records[0].get("destination").is_none());
+        assert!(records[0]["ts"].as_u64().is_some());
+        assert_eq!(records[1]["name"], "api.example.com");
+    }
+
     /// A refused own-address egress flow the in-VM daemon reports lands in
     /// the host's audit log: one record per refused flow, never per frame, so
     /// a repeat of the same flow writes nothing more. The records a box
@@ -10539,6 +10634,7 @@ mod tests {
                     )),
                     proto: "tcp".to_string(),
                     rule: rule.to_string(),
+                    name: None,
                 }),
             )
             .expect("the report is answered")

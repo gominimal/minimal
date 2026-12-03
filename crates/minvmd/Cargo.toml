@@ -58,6 +58,10 @@ minimald-rpc.workspace = true
 # The JSON file-log layer both daemons write through, so the on-disk log format
 # has one definition (Unit 4).
 mlog.workspace = true
+# The credential rules a diagnostic bundle masks by
+# (`diagnostics::redact`): the guest telemetry door stamps a guest's records
+# with the host's resource attributes only when they pass them (TEL-034).
+diagnostics.workspace = true
 # The verified decision kernel of the host-side network gate: pure functions
 # and the configuration they decide against, no I/O and no dependencies. The
 # gate's shell in `net` keeps that configuration and calls in.

@@ -115,6 +115,11 @@ object.
 
 ## Commands
 
+A command or flag that release 0.8 removed exits 2 before it runs, as any
+command line that `min` cannot parse does. Its error has a tip that names
+the command that replaced it. [Old command names](../concepts/sessions.md#old-command-names)
+lists each one with its replacement.
+
 ### `ls`
 
 ```
@@ -167,7 +172,7 @@ the CLI and scripts read its `--raw` output. It is not an alias of
 ### `session list` (alias: `min session ls`)
 
 ```
-min session list [--all] [--parent <BOX>] [-o json]
+min session list [--all] [--parent <BOX>] [-o json|wide]
 ```
 
 Lists the session boxes of the current project, in any state. It is
@@ -175,7 +180,8 @@ Lists the session boxes of the current project, in any state. It is
 flags, except `--type`. The noun sets the type. `--all` lists the session
 boxes of every project. `--parent <BOX>` lists only the session boxes that
 are child boxes of that box. `-o json`, or
-`--output json`, writes the boxes as one JSON array. It does not take `--raw` or `--json`. Use `min ls`
+`--output json`, writes the boxes as one JSON array, and `-o wide` adds the
+`PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns. It does not take `--raw` or `--json`. Use `min ls`
 for those.
 
 ### `dash`
@@ -329,6 +335,15 @@ allow-all addresses: the box reaches every address directly, and the names
 bound nothing. The start does not warn about it. Add `--allow-subnets` to
 bound the addresses there.
 
+When a tool in the box fails behind an allow list, find the names it was
+refused with `min box show <box> --network`. The box's resolver answers
+such a name as not found, and the name is listed under
+`refused names (looked up, not in allow_dns_hosts)`. To let a new box reach
+a name, add it to `network.egress.allow_dns_hosts` in `minimal.toml`, or
+pass it with `--allow-dns-hosts` when you start the box. On a VM host, the
+host's audit log also records a refused name, at most once a minute for
+each name, beside the connections the box's egress rules dropped.
+
 Known issue: own-address boxes take their addresses from 100.64.0.0/16,
 a block inside 100.64.0.0/10. Some VPNs, such as Tailscale, use addresses in
 100.64.0.0/10. While such a VPN is up, a box's connections to addresses the
@@ -419,7 +434,7 @@ after `--`. To run a task of another project, give `-C <DIR>`.
 ### `task list`, `task logs`, `task stop` and `task rm`
 
 ```
-min task list [--all] [--parent <BOX>] [-o|--output json]
+min task list [--all] [--parent <BOX>] [-o|--output json|wide]
 min task logs [-f|--follow] [--raw] <BOX>
 min task stop [--force | --exec <EXEC_ID>] <BOX>
 min task rm [--force] <BOX>
@@ -518,20 +533,36 @@ entry's first argument. An argument that has the name of a flag goes after
 ### `box list`
 
 ```
-min box list [--all] [--type <TYPE>] [--parent <BOX>] [-o json]
+min box list [--all] [--type <TYPE>] [--parent <BOX>] [-o json|wide]
 ```
 
-Lists the boxes of the current project, in any state. Each row shows the
-box's id, name, type, parent, project and state, how a stopped or exited box
-ended, and the provider and host the box runs on. `--type` and `--parent`
-keep only the boxes that match. When you give both, a box must match both.
+Lists the boxes of the current project, in any state. `--type` and
+`--parent` keep only the boxes that match. When you give both, a box must
+match both.
+
+| Column | Shows |
+|--------|-------|
+| `ID` | The box's id |
+| `TYPE` | The box's type, such as `session` or `task` |
+| `NAME` | The box's name |
+| `ENTRY` | The entry of `minimal.toml` the box came from |
+| `STATE` | The box's state, and how a stopped or exited box ended |
+| `ADDRESS` | The host loopback address where the box's ports answer |
+| `EGRESS` | What the box can reach, in the words `min box show <BOX> --network` uses |
+| `PROJECT` | The project's name and its root folder, such as `webapp (~/src/webapp)` |
+
+With `-o wide`, the table also shows `PARENT`, the box that created this one,
+`PROVIDER` and `HOST`, where the box runs, and `LAST ACTIVITY`, when the box's
+terminal last wrote output, or else last read input, in local time. These
+columns come before `PROJECT`, which is always last. A value the box does not have shows `-`.
 
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--all` | | List the boxes of every project |
 | `--type <TYPE>` | | List only the boxes of this type, such as `session` or `task` |
 | `--parent <BOX>` | | List only the child boxes of this box. Give the box's id, a prefix of the id or the name |
-| `--output json` | `-o` | Write the boxes as one JSON array, one object for each box, and nothing else |
+| `--output json` | `-o` | Write the boxes as one JSON array, one object for each box, and nothing else. Each object carries `loopback_address`, `egress_posture`, `host_ip_enforcement`, `title` and `last_activity` (RFC 3339, UTC), or `null` where the host reports none |
+| `--output wide` | `-o` | Add the `PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns |
 
 ### `box attach`
 
@@ -715,20 +746,37 @@ min box show --network [-o json] <BOX>
 ```
 
 Shows one box: its id, name, type, parent, project and state, how it ended,
-the identity it runs under, and its provider and host. It also lists the
+when it was created, its last activity and its title, its address and egress,
+its ports, whether the host stores its spec, the
+identity it runs under, and its provider and host. `Project` reads as in
+[`box list`](#box-list). `Ports` lists the ports the box declared, then the
+ports it published at runtime, marked `(runtime)`. `Spec` names
+`min box spec <BOX>` when the host stores the spec. `Name origin` is
+`written` for a name given with `--name` or the spec's `[box] name`, and
+`derived` for a name Minimal made from the project's name and the entry's.
+`Identity` is `none` when the host is not enrolled with a Gatehouse, so the
+box has no per-box identity. It also lists the
 box's running commands, each with its exec id, its argv, and whether it has
 a terminal (`tty`), is connected without one (`attached`) or runs on its own
 (`detached`).
 
 | Flag | Short | Description |
 |------|-------|-------------|
-| `--network` | | Show the box's effective network policy in place of the box: the ingress and egress rules in force, the ports the box published while it runs, and the VPN networks the box keeps |
+| `--network` | | Show the box's effective network policy in place of the box: the ingress and egress rules in force, the ports the box published while it runs, the names its egress refused, and the VPN networks the box keeps |
 | `--output <json\|yaml>` | `-o` | Write the box and its running commands in this format instead of text. With `--network`, only `json` is available |
 
 `--network` prints the rules the box runs under. A box with no egress rules
 of its own shows the default it gets, such as `deny-all (default)`. The ports
 the box published while it runs follow, under
-`live ingress (published at runtime)`. The VPN networks the box keeps
+`live ingress (published at runtime)`. The names the box looked up that
+its `allow_dns_hosts` does not list follow under
+`refused names (looked up, not in allow_dns_hosts)`. Each row gives the
+name, how many lookups of it were refused, and the time of the last one, in
+UTC. The most recent refusal comes first. A repeat of a name adds to its
+count and adds no row. The host keeps up to 32 names for each box, and a
+last row counts the older names it no longer keeps. A stopped box still
+shows the names refused while it ran. A restart of the host daemon clears
+them. With `-o json`, the document lists them in `refused_names`. The VPN networks the box keeps
 follow last, under `vpn networks (not connected yet)`. They are the
 entry's `network.vpn_network_names`, then each `--vpn-network-names`
 value. `minimald` does not connect the box to a VPN yet. With `-o json`,
@@ -1100,9 +1148,11 @@ unit. On macOS the program copy is the app bundle, and `--undo` also removes
 the bare program and the range script that an earlier release installed.
 On macOS the local range addresses come off the loopback too, and `--undo`
 removes the resolver file's directory when it holds nothing else. While a VM
-is running, the addresses stay and a note says so: stop every VM, then run
-`--undo` again. The check counts any `minvmd` process on the host, so end one
-that `min host stop` leaves behind too.
+is running, the addresses stay and a note says so. Nothing else that `--undo`
+removes needs a VM stopped, so `min finalize-install` can follow it at once to
+install the service again. To remove the addresses as well, stop every VM, then
+run `--undo` again. The check counts any `minvmd` process on the host, so end
+one that `min host stop` leaves behind too.
 `install.sh --uninstall` points at `min finalize-install --undo` while any of
 these host files remain.
 
@@ -1149,6 +1199,79 @@ installation, `min auth login` gives the install URL again.
 
 `min login` is the same command as `min auth login`. It takes the same flags
 and prints the same prompts.
+
+### `secret set`, `secret list` and `secret rm`
+
+```
+min secret set <ID>
+min secret set <ID> --authority <HOST[:PORT]>... (--header <NAME> [--prefix <TEXT>] | --basic-auth <FIELD>) [--yes]
+min secret set <ID> --service <NAME> [--yes]
+min secret list
+min secret rm <ID> [--yes]
+```
+
+These commands keep secrets for the Box Egress Proxy in the host keychain,
+the one store `--store` takes. The proxy reads a stored value and sends it
+upstream for a box. The box itself never gets the value.
+
+`min secret set` reads the value from the terminal, or from standard input
+when that is not a terminal, and prints only the identifier. With
+`--authority` and an injection form, it also writes the secret's rule to
+`[secret-store-rules.<ID>]` in your `config.toml`. The rule names the hosts the
+proxy can send the value to, and the form it sends it in. Repeat `--authority` for more than one host.
+`--header` names the header that holds the value, and `--prefix` gives the
+text before it, such as `"Bearer "`. `--basic-auth user` or
+`--basic-auth password` sends it as that field of HTTP basic authentication.
+
+`--service <NAME>` writes the rule from an entry of the Service Library, which
+`min` holds. The rule is a copy, so a later change to the library
+does not change it. The entries are:
+
+| Service | Variable | Authorities | Injection |
+|---|---|---|---|
+| `anthropic-api-key` | `ANTHROPIC_API_KEY` | `api.anthropic.com` | `x-api-key: <value>` |
+| `anthropic-oauth-token` | `CLAUDE_CODE_OAUTH_TOKEN` | `api.anthropic.com` | `Authorization: Bearer <value>` |
+| `cloudflare-api-token` | `CLOUDFLARE_API_TOKEN` | `api.cloudflare.com` | `Authorization: Bearer <value>` |
+| `linear-api-key` | `LINEAR_API_KEY` | `api.linear.app` | `Authorization: <value>` |
+| `sentry-auth-token` | `SENTRY_AUTH_TOKEN` | `sentry.io`, `us.sentry.io`, `de.sentry.io` | `Authorization: Bearer <value>` |
+
+`Variable` is the environment variable the provider's tools read the secret
+from. It tells apart the services that send a secret the same way.
+
+The two `anthropic-` services are two forms of one provider's credential, and
+both send it to `api.anthropic.com`. A token for a gateway that
+`ANTHROPIC_BASE_URL` names has no service: write its rule with `--authority`
+for the gateway's host.
+
+The library also has `github`, whose secret is your GitHub sign-in, read from
+`GH_TOKEN`, and whose hosts are those of the GitHub module.
+`min secret set` refuses `--service github` and names `min auth login`. It
+refuses an unknown name and lists the services. Both refusals come before the
+command reads the value. `--service` replaces `--preset`, which is now a usage error that names
+`--service`. For the old `anthropic` preset it names `--service anthropic-oauth-token`, the
+token of a Claude subscription, which writes the same rule. For `github` it names `min auth login`. For any other preset it lists the
+services that hold a stored secret. The old `cloudflare`, `linear`
+and `sentry` presets sent the value to an MCP host. Each service sends it to the provider's API
+host.
+
+When a rule for `<ID>` exists with other fields, `min secret set` shows the
+current and the new fields and replaces the rule only when you answer yes.
+`--yes` replaces it without asking. Without a terminal, and without `--yes`,
+the command refuses and changes nothing.
+
+`min secret list` prints each stored secret and its store. It shows the
+secret's rule: the authorities, the injection form and the consent `action`.
+It also says whether the proxy reads the secret without a prompt. It never
+prints a value. A secret named for a stored-secret service gets a `service:`
+row. The row says whether the rule sends the value only to the service's
+hosts, in the service's form.
+
+`min secret rm` removes the secret. When your `config.toml` holds its rule,
+`rm` shows the rule and asks before it removes the secret and the rule. The
+default answer is no. `--yes` removes both without asking. Without a terminal,
+and without `--yes`, `rm` refuses and changes nothing. When the secret is
+already gone, `rm` still removes its rule, after the same question, and says
+so. A rule in the organization's `/etc/minimal/config.toml` stays.
 
 ### `loadout list` (alias: `ls`)
 

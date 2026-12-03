@@ -2013,6 +2013,18 @@ impl BoxGate {
         )
     }
 
+    /// Keeps every name this gate's DNS gate refuses (NET-141) in `log`,
+    /// the record of the box that `min box show <box> --network` reads
+    /// (NET-172).
+    #[must_use]
+    pub(crate) fn with_refused_name_log(
+        mut self,
+        log: Arc<super::refused_names::RefusedNameLog>,
+    ) -> Self {
+        self.dns.set_refused_name_log(log);
+        self
+    }
+
     /// [`Self::for_session`], with the switch's shared state of the Box
     /// Egress Proxy's listener. When the box's steering resolves to `dns`
     /// or `both`, its DNS gate answers the credential module's names itself

@@ -30,31 +30,192 @@ pub struct Cli {
     pub global_args: GlobalArgs,
 }
 
-/// Retired top-level verbs, each with the tip naming what replaced it.
-const RETIRED_COMMANDS: &[(&str, &str)] = &[(
-    "ssh-forward",
-    "`min ssh-forward` was removed: forward a box port with \
-     `min net forward <SESSION> <LOCAL>:<PORT>`",
-)];
+/// A retired word: a verb, refused where `min` expects a command, or a
+/// flag, refused by the command it was given to.
+enum Retired {
+    /// A verb, by its spelling.
+    Verb(&'static str),
+    /// A long flag, by its name without `--`.
+    Flag(&'static str),
+}
 
-/// Adds a tip naming the replacement when `err` refuses a retired verb. The
-/// parser still refuses the verb, with its usage; the tip says where it went.
-pub fn with_retired_command_hint(mut err: clap::Error) -> clap::Error {
-    use clap::error::{ContextKind, ContextValue, ErrorKind};
-    if err.kind() != ErrorKind::InvalidSubcommand {
-        return err;
+/// Retired spellings (BCLI-042, `ssh-forward`), each with the command path
+/// where it was written, by the commands' own names, and the tip naming
+/// what replaced it. The parser still refuses each one as an unknown
+/// command or flag, with exit code 2, and runs nothing.
+const RETIRED_COMMANDS: &[(&[&str], Retired, &str)] = &[
+    (
+        &[],
+        Retired::Verb("ssh-forward"),
+        "`min ssh-forward` was removed: forward a box port with \
+         `min net forward <SESSION> <LOCAL>:<PORT>`",
+    ),
+    (
+        &[],
+        Retired::Verb("stop"),
+        "`min stop` was removed: stop a host with `min host stop <HOST>`, \
+         and `min host list` prints the host names",
+    ),
+    (
+        &["session"],
+        Retired::Verb("activate"),
+        "`min session activate` was removed: start a session with `min session start`",
+    ),
+    (
+        &["session"],
+        Retired::Verb("destroy"),
+        "`min session destroy` was removed: remove a box with `min box rm --force <BOX>`",
+    ),
+    (
+        &["session"],
+        Retired::Verb("exec"),
+        "`min session exec` was removed: run a command in a box with \
+         `min box exec <BOX> -- <COMMAND>`",
+    ),
+    (
+        &["session"],
+        Retired::Verb("rename"),
+        "`min session rename` was removed: rename a box with `min box rename <BOX> <NEW_NAME>`",
+    ),
+    (
+        &["session"],
+        Retired::Verb("policy"),
+        "`min session policy` was removed: show a box's network policy with \
+         `min box show <BOX> --network`",
+    ),
+    (
+        &["session"],
+        Retired::Verb("hooks"),
+        "`min session hooks` was removed: show a box's spec, with its hooks, with \
+         `min box spec <BOX>`",
+    ),
+    (
+        &["session"],
+        Retired::Verb("run"),
+        "`min session run` was removed: run a task in a box of its own with \
+         `min task run <TASK>`",
+    ),
+    (
+        &["task", "run"],
+        Retired::Flag("path"),
+        "`min task run --path` was removed: run the task in another project with \
+         `min -C <DIR> task run <TASK>`",
+    ),
+    (
+        &["box", "start"],
+        Retired::Flag("new"),
+        "`min box start --new` was removed: run `min box start <ENTRY>`, which makes a new \
+         box when Minimal derives the box name. For an entry that writes its name, add \
+         `--name <NAME>`",
+    ),
+    (
+        &["session", "start"],
+        Retired::Flag("new"),
+        "`min session start --new` was removed: run `min session start <ENTRY>`, which makes \
+         a new box when Minimal derives the box name. For an entry that writes its name, add \
+         `--name <NAME>`",
+    ),
+];
+
+/// The commands that `args`, the command line without the program name,
+/// names, by their own names, and the first word after them that names no
+/// command. Options and the values they take are skipped, so a value is
+/// never read as a command.
+fn command_path(args: &[String]) -> (Vec<String>, Option<String>) {
+    use clap::CommandFactory as _;
+    let mut command = Cli::command();
+    command.build();
+    let mut path = Vec::new();
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            break;
+        }
+        // An option the command has: skip it, and its value when it takes
+        // one as the next word. An option it does not have is where the
+        // parser stops, so the path ends there.
+        if word.len() > 1 && word.starts_with('-') {
+            let found = if let Some(long) = word.strip_prefix("--") {
+                let name = long.split('=').next().unwrap_or(long);
+                command
+                    .get_arguments()
+                    .find(|arg| arg.get_long() == Some(name))
+                    .map(|arg| (arg.get_action().takes_values(), !long.contains('=')))
+            } else {
+                let mut chars = word[1..].chars();
+                let flag = chars.next();
+                command
+                    .get_arguments()
+                    .find(|arg| arg.get_short() == flag)
+                    .map(|arg| (arg.get_action().takes_values(), chars.next().is_none()))
+            };
+            let Some((takes_value, value_is_next)) = found else {
+                return (path, None);
+            };
+            if takes_value && value_is_next {
+                words.next();
+            }
+            continue;
+        }
+        let Some(sub) = command
+            .get_subcommands()
+            .find(|sub| sub.get_name() == word || sub.get_all_aliases().any(|alias| alias == word))
+            .cloned()
+        else {
+            return (path, Some(word.clone()));
+        };
+        path.push(sub.get_name().to_owned());
+        command = sub;
     }
-    let tip = match err.get(ContextKind::InvalidSubcommand) {
-        Some(ContextValue::String(verb)) => RETIRED_COMMANDS
-            .iter()
-            .find(|(retired, _)| *retired == verb.as_str())
-            .map(|(_, tip)| tip),
+    (path, None)
+}
+
+/// The tip for the retired spelling that `err` refuses in `args`, the
+/// command line without the program name.
+fn retired_tip(err: &clap::Error, args: &[String]) -> Option<&'static str> {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    let (path, next) = command_path(args);
+    let matches = |at: &[&str]| path.iter().map(String::as_str).eq(at.iter().copied());
+    match (
+        err.kind(),
+        err.get(ContextKind::InvalidSubcommand),
+        err.get(ContextKind::InvalidArg),
+    ) {
+        (ErrorKind::InvalidSubcommand, Some(ContextValue::String(word)), _) => {
+            // The refused verb is the first word that names no command.
+            if next.as_deref() != Some(word.as_str()) {
+                return None;
+            }
+            RETIRED_COMMANDS
+                .iter()
+                .find_map(|(at, retired, tip)| match retired {
+                    Retired::Verb(verb) => (*verb == word && matches(at)).then_some(*tip),
+                    Retired::Flag(_) => None,
+                })
+        }
+        (ErrorKind::UnknownArgument, _, Some(ContextValue::String(arg))) => {
+            let flag = arg.split('=').next().unwrap_or(arg).strip_prefix("--")?;
+            RETIRED_COMMANDS
+                .iter()
+                .find_map(|(at, retired, tip)| match retired {
+                    Retired::Flag(name) => (*name == flag && matches(at)).then_some(*tip),
+                    Retired::Verb(_) => None,
+                })
+        }
         _ => None,
-    };
-    if let Some(tip) = tip {
+    }
+}
+
+/// Adds a tip naming the replacement when `err` refuses a retired verb or
+/// flag in `args`, the command line without the program name. The parser
+/// still refuses the spelling, with its usage and exit code 2; the tip says
+/// where it went.
+pub fn with_retired_command_hint(mut err: clap::Error, args: &[String]) -> clap::Error {
+    use clap::error::{ContextKind, ContextValue};
+    if let Some(tip) = retired_tip(&err, args) {
         err.insert(
             ContextKind::Suggested,
-            ContextValue::StyledStrs(vec![(*tip).to_owned().into()]),
+            ContextValue::StyledStrs(vec![tip.to_owned().into()]),
         );
     }
     err
@@ -405,8 +566,19 @@ pub enum BoxCommand {
     /// lists the boxes of every project
     List(BoxListArgs),
     /// Show one box: its id, name, type, parent, project, state, how it
-    /// ended, the identity it runs under, and its provider and host.
-    /// `--network` shows the box's effective network policy in its place
+    /// ended, when it was created, its last activity and title, its address,
+    /// egress and ports, whether its spec is stored, the identity it runs
+    /// under, and its provider and host. `--network` shows
+    /// the box's effective network policy in its place
+    ///
+    /// `Name origin` says where the box's name came from: `written` for a
+    /// name given with `--name` or the spec's `[box] name`, and `derived`
+    /// for a name Minimal made from the project's name and the entry's.
+    ///
+    /// `Identity` is the per-box identity the box runs under. `none` means
+    /// the box has none, because this host is not enrolled with a Gatehouse.
+    /// `unknown` means the host reports an identity that this `min` does not
+    /// know.
     Show(BoxShowArgs),
     /// Stop a running box and keep it: its record, its events and its
     /// files stay until `min box rm` removes them. `--force` kills every
@@ -706,6 +878,9 @@ pub struct TypedBoxListArgs {
 pub enum BoxListOutputFormat {
     /// One JSON array of box objects
     Json,
+    /// The table, with the PARENT, PROVIDER, HOST and LAST ACTIVITY columns
+    /// too
+    Wide,
 }
 
 // BOX-159 (BCLI-003): `min box show <box>`, and BCLI-025's `--network`.
@@ -2410,6 +2585,76 @@ pub enum SecretCommand {
     Rm(SecretRmArgs),
 }
 
+/// The long help of `min secret set --service`: each service of the library
+/// that holds a stored secret, with the variable the provider's tools read
+/// it from (gominimal/minimal#3916), so two services with the same
+/// injection form are told apart by their variable.
+fn service_long_help() -> String {
+    use boxes::core::services::{SERVICE_LIBRARY, ServiceSecret};
+    let mut help = String::from(
+        "Write the secret's rule from a service of the built-in library. An unknown name \
+         lists the services. The services that hold a stored secret, each with the variable \
+         the provider's tools read it from:\n",
+    );
+    let width = SERVICE_LIBRARY
+        .iter()
+        .map(|service| service.name.len())
+        .max()
+        .unwrap_or(0);
+    for service in SERVICE_LIBRARY {
+        if let (ServiceSecret::Store { .. }, Some(env)) = (service.secret, service.env) {
+            help.push_str(&format!("\n  {:<width$}  {env}", service.name));
+        }
+    }
+    help
+}
+
+/// The parser of the retired `--preset`: it refuses every value, naming
+/// `--service`, so clap exits 2. A preset whose rule a stored-secret service
+/// gives as it was, under the same name or another, names that service. A
+/// sign-in service names `min auth login`, as `--service` does. Any other
+/// value, and a bare `--preset`, lists the stored-secret services instead:
+/// the old `cloudflare`, `linear` and `sentry` presets sent the secret to
+/// an MCP host, and no service does.
+fn refuse_preset(name: &str) -> Result<String, String> {
+    use boxes::core::services::{self, ServiceSecret};
+    // The old `anthropic` preset sent a bearer token, the form of a Claude
+    // subscription's OAuth token (Karl's owner ruling, 2026-12-02).
+    let lookup = if name == "anthropic" {
+        "anthropic-oauth-token"
+    } else {
+        name
+    };
+    Err(
+        match services::service(lookup).map(|service| service.secret) {
+            Some(ServiceSecret::Store { .. }) => format!(
+                "--preset is replaced by --service. Run the command again with --service {lookup}"
+            ),
+            Some(ServiceSecret::Module { .. }) => format!(
+                "--preset is replaced by --service, and {lookup} is a sign-in, not a stored secret. \
+             Run `min auth login` to sign in"
+            ),
+            Some(ServiceSecret::None) | None => {
+                let names = services::SERVICE_LIBRARY
+                    .iter()
+                    .filter(|service| matches!(service.secret, ServiceSecret::Store { .. }))
+                    .map(|service| service.name)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let missing = if name.is_empty() {
+                    String::new()
+                } else {
+                    format!(", and there is no service named {name}")
+                };
+                format!(
+                    "--preset is replaced by --service{missing}. Run the command again with \
+                 --service <name>, where <name> is one of: {names}"
+                )
+            }
+        },
+    )
+}
+
 #[derive(Debug, Args)]
 pub struct SecretSetArgs {
     /// The name that box specs use for the secret
@@ -2429,7 +2674,7 @@ pub struct SecretSetArgs {
     #[arg(
         long,
         value_name = "HOST[:PORT]",
-        conflicts_with = "preset",
+        conflicts_with = "service",
         requires = "form"
     )]
     pub authority: Vec<String>,
@@ -2442,9 +2687,26 @@ pub struct SecretSetArgs {
     /// Send the secret as this basic authentication field: user or password
     #[arg(long, value_name = "FIELD", group = "form", requires = "authority")]
     pub basic_auth: Option<String>,
-    /// Use the authorities and header of a known service: anthropic,
-    /// anthropic-api-key, cloudflare, linear or sentry
-    #[arg(long, value_name = "NAME", conflicts_with_all = ["header", "prefix", "basic_auth"])]
+    /// Write the secret's rule from a service of the built-in library, such
+    /// as anthropic-api-key. An unknown name lists the services
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with_all = ["header", "prefix", "basic_auth"],
+        long_help = service_long_help()
+    )]
+    pub service: Option<String>,
+    // `--service` replaced `--preset` of the 0.8 development line. The hidden
+    // flag is here so that `--preset` is a usage error that names `--service`
+    // (gominimal/arch#209), not a generic unknown argument.
+    #[arg(
+        long,
+        value_name = "NAME",
+        hide = true,
+        num_args = 0..=1,
+        default_missing_value = "",
+        value_parser = refuse_preset
+    )]
     pub preset: Option<String>,
     /// Replace a different rule for this secret without asking
     #[arg(long, short)]

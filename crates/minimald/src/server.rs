@@ -2146,9 +2146,14 @@ impl HostProxyStartup {
 /// Logs, once at the proxy's startup, when the port it bound is not the
 /// port the switch's node-address opening was built with (design §7.1): an
 /// unpinned daemon that found the default busy and took an OS-chosen port,
-/// or a pinned `0`. The opening is re-pointed to the bound port, but a box
-/// reads it once, when it attaches, so a box that attached before the proxy
-/// was serving keeps the old opening until it reattaches or restarts.
+/// or a pinned `0`. The opening is re-pointed to the bound port, and no box
+/// is ever compiled against the port it moved off: a box that attaches
+/// before the bind waits for it for a bounded time and gets the bound port,
+/// or, past the deadline, no opening at all
+/// ([`crate::net::hostname_proxy_serving_port`]). Boxes left with none are counted
+/// and warned about once the proxy serves
+/// ([`ServerStateHandle::set_switch_hostname_proxy_port`]), and the busy
+/// default is warned about at the bind, so this note is informational.
 /// Returns whether it logged.
 #[cfg(target_os = "linux")]
 fn note_switch_opening_moved(opening: Option<u16>, bound_port: u16) -> bool {
@@ -2156,13 +2161,12 @@ fn note_switch_opening_moved(opening: Option<u16>, bound_port: u16) -> bool {
         return false;
     }
     let opening = opening.map_or_else(|| "none".to_string(), |port| port.to_string());
-    tracing::warn!(
+    tracing::info!(
         bound_port,
         opening_port = %opening,
         "hostname proxy bound port {bound_port}, not the switch opening's port \
-         {opening}: boxes attached from now on compile the opening at port \
-         {bound_port}; a box attached earlier cannot reach the hostname proxy \
-         until it reattaches or restarts"
+         {opening}: every box attached from now on compiles its node-address opening \
+         at port {bound_port}"
     );
     true
 }
