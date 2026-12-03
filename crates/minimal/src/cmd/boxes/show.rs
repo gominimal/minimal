@@ -110,11 +110,14 @@ pub(crate) fn box_created(id: boxes::SessionId) -> Option<chrono::DateTime<chron
 /// leaves its part `None`, and the text shows `-` for it.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ShowDetails {
-    /// The ports the box declared, then the ports it published at runtime.
-    /// `None` when the box's policy could not be read.
+    /// The ports the box declared, then the ports it published at runtime,
+    /// each from the read that worked. `None` when neither read worked.
     pub(crate) ports: Option<Vec<ShownPort>>,
-    /// The runtime ports could not be read, so `ports` holds the declared
-    /// ones only.
+    /// The box's policy could not be read, so `ports` holds no declared
+    /// port.
+    pub(crate) declared_unread: bool,
+    /// The runtime ports could not be read, so `ports` holds no runtime
+    /// port.
     pub(crate) runtime_unread: bool,
     /// Whether the host stores the spec the box was created with. `None`
     /// when the host did not answer.
@@ -197,14 +200,19 @@ async fn show_details(client: &mut client::Client, id: boxes::SessionId) -> Show
             None
         }
     };
-    let runtime_unread = live.is_none();
-    let ports = declared.map(|declared| {
-        let declared = declared.into_iter().map(|mapping| ShownPort {
-            proto: mapping.proto.to_string(),
-            host: format!(":{}", mapping.external_port),
-            box_port: mapping.internal_port,
-            runtime: false,
-        });
+    let (declared_unread, runtime_unread) = (declared.is_none(), live.is_none());
+    // Each read that worked gives its ports, so a failed policy read keeps
+    // the runtime ports and the reverse (each flag says which one failed).
+    let ports = (!declared_unread || !runtime_unread).then(|| {
+        let declared = declared
+            .unwrap_or_default()
+            .into_iter()
+            .map(|mapping| ShownPort {
+                proto: mapping.proto.to_string(),
+                host: format!(":{}", mapping.external_port),
+                box_port: mapping.internal_port,
+                runtime: false,
+            });
         let live = live
             .unwrap_or_default()
             .into_iter()
@@ -218,6 +226,7 @@ async fn show_details(client: &mut client::Client, id: boxes::SessionId) -> Show
     });
     ShowDetails {
         ports,
+        declared_unread,
         runtime_unread,
         spec_stored,
     }
@@ -252,10 +261,11 @@ pub(crate) struct ShownBoxDoc {
     loopback_address: Option<String>,
     egress_posture: Option<serde_json_lenient::Value>,
     host_ip_enforcement: Option<serde_json_lenient::Value>,
-    /// The declared and runtime ports, `null` when the host did not give
-    /// them. A runtime read that failed leaves the declared ones and sets
-    /// `runtime_ports_unread`.
+    /// The declared and runtime ports, `null` when the host gave neither.
+    /// A read that failed leaves the other's ports and sets its flag,
+    /// `declared_ports_unread` or `runtime_ports_unread`.
     ports: Option<Vec<ShownPort>>,
+    declared_ports_unread: bool,
     runtime_ports_unread: bool,
     /// Whether the host stores the box's spec, which `min box spec <BOX>`
     /// prints. `null` when the host did not answer.
@@ -329,6 +339,7 @@ pub(crate) fn shown_box_doc_with(
             .host_ip_enforcement
             .and_then(|enforcement| serde_json_lenient::to_value(enforcement).ok()),
         ports: details.ports.clone(),
+        declared_ports_unread: details.declared_unread,
         runtime_ports_unread: details.runtime_unread,
         spec_stored: details.spec_stored,
         created: box_created(record.box_id)
@@ -869,9 +880,8 @@ pub(crate) fn render_box_show_with(
 }
 
 /// The `Ports` line of `min box show`: each declared port, then each port
-/// published at runtime, or `none`. `-` when the host did not give the
-/// declared ports. When only the runtime read failed, the line says so
-/// after the declared ports.
+/// published at runtime, or `none`. `-` when the host gave neither. When
+/// one read failed, the line says which after the ports the other gave.
 fn ports_line(details: &ShowDetails) -> String {
     let Some(ports) = &details.ports else {
         return NO_VALUE.to_string();
@@ -885,6 +895,9 @@ fn ports_line(details: &ShowDetails) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
+    if details.declared_unread {
+        line.push_str(" (the declared ports could not be read)");
+    }
     if details.runtime_unread {
         line.push_str(" (the ports published at runtime could not be read)");
     }
@@ -1106,6 +1119,7 @@ mod build_box_tests {
                 port(":3000", 3000, false),
                 port("127.0.64.2:8080", 8080, true),
             ]),
+            declared_unread: false,
             runtime_unread: false,
             spec_stored: Some(true),
         };
@@ -1148,6 +1162,7 @@ mod build_box_tests {
         // policy or no spec answer shows `-`.
         let text = render(&ShowDetails {
             ports: Some(Vec::new()),
+            declared_unread: false,
             runtime_unread: false,
             spec_stored: Some(false),
         });
@@ -1155,6 +1170,7 @@ mod build_box_tests {
         assert!(text.contains("Spec:          none stored\n"), "{text}");
         let text = render(&ShowDetails {
             ports: Some(vec![port(":3000", 3000, false)]),
+            declared_unread: false,
             runtime_unread: true,
             spec_stored: None,
         });
@@ -1165,6 +1181,31 @@ mod build_box_tests {
             "{text}"
         );
         assert!(text.contains("Spec:          -\n"), "{text}");
+        // A failed policy read keeps the runtime ports and says which read
+        // failed, in the text and in the document.
+        let declared_failed = ShowDetails {
+            ports: Some(vec![port("127.0.64.2:8080", 8080, true)]),
+            declared_unread: true,
+            runtime_unread: false,
+            spec_stored: Some(true),
+        };
+        let text = render(&declared_failed);
+        assert!(
+            text.contains(
+                "Ports:         tcp 127.0.64.2:8080 → :8080 (runtime) (the declared ports could not be read)\n"
+            ),
+            "{text}"
+        );
+        let doc = serde_json_lenient::to_value(shown_box_doc_with(
+            &shown,
+            &declared_failed,
+            "local",
+            "local0",
+        ))
+        .unwrap();
+        assert_eq!(doc["ports"][0]["host"], "127.0.64.2:8080");
+        assert_eq!(doc["declared_ports_unread"], true);
+        assert_eq!(doc["runtime_ports_unread"], false);
         assert!(render(&ShowDetails::default()).contains("Ports:         -\n"));
 
         // The document carries the same facts.

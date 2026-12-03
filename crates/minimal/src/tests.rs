@@ -19531,6 +19531,7 @@ async fn box_show_output_yaml_matches_json() {
         "egress_posture",
         "host_ip_enforcement",
         "ports",
+        "declared_ports_unread",
         "runtime_ports_unread",
         "spec_stored",
         "created",
