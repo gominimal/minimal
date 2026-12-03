@@ -2571,7 +2571,7 @@ ls_json="$(mnl ls --json 2>"$WORK/ls-json.err")" \
 # exit SIGPIPEs the producer under pipefail and reads as "not found".
 if ! printf '%s' "$ls_json" | python3 -c '
 import json, sys
-# `min ls --json` writes the `min/v1/box` array (#3937).
+# min ls --json writes the min/v1/box array (#3937).
 names = [b.get("name") for b in json.load(sys.stdin)]
 want, old = sys.argv[1], sys.argv[2]
 if want not in names:
@@ -32180,8 +32180,11 @@ exit' python3 "$ROOT/scripts/e2e-attach-pty.py" - \
          echo "--- min ls stdout ---"; printf '%s\n' "$tw_ls_pre"
          echo "--- min ls stderr ---"; cat "$WORK/two-vm-ls-pre.err" 2>/dev/null || true
          fail; }
+  # `min ls` is `min box list --all` (#3937): the box's id is the first
+  # column, and a box on VM <vm> names `<vm>.<host>` in its HOST column.
   if ! printf '%s\n' "$tw_ls_pre" | awk -v vm="$tw_name" -v sid="$tw_b_sid" \
-       '$1 == vm && $2 == sid { found = 1 } END { exit !found }'; then
+       '$1 == sid { for (i = 2; i <= NF; i++) if (index($i, vm ".") == 1) found = 1 }
+        END { exit !found }'; then
     echo "::error::box B is not in the listing right before the stop — the stopped-VM beats below need a box that WAS listed, or its vanishing would prove nothing about the stop"
     echo "--- min ls output ---"; printf '%s\n' "$tw_ls_pre"
     fail
