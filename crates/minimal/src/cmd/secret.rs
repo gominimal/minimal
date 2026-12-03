@@ -126,6 +126,7 @@ pub fn cmd_secret_set(global: &GlobalArgs, args: SecretSetArgs) -> anyhow::Resul
     let id = args.id.clone();
     let control = crate::mint::control_path();
     let mut confirm = |change: &str| confirm_rule_change(&id, change);
+    let mut ask = |question: &str| confirm_store_anyway(&id, question);
     run_set_with_rule(
         &HostStore,
         &args,
@@ -139,6 +140,8 @@ pub fn cmd_secret_set(global: &GlobalArgs, args: SecretSetArgs) -> anyhow::Resul
             confirm: &mut confirm,
             notice: &mut std::io::stderr(),
             control: control.as_deref(),
+            organization: Path::new(crate::config::ORGANIZATION_CONFIG_PATH),
+            ask: &mut ask,
         }),
     )
 }
@@ -148,6 +151,16 @@ pub fn cmd_secret_set(global: &GlobalArgs, args: SecretSetArgs) -> anyhow::Resul
 fn confirm_rule_change(id: &str, change: &str) -> anyhow::Result<bool> {
     eprintln!("{change}");
     inquire::Confirm::new(&format!("Replace the rule for {id}?"))
+        .with_default(false)
+        .prompt()
+        .context("min secret set did not read the answer from the terminal")
+}
+
+/// Show `question` on stderr and ask on the terminal whether to store the
+/// item `id` without its rule. The answer defaults to no.
+fn confirm_store_anyway(id: &str, question: &str) -> anyhow::Result<bool> {
+    eprintln!("{question}");
+    inquire::Confirm::new(&format!("Store {id} anyway?"))
         .with_default(false)
         .prompt()
         .context("min secret set did not read the answer from the terminal")
@@ -293,8 +306,36 @@ fn refuse_set_args(args: &SecretSetArgs) -> anyhow::Result<()> {
         bail!("{VALUE_ARGUMENT_REFUSED}");
     }
     check_id(SET, &args.id)?;
-    check_store(SET, args.store.as_deref())?;
+    // A name the library lacks, a sign-in and a service with no secret are
+    // refused first, with what the library holds.
     requested_rule(args)?;
+    if let Some(name) = &args.service {
+        refuse_service_args(args, name)?;
+    }
+    check_store(SET, args.store.as_deref())?;
+    Ok(())
+}
+
+/// The refusals of `--service <name>` that come from the other arguments
+/// (BEP-079). A service resolves to the item of the native store whose
+/// identifier is its name (BEP-103), so a rule for another identifier, or in
+/// another store, would be one that no box uses.
+fn refuse_service_args(args: &SecretSetArgs, name: &str) -> anyhow::Result<()> {
+    if let Some(store) = args.store.as_deref().filter(|s| *s != NATIVE_STORE) {
+        bail!(
+            "min secret set refused --store {store} with --service {name}: a service resolves to \
+             an item of the host's own store, `{NATIVE_STORE}`. Run `min secret set {name} \
+             --service {name}` without --store."
+        );
+    }
+    if args.id != name {
+        bail!(
+            "min secret set refused the name {id} with --service {name}: a service resolves to \
+             the item named {name}, so a rule under another name is one that no box uses. \
+             Run `min secret set {name} --service {name}`.",
+            id = args.id
+        );
+    }
     Ok(())
 }
 
@@ -424,6 +465,13 @@ pub(crate) struct RuleTarget<'a> {
     /// The proxy's control socket, which gets the re-certify request after
     /// the rule is written. `None` asks no proxy.
     pub control: Option<&'a Path>,
+    /// The organization configuration. Its rules apply with the user's, so
+    /// the rule that applies to an item is read from both (BEP-095).
+    pub organization: &'a Path,
+    /// Show `question` on the terminal and ask whether to store the item
+    /// anyway when the rule cannot be written (BEP-093, BEP-096). `true` is a
+    /// yes. The answer defaults to no.
+    pub ask: &'a mut dyn FnMut(&str) -> anyhow::Result<bool>,
 }
 
 /// The fields of `rule`, one per line, as the change prompt shows them.
@@ -469,6 +517,105 @@ fn rule_diff(current: &StoreRuleConfig, new: &StoreRuleConfig) -> String {
     changes.join(", and ")
 }
 
+/// Whether two rules send a value to the same authorities in the same form.
+/// The consent `action` and the `store` are not fields of a rule that
+/// `set` gives (BEP-079).
+fn same_fields(a: &StoreRuleConfig, b: &StoreRuleConfig) -> bool {
+    a.authorities == b.authorities
+        && a.header == b.header
+        && a.prefix == b.prefix
+        && a.basic_auth == b.basic_auth
+}
+
+/// The rule that applies to the native-store item `id`: the merge of the
+/// user and the organization configurations, as `bep serve` reads it.
+fn applicable_rule(target: &RuleTarget<'_>, id: &str) -> Option<StoreRuleConfig> {
+    let module_hosts = crate::config::store_module_hosts();
+    let read = boxes::client::config::read_client_store_rules(
+        target.path,
+        target.organization,
+        crate::config::store_deny_set(&module_hosts),
+    )
+    .ok()?;
+    rule_for(&read.rules, NATIVE_STORE, id).cloned()
+}
+
+/// `set` could not write `rule` for `args.id` to the client configuration:
+/// `error` says why. Print the lines to add (CFW-004, CFW-007), then decide
+/// whether the item is stored without the rule. `Ok` is a go-ahead to store.
+///
+/// - No rule applies (BEP-093): ask, and `--yes` answers. The item is unused
+///   until the person adds the rule (BEP-095).
+/// - The rule that applies has the same fields: store, and say so (BEP-095).
+/// - The rule that applies has other fields (BEP-096): ask. Only a terminal
+///   answers, because the new value would go to the old authorities.
+fn store_without_rule(
+    args: &SecretSetArgs,
+    source: ValueSource,
+    target: &mut RuleTarget<'_>,
+    rule: &StoreRuleConfig,
+    error: crate::client_file::WriteError,
+    user_file_has_entry: bool,
+) -> anyhow::Result<()> {
+    let id = &args.id;
+    let path = target.path.display().to_string();
+    let applicable = applicable_rule(target, id);
+    if applicable.as_ref().is_some_and(|a| same_fields(a, rule)) {
+        let said = crate::client_file::Report::add(error, Vec::new()).render();
+        writeln!(
+            target.notice,
+            "{said} The rule for {id} that applies already has these fields, so there is nothing to add."
+        )?;
+        return Ok(());
+    }
+    let mut report =
+        crate::client_file::Report::add(error, crate::config::store_rule_lines(id, rule));
+    if user_file_has_entry {
+        report = report.replacing(format!("a [secret-store-rules.{id}] section"));
+    }
+    write!(target.notice, "{}", report.render())?;
+    let can_ask = source == ValueSource::Terminal;
+    let question = match &applicable {
+        None => {
+            if args.yes {
+                return Ok(());
+            }
+            if !can_ask {
+                bail!(
+                    "min secret set stored nothing: it did not write the rule for {id}, and it \
+                     cannot ask you whether to store {id} without it. Run the command again \
+                     with --yes to store {id} anyway."
+                );
+            }
+            format!(
+                "min secret set did not write the rule for {id}. No box uses {id} until you add \
+                 the rule."
+            )
+        }
+        Some(existing) => {
+            let authorities = existing.authorities.join(", ");
+            if !can_ask {
+                bail!(
+                    "min secret set stored nothing: the rule for {id} that applies sends the \
+                     value to {authorities}, and --yes does not answer a question about where a \
+                     value goes. Add the lines above to {path}, and run the command again."
+                );
+            }
+            format!(
+                "min secret set did not write the rule for {id}. The rule that applies sends \
+                 the new value of {id} to its own authorities, {authorities}."
+            )
+        }
+    };
+    if !(target.ask)(&question)? {
+        bail!(
+            "min secret set stored nothing, and {id} is unchanged. Add the lines above to {path}, \
+             and run the command again."
+        );
+    }
+    Ok(())
+}
+
 /// Decide whether `set` writes a rule for `args.id` to `target`, before
 /// the value is read. `None` when the file already holds that rule.
 ///
@@ -490,14 +637,24 @@ fn plan_rule(
             target.path.display()
         )
     })?;
-    let Some(current) = rules.remove(id) else {
-        return Ok(Some((rule, None)));
-    };
-    rule.action = current.action;
-    rule.store.clone_from(&current.store);
-    if current == rule {
+    let current = rules.remove(id);
+    if let Some(current) = &current {
+        rule.action = current.action;
+        rule.store.clone_from(&current.store);
+        if *current == rule {
+            return Ok(None);
+        }
+    }
+    // CFW-001: the file is tested before anything asks about replacing a rule
+    // in it. A file `min` cannot replace is not a failure (CFW-003), and the
+    // item can still be stored when the person says so (BEP-093, BEP-096).
+    if let Err(unwritable) = crate::client_file::can_replace(target.path) {
+        store_without_rule(args, source, target, &rule, unwritable, current.is_some())?;
         return Ok(None);
     }
+    let Some(current) = current else {
+        return Ok(Some((rule, None)));
+    };
     if args.yes {
         let line = format!(
             "min secret set replaces the rule for {id} in {}: {}.",
@@ -678,13 +835,11 @@ pub(crate) fn run_set_with_rule(
     }
     let control = target.as_ref().and_then(|target| target.control);
     // BEP-079: the rule is checked, and any change confirmed, before the
-    // value is read.
+    // value is read. BEP-093 and BEP-096 ask here too when the file cannot
+    // be replaced.
     let mut write = match (rule, target.as_mut()) {
         (None, _) => None,
-        (Some(rule), Some(target)) => match plan_rule(args, rule, source, target)? {
-            None => None,
-            Some((rule, line)) => Some((target.path, rule, line, &mut *target.notice)),
-        },
+        (Some(rule), Some(target)) => plan_rule(args, rule, source, target)?,
         (Some(_), None) => bail!("min secret set has no configuration file to write the rule to"),
     };
     let value = match source {
@@ -709,29 +864,53 @@ pub(crate) fn run_set_with_rule(
             "min secret set stored nothing: the value is empty. Run the command again and give a value."
         );
     }
-    let snapshot = match &mut write {
-        None => None,
-        Some((path, rule, line, notice)) => {
-            if let Some(line) = line {
-                writeln!(notice, "{line}")?;
+    let mut snapshot = None;
+    let mut written_rule = None;
+    // A write that fails on a file `min` could replace (CFW-006): the other
+    // steps still run, after the same question, and the command exits
+    // non-zero (CFW-008).
+    let mut failed_write = None;
+    if let (Some((rule, line)), Some(target)) = (write.take(), target.as_mut()) {
+        if let Some(line) = line {
+            writeln!(target.notice, "{line}")?;
+        }
+        match crate::config::write_store_rule(target.path, &args.id, &rule) {
+            Ok(done) => {
+                tracing::info!(
+                    id = %args.id,
+                    authorities = %rule.authorities.join(", "),
+                    file = %target.path.display(),
+                    "secret-store rule written"
+                );
+                snapshot = Some((target.path, done));
+                written_rule = Some(rule);
             }
-            let snapshot =
-                crate::config::write_store_rule(path, &args.id, rule).with_context(|| {
-                    format!(
+            Err(e) => {
+                let Some(error) = e.downcast_ref::<crate::client_file::WriteError>().cloned()
+                else {
+                    return Err(e.context(format!(
                         "min secret set stored nothing: it did not write the rule for {} to {}",
                         args.id,
-                        path.display()
-                    )
-                })?;
-            tracing::info!(
-                id = %args.id,
-                authorities = %rule.authorities.join(", "),
-                file = %path.display(),
-                "secret-store rule written"
-            );
-            Some((*path, snapshot))
+                        target.path.display()
+                    )));
+                };
+                let failed = !error.is_unwritable();
+                let user_file_has_entry = crate::config::read_config_parts(target.path)
+                    .is_ok_and(|(_, rules)| rules.contains_key(&args.id));
+                store_without_rule(
+                    args,
+                    source,
+                    target,
+                    &rule,
+                    error.clone(),
+                    user_file_has_entry,
+                )?;
+                if failed {
+                    failed_write = Some(error);
+                }
+            }
         }
-    };
+    }
     if let Err(e) = store.set(&args.id, &value, proxy) {
         // The new value is stored, so "did not store" is not true, and the
         // rule stays with it.
@@ -757,12 +936,27 @@ pub(crate) fn run_set_with_rule(
                 }
                 Err(restore) => {
                     tracing::warn!(id = %args.id, error = %restore, "secret-store rule not restored");
+                    // BEP-098: the new rule is in force, and the item may
+                    // still hold its old value, which would go to the new
+                    // authorities. With no item, nothing is sent.
+                    let id = &args.id;
                     message.push_str(&format!(
-                        ". The rule for {id} in {path} was not put back: {restore:#}. \
-                         Check [secret-store-rules.{id}] in {path}",
-                        id = args.id,
+                        ". The rule for {id} in {path} was not put back: {restore:#}",
                         path = path.display()
                     ));
+                    match store.remove(id) {
+                        Ok(_) => message.push_str(&format!(
+                            ". min removed {id} from {place}, so nothing sends its old value to \
+                             the new rule's authorities. Run `min secret set {id}` again",
+                            place = store.place()
+                        )),
+                        Err(removal) => message.push_str(&format!(
+                            ". min failed to remove {id}: {removal}. {id} can still send its \
+                             old value to the authorities of the rule in {path}. Run \
+                             `min secret rm {id}`",
+                            path = path.display()
+                        )),
+                    }
                 }
             }
         }
@@ -770,8 +964,15 @@ pub(crate) fn run_set_with_rule(
     }
     tracing::info!(store = store.name(), id = %args.id, "secret stored");
     writeln!(out, "{}", args.id)?;
-    if let (Some(control), Some((_, rule, _, notice))) = (control, &mut write) {
-        recertify(control, &args.id, &rule.authorities, &mut **notice)?;
+    if let (Some(control), Some(rule), Some(target)) = (control, &written_rule, target.as_mut()) {
+        recertify(control, &args.id, &rule.authorities, &mut *target.notice)?;
+    }
+    if let Some(error) = failed_write {
+        bail!(
+            "min secret set stored {id}, and did not save its rule: {error}. \
+             The lines to add are printed above.",
+            id = args.id
+        );
     }
     // The value went to the encrypted file store only when this session
     // has no Secret Service keyring that takes it, and the command says so.
@@ -985,7 +1186,8 @@ pub fn cmd_secret_rm(global: &GlobalArgs, args: SecretRmArgs) -> anyhow::Result<
     let path = crate::config::user_config_path(global);
     let can_ask = !global.no_input && std::io::stdin().is_terminal();
     let id = args.id.clone();
-    let mut confirm = |rule: &str| confirm_rule_removal(&id, rule);
+    let mut confirm =
+        |rule: &str, removes_rule: bool| confirm_rule_removal(&id, rule, removes_rule);
     run_rm_with_rule(
         &HostStore,
         &args,
@@ -1000,10 +1202,16 @@ pub fn cmd_secret_rm(global: &GlobalArgs, args: SecretRmArgs) -> anyhow::Result<
 }
 
 /// Show `rule` on stderr and ask on the terminal whether to remove the
-/// secret `id` and its rule. The answer defaults to no.
-fn confirm_rule_removal(id: &str, rule: &str) -> anyhow::Result<bool> {
+/// secret `id`, and its rule when `removes_rule` is set. The answer defaults
+/// to no.
+fn confirm_rule_removal(id: &str, rule: &str, removes_rule: bool) -> anyhow::Result<bool> {
     eprintln!("{rule}");
-    inquire::Confirm::new(&format!("Remove the secret {id} and its rule?"))
+    let question = if removes_rule {
+        format!("Remove the secret {id} and its rule?")
+    } else {
+        format!("Remove the secret {id}?")
+    };
+    inquire::Confirm::new(&question)
         .with_default(false)
         .prompt()
         .context("min secret rm did not read the answer from the terminal")
@@ -1015,8 +1223,10 @@ pub(crate) struct RmRuleTarget<'a> {
     pub path: &'a Path,
     /// Whether a terminal can answer the question.
     pub can_ask: bool,
-    /// Show the rule and ask the person at the terminal. `true` removes it.
-    pub confirm: &'a mut dyn FnMut(&str) -> anyhow::Result<bool>,
+    /// Show the text and ask the person at the terminal. `true` removes the
+    /// secret. The flag says whether the rule goes with it: it does not when
+    /// `min` cannot replace the file (BEP-053).
+    pub confirm: &'a mut dyn FnMut(&str, bool) -> anyhow::Result<bool>,
     /// Where `--yes` says which rule it removes.
     pub notice: &'a mut dyn Write,
 }
@@ -1159,6 +1369,27 @@ fn remove_rule_for_rm(
         path.display(),
         rule_lines(rule)
     );
+    // CFW-001: a file `min` cannot replace keeps its rule. The lines to remove
+    // are printed, the same confirmation asks about the secret alone, and the
+    // secret goes only after a yes (BEP-053).
+    if let Err(unwritable) = crate::client_file::can_replace(path) {
+        let report = crate::client_file::Report::remove(
+            unwritable,
+            crate::config::store_rule_lines(id, rule),
+        )
+        .render();
+        if args.yes {
+            write!(target.notice, "{report}")?;
+        } else if !target.can_ask {
+            bail!(
+                "min secret rm removed nothing: it cannot ask you whether to remove {id} and \
+                 leave its rule.\n{report}\nRun the command again with --yes to remove {id}."
+            );
+        } else if !(target.confirm)(&report, false)? {
+            bail!("min secret rm removed nothing: the secret {id} and its rule are unchanged.");
+        }
+        return Ok(None);
+    }
     if args.yes {
         writeln!(
             target.notice,
@@ -1171,7 +1402,7 @@ fn remove_rule_for_rm(
              {shown}\n\
              Run the command again with --yes to remove the secret and its rule."
         );
-    } else if !(target.confirm)(&shown)? {
+    } else if !(target.confirm)(&shown, true)? {
         bail!("min secret rm removed nothing: the secret {id} and its rule are unchanged.");
     }
     let snapshot = crate::config::remove_store_rule(path, id, rule).with_context(|| {
@@ -2104,7 +2335,7 @@ sentry
         let mut out = Vec::new();
         let mut notice = Vec::new();
         let mut shown = None;
-        let mut confirm = |rule: &str| {
+        let mut confirm = |rule: &str, _removes_rule: bool| {
             shown = Some(rule.to_owned());
             Ok(answer)
         };
@@ -2595,6 +2826,8 @@ attributes:
                 confirm,
                 notice: &mut std::io::sink(),
                 control: None,
+                organization: Path::new("/nonexistent/org.toml"),
+                ask: &mut no_ask,
             }),
         );
         (result, String::from_utf8(out).unwrap())
@@ -2602,6 +2835,15 @@ attributes:
 
     fn no_confirm(_: &str) -> anyhow::Result<bool> {
         panic!("the change prompt was shown")
+    }
+
+    /// `EXISTING`, with the rule under the name of the service it matches.
+    fn existing_service() -> String {
+        EXISTING.replace("claude", "anthropic-oauth-token")
+    }
+
+    fn no_ask(_: &str) -> anyhow::Result<bool> {
+        Err(anyhow::anyhow!("the store-anyway question was asked"))
     }
 
     /// The rules of the client configuration at `path`, as written.
@@ -2752,7 +2994,11 @@ attributes:
         let store = MemorySecretStore::default();
         let (result, _) = set_with_rule(
             &store,
-            &["claude", "--service", "anthropic-oauth-token"],
+            &[
+                "anthropic-oauth-token",
+                "--service",
+                "anthropic-oauth-token",
+            ],
             &proxy,
             ValueSource::Stdin,
             &path,
@@ -2766,7 +3012,7 @@ attributes:
         assert!(
             String::from_utf8(written)
                 .unwrap()
-                .contains("[secret-store-rules.claude]")
+                .contains("[secret-store-rules.anthropic-oauth-token]")
         );
         assert_eq!(after, before, "only the user config.toml changed");
         assert_eq!(
@@ -2812,7 +3058,7 @@ attributes:
             ),
         ];
         for (name, authorities, header, prefix) in expected {
-            let id = format!("key-{name}");
+            let id = name.to_owned();
             let (result, _) = set_with_rule(
                 &store,
                 &[&id, "--service", name],
@@ -2839,7 +3085,7 @@ attributes:
                 "min",
                 "secret",
                 "set",
-                "claude",
+                "anthropic-oauth-token",
                 "--service",
                 "anthropic-oauth-token",
             ];
@@ -2888,7 +3134,7 @@ attributes:
                 let mut out = Vec::new();
                 let err = run_set_with_rule(
                     &store,
-                    &set_args(&["claude", "--service", name]),
+                    &set_args(&["anthropic-oauth-token", "--service", name]),
                     &proxy,
                     source,
                     &mut no_terminal,
@@ -2899,6 +3145,8 @@ attributes:
                         confirm: &mut no_confirm,
                         notice: &mut std::io::sink(),
                         control: None,
+                        organization: Path::new("/nonexistent/org.toml"),
+                        ask: &mut no_ask,
                     }),
                 )
                 .expect_err("refused");
@@ -2906,16 +3154,18 @@ attributes:
                 assert!(out.is_empty());
             }
             // The args check that `cmd_secret_set` runs first refuses it too.
-            assert!(refuse_set_args(&set_args(&["claude", "--service", name])).is_err());
+            assert!(
+                refuse_set_args(&set_args(&["anthropic-oauth-token", "--service", name])).is_err()
+            );
         }
-        assert!(store.value("claude").is_none());
+        assert!(store.value("anthropic-oauth-token").is_none());
         assert!(!path.exists());
 
         let Err(err) = crate::Cli::try_parse_from([
             "min",
             "secret",
             "set",
-            "claude",
+            "anthropic-oauth-token",
             "--preset",
             "anthropic-oauth-token",
         ]) else {
@@ -2941,33 +3191,61 @@ attributes:
         assert!(!names.contains("github"), "{names}");
         for (argv, want) in [
             (
-                &["min", "secret", "set", "claude", "--preset", "github"][..],
+                &[
+                    "min",
+                    "secret",
+                    "set",
+                    "anthropic-oauth-token",
+                    "--preset",
+                    "github",
+                ][..],
                 "--preset is replaced by --service, and github is a sign-in, not a stored \
                  secret. Run `min auth login` to sign in"
                     .to_owned(),
             ),
             (
-                &["min", "secret", "set", "claude", "--preset", "anthropic"][..],
+                &[
+                    "min",
+                    "secret",
+                    "set",
+                    "anthropic-oauth-token",
+                    "--preset",
+                    "anthropic",
+                ][..],
                 "--preset is replaced by --service. Run the command again with \
                  --service anthropic-oauth-token"
                     .to_owned(),
             ),
             (
-                &["min", "secret", "set", "claude", "--preset", "claude-code"],
+                &[
+                    "min",
+                    "secret",
+                    "set",
+                    "anthropic-oauth-token",
+                    "--preset",
+                    "claude-code",
+                ],
                 "--preset is replaced by --service, and claude-code gives hosts only, with no \
                  secret to store. To let a box reach its hosts, add \"claude-code\" to \
                  network.uses in minimal.toml, or start the box with --allow-service claude-code"
                     .to_owned(),
             ),
             (
-                &["min", "secret", "set", "claude", "--preset", "linear"],
+                &[
+                    "min",
+                    "secret",
+                    "set",
+                    "anthropic-oauth-token",
+                    "--preset",
+                    "linear",
+                ],
                 format!(
                     "--preset is replaced by --service, and there is no service named linear. \
                      Run the command again with --service <name>, where <name> is one of: {names}"
                 ),
             ),
             (
-                &["min", "secret", "set", "claude", "--preset"],
+                &["min", "secret", "set", "anthropic-oauth-token", "--preset"],
                 format!(
                     "--preset is replaced by --service. Run the command again with \
                      --service <name>, where <name> is one of: {names}"
@@ -3054,6 +3332,8 @@ attributes:
                         confirm: &mut no_confirm,
                         notice: &mut std::io::sink(),
                         control: None,
+                        organization: Path::new("/nonexistent/org.toml"),
+                        ask: &mut no_ask,
                     }),
                 )
                 .expect_err("refused");
@@ -3078,11 +3358,15 @@ attributes:
         let store = MemorySecretStore::default();
 
         // Declined: neither the item nor the rule is written.
-        std::fs::write(&path, EXISTING).unwrap();
+        std::fs::write(&path, existing_service()).unwrap();
         let mut shown = Vec::new();
         let (result, out) = set_with_rule(
             &store,
-            &["claude", "--service", "anthropic-oauth-token"],
+            &[
+                "anthropic-oauth-token",
+                "--service",
+                "anthropic-oauth-token",
+            ],
             &proxy,
             ValueSource::Terminal,
             &path,
@@ -3092,18 +3376,21 @@ attributes:
             },
         );
         let text = format!("{:#}", result.expect_err("declined"));
-        assert!(text.contains("the rule for claude is unchanged"), "{text}");
         assert!(
-            text.contains("`min secret set claude` without rule flags"),
+            text.contains("the rule for anthropic-oauth-token is unchanged"),
+            "{text}"
+        );
+        assert!(
+            text.contains("`min secret set anthropic-oauth-token` without rule flags"),
             "{text}"
         );
         assert!(out.is_empty());
-        assert!(store.value("claude").is_none());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), EXISTING);
+        assert!(store.value("anthropic-oauth-token").is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), existing_service());
         assert_eq!(
             shown,
             [format!(
-                "{} has a different secret-store rule for claude.\n\
+                "{} has a different secret-store rule for anthropic-oauth-token.\n\
                  Current rule:\n  authorities: api.anthropic.com\n  injection:   header x-api-key\n  consent:     ask\n\
                  New rule:\n  authorities: api.anthropic.com\n  injection:   header Authorization, prefix \"Bearer \"\n  consent:     ask",
                 path.display()
@@ -3115,7 +3402,11 @@ attributes:
         let mut asked = 0;
         let (result, out) = set_with_rule(
             &store,
-            &["claude", "--service", "anthropic-oauth-token"],
+            &[
+                "anthropic-oauth-token",
+                "--service",
+                "anthropic-oauth-token",
+            ],
             &proxy,
             ValueSource::Terminal,
             &path,
@@ -3126,12 +3417,15 @@ attributes:
         );
         result.unwrap();
         assert_eq!(asked, 1);
-        assert_eq!(out, "claude\n");
-        assert_eq!(store.value("claude").as_deref(), Some(&b"typed"[..]));
+        assert_eq!(out, "anthropic-oauth-token\n");
+        assert_eq!(
+            store.value("anthropic-oauth-token").as_deref(),
+            Some(&b"typed"[..])
+        );
         let rules = written_rules(&path);
         // The hand-set `ask` stays (review finding 4371881769).
         assert_eq!(
-            rules.get("claude"),
+            rules.get("anthropic-oauth-token"),
             Some(&StoreRuleConfig {
                 action: Some(StoreAction::Ask),
                 ..header_rule("api.anthropic.com", "Authorization", Some("Bearer "))
@@ -3142,7 +3436,11 @@ attributes:
         // The same rule again is not a change, so nothing is asked.
         let (result, _) = set_with_rule(
             &store,
-            &["claude", "--service", "anthropic-oauth-token"],
+            &[
+                "anthropic-oauth-token",
+                "--service",
+                "anthropic-oauth-token",
+            ],
             &proxy,
             ValueSource::Terminal,
             &path,
@@ -3156,10 +3454,10 @@ attributes:
         let (_dir, proxy) = proxy();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, EXISTING).unwrap();
+        std::fs::write(&path, existing_service()).unwrap();
         let store = MemorySecretStore::default();
         store
-            .set("claude", b"old", &proxy)
+            .set("anthropic-oauth-token", b"old", &proxy)
             .expect("the old value is stored");
         for source in [
             ValueSource::Stdin,
@@ -3169,7 +3467,11 @@ attributes:
             let mut out = Vec::new();
             let err = run_set_with_rule(
                 &store,
-                &set_args(&["claude", "--service", "anthropic-oauth-token"]),
+                &set_args(&[
+                    "anthropic-oauth-token",
+                    "--service",
+                    "anthropic-oauth-token",
+                ]),
                 &proxy,
                 source,
                 &mut no_terminal,
@@ -3180,6 +3482,8 @@ attributes:
                     confirm: &mut no_confirm,
                     notice: &mut std::io::sink(),
                     control: None,
+                    organization: Path::new("/nonexistent/org.toml"),
+                    ask: &mut no_ask,
                 }),
             )
             .expect_err("refused");
@@ -3197,8 +3501,11 @@ attributes:
             );
             assert!(out.is_empty());
         }
-        assert_eq!(store.value("claude").as_deref(), Some(&b"old"[..]));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), EXISTING);
+        assert_eq!(
+            store.value("anthropic-oauth-token").as_deref(),
+            Some(&b"old"[..])
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), existing_service());
     }
 
     #[test]
@@ -3208,23 +3515,28 @@ attributes:
         let path = dir.path().join("config.toml");
         let store = MemorySecretStore::default();
         for (source, flag) in [(ValueSource::Stdin, "--yes"), (ValueSource::Terminal, "-y")] {
-            std::fs::write(&path, EXISTING).unwrap();
+            std::fs::write(&path, existing_service()).unwrap();
             let (result, out) = set_with_rule(
                 &store,
-                &["claude", "--service", "anthropic-oauth-token", flag],
+                &[
+                    "anthropic-oauth-token",
+                    "--service",
+                    "anthropic-oauth-token",
+                    flag,
+                ],
                 &proxy,
                 source,
                 &path,
                 &mut no_confirm,
             );
             result.unwrap();
-            assert_eq!(out, "claude\n");
+            assert_eq!(out, "anthropic-oauth-token\n");
             let rules = written_rules(&path);
             // The rule changes from `x-api-key` to a Bearer `Authorization`
             // with no prompt, and the hand-set `ask` stays (review finding
             // 4371881769).
             assert_eq!(
-                rules.get("claude"),
+                rules.get("anthropic-oauth-token"),
                 Some(&StoreRuleConfig {
                     action: Some(StoreAction::Ask),
                     ..header_rule("api.anthropic.com", "Authorization", Some("Bearer "))
@@ -3232,7 +3544,10 @@ attributes:
             );
             assert!(rules.contains_key("other"));
         }
-        assert_eq!(store.value("claude").as_deref(), Some(&b"typed"[..]));
+        assert_eq!(
+            store.value("anthropic-oauth-token").as_deref(),
+            Some(&b"typed"[..])
+        );
     }
 
     /// Review finding 4371881775: `--yes` with new rule flags keeps the
@@ -3273,6 +3588,8 @@ attributes:
                 confirm: &mut no_confirm,
                 notice: &mut notice,
                 control: None,
+                organization: Path::new("/nonexistent/org.toml"),
+                ask: &mut no_ask,
             }),
         )
         .unwrap();
@@ -3389,7 +3706,7 @@ attributes:
         let (_dir, proxy) = proxy();
         let store = MemorySecretStore::default();
         for c in ['*', '?', '[', '{', '\\'] {
-            let id = format!("claude{c}");
+            let id = format!("anthropic-oauth-token{c}");
             for flags in [
                 vec!["--service", "anthropic-api-key"],
                 vec![
@@ -3418,7 +3735,7 @@ attributes:
                 );
             }
         }
-        assert_eq!(store.value("claude"), None);
+        assert_eq!(store.value("anthropic-oauth-token"), None);
     }
 
     // Review finding 4759543025: when the store cannot say whether the item
@@ -3459,10 +3776,15 @@ attributes:
         let (_dir, proxy) = proxy();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, EXISTING).unwrap();
+        std::fs::write(&path, existing_service()).unwrap();
         let (result, out) = set_with_rule(
             &UnansweredStore,
-            &["claude", "--service", "anthropic-oauth-token", "--yes"],
+            &[
+                "anthropic-oauth-token",
+                "--service",
+                "anthropic-oauth-token",
+                "--yes",
+            ],
             &proxy,
             ValueSource::Stdin,
             &path,
@@ -3471,7 +3793,7 @@ attributes:
         assert_eq!(
             format!("{:#}", result.expect_err("no answer")),
             format!(
-                "min secret set cannot tell whether it stored claude. The rule for claude in {} \
+                "min secret set cannot tell whether it stored anthropic-oauth-token. The rule for anthropic-oauth-token in {} \
                  is back as it was: Secret Service did not answer in 60 s. Secret Service can \
                  still make the change, or it made a part of it. Run the command again.",
                 path.display()
@@ -3480,7 +3802,7 @@ attributes:
         assert!(out.is_empty());
 
         let args = SecretRmArgs {
-            id: "claude".into(),
+            id: "anthropic-oauth-token".into(),
             store: None,
             yes: false,
         };
@@ -3490,7 +3812,7 @@ attributes:
                 "{:#}",
                 run_rm(&UnansweredStore, &args, &mut out).unwrap_err()
             ),
-            "min secret rm cannot tell whether it removed claude: Secret Service did not answer \
+            "min secret rm cannot tell whether it removed anthropic-oauth-token: Secret Service did not answer \
              in 60 s. Secret Service can still make the change, or it made a part of it. Run \
              the command again."
         );
@@ -3504,10 +3826,15 @@ attributes:
 
         // The item fails after the rule is written: the file is put back,
         // and the error names the item step.
-        std::fs::write(&path, EXISTING).unwrap();
+        std::fs::write(&path, existing_service()).unwrap();
         let (result, out) = set_with_rule(
             &RefusingStore,
-            &["claude", "--service", "anthropic-oauth-token", "--yes"],
+            &[
+                "anthropic-oauth-token",
+                "--service",
+                "anthropic-oauth-token",
+                "--yes",
+            ],
             &proxy,
             ValueSource::Stdin,
             &path,
@@ -3515,19 +3842,23 @@ attributes:
         );
         let text = format!("{:#}", result.expect_err("store failed"));
         assert!(
-            text.starts_with("min secret set did not store claude"),
+            text.starts_with("min secret set did not store anthropic-oauth-token"),
             "{text}"
         );
         assert!(text.contains("is back as it was"), "{text}");
         assert!(text.contains("the keychain is locked"), "{text}");
         assert!(out.is_empty());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), EXISTING);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), existing_service());
 
         // With no file before, no file after.
         std::fs::remove_file(&path).unwrap();
         let (result, _) = set_with_rule(
             &RefusingStore,
-            &["claude", "--service", "anthropic-oauth-token"],
+            &[
+                "anthropic-oauth-token",
+                "--service",
+                "anthropic-oauth-token",
+            ],
             &proxy,
             ValueSource::Stdin,
             &path,
@@ -3541,10 +3872,14 @@ attributes:
         let inline = "secret-store-rules = {}\n";
         std::fs::write(&path, inline).unwrap();
         let store = MemorySecretStore::default();
-        store.set("claude", b"old", &proxy).unwrap();
+        store.set("anthropic-oauth-token", b"old", &proxy).unwrap();
         let (result, out) = set_with_rule(
             &store,
-            &["claude", "--service", "anthropic-oauth-token"],
+            &[
+                "anthropic-oauth-token",
+                "--service",
+                "anthropic-oauth-token",
+            ],
             &proxy,
             ValueSource::Stdin,
             &path,
@@ -3552,12 +3887,17 @@ attributes:
         );
         let text = format!("{:#}", result.expect_err("rule failed"));
         assert!(
-            text.starts_with("min secret set stored nothing: it did not write the rule for claude"),
+            text.starts_with(
+                "min secret set stored nothing: it did not write the rule for anthropic-oauth-token"
+            ),
             "{text}"
         );
         assert!(text.contains("inline table"), "{text}");
         assert!(out.is_empty());
-        assert_eq!(store.value("claude").as_deref(), Some(&b"old"[..]));
+        assert_eq!(
+            store.value("anthropic-oauth-token").as_deref(),
+            Some(&b"old"[..])
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), inline);
     }
 
@@ -3645,6 +3985,8 @@ attributes:
                 confirm: &mut no_confirm,
                 notice: &mut notice,
                 control: Some(control),
+                organization: Path::new("/nonexistent/org.toml"),
+                ask: &mut no_ask,
             }),
         );
         (result, String::from_utf8(notice).unwrap())
@@ -3697,5 +4039,483 @@ attributes:
         result.unwrap();
         assert_eq!(notice, "");
         assert!(written_rules(&dir.path().join("config.toml")).contains_key("openai"));
+    }
+
+    // ---- BEP-079 (--service), BEP-093 to BEP-098, BEP-053: a rule file that
+    // `min` cannot replace, and the failures around it ----
+
+    const SERVICE: &str = "anthropic-oauth-token";
+    /// The value the tests store. It must never appear in what is printed
+    /// (CFW-005).
+    const SECRET: &str = "hunter2-the-secret-value";
+
+    fn root() -> bool {
+        nix::unistd::Uid::effective().is_root()
+    }
+
+    fn read_only(path: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+
+    /// What one run of `set` against a read-only `config.toml` did.
+    struct Ran {
+        result: anyhow::Result<()>,
+        out: String,
+        notice: String,
+        questions: Vec<String>,
+    }
+
+    /// Run `set` for the service with `extra` flags. `answer` is the reply to
+    /// the store-anyway question. The terminal and standard input both give
+    /// [`SECRET`].
+    fn set_service(
+        store: &dyn SecretStore,
+        extra: &[&str],
+        source: ValueSource,
+        path: &Path,
+        organization: &Path,
+        answer: bool,
+    ) -> Ran {
+        let (_dir, proxy) = proxy();
+        let mut argv = vec![SERVICE, "--service", SERVICE];
+        argv.extend_from_slice(extra);
+        let mut out = Vec::new();
+        let mut notice = Vec::new();
+        let mut questions = Vec::new();
+        let mut ask = |question: &str| {
+            questions.push(question.to_owned());
+            Ok(answer)
+        };
+        let result = run_set_with_rule(
+            store,
+            &set_args(&argv),
+            &proxy,
+            source,
+            &mut || Ok(Zeroizing::new(SECRET.to_owned())),
+            &mut format!("{SECRET}\n").as_bytes(),
+            &mut out,
+            Some(RuleTarget {
+                path,
+                confirm: &mut no_confirm,
+                notice: &mut notice,
+                control: None,
+                organization,
+                ask: &mut ask,
+            }),
+        );
+        Ran {
+            result,
+            out: String::from_utf8(out).unwrap(),
+            notice: String::from_utf8(notice).unwrap(),
+            questions,
+        }
+    }
+
+    /// A read-only `config.toml` holding `text`, and the path of an
+    /// organization file that does not exist.
+    fn read_only_config(text: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        read_only(&path);
+        let organization = dir.path().join("org.toml");
+        (dir, path, organization)
+    }
+
+    fn store_with_old(proxy_dir: &Path) -> MemorySecretStore {
+        let store = MemorySecretStore::default();
+        store
+            .set(SERVICE, b"old", &proxy_dir.join("bep"))
+            .expect("the old value is stored");
+        store
+    }
+
+    #[test]
+    fn secret_set_service_requires_id_equal_to_service_name() {
+        let err = refuse_set_args(&set_args(&["claude", "--service", SERVICE]))
+            .expect_err("a rule under another name is refused");
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "min secret set refused the name claude with --service {SERVICE}: a service \
+                 resolves to the item named {SERVICE}, so a rule under another name is one that \
+                 no box uses. Run `min secret set {SERVICE} --service {SERVICE}`."
+            )
+        );
+        refuse_set_args(&set_args(&[SERVICE, "--service", SERVICE])).expect("the name matches");
+    }
+
+    #[test]
+    fn secret_set_service_refuses_non_native_store() {
+        for store in ["gatehouse", "vault"] {
+            let err = refuse_set_args(&set_args(&[
+                SERVICE,
+                "--service",
+                SERVICE,
+                "--store",
+                store,
+            ]))
+            .expect_err("a service resolves to the native store");
+            let text = format!("{err:#}");
+            assert!(
+                text.contains(&format!("refused --store {store} with --service {SERVICE}")),
+                "{text}"
+            );
+            assert!(text.contains("an item of the host's own store"), "{text}");
+        }
+        refuse_set_args(&set_args(&[
+            SERVICE,
+            "--service",
+            SERVICE,
+            "--store",
+            NATIVE_STORE,
+        ]))
+        .expect("the native store is the one a service resolves to");
+    }
+
+    #[test]
+    fn secret_set_asks_before_storing_when_rule_file_cannot_be_written() {
+        if root() {
+            return;
+        }
+        let (dir, path, org) = read_only_config("# mine\n");
+        let store = MemorySecretStore::default();
+        let ran = set_service(&store, &[], ValueSource::Terminal, &path, &org, true);
+        ran.result.expect("a yes stores the item and exits 0");
+        assert_eq!(ran.questions.len(), 1);
+        assert_eq!(store.value(SERVICE).as_deref(), Some(SECRET.as_bytes()));
+        assert_eq!(ran.out, format!("{SERVICE}\n"));
+        // CFW-004: the path, the reason and the lines, on the notice stream.
+        assert!(
+            ran.notice.contains(&path.display().to_string()),
+            "{}",
+            ran.notice
+        );
+        assert!(ran.notice.contains("was not changed"), "{}", ran.notice);
+        assert!(
+            ran.notice
+                .contains(&format!("[secret-store-rules.{SERVICE}]")),
+            "{}",
+            ran.notice
+        );
+        assert!(ran.notice.contains("api.anthropic.com"), "{}", ran.notice);
+        // CFW-002: the file is as it was.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# mine\n");
+        drop(dir);
+    }
+
+    #[test]
+    fn added_lines_hold_no_secret_value() {
+        if root() {
+            return;
+        }
+        for source in [ValueSource::Terminal, ValueSource::Stdin] {
+            let (_dir, path, org) = read_only_config("");
+            let store = MemorySecretStore::default();
+            let ran = set_service(&store, &["--yes"], source, &path, &org, true);
+            ran.result.expect("stored");
+            assert!(!ran.notice.contains(SECRET), "{}", ran.notice);
+            assert!(!ran.out.contains(SECRET), "{}", ran.out);
+            assert!(ran.questions.iter().all(|q| !q.contains(SECRET)));
+        }
+    }
+
+    #[test]
+    fn secret_set_question_says_item_is_unused_without_rule() {
+        if root() {
+            return;
+        }
+        let (_dir, path, org) = read_only_config("");
+        let ran = set_service(
+            &MemorySecretStore::default(),
+            &[],
+            ValueSource::Terminal,
+            &path,
+            &org,
+            true,
+        );
+        ran.result.unwrap();
+        assert_eq!(
+            ran.questions,
+            [format!(
+                "min secret set did not write the rule for {SERVICE}. No box uses {SERVICE} \
+                 until you add the rule."
+            )]
+        );
+    }
+
+    #[test]
+    fn secret_set_declined_store_leaves_item_and_value_unchanged() {
+        if root() {
+            return;
+        }
+        let (dir, path, org) = read_only_config("");
+        let store = store_with_old(dir.path());
+        let ran = set_service(&store, &[], ValueSource::Terminal, &path, &org, false);
+        let text = format!("{:#}", ran.result.expect_err("a no fails the command"));
+        assert!(text.starts_with("min secret set stored nothing"), "{text}");
+        assert!(text.contains("Add the lines above"), "{text}");
+        assert!(ran.out.is_empty());
+        assert_eq!(store.value(SERVICE).as_deref(), Some(&b"old"[..]));
+    }
+
+    #[test]
+    fn secret_set_without_terminal_needs_yes_to_store_without_rule() {
+        if root() {
+            return;
+        }
+        for source in [
+            ValueSource::Stdin,
+            ValueSource::NoInput,
+            ValueSource::Absent,
+        ] {
+            let (dir, path, org) = read_only_config("");
+            let store = store_with_old(dir.path());
+            let ran = set_service(&store, &[], source, &path, &org, true);
+            let text = format!("{:#}", ran.result.expect_err("no terminal, no yes"));
+            assert!(text.contains("--yes"), "{text}");
+            assert!(ran.questions.is_empty());
+            assert_eq!(store.value(SERVICE).as_deref(), Some(&b"old"[..]));
+            // The lines are still printed, so the person can add them.
+            assert!(
+                ran.notice.contains("[secret-store-rules."),
+                "{}",
+                ran.notice
+            );
+        }
+    }
+
+    #[test]
+    fn secret_set_yes_stores_item_without_asking_when_rule_file_cannot_be_written() {
+        if root() {
+            return;
+        }
+        let (_dir, path, org) = read_only_config("");
+        let store = MemorySecretStore::default();
+        let ran = set_service(&store, &["--yes"], ValueSource::Stdin, &path, &org, false);
+        ran.result.expect("--yes answers the question");
+        assert!(ran.questions.is_empty());
+        assert_eq!(store.value(SERVICE).as_deref(), Some(SECRET.as_bytes()));
+    }
+
+    /// An organization file with a rule for the service.
+    fn org_rule(dir: &Path, authority: &str) -> PathBuf {
+        let org = dir.join("org.toml");
+        std::fs::write(
+            &org,
+            format!(
+                "[secret-store-rules.{SERVICE}]\nauthorities = [\"{authority}\"]\n\
+                 header = \"Authorization\"\nprefix = \"Bearer \"\n"
+            ),
+        )
+        .unwrap();
+        org
+    }
+
+    #[test]
+    fn secret_set_says_existing_rule_already_has_the_fields() {
+        if root() {
+            return;
+        }
+        let (dir, path, _) = read_only_config("");
+        let org = org_rule(dir.path(), "api.anthropic.com");
+        let store = MemorySecretStore::default();
+        let ran = set_service(&store, &[], ValueSource::Stdin, &path, &org, false);
+        ran.result
+            .expect("the same fields store without a question");
+        assert!(ran.questions.is_empty());
+        assert!(
+            ran.notice.contains("already has these fields"),
+            "{}",
+            ran.notice
+        );
+        assert_eq!(store.value(SERVICE).as_deref(), Some(SECRET.as_bytes()));
+    }
+
+    #[test]
+    fn secret_set_question_names_old_authorities_for_differing_rule() {
+        if root() {
+            return;
+        }
+        let (dir, path, _) = read_only_config("");
+        let org = org_rule(dir.path(), "old.example.com");
+        let store = MemorySecretStore::default();
+        let ran = set_service(&store, &[], ValueSource::Terminal, &path, &org, true);
+        ran.result.expect("a yes stores the item");
+        assert_eq!(ran.questions.len(), 1);
+        assert!(
+            ran.questions[0].contains("old.example.com"),
+            "{:?}",
+            ran.questions
+        );
+        assert!(
+            ran.questions[0].contains("sends the new value"),
+            "{:?}",
+            ran.questions
+        );
+        assert_eq!(store.value(SERVICE).as_deref(), Some(SECRET.as_bytes()));
+    }
+
+    #[test]
+    fn secret_set_declined_differing_rule_store_leaves_item_and_value_unchanged() {
+        if root() {
+            return;
+        }
+        let (dir, path, _) = read_only_config("");
+        let org = org_rule(dir.path(), "old.example.com");
+        let store = store_with_old(dir.path());
+        let ran = set_service(&store, &[], ValueSource::Terminal, &path, &org, false);
+        let text = format!("{:#}", ran.result.expect_err("a no fails the command"));
+        assert!(text.starts_with("min secret set stored nothing"), "{text}");
+        assert_eq!(store.value(SERVICE).as_deref(), Some(&b"old"[..]));
+    }
+
+    #[test]
+    fn secret_set_differing_rule_without_terminal_fails_even_with_yes() {
+        if root() {
+            return;
+        }
+        for source in [ValueSource::Stdin, ValueSource::NoInput] {
+            let (dir, path, _) = read_only_config("");
+            let org = org_rule(dir.path(), "old.example.com");
+            let store = store_with_old(dir.path());
+            let ran = set_service(&store, &["--yes"], source, &path, &org, true);
+            let text = format!("{:#}", ran.result.expect_err("--yes does not answer"));
+            assert!(text.contains("--yes does not answer"), "{text}");
+            assert!(text.contains("old.example.com"), "{text}");
+            assert!(ran.questions.is_empty());
+            assert_eq!(store.value(SERVICE).as_deref(), Some(&b"old"[..]));
+        }
+    }
+
+    /// A store whose `set` edits the configuration at `edit` first, so the
+    /// rule cannot be put back, and then refuses. `remove` says whether the
+    /// removal that BEP-098 tries works.
+    struct FailingAfterEdit {
+        edit: PathBuf,
+        remove_works: bool,
+    }
+    impl SecretStore for FailingAfterEdit {
+        fn name(&self) -> &'static str {
+            NATIVE_STORE
+        }
+        fn set(&self, id: &str, value: &[u8], proxy: &Path) -> Result<(), StoreError> {
+            std::fs::write(&self.edit, "# edited by another program\n").map_err(|e| {
+                StoreError::Refused {
+                    store: NATIVE_STORE,
+                    action: "store the item",
+                    detail: e.to_string(),
+                }
+            })?;
+            RefusingStore.set(id, value, proxy)
+        }
+        fn list(&self, _: &Path) -> Result<Vec<bep::store::ItemInfo>, StoreError> {
+            Ok(Vec::new())
+        }
+        fn remove(&self, id: &str) -> Result<bool, StoreError> {
+            if self.remove_works {
+                Ok(true)
+            } else {
+                RefusingStore.remove(id)
+            }
+        }
+    }
+
+    fn failed_restore(remove_works: bool) -> (String, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let store = FailingAfterEdit {
+            edit: path.clone(),
+            remove_works,
+        };
+        let ran = set_service(
+            &store,
+            &[],
+            ValueSource::Stdin,
+            &path,
+            &dir.path().join("org.toml"),
+            false,
+        );
+        let text = format!("{:#}", ran.result.expect_err("the store refuses"));
+        assert!(ran.out.is_empty());
+        (text, path)
+    }
+
+    #[test]
+    fn secret_set_failed_store_and_failed_restore_removes_item() {
+        let (text, _) = failed_restore(true);
+        assert!(text.contains("was not put back"), "{text}");
+        assert!(text.contains("min removed"), "{text}");
+    }
+
+    #[test]
+    fn secret_set_restore_failure_message_names_file_and_next_step() {
+        let (text, path) = failed_restore(true);
+        assert!(text.contains(&path.display().to_string()), "{text}");
+        assert!(
+            text.contains(&format!("Run `min secret set {SERVICE}` again")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn secret_set_removal_failure_message_names_rm_command() {
+        let (text, path) = failed_restore(false);
+        assert!(text.contains("min failed to remove"), "{text}");
+        assert!(text.contains("can still send its old value"), "{text}");
+        assert!(text.contains(&path.display().to_string()), "{text}");
+        assert!(
+            text.contains(&format!("Run `min secret rm {SERVICE}`")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn secret_rm_unwritable_config_prints_lines_and_asks() {
+        if root() {
+            return;
+        }
+        let rule = format!(
+            "[secret-store-rules.{SERVICE}]\nauthorities = [\"api.anthropic.com\"]\n\
+             header = \"Authorization\"\nprefix = \"Bearer \"\n"
+        );
+        let args = rm_args(SERVICE, false);
+        // A yes removes the item only; the file stays.
+        let (dir, path, _) = read_only_config(&rule);
+        let store = store_with_old(dir.path());
+        let (result, out, notice, shown) = rm_with_rule(&store, &args, &path, true, true);
+        result.expect("a yes removes the item");
+        assert!(store.value(SERVICE).is_none());
+        assert!(out.contains(&format!("Removed {SERVICE}")), "{out}");
+        assert!(!out.contains("Removed the rule"), "{out}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), rule);
+        let shown = shown.expect("the person was asked");
+        assert!(shown.contains(&path.display().to_string()), "{shown}");
+        assert!(shown.contains("Remove these lines"), "{shown}");
+        assert!(
+            shown.contains(&format!("[secret-store-rules.{SERVICE}]")),
+            "{shown}"
+        );
+        assert_eq!(notice, "");
+        // A no leaves the item.
+        let (dir, path, _) = read_only_config(&rule);
+        let store = store_with_old(dir.path());
+        let (result, _, _, _) = rm_with_rule(&store, &args, &path, true, false);
+        result.expect_err("a no removes nothing");
+        assert_eq!(store.value(SERVICE).as_deref(), Some(&b"old"[..]));
+        // No terminal and no --yes: refused, with the lines.
+        let (result, _, _, _) = rm_with_rule(&store, &args, &path, false, true);
+        let text = format!("{:#}", result.expect_err("cannot ask"));
+        assert!(text.contains("--yes"), "{text}");
+        assert!(text.contains("Remove these lines"), "{text}");
+        assert_eq!(store.value(SERVICE).as_deref(), Some(&b"old"[..]));
+        // --yes answers it, and prints the lines.
+        let (result, _, notice, shown) =
+            rm_with_rule(&store, &rm_args(SERVICE, true), &path, false, false);
+        result.expect("--yes removes the item");
+        assert!(shown.is_none());
+        assert!(notice.contains("Remove these lines"), "{notice}");
+        assert!(store.value(SERVICE).is_none());
     }
 }

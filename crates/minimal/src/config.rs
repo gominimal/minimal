@@ -456,6 +456,23 @@ pub fn remove_store_rule(
     }))
 }
 
+/// The lines of the `[secret-store-rules.<id>]` section for `rule`, as the
+/// person adds them to a client file that `min` cannot write (CFW-004). A rule
+/// holds the authorities and the injection form of an item and never its value
+/// (CFW-005).
+#[must_use]
+pub fn store_rule_lines(id: &str, rule: &boxes::core::bep::StoreRuleConfig) -> Vec<String> {
+    let mut rules = toml_edit::Table::new();
+    rules.set_implicit(true);
+    rules.insert(id, toml_edit::Item::Table(store_rule_table(rule)));
+    let mut doc = toml_edit::DocumentMut::new();
+    doc.insert(
+        boxes::core::bep::STORE_RULES_TABLE,
+        toml_edit::Item::Table(rules),
+    );
+    doc.to_string().lines().map(str::to_owned).collect()
+}
+
 /// `rule` as a TOML table, with the fields in the order the docs show.
 fn store_rule_table(rule: &boxes::core::bep::StoreRuleConfig) -> toml_edit::Table {
     let mut table = toml_edit::Table::new();

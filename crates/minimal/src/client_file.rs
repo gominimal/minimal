@@ -223,7 +223,9 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<(), WriteError> {
     let mut tmp = tempfile::NamedTempFile::new_in(folder).map_err(|e| failed(e.to_string()))?;
     if let Ok(meta) = std::fs::metadata(&target) {
         // Keep the old file's mode. A failure leaves the default mode.
-        let _ = tmp.as_file().set_permissions(meta.permissions());
+        if let Err(e) = tmp.as_file().set_permissions(meta.permissions()) {
+            tracing::debug!(file = %target.display(), error = %e, "mode of the old client file not kept");
+        }
     }
     tmp.write_all(bytes)
         .and_then(|()| tmp.as_file().sync_all())
@@ -508,7 +510,7 @@ mod tests {
     fn missing_file_needs_only_the_folder_test() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("deep").join("er").join("config.toml");
-        assert!(can_replace(&path).is_ok());
+        can_replace(&path).unwrap();
         replace(&path, b"hello\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello\n");
     }
@@ -687,7 +689,7 @@ mod tests {
         assert!(!has_deferred());
         // A file `min cannot replace` does not fail the command.
         defer(&report);
-        assert!(finish_after_attach(Ok(())).is_ok());
+        finish_after_attach(Ok(())).unwrap();
     }
 
     #[test]
@@ -702,6 +704,6 @@ mod tests {
         ));
         assert!(finish_after_attach(Ok(())).is_err());
         // The flag is spent: the next command starts clean.
-        assert!(finish_after_attach(Ok(())).is_ok());
+        finish_after_attach(Ok(())).unwrap();
     }
 }

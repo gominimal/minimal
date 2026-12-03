@@ -23,7 +23,7 @@ use std::cell::RefCell;
 #[cfg(test)]
 use std::collections::VecDeque;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use boxes::core::decision::ItemDecision;
 use boxes::core::hooks::{HookResult, PolicyHooks, Unapproved};
