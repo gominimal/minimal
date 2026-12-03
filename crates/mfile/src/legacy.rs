@@ -1302,6 +1302,18 @@ mod tests {
         let err = read_entries(twice.as_bytes()).expect_err("two values");
         assert_eq!(err.exit_code(), Some(3));
 
+        // One `vars_lenient` list that names a variable twice, with two
+        // values, says so in its own words.
+        let in_one_list = "[sessions.dev]\nvars_lenient = [{ name = \"A\", value = \"1\" }, \
+                           { name = \"A\", value = \"2\" }]\n";
+        let err = canonicalize(&mut doc(in_one_list), IN_GRACE).expect_err("two values");
+        assert_eq!(err.exit_code(), Some(3));
+        assert_eq!(
+            err.to_string(),
+            "`[sessions.dev]` in minimal.toml sets the variable `A` twice in \
+             `vars_lenient`, with two different values. Keep one of them."
+        );
+
         // From 0.9 each is refused with exit 3 and the same hint.
         let err = canonicalize(&mut doc("[sessions.dev.vars]\nA = \"1\"\n"), "0.9.0")
             .expect_err("past grace");

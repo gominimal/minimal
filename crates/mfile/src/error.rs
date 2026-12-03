@@ -562,11 +562,20 @@ impl fmt::Display for Error {
                     Some(table) => write!(f, "{table} in {file} sets ")?,
                     None => write!(f, "{} sets ", sentence_start(file))?,
                 }
-                write!(
-                    f,
-                    "the variable `{name}` in `{first}` and in `{second}`, \
-                     with two different values. Remove `{name}` from `{second}`."
-                )
+                if first == second {
+                    // One `vars_lenient` list names the variable twice.
+                    write!(
+                        f,
+                        "the variable `{name}` twice in `{second}`, with two different \
+                         values. Keep one of them."
+                    )
+                } else {
+                    write!(
+                        f,
+                        "the variable `{name}` in `{first}` and in `{second}`, \
+                         with two different values. Remove `{name}` from `{second}`."
+                    )
+                }
             }
             Error::InvalidVarName {
                 name, table, file, ..
