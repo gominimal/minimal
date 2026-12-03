@@ -2538,12 +2538,18 @@ async fn serve_get_session_runtime_facts(
                     // the registry's lock, a plain map lookup, so it never
                     // holds up the reply.
                     let shared_port_collisions = shared_port_collisions_of(&mngr, record.id);
+                    // NET-172: the names the box's egress refused, as the
+                    // box's DNS gate kept them.
+                    let (refused_names, refused_names_not_kept) =
+                        crate::net::refused_names::refused_names_of(record.id);
                     Ok(Errorable::Ok(minimald_rpc::BoxRuntimeFacts {
                         id: record.id,
                         host_ip_enforcement,
                         unaudited_listen_ports,
                         audit_log,
                         shared_port_collisions,
+                        refused_names,
+                        refused_names_not_kept,
                     }))
                 }
             }

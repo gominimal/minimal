@@ -700,6 +700,7 @@ pub(crate) fn render_box_network(
             &facts.unaudited_listen_ports,
             facts.audit_log.as_deref(),
         )?;
+        write_refused_names(out, &facts.refused_names, facts.refused_names_not_kept)?;
     }
     out.flush().context("Failed to write policy")?;
     Ok(())
