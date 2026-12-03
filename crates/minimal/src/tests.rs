@@ -28433,14 +28433,13 @@ fn visible_long_flags(cmd: &clap::Command) -> Vec<String> {
 }
 
 /// gominimal/minimal#3916: `min secret set --help` lists each service
-/// that holds a stored secret with its variable, so the two bearer-token
-/// Anthropic services are told apart, and lists no sign-in service.
+/// that holds a stored secret with its variable, and lists no sign-in
+/// service.
 #[test]
 fn secret_set_help_names_each_service_with_its_variable() {
     let help = rendered_help(&["secret", "set"]);
     for (name, env) in [
         ("anthropic-api-key", "ANTHROPIC_API_KEY"),
-        ("anthropic-auth-token", "ANTHROPIC_AUTH_TOKEN"),
         ("anthropic-oauth-token", "CLAUDE_CODE_OAUTH_TOKEN"),
         ("cloudflare-api-token", "CLOUDFLARE_API_TOKEN"),
         ("linear-api-key", "LINEAR_API_KEY"),

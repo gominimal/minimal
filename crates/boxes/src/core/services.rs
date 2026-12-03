@@ -73,18 +73,7 @@ pub const SERVICE_LIBRARY: &[Service] = &[
             header: "x-api-key",
             prefix: None,
         },
-        alternates: &["anthropic-auth-token", "anthropic-oauth-token"],
-    },
-    Service {
-        name: "anthropic-auth-token",
-        env: Some("ANTHROPIC_AUTH_TOKEN"),
-        hosts: &["api.anthropic.com"],
-        secret: ServiceSecret::Store {
-            authorities: &["api.anthropic.com"],
-            header: "Authorization",
-            prefix: Some("Bearer "),
-        },
-        alternates: &["anthropic-api-key", "anthropic-oauth-token"],
+        alternates: &["anthropic-oauth-token"],
     },
     // The OAuth token of a Claude subscription, which Claude Code reads
     // from `CLAUDE_CODE_OAUTH_TOKEN` and sends as a bearer token (Karl's
@@ -98,7 +87,7 @@ pub const SERVICE_LIBRARY: &[Service] = &[
             header: "Authorization",
             prefix: Some("Bearer "),
         },
-        alternates: &["anthropic-api-key", "anthropic-auth-token"],
+        alternates: &["anthropic-api-key"],
     },
     Service {
         name: "cloudflare-api-token",
@@ -278,7 +267,8 @@ mod tests {
     // gominimal/arch#209: the library matches a reviewed list of each
     // name's host set, injection form and alternates, so a change to an
     // entry shows in review as a change to this list. Spec 24 has the
-    // roster (Karl's owner rulings of 2026-12-01 and 2026-12-02).
+    // roster (Karl's owner rulings of 2026-12-01, 2026-12-02 and
+    // 2026-12-03).
     #[test]
     fn service_library_matches_the_reviewed_list() {
         type Reviewed = (
@@ -294,21 +284,14 @@ mod tests {
                 Some("ANTHROPIC_API_KEY"),
                 &["api.anthropic.com"],
                 Some(("x-api-key", None)),
-                &["anthropic-auth-token", "anthropic-oauth-token"],
-            ),
-            (
-                "anthropic-auth-token",
-                Some("ANTHROPIC_AUTH_TOKEN"),
-                &["api.anthropic.com"],
-                Some(("Authorization", Some("Bearer "))),
-                &["anthropic-api-key", "anthropic-oauth-token"],
+                &["anthropic-oauth-token"],
             ),
             (
                 "anthropic-oauth-token",
                 Some("CLAUDE_CODE_OAUTH_TOKEN"),
                 &["api.anthropic.com"],
                 Some(("Authorization", Some("Bearer "))),
-                &["anthropic-api-key", "anthropic-auth-token"],
+                &["anthropic-api-key"],
             ),
             (
                 "cloudflare-api-token",

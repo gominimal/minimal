@@ -1180,7 +1180,6 @@ does not change it. The entries are:
 | Service | Variable | Authorities | Injection |
 |---|---|---|---|
 | `anthropic-api-key` | `ANTHROPIC_API_KEY` | `api.anthropic.com` | `x-api-key: <value>` |
-| `anthropic-auth-token` | `ANTHROPIC_AUTH_TOKEN` | `api.anthropic.com` | `Authorization: Bearer <value>` |
 | `anthropic-oauth-token` | `CLAUDE_CODE_OAUTH_TOKEN` | `api.anthropic.com` | `Authorization: Bearer <value>` |
 | `cloudflare-api-token` | `CLOUDFLARE_API_TOKEN` | `api.cloudflare.com` | `Authorization: Bearer <value>` |
 | `linear-api-key` | `LINEAR_API_KEY` | `api.linear.app` | `Authorization: <value>` |
@@ -1189,8 +1188,10 @@ does not change it. The entries are:
 `Variable` is the environment variable the provider's tools read the secret
 from. It tells apart the services that send a secret the same way.
 
-The three `anthropic-` services are three forms of one provider's credential,
-and all three send it to `api.anthropic.com`.
+The two `anthropic-` services are two forms of one provider's credential, and
+both send it to `api.anthropic.com`. A token for a gateway that
+`ANTHROPIC_BASE_URL` names has no service: write its rule with `--authority`
+for the gateway's host.
 
 The library also has `github`, whose secret is your GitHub sign-in, read from
 `GH_TOKEN`, and whose hosts are those of the GitHub module.

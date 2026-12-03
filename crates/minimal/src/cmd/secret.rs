@@ -2628,7 +2628,7 @@ attributes:
         let store = MemorySecretStore::default();
         let (result, _) = set_with_rule(
             &store,
-            &["claude", "--service", "anthropic-auth-token"],
+            &["claude", "--service", "anthropic-oauth-token"],
             &proxy,
             ValueSource::Stdin,
             &path,
@@ -2660,18 +2660,12 @@ attributes:
         let path = dir.path().join("config.toml");
         let store = MemorySecretStore::default();
         let sentry = ["sentry.io", "us.sentry.io", "de.sentry.io"];
-        let expected: [(&str, &[&str], &str, Option<&str>); 6] = [
+        let expected: [(&str, &[&str], &str, Option<&str>); 5] = [
             (
                 "anthropic-api-key",
                 &["api.anthropic.com"],
                 "x-api-key",
                 None,
-            ),
-            (
-                "anthropic-auth-token",
-                &["api.anthropic.com"],
-                "Authorization",
-                Some("Bearer "),
             ),
             (
                 "anthropic-oauth-token",
@@ -2723,7 +2717,7 @@ attributes:
                 "set",
                 "claude",
                 "--service",
-                "anthropic-auth-token",
+                "anthropic-oauth-token",
             ];
             argv.extend_from_slice(flags);
             assert!(crate::Cli::try_parse_from(argv).is_err(), "{flags:?}");
@@ -2790,7 +2784,7 @@ attributes:
             "set",
             "claude",
             "--preset",
-            "anthropic-auth-token",
+            "anthropic-oauth-token",
         ]) else {
             panic!("--preset is retired");
         };
@@ -2798,7 +2792,7 @@ attributes:
         assert_eq!(err.exit_code(), 2);
         assert!(
             err.to_string().contains(
-                "--preset is replaced by --service. Run the command again with --service anthropic-auth-token"
+                "--preset is replaced by --service. Run the command again with --service anthropic-oauth-token"
             ),
             "{err}"
         );
@@ -2948,7 +2942,7 @@ attributes:
         let mut shown = Vec::new();
         let (result, out) = set_with_rule(
             &store,
-            &["claude", "--service", "anthropic-auth-token"],
+            &["claude", "--service", "anthropic-oauth-token"],
             &proxy,
             ValueSource::Terminal,
             &path,
@@ -2981,7 +2975,7 @@ attributes:
         let mut asked = 0;
         let (result, out) = set_with_rule(
             &store,
-            &["claude", "--service", "anthropic-auth-token"],
+            &["claude", "--service", "anthropic-oauth-token"],
             &proxy,
             ValueSource::Terminal,
             &path,
@@ -3008,7 +3002,7 @@ attributes:
         // The same rule again is not a change, so nothing is asked.
         let (result, _) = set_with_rule(
             &store,
-            &["claude", "--service", "anthropic-auth-token"],
+            &["claude", "--service", "anthropic-oauth-token"],
             &proxy,
             ValueSource::Terminal,
             &path,
@@ -3035,7 +3029,7 @@ attributes:
             let mut out = Vec::new();
             let err = run_set_with_rule(
                 &store,
-                &set_args(&["claude", "--service", "anthropic-auth-token"]),
+                &set_args(&["claude", "--service", "anthropic-oauth-token"]),
                 &proxy,
                 source,
                 &mut no_terminal,
@@ -3077,7 +3071,7 @@ attributes:
             std::fs::write(&path, EXISTING).unwrap();
             let (result, out) = set_with_rule(
                 &store,
-                &["claude", "--service", "anthropic-auth-token", flag],
+                &["claude", "--service", "anthropic-oauth-token", flag],
                 &proxy,
                 source,
                 &path,
@@ -3326,7 +3320,7 @@ attributes:
         std::fs::write(&path, EXISTING).unwrap();
         let (result, out) = set_with_rule(
             &UnansweredStore,
-            &["claude", "--service", "anthropic-auth-token", "--yes"],
+            &["claude", "--service", "anthropic-oauth-token", "--yes"],
             &proxy,
             ValueSource::Stdin,
             &path,
@@ -3371,7 +3365,7 @@ attributes:
         std::fs::write(&path, EXISTING).unwrap();
         let (result, out) = set_with_rule(
             &RefusingStore,
-            &["claude", "--service", "anthropic-auth-token", "--yes"],
+            &["claude", "--service", "anthropic-oauth-token", "--yes"],
             &proxy,
             ValueSource::Stdin,
             &path,
@@ -3391,7 +3385,7 @@ attributes:
         std::fs::remove_file(&path).unwrap();
         let (result, _) = set_with_rule(
             &RefusingStore,
-            &["claude", "--service", "anthropic-auth-token"],
+            &["claude", "--service", "anthropic-oauth-token"],
             &proxy,
             ValueSource::Stdin,
             &path,
@@ -3408,7 +3402,7 @@ attributes:
         store.set("claude", b"old", &proxy).unwrap();
         let (result, out) = set_with_rule(
             &store,
-            &["claude", "--service", "anthropic-auth-token"],
+            &["claude", "--service", "anthropic-oauth-token"],
             &proxy,
             ValueSource::Stdin,
             &path,
