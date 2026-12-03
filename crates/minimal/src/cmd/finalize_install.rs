@@ -513,20 +513,49 @@ pub(crate) fn parse_ct_mark_mask(value: &str) -> Result<u32, String> {
 /// this host (NET-122's removal). The script reads no daemon, so it works
 /// with nothing running, and every step of it tolerates what is already
 /// gone, so it succeeds on a clean host. With `--show --script` it prints
-/// the script and runs nothing.
+/// the script and runs nothing. On a host whose service is a shared one
+/// it does neither ([`undo_action`]).
 fn cmd_finalize_install_undo(show: bool) -> Result<(), anyhow::Error> {
     let script = crate::resolver::undo_command();
-    if show {
-        print!("{script}");
-        return Ok(());
+    match undo_action(
+        show,
+        crate::resolver::shared_service_undo_refusal_on_this_host(),
+    ) {
+        UndoAction::Refuse(refusal) => {
+            eprintln!("min finalize-install: {refusal}");
+            exit(1);
+        }
+        UndoAction::Print => {
+            print!("{script}");
+            Ok(())
+        }
+        UndoAction::Run => run_as_root(&script, UNDO_SCRIPT_POINTER),
     }
-    // A shared service (the macOS package's) is the package's to remove,
-    // not one of its users' to undo.
-    if let Some(refusal) = crate::resolver::shared_service_undo_refusal_on_this_host() {
-        eprintln!("min finalize-install: {refusal}");
-        exit(1);
+}
+
+/// What `--undo` does on a host.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UndoAction {
+    /// Nothing: the reason is printed and the command fails.
+    Refuse(String),
+    /// Print the removal script and run nothing (`--show --script`).
+    Print,
+    /// Run the removal script as root.
+    Run,
+}
+
+/// [`UndoAction`] for `--undo`, with `show` for `--show --script` and
+/// `shared_refusal` the host's shared-service refusal when it has one. A
+/// shared service (the macOS package's) is the package's to remove, not
+/// one of its users' to undo, and that holds for the printed script too:
+/// `--undo --show --script | sudo sh` would otherwise remove what plain
+/// `--undo` refuses to. Pure, so the order is unit-tested.
+pub(crate) fn undo_action(show: bool, shared_refusal: Option<String>) -> UndoAction {
+    match (shared_refusal, show) {
+        (Some(refusal), _) => UndoAction::Refuse(refusal),
+        (None, true) => UndoAction::Print,
+        (None, false) => UndoAction::Run,
     }
-    run_as_root(&script, UNDO_SCRIPT_POINTER)
 }
 
 /// Exits with `code` once stdout and stderr are flushed: `std::process::exit`
@@ -2879,6 +2908,24 @@ mod tests {
         assert_eq!(undo_flags_refusal(&args(true, true, true)), None);
         assert_eq!(undo_flags_refusal(&args(false, false, true)), None);
         assert_eq!(undo_flags_refusal(&args(true, false, false)), None);
+    }
+
+    /// On a host whose service is the shared one, `--undo` refuses with or
+    /// without `--show --script`: the printed script would remove the same
+    /// service plain `--undo` refuses to. Elsewhere `--show --script`
+    /// prints and plain `--undo` runs.
+    #[test]
+    fn finalize_install_undo_refuses_a_shared_service_before_printing() {
+        let shared = || Some("the shared service's refusal".to_string());
+        for show in [true, false] {
+            assert_eq!(
+                undo_action(show, shared()),
+                UndoAction::Refuse("the shared service's refusal".to_string()),
+                "show: {show}"
+            );
+        }
+        assert_eq!(undo_action(true, None), UndoAction::Print);
+        assert_eq!(undo_action(false, None), UndoAction::Run);
     }
 
     /// NET-122: without a terminal the run goes through `sudo -n`, and when
