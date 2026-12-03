@@ -1970,7 +1970,9 @@ mod tests {
 
         // Today: with the replace_on_cycle spec of "y" in the cache, dep_candidate takes it in
         // the place of "y" whether make_reachable brought it in or not, so "x" gets a first
-        // build in the first phase.
+        // build in the first phase. "top" is then built on that first build of "x", and the
+        // plan ends without a second build of "x": finished() looks only at the top-levels
+        // and their runtime_deps, and "x" is a build_dep.
         assert_eq!(run.eager_breakers, 1);
         assert_eq!(run.used, 1);
         assert_eq!(run.first_builds, 1);
@@ -1979,7 +1981,6 @@ mod tests {
             vec![
                 vec!["x <- y (prebuilt) [in place of y]", "z <- (nothing)"],
                 vec!["top <- x [first build]", "y <- z"],
-                vec!["x <- y"],
             ],
         );
     }
@@ -2738,8 +2739,20 @@ mod tests {
         ),
     ];
 
+    /// The fixture's specs reach each other in deep recursion, so its load and plans run on
+    /// a thread with a large stack, as the evaluation of a package tree does
+    /// (EVALUATION_STACK in crates/minimal/src/cmd/boxes/build_boxes.rs).
     #[test]
     fn shadow_exp_bootstrap_fixture() {
+        std::thread::Builder::new()
+            .stack_size(128 * 1024 * 1024)
+            .spawn(shadow_exp_bootstrap_fixture_body)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn shadow_exp_bootstrap_fixture_body() {
         let dp = shadow_graph(SHADOW_BOOTSTRAP);
         let pkgs: Vec<BuildSpecRef> = SHADOW_BOOTSTRAP
             .iter()
