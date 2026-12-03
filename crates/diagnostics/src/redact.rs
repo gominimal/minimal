@@ -2790,11 +2790,6 @@ mod tests {
         "ghp_tokenExample0123",
     ];
 
-    /// Over every argv of up to three elements drawn from [`ARGV_CORPUS`]:
-    /// the mask keeps the length, masking twice equals masking once, and
-    /// `hunter2` survives only in the two residual positions (never here,
-    /// as the corpus has no lowercase flag holding it and the command
-    /// position is tested on its own).
     /// A recorded length near `usize::MAX` saturates the sum rather than
     /// overflowing it: a placeholder records at most `usize::MAX`, and a mask
     /// applied twice still equals one applied once.
@@ -2813,6 +2808,11 @@ mod tests {
         }
     }
 
+    /// Over every argv of up to three elements drawn from [`ARGV_CORPUS`]:
+    /// the mask keeps the length, masking twice equals masking once, and
+    /// `hunter2` survives only in the two residual positions (never here,
+    /// as the corpus has no lowercase flag holding it and the command
+    /// position is tested on its own).
     #[test]
     fn mask_argv_keeps_the_length_and_is_idempotent() {
         let n = ARGV_CORPUS.len();
