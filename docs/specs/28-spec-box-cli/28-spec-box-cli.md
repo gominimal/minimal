@@ -5,7 +5,7 @@ owner: mitodrummer
 epic: gominimal/inbox#731
 arch: https://github.com/gominimal/arch/blob/4f2eb87d5d12485906e73e2dcaeeae1c56e76d66/architecture.md
 arch_sha: "4f2eb87d5d12485906e73e2dcaeeae1c56e76d66"
-updated: 2026-12-01
+updated: 2026-12-02
 ---
 
 # BCLI — The box grammar (`min box`, the type nouns, and the migration from the session verbs)
@@ -247,6 +247,39 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   <!-- event-driven; decided 2026-12-01. BCLI-021 already names the layer and type beside each value. The principal says which project or loadout set it, and a value from `[upstream]` or a built-in Box Type's defaults has none -->
   tier:     T0
   verify:   cargo nextest run -p minimal box_spec_json_names_principal_per_value
+
+- **BCLI-086** WHERE `--allow-service <name>` is given THE SYSTEM SHALL add the hosts of the library service `<name>` to `egress.allow_dns_hosts` as `--allow-dns-hosts` does, and add no grant.
+  tier:     T0
+  verify:   cargo nextest run -p minimal allow_service_flag_adds_service_hosts
+  <!-- optional-feature; gominimal/inbox#1328. The flag is a convenience, so the hosts are written out in the expanded spec and no service name reaches the proxy. A grant comes from `uses` -->
+  - IF `--allow-service` is given together with `--deny-all-egress` THEN THE SYSTEM SHALL fail with exit 2, naming both flags, and create nothing.
+    tier:   T0
+    verify: cargo nextest run -p minimal allow_service_with_deny_all_egress_exit2
+    <!-- unwanted; as `--allow-dns-hosts` does, because the flag adds a destination that `--deny-all-egress` empties -->
+  - IF `--allow-service` would add a name to a box that can declare no name rule THEN THE SYSTEM SHALL refuse the creation with exit 3, as BEP-102 does for `uses`.
+    tier:   T0
+    verify: cargo nextest run -p minimal allow_service_refused_for_box_that_cannot_declare_name_rules
+  - IF `--allow-service` names a service that the library does not hold THEN THE SYSTEM SHALL fail with exit 2 and list the names the library holds.
+    tier:   T0
+    verify: cargo nextest run -p minimal allow_service_unknown_name_exit2_lists_names
+
+- **BCLI-087** WHEN `--deny-all-egress` or `--network none` is given THE SYSTEM SHALL empty the `uses` of the layers below the command line.
+  tier:     T0
+  verify:   cargo nextest run -p minimal deny_all_egress_and_network_none_empty_uses
+  <!-- event-driven; gominimal/arch#209. The flags empty every allow list, and a service adds hosts to one. A `none` box refuses a grant (BEP-009), so a `uses` that an earlier layer set would otherwise refuse `--network none` on a file that accepts it -->
+
+- **BCLI-088** WHEN `min box spec <entry>` runs THE SYSTEM SHALL show each host that a service or a loadout's list added, with the service or the loadout that added it, and each grant that a service derived, with the service that derived it.
+  tier:     T0
+  verify:   cargo nextest run -p minimal box_spec_shows_service_hosts_and_derived_grants_with_source
+  <!-- event-driven; gominimal/inbox#1327 and #1328. The render is exactly what a Box Host receives where the creation has nothing left to ask. A host that a service added takes a source as any other value does, so BCLI-085 and BOX-238 apply -->
+  - THE SYSTEM SHALL show each grant with the layer or loadout that asked for it, and whether the project is approved, undecided or denied for its credential.
+    tier:   T0
+    verify: cargo nextest run -p minimal box_spec_shows_each_grant_asker_and_approval_state
+    <!-- ubiquitous; BEP-105 to BEP-108. The state is read from the tables and nothing is asked, so the render never prompts -->
+  - THE SYSTEM SHALL list each service and each list of a loadout that was left out, with the reason.
+    tier:   T0
+    verify: cargo nextest run -p minimal box_spec_lists_left_out_loadout_services_with_reason
+    <!-- ubiquitous; BOX-241. The left-out items are beside the spec and never in it, as comments in the TOML render and as a further key in `-o json` and `-o yaml` -->
 
 - **BCLI-078** IF expanding an entry fails under BOX-172, BOX-174, BOX-181, BOX-182, BOX-183, BOX-206 or BOX-207 THEN THE SYSTEM SHALL fail `min box spec <entry>`, `min box start`, `min box run`, `min session start` and `min task run` with exit 3, and print the error that requirement states. It SHALL create nothing and render nothing.
   <!-- unwanted; spec 29 states each refusal's content, and this requirement binds the commands that print it. What each error tells the person:
