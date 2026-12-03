@@ -2102,8 +2102,24 @@ fn refuse_replacing_the_shared(step: AnswererStep, shared: &SharedService) -> An
     ) {
         return step;
     }
-    // A custody check's wording already starts with "its …".
-    let what = match &step {
+    let what = shared_service_fault(&step);
+    AnswererStep::SourceUnavailable {
+        service: Box::new(step),
+        reason: format!(
+            "the host's DNS service is the one installed for the members of the group \
+             {group}, and {what}; this step would replace it with one user's own, so \
+             it is not offered. {SHARED_SERVICE_REMEDY}",
+            group = shared.group_name,
+        ),
+    }
+}
+
+/// What is wrong with the shared service, in the words a refusal puts
+/// after "and": the service state underneath a source verdict, read
+/// through it, so no state is ever named by its Rust rendering. A custody
+/// check's wording already starts with "its …".
+fn shared_service_fault(step: &AnswererStep) -> String {
+    match step {
         AnswererStep::ProtocolMismatch { installed, daemon } => match installed {
             Some(installed) => {
                 format!("it speaks channel protocol {installed}, not this daemon's {daemon}")
@@ -2117,24 +2133,30 @@ fn refuse_replacing_the_shared(step: AnswererStep, shared: &SharedService) -> An
         AnswererStep::CopyDiffers => {
             "its program is not the copy this min would install".to_string()
         }
-        other => format!("it is {other:?}"),
-    };
-    AnswererStep::SourceUnavailable {
-        service: Box::new(step),
-        reason: format!(
-            "the host's DNS service is the one installed for the members of the group \
-             {group}, and {what}; this step would replace it with one user's own, so \
-             it is not offered. {SHARED_SERVICE_REMEDY}",
-            group = shared.group_name,
-        ),
+        AnswererStep::SourceVerified { service, .. }
+        | AnswererStep::SourceRefused { service, .. }
+        | AnswererStep::SourceUnavailable { service, .. } => shared_service_fault(service),
+        // Never a step this is asked about (the caller returns those as
+        // they are), but said plainly all the same.
+        AnswererStep::Installed | AnswererStep::Absent => {
+            "it is not the service this min would install".to_string()
+        }
     }
 }
 
-/// What repairs or removes the shared service: the package that installed
-/// it, never `min finalize-install`.
+/// What repairs or removes the shared service: whatever installed it,
+/// never `min finalize-install`. On macOS that is the minimal package; a
+/// Linux host has no package that installs one, so it is whoever wrote a
+/// unit passing `--admit-group`.
+#[cfg(target_os = "macos")]
 pub(crate) const SHARED_SERVICE_REMEDY: &str = "A newer minimal package upgrades it \
-    (sudo installer -pkg minimal-VERSION.pkg -target /), and its uninstaller removes it \
-    (sudo /usr/local/share/minimal/uninstall.sh)";
+    (sudo installer -pkg minimal-<version>.pkg -target /), and the package that installed \
+    it is what removes it; `min finalize-install` does neither";
+
+/// See the macOS [`SHARED_SERVICE_REMEDY`].
+#[cfg(not(target_os = "macos"))]
+pub(crate) const SHARED_SERVICE_REMEDY: &str = "Whoever installed it (a unit that runs \
+    minzoned --admit-group) upgrades or removes it; `min finalize-install` does neither";
 
 /// Whether the account of `uid` is in the group `gid`, by the service's
 /// own definition ([`minvmd::net::answerer::uid_in_group`]), so `--show`
@@ -8366,7 +8388,7 @@ exit 0
             assert!(
                 undo.contains("the members of the group _minimal")
                     && undo.contains("--undo` would remove it for all of them")
-                    && undo.contains("uninstall.sh"),
+                    && undo.ends_with(SHARED_SERVICE_REMEDY),
                 "{undo}"
             );
             assert_eq!(shared_service_undo_refusal(text), None);
@@ -11496,8 +11518,7 @@ resolvectl domain minzone0 '~min.internal'
                     assert!(
                         reason.contains("installed for the members of the group _minimal")
                             && reason.contains("would replace it with one user's own")
-                            && reason.contains("sudo installer -pkg")
-                            && reason.contains("uninstall.sh"),
+                            && reason.ends_with(SHARED_SERVICE_REMEDY),
                         "{reason}"
                     );
                     if let AnswererStep::ProtocolMismatch { installed, .. } = &step {
@@ -11515,6 +11536,40 @@ resolvectl domain minzone0 '~min.internal'
                 }
                 other => panic!("a shared service's step is never carried: {other:?}"),
             }
+        }
+        // A state under a source verdict is named by the state, never by
+        // the step's Rust rendering.
+        let refused_source = AnswererStep::SourceRefused {
+            service: Box::new(AnswererStep::CopyDiffers),
+            reason: "the source failed its check".to_string(),
+        };
+        match refuse_replacing_the_shared(refused_source, &service) {
+            AnswererStep::SourceUnavailable { reason, .. } => assert!(
+                reason.contains("and its program is not the copy this min would install;")
+                    && !reason.contains("SourceRefused")
+                    && !reason.contains('{'),
+                "{reason}"
+            ),
+            other => panic!("a shared service's step is never carried: {other:?}"),
+        }
+        // The remedy names what installed the service, with a placeholder
+        // in angle brackets and no path this tree does not install.
+        assert!(
+            !SHARED_SERVICE_REMEDY.contains("VERSION")
+                && !SHARED_SERVICE_REMEDY.contains("/usr/local/share")
+                && SHARED_SERVICE_REMEDY.ends_with("`min finalize-install` does neither"),
+            "{SHARED_SERVICE_REMEDY}"
+        );
+        if cfg!(target_os = "macos") {
+            assert!(
+                SHARED_SERVICE_REMEDY.contains("installer -pkg minimal-<version>.pkg"),
+                "{SHARED_SERVICE_REMEDY}"
+            );
+        } else {
+            assert!(
+                !SHARED_SERVICE_REMEDY.contains("installer"),
+                "{SHARED_SERVICE_REMEDY}"
+            );
         }
         for step in [AnswererStep::Installed, AnswererStep::Absent] {
             assert_eq!(
