@@ -27,10 +27,13 @@
 //!   each would have git read configuration from outside the workspace. A
 //!   configuration file over [`MAX_CONFIG_BYTES`] is refused before git
 //!   reads it, and the daemon reads it itself, once, so the box cannot swap
-//!   or grow it in between;
+//!   or grow it in between. Git's listing of it is read up to
+//!   [`MAX_NAME_OUTPUT`], and the overrides it calls for must fit in a
+//!   child's environment ([`MAX_DRIVER_NAME`], [`MAX_OVERRIDE_BYTES`]);
 //! * are refused on a host whose git is older than [`MIN_GIT`], which
 //!   ignores `GIT_CONFIG_COUNT` and `GIT_CONFIG_GLOBAL` without an error and
-//!   so would apply the repository's settings again.
+//!   so would apply the repository's settings again. The version is asked
+//!   on every use, so a newer git takes effect without a restart.
 //!
 //! The settings travel as `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/
 //! `GIT_CONFIG_VALUE_<n>`, so a driver name needs no quoting and the git
@@ -162,6 +165,28 @@ pub(crate) const REMOVED_ENV: &[&str] = &[
 /// Most driver sections a repository may define before it is refused.
 const MAX_DRIVERS: usize = 256;
 
+/// Longest driver or protocol name (the subsection of `filter.<name>.*`,
+/// `protocol.<name>.allow`) the daemon overrides; a longer one refuses the
+/// repository. Far below the longest single environment string Linux
+/// passes to a program (128 KiB).
+const MAX_DRIVER_NAME: usize = 1024;
+
+/// Most bytes the overrides of a repository's drivers and protocols may
+/// take in a child's environment (`KEY=value` strings, [`ENV`] included);
+/// more refuses the repository. Well inside the smallest argument and
+/// environment space of the systems the daemon runs on (1 MiB on macOS).
+const MAX_OVERRIDE_BYTES: usize = 256 << 10;
+
+/// Most bytes of setting names `git config` may print for one
+/// configuration file; git is stopped past it and the repository refused.
+/// Git prints the whole section and subsection name for each key, so a
+/// file under [`MAX_CONFIG_BYTES`] can print far more than itself.
+const MAX_NAME_OUTPUT: u64 = 4 << 20;
+
+/// Most bytes of `git config`'s error output kept for the log; the rest is
+/// read and dropped.
+const MAX_CONFIG_STDERR: u64 = 64 << 10;
+
 /// Largest configuration file (`config`, `config.worktree`) the daemon
 /// reads; a larger one refuses the repository. A repository's own
 /// configuration is a few kilobytes even with many remotes and branches.
@@ -182,12 +207,31 @@ pub(crate) enum Refusal {
     NotOwn(&'static str),
     #[error("the repository names another common directory")]
     CommonDir,
-    #[error("the repository's configuration includes another file")]
-    Include,
-    #[error("the repository's configuration defines too many drivers or protocols")]
+    /// The configuration file (`config`, `config.worktree`) that holds an
+    /// `include` or `includeIf` section.
+    #[error("the repository's {0} includes another file")]
+    Include(&'static str),
+    #[error(
+        "the repository's configuration defines more than {max} drivers and protocols",
+        max = MAX_DRIVERS
+    )]
     TooManyDrivers,
+    #[error(
+        "the repository's driver and protocol names do not fit in git's environment \
+         ({each} bytes each, {total} in all)",
+        each = MAX_DRIVER_NAME,
+        total = MAX_OVERRIDE_BYTES
+    )]
+    LongNames,
     #[error("the repository's {0} is larger than {max} bytes", max = MAX_CONFIG_BYTES)]
     TooLarge(&'static str),
+    /// The configuration file whose setting names, as git lists them, run
+    /// past [`MAX_NAME_OUTPUT`].
+    #[error(
+        "the repository's {0} lists more than {max} bytes of setting names",
+        max = MAX_NAME_OUTPUT
+    )]
+    ManyNames(&'static str),
     #[error("the host's {0} is older than git {min}", min = min_git())]
     OldGit(String),
     /// What went wrong is for the daemon's log ([`Self::detail`]): git's
@@ -223,14 +267,19 @@ impl Refusal {
                 expected_kind(part)
             ),
             Self::CommonDir => "remove .git/commondir in the session".to_owned(),
-            Self::Include => {
-                "remove the include and includeIf sections from .git/config in the session"
-                    .to_owned()
+            Self::Include(part) => {
+                format!("remove the include and includeIf sections from .git/{part} in the session")
             }
             Self::TooManyDrivers => "remove unused filter, diff, merge and protocol sections \
-                                     from .git/config in the session"
+                                     from .git/config and .git/config.worktree in the session"
+                .to_owned(),
+            Self::LongNames => "shorten the filter, diff, merge and protocol section names \
+                                in .git/config and .git/config.worktree in the session"
                 .to_owned(),
             Self::TooLarge(part) => format!("shrink .git/{part} in the session"),
+            Self::ManyNames(part) => {
+                format!("shorten the long section names in .git/{part} in the session")
+            }
             Self::OldGit(_) => format!(
                 "ask the host's administrator to install git {} or later",
                 min_git()
@@ -304,7 +353,11 @@ impl BoxRepo {
         }
         let mut names = Vec::new();
         for (rel, file) in &files {
-            names.extend(config_names(&read_config(file, rel)?)?);
+            let listed = config_names(&read_config(file, rel)?, rel)?;
+            if listed.iter().any(|name| is_include(name)) {
+                return Err(Refusal::Include(rel));
+            }
+            names.extend(listed);
         }
         Ok(Self {
             root: root.to_path_buf(),
@@ -381,31 +434,33 @@ fn settings_env(settings: &[(String, String)]) -> Vec<(String, String)> {
     env
 }
 
-/// Whether the host's git is [`MIN_GIT`] or later, asked once per daemon.
-fn git_supported() -> Result<(), Refusal> {
-    static CHECKED: std::sync::OnceLock<Result<(), Refusal>> = std::sync::OnceLock::new();
-    CHECKED
-        .get_or_init(|| {
-            let mut cmd = Command::new("git");
-            for name in REMOVED_ENV {
-                cmd.env_remove(name);
-            }
-            let out = cmd
-                .arg("--version")
-                .current_dir("/")
-                .output()
-                .map_err(|e| Refusal::Config(format!("git --version: {e}")))?;
-            let text = String::from_utf8_lossy(&out.stdout);
-            match parse_git_version(&text) {
-                Some(version) if version >= MIN_GIT => Ok(()),
-                Some(_) => Err(Refusal::OldGit(text.trim().to_owned())),
-                None => Err(Refusal::Config(format!(
-                    "git --version said {:?}",
-                    text.trim()
-                ))),
-            }
-        })
-        .clone()
+/// Whether the host's git is [`MIN_GIT`] or later. Asked on every use, not
+/// kept: once the git a refusal asks for is installed, or a failed probe
+/// would succeed, the next push or fetch works without a daemon restart, and
+/// the answer is always about the `git` the caller's commands then run.
+pub(crate) fn git_supported() -> Result<(), Refusal> {
+    git_version_check(Command::new("git"))
+}
+
+/// [`git_supported`] for the program `git` starts (`--version` is added).
+fn git_version_check(mut git: Command) -> Result<(), Refusal> {
+    for name in REMOVED_ENV {
+        git.env_remove(name);
+    }
+    let out = git
+        .arg("--version")
+        .current_dir("/")
+        .output()
+        .map_err(|e| Refusal::Config(format!("git --version: {e}")))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    match parse_git_version(&text) {
+        Some(version) if version >= MIN_GIT => Ok(()),
+        Some(_) => Err(Refusal::OldGit(text.trim().to_owned())),
+        None => Err(Refusal::Config(format!(
+            "git --version said {:?}",
+            text.trim()
+        ))),
+    }
 }
 
 /// The major and minor version in `git --version`'s line (`git version
@@ -458,11 +513,13 @@ fn read_config(path: &Path, rel: &'static str) -> Result<Vec<u8>, Refusal> {
     Ok(bytes)
 }
 
-/// The names of the settings in one configuration file's bytes, as git
-/// reads them without following includes. Git reads the bytes on its stdin,
-/// so its output is bounded by them.
-fn config_names(config: &[u8]) -> Result<Vec<String>, Refusal> {
-    use std::io::Write as _;
+/// The names of the settings in one configuration file's bytes (`rel`), as
+/// git reads them without following includes. Git reads the bytes on its
+/// stdin. Its output is read up to [`MAX_NAME_OUTPUT`] and its error
+/// output up to [`MAX_CONFIG_STDERR`]; past the first, git is stopped and
+/// the file refused.
+fn config_names(config: &[u8], rel: &'static str) -> Result<Vec<String>, Refusal> {
+    use std::io::{Read as _, Write as _};
     use std::process::Stdio;
     let mut cmd = Command::new("git");
     for name in REMOVED_ENV {
@@ -489,15 +546,43 @@ fn config_names(config: &[u8]) -> Result<Vec<String>, Refusal> {
     // Git may write before it has read all of its input: feed it from a
     // thread of its own while its output is read here.
     let mut stdin = child.stdin.take().expect("stdin is piped");
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let mut stderr = child.stderr.take().expect("stderr is piped");
     let input = config.to_vec();
     let feeder = std::thread::spawn(move || stdin.write_all(&input));
-    let out = child
-        .wait_with_output()
-        .map_err(|e| Refusal::Config(e.to_string()))?;
+    // The start is kept for the log; the rest is read and dropped, so git
+    // never waits on a full pipe.
+    let errors = std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let _ = stderr
+            .by_ref()
+            .take(MAX_CONFIG_STDERR)
+            .read_to_end(&mut kept);
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        kept
+    });
+    let mut names = Vec::new();
+    let read = stdout
+        .by_ref()
+        .take(MAX_NAME_OUTPUT + 1)
+        .read_to_end(&mut names);
+    let over = names.len() as u64 > MAX_NAME_OUTPUT;
+    if over {
+        // Its stdin and stderr close with it, so both threads end.
+        let _ = child.kill();
+    }
+    drop(stdout);
+    let status = child.wait();
     let fed = feeder.join();
-    if !out.status.success() {
+    let errors = errors.join().unwrap_or_default();
+    if over {
+        return Err(Refusal::ManyNames(rel));
+    }
+    read.map_err(|e| Refusal::Config(format!("reading git config: {e}")))?;
+    let status = status.map_err(|e| Refusal::Config(e.to_string()))?;
+    if !status.success() {
         return Err(Refusal::Config(
-            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            String::from_utf8_lossy(&errors).trim().to_owned(),
         ));
     }
     match fed {
@@ -505,7 +590,7 @@ fn config_names(config: &[u8]) -> Result<Vec<String>, Refusal> {
         Ok(Err(e)) => return Err(Refusal::Config(format!("writing to git config: {e}"))),
         Err(_) => return Err(Refusal::Config("writing to git config panicked".to_owned())),
     }
-    out.stdout
+    names
         .split(|byte| *byte == 0)
         .filter(|name| !name.is_empty())
         .map(|name| {
@@ -515,11 +600,19 @@ fn config_names(config: &[u8]) -> Result<Vec<String>, Refusal> {
         .collect()
 }
 
+/// Whether a setting's name (its section lowercased by git) is in an
+/// `include` or `includeIf` section.
+fn is_include(name: &str) -> bool {
+    matches!(name.split_once('.'), Some(("include" | "includeif", _)))
+}
+
 /// The [`DRIVER_SETTINGS`] for every driver section among `names`
 /// (`<kind>.<name>.<key>`, the kind lowercased by git, the name as
 /// written), then `protocol.<name>.allow=never` for every protocol the
-/// names allow that [`PROTOCOLS`] does not cover; an include refuses the
-/// repository.
+/// names allow that [`PROTOCOLS`] does not cover. More than
+/// [`MAX_DRIVERS`] of them, a name over [`MAX_DRIVER_NAME`], or overrides
+/// over [`MAX_OVERRIDE_BYTES`] refuse the repository: git could not be
+/// started with them.
 fn driver_settings(names: &[String]) -> Result<Vec<(String, String)>, Refusal> {
     let mut drivers = BTreeSet::new();
     let mut protocols = BTreeSet::new();
@@ -527,9 +620,6 @@ fn driver_settings(names: &[String]) -> Result<Vec<(String, String)>, Refusal> {
         let Some((section, rest)) = name.split_once('.') else {
             continue;
         };
-        if section == "include" || section == "includeif" {
-            return Err(Refusal::Include);
-        }
         let Some((driver, key)) = rest.rsplit_once('.') else {
             continue;
         };
@@ -543,7 +633,15 @@ fn driver_settings(names: &[String]) -> Result<Vec<(String, String)>, Refusal> {
     if drivers.len() + protocols.len() > MAX_DRIVERS {
         return Err(Refusal::TooManyDrivers);
     }
-    Ok(drivers
+    if drivers
+        .iter()
+        .map(|(_, _, driver)| driver)
+        .chain(&protocols)
+        .any(|name| name.len() > MAX_DRIVER_NAME)
+    {
+        return Err(Refusal::LongNames);
+    }
+    let settings: Vec<(String, String)> = drivers
         .into_iter()
         .flat_map(|(kind, keys, driver)| {
             keys.iter()
@@ -554,7 +652,18 @@ fn driver_settings(names: &[String]) -> Result<Vec<(String, String)>, Refusal> {
                 .into_iter()
                 .map(|name| (format!("protocol.{name}.allow"), "never".to_owned())),
         )
-        .collect())
+        .collect();
+    if env_bytes(&settings_env(&settings)) > MAX_OVERRIDE_BYTES {
+        return Err(Refusal::LongNames);
+    }
+    Ok(settings)
+}
+
+/// The bytes an environment takes in a child: `KEY=value` and a NUL each.
+fn env_bytes(env: &[(String, String)]) -> usize {
+    env.iter()
+        .map(|(key, value)| key.len() + value.len() + 2)
+        .sum()
 }
 
 /// A repository whose configuration, hooks and attributes name a marker
@@ -1307,10 +1416,27 @@ mod tests {
             run(set);
             assert_eq!(
                 BoxRepo::open(include.path()).unwrap_err(),
-                Refusal::Include,
+                Refusal::Include("config"),
                 "{key}"
             );
         }
+        // The refusal names the file the include is in.
+        let worktree = fresh();
+        std::fs::write(
+            worktree.path().join(".git/config.worktree"),
+            format!(
+                "[include]\n\tpath = {}\n",
+                outside_git.join("config").display()
+            ),
+        )
+        .unwrap();
+        let refusal = BoxRepo::open(worktree.path()).unwrap_err();
+        assert_eq!(refusal, Refusal::Include("config.worktree"));
+        assert!(
+            refusal.remedy().contains(".git/config.worktree"),
+            "{}",
+            refusal.remedy()
+        );
 
         // A configuration over the limit is refused before git reads it.
         let large = fresh();
@@ -1329,6 +1455,111 @@ mod tests {
         // The control: a plain repository is used.
         let plain = fresh();
         assert!(BoxRepo::open(plain.path()).is_ok());
+    }
+
+    /// A configuration whose names git would list past [`MAX_NAME_OUTPUT`]
+    /// (one long subsection, many keys: a few kilobytes of file) is refused
+    /// once git's output reaches the limit, not buffered whole. The same
+    /// section with a few keys is used (the control).
+    #[test]
+    fn a_listing_past_its_limit_is_refused() {
+        if !git_available() {
+            eprintln!("skipping: no git binary in this environment");
+            return;
+        }
+        let section = format!("[x \"{}\"]\n", "s".repeat(10_000));
+        let config = |keys: usize| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut init = plain_git(dir.path());
+            init.args(["init", "-q"]);
+            run(init);
+            let path = dir.path().join(".git/config");
+            let mut text = std::fs::read_to_string(&path).unwrap();
+            text.push_str(&section);
+            text.push_str(&"\tk\n".repeat(keys));
+            std::fs::write(&path, &text).unwrap();
+            assert!((text.len() as u64) < MAX_CONFIG_BYTES);
+            dir
+        };
+        // 1000 names of 10 kB each: about 10 MB listed from 13 kB of file.
+        let wordy = config(1000);
+        assert_eq!(
+            BoxRepo::open(wordy.path()).unwrap_err(),
+            Refusal::ManyNames("config")
+        );
+        let plain = config(3);
+        assert!(BoxRepo::open(plain.path()).is_ok());
+    }
+
+    /// Overrides that would not fit in git's environment refuse the
+    /// repository: a driver or protocol name over [`MAX_DRIVER_NAME`], or
+    /// names that together take over [`MAX_OVERRIDE_BYTES`] while their
+    /// count is within [`MAX_DRIVERS`]. Names at the limits are used.
+    #[test]
+    fn overrides_that_do_not_fit_the_environment_are_refused() {
+        let names = |count: usize, len: usize, kind: &str| -> Vec<String> {
+            (0..count)
+                .map(|n| format!("{kind}.{n:0len$}.x", len = len))
+                .collect()
+        };
+        assert!(driver_settings(&names(1, MAX_DRIVER_NAME, "filter")).is_ok());
+        for kind in ["filter", "diff", "merge"] {
+            assert_eq!(
+                driver_settings(&names(1, MAX_DRIVER_NAME + 1, kind)),
+                Err(Refusal::LongNames),
+                "{kind}"
+            );
+        }
+        let protocol = format!("protocol.{}.allow", "p".repeat(MAX_DRIVER_NAME + 1));
+        assert_eq!(driver_settings(&[protocol]), Err(Refusal::LongNames));
+
+        // MAX_DRIVERS filters of 600 bytes: four overrides each, over the
+        // total; short names in the same count fit.
+        let many = names(MAX_DRIVERS, 600, "filter");
+        assert_eq!(driver_settings(&many), Err(Refusal::LongNames));
+        let settings = driver_settings(&names(MAX_DRIVERS, 8, "filter")).unwrap();
+        assert_eq!(settings.len(), MAX_DRIVERS * 4);
+        assert!(env_bytes(&settings_env(&settings)) <= MAX_OVERRIDE_BYTES);
+        assert_eq!(
+            driver_settings(&names(MAX_DRIVERS + 1, 8, "filter")),
+            Err(Refusal::TooManyDrivers)
+        );
+
+        // Through `BoxRepo::open`: a repository with one such filter.
+        if !git_available() {
+            eprintln!("skipping the repository case: no git binary in this environment");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut init = plain_git(dir.path());
+        init.args(["init", "-q"]);
+        run(init);
+        let mut set = plain_git(dir.path());
+        set.args(["config", &format!("filter.{}.clean", "f".repeat(2000)), "x"]);
+        run(set);
+        assert_eq!(BoxRepo::open(dir.path()).unwrap_err(), Refusal::LongNames);
+    }
+
+    /// The version check is asked again each time: an old git's refusal and
+    /// a failed probe last only until git changes. (`git_supported` is this
+    /// check of `git`, with nothing kept between calls.)
+    #[test]
+    fn a_version_refusal_is_not_kept() {
+        let says = |line: &str| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", &format!("echo '{line}'")]);
+            cmd
+        };
+        assert_eq!(
+            git_version_check(says("git version 2.31.0")),
+            Err(Refusal::OldGit("git version 2.31.0".to_owned()))
+        );
+        assert_eq!(git_version_check(says("git version 2.43.0")), Ok(()));
+        assert!(matches!(
+            git_version_check(Command::new("/nonexistent/git")),
+            Err(Refusal::Config(_))
+        ));
+        assert_eq!(git_version_check(says("git version 2.32.0")), Ok(()));
     }
 
     /// The version check reads the major and minor version from each form
@@ -1362,9 +1593,11 @@ mod tests {
             Refusal::NotOwn("config"),
             Refusal::NotOwn("info"),
             Refusal::CommonDir,
-            Refusal::Include,
+            Refusal::Include("config"),
             Refusal::TooManyDrivers,
+            Refusal::LongNames,
             Refusal::TooLarge("config"),
+            Refusal::ManyNames("config.worktree"),
             Refusal::OldGit("git version 2.30.1".to_owned()),
             Refusal::Config(detail.to_owned()),
         ];
@@ -1374,7 +1607,16 @@ mod tests {
             assert!(!text.contains("/var/lib"), "{text:?}");
             assert!(!refusal.remedy().is_empty(), "{refusal:?}");
         }
-        assert_eq!(refusals[9].detail(), Some(detail));
+        assert_eq!(refusals[11].detail(), Some(detail));
+        // The limits count both configuration files, so their remedies
+        // name both.
+        for refusal in [Refusal::TooManyDrivers, Refusal::LongNames] {
+            let remedy = refusal.remedy();
+            assert!(
+                remedy.contains(".git/config ") && remedy.contains(".git/config.worktree"),
+                "{remedy}"
+            );
+        }
         assert_eq!(
             Refusal::NotOwn("info").to_string(),
             "the repository's info is not a directory"

@@ -6908,7 +6908,7 @@ fn client_stderr_lines_do_not_name_the_daemon() {
         super::sandbox_failure_notice("mount /home/h810: ENOENT"),
         super::bridge::spawn_failed_notice(&"No such file or directory (os error 2)"),
         super::git::NO_REPOSITORY_NOTICE.to_owned(),
-        super::git::refusal_notice(&crate::box_git::Refusal::Include),
+        super::git::refusal_notice(&crate::box_git::Refusal::Include("config.worktree")),
         super::git::refusal_notice(&crate::box_git::Refusal::NotOwn("config")),
         super::git::refusal_notice(&crate::box_git::Refusal::Config(
             "error: bad config line 1 in file /var/lib/minimald/w/.git/config\nfatal: x".to_owned(),
