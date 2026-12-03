@@ -4873,9 +4873,7 @@ pub(crate) fn no_project_trusted_cas(
         .layers()?
         .into_iter()
         .map(|mut loadout| {
-            loadout
-                .table
-                .retain(|key, _| CA_KEYS.contains(&key));
+            loadout.table.retain(|key, _| CA_KEYS.contains(&key));
             loadout
         })
         .collect();
