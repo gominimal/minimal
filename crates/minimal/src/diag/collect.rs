@@ -1872,10 +1872,12 @@ mod tests {
             .iter()
             .any(|value| value.contains("minvmdONLYtoken42"))
         {
-            assert!(
-                std::time::Instant::now() < shown_by,
-                "the producer's environment never showed its header"
-            );
+            if std::time::Instant::now() >= shown_by {
+                // End the producer before failing, so no process outlives the test.
+                producer.kill().unwrap();
+                producer.wait().unwrap();
+                panic!("the producer's environment never showed its header");
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         std::fs::write(

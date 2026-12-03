@@ -1702,13 +1702,15 @@ mod tests {
         let shown_by = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let values = loop {
             let values = spool_file_header_values(&name, &[]);
-            if !values.is_empty() {
+            if values.iter().any(|value| value == "producerONLY4242") {
                 break values;
             }
-            assert!(
-                std::time::Instant::now() < shown_by,
-                "the producer's environment never showed its header"
-            );
+            if std::time::Instant::now() >= shown_by {
+                // End the producer before failing, so no process outlives the test.
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("the producer's environment never showed its header");
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
         child.kill().unwrap();
