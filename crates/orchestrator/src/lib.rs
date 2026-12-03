@@ -383,6 +383,11 @@ fn deliverable_span(
     if let Some(full) = full_build {
         span.record("full_build", full);
     }
+    // A subscriber that filters this span out still gets the task's own
+    // spans under the activation, not as roots of traces of their own.
+    if span.is_disabled() {
+        return parent.clone();
+    }
     span
 }
 
