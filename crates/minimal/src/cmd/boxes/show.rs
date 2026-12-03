@@ -829,7 +829,17 @@ pub(crate) fn render_box_show_with(
         "Last activity",
         or_none(record.last_activity.map(super::list::last_activity_cell)),
     ));
-    lines.push(("Title", or_none(record.title.clone())));
+    // A program in the box sets the title, so its control characters are
+    // escaped before they reach this terminal.
+    lines.push((
+        "Title",
+        or_none(
+            record
+                .title
+                .as_deref()
+                .map(|title| crate::cmd::box_audit::printable(title).into_owned()),
+        ),
+    ));
     // gominimal/minimal#3937: where the box answers, what it may reach,
     // its ports, and whether `min box spec` can show its stored spec.
     let network = record.network.as_ref();
@@ -894,7 +904,11 @@ fn ports_line(details: &ShowDetails) -> String {
     let Some(ports) = &details.ports else {
         return NO_VALUE.to_string();
     };
-    let mut line = if ports.is_empty() {
+    let mut line = if ports.is_empty() && details.declared_unread {
+        // No port is known, but the declared ports could not be read, so
+        // the line cannot say the box has none.
+        NO_VALUE.to_string()
+    } else if ports.is_empty() {
         "none".to_string()
     } else {
         ports
@@ -1215,6 +1229,20 @@ mod build_box_tests {
         assert_eq!(doc["declared_ports_unread"], true);
         assert_eq!(doc["runtime_ports_unread"], false);
         assert!(render(&ShowDetails::default()).contains("Ports:         -\n"));
+        // With the declared read failed and no runtime port, the box may
+        // still declare ports, so the line does not say `none`.
+        let nothing_known = ShowDetails {
+            ports: Some(Vec::new()),
+            declared_unread: true,
+            runtime_unread: false,
+            spec_stored: Some(true),
+        };
+        assert!(
+            render(&nothing_known)
+                .contains("Ports:         - (the declared ports could not be read)\n"),
+            "{}",
+            render(&nothing_known)
+        );
 
         // The document carries the same facts.
         let doc =
@@ -1232,6 +1260,16 @@ mod build_box_tests {
         assert_eq!(doc["title"], "vim notes.md");
         // A UUIDv7 id holds its creation time: 0x0199e0a00000 ms.
         assert_eq!(created.timestamp_millis(), 0x0199_e0a0_0000);
+
+        // A program in the box sets the title, so the text escapes its
+        // control characters: no escape sequence reaches the terminal.
+        let mut hostile = shown.clone();
+        hostile.record.title = Some("vim\u{1b}[2J\u{1b}]0;owned\u{7}".to_string());
+        let mut out = Vec::new();
+        render_box_show_with(&mut out, &hostile, &details, "local", "local0", None).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(text.contains("Title:         vim\\u{1b}[2J"), "{text}");
     }
 }
 
