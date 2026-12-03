@@ -901,21 +901,18 @@ pub(crate) fn render_box_show_with(
 /// published at runtime, or `none`. `-` when the host gave neither. When
 /// one read failed, the line says which after the ports the other gave.
 fn ports_line(details: &ShowDetails) -> String {
-    let Some(ports) = &details.ports else {
-        return NO_VALUE.to_string();
-    };
-    let mut line = if ports.is_empty() && details.declared_unread {
-        // No port is known, but the declared ports could not be read, so
-        // the line cannot say the box has none.
-        NO_VALUE.to_string()
-    } else if ports.is_empty() {
-        "none".to_string()
-    } else {
-        ports
+    let mut line = match &details.ports {
+        // No port is known, and a read that failed may hold some, so the
+        // line cannot say the box has none. The notes below say which read
+        // failed: both, when neither worked.
+        None => NO_VALUE.to_string(),
+        Some(ports) if ports.is_empty() && details.declared_unread => NO_VALUE.to_string(),
+        Some(ports) if ports.is_empty() => "none".to_string(),
+        Some(ports) => ports
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
-            .join(", ")
+            .join(", "),
     };
     if details.declared_unread {
         line.push_str(" (the declared ports could not be read)");
@@ -1229,6 +1226,21 @@ mod build_box_tests {
         assert_eq!(doc["declared_ports_unread"], true);
         assert_eq!(doc["runtime_ports_unread"], false);
         assert!(render(&ShowDetails::default()).contains("Ports:         -\n"));
+        // Both reads failed: the line keeps both notes after `-`.
+        let both_failed = ShowDetails {
+            ports: None,
+            declared_unread: true,
+            runtime_unread: true,
+            spec_stored: Some(true),
+        };
+        assert!(
+            render(&both_failed).contains(
+                "Ports:         - (the declared ports could not be read) (the ports published at \
+                 runtime could not be read)\n"
+            ),
+            "{}",
+            render(&both_failed)
+        );
         // With the declared read failed and no runtime port, the box may
         // still declare ports, so the line does not say `none`.
         let nothing_known = ShowDetails {
