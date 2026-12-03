@@ -206,8 +206,10 @@ impl BoxTypeError {
 /// The issue that tracks the box types this release does not create.
 pub const UNSUPPORTED_TYPES_ISSUE: &str = "gominimal/inbox#678";
 
-impl fmt::Display for BoxTypeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl BoxTypeError {
+    /// The message with the names and keys as `minimal.toml` wrote them.
+    fn write_raw(&self, f: &mut String) -> fmt::Result {
+        use std::fmt::Write as _;
         match self {
             BoxTypeError::NotATable(None) => {
                 write!(f, "`[{BOX_TYPES_TABLE}]` in minimal.toml is not a table.")
@@ -363,6 +365,25 @@ impl fmt::Display for BoxTypeError {
                 )
             }
         }
+    }
+}
+
+/// The message, with every control character in a name or key that
+/// `minimal.toml` wrote printed as its escape, so a hostile type name cannot
+/// move the cursor or rewrite the refusal it is printed in.
+impl fmt::Display for BoxTypeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use fmt::Write as _;
+        let mut raw = String::new();
+        self.write_raw(&mut raw)?;
+        for c in raw.chars() {
+            if c.is_control() {
+                write!(f, "{}", c.escape_default())?;
+            } else {
+                f.write_char(c)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -802,6 +823,21 @@ fn read_type(name: &str, value: &toml::Value) -> Result<ProjectType, BoxTypeErro
 
 #[cfg(test)]
 mod tests {
+    /// A control character in a type name is printed escaped, so a hostile
+    /// name in minimal.toml cannot rewrite the refusal it is printed in.
+    #[test]
+    fn a_type_name_with_a_control_character_prints_escaped() {
+        let error = BoxTypeError::UnknownExtends {
+            name: "evil\u{1b}[2J".to_owned(),
+            extends: "nope".to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "`[box_types.evil\\u{1b}[2J]` extends `nope`, which is not a built-in type and not \
+             in `[box_types]`."
+        );
+    }
+
     use proptest::prelude::*;
 
     use super::*;
