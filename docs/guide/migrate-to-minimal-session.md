@@ -84,6 +84,9 @@ loadout file:
 - `vars` becomes `env_vars` in the same table. A loadout's `[vars]` becomes
   `[env_vars]`.
 - Each `vars_lenient` entry becomes `<name> = <value>` in `env_vars`.
+  `env_vars` refuses a name that is not POSIX-shaped, such as `A-B`, with
+  exit code 3. Rename such a variable to a POSIX-shaped name, such as `A_B`.
+  Then update each script and file that reads the old name.
 
 Release 0.8 still reads each older spelling, and prints a hint that names the
 change each time it reads one. A loadout's hint names the loadout file. Release 0.9.0 and later refuse each one: `min`

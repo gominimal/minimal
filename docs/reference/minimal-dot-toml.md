@@ -515,8 +515,10 @@ same way, and its hint names the loadout file. See
 
 A name that `env_vars` and `vars` in one table both set must have one
 value. Two different values fail with exit code 3, and the error names the
-table and the variable. A `vars_lenient` name that is not POSIX-shaped
-fails as the same name in `env_vars` fails.
+table and the variable. A `vars_lenient` name that is not POSIX-shaped,
+such as `A-B`, fails as the same name in `env_vars` fails. Rename the
+variable to a POSIX-shaped name, such as `A_B`. Then update each script
+and file that reads the old name.
 
 `profile` is deprecated. A task's own `args` key is not a legacy spelling,
 and it keeps its meaning.

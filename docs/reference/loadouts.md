@@ -214,12 +214,16 @@ for the rule on every surface that accepts the form.
 A 0.7 loadout sets variables in a `[vars]` table, and names that were not
 POSIX-shaped in a `[[vars_lenient]]` table. Release 0.8 reads `[vars]` as
 `[env_vars]`. It reads each `[[vars_lenient]]` entry as `<name> = <value>`
-in `[env_vars]`. A `[[vars_lenient]]` name that is not POSIX-shaped has no
-place in `[env_vars]`, so 0.8 refuses it with exit code 3 and names the
-variable. Each time it reads one, the start prints a hint that names
-the loadout file and the change to make. `min box spec <entry>` prints the
-same hint. Release 0.9.0 and later refuse both keys with exit code 3 and the
-same hint. To fix a loadout, rename `[vars]` to `[env_vars]`.
+in `[env_vars]`. Each time it reads one of these keys, the start prints a
+hint that names the loadout file and the change to make.
+`min box spec <entry>` prints the same hint. Release 0.9.0 and later refuse
+both keys with exit code 3 and the same hint. To fix a loadout, rename
+`[vars]` to `[env_vars]`.
+
+`[env_vars]` refuses a name that is not POSIX-shaped. So 0.8 refuses a
+`[[vars_lenient]]` name such as `A-B` with exit code 3, and the error names
+the variable. Rename the variable to a POSIX-shaped name, such as `A_B`.
+Then update each script and file that reads the old name.
 
 A name that `[env_vars]` and `[vars]` both set must have one value. Two
 different values fail the start with exit code 3. The error names the file
