@@ -1898,6 +1898,91 @@ pub(crate) fn service_host_set(service: &boxes::core::services::Service) -> Vec<
     hosts
 }
 
+/// Whether a grant that `service` derived reaches the box (gominimal/arch#209):
+/// the box has a network, and its egress admits every name, or lists each
+/// host of the service's host set. `--deny-all-egress` and `--network none`
+/// leave a service's hosts out, so its grant goes with them, as `uses` does.
+pub(crate) fn derived_grant_reaches_box(
+    service: &str,
+    network: boxes::NetworkMode,
+    egress: Option<&boxes::EgressPolicy>,
+) -> bool {
+    if network == boxes::NetworkMode::NoNet {
+        return false;
+    }
+    if boxes::core::bep::egress_admits_every_name(network, egress) {
+        return true;
+    }
+    let Some(service) = boxes::core::services::service(service) else {
+        return false;
+    };
+    let normal = |host: &str| host.trim_end_matches('.').to_ascii_lowercase();
+    let allowed: Vec<String> = egress
+        .and_then(|egress| egress.allow_dns_hosts.as_ref())
+        .map(|hosts| hosts.iter().map(|host| normal(host)).collect())
+        .unwrap_or_default();
+    service_host_set(service)
+        .iter()
+        .all(|host| allowed.contains(&normal(host)))
+}
+
+/// The variables of the grants in `derived` that do not reach the box
+/// ([`derived_grant_reaches_box`]), for the caller to remove from the box's
+/// `[secrets]`. A declared grant is never in `derived`, so it always stays.
+pub(crate) fn unreached_derived_vars(
+    derived: &[mfile::expand::DerivedGrant],
+    network: boxes::NetworkMode,
+    egress: Option<&boxes::EgressPolicy>,
+) -> Vec<String> {
+    derived
+        .iter()
+        .filter(|grant| !derived_grant_reaches_box(&grant.service, network, egress))
+        .map(|grant| grant.var.clone())
+        .collect()
+}
+
+/// `expansion`'s spec as the box stores it: without the grants its services
+/// derived whose hosts did not reach the box under `flags`
+/// ([`derived_grant_reaches_box`]), so the stored spec, its projection
+/// (BOX-071) and the mint all hold the same grants (gominimal/arch#209).
+pub(crate) fn reached_expansion(
+    expansion: &BoxEntryExpansion,
+    flags: &mfile::spec::SpecFlags,
+) -> toml::Table {
+    let mut spec = expansion.spec.clone();
+    let unreached = unreached_derived_vars(
+        &expansion.report.derived_grants,
+        flags.network,
+        flags.policy.egress.as_ref(),
+    );
+    if let Some(secrets) = spec.get_mut("secrets").and_then(toml::Value::as_table_mut) {
+        for var in &unreached {
+            secrets.remove(var);
+        }
+        if secrets.is_empty() {
+            spec.remove("secrets");
+        }
+    }
+    spec
+}
+
+/// The grants that the services of the session entry's `uses` derived, from
+/// the same expansion [`project_bep_and_grants`] reads (gominimal/arch#209).
+///
+/// # Errors
+///
+/// As [`project_bep_and_grants`].
+pub(crate) fn project_derived_grants(
+    project: &camino::Utf8Path,
+    entry: Option<&str>,
+) -> anyhow::Result<Vec<mfile::expand::DerivedGrant>> {
+    Ok(
+        session_box_expansion(project, entry, true, &SelectedLoadouts::default())?
+            .map(|expanded| expanded.report.derived_grants)
+            .unwrap_or_default(),
+    )
+}
+
 /// Resolves the services a box `uses` against its effective egress, once,
 /// after every layer and every flag (gominimal/arch#209, Named services).
 /// Each name of a service's host set that the egress does not already
@@ -4876,9 +4961,9 @@ pub(crate) fn stamp_session_spec_with(
             &expanded.spec,
             &expanded.report,
             &expanded.type_chain,
-            flags,
+            flags.clone(),
         ),
-        None => mfile::spec::BoxSpec::for_session(None, flags),
+        None => mfile::spec::BoxSpec::for_session(None, flags.clone()),
     };
     if let Some(entry) = entry {
         spec.entry = entry.to_string();
@@ -4893,7 +4978,9 @@ pub(crate) fn stamp_session_spec_with(
         "built the session box's spec from its expanded entry"
     );
     match &expanded {
-        Some(expanded) => put_expanded_spec(request, &spec, &expanded.spec)?,
+        Some(expanded) => {
+            put_expanded_spec(request, &spec, &reached_expansion(expanded, &flags))?;
+        }
         None => put_spec(request, &spec)?,
     }
     // BOX-211: the daemon names a box from the request alone: `--name` or
@@ -5362,7 +5449,7 @@ pub(crate) fn check_project(
     store: &dyn bep::store::SecretStore,
 ) -> Result<ProjectChecks, anyhow::Error> {
     let (port_mappings, egress) = flag_overrides;
-    let (project_bep, project_secrets, project_env, project_quic443) =
+    let (project_bep, mut project_secrets, project_env, project_quic443) =
         project_bep_and_grants(project, entry)?;
     // NET-060: the project's egress, with each field a flag names
     // replaced by the flag.
@@ -5388,6 +5475,16 @@ pub(crate) fn check_project(
         sources = ?egress.sources,
         "the create request's effective egress"
     );
+    // gominimal/arch#209: a grant a service derived goes with its hosts, so
+    // one whose hosts the flags left out (`--deny-all-egress`, `--network
+    // none`) is not checked, minted or stored.
+    for var in unreached_derived_vars(
+        &project_derived_grants(project, entry)?,
+        network.into(),
+        egress.policy.as_ref(),
+    ) {
+        project_secrets.remove(&var);
+    }
     let mut policy = boxes::BoxPolicy {
         // NET-134: the lane is the box's own declaration, never a default —
         // a box that did not ask for a credentialed upstream keeps every

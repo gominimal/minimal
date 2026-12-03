@@ -1700,11 +1700,17 @@ pub(crate) async fn run_entry(
             Some(global),
         )
     })?;
+    // gominimal/arch#209: the stored spec holds the grants whose services'
+    // hosts reached the box, as the checks and the mint do.
+    let flags = crate::spec_flags(&request);
+    let reached = expanded
+        .as_ref()
+        .map(|expanded| crate::reached_expansion(expanded, &flags));
     put_task_spec(
         &mut request,
         &args.entry,
         spec.as_mut(),
-        expanded.as_ref().map(|expanded| &expanded.spec),
+        reached.as_ref(),
         &args.other.vpn_network_names,
     )?;
     // BOX-220: the request carries the project name, so the daemon derives
