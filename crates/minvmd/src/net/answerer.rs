@@ -2575,11 +2575,23 @@ pub fn group_id(name: &str) -> io::Result<Option<u32>> {
             buf.resize(buf.len() * 2, 0);
             continue;
         }
+        if group_not_found(rc) {
+            return Ok(None);
+        }
         if rc != 0 {
             return Err(io::Error::from_raw_os_error(rc));
         }
         return Ok((!out.is_null()).then_some(gr.gr_gid));
     }
+}
+
+/// Whether a `getgrnam_r` return says the group is not there rather than
+/// that the lookup failed. Found-nothing is a zero return with no entry,
+/// but glibc documents `ENOENT` and `ESRCH` as other ways some name
+/// service modules say it; those are "no such group", not a lookup this
+/// host could not make. Pure, so the reading is unit-tested.
+fn group_not_found(rc: libc::c_int) -> bool {
+    rc == libc::ENOENT || rc == libc::ESRCH
 }
 
 /// Binds the answerer channel's listener beside the interim holder's socket
@@ -5646,6 +5658,13 @@ mod tests {
             group_id("no-such-group-for-minimal").expect("a lookup that ran"),
             None,
             "a missing group is None, not an error"
+        );
+        // The not-found codes some name service modules return instead of
+        // a zero with no entry read as no such group; a real failure does
+        // not.
+        assert!(group_not_found(libc::ENOENT) && group_not_found(libc::ESRCH));
+        assert!(
+            !group_not_found(0) && !group_not_found(libc::EIO) && !group_not_found(libc::ERANGE)
         );
     }
 
