@@ -1,0 +1,164 @@
+---
+description: Store a secret on the host, let a box use it by naming a service in network.uses, and declare a secret for a host that the Service Library does not list.
+---
+
+# Secrets and services
+
+A [box](../guide/glossary.md#box) uses an API key or a token without holding
+its value. You store the value once on the host. An
+[entry](../guide/glossary.md#entry) of `minimal.toml` then names a
+[service](../guide/glossary.md#service), and the tools in the box work as if
+they held the value. For your GitHub account, see
+[GitHub access](./github-access.md).
+
+## What you need
+
+A box that uses a secret needs a VM-backed host, because only that host runs
+the [Box Egress Proxy](../guide/glossary.md#box-egress-proxy). A VM-backed
+host is one of these:
+
+- macOS. `min` keeps secrets in the macOS Keychain.
+- Linux where `/dev/kvm` opens for your user. `min` keeps secrets in Secret
+  Service, the keyring service of the Linux desktop. `min secret` needs a
+  login session with a D-Bus session bus and a Secret Service provider, such
+  as GNOME Keyring.
+
+On Linux, every program that runs as your user on the host can read an item
+in Secret Service.
+
+## Store a secret
+
+Store the token of a Claude subscription under the name of its service:
+
+```shell
+min secret set anthropic-oauth-token --service anthropic-oauth-token
+```
+
+The command asks for the value at the terminal and does not show it. When
+standard input is not a terminal, it reads the value from standard input. It
+never takes the value as an argument. It prints only the identifier.
+
+The first argument is the identifier of the secret. Make it equal to the
+service name, because `network.uses` finds a stored secret by the name of its
+service.
+
+`--service` also writes the [secret rule](../guide/glossary.md#secret-rule)
+to your `config.toml`. The rule names the hosts that the Box Egress Proxy
+can send the value to. It also names the header that carries the value. For
+`anthropic-oauth-token` the host is `api.anthropic.com`, and the header is
+`Authorization: Bearer <value>`.
+
+## Use a service in a box
+
+Name the service in the `network.uses` key of the entry:
+
+```toml
+[sessions.default]
+packages = ["base", "git", "gh", "claude"]
+network = { mode = "own_ip", uses = ["github", "claude-code", "anthropic-oauth-token"] }
+```
+
+Each name does one job:
+
+- `github` gives the box GitHub access through your GitHub sign-in.
+- `claude-code` opens the hosts that Claude Code calls. It holds no secret.
+- `anthropic-oauth-token` delivers your stored Claude token as
+  `CLAUDE_CODE_OAUTH_TOKEN`.
+
+For each service, `min` adds the service's hosts to the box's
+[egress](../guide/glossary.md#egress). For a service that holds a secret,
+`min` also gives the box a [grant](../guide/glossary.md#grant) under the
+service's variable. You write
+no host list and no `secrets` table. A name that is not a service fails with
+exit code 3, and the error lists the services.
+
+Start a box with `min session start`. The
+[`uses` reference](../reference/minimal-dot-toml.md#uses) gives the merge
+rules of the key.
+
+## Services in the Service Library
+
+The [Service Library](../guide/glossary.md#service-library) is the list of
+services that `min` holds. The table under
+[`min secret set`](../reference/cli-min.md#secret-set-secret-list-and-secret-rm)
+lists each service with its variable, its hosts and the header it sends the
+secret in.
+
+`min secret set` refuses `--service github`, because the secret of that
+service is your GitHub sign-in. Run `min auth login` for it.
+
+## Use a secret for a host outside the library
+
+To use a secret for a host that no service lists, do three things. The
+example stores a token for `api.example.com`, which reads it from an
+`Authorization: Bearer` header.
+
+First, store the secret and write its rule yourself:
+
+```shell
+min secret set my-token --authority api.example.com --header Authorization --prefix "Bearer "
+```
+
+`--authority` names a host that the Box Egress Proxy can send the value to.
+Repeat it for more than one host. `--header` names the header, and
+`--prefix` gives the text before the value.
+
+Second, declare the secret in the entry. The name of the table is the
+variable the box gets:
+
+```toml
+[sessions.default.secrets.MY_TOKEN]
+source = "store"
+store = "keychain"
+id = "my-token"
+```
+
+Third, allow the host in the box's egress:
+
+```toml
+[sessions.default]
+network = { mode = "own_ip", egress = { allow_dns_hosts = ["api.example.com"] } }
+```
+
+`min` refuses to create a box in the `own_ip`
+[network mode](../guide/glossary.md#network-mode) whose egress lacks a host
+of the rule. The refusal has exit code 3 and names the hosts:
+
+```
+The secret MY_TOKEN is sent to hosts that this box's egress does not allow: api.example.com. Add them to egress.allow_dns_hosts.
+```
+
+One `network` key can set both `egress` and `uses`. The box then reaches the
+hosts of both. The
+[`secrets` reference](../reference/minimal-dot-toml.md#secrets) gives every
+key and rule of the table.
+
+## List, replace and remove secrets
+
+`min secret list` prints each stored secret with its rule. The rule shows
+the hosts that the Box Egress Proxy can send the value to and the header
+that carries the value. The output calls the hosts
+[authorities](../guide/glossary.md#authority). The command never prints a
+value.
+
+To replace a value, run `min secret set` again with the same identifier.
+When the new rule differs from the stored one, the command shows both and
+asks before it replaces the rule. `--yes` replaces it without asking.
+
+`min secret rm my-token` removes the secret. When your `config.toml` holds
+its rule, the command shows the rule and asks before it removes both.
+
+A box holds no copy of the value, so a replaced value needs no change in
+`minimal.toml`.
+
+## What the box sees
+
+The variable in the box holds a
+[sealed secret](../guide/glossary.md#sealed-secret), not the value. A tool in
+the box sends the sealed secret in its request as if it were the value. The
+Box Egress Proxy runs outside the box. It checks that the request goes to a
+host of the secret's rule, replaces the sealed secret with the value, and
+sends the request on. The proxy sends the value to no other host, and no
+other machine can exchange the sealed secret.
+[Where secrets stay](../concepts/supply-chain-and-sandboxing.md#where-secrets-stay)
+explains the mechanism.
