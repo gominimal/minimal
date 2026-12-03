@@ -28570,6 +28570,28 @@ fn visible_long_flags(cmd: &clap::Command) -> Vec<String> {
         .collect()
 }
 
+/// gominimal/minimal#3916: `min secret set --help` lists each service
+/// that holds a stored secret with its variable, and lists no sign-in
+/// service.
+#[test]
+fn secret_set_help_names_each_service_with_its_variable() {
+    let help = rendered_help(&["secret", "set"]);
+    for (name, env) in [
+        ("anthropic-api-key", "ANTHROPIC_API_KEY"),
+        ("anthropic-oauth-token", "CLAUDE_CODE_OAUTH_TOKEN"),
+        ("cloudflare-api-token", "CLOUDFLARE_API_TOKEN"),
+        ("linear-api-key", "LINEAR_API_KEY"),
+        ("sentry-auth-token", "SENTRY_AUTH_TOKEN"),
+    ] {
+        assert!(
+            help.lines()
+                .any(|line| line.trim_start().starts_with(name) && line.trim_end().ends_with(env)),
+            "{name} with {env} in:\n{help}"
+        );
+    }
+    assert!(!help.contains("GH_TOKEN"), "github is a sign-in:\n{help}");
+}
+
 /// The help that `min <argv> --help` prints, rendered from the command model.
 fn rendered_help(argv: &[&str]) -> String {
     use clap::Parser as _;
