@@ -265,6 +265,31 @@ pub(crate) async fn assess(
     }
 }
 
+/// [`assess`] for a box that is not running (BCLI-004; owner ruling
+/// 2026-12-03, gominimal/minimal#3994): when the box has a first-launch
+/// baseline, the baseline alone decides whether it has changed files, so a
+/// project that was already dirty or unpushed when the box was created does
+/// not read as changed. Git state decides only when there is no baseline.
+pub(crate) async fn assess_baseline_first(
+    root: PathBuf,
+    delta: Option<Arc<DeltaSource>>,
+) -> minimald_rpc::SessionDeltaResponse {
+    if let Some(delta) = delta {
+        return match delta.changed_rows().await {
+            Ok(rows) => minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows },
+            Err(unread) => unread.into_response(),
+        };
+    }
+    match vcs_at_risk_or_why(&root).await {
+        Ok(vcs) => vcs,
+        Err(git) => Unread {
+            path: root,
+            error: git.without_baseline(),
+        }
+        .into_response(),
+    }
+}
+
 /// What failed when a check of the workspace could not finish: the path it
 /// could not check, and the failure in plain words, lower-case.
 #[derive(Debug)]
@@ -904,6 +929,42 @@ mod tests {
         assert_eq!(plain_io_error(&e), "permission denied");
         let e = std::io::Error::other("Disk on fire");
         assert_eq!(plain_io_error(&e), "disk on fire");
+    }
+
+    /// gominimal/minimal#3994: for a box that is not running, a first-launch
+    /// baseline decides. A tree whose git state was already dirty when the
+    /// box first launched, and that is unchanged since, has no changed files.
+    #[tokio::test]
+    async fn a_stopped_box_with_a_baseline_ignores_a_dirty_git_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("git runs")
+        };
+        if !git(&["init", "-q"]).status.success() {
+            eprintln!("skipping: git is not available");
+            return;
+        }
+        write(&root, "uncommitted.txt", "dirty before the box started");
+        let delta = DeltaSource::arm(root.clone())
+            .await
+            .expect("an armed baseline");
+
+        assert_eq!(
+            assess_baseline_first(root.clone(), Some(Arc::clone(&delta))).await,
+            minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows: Vec::new() },
+            "unchanged since the first launch"
+        );
+        // A file the box adds after its launch is still a changed file.
+        write(&root, "made-in-the-box.txt", "new");
+        assert!(matches!(
+            assess_baseline_first(root.clone(), Some(delta)).await,
+            minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows } if !rows.is_empty()
+        ));
     }
 
     /// gominimal/minimal#3991: a walk that cannot read a directory names

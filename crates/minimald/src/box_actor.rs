@@ -2688,7 +2688,7 @@ impl BoxActor {
                             clippy::let_underscore_must_use,
                             reason = "a caller that gave up on the answer needs no reply"
                         )]
-                        let _ = r.send(workspace_delta::assess(root, delta).await);
+                        let _ = r.send(workspace_delta::assess_baseline_first(root, delta).await);
                     });
                 }
                 BoxInner::Draft { .. } => {
