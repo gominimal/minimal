@@ -314,6 +314,10 @@ case "${1:-}" in
                 : >"$HOME/sessions.live"
                 [ -s "$HOME/respawn.sessions" ] && cp "$HOME/respawn.sessions" "$HOME/sessions.ids"
             fi
+            # $HOME/ls_raw.gone_after_respawn: the min on disk after the swap
+            # is one from after #3937, with no `ls --raw`, while the one before
+            # the swap had it.
+            if [ -f "$HOME/ls_raw.gone_after_respawn" ]; then : >"$HOME/ls_raw.gone"; fi
             # $HOME/respawn.notty names a terminal file that goes away at the
             # respawn: the user answered once, then left.
             if [ -s "$HOME/respawn.notty" ]; then rm -f "$(cat "$HOME/respawn.notty")"; fi
@@ -2036,6 +2040,27 @@ stop --force" "$(cat "$HL7/stop.calls")" \
     check "$h_minimald" "$(hash_file "$HL7/daemon.running")" \
         "the daemon the run leaves is the one just installed (R5.5)"
     check "$h_minimald" "$(hash_file "$HL7/bin/minimald")" "the upgrade still completes (R5.5)"
+
+    # The same upgrade where the min before the swap has `ls --raw` and the
+    # one after has not (#3937): the closing check reads the box listing,
+    # which also lists a stopped box. A stopped box is no live session and
+    # was in no question, so the pre-swap yes still covers the closing stop,
+    # which is forced as in the case above.
+    HL7R="$root/hl7r"; mkdir -p "$HL7R"
+    stage_live_upgrade "$HL7R" livereconnectnoraw
+    printf 'stale\n' >"$HL7R/daemon.running"
+    : >"$HL7R/daemon.reconnect"
+    : >"$HL7R/ls_raw.gone_after_respawn"
+    printf 'y\n' >"$root/tty-yes7r"
+    TTY_FILE="$root/tty-yes7r"
+    run livereconnectnoraw "$HL7R"
+    TTY_FILE=
+    check 0 "$rc" "an upgrade whose new min has no ls --raw exits 0 (#3937)"
+    want_ok "the min after the swap has no ls --raw (#3937)" test -f "$HL7R/ls_raw.gone"
+    check "stop
+stop --force
+stop --force" "$(cat "$HL7R/stop.calls")" \
+        "a stopped box in the box listing does not undo the pre-swap yes (#3937)"
 
     # A session opened in the respawned daemon while the run is still going
     # (a `min new`, an unattended job) is never ended unasked. Without
