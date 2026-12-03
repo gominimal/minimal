@@ -453,12 +453,29 @@ fn set_twice(
     }
 }
 
-/// The 0.7 variable keys that `layer` sets, in key order.
-fn layer_var_keys(layer: &toml::Table) -> Vec<LegacyVarKey> {
+/// The 0.7 variable keys that `layer` sets, in key order. A key that names
+/// one of `types`, the project Box Types declared in the file, with a table
+/// is not one: under `[defaults]` it is that type's `[defaults.<type>]`
+/// table, as the expansion reads it. 0.7 had no project Box Types and no
+/// variables under `[defaults]`, so no 0.7 file means the legacy key there.
+fn layer_var_keys(layer: &toml::Table, types: &[String]) -> Vec<LegacyVarKey> {
     [LegacyVarKey::Vars, LegacyVarKey::VarsLenient]
         .into_iter()
-        .filter(|key| layer.contains_key(key.key()))
+        .filter(|key| layer.contains_key(key.key()) && !names_type_table(layer, key.key(), types))
         .collect()
+}
+
+/// Whether `key` of `layer` is the defaults table of one of `types`.
+fn names_type_table(layer: &toml::Table, key: &str, types: &[String]) -> bool {
+    types.iter().any(|t| t == key) && layer.get(key).is_some_and(toml::Value::is_table)
+}
+
+/// The project Box Types that `doc` declares, by name.
+fn project_types(doc: &toml::Table) -> Vec<String> {
+    doc.get(crate::box_types::BOX_TYPES_TABLE)
+        .and_then(toml::Value::as_table)
+        .map(|t| t.keys().cloned().collect())
+        .unwrap_or_default()
 }
 
 /// The tables of a raw `minimal.toml` that are layers of an expansion and
@@ -543,11 +560,21 @@ pub fn fold_var_keys(
 ) -> Result<Vec<LegacyTable>, Error> {
     let mut found = Vec::new();
     let mut layers = Vec::new();
+    let project_types = project_types(doc);
+    // Only `[defaults]` holds a table for each type, `[defaults.<type>]`.
+    let types_at = |at: &[String]| -> Vec<String> {
+        if at == ["defaults"] {
+            project_types.clone()
+        } else {
+            Vec::new()
+        }
+    };
     for (at, label) in layer_tables(doc) {
+        let types = types_at(&at);
         let Some(layer) = table_at_mut(doc, &at) else {
             continue;
         };
-        let keys = layer_var_keys(layer);
+        let keys = layer_var_keys(layer, &types);
         if keys.is_empty() {
             continue;
         }
@@ -560,8 +587,9 @@ pub fn fold_var_keys(
     }
     admit(&found, release, path)?;
     for (at, label) in layers {
+        let types = types_at(&at);
         if let Some(layer) = table_at_mut(doc, &at) {
-            fold_layer(layer, &label)?;
+            fold_layer(layer, &label, &types)?;
         }
     }
     Ok(found)
@@ -579,7 +607,7 @@ pub(crate) fn fold_entry_var_keys(
     label: &str,
     release: &str,
 ) -> Result<(), Error> {
-    let found: Vec<LegacyTable> = layer_var_keys(body)
+    let found: Vec<LegacyTable> = layer_var_keys(body, &[])
         .into_iter()
         .map(|key| LegacyTable::VarKey {
             key,
@@ -588,15 +616,16 @@ pub(crate) fn fold_entry_var_keys(
         })
         .collect();
     admit(&found, release, None)?;
-    fold_layer(body, label)
+    fold_layer(body, label, &[])
 }
 
 /// Moves the variables of `vars`, a table by name, and of `vars_lenient`,
 /// an array of `{ name, value }` tables, into `layer`'s `env_vars`. A name
 /// that a table before it sets to the same value is read once. A key whose
 /// shape 0.7 did not read, or an `env_vars` that is not a table, stays as
-/// it is, so the expansion refuses it.
-fn fold_layer(layer: &mut toml::Table, label: &str) -> Result<(), Error> {
+/// it is, so the expansion refuses it. A key that names one of `types` is
+/// that type's table, and stays ([`layer_var_keys`]).
+fn fold_layer(layer: &mut toml::Table, label: &str, types: &[String]) -> Result<(), Error> {
     let env_vars = crate::expand::ENV_VARS_KEY;
     if layer.get(env_vars).is_some_and(|v| !v.is_table()) {
         return Ok(());
@@ -614,7 +643,7 @@ fn fold_layer(layer: &mut toml::Table, label: &str) -> Result<(), Error> {
         .cloned()
         .unwrap_or_default();
     let mut read = false;
-    for key in [LegacyVarKey::Vars, LegacyVarKey::VarsLenient] {
+    for key in layer_var_keys(layer, types) {
         let Some(vars) = layer.get(key.key()).and_then(|v| legacy_vars(key, v)) else {
             continue;
         };
@@ -1226,6 +1255,39 @@ mod tests {
         let names: Vec<&str> = session.vars.keys().map(AsRef::as_ref).collect();
         assert_eq!(names, ["EDITOR", "PAGER"]);
         assert_eq!(file.tasks["lint"].vars.len(), 1);
+
+        // A project Box Type named `vars` keeps its `[defaults.vars]` table:
+        // it is that type's defaults, not the legacy key of `[defaults]`.
+        // Its own `vars` key is a legacy key of that table.
+        let typed = "[box_types.vars]\nextends = \"session\"\n\
+                     [defaults.vars]\npackages = [\"git\"]\n\
+                     [defaults.vars.vars]\nB = \"2\"\n\
+                     [boxes.site]\ntype = \"vars\"\n";
+        let mut d = doc(typed);
+        let hints: Vec<String> = canonicalize(&mut d, IN_GRACE)
+            .expect("inside grace")
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(hints, [project_hint("vars", "`[defaults.vars]`")]);
+        assert!(d["defaults"].get("env_vars").is_none(), "{d:?}");
+        assert_eq!(d["defaults"]["vars"]["packages"][0].as_str(), Some("git"));
+        assert_eq!(d["defaults"]["vars"]["env_vars"]["B"].as_str(), Some("2"));
+        let file = File::from_toml_bytes(typed.as_bytes()).expect("loads");
+        assert_eq!(
+            file.diagnostics()
+                .iter()
+                .filter(|l| l.starts_with("hint:"))
+                .collect::<Vec<_>>(),
+            [&project_hint("vars", "`[defaults.vars]`")]
+        );
+        // Without the type, `[defaults.vars]` is the legacy key.
+        let mut d = doc("[defaults.vars]\nB = \"2\"\n");
+        assert_eq!(
+            canonicalize(&mut d, IN_GRACE).expect("inside grace").len(),
+            1
+        );
+        assert_eq!(d["defaults"]["env_vars"]["B"].as_str(), Some("2"));
 
         // Two values for one name in one layer are refused.
         let twice = "[sessions.dev]\nenv_vars = { A = \"1\" }\nvars = { A = \"2\" }\n";
