@@ -1864,13 +1864,14 @@ const LEGACY_SESSION_SECRETS_TABLE: &str = "[session.secrets]";
 pub(crate) fn project_bep_and_grants(
     project: &camino::Utf8Path,
     entry: Option<&str>,
+    selected: &SelectedLoadouts,
 ) -> anyhow::Result<(
     boxes::core::bep::BepSettings,
     boxes::core::bep::SecretGrants,
     Vec<String>,
     Option<boxes::core::bep::Quic443>,
 )> {
-    let expanded = match session_box_expansion(project, entry, true, &SelectedLoadouts::default()) {
+    let expanded = match session_box_expansion(project, entry, true, selected) {
         Ok(expanded) => expanded,
         Err(error) => {
             tracing::debug!(
@@ -1935,6 +1936,8 @@ pub(crate) enum EgressSource {
     Flag,
     /// A service the box `uses` (gominimal/arch#209).
     Service,
+    /// A selected loadout's `[network]` table (BOX-240).
+    Loadout,
 }
 
 /// A box's effective egress (NET-060): the policy, and the source of each
@@ -1957,6 +1960,9 @@ pub(crate) struct ServiceHost {
     pub(crate) service: String,
     /// The name it added.
     pub(crate) host: String,
+    /// The loadout that named the service, when a loadout did and the box's
+    /// own `uses` did not.
+    pub(crate) loadout: Option<String>,
 }
 
 /// A Service Library entry's host set (gominimal/arch#209): its hosts,
@@ -2001,6 +2007,17 @@ pub(crate) fn resolve_services(
     deny_all_egress: bool,
     egress: &mut EffectiveEgress,
 ) {
+    add_service_hosts(uses, None, network, deny_all_egress, egress);
+}
+
+/// [`resolve_services`] for `uses`, with the loadout `via` that named them.
+fn add_service_hosts(
+    uses: &[String],
+    via: Option<&str>,
+    network: boxes::NetworkMode,
+    deny_all_egress: bool,
+    egress: &mut EffectiveEgress,
+) {
     if uses.is_empty()
         || deny_all_egress
         || network == boxes::NetworkMode::NoNet
@@ -2023,6 +2040,7 @@ pub(crate) fn resolve_services(
             egress.service_hosts.push(ServiceHost {
                 service: name.clone(),
                 host,
+                loadout: via.map(str::to_owned),
             });
         }
     }
@@ -2035,6 +2053,100 @@ pub(crate) fn resolve_services(
         egress
             .sources
             .push(("allow_dns_hosts", EgressSource::Service));
+    }
+}
+
+/// Whether `subnet` is already admitted by `allowed`: listed, or covered by a
+/// listed subnet (BOX-240). A subnet that does not parse is never covered.
+fn subnet_covered(allowed: &[String], subnet: &str) -> bool {
+    let parse = |text: &str| -> Option<(u128, u32, bool)> {
+        let (addr, bits) = text.split_once('/')?;
+        let bits: u32 = bits.parse().ok()?;
+        match addr.parse::<std::net::IpAddr>().ok()? {
+            std::net::IpAddr::V4(v4) if bits <= 32 => {
+                Some((u128::from(u32::from(v4)), bits, false))
+            }
+            std::net::IpAddr::V6(v6) if bits <= 128 => Some((u128::from(v6), bits, true)),
+            _ => None,
+        }
+    };
+    let Some((want, want_bits, want_v6)) = parse(subnet) else {
+        return false;
+    };
+    allowed.iter().any(|have| {
+        let Some((addr, bits, v6)) = parse(have) else {
+            return false;
+        };
+        if v6 != want_v6 || bits > want_bits {
+            return false;
+        }
+        let width = if v6 { 128 } else { 32 };
+        let shift = width - bits;
+        shift >= 128 || (addr >> shift) == (want >> shift)
+    })
+}
+
+/// Joins what the selected loadouts bring to the box's egress, after every
+/// layer and every flag, and after the box's own `uses` (BOX-240, BOX-241,
+/// BEP-109). Each host and subnet a loadout lists joins its list unless the
+/// egress already admits it. The services that the expansion took add their
+/// hosts as the box's own do. Nothing is added with `--deny-all-egress` or a
+/// network of `none`. A host_ip box can declare no name rule, so it takes the
+/// subnets and not the names. `allow_protocols` is never touched, so an item
+/// has the protocols that the box allows.
+pub(crate) fn resolve_loadout_network(
+    listed: &[mfile::expand::LoadoutNetwork],
+    services: &[mfile::expand::LoadoutService],
+    network: boxes::NetworkMode,
+    deny_all_egress: bool,
+    egress: &mut EffectiveEgress,
+) {
+    if deny_all_egress || network == boxes::NetworkMode::NoNet {
+        return;
+    }
+    let normal = |host: &str| host.trim_end_matches('.').to_ascii_lowercase();
+    let admits_every_name =
+        boxes::core::bep::egress_admits_every_name(network, egress.policy.as_ref());
+    let mut added = false;
+    for table in listed {
+        for subnet in &table.allow_subnets {
+            let policy = egress.policy.get_or_insert_with(Default::default);
+            let allowed = policy.allow_subnets.get_or_insert_with(Vec::new);
+            if !subnet_covered(allowed, subnet) {
+                allowed.push(subnet.clone());
+                added = true;
+            }
+        }
+        if admits_every_name || network == boxes::NetworkMode::HostNet {
+            continue;
+        }
+        for host in &table.allow_dns_hosts {
+            let policy = egress.policy.get_or_insert_with(Default::default);
+            let allowed = policy.allow_dns_hosts.get_or_insert_with(Vec::new);
+            if !allowed.iter().any(|have| normal(have) == normal(host)) {
+                allowed.push(host.clone());
+                added = true;
+            }
+        }
+    }
+    if added
+        && !egress
+            .sources
+            .iter()
+            .any(|(field, _)| *field == "allow_dns_hosts")
+    {
+        egress
+            .sources
+            .push(("allow_dns_hosts", EgressSource::Loadout));
+    }
+    for service in services.iter().filter(|s| s.left_out.is_none()) {
+        add_service_hosts(
+            std::slice::from_ref(&service.service),
+            Some(&service.loadout),
+            network,
+            deny_all_egress,
+            egress,
+        );
     }
 }
 
@@ -2814,6 +2926,10 @@ pub(crate) struct SelectedLoadouts {
     /// The user policy's var `ignore` list. A loadout var it matches is
     /// dropped before the merge, so it never conflicts (BOX-183).
     pub(crate) ignore: Option<boxes::core::policy::VarNameGlobs>,
+    /// What decides whether a service that a loadout names fits the box
+    /// (BOX-241). `check_project` fills it, so the grant checks, the mint and
+    /// the stored spec read one expansion (BOX-244).
+    pub(crate) service_facts: mfile::expand::LoadoutServiceFacts,
 }
 
 impl SelectedLoadouts {
@@ -2837,13 +2953,15 @@ pub(crate) fn loadout_layer(
     loadout: &boxes::core::loadout::Loadout,
     ignore: Option<&boxes::core::policy::VarNameGlobs>,
 ) -> anyhow::Result<mfile::expand::LoadoutLayer> {
-    const APPLIED: [&str; 6] = [
+    const APPLIED: [&str; 7] = [
         "packages",
         "patches",
         mfile::expand::ENV_VARS_KEY,
         "lifecycle_hooks",
         mfile::expand::TRUSTED_CAS_KEY,
         mfile::expand::INFRASTRUCTURE_CAS_KEY,
+        // BOX-239: the expansion reads, checks and sets aside this table.
+        "network",
     ];
     let name = loadout.name().as_ref().to_owned();
     let mut table =
@@ -2881,6 +2999,13 @@ pub(crate) struct BoxEntryExpansion {
     /// Where the entry's `secrets` are declared, as a refusal names it
     /// ([`secrets_table`]).
     pub(crate) secrets_table: String,
+    /// The `[network]` of each selected loadout (BOX-239), which the client
+    /// joins to the egress after the last layer (BOX-240).
+    pub(crate) loadout_network: Vec<mfile::expand::LoadoutNetwork>,
+    /// Each service a selected loadout names, taken or left out (BOX-241).
+    pub(crate) loadout_services: Vec<mfile::expand::LoadoutService>,
+    /// The grants that `network.uses` derived (BEP-103).
+    pub(crate) derived_grants: Vec<mfile::expand::DerivedGrant>,
 }
 
 impl BoxEntryExpansion {
@@ -3055,6 +3180,7 @@ pub(crate) fn task_selected_loadouts(
     Ok(SelectedLoadouts {
         loadouts: active.loadouts,
         ignore: Some(ignore),
+        service_facts: mfile::expand::LoadoutServiceFacts::default(),
     })
 }
 
@@ -3170,6 +3296,7 @@ pub(crate) fn box_entry(
     // read.
     crate::trusted_cas::set_layers(&mut whole, Some(project.as_std_path()), global)?;
     layers.trusted_ca_resolver = whole.trusted_ca_resolver.clone();
+    whole.loadout_service_facts = selected.service_facts;
     whole.host_vars = host_vars(&whole);
     let (mut full, _) = crate::cmd::box_spec::expand_with_store_rules(global, &entry, &mut whole)?;
     // With hooks off (`--no-hooks`), the spec carries no hook.
@@ -3265,6 +3392,9 @@ pub(crate) fn box_entry(
         report: full.report,
         type_chain,
         secrets_table,
+        loadout_network: full.loadout_network,
+        loadout_services: full.loadout_services,
+        derived_grants: full.derived_grants,
     })
 }
 
@@ -5642,6 +5772,29 @@ pub(crate) fn network_override_policy(
 /// place of the client config's `default_loadouts`, or none under
 /// `--no-loadouts`. `min box spec <entry>` takes the same selection and
 /// folds each selected loadout into the spec it renders (BCLI-075).
+/// The loadouts a start selects, gated by the entry's `loadout_mode`, for the
+/// checks that run before the loadouts are composed (BOX-244).
+///
+/// # Errors
+///
+/// A loadout that is missing or malformed, or a client configuration that
+/// does not read.
+fn selected_loadouts_for(
+    global: &GlobalArgs,
+    project: &camino::Utf8Path,
+    entry: Option<&str>,
+    args: &ActivateArgs,
+) -> anyhow::Result<SelectedLoadouts> {
+    let mode = session_loadout_mode(project, entry, &args.loadout)?;
+    let selection = loadouts::gate_selection(start_loadout_selection(args), mode);
+    let cfg = config::read_client_config(global)?;
+    Ok(SelectedLoadouts {
+        loadouts: loadouts::resolve_active_loadouts(selection, &cfg, global)?.loadouts,
+        ignore: Some(config::read_user_policy(global)?.vars().ignore().clone()),
+        service_facts: mfile::expand::LoadoutServiceFacts::default(),
+    })
+}
+
 pub(crate) fn start_loadout_selection(args: &ActivateArgs) -> loadouts::LoadoutSelection {
     loadouts::LoadoutSelection::from_flags(&args.loadout, args.no_loadouts)
 }
@@ -5713,6 +5866,9 @@ pub(crate) struct ProjectChecks {
     pub(crate) policy: boxes::BoxPolicy,
     pub(crate) github_grants: Vec<String>,
     pub(crate) store_grants: Vec<crate::mint::StoreGrant>,
+    /// The facts the loadouts' services were judged by (BOX-241), for the
+    /// later expansion that stores the spec (BOX-244).
+    pub(crate) service_facts: mfile::expand::LoadoutServiceFacts,
 }
 
 /// The `CheckProject` step of a create from the entry `entry` of the
@@ -5738,16 +5894,63 @@ pub(crate) fn check_project(
     flag_overrides: (Vec<boxes::PortMapping>, Option<boxes::EgressPolicy>),
     prompts: ProjectPrompts,
     store: &dyn bep::store::SecretStore,
+    selected: &SelectedLoadouts,
+) -> Result<ProjectChecks, anyhow::Error> {
+    check_project_with(
+        global,
+        args,
+        project,
+        entry,
+        quic443,
+        flag_overrides,
+        prompts,
+        store,
+        selected,
+        None,
+    )
+}
+
+/// [`check_project`], with `proxy_serves` saying whether a proxy serves the
+/// box, where `None` asks the host. A test says it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments of check_project, and the proxy fact a test gives"
+)]
+pub(crate) fn check_project_with(
+    global: &GlobalArgs,
+    args: &mut ActivateArgs,
+    project: &camino::Utf8Path,
+    entry: Option<&str>,
+    quic443: Option<boxes::core::bep::Quic443>,
+    flag_overrides: (Vec<boxes::PortMapping>, Option<boxes::EgressPolicy>),
+    prompts: ProjectPrompts,
+    store: &dyn bep::store::SecretStore,
+    selected: &SelectedLoadouts,
+    proxy_serves: Option<bool>,
 ) -> Result<ProjectChecks, anyhow::Error> {
     let (port_mappings, egress) = flag_overrides;
-    let (project_bep, project_secrets, project_env, project_quic443) =
-        project_bep_and_grants(project, entry)?;
     // NET-060: the project's egress, with each field a flag names
     // replaced by the flag.
     let mut project_egress = project_egress(project, entry)?;
     let (network, port_mappings) = session_box_network(args, &mut project_egress, port_mappings)?;
     // Every later read of `args.network` sees the box's mode.
     args.network = Some(network);
+    // BOX-241, BOX-244: what decides whether a loadout's service fits the
+    // box, then the one expansion that includes the selected loadouts. The
+    // grant checks below, the mint and the stored spec read it.
+    let (_, box_zone_resolver) = creation_host(daemon_host_kind(global), args);
+    let service_facts = mfile::expand::LoadoutServiceFacts {
+        deny_all_egress: args.egress.deny_all_egress,
+        proxy_serves: proxy_serves.unwrap_or_else(|| host_proxy_absence(global).is_none()),
+        native_store_usable: store.check_available().is_ok(),
+        box_zone_resolver,
+    };
+    let selected = SelectedLoadouts {
+        service_facts,
+        ..selected.clone()
+    };
+    let (project_bep, project_secrets, project_env, project_quic443) =
+        project_bep_and_grants(project, entry, &selected)?;
     // A legacy key spelling still loads. A start with no terminal
     // prints its hint, and an interactive start logs it, so no line
     // prints before the box shell.
@@ -5760,7 +5963,33 @@ pub(crate) fn check_project(
             tracing::warn!(hint = %hint, "the project's network keys use a legacy spelling");
         }
     }
-    let egress = session_effective_egress(project_egress, egress, network.into(), &args.egress)?;
+    let mut egress =
+        session_effective_egress(project_egress, egress, network.into(), &args.egress)?;
+    // BOX-240, BOX-241: what the selected loadouts bring joins after the
+    // box's own `uses`. A service a loadout names that the box left out adds
+    // nothing, and says why in the log.
+    let loadout_expansion = session_box_expansion(project, entry, true, &selected)?;
+    if let Some(expanded) = &loadout_expansion {
+        for service in expanded
+            .loadout_services
+            .iter()
+            .filter(|s| s.left_out.is_some())
+        {
+            tracing::info!(
+                loadout = %service.loadout,
+                service = %service.service,
+                reason = service.left_out.as_deref().unwrap_or_default(),
+                "a loadout's service is left out of the box"
+            );
+        }
+        resolve_loadout_network(
+            &expanded.loadout_network,
+            &expanded.loadout_services,
+            network.into(),
+            args.egress.deny_all_egress,
+            &mut egress,
+        );
+    }
     tracing::debug!(
         egress = ?egress.policy,
         sources = ?egress.sources,
@@ -5862,6 +6091,7 @@ pub(crate) fn check_project(
         policy,
         github_grants,
         store_grants,
+        service_facts,
     })
 }
 
@@ -5932,10 +6162,15 @@ pub(crate) async fn activate_box(
             Ok::<_, anyhow::Error>((utf8_path, abs_path, port_mappings, egress))
         })
         .await?;
+    // BOX-244: the loadouts are read before the checks, so the checks see the
+    // grants and the hosts they bring.
+    let early_selected =
+        selected_loadouts_for(global, &utf8_path, options.entry.as_deref(), &args)?;
     let ProjectChecks {
         policy,
         github_grants,
         store_grants,
+        service_facts,
     } = ActivationStep::CheckProject
         .run(async {
             check_project(
@@ -5947,6 +6182,7 @@ pub(crate) async fn activate_box(
                 (port_mappings, egress),
                 ProjectPrompts::Terminal,
                 &bep::store::HostStore,
+                &early_selected,
             )
         })
         .await?;
@@ -6042,6 +6278,8 @@ pub(crate) async fn activate_box(
             let selected = SelectedLoadouts {
                 loadouts: loadouts::resolve_active_loadouts(selection, &cfg, global)?.loadouts,
                 ignore: Some(inputs.user_policy.vars().ignore().clone()),
+                // BOX-244: the facts check_project decided with.
+                service_facts,
             };
 
             // Scaffold-offer a missing `minimal.toml` only after the loadouts
@@ -8360,7 +8598,8 @@ mod tests {
         )
         .expect("write minimal.toml");
         let path = camino::Utf8Path::from_path(project.path()).expect("utf-8 path");
-        let (bep, secrets, spec_env, _) = project_bep_and_grants(path, None).expect("loads");
+        let (bep, secrets, spec_env, _) =
+            project_bep_and_grants(path, None, &SelectedLoadouts::default()).expect("loads");
         // The egress here is unset, so both runs refuse for that too. Only
         // the narrow-scope refusal depends on the acknowledgement.
         let narrow = |acknowledged: bool| {
@@ -8407,7 +8646,8 @@ mod tests {
             )
             .expect("write minimal.toml");
             let path = camino::Utf8Path::from_path(project.path()).expect("utf-8 path");
-            let (bep, secrets, spec_env, _) = project_bep_and_grants(path, None).expect("loads");
+            let (bep, secrets, spec_env, _) =
+                project_bep_and_grants(path, None, &SelectedLoadouts::default()).expect("loads");
             let egress = boxes::EgressPolicy {
                 allow_dns_hosts: Some(
                     bep::module::GITHUB
@@ -8455,7 +8695,8 @@ mod tests {
         )
         .expect("write minimal.toml");
         let path = camino::Utf8Path::from_path(project.path()).expect("utf-8 path");
-        let (bep, secrets, spec_env, _) = project_bep_and_grants(path, None).expect("loads");
+        let (bep, secrets, spec_env, _) =
+            project_bep_and_grants(path, None, &SelectedLoadouts::default()).expect("loads");
         assert_eq!(bep.steering, Some(boxes::core::bep::Steering::ProxyEnv));
         assert!(credentialed_upstream_for(false, &bep, &secrets).is_none());
         refuse_unhonourable_grants(
@@ -9068,6 +9309,296 @@ mod tests {
         assert_ne!(jtis[0], jtis[1], "each member is its own handle");
     }
 
+    // ---- BOX-240, BOX-241, BEP-109: what a selected loadout brings ----
+
+    fn network_of(
+        hosts: &[&str],
+        subnets: &[&str],
+        uses: &[&str],
+    ) -> (Vec<mfile::expand::LoadoutNetwork>, Vec<String>) {
+        (
+            vec![mfile::expand::LoadoutNetwork {
+                loadout: "tool".into(),
+                allow_dns_hosts: hosts.iter().map(|h| (*h).to_owned()).collect(),
+                allow_subnets: subnets.iter().map(|h| (*h).to_owned()).collect(),
+            }],
+            uses.iter().map(|u| (*u).to_owned()).collect(),
+        )
+    }
+
+    fn effective(hosts: &[&str], subnets: &[&str]) -> EffectiveEgress {
+        EffectiveEgress {
+            policy: Some(boxes::EgressPolicy {
+                allow_dns_hosts: Some(hosts.iter().map(|h| (*h).to_owned()).collect()),
+                allow_subnets: Some(subnets.iter().map(|h| (*h).to_owned()).collect()),
+                ..boxes::EgressPolicy::default()
+            }),
+            sources: Vec::new(),
+            service_hosts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn open_loadout_network_joins_egress_after_last_layer() {
+        let (listed, _) = network_of(
+            &["A.example", "b.example."],
+            &["10.0.0.0/8", "10.1.0.0/16"],
+            &[],
+        );
+        let mut egress = effective(&["a.example"], &["10.0.0.0/8"]);
+        resolve_loadout_network(&listed, &[], boxes::NetworkMode::OwnIp, false, &mut egress);
+        let policy = egress.policy.unwrap();
+        // An item joins unless the egress already admits it, in any case or
+        // with a trailing dot, or a listed subnet covers it.
+        assert_eq!(policy.allow_dns_hosts.unwrap(), ["a.example", "b.example."]);
+        assert_eq!(policy.allow_subnets.unwrap(), ["10.0.0.0/8"]);
+        // Both lists join with nothing listed yet.
+        let mut egress = effective(&[], &[]);
+        resolve_loadout_network(&listed, &[], boxes::NetworkMode::OwnIp, false, &mut egress);
+        let policy = egress.policy.unwrap();
+        // The second subnet is covered by the first once it joins.
+        assert_eq!(policy.allow_subnets.unwrap(), ["10.0.0.0/8"]);
+        assert!(
+            egress
+                .sources
+                .contains(&("allow_dns_hosts", EgressSource::Loadout))
+        );
+    }
+
+    #[test]
+    fn loadout_egress_item_never_widens_allow_protocols() {
+        let (listed, _) = network_of(&["a.example"], &["10.0.0.0/8"], &[]);
+        let mut egress = effective(&[], &[]);
+        egress.policy.as_mut().unwrap().allow_protocols = Some(vec![boxes::IpProto::Tcp]);
+        resolve_loadout_network(&listed, &[], boxes::NetworkMode::OwnIp, false, &mut egress);
+        assert_eq!(
+            egress.policy.unwrap().allow_protocols,
+            Some(vec![boxes::IpProto::Tcp])
+        );
+    }
+
+    #[test]
+    fn loadout_egress_lists_left_out_in_none_deny_all_and_names_only_without_name_rules() {
+        let (listed, _) = network_of(&["a.example"], &["10.0.0.0/8"], &[]);
+        // `none` and `--deny-all-egress` leave out both lists.
+        for (network, deny) in [
+            (boxes::NetworkMode::NoNet, false),
+            (boxes::NetworkMode::OwnIp, true),
+        ] {
+            let mut egress = effective(&[], &[]);
+            resolve_loadout_network(&listed, &[], network, deny, &mut egress);
+            assert_eq!(egress, effective(&[], &[]), "{network:?} {deny}");
+        }
+        // A host_ip box declares no name rule: it takes the subnets only.
+        let mut egress = effective(&[], &[]);
+        resolve_loadout_network(
+            &listed,
+            &[],
+            boxes::NetworkMode::HostNet,
+            false,
+            &mut egress,
+        );
+        let policy = egress.policy.unwrap();
+        assert_eq!(policy.allow_dns_hosts.unwrap(), Vec::<String>::new());
+        assert_eq!(policy.allow_subnets.unwrap(), ["10.0.0.0/8"]);
+    }
+
+    #[test]
+    fn subnet_covering_follows_the_prefix() {
+        let cover = |allowed: &[&str], subnet: &str| {
+            subnet_covered(
+                &allowed.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
+                subnet,
+            )
+        };
+        assert!(cover(&["0.0.0.0/0"], "10.1.2.0/24"));
+        assert!(cover(&["10.0.0.0/8"], "10.1.0.0/16"));
+        assert!(!cover(&["10.1.0.0/16"], "10.0.0.0/8"));
+        assert!(!cover(&["10.0.0.0/8"], "11.0.0.0/8"));
+        assert!(cover(&["::/0"], "fd00::/8"));
+        assert!(!cover(&["::/0"], "10.0.0.0/8"), "families never mix");
+        assert!(!cover(&["10.0.0.0/8"], "not a subnet"));
+    }
+
+    // ---- BEP-109: a selected loadout's service, through the checks ----
+
+    /// A loadout named `tool` that names `uses` in its `[network]`.
+    fn tool_loadout(uses: &str) -> boxes::core::loadout::Loadout {
+        toml::from_str(&format!("name = \"tool\"\n[network]\nuses = {uses}\n")).unwrap()
+    }
+
+    struct LoadoutCreate {
+        _project: tempfile::TempDir,
+        config: tempfile::TempDir,
+        root: camino::Utf8PathBuf,
+    }
+
+    impl LoadoutCreate {
+        fn new() -> Self {
+            let project = tempfile::tempdir().unwrap();
+            std::fs::write(
+                project.path().join(mfile::MFILE_NAME),
+                "[sessions.dev]\nloadout_mode = \"open\"\n\
+                 network = { mode = \"own_ip\", egress = { allow_dns_hosts = [\"x.example\"] }, \
+                 bep = { steering = \"proxy_env\" } }\n",
+            )
+            .unwrap();
+            let config = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(config.path().join("minimal")).unwrap();
+            let root =
+                camino::Utf8PathBuf::from_path_buf(std::fs::canonicalize(project.path()).unwrap())
+                    .unwrap();
+            Self {
+                _project: project,
+                config,
+                root,
+            }
+        }
+
+        fn rule(&self) {
+            std::fs::write(
+                self.config.path().join("minimal/config.toml"),
+                "[secret-store-rules.anthropic-oauth-token]\nauthorities = [\"api.anthropic.com\"]\n\
+                 header = \"Authorization\"\nprefix = \"Bearer \"\n",
+            )
+            .unwrap();
+        }
+
+        fn approve(&self) {
+            std::fs::write(
+                self.config.path().join("minimal/user_policy.toml"),
+                format!(
+                    "[credential-rules]\nrules = [{{ project = {:?}, credential = {{ source = \
+                     \"store\", store = \"keychain\", id = \"anthropic-oauth-token\" }}, \
+                     action = \"allow\" }}]\n",
+                    self.root
+                ),
+            )
+            .unwrap();
+        }
+
+        fn check(
+            &self,
+            loadout: boxes::core::loadout::Loadout,
+        ) -> Result<ProjectChecks, anyhow::Error> {
+            let global = crate::GlobalArgs {
+                config_dir: Some(self.config.path().to_path_buf()),
+                no_input: true,
+                ..Default::default()
+            };
+            let mut args = crate::cli::ActivateArgs::unflagged();
+            check_project_with(
+                &global,
+                &mut args,
+                &self.root,
+                Some("dev"),
+                None,
+                (Vec::new(), None),
+                ProjectPrompts::Terminal,
+                &EveryItemStore,
+                &SelectedLoadouts {
+                    loadouts: vec![loadout],
+                    ..Default::default()
+                },
+                Some(true),
+            )
+        }
+    }
+
+    #[test]
+    fn loadout_service_adds_hosts_and_derives_grant() {
+        let f = LoadoutCreate::new();
+        f.rule();
+        f.approve();
+        let checks = f
+            .check(tool_loadout("[\"anthropic-oauth-token\"]"))
+            .unwrap();
+        let hosts = checks.policy.egress.unwrap().allow_dns_hosts.unwrap();
+        assert!(hosts.contains(&"api.anthropic.com".to_owned()), "{hosts:?}");
+        assert_eq!(checks.store_grants.len(), 1);
+    }
+
+    #[test]
+    fn loadout_grant_needs_project_approval_like_any_grant() {
+        let f = LoadoutCreate::new();
+        f.rule();
+        // No terminal and no rule: refused with exit 2, naming the rule to add.
+        let err = f
+            .check(tool_loadout("[\"anthropic-oauth-token\"]"))
+            .unwrap_err();
+        let refused = err
+            .downcast_ref::<crate::credential_approval::CredentialRefusal>()
+            .expect("an approval refusal");
+        assert_eq!(refused.exit_code(), 2);
+        assert!(
+            refused.to_string().contains("anthropic-oauth-token"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn loadout_grant_missing_credential_refuses_creation() {
+        // No rule: refused with exit 3 before any approval, with the command.
+        let f = LoadoutCreate::new();
+        f.approve();
+        let err = f
+            .check(tool_loadout("[\"anthropic-oauth-token\"]"))
+            .unwrap_err();
+        let refused = err.downcast_ref::<GrantNotDelivered>().expect("exit 3");
+        assert!(
+            refused
+                .to_string()
+                .contains("min secret set anthropic-oauth-token --service anthropic-oauth-token"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn loadout_hosts_only_service_adds_hosts_and_asks_nothing() {
+        // No rule, no approval, no terminal: a hosts-only service has no
+        // grant, so nothing is checked and nothing is asked.
+        let f = LoadoutCreate::new();
+        let checks = f.check(tool_loadout("[\"claude-code\"]")).unwrap();
+        let hosts = checks.policy.egress.unwrap().allow_dns_hosts.unwrap();
+        assert!(
+            hosts.contains(&"platform.claude.com".to_owned()),
+            "{hosts:?}"
+        );
+        assert!(checks.store_grants.is_empty());
+    }
+
+    #[test]
+    fn grant_checks_mint_and_render_read_one_expansion() {
+        // The grants the checks read are the grants the stored spec holds.
+        let f = LoadoutCreate::new();
+        f.rule();
+        f.approve();
+        let selected = SelectedLoadouts {
+            loadouts: vec![tool_loadout("[\"anthropic-oauth-token\"]")],
+            ..Default::default()
+        };
+        let checked = f
+            .check(tool_loadout("[\"anthropic-oauth-token\"]"))
+            .unwrap();
+        let expanded = session_box_expansion(
+            &f.root,
+            Some("dev"),
+            true,
+            &SelectedLoadouts {
+                service_facts: checked.service_facts,
+                ..selected
+            },
+        )
+        .unwrap()
+        .expect("the entry expands");
+        assert_eq!(
+            expanded.spec["secrets"]["CLAUDE_CODE_OAUTH_TOKEN"]["id"].as_str(),
+            Some("anthropic-oauth-token")
+        );
+        assert_eq!(expanded.loadout_services.len(), 1);
+        assert!(expanded.loadout_services[0].left_out.is_none());
+    }
+
     /// The service's own grant: `CLAUDE_CODE_OAUTH_TOKEN` reading the item
     /// `anthropic-oauth-token`.
     fn service_grant() -> boxes::core::bep::SecretGrants {
@@ -9565,7 +10096,8 @@ mod tests {
             )
             .expect("write minimal.toml");
             let path = camino::Utf8Path::from_path(project.path()).expect("utf-8 path");
-            let (bep, secrets, spec_env, _) = project_bep_and_grants(path, None).expect("loads");
+            let (bep, secrets, spec_env, _) =
+                project_bep_and_grants(path, None, &SelectedLoadouts::default()).expect("loads");
             assert!(credentialed_upstream_for(false, &bep, &secrets).is_some());
             assert_eq!(bep.resolved_steering().word(), word);
             assert_eq!(bep.resolved_steering() == Steering::Both, word == "both");
@@ -9772,7 +10304,8 @@ mod tests {
         argv.extend(flags);
         let mut args = parsed_activate_args(&argv);
         let path = camino::Utf8Path::from_path(project).expect("utf-8 path");
-        let (bep, secrets, spec_env, _) = project_bep_and_grants(path, entry).expect("loads");
+        let (bep, secrets, spec_env, _) =
+            project_bep_and_grants(path, entry, &SelectedLoadouts::default()).expect("loads");
         let (port_mappings, flag_egress) = flag_network_overrides(&args).expect("flags parse");
         let mut project_egress = project_egress(path, entry).expect("egress loads");
         let (network, port_mappings) =

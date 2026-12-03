@@ -120,6 +120,21 @@ pub enum Error {
         first: String,
         second: String,
     },
+    /// A loadout's `[network]` table holds a key other than `uses` and the
+    /// two egress lists (BOX-239). Carries the loadout's file, as a message
+    /// names it, and the key. Exits 3.
+    LoadoutNetworkKey {
+        loadout_file: String,
+        key: String,
+    },
+    /// A loadout names a service that the Service Library does not hold
+    /// (BOX-239). Carries the loadout's file and the name, and the names the
+    /// library holds. Exits 3.
+    LoadoutUnknownService {
+        loadout_file: String,
+        name: String,
+        known: String,
+    },
     /// A grant that a service in `network.uses` derives has the variable
     /// name of a `client_env` entry of `[secrets]` (BEP-103). Carries the
     /// variable and the service. Exits 3.
@@ -325,6 +340,8 @@ impl Error {
             | Error::LoadoutVarConflict { .. }
             | Error::DerivedGrantConflictsWithClientEnv { .. }
             | Error::OneNameTwoDeliveries { .. }
+            | Error::LoadoutNetworkKey { .. }
+            | Error::LoadoutUnknownService { .. }
             | Error::RetiredVarKey { .. }
             | Error::VarSetTwice { .. }
             | Error::InvalidVarName { .. }
@@ -349,6 +366,8 @@ impl Error {
         match self {
             Error::LoadoutSetsLoadoutMode { .. }
             | Error::NamedLoadoutOnSealedBox { .. }
+            | Error::LoadoutNetworkKey { .. }
+            | Error::LoadoutUnknownService { .. }
             | Error::LoadoutVarConflict { .. } => false,
             Error::VarSetTwice { table, .. } => table.is_some(),
             Error::LegacyTable { legacy, .. } => legacy.is_in_project_file(),
@@ -635,6 +654,23 @@ impl fmt::Display for Error {
                 // The first layer starts a sentence. `second` is mid-sentence.
                 sentence_start(first)
             ),
+            Error::LoadoutNetworkKey { loadout_file, key } => write!(
+                f,
+                "{loadout_file} sets {key} in its [network] table. A loadout's [network] \
+                 table holds `uses` and the two egress lists `egress.allow_dns_hosts` and \
+                 `egress.allow_subnets`, and no other key. Remove {key}; a project, a box \
+                 type or your policy states a restriction."
+            ),
+            Error::LoadoutUnknownService {
+                loadout_file,
+                name,
+                known,
+            } => write!(
+                f,
+                "{loadout_file} names the service {name:?} in its [network] uses, which \
+                 Minimal does not know. Its services are {known}. Fix the name, or remove \
+                 it from uses."
+            ),
             Error::DerivedGrantConflictsWithClientEnv { variable, service } => write!(
                 f,
                 "The service {service} in network.uses gives the box a sealed secret under \
@@ -803,6 +839,8 @@ impl std::error::Error for Error {
             Error::LoadoutVarConflict { .. } => None,
             Error::DerivedGrantConflictsWithClientEnv { .. } => None,
             Error::OneNameTwoDeliveries { .. } => None,
+            Error::LoadoutNetworkKey { .. } => None,
+            Error::LoadoutUnknownService { .. } => None,
             Error::RetiredVarKey { .. } => None,
             Error::VarSetTwice { .. } => None,
             Error::InvalidVarName { .. } => None,

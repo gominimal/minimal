@@ -1957,6 +1957,8 @@ mod tests {
                 confirm: &mut no_confirm,
                 notice: &mut notice,
                 control: None,
+                organization: Path::new("/nonexistent/org.toml"),
+                ask: &mut no_ask,
             }),
         )
         .unwrap();

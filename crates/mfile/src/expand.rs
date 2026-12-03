@@ -389,6 +389,9 @@ pub struct Layers {
     /// Reads the `keychain` and `file` items of `trusted_cas`. `None`
     /// reads only `pem` items, and refuses any other.
     pub trusted_ca_resolver: Option<CaResolver>,
+    /// What the client knows of the host and the command, which decides
+    /// whether a loadout's service fits the box (BOX-241).
+    pub loadout_service_facts: LoadoutServiceFacts,
 }
 
 /// Reads the certificates that a `keychain` or `file` item of a layer's
@@ -420,6 +423,33 @@ impl std::fmt::Debug for CaResolver {
 impl PartialEq for CaResolver {
     fn eq(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// What decides whether a service that a loadout names fits the box
+/// (BOX-241). The client fills it from the command line and the host. The
+/// default takes a service everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadoutServiceFacts {
+    /// The command carries `--deny-all-egress`.
+    pub deny_all_egress: bool,
+    /// A proxy serves the box, so it can carry a grant.
+    pub proxy_serves: bool,
+    /// The host's native secret store can be used.
+    pub native_store_usable: bool,
+    /// The box's lookups go through a resolver that steers a credentialed
+    /// name to the proxy, which `dns` and `both` steering need.
+    pub box_zone_resolver: bool,
+}
+
+impl Default for LoadoutServiceFacts {
+    fn default() -> Self {
+        Self {
+            deny_all_egress: false,
+            proxy_serves: true,
+            native_store_usable: true,
+            box_zone_resolver: true,
+        }
     }
 }
 
@@ -541,6 +571,39 @@ pub struct Expansion {
     /// in service order, and each one that a declared grant of the same
     /// variable beat.
     pub derived_grants: Vec<DerivedGrant>,
+    /// The `[network]` of each selected loadout that BOX-064's gate admits,
+    /// checked and set aside (BOX-239). The spec holds none of it: the client
+    /// joins the egress lists after the last layer (BOX-240).
+    pub loadout_network: Vec<LoadoutNetwork>,
+    /// Each service that a selected loadout names, once, with whether the
+    /// box took it or left it out whole (BOX-241).
+    pub loadout_services: Vec<LoadoutService>,
+}
+
+/// A loadout's `[network]` table (BOX-239).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadoutNetwork {
+    /// The loadout's name.
+    pub loadout: String,
+    /// The hosts of `egress.allow_dns_hosts`.
+    pub allow_dns_hosts: Vec<String>,
+    /// The subnets of `egress.allow_subnets`.
+    pub allow_subnets: Vec<String>,
+}
+
+/// A service that a loadout names and what the box did with it (BOX-241).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadoutService {
+    /// The loadout that named it first.
+    pub loadout: String,
+    /// The service.
+    pub service: String,
+    /// The variable of the grant it derived, when the box took it and it has
+    /// a secret form.
+    pub grant: Option<String>,
+    /// Why the box left it out, with its hosts and its grant. `None` when the
+    /// box took it.
+    pub left_out: Option<String>,
 }
 
 /// A `[secrets]` grant that a service of `network.uses` derived (BEP-103).
@@ -623,8 +686,22 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
     };
     // BOX-179: one layer for each loadout, so each hook it declares, and
     // each value it sets, carries its name.
+    // BOX-239: a loadout's `[network]` is checked and set aside. It is no key
+    // of the layer, so BOX-048's rule for `network` does not apply to it.
+    let mut loadout_network = Vec::new();
+    let mut loadout_uses: Vec<(String, Vec<String>)> = Vec::new();
+    let mut stripped: Vec<toml::Table> = Vec::with_capacity(loadouts.len());
     for l in loadouts {
-        ordered.push((Origin::loadout(&l.name), &l.table));
+        let mut table = l.table.clone();
+        if let Some(network) = table.remove("network") {
+            let (listed, uses) = read_loadout_network(l, &network)?;
+            loadout_network.push(listed);
+            loadout_uses.push((l.name.clone(), uses));
+        }
+        stripped.push(table);
+    }
+    for (l, table) in loadouts.iter().zip(&stripped) {
+        ordered.push((Origin::loadout(&l.name), table));
     }
     ordered.push((Origin::of(Layer::Overrides), &layers.overrides));
     let client = client_config_layer(layers);
@@ -658,6 +735,16 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
     // BEP-103: each service of `network.uses` that has a secret form derives
     // one grant, before the store references take the client's authorities.
     derive_service_grants(&mut expansion)?;
+    expansion.loadout_network = loadout_network;
+    // BOX-241, BOX-243: the services that the loadouts name.
+    take_loadout_services(
+        entry,
+        &ordered,
+        loadouts,
+        &loadout_uses,
+        layers.loadout_service_facts,
+        &mut expansion,
+    )?;
     // BOX-071: the store references carry the client's authorities, so
     // the daemon projects the same `secret_grants` from the spec it
     // receives. The omitted values the digest binds are filled by the
@@ -803,6 +890,315 @@ fn derive_service_grants(expansion: &mut Expansion) -> Result<(), Error> {
             service: name,
             declared_instead: false,
         });
+    }
+    Ok(())
+}
+
+/// Reads and checks a loadout's `[network]` table (BOX-239): `uses`, and
+/// `egress` with `allow_dns_hosts` and `allow_subnets`, and no other key.
+///
+/// # Errors
+///
+/// [`Error::LoadoutNetworkKey`] and [`Error::LoadoutUnknownService`]. Both
+/// exit 3 and name the loadout.
+fn read_loadout_network(
+    loadout: &LoadoutLayer,
+    network: &toml::Value,
+) -> Result<(LoadoutNetwork, Vec<String>), Error> {
+    let file = loadout_file(&loadout.name, loadout.path.as_deref());
+    let key_error = |key: &str| Error::LoadoutNetworkKey {
+        loadout_file: file.clone(),
+        key: format!("`{key}`"),
+    };
+    let Some(network) = network.as_table() else {
+        return Err(key_error("network"));
+    };
+    let mut listed = LoadoutNetwork {
+        loadout: loadout.name.clone(),
+        ..LoadoutNetwork::default()
+    };
+    let mut uses = Vec::new();
+    for (key, value) in network {
+        match key.as_str() {
+            "uses" => {
+                let names = value
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .map(toml::Value::as_str)
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .and_then(|names| names)
+                    .ok_or_else(|| key_error("network.uses"))?;
+                for name in names {
+                    if boxes::core::services::service(name).is_none() {
+                        return Err(Error::LoadoutUnknownService {
+                            loadout_file: file.clone(),
+                            name: name.to_owned(),
+                            known: boxes::core::services::service_names().join(", "),
+                        });
+                    }
+                    uses.push(name.to_owned());
+                }
+            }
+            "egress" => {
+                let Some(egress) = value.as_table() else {
+                    return Err(key_error("network.egress"));
+                };
+                for (key, value) in egress {
+                    let list = match key.as_str() {
+                        "allow_dns_hosts" => &mut listed.allow_dns_hosts,
+                        "allow_subnets" => &mut listed.allow_subnets,
+                        other => return Err(key_error(&format!("network.egress.{other}"))),
+                    };
+                    let items = value
+                        .as_array()
+                        .map(|items| {
+                            items
+                                .iter()
+                                .map(|item| item.as_str().map(str::to_owned))
+                                .collect::<Option<Vec<_>>>()
+                        })
+                        .and_then(|items| items)
+                        .ok_or_else(|| key_error(&format!("network.egress.{key}")))?;
+                    list.extend(items);
+                }
+            }
+            other => return Err(key_error(&format!("network.{other}"))),
+        }
+    }
+    Ok((listed, uses))
+}
+
+/// Decides, for each service that a selected loadout names, whether the box
+/// takes it or leaves it out whole, with its hosts and its grant (BOX-241).
+/// A service the box takes derives its grant as the box's own `uses` does
+/// (BEP-103). Two loadouts that name one service give one decision.
+///
+/// A service is left out where:
+/// 1. a layer below the loadouts delivers the variable name of its grant, as a
+///    plain value, a `client_env` entry, or a declared or derived sealed grant;
+/// 2. the mode is `none`, or the command carries `--deny-all-egress`;
+/// 3. it would add a name to a box that can declare no name rule;
+/// 4. the host cannot carry the grant: no proxy serves the box, a native store
+///    is needed and unusable, or the steering is `dns` or `both` with no box
+///    resolver.
+///
+/// A variable of a loadout that has the name of a grant of a layer or of any
+/// loadout's service is refused first (BOX-243).
+///
+/// # Errors
+///
+/// [`Error::OneNameTwoDeliveries`] and [`Error::DerivedGrantConflictsWithClientEnv`].
+fn take_loadout_services(
+    entry: &BoxEntry,
+    ordered: &[(Origin, &toml::Table)],
+    loadouts: &[LoadoutLayer],
+    loadout_uses: &[(String, Vec<String>)],
+    facts: LoadoutServiceFacts,
+    expansion: &mut Expansion,
+) -> Result<(), Error> {
+    use boxes::core::services::{ServiceSecret, service};
+    if loadout_uses.iter().all(|(_, uses)| uses.is_empty()) {
+        return Ok(());
+    }
+    let grant_variable = |name: &str| {
+        service(name)
+            .filter(|entry| !matches!(entry.secret, ServiceSecret::None))
+            .and_then(|entry| entry.env)
+    };
+    // BOX-243: a variable of a loadout never has the name of a grant, even
+    // one that BOX-241 then leaves out.
+    let layer_grants: Vec<String> = expansion
+        .spec
+        .get("secrets")
+        .and_then(toml::Value::as_table)
+        .map(|secrets| secrets.keys().cloned().collect())
+        .unwrap_or_default();
+    let loadout_grants: Vec<(&str, &str)> = loadout_uses
+        .iter()
+        .flat_map(|(_, uses)| uses.iter())
+        .filter_map(|name| grant_variable(name).map(|variable| (variable, name.as_str())))
+        .collect();
+    for (origin, layer) in ordered.iter().filter(|(o, _)| o.layer == Layer::Loadouts) {
+        let Some(vars) = layer.get(ENV_VARS_KEY).and_then(toml::Value::as_table) else {
+            continue;
+        };
+        let name_of = origin.loadout.as_deref().unwrap_or_default();
+        let file = loadouts.iter().find(|l| l.name == name_of).map_or_else(
+            || loadout_file(name_of, None),
+            |l| loadout_file(&l.name, l.path.as_deref()),
+        );
+        for var in vars.keys() {
+            let sealed = if layer_grants.contains(var) {
+                Some(format!("a grant in [secrets] named {var}"))
+            } else {
+                loadout_grants
+                    .iter()
+                    .find(|(variable, _)| variable == var)
+                    .map(|(_, service)| format!("the service {service} that a loadout names"))
+            };
+            if let Some(sealed) = sealed {
+                return Err(Error::OneNameTwoDeliveries {
+                    name: var.clone(),
+                    plain: file.clone(),
+                    sealed,
+                });
+            }
+        }
+    }
+    // What the layers below the loadouts deliver, by variable and by layer.
+    let layer_words = |origin: &Origin| {
+        let (table, file) = var_place(entry, origin, loadouts);
+        table.map_or(file.clone(), |table| format!("{table} in {file}"))
+    };
+    let mut plain: Vec<(String, String)> = Vec::new();
+    for (origin, layer) in ordered.iter().filter(|(o, _)| o.layer != Layer::Loadouts) {
+        if let Some(vars) = layer.get(ENV_VARS_KEY).and_then(toml::Value::as_table) {
+            plain.extend(vars.keys().map(|var| (var.clone(), layer_words(origin))));
+        }
+    }
+    let secrets_layer = match expansion.report.values.get("secrets") {
+        Some(ValueOrigin::Value(origin)) => layer_words(origin),
+        _ => "a layer's [secrets]".to_owned(),
+    };
+    let mode = expansion
+        .spec
+        .get("network")
+        .and_then(|network| network.get("mode"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned);
+    let has_egress = expansion
+        .spec
+        .get("network")
+        .and_then(|network| network.get("egress"))
+        .is_some();
+    // An unset steering is `dns` (BEP-016).
+    let steering = expansion
+        .spec
+        .get("network")
+        .and_then(|network| network.get("bep"))
+        .and_then(|bep| bep.get("steering"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned);
+    let mut seen: Vec<String> = Vec::new();
+    for (loadout, uses) in loadout_uses {
+        for name in uses {
+            if seen.contains(name) {
+                continue;
+            }
+            seen.push(name.clone());
+            let Some(entry_service) = service(name) else {
+                continue;
+            };
+            let variable = grant_variable(name);
+            let mut left_out: Option<String> = None;
+            // The box's own `uses` already derived this service's grant.
+            let already = variable.is_some_and(|variable| {
+                expansion
+                    .derived_grants
+                    .iter()
+                    .any(|d| d.variable == variable && d.service == *name && !d.declared_instead)
+            });
+            if let Some(variable) = variable.filter(|_| !already) {
+                if let Some((_, layer)) = plain.iter().find(|(var, _)| var == variable) {
+                    left_out = Some(format!(
+                        "{layer} delivers {variable} as a plain value. Remove it there to take \
+                         the service from the loadout"
+                    ));
+                } else if let Some(grant) = expansion
+                    .spec
+                    .get("secrets")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|secrets| secrets.get(variable))
+                {
+                    let derived = expansion
+                        .derived_grants
+                        .iter()
+                        .any(|d| d.variable == variable && !d.declared_instead);
+                    let how = match grant.get("source").and_then(toml::Value::as_str) {
+                        Some("client_env") => "copies it from your environment",
+                        _ => "gives it as a sealed grant",
+                    };
+                    left_out = Some(if derived {
+                        format!("a service in network.uses {how} as {variable}")
+                    } else {
+                        format!("{secrets_layer} {how} as {variable}")
+                    });
+                }
+            }
+            if left_out.is_none() && (mode.as_deref() == Some("none") || facts.deny_all_egress) {
+                left_out = Some(
+                    "the box has no network, or the command carries --deny-all-egress".to_owned(),
+                );
+            }
+            if left_out.is_none() && mode.as_deref() == Some("host_ip") && has_egress {
+                left_out = Some(
+                    "a host_ip box can declare no name rule, so the service's hosts cannot join \
+                     its egress"
+                        .to_owned(),
+                );
+            }
+            if left_out.is_none() && variable.is_some() {
+                let needs_store = matches!(entry_service.secret, ServiceSecret::Store { .. });
+                if !facts.proxy_serves {
+                    left_out =
+                        Some("no proxy serves the box, so it cannot carry the grant".to_owned());
+                } else if needs_store && !facts.native_store_usable {
+                    left_out = Some("this host cannot use its native secret store".to_owned());
+                } else if matches!(steering.as_deref(), None | Some("dns" | "both"))
+                    && !facts.box_zone_resolver
+                {
+                    left_out = Some(
+                        "the steering is dns or both and this host has no box DNS resolver. Set \
+                         steering = \"proxy_env\" in a project layer to take the service"
+                            .to_owned(),
+                    );
+                }
+            }
+            let mut grant_variable_taken = None;
+            if left_out.is_none()
+                && !already
+                && let Some(variable) = variable
+            {
+                let grant = match entry_service.secret {
+                    ServiceSecret::Store { .. } => {
+                        let mut grant = toml::Table::new();
+                        grant.insert("source".to_owned(), "store".into());
+                        grant.insert("store".to_owned(), boxes::core::bep::NATIVE_STORE.into());
+                        grant.insert("id".to_owned(), entry_service.name.into());
+                        Some(grant)
+                    }
+                    ServiceSecret::Module { module } if module == "github" => {
+                        let mut grant = toml::Table::new();
+                        grant.insert("source".to_owned(), "broker".into());
+                        grant.insert(
+                            "scopes".to_owned(),
+                            toml::Value::Array(vec!["github:user-token".into()]),
+                        );
+                        Some(grant)
+                    }
+                    ServiceSecret::Module { .. } | ServiceSecret::None => None,
+                };
+                if let Some(grant) = grant
+                    && let Some(secrets) = expansion
+                        .spec
+                        .entry("secrets".to_owned())
+                        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                        .as_table_mut()
+                {
+                    secrets.insert(variable.to_owned(), toml::Value::Table(grant));
+                    grant_variable_taken = Some(variable.to_owned());
+                }
+            }
+            expansion.loadout_services.push(LoadoutService {
+                loadout: loadout.clone(),
+                service: name.clone(),
+                grant: grant_variable_taken,
+                left_out,
+            });
+        }
     }
     Ok(())
 }
@@ -1452,6 +1848,8 @@ fn fold(ordered: &[(Origin, &toml::Table)]) -> Expansion {
         report,
         ignored_sections,
         derived_grants: Vec::new(),
+        loadout_network: Vec::new(),
+        loadout_services: Vec::new(),
     }
 }
 
@@ -3081,6 +3479,8 @@ mod tests {
             report: first.report.clone(),
             ignored_sections: Vec::new(),
             derived_grants: Vec::new(),
+            loadout_network: Vec::new(),
+            loadout_services: Vec::new(),
         };
         assert_eq!(reversed.spec_bytes().expect("writes"), bytes);
     }
@@ -3359,6 +3759,8 @@ mod tests {
             report: ExpansionReport::default(),
             ignored_sections: Vec::new(),
             derived_grants: Vec::new(),
+            loadout_network: Vec::new(),
+            loadout_services: Vec::new(),
         };
         assert_eq!(bytes, only_spec.spec_bytes().expect("writes"));
         for word in [
@@ -6330,5 +6732,297 @@ mod tests {
             Some("claude")
         );
         assert!(e.derived_grants.iter().all(|g| g.declared_instead));
+    }
+
+    // ---- BOX-239 to BOX-241, BOX-243: a loadout's `[network]` table ----
+
+    fn loadout(name: &str, body: &str) -> LoadoutLayer {
+        LoadoutLayer::new(name, body.parse::<toml::Table>().expect("loadout parses"))
+    }
+
+    /// Expands the entry `dev` of `file` with `loadouts` selected.
+    #[expect(
+        clippy::panic_in_result_fn,
+        clippy::unwrap_in_result,
+        reason = "a test helper: a file that does not read is a broken test"
+    )]
+    fn expand_with_loadouts(
+        file: &str,
+        loadouts: Vec<LoadoutLayer>,
+        facts: LoadoutServiceFacts,
+    ) -> Result<Expansion, Error> {
+        let entries = crate::entry::read_entries(file.as_bytes()).expect("entries read");
+        let entry = entries.iter().find(|e| e.name == "dev").expect("entry dev");
+        let mut layers = Layers::default().with_file_defaults(
+            &toml::Table::new(),
+            entry.box_type.as_deref(),
+            &std::collections::BTreeSet::new(),
+        );
+        layers.loadouts = loadouts;
+        layers.loadout_service_facts = facts;
+        expand(entry, &layers)
+    }
+
+    const OPEN_BOX: &str = "[sessions.dev]\nloadout_mode = \"open\"\n\
+        network = { mode = \"own_ip\" }\n";
+
+    #[test]
+    fn loadout_network_table_holds_uses_and_two_egress_lists() {
+        let e = expand_with_loadouts(
+            OPEN_BOX,
+            vec![loadout(
+                "claude",
+                "[network]\nuses = [\"claude-code\"]\n[network.egress]\n\
+                 allow_dns_hosts = [\"a.example\"]\nallow_subnets = [\"10.0.0.0/8\"]\n",
+            )],
+            LoadoutServiceFacts::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            e.loadout_network,
+            [LoadoutNetwork {
+                loadout: "claude".into(),
+                allow_dns_hosts: vec!["a.example".into()],
+                allow_subnets: vec!["10.0.0.0/8".into()],
+            }]
+        );
+        // The table is no key of a layer: the spec holds none of it.
+        assert_eq!(e.spec["network"]["mode"].as_str(), Some("own_ip"));
+        assert!(e.spec["network"].get("egress").is_none());
+        assert!(e.spec["network"].get("uses").is_none());
+    }
+
+    #[test]
+    fn loadout_network_other_key_refused_exit3() {
+        for (body, key) in [
+            ("[network]\nmode = \"none\"\n", "network.mode"),
+            ("[network]\ningress = []\n", "network.ingress"),
+            ("[network.bep]\nsteering = \"dns\"\n", "network.bep"),
+            (
+                "[network.egress]\nallow_protocols = [\"tcp\"]\n",
+                "network.egress.allow_protocols",
+            ),
+            (
+                "[network.egress]\ndeny_subnets = [\"10.0.0.0/8\"]\n",
+                "network.egress.deny_subnets",
+            ),
+        ] {
+            let err = expand_with_loadouts(
+                OPEN_BOX,
+                vec![loadout("claude", body)],
+                LoadoutServiceFacts::default(),
+            )
+            .expect_err(key);
+            assert_eq!(err.exit_code(), Some(3), "{key}");
+            let text = err.to_string();
+            assert!(text.contains("the loadout `claude`"), "{text}");
+            assert!(text.contains(key), "{text}");
+        }
+    }
+
+    #[test]
+    fn loadout_unknown_service_refused_exit3() {
+        let err = expand_with_loadouts(
+            OPEN_BOX,
+            vec![loadout("claude", "[network]\nuses = [\"openai\"]\n")],
+            LoadoutServiceFacts::default(),
+        )
+        .expect_err("unknown");
+        assert_eq!(err.exit_code(), Some(3));
+        let text = err.to_string();
+        assert!(
+            text.contains("the loadout `claude`") && text.contains("openai"),
+            "{text}"
+        );
+        assert!(text.contains("github"), "{text}");
+    }
+
+    #[test]
+    fn non_open_loadout_mode_ignores_loadout_network() {
+        // A sealed box applies no loadout, so even a loadout whose table
+        // would be refused is not read.
+        let e = expand_with_loadouts(
+            "[sessions.dev]\nloadout_mode = \"sealed\"\nnetwork = { mode = \"own_ip\" }\n",
+            vec![loadout(
+                "claude",
+                "[network]\nmode = \"none\"\nuses = [\"github\"]\n",
+            )],
+            LoadoutServiceFacts::default(),
+        )
+        .unwrap();
+        assert!(e.loadout_network.is_empty());
+        assert!(e.loadout_services.is_empty());
+        assert!(e.spec.get("secrets").is_none());
+    }
+
+    #[test]
+    fn loadout_service_resolves_like_box_uses_or_is_left_out() {
+        let claude = || {
+            loadout(
+                "claude",
+                "[network]\nuses = [\"anthropic-oauth-token\", \"claude-code\"]\n",
+            )
+        };
+        // Taken: the grant is derived as the box's own `uses` derives it, and
+        // a hosts-only service derives none.
+        let e =
+            expand_with_loadouts(OPEN_BOX, vec![claude()], LoadoutServiceFacts::default()).unwrap();
+        assert_eq!(
+            e.spec["secrets"]["CLAUDE_CODE_OAUTH_TOKEN"]["id"].as_str(),
+            Some("anthropic-oauth-token")
+        );
+        let summary: Vec<_> = e
+            .loadout_services
+            .iter()
+            .map(|s| (s.service.as_str(), s.grant.as_deref(), s.left_out.is_some()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (
+                    "anthropic-oauth-token",
+                    Some("CLAUDE_CODE_OAUTH_TOKEN"),
+                    false
+                ),
+                ("claude-code", None, false)
+            ]
+        );
+        // Left out whole where the mode is none, or --deny-all-egress.
+        let none = "[sessions.dev]\nloadout_mode = \"open\"\nnetwork = { mode = \"none\" }\n";
+        let e = expand_with_loadouts(none, vec![claude()], LoadoutServiceFacts::default()).unwrap();
+        assert!(e.spec.get("secrets").is_none());
+        assert!(e.loadout_services.iter().all(|s| s.left_out.is_some()));
+        let deny = LoadoutServiceFacts {
+            deny_all_egress: true,
+            ..LoadoutServiceFacts::default()
+        };
+        let e = expand_with_loadouts(OPEN_BOX, vec![claude()], deny).unwrap();
+        assert!(e.spec.get("secrets").is_none());
+        assert!(e.loadout_services.iter().all(|s| s.left_out.is_some()));
+    }
+
+    #[test]
+    fn loadout_grant_yields_to_layer_that_delivers_the_name() {
+        let claude = || loadout("claude", "[network]\nuses = [\"anthropic-oauth-token\"]\n");
+        for (file, how) in [
+            (
+                "[sessions.dev]\nloadout_mode = \"open\"\nnetwork = { mode = \"own_ip\" }\n\
+                 [sessions.dev.env_vars]\nCLAUDE_CODE_OAUTH_TOKEN = \"plain\"\n",
+                "plain value",
+            ),
+            (
+                "[sessions.dev]\nloadout_mode = \"open\"\nnetwork = { mode = \"own_ip\" }\n\
+                 [sessions.dev.secrets.CLAUDE_CODE_OAUTH_TOKEN]\nsource = \"client_env\"\n",
+                "your environment",
+            ),
+            (
+                "[sessions.dev]\nloadout_mode = \"open\"\nnetwork = { mode = \"own_ip\" }\n\
+                 [sessions.dev.secrets.CLAUDE_CODE_OAUTH_TOKEN]\nsource = \"store\"\n\
+                 store = \"keychain\"\nid = \"mine\"\n",
+                "sealed grant",
+            ),
+        ] {
+            let e =
+                expand_with_loadouts(file, vec![claude()], LoadoutServiceFacts::default()).unwrap();
+            let left = e.loadout_services[0].left_out.as_deref().expect("left out");
+            assert!(left.contains(how), "{left}");
+            assert!(left.contains("[sessions.dev]"), "names the layer: {left}");
+            // The layer's own value stands.
+            assert_ne!(
+                e.spec
+                    .get("secrets")
+                    .and_then(|s| s.get("CLAUDE_CODE_OAUTH_TOKEN"))
+                    .and_then(|g| g.get("id"))
+                    .and_then(toml::Value::as_str),
+                Some("anthropic-oauth-token")
+            );
+        }
+    }
+
+    #[test]
+    fn loadout_service_left_out_where_host_cannot_carry_grant() {
+        let claude = || loadout("claude", "[network]\nuses = [\"anthropic-oauth-token\"]\n");
+        for facts in [
+            LoadoutServiceFacts {
+                proxy_serves: false,
+                ..LoadoutServiceFacts::default()
+            },
+            LoadoutServiceFacts {
+                native_store_usable: false,
+                ..LoadoutServiceFacts::default()
+            },
+        ] {
+            let e = expand_with_loadouts(OPEN_BOX, vec![claude()], facts).unwrap();
+            assert!(e.loadout_services[0].left_out.is_some(), "{facts:?}");
+            assert!(e.spec.get("secrets").is_none());
+        }
+        // `dns` steering with no box resolver.
+        let dns = "[sessions.dev]\nloadout_mode = \"open\"\n\
+                   network = { mode = \"own_ip\", bep = { steering = \"dns\" } }\n";
+        let facts = LoadoutServiceFacts {
+            box_zone_resolver: false,
+            ..LoadoutServiceFacts::default()
+        };
+        let e = expand_with_loadouts(dns, vec![claude()], facts).unwrap();
+        let left = e.loadout_services[0].left_out.as_deref().expect("left out");
+        assert!(left.contains("proxy_env"), "{left}");
+        // A hosts-only service needs no grant, so the same host takes it.
+        let hosts = loadout("h", "[network]\nuses = [\"claude-code\"]\n");
+        let e = expand_with_loadouts(dns, vec![hosts], facts).unwrap();
+        assert!(e.loadout_services[0].left_out.is_none());
+    }
+
+    #[test]
+    fn loadout_service_left_out_for_box_without_name_rules() {
+        let host_ip = "[sessions.dev]\nloadout_mode = \"open\"\n\
+                       network = { mode = \"host_ip\", egress = { allow_dns_hosts = [\"a.example\"] } }\n";
+        let e = expand_with_loadouts(
+            host_ip,
+            vec![loadout("claude", "[network]\nuses = [\"claude-code\"]\n")],
+            LoadoutServiceFacts::default(),
+        )
+        .unwrap();
+        let left = e.loadout_services[0].left_out.as_deref().expect("left out");
+        assert!(left.contains("no name rule"), "{left}");
+    }
+
+    #[test]
+    fn two_loadouts_naming_one_service_give_one_grant() {
+        let uses = "[network]\nuses = [\"anthropic-oauth-token\"]\n";
+        let e = expand_with_loadouts(
+            OPEN_BOX,
+            vec![loadout("a", uses), loadout("b", uses)],
+            LoadoutServiceFacts::default(),
+        )
+        .unwrap();
+        assert_eq!(e.loadout_services.len(), 1);
+        assert_eq!(e.spec["secrets"].as_table().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn loadout_variable_named_like_grant_refused_exit3() {
+        // A variable of a loadout named like a grant of a layer.
+        let err = expand_with_loadouts(
+            "[sessions.dev]\nloadout_mode = \"open\"\nnetwork = { mode = \"own_ip\" }\n\
+             [sessions.dev.secrets.TOKEN]\nsource = \"client_env\"\n",
+            vec![loadout("l", "[env_vars]\nTOKEN = \"x\"\n")],
+            LoadoutServiceFacts::default(),
+        )
+        .expect_err("refused");
+        assert_eq!(err.exit_code(), Some(3));
+        // Or like the grant of any loadout's service, even one that would be
+        // left out.
+        let none = "[sessions.dev]\nloadout_mode = \"open\"\nnetwork = { mode = \"none\" }\n";
+        let err = expand_with_loadouts(
+            none,
+            vec![
+                loadout("a", "[network]\nuses = [\"github\"]\n"),
+                loadout("b", "[env_vars]\nGH_TOKEN = \"x\"\n"),
+            ],
+            LoadoutServiceFacts::default(),
+        )
+        .expect_err("refused");
+        assert_eq!(err.exit_code(), Some(3));
+        assert!(err.to_string().contains("GH_TOKEN"), "{err}");
     }
 }

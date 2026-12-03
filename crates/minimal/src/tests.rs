@@ -4168,13 +4168,15 @@ async fn start_typed_session_entry_stores_its_own_body() {
 
     // The activation grants dev's own secret.
     let (_, secrets, _, _) =
-        crate::project_bep_and_grants(root, Some("dev")).expect("the project loads");
+        crate::project_bep_and_grants(root, Some("dev"), &crate::SelectedLoadouts::default())
+            .expect("the project loads");
     assert_eq!(
         secrets.keys().map(ToString::to_string).collect::<Vec<_>>(),
         vec!["DEV_TOKEN".to_owned()]
     );
     let (_, secrets, _, _) =
-        crate::project_bep_and_grants(root, Some("default")).expect("the project loads");
+        crate::project_bep_and_grants(root, Some("default"), &crate::SelectedLoadouts::default())
+            .expect("the project loads");
     assert!(secrets.is_empty(), "default has no secret: {secrets:?}");
 
     // The `default` entry keeps its own body.
@@ -18302,6 +18304,7 @@ lifecycle_hooks = [{ on_activate = { type = "inline", value = "echo project" } }
             "[[lifecycle_hooks]]\non_activate = { type = \"inline\", value = \"echo rust\" }\n",
         )],
         ignore: None,
+        ..Default::default()
     };
     let expanded = crate::session_box_expansion(root, None, true, &selected)
         .expect("the entry expands")
@@ -18377,6 +18380,7 @@ lifecycle_hooks = [{ on_activate = { type = "inline", value = "echo project" } }
             "[[lifecycle_hooks]]\non_activate = { type = \"inline\", value = \"echo rust\" }\n",
         )],
         ignore: None,
+        ..Default::default()
     };
     let expanded = crate::session_box_expansion(root, None, true, &selected)
         .expect("the entry expands")
@@ -18482,6 +18486,7 @@ env_vars = { PROJECT = "yes" }
             "packages = [\"ripgrep\"]\nenv_vars = { RUST_LOG = \"debug\" }\n",
         )],
         ignore: None,
+        ..Default::default()
     };
     let start = parsed_start(&["min", "box", "start"]);
     let StartPlan::Session { args, options, .. } =
@@ -18540,6 +18545,7 @@ fn conflicting_loadout_var_refused_before_create() {
     let mut selected = crate::SelectedLoadouts {
         loadouts: vec![named_loadout("ed", "env_vars = { EDITOR = \"vi\" }\n")],
         ignore: None,
+        ..Default::default()
     };
     let error = crate::session_box_expansion(root, None, true, &selected)
         .expect_err("the loadout conflicts with the entry");
@@ -18648,6 +18654,7 @@ fn loadout_0_7_vars_read_as_env_vars_with_hint() {
         let selected = crate::SelectedLoadouts {
             loadouts: active.loadouts,
             ignore: None,
+            ..Default::default()
         };
         let expanded = crate::session_box_expansion(&root, None, true, &selected)
             .unwrap_or_else(|e| panic!("{selection:?}: the entry expands: {e:#}"))
@@ -21872,7 +21879,8 @@ async fn box_spec_bare_reads_defaults_network_bep_matches_start_projection() {
     );
     let path = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 path");
     let (start_bep, start_secrets, _, start_quic443) =
-        crate::project_bep_and_grants(path, Some("one")).expect("the start projection");
+        crate::project_bep_and_grants(path, Some("one"), &crate::SelectedLoadouts::default())
+            .expect("the start projection");
     assert_eq!(
         start_bep.steering,
         Some(boxes::core::bep::Steering::ProxyEnv)
@@ -22234,6 +22242,7 @@ async fn box_spec_entry_folds_selected_loadouts_as_start() {
         .expect("the loadout resolves")
         .loadouts,
         ignore: None,
+        ..Default::default()
     };
     let start = crate::session_box_expansion(root, Some("default"), true, &selected)
         .expect("the entry expands")
@@ -22779,6 +22788,7 @@ on_detach = { type = "external", value = "./cleanup.sh" }
 "#,
         )],
         ignore: None,
+        ..Default::default()
     };
     let expanded = crate::session_box_expansion(root, None, true, &selected)
         .expect("the entry expands")
@@ -30633,6 +30643,7 @@ fn task_entry_takes_its_loadouts_trusted_cas() {
             &format!("trusted_cas = [{{ pem = '''\n{}''' }}]\n", ca.pem),
         )],
         ignore: None,
+        ..Default::default()
     };
     let expanded = crate::task_box_entry(root_path, "check", true, &selected, None)
         .expect("the task entry expands")
@@ -30688,6 +30699,7 @@ fn no_project_box_trusts_client_and_loadout_cas() {
             ),
         )],
         ignore: None,
+        ..Default::default()
     };
     let dir_path = camino::Utf8Path::from_path(dir.path()).expect("a UTF-8 path");
 

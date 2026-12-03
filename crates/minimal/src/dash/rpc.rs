@@ -1066,6 +1066,7 @@ fn put_picked_entry_with(
         (Vec::new(), None),
         crate::ProjectPrompts::Dashboard,
         store,
+        &picked.selected,
     )?;
     request.config.network = args.network_mode().into();
     request.config.policy = checks.policy;
@@ -1077,6 +1078,11 @@ fn put_picked_entry_with(
         store_grants = checks.store_grants.len(),
         "dashboard create: the request takes the entry's network and secret settings"
     );
+    // BOX-244: the stored spec reads the expansion the checks read.
+    let selected = crate::SelectedLoadouts {
+        service_facts: checks.service_facts,
+        ..picked.selected.clone()
+    };
     crate::put_session_entry(
         request,
         contribution,
@@ -1085,7 +1091,7 @@ fn put_picked_entry_with(
             project_root: upload_root,
             entry: Some(&entry),
             box_name: box_name.as_deref(),
-            selected: &picked.selected,
+            selected: &selected,
             global: picked.global.as_ref(),
         },
     )?;
@@ -2159,6 +2165,7 @@ mod tests {
             flags,
             crate::ProjectPrompts::Terminal,
             &crate::EveryItemStore,
+            &crate::SelectedLoadouts::default(),
         )
         .expect("min box start dev passes its project checks");
         let mut started = fresh(args.network_mode().into(), checks.policy);

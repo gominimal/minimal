@@ -468,7 +468,11 @@ fn project_rows(global: &GlobalArgs, args: &BoxSpecArgs, out: &mut Vec<u8>) -> a
         .with_context(|| format!("Cannot resolve the project path {}.", project.display()))?;
     let utf8_project = camino::Utf8Path::from_path(&absolute)
         .ok_or_else(|| anyhow::anyhow!("The project path {} is not UTF-8.", project.display()))?;
-    let (bep, secrets, quic443) = match crate::project_bep_and_grants(utf8_project, None) {
+    let (bep, secrets, quic443) = match crate::project_bep_and_grants(
+        utf8_project,
+        None,
+        &crate::SelectedLoadouts::default(),
+    ) {
         Ok((bep, secrets, _, quic443)) => (bep, secrets, quic443),
         // A project with several session entries and none named `default`
         // still gets its preview: the bare form never refuses for that
@@ -1203,6 +1207,7 @@ fn expand_entry(
                 .ignore()
                 .clone(),
         ),
+        service_facts: mfile::expand::LoadoutServiceFacts::default(),
     };
     let loadout_layers = selected.layers()?;
     for layer in &loadout_layers {
