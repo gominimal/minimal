@@ -321,6 +321,7 @@ fn build_record(
         // BEP-007: the grants' sealed values ride the record, so every host
         // launch of the box, after a daemon restart included, places them.
         sealed_deliveries: config.sealed_deliveries,
+        infrastructure_cas: Vec::new(),
         box_type: Some(box_type.to_string()),
         parent,
         attrs: config.attrs,
@@ -5201,15 +5202,25 @@ impl BoxManager {
         // BEP-011: the proxy's interception anchor joins the stored spec's
         // `infrastructure_cas`, after the digest check: the projection
         // never holds it. Every launch of the box reads it from there.
+        // A create with no spec keeps the anchor on the record instead.
         let mut spec = spec;
-        if let (Some(spec), Some(anchor)) =
-            (spec.as_mut(), interception_anchor(&config, proxy_serves))
-        {
-            add_infrastructure_ca(spec, anchor);
-            tracing::debug!(
-                session_name,
-                "added the Box Egress Proxy's root to the stored spec's infrastructure_cas"
-            );
+        let mut record_cas = Vec::new();
+        match (spec.as_mut(), interception_anchor(&config, proxy_serves)) {
+            (Some(spec), Some(anchor)) => {
+                add_infrastructure_ca(spec, anchor);
+                tracing::debug!(
+                    session_name,
+                    "added the Box Egress Proxy's root to the stored spec's infrastructure_cas"
+                );
+            }
+            (None, Some(anchor)) => {
+                record_cas.push(anchor);
+                tracing::debug!(
+                    session_name,
+                    "kept the Box Egress Proxy's root on the record of a box with no spec"
+                );
+            }
+            (_, None) => {}
         }
         let spec = match spec.as_ref().map(spec_bytes).transpose() {
             Ok(spec) => spec,
@@ -5303,6 +5314,7 @@ impl BoxManager {
         };
         let mut record =
             build_record(config, username, boxes::BoxState::Pending, box_type, parent)?;
+        record.infrastructure_cas = record_cas;
         naming.stamp(&mut record);
         tracing::Span::current().record("box_type", box_type);
         let project_root = record.project_root.clone();

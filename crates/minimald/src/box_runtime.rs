@@ -921,10 +921,13 @@ pub(crate) const BOX_CAS: &str = "/etc/ssl/certs/minimal-box-cas.pem";
 /// The CAs a host launch of the box adds to the box's trust store
 /// (BEP-011), each PEM-encoded: the stored spec's `trusted_cas`, then its
 /// `infrastructure_cas`, which holds the proxy's root for a box the create
-/// gave one. Empty for a box with no spec, or a spec with neither list.
-pub(crate) fn launch_trust_cas(spec: Option<&mfile::spec::BoxSpec>) -> Vec<String> {
+/// gave one. A box with no spec takes the record's `infrastructure_cas`.
+pub(crate) fn launch_trust_cas(
+    record: &boxes::Record,
+    spec: Option<&mfile::spec::BoxSpec>,
+) -> Vec<String> {
     let Some(spec) = spec else {
-        return Vec::new();
+        return record.infrastructure_cas.clone();
     };
     spec.trusted_cas
         .iter()
@@ -2804,6 +2807,7 @@ mod proxy_env_tests {
             host_row_bound: false,
             bound_ports: std::collections::BTreeSet::new(),
             sealed_deliveries: Vec::new(),
+            infrastructure_cas: Vec::new(),
             ends_with_run: false,
             box_type: None,
             parent: None,

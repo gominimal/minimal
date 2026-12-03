@@ -1535,6 +1535,14 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sealed_deliveries: Vec<SealedDelivery>,
 
+    /// The CAs the box's provider added for a box created with no spec
+    /// (BEP-011), each PEM-encoded: the Box Egress Proxy's interception
+    /// anchor. A box with a stored spec holds them in the spec's
+    /// `infrastructure_cas` instead. Every host launch adds them to the
+    /// box's trust store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub infrastructure_cas: Vec<String>,
+
     /// The Box Type this box was created as (BOX-001): the type the
     /// creating verb names: [`SESSION_BOX_TYPE`] for every box
     /// `min session activate` creates, and [`TASK_BOX_TYPE`] for every box
@@ -3024,6 +3032,7 @@ mod tests {
             // No run ever minted these records, so none ends with one.
             ends_with_run: false,
             sealed_deliveries: Vec::new(),
+            infrastructure_cas: Vec::new(),
             box_type: None,
             parent: None,
             project_root: None,

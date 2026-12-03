@@ -157,7 +157,7 @@ impl BoxActor {
                 .to_path_buf(),
             // BEP-011: the CAs the stored spec names, for the box's own
             // trust store and, on a microVM, the VM's.
-            trust_cas: box_runtime::launch_trust_cas(spec.spec.as_deref()),
+            trust_cas: box_runtime::launch_trust_cas(record, spec.spec.as_deref()),
             system_cas: box_runtime::launch_system_cas(record, spec.spec.as_deref()),
             // The spec the box starts from; its entrypoint is the launch's
             // first process.

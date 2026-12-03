@@ -14700,6 +14700,7 @@ fn build_record(mode: boxes::NetworkMode, egress: Option<boxes::EgressPolicy>) -
         bound_ports: std::collections::BTreeSet::new(),
         ends_with_run: false,
         sealed_deliveries: Vec::new(),
+        infrastructure_cas: Vec::new(),
         box_type: None,
         parent: None,
         project_root: None,

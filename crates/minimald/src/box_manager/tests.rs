@@ -2690,7 +2690,8 @@ async fn stored_spec_json(mngr: &BoxManagerHandle, id: SessionId) -> serde_json_
 /// spec's `infrastructure_cas`, in canonical PEM, when the box declares a
 /// credentialed upstream, its steering is not `off`, and the root passed
 /// the published-root check. Every launch reads it from there, so the
-/// record keeps no copy. Any other box gets no anchor.
+/// record keeps no copy. A create with no spec keeps the anchor on the
+/// record instead. Any other box gets no anchor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_stored_spec_carries_the_interception_anchor() {
     use crate::trust_store::tests::{ROOT_FIXTURE, ROOT_FIXTURE_MIXED};
@@ -2731,15 +2732,15 @@ async fn the_stored_spec_carries_the_interception_anchor() {
     );
     assert!(stored.get("trusted_cas").is_none(), "{stored}");
     let spec: mfile::spec::BoxSpec = serde_json_lenient::from_value(stored).unwrap();
-    assert_eq!(
-        crate::box_runtime::launch_trust_cas(Some(&spec)),
-        [ROOT_FIXTURE]
-    );
     let record = mngr
         .get_record(BoxKeyPredicate::Id(id))
         .await
         .unwrap()
         .expect("the created box has a record");
+    assert_eq!(
+        crate::box_runtime::launch_trust_cas(&record, Some(&spec)),
+        [ROOT_FIXTURE]
+    );
     assert!(
         crate::box_runtime::launch_system_cas(&record, Some(&spec)).is_empty(),
         "the anchor never joins the VM's own store"
@@ -2747,6 +2748,28 @@ async fn the_stored_spec_carries_the_interception_anchor() {
     let wire = serde_json_lenient::to_string(&record).unwrap();
     assert!(!wire.contains("root_certificate"), "{wire}");
     assert!(!wire.contains("BEGIN CERTIFICATE"), "{wire}");
+
+    // A create with no spec, such as an interactive `min task run`, keeps
+    // the anchor on the record, and its launches read it from there.
+    let id = mngr
+        .create_box_with_spec(
+            created(grant_policy(Steering::ProxyEnv), Some(ROOT_FIXTURE)),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let record = mngr
+        .get_record(BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the created box has a record");
+    assert_eq!(record.infrastructure_cas, [ROOT_FIXTURE]);
+    assert_eq!(
+        crate::box_runtime::launch_trust_cas(&record, None),
+        [ROOT_FIXTURE]
+    );
 
     // Steering `off`, a box with no grant, and a create with no root get
     // no anchor.
@@ -2871,8 +2894,13 @@ async fn create_refuses_client_cas_the_daemon_does_not_take() {
     let stored = stored_spec_json(&mngr, id).await;
     assert_eq!(stored, trusted);
     let spec: mfile::spec::BoxSpec = serde_json_lenient::from_value(stored).unwrap();
+    let record = mngr
+        .get_record(BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the created box has a record");
     assert_eq!(
-        crate::box_runtime::launch_trust_cas(Some(&spec)),
+        crate::box_runtime::launch_trust_cas(&record, Some(&spec)),
         [ROOT_FIXTURE]
     );
 }

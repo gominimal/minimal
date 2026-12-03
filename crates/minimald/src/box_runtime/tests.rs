@@ -7805,17 +7805,28 @@ fn launch_cas_come_from_the_stored_spec() {
         ..trusting.clone()
     };
 
-    assert!(launch_trust_cas(None).is_empty());
-    assert!(launch_trust_cas(Some(&plain)).is_empty());
-    let cas = launch_trust_cas(Some(&trusting));
+    let mut record = stored_record(boxes::SessionId::nil());
+    assert!(launch_trust_cas(&record, None).is_empty());
+    assert!(launch_trust_cas(&record, Some(&plain)).is_empty());
+    let cas = launch_trust_cas(&record, Some(&trusting));
     assert_eq!(cas, ["trusted"]);
     assert_eq!(
         launch_trust_env(!cas.is_empty(), false),
         vec![("NODE_EXTRA_CA_CERTS".to_string(), BOX_CAS.to_string())]
     );
-    assert_eq!(launch_trust_cas(Some(&anchored)), ["trusted", "anchor"]);
+    assert_eq!(
+        launch_trust_cas(&record, Some(&anchored)),
+        ["trusted", "anchor"]
+    );
+    // A box with no spec takes the anchor its record holds.
+    record.infrastructure_cas = vec![ca("anchor").pem];
+    assert_eq!(launch_trust_cas(&record, None), ["anchor"]);
+    assert_eq!(
+        launch_trust_cas(&record, Some(&plain)),
+        Vec::<String>::new()
+    );
+    record.infrastructure_cas.clear();
 
-    let mut record = stored_record(boxes::SessionId::nil());
     assert!(
         launch_system_cas(&record, Some(&anchored)).is_empty(),
         "a nested box adds nothing around itself"
@@ -8643,6 +8654,7 @@ fn stored_record(parent: boxes::SessionId) -> boxes::Record {
         host_row_bound: false,
         bound_ports: std::collections::BTreeSet::new(),
         sealed_deliveries: Vec::new(),
+        infrastructure_cas: Vec::new(),
         ends_with_run: false,
         box_type: None,
         parent: Some(parent),
