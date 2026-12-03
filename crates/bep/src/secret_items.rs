@@ -7,8 +7,8 @@
 //! [`SessionItems`] is the user's Secret Service on the session bus.
 //! [`MemoryItems`] holds items in memory, for tests.
 //! [`HostItems`](crate::host_items::HostItems) is what a command uses: the
-//! user's Secret Service, and Minimal's sealed store
-//! ([`sealed_items`](crate::sealed_items)) on a host that has none.
+//! user's Secret Service, and Minimal's encrypted file store
+//! ([`age_items`](crate::age_items)) on a host that has none.
 //!
 //! No call unlocks a keyring or shows a prompt. A search returns the paths
 //! of locked and unlocked items apart, a secret is read from an unlocked
@@ -46,13 +46,9 @@ pub enum Cause {
     /// Secret Service answers, and it has no default collection to take a
     /// new item. Only [`store`](Items::store) ends this way.
     NoCollection(String),
-    /// This host has no Secret Service, and Minimal's sealed store has no
-    /// key it may use. The text is the whole refusal, for the person: why
-    /// no store is usable, and the setting that chooses one.
-    NoStore(String),
-    /// Minimal's sealed store failed: a file of it is damaged or belongs to
-    /// another user, or the TPM did not unseal its key.
-    Sealed(String),
+    /// Minimal's encrypted file store failed: a file of it is damaged or
+    /// belongs to another user, or the TPM did not unseal its key.
+    Files(String),
     /// Secret Service did not answer in this time. No prompt is ever
     /// waiting, so the provider is stuck. A [`store`](Items::store) or a
     /// [`clear`](Items::clear) that ends this way sends nothing more, but
@@ -89,8 +85,7 @@ impl std::fmt::Display for Cause {
             | Self::Unreachable(detail)
             | Self::NoProvider(detail)
             | Self::NoCollection(detail)
-            | Self::NoStore(detail)
-            | Self::Sealed(detail)
+            | Self::Files(detail)
             | Self::Unsettled(detail)
             | Self::Other(detail) => f.write_str(detail),
             Self::NoAnswer(timeout) => {
@@ -109,11 +104,10 @@ impl std::fmt::Display for Cause {
 pub enum Place {
     /// The user's Secret Service.
     SecretService,
-    /// Minimal's sealed store, whose key the TPM seals.
-    SealedTpm,
-    /// Minimal's sealed store, whose key is in a file that nothing
-    /// protects.
-    SealedFile,
+    /// Minimal's encrypted file store, whose key the TPM seals.
+    FileStoreTpm,
+    /// Minimal's encrypted file store, whose key is in a file beside it.
+    FileStoreFile,
 }
 
 impl Place {
@@ -122,28 +116,58 @@ impl Place {
     pub const fn name(self) -> &'static str {
         match self {
             Self::SecretService => "secret-service",
-            Self::SealedTpm => "sealed-tpm",
-            Self::SealedFile => "sealed-file",
+            Self::FileStoreTpm => "file-store-tpm",
+            Self::FileStoreFile => "file-store-file",
         }
     }
 
     /// The place with this [`name`](Self::name).
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
-        [Self::SecretService, Self::SealedTpm, Self::SealedFile]
+        [Self::SecretService, Self::FileStoreTpm, Self::FileStoreFile]
             .into_iter()
             .find(|place| place.name() == name)
     }
+
+    /// Whether the place is Minimal's encrypted file store.
+    #[must_use]
+    pub const fn is_file_store(self) -> bool {
+        !matches!(self, Self::SecretService)
+    }
+
+    /// How the store's key is held, as the words after the store's name.
+    /// Empty for Secret Service.
+    const fn key(self) -> &'static str {
+        match self {
+            Self::SecretService => "",
+            Self::FileStoreTpm => ", with its key sealed by the TPM",
+            Self::FileStoreFile => ", with its key in a file beside it",
+        }
+    }
+
+    /// The place as a message names it after "in" or "from", with the
+    /// directory of the encrypted file store.
+    #[must_use]
+    pub fn in_dir(self, dir: &std::path::Path) -> String {
+        match self {
+            Self::SecretService => self.to_string(),
+            place => format!(
+                "the encrypted file store in {}{}",
+                dir.display(),
+                place.key()
+            ),
+        }
+    }
 }
 
-/// The place as a message for a person names it, after "in" or "from".
+/// The place as a message for a person names it, after "in" or "from",
+/// where the message does not know the store's directory.
 impl std::fmt::Display for Place {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::SecretService => "Secret Service",
-            Self::SealedTpm => "the Minimal sealed store, under a key that the TPM seals",
-            Self::SealedFile => "the Minimal sealed store, under a key in an unprotected file",
-        })
+        match self {
+            Self::SecretService => f.write_str("Secret Service"),
+            place => write!(f, "the encrypted file store{}", place.key()),
+        }
     }
 }
 
@@ -205,6 +229,23 @@ pub trait Items {
         };
         let held = self.attribute_values(attributes, key)?;
         Ok((!held.is_empty()).then_some(Place::SecretService))
+    }
+
+    /// [`lookup`](Items::lookup), for a caller that must not take "no
+    /// item" for an answer while a store that can hold the item was not
+    /// asked. The proxy's key store is one: a key that looks missing must
+    /// not be made again while the keyring that can hold it is out of
+    /// reach.
+    ///
+    /// # Errors
+    ///
+    /// As [`lookup`](Items::lookup). Where no store holds the item and one
+    /// of them was not asked, the error is why that one was not asked.
+    fn lookup_everywhere(
+        &self,
+        attributes: &[(&str, &str)],
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, Cause> {
+        self.lookup(attributes)
     }
 }
 

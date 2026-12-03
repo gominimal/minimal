@@ -4,8 +4,8 @@
 //! [`SecretService`] generates each proxy key as a software P-256 key and
 //! holds its private half in the host's items
 //! ([`host_items`](crate::host_items)), as [`signin`](crate::signin) holds
-//! the sign-in: in Secret Service, or in Minimal's sealed store on a host
-//! that has no Secret Service. Each item has one attribute, `service`,
+//! the sign-in: in Secret Service, or in Minimal's encrypted file store on
+//! a host that has no Secret Service. Each item has one attribute, `service`,
 //! whose value is the role's label in its slot (see [`Role::slot_label`]).
 //! Neither store holds a key non-exportable or has a control per program,
 //! so a program running as the proxy's user can read these keys. Each key
@@ -38,8 +38,8 @@ pub struct SecretService<I = HostItems> {
 }
 
 impl SecretService {
-    /// The store in the user's Secret Service, or in Minimal's sealed
-    /// store on a host that has no Secret Service.
+    /// The store in the user's Secret Service, or in Minimal's encrypted
+    /// file store on a host that has no Secret Service.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -54,12 +54,16 @@ impl<I: Items> SecretService<I> {
         Self { items }
     }
 
-    /// The private half held for `role` in `slot`, or `None`.
+    /// The private half held for `role` in `slot`, or `None`. On a host
+    /// whose Secret Service this session cannot reach, `None` is the
+    /// answer only when the encrypted file store holds the key. Otherwise
+    /// the answer is [`KeyError::Unreachable`], because a keyring out of
+    /// reach can hold the key (BEP-089).
     fn lookup(&self, role: Role, slot: Slot) -> Result<Option<SecretKey>, KeyError> {
         let label = role.slot_label(slot);
         let Some(held) = self
             .items
-            .lookup(&[(ATTRIBUTE, &label)])
+            .lookup_everywhere(&[(ATTRIBUTE, &label)])
             .map_err(|cause| failure(role, &cause))?
         else {
             return Ok(None);
@@ -120,10 +124,7 @@ fn failure(role: Role, cause: &Cause) -> KeyError {
     match cause {
         Cause::Locked(_) => KeyError::Locked { role, detail },
         Cause::Unreachable(_) | Cause::NoProvider(_) => KeyError::Unreachable { role, detail },
-        Cause::NoStore(_) => KeyError::NoPlace {
-            role,
-            refusal: detail,
-        },
+        Cause::Files(_) => KeyError::FileStore { role, detail },
         // A provider that does not answer in time can hold the key, so it
         // is not the headless host that has no Secret Service.
         _ => KeyError::Store { role, detail },
@@ -147,7 +148,8 @@ fn random_secret() -> Result<SecretKey, getrandom::Error> {
     }
 }
 
-/// A software key that Secret Service or Minimal's sealed store holds. The
+/// A software key that Secret Service or Minimal's encrypted file store
+/// holds. The
 /// private half is in this process's memory while the proxy runs, and
 /// zeroed on drop.
 pub struct SecretServiceKey {

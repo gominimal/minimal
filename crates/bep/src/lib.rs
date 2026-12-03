@@ -19,6 +19,8 @@ pub mod audit;
 /// sides use this one string.
 pub const UNREADABLE_AUDIT_LOG_REFUSAL: &str =
     "bep did not start, because its audit log has lines that it cannot read.";
+#[cfg(all(target_os = "linux", feature = "secret-service"))]
+pub mod age_items;
 pub mod boxes;
 pub mod ca;
 pub mod control;
@@ -39,8 +41,6 @@ pub mod redeem;
 pub mod redeemer;
 pub mod revoke;
 pub mod seal;
-#[cfg(all(target_os = "linux", feature = "secret-service"))]
-pub mod sealed_items;
 #[cfg(all(target_os = "linux", feature = "secret-service"))]
 pub mod sealed_tpm;
 #[cfg(all(target_os = "linux", feature = "secret-service"))]

@@ -300,7 +300,9 @@ pub enum Command {
     ///
     /// Opens GitHub in your browser. With `--device`, or in a build with no
     /// browser sign-in, prints a code to enter at github.com instead. The
-    /// token is kept in the host keychain and never written to a file.
+    /// token is kept in the host keychain. On a Linux host with no Secret
+    /// Service keyring, it is kept in an encrypted file in your home
+    /// directory.
     Login(AuthLoginArgs),
     // `init`, `add`, and `update` are deliberate exceptions to the
     // `<noun> <verb>` convention (documented in docs/reference/cli.md): they
@@ -2540,7 +2542,9 @@ pub enum AuthCommand {
     ///
     /// Opens GitHub in your browser. With `--device`, or in a build with no
     /// browser sign-in, prints a code to enter at github.com instead. The
-    /// token is kept in the host keychain and never written to a file.
+    /// token is kept in the host keychain. On a Linux host with no Secret
+    /// Service keyring, it is kept in an encrypted file in your home
+    /// directory.
     Login(AuthLoginArgs),
     /// Show whether you are signed in to GitHub, and when the token expires
     ///

@@ -131,8 +131,8 @@ check prints the command that fixes it.
   (`scripts/build-initramfs.sh` auto-detects).
 - **TPM proofs on Linux** (`just test-tpm`, `just test-tpm-seal`): `swtpm`
   and `swtpm-tools`, and `tpm2-tools` for `just test-tpm`. No build needs
-  `libtss2-dev`, because the TPM code of the sealed store links no system
-  library.
+  `libtss2-dev`, because the TPM code of the encrypted file store links no
+  system library.
 - **macOS**: Xcode CLT (`codesign`, `otool`, `install_name_tool`); libkrun via
   Homebrew (`brew install slp/krun/libkrun`) for the VM recipes (`just up`,
   `just test-vm`, `just e2e`); `jq`, `zstd`, and `cpio` (`brew install jq zstd

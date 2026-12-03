@@ -1,5 +1,5 @@
-//! The TPM that seals the key of Minimal's sealed store
-//! ([`sealed_items`](crate::sealed_items)).
+//! The TPM that seals the key of Minimal's encrypted file store
+//! ([`age_items`](crate::age_items)).
 //!
 //! [`HostTpm`] speaks to the TPM itself, in the process that needs the key:
 //! it writes each TPM 2.0 command to the device and reads the response. The
@@ -7,10 +7,12 @@
 //! system library and no `tpm2-tools` command is involved, so every build
 //! has this backend.
 //!
-//! The key is the data of a sealed data object under the owner hierarchy's
-//! ECC storage key, the parent that the proxy's own TPM keys have
+//! The key, as `age` writes it, is the data of a sealed data object under
+//! the owner hierarchy's ECC storage key, the parent that the proxy's own TPM keys have
 //! ([`tpm`](crate::tpm)). The object is `fixedTPM` and `fixedParent`, so
-//! only the TPM that made it loads it, and `noDA`. Like each proxy key, it
+//! only the TPM that made it loads it, and `noDA`. A sealed data object
+//! takes at most [`SEALED_MAX`] bytes, and the key is shorter. Like each
+//! proxy key, it
 //! has its own authorization value of 256 bits, so a member of the group
 //! that owns the TPM device who cannot read the store's files cannot
 //! unseal the key. The blob that [`TpmSeal::seal`] gives holds that value
@@ -43,7 +45,7 @@ use tpm2_protocol::frame::{
 use tpm2_protocol::{TpmMarshal as _, TpmUnmarshal as _, TpmWriter};
 use zeroize::Zeroizing;
 
-use crate::sealed_items::{KEY_LEN, Key, TpmFailure, TpmSeal};
+use crate::age_items::{SEALED_MAX, TpmFailure, TpmSeal};
 
 /// The length of the sealed object's authorization value: the digest
 /// length of its name algorithm, SHA-256.
@@ -269,7 +271,7 @@ impl Session {
         let flushed: Result<TpmFlushContextResponse, _> =
             self.tpm.run("flush what it loaded", &command, None);
         if let Err(err) = flushed {
-            tracing::debug!(?err, "the TPM kept an object of the sealed store");
+            tracing::debug!(?err, "the TPM kept an object of the encrypted file store");
         }
     }
 
@@ -279,7 +281,7 @@ impl Session {
         auth: &[u8],
         public: TpmtPublic,
         private: Tpm2bPrivate,
-    ) -> Result<Key, TpmFailure> {
+    ) -> Result<Zeroizing<Vec<u8>>, TpmFailure> {
         let command = TpmLoadCommand {
             handles: [self.storage],
             in_private: private,
@@ -291,12 +293,7 @@ impl Session {
         let unsealed: Result<TpmUnsealResponse, _> =
             self.tpm.run("unseal the key", &command, Some(auth));
         self.flush(object);
-        let key = <[u8; KEY_LEN]>::try_from(&*unsealed?.out_data)
-            .ok()
-            .ok_or_else(|| {
-                TpmFailure::Failed("the TPM unsealed data that is not the store's key".into())
-            })?;
-        Ok(Zeroizing::new(key))
+        Ok(Zeroizing::new(unsealed?.out_data.to_vec()))
     }
 }
 
@@ -307,7 +304,13 @@ impl Drop for Session {
 }
 
 impl TpmSeal for HostTpm {
-    fn seal(&self, key: &[u8; KEY_LEN]) -> Result<Vec<u8>, TpmFailure> {
+    fn seal(&self, key: &[u8]) -> Result<Vec<u8>, TpmFailure> {
+        if key.len() > SEALED_MAX {
+            return Err(TpmFailure::Failed(format!(
+                "a TPM seals at most {SEALED_MAX} bytes, and the key has {}",
+                key.len()
+            )));
+        }
         let mut auth = Zeroizing::new([0u8; AUTH_LEN]);
         getrandom::fill(auth.as_mut())
             .map_err(|err| TpmFailure::Failed(format!("the random source failed: {err}")))?;
@@ -318,7 +321,7 @@ impl TpmSeal for HostTpm {
             in_sensitive: Tpm2bSensitiveCreate::from(TpmsSensitiveCreate {
                 user_auth: Tpm2bAuth::try_from(auth.as_slice())
                     .map_err(|err| failed("take the authorization", err))?,
-                data: Tpm2bSensitiveData::try_from(key.as_slice())
+                data: Tpm2bSensitiveData::try_from(key)
                     .map_err(|err| failed("take the key", err))?,
             }),
             in_public: sealed_template().into(),
@@ -332,7 +335,7 @@ impl TpmSeal for HostTpm {
             created.out_public.inner.clone(),
             created.out_private,
         )?;
-        if opened.as_slice() != key.as_slice() {
+        if opened.as_slice() != key {
             return Err(TpmFailure::Failed(
                 "the TPM unsealed another key than the one it sealed".into(),
             ));
@@ -354,7 +357,7 @@ impl TpmSeal for HostTpm {
         Ok(blob)
     }
 
-    fn unseal(&self, blob: &[u8]) -> Result<Key, TpmFailure> {
+    fn unseal(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, TpmFailure> {
         // A host with no TPM says so, whatever the file holds.
         let tpm = Transport::open(&self.tcti)?;
         let (auth, rest) = blob.split_at_checked(AUTH_LEN).ok_or_else(not_a_blob)?;
@@ -403,7 +406,12 @@ mod tests {
         let tpm = HostTpm::at("device:/nonexistent/tpmrm0");
         let absent =
             TpmFailure::Absent("This host has no TPM device at /nonexistent/tpmrm0".into());
-        assert_eq!(tpm.seal(&[0; KEY_LEN]), Err(absent.clone()));
+        assert_eq!(tpm.seal(&[0; 32]), Err(absent.clone()));
+        // A key that no sealed data object takes is not a host with no TPM.
+        assert!(matches!(
+            tpm.seal(&[0; SEALED_MAX + 1]),
+            Err(TpmFailure::Failed(_))
+        ));
         assert_eq!(tpm.unseal(&[]).map(|_| ()), Err(absent));
     }
 }

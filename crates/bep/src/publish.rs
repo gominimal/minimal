@@ -40,8 +40,9 @@ pub struct PublishedKey {
     /// The key's fingerprint, as [`ProxyPublicKey::kid`] computes it.
     pub kid: String,
     /// The store that holds the key: `keychain`, `tpm`, `secret-service`,
-    /// `sealed-tpm` or `sealed-file`, as [`HeldKey::store`] names it. `None` in a file that an older `bep`
-    /// published, and for a key that no host store holds.
+    /// `file-store-tpm` or `file-store-file`, as [`HeldKey::store`] names
+    /// it. `None` in a file that an older `bep` published, and for a key
+    /// that no host store holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<String>,
 }
@@ -63,8 +64,8 @@ impl PublishedKey {
     }
 
     /// The store of a software key on Linux, which a program running as
-    /// the user can copy: Secret Service, or Minimal's sealed store with
-    /// the backend of its key. `None` for a key in the TPM or the keychain.
+    /// the user can copy: Secret Service, or Minimal's encrypted file store
+    /// with the backend of its key. `None` for a key in the TPM or the keychain.
     #[cfg(all(target_os = "linux", feature = "secret-service"))]
     #[must_use]
     pub fn software_place(&self) -> Option<crate::secret_items::Place> {

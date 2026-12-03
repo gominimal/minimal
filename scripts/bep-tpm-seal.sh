@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run the TPM proofs of Minimal's sealed store:
-# crates/bep/tests/sealed_store_tpm_integration.rs.
+# Run the TPM proofs of Minimal's encrypted file store:
+# crates/bep/tests/file_store_tpm_integration.rs.
 #
 # The proofs are #[ignore]. Each proof starts a userspace swtpm of its own
 # and sends its commands to the swtpm's TCP port. Needs `swtpm` on PATH
@@ -21,4 +21,4 @@ fi
 
 # --no-tests=fail reds the run if the filter ever matches nothing.
 cargo nextest run -p bep --locked --profile ci \
-    --run-ignored all --no-tests=fail -E 'binary(sealed_store_tpm_integration)'
+    --run-ignored all --no-tests=fail -E 'binary(file_store_tpm_integration)'

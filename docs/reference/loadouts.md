@@ -599,39 +599,6 @@ Two caveats on that per-channel model:
   `leader` or the `forward` key makes that other binding unreachable and is
   rejected at load; the daemon's backstop reverts just the detach field.
 
-### Secrets on a Linux host with no Secret Service {#sealed-store}
-
-`min secret`, `min auth login` and the Box Egress Proxy keep their items in
-the user's Secret Service on Linux. A host with no Secret Service in the
-session, such as a server reached over SSH, has no such store. There,
-Minimal keeps each item in a file of its own under `secrets/` in its data
-directory, which is `~/.local/share/minimal` unless `XDG_DATA_HOME` names
-another place. It seals each item with AES-256-GCM under one key for that
-directory. Only your user can read the directory and its files. This
-section is here for the same reason as the last: the setting below is in
-`config.toml`.
-
-Minimal seals that key with the host's TPM 2.0, when your user can open
-`/dev/tpmrm0`. The key then opens only on this machine, so a copy of the
-files is of no use on another one. A program running as your user can
-still ask the TPM to open it.
-
-With no TPM, Minimal refuses to keep a secret until you choose the other
-place for the key, a file beside the items:
-
-```toml
-[secrets]
-unprotected_key_file = true
-```
-
-| Key | Default | Description |
-|-----|---------|-------------|
-| `unprotected_key_file` | `false` | On a Linux host with no Secret Service and no TPM, keep the key of Minimal's sealed store in the file `secrets/unprotected.key`. Nothing then protects the secrets from a program running as your user, or from anyone who reads your files or a copy of them |
-
-Each command that uses a key from that file writes a warning to the log.
-`min secret list` and `min auth status` name the store that holds each
-item. A host with a Secret Service ignores the setting.
-
 ## Listing loadouts
 
 [`min loadout list`](./cli-min.md#loadout-list-alias-ls) (alias:

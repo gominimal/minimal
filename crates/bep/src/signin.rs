@@ -303,11 +303,15 @@ pub enum SignInError {
     /// The account name is not a GitHub login.
     #[error("GitHub returned an account name that is not a GitHub login")]
     Account,
-    /// A Linux host with no Secret Service, where Minimal's sealed store
-    /// has no key it may use. The text is the refusal, which names the
-    /// setting that chooses a store.
-    #[error("Minimal has no place to keep the GitHub sign-in. {0}.")]
-    NoPlace(String),
+    /// A Linux host with no Secret Service, where Minimal's encrypted
+    /// file store did not read or write the sign-in.
+    #[error("Minimal did not {action}: {detail}")]
+    FileStore {
+        /// What was being done.
+        action: &'static str,
+        /// What the file store said.
+        detail: String,
+    },
 }
 
 /// The host keychain, as the sign-in item uses it. One sign-in, two parts.
@@ -334,14 +338,15 @@ pub trait Keychain {
     /// When the keychain refuses the write.
     fn write(&self, metadata: &Metadata, material: &Material) -> Result<(), SignInError>;
 
-    /// The store that holds the item, as a message names it after "in",
-    /// on a host where the item can be in one of several stores. `None`
-    /// when no item is held, and for a keychain that is one store.
+    /// Minimal's encrypted file store, as a message names it after "in",
+    /// when that store holds the item: its directory, and how its key is
+    /// held. `None` when no item is held, and when the host keychain holds
+    /// it.
     ///
     /// # Errors
     ///
     /// When the keychain refuses the read.
-    fn place(&self) -> Result<Option<String>, SignInError> {
+    fn file_store(&self) -> Result<Option<String>, SignInError> {
         Ok(None)
     }
 
@@ -374,6 +379,10 @@ pub trait Keychain {
 impl<T: Keychain + ?Sized> Keychain for Arc<T> {
     fn metadata(&self) -> Result<Option<Metadata>, SignInError> {
         (**self).metadata()
+    }
+
+    fn file_store(&self) -> Result<Option<String>, SignInError> {
+        (**self).file_store()
     }
 
     fn material(&self) -> Result<Option<Material>, SignInError> {
@@ -666,6 +675,7 @@ pub fn new_instance_id() -> Result<String, SignInError> {
 #[derive(Debug, Default)]
 pub struct MemoryKeychain {
     items: Mutex<Vec<(&'static str, String)>>,
+    file_store: Mutex<Option<String>>,
 }
 
 impl MemoryKeychain {
@@ -683,6 +693,14 @@ impl MemoryKeychain {
     #[must_use]
     pub fn raw(&self) -> Option<(String, String)> {
         Some((self.item(META_SERVICE)?, self.item(SERVICE)?))
+    }
+
+    /// Answers [`Keychain::file_store`] with `named` while an item is
+    /// held, as a Linux host with no Secret Service does.
+    pub fn keep_in_file_store(&self, named: &str) {
+        if let Ok(mut g) = self.file_store.lock() {
+            *g = Some(named.to_owned());
+        }
     }
 
     /// Delete both items, as a logout does.
@@ -718,6 +736,13 @@ impl Keychain for MemoryKeychain {
         let secret = encode_secret(metadata, material)?;
         self.store(SERVICE, secret)?;
         self.store(META_SERVICE, metadata.encode())
+    }
+
+    fn file_store(&self) -> Result<Option<String>, SignInError> {
+        if self.item(META_SERVICE).is_none() {
+            return Ok(None);
+        }
+        Ok(self.file_store.lock().ok().and_then(|g| g.clone()))
     }
 
     fn update(&self, metadata: &Metadata, material: &Material) -> Result<Updated, SignInError> {
@@ -836,10 +861,10 @@ impl Keychain for HostKeychain {
         Ok(())
     }
 
-    fn place(&self) -> Result<Option<String>, SignInError> {
+    fn file_store(&self) -> Result<Option<String>, SignInError> {
         #[cfg(all(target_os = "linux", feature = "secret-service"))]
         {
-            host::place()
+            host::file_store()
         }
         #[cfg(not(all(target_os = "linux", feature = "secret-service")))]
         {
@@ -862,13 +887,14 @@ impl Keychain for HostKeychain {
 }
 
 /// Checks that this host has a store to keep a sign-in in, before a person
-/// signs in. Only a Linux host can have none: one with no Secret Service,
-/// where Minimal's sealed store has no key it may use.
+/// signs in. On a Linux host with no Secret Service, that store is
+/// Minimal's encrypted file store, and the check makes its key when it has
+/// none.
 ///
 /// # Errors
 ///
-/// [`SignInError::NoPlace`] with the refusal, and any error of a Secret
-/// Service that answers.
+/// [`SignInError::FileStore`] when the file store is not usable, and any
+/// error of a Secret Service that answers.
 pub fn check_host_keychain() -> Result<(), SignInError> {
     #[cfg(all(target_os = "linux", feature = "secret-service"))]
     {
@@ -1083,11 +1109,17 @@ mod host {
         write_in(&HostItems::new(), metadata, secret)
     }
 
-    /// The store that holds the sign-in, as a message names it after "in".
-    pub(super) fn place() -> Result<Option<String>, SignInError> {
-        HostItems::within(READ_TIMEOUT)
+    /// The encrypted file store, as a message names it after "in", when
+    /// it holds the sign-in.
+    pub(super) fn file_store() -> Result<Option<String>, SignInError> {
+        let items = HostItems::within(READ_TIMEOUT);
+        items
             .place(&[("service", META_SERVICE)])
-            .map(|place| place.map(|place| place.to_string()))
+            .map(|place| {
+                place
+                    .filter(|place| place.is_file_store())
+                    .map(|place| items.named(place))
+            })
             .map_err(|cause| refused("read the sign-in", &cause))
     }
 
@@ -1136,7 +1168,10 @@ mod host {
             items
                 .store(label, &[("service", service)], secret.as_bytes())
                 .map_err(|cause| match cause {
-                    Cause::NoStore(refusal) => SignInError::NoPlace(refusal),
+                    Cause::Files(detail) => SignInError::FileStore {
+                        action: "write the sign-in",
+                        detail,
+                    },
                     cause => SignInError::Keychain {
                         action: "write the sign-in",
                         detail: cause.with_next_step(),
@@ -1149,7 +1184,10 @@ mod host {
 
     fn refused(action: &'static str, cause: &Cause) -> SignInError {
         match cause {
-            Cause::NoStore(refusal) => SignInError::NoPlace(refusal.clone()),
+            Cause::Files(detail) => SignInError::FileStore {
+                action,
+                detail: detail.clone(),
+            },
             cause => SignInError::Keychain {
                 action,
                 detail: cause.to_string(),

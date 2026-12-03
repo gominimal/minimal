@@ -335,14 +335,6 @@ pub enum StoreError {
         /// What the bus said.
         detail: String,
     },
-    /// A Linux host with no Secret Service, where Minimal's sealed store
-    /// has no key it may use. The text is the refusal, which names the
-    /// setting that chooses a store.
-    #[error("{detail}.")]
-    NoPlace {
-        /// Why no store is usable, and the setting that chooses one.
-        detail: String,
-    },
     /// The Secret Service keyring is locked.
     #[error(
         "`min secret` keeps secrets in Secret Service on Linux, and its keyring is locked: {detail}. Unlock the login keyring, then run the command again."
@@ -450,11 +442,11 @@ pub trait SecretStore {
         format!("the {} store", self.name())
     }
 
-    /// The store that holds the item under `id`, as a message names it
-    /// after "in" or "from", on a host where an item can be in one of
-    /// several stores. `None` when no item is held, and for a store that
-    /// is one place.
-    fn item_place(&self, _id: &str) -> Option<String> {
+    /// Minimal's encrypted file store, as a message names it after "in"
+    /// or "from", when that store holds the item under `id`: its
+    /// directory, and how its key is held. `None` when no item is held,
+    /// and when the store that [`place`](Self::place) names holds it.
+    fn item_file_store(&self, _id: &str) -> Option<String> {
         None
     }
 
@@ -1027,8 +1019,8 @@ impl SecretStore for HostStore {
     }
 
     /// On Linux, where a store reference still names the store `keychain`:
-    /// Secret Service when it answers, and Minimal's sealed store on a
-    /// host that has none. The keychain store elsewhere.
+    /// Secret Service when it answers, and Minimal's encrypted file store
+    /// on a host that has none. The keychain store elsewhere.
     fn place(&self) -> String {
         #[cfg(all(target_os = "linux", feature = "secret-service"))]
         {
@@ -1040,10 +1032,10 @@ impl SecretStore for HostStore {
         }
     }
 
-    fn item_place(&self, id: &str) -> Option<String> {
+    fn item_file_store(&self, id: &str) -> Option<String> {
         #[cfg(all(target_os = "linux", feature = "secret-service"))]
         {
-            host::item_place(id)
+            host::item_file_store(id)
         }
         #[cfg(not(all(target_os = "linux", feature = "secret-service")))]
         {
@@ -1532,7 +1524,7 @@ impl ValueReader for UnansweredHostStore {
 mod host {
     use super::{ItemInfo, ReadError, SERVICE, StoreError, valid_id};
     use crate::host_items::HostItems;
-    use crate::secret_items::{Cause, Items, TIMEOUT};
+    use crate::secret_items::{Cause, Items, Place, TIMEOUT};
     use std::path::Path;
     use std::time::Duration;
     use zeroize::Zeroizing;
@@ -1540,8 +1532,8 @@ mod host {
     /// The name in a refusal of Secret Service.
     const STORE: &str = "Secret Service";
 
-    /// The name in a refusal of Minimal's sealed store.
-    const SEALED_STORE: &str = "Minimal sealed";
+    /// The name in a refusal of Minimal's encrypted file store.
+    const FILE_STORE: &str = "encrypted file";
 
     /// The attribute that holds the identifier. The `service` attribute
     /// holds [`SERVICE`].
@@ -1634,13 +1626,12 @@ mod host {
             }
         }
 
-        /// The store that holds the item under `id`, as a message names
-        /// it after "in" or "from", or `None` when no item is held.
-        pub(super) fn place(&self, id: &str) -> Result<Option<String>, StoreError> {
+        /// The store that holds the item under `id`, or `None` when no
+        /// item is held.
+        pub(super) fn place(&self, id: &str) -> Result<Option<Place>, StoreError> {
             check_id(id)?;
             self.items
                 .place(&[("service", SERVICE), (ID, id)])
-                .map(|place| place.map(|place| place.to_string()))
                 .map_err(|cause| failure("find the secret", cause))
         }
 
@@ -1684,9 +1675,8 @@ mod host {
             Cause::Locked(detail) => StoreError::KeyringLocked { detail },
             Cause::Unreachable(detail) => StoreError::NoSessionBus { detail },
             Cause::NoProvider(detail) => StoreError::NoSecretService { detail },
-            Cause::NoStore(detail) => StoreError::NoPlace { detail },
-            Cause::Sealed(detail) => StoreError::Refused {
-                store: SEALED_STORE,
+            Cause::Files(detail) => StoreError::Refused {
+                store: FILE_STORE,
                 action,
                 detail,
             },
@@ -1753,7 +1743,8 @@ mod host {
     }
 
     /// Whether a write has a store to go to: Secret Service when it
-    /// answers, and otherwise Minimal's sealed store with a key it may use.
+    /// answers, and otherwise Minimal's encrypted file store, whose key is
+    /// made now when it has none.
     pub(super) fn check_available() -> Result<(), StoreError> {
         items().check_available()?;
         HostItems::within(TIMEOUT)
@@ -1766,16 +1757,19 @@ mod host {
     }
 
     /// The store that a message names when it names no item: Secret
-    /// Service when it answers, and otherwise Minimal's sealed store. A
-    /// Secret Service that fails is still the store that was asked.
+    /// Service when it answers, and otherwise Minimal's encrypted file
+    /// store. A Secret Service that fails is still the store that was
+    /// asked.
     pub(super) fn place() -> String {
         HostItems::within(TIMEOUT)
             .searched()
-            .map_or_else(|_| STORE.to_owned(), |searched| searched.to_string())
+            .unwrap_or_else(|_| STORE.to_owned())
     }
 
-    pub(super) fn item_place(id: &str) -> Option<String> {
-        items().place(id).ok().flatten()
+    pub(super) fn item_file_store(id: &str) -> Option<String> {
+        let items = HostItems::within(TIMEOUT);
+        let place = SecretItems::new(items.clone()).place(id).ok().flatten()?;
+        place.is_file_store().then(|| items.named(place))
     }
 }
 
@@ -2671,13 +2665,17 @@ access: 1 entries
             Err(StoreError::InvalidId(_))
         ));
         // On Linux the host store names the store that answers: Secret
-        // Service, or Minimal's sealed store on a host that has none.
-        let host: &[&str] = if cfg!(target_os = "linux") {
-            &["Secret Service", "the Minimal sealed store"]
+        // Service, or Minimal's encrypted file store on a host that has
+        // none.
+        let place = HostStore.place();
+        if cfg!(target_os = "linux") {
+            assert!(
+                place == "Secret Service" || place.starts_with("the encrypted file store in /"),
+                "{place}"
+            );
         } else {
-            &["the keychain store"]
-        };
-        assert!(host.contains(&HostStore.place().as_str()));
+            assert_eq!(place, "the keychain store");
+        }
     }
 
     // On Linux, `min secret` and the proxy's read use Secret Service: set,

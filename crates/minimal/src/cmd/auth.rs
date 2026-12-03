@@ -116,7 +116,7 @@ pub(crate) fn choose_flow(device: bool, client_secret: Option<&str>) -> Flow {
 /// `min auth login [--device]`.
 pub async fn cmd_auth_login(_global: &GlobalArgs, args: AuthLoginArgs) -> anyhow::Result<()> {
     // Asked before the sign-in starts, so nobody signs in at GitHub for a
-    // token that this host then has no place to keep.
+    // token that this host then does not keep.
     signin::check_host_keychain()?;
     let login = Login {
         keychain: &HostKeychain,
@@ -411,12 +411,14 @@ pub(crate) async fn run_login(
             let signed = read_sign_in(&http, login.endpoints, token).await?;
             let (stored, _) = save(login, flow, signed.token, &signed.account)?;
             report(out, err, &stored.metadata.account, &signed.installs)?;
+            note_file_store(login.keychain, err)?;
             Ok(stored)
         }
         Flow::Browser => {
             let mut browser = Browser::open(login.endpoints, login.open_browser, err).await?;
             let (stored, installs, access) = browser.sign_in(&http, login).await?;
             report(out, err, &stored.metadata.account, &installs)?;
+            note_file_store(login.keychain, err)?;
             // Only an empty list shows that no installation exists. After a
             // failed read the App may already be installed.
             if installs.none() {
@@ -504,6 +506,25 @@ fn save(
     Ok((stored, access))
 }
 
+/// After a sign-in that went to the encrypted file store, say why it is
+/// there, where the store is and how its key is held. A sign-in in the
+/// host keychain prints nothing.
+///
+/// The keychain names the file store only when the sign-in is read from
+/// it. The sign-in was written a moment ago, so it is there because the
+/// write found no Secret Service keyring to take it.
+fn note_file_store(keychain: &dyn Keychain, err: &mut (dyn Write + Send)) -> anyhow::Result<()> {
+    // The sign-in is saved. A failed read of where it is does not fail the
+    // command, and `min auth status` shows the same store.
+    if let Ok(Some(store)) = keychain.file_store() {
+        writeln!(
+            err,
+            "This session has no Secret Service keyring to hold the GitHub sign-in, so it is in {store}."
+        )?;
+    }
+    Ok(())
+}
+
 /// Print the account, then where the App's installations let boxes reach,
 /// or the install URL as the one next step. The browser page says the same.
 fn report(
@@ -567,9 +588,9 @@ pub(crate) fn write_status(
 
 /// One line for each proxy key that a program running as the user can
 /// copy (BEP-090): a software key in Secret Service or, on a Linux host
-/// with none, in Minimal's sealed store. The line names the store that the
-/// proxy published for the key. A key in the TPM or the keychain prints
-/// nothing. So does a missing identity
+/// with none, in Minimal's encrypted file store. The line names the store
+/// that the proxy published for the key. A key in the TPM or the keychain
+/// prints nothing. So does a missing identity
 /// file, because then no proxy published its keys here. Any other failure
 /// to read the file prints why, so silence never stands for safe custody.
 fn write_software_keys(
@@ -641,10 +662,10 @@ fn write_sign_in(keychain: &dyn Keychain, now: u64, out: &mut dyn Write) -> anyh
             format_time(meta.refresh_expires_at)
         )?,
     }
-    // On a host where the sign-in can be in one of several stores, name
-    // the one that holds it.
-    if let Some(place) = keychain.place()? {
-        writeln!(out, "The sign-in is kept in {place}.")?;
+    // A sign-in in the host keychain adds no line. One in the encrypted
+    // file store names that store and how its key is held.
+    if let Some(store) = keychain.file_store()? {
+        writeln!(out, "The GitHub sign-in is in {store}.")?;
     }
     Ok(())
 }
@@ -1945,6 +1966,39 @@ mod tests {
         )
     }
 
+    /// The encrypted file store, as the host keychain names it.
+    const FILE_STORE: &str = "the encrypted file store in /home/u/.local/share/minimal/secrets, with its key sealed by the TPM";
+
+    // A sign-in that went to the encrypted file store says why it is
+    // there, where it is and how its key is held, on stderr, after the
+    // account. One in the host keychain adds no line.
+    #[tokio::test]
+    async fn auth_login_names_the_file_store_that_took_the_sign_in() {
+        let gh = fake_github("octocat").await;
+        let keychain = MemoryKeychain::default();
+        keychain.keep_in_file_store(FILE_STORE);
+        let (_, out, err) =
+            login_with(&keychain, &gh, Some("test-secret"), true, &no_browser).await;
+        assert_eq!(out, "Signed in to GitHub as octocat.\n");
+        assert!(
+            err.ends_with(
+                "This session has no Secret Service keyring to hold the GitHub sign-in, so it is in the encrypted file store in /home/u/.local/share/minimal/secrets, with its key sealed by the TPM.\n"
+            ),
+            "{err}"
+        );
+
+        let gh = fake_github("octocat").await;
+        let (_, _, err) = login_with(
+            &MemoryKeychain::default(),
+            &gh,
+            Some("test-secret"),
+            true,
+            &no_browser,
+        )
+        .await;
+        assert!(!err.contains("encrypted file store"), "{err}");
+    }
+
     fn device_requests(gh: &FakeGitHub) -> usize {
         gh.seen
             .lock()
@@ -2937,51 +2991,21 @@ mod tests {
         assert!(!out.contains(ACCESS) && !out.contains(REFRESH));
     }
 
-    /// A keychain that names the store that holds the sign-in, as the
-    /// host keychain does on Linux.
-    struct Placed(MemoryKeychain);
-
-    impl Keychain for Placed {
-        fn metadata(&self) -> Result<Option<Metadata>, signin::SignInError> {
-            self.0.metadata()
-        }
-        fn material(&self) -> Result<Option<Material>, signin::SignInError> {
-            self.0.material()
-        }
-        fn write(
-            &self,
-            metadata: &Metadata,
-            material: &Material,
-        ) -> Result<(), signin::SignInError> {
-            self.0.write(metadata, material)
-        }
-        fn place(&self) -> Result<Option<String>, signin::SignInError> {
-            Ok(self
-                .0
-                .metadata()?
-                .map(|_| "the Minimal sealed store, under a key that the TPM seals".to_owned()))
-        }
-    }
-
-    // The status names the store that holds the sign-in, where the host
-    // can keep it in one of several.
+    // A sign-in read from the encrypted file store names that store, its
+    // directory and how its key is held. Not signed in names none.
     #[test]
-    fn auth_status_names_the_store_that_holds_the_sign_in() {
+    fn auth_status_names_the_file_store_that_holds_the_sign_in() {
         let now = 1_792_411_200;
-        let keychain = Placed(held(now + 8 * 3600, now + 180 * 86_400));
-        let mut out = Vec::new();
-        write_status(&keychain, None, now, &mut out).expect("status");
+        let keychain = held(now + 8 * 3600, now + 180 * 86_400);
+        keychain.keep_in_file_store(FILE_STORE);
         assert_eq!(
-            String::from_utf8(out).expect("utf8"),
+            status(&keychain, now),
             "Signed in to GitHub as octocat. The token expires at 2026-10-19 20:00 UTC.\n\
-             The sign-in is kept in the Minimal sealed store, under a key that the TPM seals.\n"
+             The GitHub sign-in is in the encrypted file store in /home/u/.local/share/minimal/secrets, with its key sealed by the TPM.\n"
         );
-
-        let none = Placed(MemoryKeychain::default());
-        let mut out = Vec::new();
-        write_status(&none, None, now, &mut out).expect("status");
+        keychain.clear();
         assert_eq!(
-            String::from_utf8(out).expect("utf8"),
+            status(&keychain, now),
             "Not signed in to GitHub. Run `min auth login` to sign in.\n"
         );
     }
@@ -3030,12 +3054,12 @@ mod tests {
         );
 
         // On a Linux host with no Secret Service the software keys are in
-        // Minimal's sealed store, and the line names it with its key.
+        // the encrypted file store, and the line says how its key is held.
         #[cfg(target_os = "linux")]
         {
             let sealed = Identity {
-                sealing: key(Some("sealed-file")),
-                root: key(Some("sealed-tpm")),
+                sealing: key(Some("file-store-file")),
+                root: key(Some("file-store-tpm")),
                 signing: key(Some("tpm")),
                 ..Identity::default()
             };
@@ -3043,8 +3067,8 @@ mod tests {
                 report(&sealed),
                 format!(
                     "{sign_in}\
-                     The proxy's sealing key is a software key in the Minimal sealed store, under a key in an unprotected file. A program running as your user can copy it.\n\
-                     The proxy's root key is a software key in the Minimal sealed store, under a key that the TPM seals. A program running as your user can copy it.\n"
+                     The proxy's sealing key is a software key in the encrypted file store, with its key in a file beside it. A program running as your user can copy it.\n\
+                     The proxy's root key is a software key in the encrypted file store, with its key sealed by the TPM. A program running as your user can copy it.\n"
                 )
             );
         }

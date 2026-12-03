@@ -1186,7 +1186,11 @@ min login [--device]
 Signs in to GitHub and keeps the sign-in in the host keychain. It opens
 GitHub in your browser. With `--device`, or in a build with no browser
 sign-in, it prints a code to enter at github.com. The token stays in the host
-keychain and is never written to a file.
+keychain. On Linux the host keychain is Secret Service, and a session with no
+Secret Service keyring keeps the token in the
+[encrypted file store](#the-encrypted-file-store-on-linux). `min auth login`
+then prints one line on standard error that says so, names the directory and
+says how the store's key is held.
 
 The browser sign-in ends on a page that states the outcome. After a sign-in,
 `min auth login` names the accounts that have an installation of the Minimal
@@ -1199,6 +1203,19 @@ installation, `min auth login` gives the install URL again.
 
 `min login` is the same command as `min auth login`. It takes the same flags
 and prints the same prompts.
+
+### `auth status`
+
+```
+min auth status
+```
+
+Shows whether `min` holds a GitHub sign-in, and when the token expires. It
+never prints the token. When the sign-in is in the
+[encrypted file store](#the-encrypted-file-store-on-linux), one more line
+names that store, its directory and how its key is held. It then prints one
+line for each key of the Box Egress Proxy that is a software key, and names
+the store that holds the key.
 
 ### `secret set`, `secret list` and `secret rm`
 
@@ -1272,6 +1289,97 @@ default answer is no. `--yes` removes both without asking. Without a terminal,
 and without `--yes`, `rm` refuses and changes nothing. When the secret is
 already gone, `rm` still removes its rule, after the same question, and says
 so. A rule in the organization's `/etc/minimal/config.toml` stays.
+
+On Linux the host keychain is Secret Service. In a session with no Secret
+Service keyring, `min secret set` keeps the value in the
+[encrypted file store](#the-encrypted-file-store-on-linux). It then prints one
+line on standard error that says so, names the directory and says how the
+store's key is held. `min secret list` shows a `kept in` row for each secret
+that is in the encrypted file store. `min secret rm` names the store that it
+removed the secret from.
+
+### The encrypted file store on Linux
+
+On Linux, `min` and the Box Egress Proxy keep their items in Secret Service.
+The items are the GitHub sign-in and the secrets of `min secret set`. They
+are also the key that signs this machine's requests to the proxy, and the
+proxy's own keys where no TPM holds them. Some sessions have no Secret Service, such as an SSH session on a
+headless host. There they keep each item in a file under
+`$XDG_DATA_HOME/minimal/secrets`, which is `~/.local/share/minimal/secrets`
+by default. No setting turns this on. macOS does not use this store.
+
+An item goes to the file store in three cases only:
+
+- No session bus answers.
+- The session bus has no Secret Service.
+- Secret Service has no default keyring to take a new item.
+
+A locked keyring, and a Secret Service that does not answer in time, stay
+errors. Nothing is written to a file then.
+
+`min` reads both stores. When both hold an item, it uses the one in Secret
+Service. `min auth logout` and `min secret rm` remove the item from both.
+An item stays in the store that took it: nothing moves between the stores.
+
+A session bus that does not answer does not prove that the host has no
+keyring. You can have a desktop session whose keyring holds the proxy's keys,
+and reach the same host over SSH. So when the proxy has published its keys
+and finds one of them in neither store it can reach, it does not start and it
+does not make a new key. Start it from the desktop session that holds the keyring.
+
+#### The files
+
+Each item is one file, encrypted with [age](https://age-encryption.org/v1).
+The directory has mode 0700 and each file 0600. `min` refuses a directory or
+a file that another user owns, or that group or others can reach, and it
+follows no symbolic link. A file's name is a hash of the item's name and kind.
+The hash has no key, so someone who guesses the name of a secret can tell from
+the file name that the store holds it.
+
+`min` encrypts each file to one key, which it makes on the first write. The
+key is a post-quantum age identity, which combines ML-KEM-768 with X25519.
+`min` asks for no passphrase, because a headless host has nobody to type one.
+Where the key is kept depends on the host.
+
+#### A host with a TPM
+
+When your user can open the TPM 2.0 device `/dev/tpmrm0`, the TPM seals the
+key. Only the sealed key is on disk, in
+`$XDG_DATA_HOME/minimal/secrets-key.tpm`.
+
+- Only that TPM unseals the key. A copy of your home directory, or a backup
+  of it, decrypts nothing on another machine.
+- A program that runs as your user can ask the TPM for the key, as `min`
+  does. The TPM does not protect against such a program.
+- The seal of the TPM is what protects the key, and the post-quantum
+  encryption does not help against someone who can use this TPM as your
+  user.
+- When the TPM is there and does not unseal the key, the command fails and
+  says so. `min` keeps the sealed key and does not make another key.
+
+#### A host with no TPM
+
+With no TPM device, or one that your user cannot open, the key is in
+`$XDG_DATA_HOME/minimal/secrets-key.txt`, a file of mode 0600 beside the
+directory. Each command that uses the key from that file writes a warning to
+its log.
+
+- The encryption protects an item file that leaves the host without the key
+  file, such as a stray copy or a backup of the directory alone. The
+  post-quantum key keeps that true against a later quantum computer.
+- It does not protect against anyone who can read your home directory, or
+  against a program that runs as your user. The key file is there, and it
+  decrypts every item.
+- The files are in the age format. Version 1.3.0 or later of the `age` program
+  reads the post-quantum key, and decrypts an item with
+  `age -d -i secrets-key.txt secrets/<FILE>.age`.
+
+A host keeps the key where it was first made. One that gains a TPM later
+keeps its key in the file.
+
+Without the key, nothing can read the items. `min` does not make a new key
+while item files remain, and the error names the command that removes them. Then
+sign in and set the secrets again.
 
 ### `loadout list` (alias: `ls`)
 

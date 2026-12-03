@@ -1,4 +1,4 @@
-//! Minimal's sealed store against a TPM.
+//! Minimal's encrypted file store against a TPM.
 //!
 //! Each test starts an `swtpm` of its own, so it needs `swtpm` on `PATH`.
 //! No test needs `tpm2-tools` or the `tpm2-tss` libraries. The tests are
@@ -6,11 +6,11 @@
 //!
 //! * `the_tpm_seals_the_store_key_and_opens_it_after_a_restart` stores an
 //!   item, and reads it from a second store over the same files, before
-//!   and after the TPM restarts.
+//!   and after the TPM restarts. The key is the store's post-quantum age
+//!   identity, so this proves that a TPM seals a secret of that length.
 //! * `a_copy_of_the_store_does_not_open_on_another_tpm` reads the same
 //!   files against a second TPM, and checks that the read fails, that the
-//!   key file stays, and that the setting for a key in a file changes
-//!   nothing.
+//!   key file stays, and that no key in a file is made.
 
 #![cfg(target_os = "linux")]
 
@@ -21,9 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use bep::sealed_items::{
-    FILE_KEY_FILE, HostKeys, KEY_LEN, SealedItems, TPM_KEY_FILE, TpmSeal as _,
-};
+use bep::age_items::{AgeItems, FILE_KEY_FILE, HostKeys, TPM_KEY_FILE, TpmSeal as _};
 use bep::sealed_tpm::HostTpm;
 use bep::secret_items::{Cause, Items as _, Place};
 use tempfile::TempDir;
@@ -68,7 +66,7 @@ impl OwnTpm {
             if let Some(status) = tpm.child.try_wait().expect("wait for swtpm") {
                 panic!("swtpm on port {port} exited before it answered: {status}");
             }
-            match tpm.tpm().seal(&[0; KEY_LEN]) {
+            match tpm.tpm().seal(&[0; 32]) {
                 Ok(_) => return tpm,
                 Err(err) => assert!(
                     Instant::now() < deadline,
@@ -121,7 +119,7 @@ fn free_port_pair() -> u16 {
     panic!("no two free local ports in a row");
 }
 
-/// One host: the directory of the sealed store, and a client configuration.
+/// One host: the directory of the file store, and the files beside it.
 struct Host {
     dir: TempDir,
 }
@@ -137,8 +135,9 @@ impl Host {
         self.dir.path().join("secrets")
     }
 
-    fn config(&self) -> PathBuf {
-        self.dir.path().join("config.toml")
+    /// The file beside the store whose name ends in `suffix`.
+    fn key_file(&self, suffix: &str) -> PathBuf {
+        self.dir.path().join(format!("secrets{suffix}"))
     }
 
     fn tpm_state(&self, name: &str) -> PathBuf {
@@ -148,11 +147,8 @@ impl Host {
     }
 
     /// A store over this host's files and `tpm`, as a new process has.
-    fn store(&self, tpm: &OwnTpm) -> SealedItems<HostKeys<HostTpm>> {
-        SealedItems::new(
-            self.secrets(),
-            HostKeys::new(self.secrets(), tpm.tpm(), self.config()),
-        )
+    fn store(&self, tpm: &OwnTpm) -> AgeItems<HostKeys<HostTpm>> {
+        AgeItems::new(self.secrets(), HostKeys::new(&self.secrets(), tpm.tpm()))
     }
 }
 
@@ -169,12 +165,18 @@ fn the_tpm_seals_the_store_key_and_opens_it_after_a_restart() {
     host.store(&tpm)
         .store("an item", &ITEM, b"value")
         .expect("store");
-    let key_file = host.secrets().join(TPM_KEY_FILE);
+    let key_file = host.key_file(TPM_KEY_FILE);
     assert_eq!(mode(&host.secrets()), 0o700);
     assert_eq!(mode(&key_file), 0o600);
     assert!(
-        !host.secrets().join(FILE_KEY_FILE).exists(),
+        !host.key_file(FILE_KEY_FILE).exists(),
         "a key in a file was made on a host with a TPM"
+    );
+    // The key is nowhere on disk in the form that `age` reads.
+    let sealed = fs::read(&key_file).expect("read the key file");
+    assert!(
+        !String::from_utf8_lossy(&sealed).contains("AGE-SECRET-KEY-"),
+        "the sealed key file holds the key in the clear"
     );
 
     // A second process finds the item, and names where it is.
@@ -187,11 +189,13 @@ fn the_tpm_seals_the_store_key_and_opens_it_after_a_restart() {
             .as_slice(),
         b"value"
     );
-    assert_eq!(second.place(&ITEM).expect("place"), Some(Place::SealedTpm));
+    assert_eq!(
+        second.place(&ITEM).expect("place"),
+        Some(Place::FileStoreTpm)
+    );
 
     // The sealed key is an object of the TPM's owner hierarchy, so the
     // same TPM opens it after a restart.
-    let sealed = fs::read(&key_file).expect("read the key file");
     let tpm = tpm.restart();
     assert_eq!(
         host.store(&tpm)
@@ -212,33 +216,30 @@ fn a_copy_of_the_store_does_not_open_on_another_tpm() {
     host.store(&tpm)
         .store("an item", &ITEM, b"value")
         .expect("store");
-    let key_file = host.secrets().join(TPM_KEY_FILE);
+    let key_file = host.key_file(TPM_KEY_FILE);
     let sealed = fs::read(&key_file).expect("read the key file");
 
     // The same files, as a copied home directory has them, on a machine
     // with another TPM.
     let other = OwnTpm::start(&host.tpm_state("other-tpm"));
-    let refused = |store: &SealedItems<HostKeys<HostTpm>>| match store.lookup(&ITEM) {
-        Err(Cause::Sealed(detail)) => detail,
+    let detail = match host.store(&other).lookup(&ITEM) {
+        Err(Cause::Files(detail)) => detail,
         other => panic!("the copy opened, or failed another way: {other:?}"),
     };
-    let detail = refused(&host.store(&other));
     assert!(
-        detail.contains("the TPM did not unseal the key of Minimal's sealed store")
-            && detail.ends_with("The key is kept"),
+        detail.starts_with("the TPM did not unseal the key of the encrypted file store, in ")
+            && detail.ends_with("Minimal keeps the file and makes no other key"),
         "{detail}"
     );
 
-    // The setting for a key in a file does not replace a key that a TPM
-    // sealed.
-    fs::write(host.config(), "[secrets]\nunprotected_key_file = true\n").expect("write config");
-    refused(&host.store(&other));
+    // A write does not replace the key that the first TPM sealed, and
+    // makes no key in a file.
     assert!(matches!(
         host.store(&other).store("an item", &ITEM, b"other"),
-        Err(Cause::Sealed(_))
+        Err(Cause::Files(_))
     ));
     assert_eq!(fs::read(&key_file).expect("read the key file"), sealed);
-    assert!(!host.secrets().join(FILE_KEY_FILE).exists());
+    assert!(!host.key_file(FILE_KEY_FILE).exists());
 
     // The first TPM still opens it.
     assert_eq!(

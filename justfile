@@ -670,7 +670,7 @@ test-tpm: _nextest
 # CI: ci-linux-native, through scripts/bep-tpm-integration.sh (`just test-tpm`),
 # which runs the same proofs among its own.
 #
-# The sealed store's TPM proofs, each against a swtpm of its own (needs swtpm).
+# The encrypted file store's TPM proofs, each against a swtpm of its own (needs swtpm).
 [linux]
 test-tpm-seal: _nextest
     scripts/bep-tpm-seal.sh

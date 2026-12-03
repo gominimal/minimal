@@ -10,7 +10,7 @@
 #     `tpm2_getcap` on PATH (Debian and Ubuntu: `apt-get install swtpm
 #     swtpm-tools tpm2-tools libtss2-dev`).
 #
-# The sealed store's TPM proofs (sealed_store_tpm_integration.rs) are among
+# The encrypted file store's TPM proofs (file_store_tpm_integration.rs) are among
 # them. They use no TPM that BEP_TPM_TCTI names: each starts an swtpm of its
 # own, so they need `swtpm` on PATH in either case.
 #

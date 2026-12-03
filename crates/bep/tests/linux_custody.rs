@@ -1,15 +1,16 @@
-//! The `bep` binary on a Linux host with nowhere to keep its keys (BEP-088).
+//! The `bep` binary on a Linux host with no TPM and no Secret Service
+//! (BEP-088).
 //!
-//! `bep_on_linux_with_no_store_prints_the_refusal` starts `bep` with no TPM
-//! tools on `PATH` and a session bus address that nothing listens on, as on
-//! a headless host without a TPM. The start must print the refusal that
-//! names the setting for Minimal's sealed store, exit non-zero, and
-//! publish no identity file.
+//! `bep_on_a_host_with_no_tpm_and_no_secret_service_keeps_its_keys_in_the_file_store`
+//! starts `bep` twice with no TPM tools on `PATH` and a session bus address
+//! that nothing listens on, as on a headless host without a TPM. Both
+//! starts must publish the same keys, each named as a key of the encrypted
+//! file store with its key in a file.
 //!
-//! `bep_with_the_unprotected_key_file_chosen_keeps_its_keys_in_the_sealed_store`
-//! starts `bep` on the same host with `unprotected_key_file = true`, twice.
-//! Both starts must publish the same keys, each named as a key of the
-//! sealed store under a key in a file.
+//! `bep_with_a_published_key_that_no_store_in_reach_holds_keeps_it` starts
+//! `bep` on the same host after a start that published keys which the file
+//! store does not hold, as when a desktop keyring out of reach holds them.
+//! The start must refuse, name no replacement and make no key.
 //!
 //! `bep_with_no_bus_address_uses_the_bus_in_the_runtime_dir` starts `bep`
 //! with no bus address in its environment, and checks where it looks.
@@ -17,89 +18,79 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Output};
 
-/// How the refusal starts that `bep` prints when no TPM holds a key, the
-/// host has no Secret Service, and Minimal's sealed store has no key it
-/// may use.
-const NO_STORE: &str = "The proxy did not start. Secret Service is not available: ";
-
-/// The setting that the refusal names.
-const SETTING: &str = "set `unprotected_key_file = true` under `[secrets]` in ";
-
-// BEP-088
-#[test]
-fn bep_on_linux_with_no_store_prints_the_refusal() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let home = dir.path().join("home");
-    let config = dir.path().join("config");
-    let bin = dir.path().join("bin");
-    for d in [&home, &config, &bin] {
-        fs::create_dir_all(d).expect("mkdir");
-    }
-    // No `tpm2-tools` are on `PATH`, so no TPM can make a key. Nothing
-    // listens on the session bus address, so no Secret Service answers.
-    let out = Command::new(env!("CARGO_BIN_EXE_bep"))
-        .env_clear()
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", &config)
-        .env("PATH", &bin)
-        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
-        .env("RUST_LOG", "info")
-        .output()
-        .expect("run bep");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    // The `bep` output of the refused start, for whoever reads a failure.
-    eprintln!("bep exit: {:?}\nbep stderr:\n{stderr}", out.status.code());
-
-    assert!(!out.status.success(), "bep started:\n{stderr}");
-    assert!(
-        stderr
-            .lines()
-            .any(|line| line.starts_with(NO_STORE) && line.contains(SETTING)),
-        "no refusal line in:\n{stderr}"
-    );
-    assert!(
-        !stderr.contains("only on macOS"),
-        "the refusal names the wrong host:\n{stderr}"
-    );
-    assert!(
-        !home.join(".minimal/bep/identity.json").exists(),
-        "bep published an identity:\n{stderr}"
-    );
+/// The directories of one host.
+struct Host {
+    _dir: tempfile::TempDir,
+    home: std::path::PathBuf,
+    config: std::path::PathBuf,
+    bin: std::path::PathBuf,
 }
 
-#[test]
-fn bep_with_the_unprotected_key_file_chosen_keeps_its_keys_in_the_sealed_store() {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let dir = tempfile::tempdir().expect("tempdir");
-    let home = dir.path().join("home");
-    let config = dir.path().join("config");
-    let bin = dir.path().join("bin");
-    for d in [&home, &config.join("minimal"), &bin] {
-        fs::create_dir_all(d).expect("mkdir");
+impl Host {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = Self {
+            home: dir.path().join("home"),
+            config: dir.path().join("config"),
+            bin: dir.path().join("bin"),
+            _dir: dir,
+        };
+        for d in [&host.home, &host.config, &host.bin] {
+            fs::create_dir_all(d).expect("mkdir");
+        }
+        host
     }
-    fs::write(
-        config.join("minimal/config.toml"),
-        "[secrets]\nunprotected_key_file = true\n",
-    )
-    .expect("write config");
-    let start = || {
+
+    /// Starts `bep`. No `tpm2-tools` are on `PATH`, and no TPM device is
+    /// at `/dev/tpmrm0` where these tests run, so no TPM makes or seals a
+    /// key. Nothing listens on the session bus address, so no Secret
+    /// Service answers.
+    fn start(&self) -> (Output, String) {
         let out = Command::new(env!("CARGO_BIN_EXE_bep"))
             .env_clear()
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", &config)
-            .env("PATH", &bin)
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", &self.config)
+            .env("PATH", &self.bin)
             .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
             .env("RUST_LOG", "info")
             .output()
             .expect("run bep");
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        // The `bep` output, for whoever reads a failure.
         eprintln!("bep exit: {:?}\nbep stderr:\n{stderr}", out.status.code());
+        (out, stderr)
+    }
+
+    fn identity(&self) -> std::path::PathBuf {
+        self.home.join(".minimal/bep/identity.json")
+    }
+
+    fn data(&self) -> std::path::PathBuf {
+        self.home.join(".local/share/minimal")
+    }
+}
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::metadata(path).expect("metadata").permissions().mode() & 0o777
+}
+
+// BEP-088
+#[test]
+fn bep_on_a_host_with_no_tpm_and_no_secret_service_keeps_its_keys_in_the_file_store() {
+    if Path::new("/dev/tpmrm0").exists() {
+        eprintln!("skipped: this host has a TPM device, so the file store's key is not in a file");
+        return;
+    }
+    let host = Host::new();
+    let start = || {
+        let (out, stderr) = host.start();
         assert!(out.status.success(), "bep did not start:\n{stderr}");
-        let identity = bep::publish::Identity::read(&home.join(".minimal/bep/identity.json"))
-            .expect("the published identity");
+        let identity =
+            bep::publish::Identity::read(&host.identity()).expect("the published identity");
         let keys: Vec<_> = [identity.sealing, identity.root, identity.signing]
             .into_iter()
             .map(|key| key.expect("a published key"))
@@ -109,21 +100,35 @@ fn bep_with_the_unprotected_key_file_chosen_keeps_its_keys_in_the_sealed_store()
 
     let (made, stderr) = start();
     for key in &made {
-        assert_eq!(key.store.as_deref(), Some("sealed-file"));
+        assert_eq!(key.store.as_deref(), Some("file-store-file"));
     }
-    // Each use of the key in the file is in the log.
     assert!(
-        stderr.contains("nothing protects its secrets at rest"),
+        !stderr.contains("only on macOS"),
+        "the start names the wrong host:\n{stderr}"
+    );
+    // Each process that uses the key from the file says so in the log.
+    assert!(
+        stderr.contains("the encrypted file store used its key from a file"),
         "no warning in:\n{stderr}"
     );
-    let secrets = home.join(".local/share/minimal/secrets");
-    let mode =
-        |path: &std::path::Path| fs::metadata(path).expect("metadata").permissions().mode() & 0o777;
+    let secrets = host.data().join("secrets");
     assert_eq!(mode(&secrets), 0o700);
-    for entry in fs::read_dir(&secrets).expect("read the sealed store") {
-        assert_eq!(mode(&entry.expect("entry").path()), 0o600);
+    let mut items = 0;
+    for entry in fs::read_dir(&secrets).expect("read the file store") {
+        let path = entry.expect("entry").path();
+        assert_eq!(mode(&path), 0o600);
+        let item = fs::read(&path).expect("read an item");
+        assert!(
+            item.starts_with(b"age-encryption.org/v1\n-> mlkem768x25519 "),
+            "{} is not encrypted to a post-quantum recipient",
+            path.display()
+        );
+        items += 1;
     }
-    assert!(secrets.join("unprotected.key").is_file());
+    assert_eq!(items, 3, "one item for each proxy key");
+    let key = host.data().join("secrets-key.txt");
+    assert_eq!(mode(&key), 0o600);
+    assert!(!host.data().join("secrets-key.tpm").exists());
 
     // A second start reads the same keys back.
     let (kept, _) = start();
@@ -132,8 +137,40 @@ fn bep_with_the_unprotected_key_file_chosen_keeps_its_keys_in_the_sealed_store()
             kept.same_key(made),
             "the second start published another key"
         );
-        assert_eq!(kept.store.as_deref(), Some("sealed-file"));
+        assert_eq!(kept.store.as_deref(), Some("file-store-file"));
     }
+}
+
+// BEP-089: a session bus that nothing answers on does not prove that no
+// keyring holds the keys. The same user can have a desktop session whose
+// keyring holds them, and reach the host over SSH.
+#[test]
+fn bep_with_a_published_key_that_no_store_in_reach_holds_keeps_it() {
+    let host = Host::new();
+    let (out, stderr) = host.start();
+    assert!(out.status.success(), "bep did not start:\n{stderr}");
+    let published = fs::read(host.identity()).expect("the published identity");
+    // The published keys are now in no store that this session reaches.
+    fs::remove_dir_all(host.data()).expect("remove the file store");
+
+    let (out, stderr) = host.start();
+    assert!(!out.status.success(), "bep started:\n{stderr}");
+    assert!(
+        stderr.contains("Secret Service cannot be reached"),
+        "the refusal does not name the store that did not answer:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("--replace-key"),
+        "the refusal names a replacement:\n{stderr}"
+    );
+    assert!(
+        !host.data().join("secrets").exists(),
+        "the refused start made a key"
+    );
+    assert_eq!(
+        fs::read(host.identity()).expect("the published identity"),
+        published
+    );
 }
 
 // A proxy that inherits no `DBUS_SESSION_BUS_ADDRESS`, as one that a daemon
