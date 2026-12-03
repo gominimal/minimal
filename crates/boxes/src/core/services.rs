@@ -89,6 +89,29 @@ pub const SERVICE_LIBRARY: &[Service] = &[
         },
         alternates: &["anthropic-api-key"],
     },
+    // The claude.ai connectors' MCP proxy, with no secret. Its own entry,
+    // and opt-in, since a connector reaches the user's data in other
+    // services (Karl's owner ruling of 2026-12-03).
+    Service {
+        name: "claude-ai-connectors",
+        env: None,
+        hosts: &["mcp-proxy.anthropic.com"],
+        secret: ServiceSecret::None,
+        alternates: &[],
+    },
+    // Claude Code's own hosts, with no secret: the token exchange and
+    // refresh of a `/login` inside the box go to platform.claude.com, and
+    // inference, account information and Remote Control to
+    // api.anthropic.com (Karl's owner ruling of 2026-12-03 on spec 24's
+    // roster, from the probes of a box on 0.8.0-dev.778). The secret comes
+    // from `anthropic-oauth-token` or `anthropic-api-key`.
+    Service {
+        name: "claude-code",
+        env: None,
+        hosts: &["api.anthropic.com", "platform.claude.com"],
+        secret: ServiceSecret::None,
+        alternates: &[],
+    },
     Service {
         name: "cloudflare-api-token",
         env: Some("CLOUDFLARE_API_TOKEN"),
@@ -292,6 +315,20 @@ mod tests {
                 &["api.anthropic.com"],
                 Some(("Authorization", Some("Bearer "))),
                 &["anthropic-api-key"],
+            ),
+            (
+                "claude-ai-connectors",
+                None,
+                &["mcp-proxy.anthropic.com"],
+                None,
+                &[],
+            ),
+            (
+                "claude-code",
+                None,
+                &["api.anthropic.com", "platform.claude.com"],
+                None,
+                &[],
             ),
             (
                 "cloudflare-api-token",

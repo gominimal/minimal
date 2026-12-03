@@ -2749,6 +2749,13 @@ attributes:
                  not a stored value. Run `min auth login` to sign in."
                     .to_owned(),
             ),
+            // A host-only entry has no secret to store.
+            (
+                "claude-code",
+                "min secret set refused --service claude-code: claude-code gives hosts only and \
+                 has no secret to store."
+                    .to_owned(),
+            ),
         ];
         for (name, message) in &cases {
             for source in [ValueSource::Terminal, ValueSource::Stdin] {
