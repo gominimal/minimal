@@ -25,7 +25,7 @@ impl crate::GraphBasedChecker for OutputTypesValid {
         _ot: Option<OpTracker>,
     ) -> Result<CheckResult, Error> {
         let cache = ctx.cache.clone();
-        let mut result = CheckResult {
+        let result = CheckResult {
             verdict: CheckVerdict::Skip,
             check: "output types valid".into(),
             err: vec![],
@@ -43,27 +43,75 @@ impl crate::GraphBasedChecker for OutputTypesValid {
                 return Ok(result); // skip, we need the build
             }
         };
-        let build = graph.get(&bsr).unwrap();
-        let spec_hash = graph.spec_hash(&bsr);
-        let cached_build = if let Ok(cached_build) = cache.read_dir(&spec_hash) {
+        // Copy out what the walk needs, so the guard drops before it.
+        let scan = OutputTypesScan {
+            outputs: graph
+                .get(&bsr)
+                .unwrap()
+                .outputs
+                .iter()
+                .map(|(name, output)| (name.clone(), output.clone()))
+                .collect(),
+            arch: graph.target().arch().clone(),
+            spec_hash: graph.spec_hash(&bsr),
+            cache,
+            check_cache: ctx.check_cache.clone(),
+            cancel: ctx.cancel.clone(),
+        };
+        drop(graph);
+        let span = tracing::Span::current();
+        // The closure's error is a `String`: `Error` is not `Send`, and a
+        // blocking task's result must be, as `MissingRuntimeDeps` does it.
+        crate::poll_timing::spawn_blocking(move || {
+            let _enter = span.enter();
+            scan.verdict(result).map_err(|e| format!("{e}"))
+        })
+        .await
+        .map_err(|e| Error::Other(anyhow!(e)))?
+        .map_err(|e| Error::Other(anyhow!(e)))
+    }
+}
+
+/// One package's output-types walk: its outputs in declaration order, the
+/// target arch, what names its cached build, the cache, the check cache and
+/// the cancel token. Built under the graph's guard, run on the blocking pool
+/// without it: the walk opens and ELF-parses every output file (about half a
+/// millisecond each from a cold page cache), which inline held the thread
+/// that polls every in-flight package's checkers.
+struct OutputTypesScan {
+    outputs: Vec<(String, BuildOutput)>,
+    arch: Arch,
+    spec_hash: common::SpecHash,
+    cache: Cache<LocalDir>,
+    check_cache: std::sync::Arc<CheckCache>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+impl OutputTypesScan {
+    /// Skip for a package with no cached build; otherwise pass, or fail
+    /// naming every output file whose type its output does not allow.
+    fn verdict(&self, mut result: CheckResult) -> Result<CheckResult, Error> {
+        crate::bail_if_cancelled(&self.cancel)?;
+        let cached_build = if let Ok(cached_build) = self.cache.read_dir(&self.spec_hash) {
             cached_build
         } else {
             return Ok(result); // skip, we need the cached build
         };
 
         result.verdict = CheckVerdict::Pass;
-        for (name, output) in &build.outputs {
+        for (name, output) in &self.outputs {
             let glob = output.glob();
-            for path in ctx
+            for path in self
                 .check_cache
                 .match_files_for_glob(cached_build.path(), glob)?
                 .iter()
             {
+                crate::bail_if_cancelled(&self.cancel)?;
                 let data = crate::open_output(path)
                     .map_err(|e| Error::IO("reading output file", path.to_path_buf(), e))?;
                 match (object::File::parse(&data), output) {
                     (Ok(f), BuildOutput::Binary { .. } | BuildOutput::Library { .. }) => {
-                        match (f.architecture(), graph.target().arch()) {
+                        match (f.architecture(), &self.arch) {
                             (object::Architecture::Aarch64, Arch::Arm64) => {}
                             (object::Architecture::X86_64, Arch::Amd64) => {}
                             (elf_arch, graph_arch) => {
@@ -1138,6 +1186,67 @@ mod tests {
             "{:?} {:?}",
             result.verdict,
             result.err
+        );
+
+        std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
+    }
+
+    /// A binary output that is neither an ELF file nor a `#!` script fails
+    /// `output types valid`, naming the file, while a script beside it passes.
+    /// The walk that reads them runs on the blocking pool, so a measured
+    /// check counts it as offloaded work rather than as time it held the
+    /// polling thread.
+    #[tokio::test]
+    async fn output_types_valid_fails_a_malformed_binary_off_the_polling_thread() {
+        let tmpdir = make_tmp_dir("types_malformed");
+        let ctx = make_ctx(&tmpdir, vec![]);
+        let graph = graph_with_pkg(
+            r#"
+            let {BuildSpec, OutputBin, ..} = import "minimal.ncl" in
+            {
+                name = "malformed",
+                build_deps = [],
+                cmd = "",
+                outputs = {
+                    bin = {glob = "bin/*", allow_missing_interpreter = false} | OutputBin,
+                },
+            } | BuildSpec
+            "#,
+        );
+        staged_build(&ctx, &graph, "malformed", |root| {
+            std::fs::write(root.join("bin/tool"), b"not an executable")
+                .expect("write malformed binary");
+            std::fs::write(root.join("bin/run"), b"#!/bin/sh\necho hi\n").expect("write script");
+        })
+        .await;
+
+        let guard = graph.read().await;
+        let (result, timing) = crate::poll_timing::poll_timed(
+            true,
+            OutputTypesValid.check(&ctx, "malformed".to_string(), &tmpdir, guard, None),
+        )
+        .await;
+        let result = result.expect("check should not error");
+        assert!(
+            matches!(result.verdict, CheckVerdict::Fail),
+            "{:?} {:?}",
+            result.verdict,
+            result.err
+        );
+        assert_eq!(
+            result.err.len(),
+            1,
+            "only bin/tool is malformed: {:?}",
+            result.err
+        );
+        assert!(
+            result.err[0].contains("bin/tool") && result.err[0].contains("is malformed"),
+            "{:?}",
+            result.err
+        );
+        assert!(
+            timing.offloaded.wall > std::time::Duration::ZERO,
+            "the walk ran on the blocking pool: {timing:?}"
         );
 
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
