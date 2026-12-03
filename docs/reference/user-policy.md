@@ -17,7 +17,7 @@ choice on every activation. The allow list does not apply to values specified in
 loadouts, only the ignore and deny lists do.
 
 Only the client enforces the policy, never the daemon (see
-[Sessions](../concepts/sessions.md)). `min` reads it, and `mip run` reads its
+[Domain model](../concepts/domain-model.md#how-a-box-is-put-together)). `min` reads it, and `mip run` reads its
 `[patches]` section for the task it runs. It gates three domains:
 
 - **Variables** — matched by variable **name**.

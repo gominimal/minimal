@@ -18,6 +18,8 @@ that you start.
 `min` adds a loadout to what the project lists. A loadout replaces no
 project value. When a loadout and the project set one variable to two
 different values, the start fails and names the conflict.
+[How a box is put together](../concepts/domain-model.md#how-a-box-is-put-together)
+gives the order in which `min` combines loadouts with the project.
 
 ## Create a loadout
 

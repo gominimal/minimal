@@ -188,7 +188,7 @@ object.
 
 A command or flag that release 0.8 removed exits 2 before it runs, as any
 command line that `min` cannot parse does. Its error has a tip that names
-the command that replaced it. [Old command names](../concepts/sessions.md#old-command-names)
+the command that replaced it. [Old command names](../concepts/domain-model.md#old-command-names)
 lists each one with its replacement.
 
 ### `ls`

@@ -20,7 +20,7 @@ For background and the full taxonomy of non-determinism in software builds, see
 
 ## What the sandbox already provides
 
-Package builds run in a hermetic, isolated [sandbox](../concepts/sandboxing.md) so the
+Package builds run in a hermetic, isolated [sandbox](../concepts/supply-chain-and-sandboxing.md#how-a-box-is-isolated) so the
 machine running the build cannot leak into its result. The sandbox gives a build network
 access only when the package or one of its dependencies declares `needs.dns` or
 `needs.internet`, as [build boxes](./build-specs.md#build-boxes) describes. What such a
@@ -205,5 +205,5 @@ build steps that write files, which is why the two rows above have different fix
 ## See also
 
 - [Build specs](./build-specs.md) — the schema a package is declared with.
-- [Packages](../concepts/packages.md) — how built artifacts are cached and reused.
+- [Packages](../concepts/supply-chain-and-sandboxing.md#packages) — how built artifacts are cached and reused.
 - [`mip check`](./cli-mip.md#check) — runs the build-script audit described here.

@@ -21,7 +21,7 @@ with `type = "task"`. A task can also set the entry settings, such as
 
 _Optional_
 
-`packages` lists additional [packages](../concepts/packages.md) which will be installed in the tasks'
+`packages` lists additional [packages](../concepts/supply-chain-and-sandboxing.md#packages) which will be installed in the tasks'
 runtime environment. Packages listed here are in addition to any installed due to the stack.
 
 ```toml
