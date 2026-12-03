@@ -4376,6 +4376,7 @@ dependencies = [
  "clap_complete",
  "client-config",
  "common",
+ "diagnostics",
  "fd-lock",
  "hickory-proto",
  "libc",
