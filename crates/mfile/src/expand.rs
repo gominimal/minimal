@@ -897,7 +897,7 @@ fn resolve_trusted_cas(
             let refused = |problem: crate::TrustedCaProblem| Error::TrustedCaRefused {
                 layer: words(),
                 item: index + 1,
-                problem,
+                problem: Box::new(problem),
                 in_project_file: in_project_file(Some(origin)),
             };
             let source = TrustedCaSource::from_value(item)
@@ -5963,13 +5963,13 @@ mod tests {
         assert!(
             matches!(
                 &err,
-                Error::TrustedCaRefused {
-                    problem: crate::TrustedCaProblem::Invalid {
+                Error::TrustedCaRefused { problem, .. } if matches!(
+                    &**problem,
+                    crate::TrustedCaProblem::Invalid {
                         problem: CaProblem::NotCertificate(_),
                         ..
-                    },
-                    ..
-                }
+                    }
+                )
             ),
             "{err:?}"
         );

@@ -1824,12 +1824,8 @@ impl TrustedCaRefusal {
         if spec.get("infrastructure_cas").is_some() {
             return Some(Self::InfrastructureCas);
         }
-        let items = match spec.get("trusted_cas") {
-            None => return None,
-            Some(items) => match items.as_array() {
-                Some(items) => items,
-                None => return Some(Self::NotAList),
-            },
+        let Some(items) = spec.get("trusted_cas")?.as_array() else {
+            return Some(Self::NotAList);
         };
         items.iter().enumerate().find_map(|(index, item)| {
             let pem = item

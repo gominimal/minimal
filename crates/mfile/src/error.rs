@@ -181,7 +181,7 @@ pub enum Error {
     TrustedCaRefused {
         layer: String,
         item: usize,
-        problem: TrustedCaProblem,
+        problem: Box<TrustedCaProblem>,
         /// Whether `layer` is a table of the project's `minimal.toml`.
         in_project_file: bool,
     },
@@ -685,7 +685,7 @@ impl fmt::Display for Error {
                 item,
                 problem,
                 ..
-            } => match problem {
+            } => match &**problem {
                 TrustedCaProblem::Item(what) => write!(
                     f,
                     "Item {item} of `trusted_cas` in {layer} {}. Write the \

@@ -204,7 +204,7 @@ pub fn certificates(input: &[u8]) -> Result<Vec<Vec<u8>>, CaProblem> {
             return Err(CaProblem::NoCertificate);
         }
         return match x509_parser::parse_x509_certificate(input) {
-            Ok((rest, _)) if rest.is_empty() => Ok(vec![input.to_vec()]),
+            Ok(([], _)) => Ok(vec![input.to_vec()]),
             Ok(_) => Err(CaProblem::Unreadable(
                 "bytes follow the DER certificate".to_owned(),
             )),
@@ -233,7 +233,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 fn parse(der: &[u8]) -> Result<x509_parser::certificate::X509Certificate<'_>, CaProblem> {
     match x509_parser::parse_x509_certificate(der) {
-        Ok((rest, cert)) if rest.is_empty() => Ok(cert),
+        Ok(([], cert)) => Ok(cert),
         Ok(_) => Err(CaProblem::Unreadable(
             "bytes follow the certificate".to_owned(),
         )),

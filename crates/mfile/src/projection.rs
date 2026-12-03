@@ -786,12 +786,12 @@ mod tests {
             let mut spec = table(FULL);
             spec.insert(
                 "trusted_cas".to_owned(),
-                toml::Value::Array(ders.iter().map(|d| item(*d)).collect()),
+                toml::Value::Array(ders.iter().map(|d| item(d)).collect()),
             );
             if !infra.is_empty() {
                 spec.insert(
                     "infrastructure_cas".to_owned(),
-                    toml::Value::Array(infra.iter().map(|d| item(*d)).collect()),
+                    toml::Value::Array(infra.iter().map(|d| item(d)).collect()),
                 );
             }
             spec
