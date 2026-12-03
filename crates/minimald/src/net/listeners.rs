@@ -348,7 +348,7 @@ async fn report_exchange(
     tokio::time::timeout_at(deadline, async {
         match channel {
             BoxReportChannel::Vsock { cid } => {
-                let stream = tokio_vsock::VsockStream::connect(tokio_vsock::VsockAddr::new(
+                let stream = crate::cloexec_vsock::connect(tokio_vsock::VsockAddr::new(
                     *cid,
                     minimald_rpc::VM_HOST_BOX_REPORT_PORT,
                 ))
@@ -687,7 +687,7 @@ pub(crate) async fn report_ask(
         BoxReportChannel::Vsock { cid } => {
             let stream = tokio::time::timeout(
                 REPORT_DEADLINE,
-                tokio_vsock::VsockStream::connect(tokio_vsock::VsockAddr::new(
+                crate::cloexec_vsock::connect(tokio_vsock::VsockAddr::new(
                     *cid,
                     minimald_rpc::VM_HOST_BOX_REPORT_PORT,
                 )),

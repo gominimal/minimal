@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use russh::keys::ssh_key::PublicKey;
 use tokio::io::AsyncWriteExt;
-use tokio_vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
+use tokio_vsock::{VMADDR_CID_HOST, VsockAddr};
 
 /// Vsock port the guest connects out to (on the host, CID 2) to announce it has
 /// booted. The host listens here for the one-shot `READY` marker.
@@ -306,7 +306,7 @@ async fn emit_marker(payload: &[u8], label: &str) -> std::io::Result<()> {
     let addr = VsockAddr::new(VMADDR_CID_HOST, BOOT_MARKER_PORT);
     let mut last_err = None;
     for attempt in 1..=MAX_ATTEMPTS {
-        match VsockStream::connect(addr).await {
+        match crate::cloexec_vsock::connect(addr).await {
             Ok(mut stream) => {
                 stream.write_all(payload).await?;
                 AsyncWriteExt::shutdown(&mut stream).await?;
@@ -1351,7 +1351,7 @@ async fn serve_time_updates<R: tokio::io::AsyncRead + Unpin>(
 ///
 /// [`Infallible`]: std::convert::Infallible
 pub async fn run_timekeep_listener(port: u32) -> std::io::Result<std::convert::Infallible> {
-    use tokio_vsock::{VMADDR_CID_ANY, VsockListener};
+    use crate::cloexec_vsock::{VMADDR_CID_ANY, VsockListener};
 
     let listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, port))?;
     tracing::info!(port, "listening for host time updates on vsock");
@@ -1516,7 +1516,7 @@ fn set_interface_mac(ifname: &str, mac: [u8; 6]) -> std::io::Result<()> {
         *dst = b as libc::c_char;
     }
 
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -1585,7 +1585,7 @@ fn configure_interface_v4(
         s
     };
 
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }

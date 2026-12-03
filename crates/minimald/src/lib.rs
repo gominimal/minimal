@@ -10,6 +10,8 @@ pub mod box_ops;
 pub mod box_runtime;
 pub mod build_boxes;
 pub mod channel_progress;
+#[cfg(target_os = "linux")]
+pub mod cloexec_vsock;
 pub mod connection;
 mod diag;
 pub mod env;
