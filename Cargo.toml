@@ -158,7 +158,6 @@ google-cloud-auth = "1.15"
 google-cloud-storage = "1.17"
 
 # Tracked as a git rev, not the crates.io release, update when they publish next.
-# Current rev is master @ 2026-08-03.
 # The gominimal fork at upstream 0810ffa plus two commits: a root main process writes id maps itself, and
 # binds host paths through idmapped mounts (the box uid under a root daemon; see crates/sandbox).
 hakoniwa = { features = ["cgroups", "rustslirp"], git = "https://github.com/gominimal/hakoniwa.git", rev = "ecffd0b59e2391bb22b072a3a0f4ea686c900ef1" }

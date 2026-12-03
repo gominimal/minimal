@@ -2841,6 +2841,14 @@ impl<C: Channel> Sandbox<C> {
             container.gidmaps(&[(0, 0, 1), (config::BOX_GID, config::BOX_KERNEL_GID, 1)]);
             // What the daemon wrote as root reads as the box's own inside the
             // idmapped binds, and what the box writes there lands as root.
+            //
+            // Idmapped mounts need `mount_setattr(2)` (Linux 5.12) and a
+            // filesystem that supports them. The root daemon is the VM
+            // provider's guest, which runs the guest kernel the release pins,
+            // so the documented 5.10 floor, which is for the host, does not
+            // reach this path: there the daemon runs unprivileged and takes the
+            // plain binds below. A daemon started as root on an older kernel
+            // fails each launch here rather than map the box onto kernel uid 0.
             container.idmap(box_idmap_userns()?);
             container.rootfs_idmapped(self.rootfs()).map_err(|e| {
                 Error::IO(
