@@ -38,7 +38,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   <!-- the architecture's "The project name": a listing shows the project name as the box's project. Karl's ruling 2026-12-02 (gominimal/minimal#3937): the columns `min ls` showed join this table, and `min ls` delegates to `min box list --all`. TYPE follows ID. The project is the last column and reads `<name> (<root>)`, with the home directory written as `~`, so the path `min ls` showed stays. Parent, provider and host move to `-o wide`, which also shows the last activity, when the box's terminal last wrote output or else read input (ruling E). The title and the last activity come from the live attributes `min ls` read; they are not in the record. The address and the posture are NET-147's and NET-146's. The list shows no name origin, for space -->
   tier:     T0
   verify:   cargo nextest run -p minimal box_list_prints_columns_and_schema
-  - WHEN `min box list` writes a `"schema": "min/v1/box"` object THE SYSTEM SHALL include `loopback_address`, `egress_posture`, `host_ip_enforcement`, `title` and `last_activity` as the host reports them for the box, and `null` for each one the host does not report.
+  - WHEN `min box list` or `min box show` writes a `"schema": "min/v1/box"` object THE SYSTEM SHALL include `loopback_address`, `egress_posture`, `host_ip_enforcement`, `title` and `last_activity` as the host reports them for the box, and `null` for each one the host does not report.
     <!-- event-driven; gominimal/minimal#3937. The names are the ones `min ls --json` used, so a script that read them there reads them here. A daemon that predates the fields reports none, so all three are `null` -->
     tier:   T0
     verify: cargo nextest run -p minimal box_list_shows_project_address_and_egress
@@ -69,6 +69,14 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     <!-- event-driven; BOX-159 returns these fields and BOX-228 keeps the origin. No line says that a box took a number: a trailing `-<n>` on a derived name shows it -->
     tier:   T0
     verify: cargo nextest run -p minimal box_show_renders_project_entry_and_name_origin
+  - WHEN `min box show <box>` runs THE SYSTEM SHALL show the box's project as `min box list` shows it, when the box was created, its last activity and its title, its host loopback address, its egress posture as `min box list` shows it, the ports it declared and the ports it published at runtime, and whether the host stores its spec, naming `min box spec <box>` when it does.
+    <!-- event-driven; Karl's ruling 2026-12-02 (gominimal/minimal#3937). The address and posture are the facts NET-147 and NET-146 list. A read the host does not answer shows `-` for its part, and a failed read of the runtime ports says so after the declared ones. Ruling E: the creation time is the one the box's UUIDv7 id holds, so no record change is needed, and `-o json` writes it in RFC 3339 UTC. The last activity and the title are the live attributes `min box list -o wide` shows. There is no last-started time -->
+    tier:   T0
+    verify: cargo nextest run -p minimal box_show_names_address_egress_ports_and_spec
+  - WHEN `min box show --help` runs THE SYSTEM SHALL say what each value of `Name origin` and of `Identity` means.
+    <!-- event-driven; Karl's ruling 2026-12-02 (gominimal/minimal#3937) -->
+    tier:   T0
+    verify: cargo nextest run -p minimal box_show_help_explains_name_origin_and_identity
 
 - **BCLI-004** IF `min box rm` targets a running box without `--force` THEN THE SYSTEM SHALL report BOX-019's refusal with exit 2 naming `--force`.
   <!-- the refusal itself is BOX-019's -->

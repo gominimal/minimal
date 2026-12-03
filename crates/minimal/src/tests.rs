@@ -15846,7 +15846,7 @@ async fn show_and_prune_dry_run_report_disk() {
     // no disk line.
     let (shown, text) = show(web).await;
     let bytes = shown.disk_bytes.expect("the daemon measures a stopped box");
-    let disk = format!("Disk:         {}", format_disk(bytes));
+    let disk = format!("Disk:          {}", format_disk(bytes));
     assert!(text.lines().any(|line| line == disk), "{text}");
     let (_, text) = show(live).await;
     assert!(!text.contains("Disk:"), "{text}");
@@ -19696,8 +19696,8 @@ async fn box_show_output_json_writes_box_with_execs() {
         ("Name", "name"),
         ("Type", "type"),
         ("Parent", "parent"),
-        ("Project", "project"),
         ("State", "state"),
+        ("Address", "loopback_address"),
         ("Identity", "identity"),
         ("Provider", "provider"),
         ("Host", "host"),
@@ -19710,6 +19710,22 @@ async fn box_show_output_json_writes_box_with_execs() {
         let value = doc[field].as_str().unwrap_or(NO_VALUE);
         assert_eq!(value, shown, "{field} in {json}");
     }
+    // gominimal/minimal#3937: the text's Project line is the project's
+    // name and its root, which the document keeps apart.
+    let project = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Project:"))
+        .unwrap_or_else(|| panic!("no Project in {text}"))
+        .trim();
+    assert_eq!(
+        project,
+        format!(
+            "{} ({})",
+            doc["project_name"].as_str().unwrap(),
+            doc["project"].as_str().unwrap()
+        ),
+        "{json}"
+    );
     assert_eq!(
         doc["execs"],
         serde_json_lenient::json!([
@@ -19827,6 +19843,16 @@ async fn box_show_output_yaml_matches_json() {
         "identity",
         "provider",
         "host",
+        "loopback_address",
+        "egress_posture",
+        "host_ip_enforcement",
+        "ports",
+        "declared_ports_unread",
+        "runtime_ports_unread",
+        "spec_stored",
+        "created",
+        "last_activity",
+        "title",
     ] {
         if let Some(value) = doc.get(key) {
             expected.push_str(&format!("{key}: {}\n", quoted(value)));
@@ -19935,7 +19961,7 @@ async fn box_stop_exec_stops_that_exec() {
     // The box runs on, with its other exec.
     let text = box_show_text(&alpha.host, "web").await;
     assert!(
-        text.lines().any(|line| line == "State:        running"),
+        text.lines().any(|line| line == "State:         running"),
         "{text}"
     );
     assert_eq!(
@@ -20695,7 +20721,7 @@ async fn box_exec_show_logs_wait_stop_end_to_end() {
         let text = box_show_text(&alpha.host, "web").await;
         ran.push("min box show web", text.as_bytes(), b"", 0);
         assert!(
-            text.lines().any(|line| line == "State:        running"),
+            text.lines().any(|line| line == "State:         running"),
             "the box runs on\n{ran}"
         );
         assert_eq!(
@@ -28767,6 +28793,21 @@ fn visible_long_flags(cmd: &clap::Command) -> Vec<String> {
         .filter(|arg| !arg.is_hide_set())
         .filter_map(|arg| arg.get_long().map(|long| format!("--{long}")))
         .collect()
+}
+
+/// gominimal/minimal#3937: `min box show --help` says what each value of
+/// `Name origin` and of `Identity` means.
+#[test]
+fn box_show_help_explains_name_origin_and_identity() {
+    let help = rendered_help(&["box", "show"]);
+    let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for phrase in [
+        "`Name origin` says where the box's name came from: `written` for a name given with `--name` or the spec's `[box] name`, and `derived` for a name Minimal made",
+        "`Identity` is the per-box identity the box runs under. `none` means the box has none, because this host is not enrolled with a Gatehouse.",
+        "`unknown` means the host reports an identity that this `min` does not know.",
+    ] {
+        assert!(flat.contains(phrase), "{phrase:?} in:\n{help}");
+    }
 }
 
 /// gominimal/minimal#3916: `min secret set --help` lists each service

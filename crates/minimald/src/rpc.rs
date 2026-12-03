@@ -2330,6 +2330,21 @@ pub(crate) fn effective_policy_reply(
     }
 }
 
+/// The record id of the box that `id` names: its `box_id` first, its
+/// record id second, as [`crate::box_manager::BoxManagerHandle::record_ids`]
+/// resolves a listed id (gominimal/arch Addressing). An id no record names
+/// stays as it is, and the lookup that follows finds nothing.
+async fn record_id_of(
+    mngr: &crate::box_manager::BoxManagerHandle,
+    id: SessionId,
+) -> Result<SessionId, ConnectionError> {
+    let ids = mngr
+        .record_ids(&[id])
+        .await
+        .map_err(|e| ConnectionError::Internal(e.to_string()))?;
+    Ok(ids.first().copied().unwrap_or(id))
+}
+
 /// `GetEffectiveSessionPolicy`: the same record
 /// [`serve_get_session_policy`] serves, with the egress half resolved to what
 /// the gate enforces — the answer `min session policy` renders (NET-075).
@@ -2354,7 +2369,11 @@ async fn serve_get_effective_session_policy(
             let opt_out = s.deny_all_opt_out().await;
             let mngr = s.sessions_manager().await;
             let predicate = match req {
-                GetEffectiveSessionPolicyRequest::Id(id) => BoxKeyPredicate::Id(id),
+                // A box is named by its `box_id` (a VM guest's differs from
+                // its record id), as `ShowBox` resolves it.
+                GetEffectiveSessionPolicyRequest::Id(id) => {
+                    BoxKeyPredicate::Id(record_id_of(&mngr, id).await?)
+                }
                 GetEffectiveSessionPolicyRequest::Name(name) => BoxKeyPredicate::Name(name),
             };
             let record = mngr
@@ -2411,7 +2430,10 @@ async fn serve_get_live_ingress(
         .handle_channel(c, async |req| {
             let mngr = s.sessions_manager().await;
             let predicate = match req {
-                minimald_rpc::GetLiveIngressRequest::Id(id) => BoxKeyPredicate::Id(id),
+                // As `GetEffectiveSessionPolicy` resolves it.
+                minimald_rpc::GetLiveIngressRequest::Id(id) => {
+                    BoxKeyPredicate::Id(record_id_of(&mngr, id).await?)
+                }
                 minimald_rpc::GetLiveIngressRequest::Name(name) => BoxKeyPredicate::Name(name),
             };
             let session = mngr
