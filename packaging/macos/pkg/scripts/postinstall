@@ -320,16 +320,54 @@ else
     launchctl bootstrap system "$zone" \
         || { echo "minimal: launchd did not load the DNS service (if it is switched off in System Settings > General > Login Items, switch it on there and install again)" >&2; exit 1; }
 fi
-# launchd makes the channel socket at bootstrap, before the program runs;
-# the service has started when launchd reports its process running.
-running() { launchctl print system/dev.gominimal.zone 2>/dev/null | grep -q 'state = running'; }
+# The service is serving when launchd's job has a process and that process
+# holds UDP 127.0.0.1:7656, with nobody but launchd beside it. "The job is
+# running" alone does not say so: when another program holds the port,
+# launchd still starts the job, with an unbound socket, and reports it
+# running for the few milliseconds it takes the program to fail its own
+# bind and exit (5 ms on the farm's Macs, gominimal/minfarm issue 212). The
+# port's holders are the kernel's word, and the job's pid is launchd's; a
+# name is neither, so no holder is judged by what it calls itself.
+job_pid() {
+    launchctl print system/dev.gominimal.zone 2>/dev/null | awk '
+        $1 == "state" && $2 == "=" && state == "" { state = $3 }
+        $1 == "pid" && $2 == "=" && pid == "" { pid = $3 }
+        END { if (state == "running" && pid != "") print pid }'
+}
+# The pids that hold exactly 127.0.0.1:7656, one a line. A socket on another
+# address, or one that only sends to the port, is not a holder.
+port_pids() {
+    /usr/sbin/lsof -nP -iUDP:7656 2>/dev/null \
+        | awk 'NR > 1 && $NF == "127.0.0.1:7656" { print $2 }' | sort -u
+}
+# Prints the serving process's pid, and succeeds, when the service is
+# serving; fails when it is not, or when the question could not be asked.
+serving() {
+    [ -S "$run/answerer.sock" ] || return 1
+    _pid="$(job_pid)"
+    case "$_pid" in ''|*[!0-9]*) return 1 ;; esac
+    _holders="$(port_pids)" || return 1
+    printf '%s\n' "$_holders" | grep -qx "$_pid" || return 1
+    # Anyone else on the port but launchd (pid 1, which keeps the socket it
+    # hands the job): not ours to point every user at.
+    if printf '%s\n' "$_holders" | grep -vx -e "$_pid" -e 1 | grep -q .; then return 1; fi
+    echo "$_pid"
+}
 i=0
+served=""
 while [ "$i" -lt 20 ]; do
-    if [ -S "$run/answerer.sock" ] && running; then break; fi
+    if served="$(serving)"; then break; fi
+    served=""
     sleep 0.25
     i=$((i + 1))
 done
-if ! { [ -S "$run/answerer.sock" ] && running; }; then
+# Once is a moment; the same process still holding the port a second later
+# is a service.
+if [ -n "$served" ]; then
+    sleep 1
+    [ "$(serving)" = "$served" ] || served=""
+fi
+if [ -z "$served" ]; then
     # The service is not answering, so nothing may point at its port: an
     # earlier install's resolver file goes, and this install fails. With the
     # file in place, whichever program holds the port (any user can bind it)
@@ -337,16 +375,17 @@ if ! { [ -S "$run/answerer.sock" ] && running; }; then
     # holds it, when one does; installing again, with the port free, sets
     # it up.
     rm -f /etc/resolver/min.internal
+    # A holder that is neither launchd nor the job's own process.
     holder="$(/usr/sbin/lsof -nP -iUDP:7656 2>/dev/null \
-        | awk 'NR > 1 && $1 != "launchd" { print $1 " (pid " $2 ", user " $3 ")"; exit }')"
+        | awk -v job="$(job_pid)" 'NR > 1 && $NF == "127.0.0.1:7656" && $2 != 1 && $2 != job { print $1 " (pid " $2 ", user " $3 ")"; exit }')"
     if [ -n "$holder" ]; then
         echo "minimal: $holder holds UDP port 7656, which the DNS service for boxes answers on. Stop that program and install again: until then box names (<box>.min.internal) do not resolve" >&2
     else
-        echo "minimal: the DNS service did not start within 5 s (launchctl print system/dev.gominimal.zone)" >&2
+        echo "minimal: the DNS service did not start within 6 s (launchctl print system/dev.gominimal.zone)" >&2
     fi
     exit 1
 fi
-# Only now: the service holds the port the file names.
+# Only now: the service, and nobody else, holds the port the file names.
 printf 'nameserver 127.0.0.1\nport 7656\n' > /etc/resolver/min.internal
 chmod 0644 /etc/resolver/min.internal
 
