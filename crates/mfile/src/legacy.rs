@@ -164,8 +164,9 @@ fn move_under(table: &mut toml::Table, key: &str, into: &str) {
 /// Merges `old` under `new` with the defaults merge rule (BOX-048): a list
 /// in both is `old`'s items then `new`'s, each item once, any other value
 /// of `new` replaces `old`'s, and `old` supplies the keys `new` does not
-/// set. `min add` writes `[session]` today, so a file can carry both
-/// spellings, and the packages it adds must not be lost.
+/// set. A file can carry both spellings: one from 0.7, or from a release
+/// whose `min add` wrote `[session]` (before #3393), with a
+/// `[defaults.session]` added later. The packages in either must not be lost.
 fn merge_under(old: toml::Table, new: &mut toml::Table) {
     for (key, value) in old {
         match (value, new.get_mut(&key)) {

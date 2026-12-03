@@ -760,11 +760,16 @@ pub(crate) fn not_found_remedy(host: &str, several_hosts: bool) -> String {
     )
 }
 
+/// The `Spec:` value `min box show` prints for a box created before
+/// Minimal 0.8, which has no stored spec.
+pub(crate) const SPEC_NOT_STORED: &str = "not stored (created before Minimal 0.8)";
+
 /// Writes one box record as `Label: value` lines, with the `provider`
 /// and `host` it came from. A value the record does not carry prints as
-/// `-`. A `Live execs:` block follows when the box runs execs, with one
-/// row for each: its exec id, `tty`, `detached` or `attached`, and its
-/// command.
+/// `-`. A box created before Minimal 0.8 also gets a `Spec:` line that
+/// says it has no stored spec. A `Live execs:` block follows when the box
+/// runs execs, with one row for each: its exec id, `tty`, `detached` or
+/// `attached`, and its command.
 #[cfg(test)]
 pub(crate) fn render_box_show(
     out: &mut impl std::io::Write,
@@ -846,7 +851,10 @@ pub(crate) fn render_box_show_with(
     lines.push(("Ports", ports_line(details)));
     lines.push((
         "Spec",
+        // #3936: a box that a release before 0.8 created has no stored
+        // spec, and the line says why.
         match details.spec_stored {
+            _ if shown.created_before_0_8 => SPEC_NOT_STORED.to_string(),
             Some(true) => format!("stored; run `min box spec {}` to see it", record.box_id),
             Some(false) => "none stored".to_string(),
             None => NO_VALUE.to_string(),
@@ -959,7 +967,7 @@ pub(crate) fn write_build_boxes(
 /// in `$'...'` with escapes when it holds a control character. So a newline
 /// or a terminal escape in an exec's argv never breaks the row or reaches
 /// the terminal raw.
-fn shell_word(word: &str) -> String {
+pub(crate) fn shell_word(word: &str) -> String {
     let safe = !word.is_empty()
         && word
             .chars()

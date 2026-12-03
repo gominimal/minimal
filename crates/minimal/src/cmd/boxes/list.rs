@@ -301,6 +301,17 @@ pub(crate) fn box_list_scope(dir: &camino::Utf8Path) -> Result<paths::HostAbsPat
     paths::HostAbsPath::try_new(root).context("Invalid project root")
 }
 
+/// [`box_list_scope`], for a command that names its box and reads the
+/// project here only to compare it with the box's (BOX-199). It prints
+/// nothing: the file here is not the box's file, so its hints are not for
+/// this command (#3939).
+pub(crate) fn box_list_scope_quiet(
+    dir: &camino::Utf8Path,
+) -> Result<paths::HostAbsPath, anyhow::Error> {
+    let root = crate::resolve_upload_root_quiet(dir)?;
+    paths::HostAbsPath::try_new(root).context("Invalid project root")
+}
+
 /// The `ListBoxes` request for a listing scoped to `project_root`, or for
 /// every box on the host when it is `None`.
 pub(crate) fn list_boxes_request(
@@ -1143,6 +1154,13 @@ ID                                    TYPE     NAME          ENTRY  STATE       
         );
         assert_eq!(list_boxes_request(None).project_root, None);
 
+        // #3939: a command that names its box reads the project here with
+        // the quiet form, which finds the same root.
+        assert_eq!(
+            box_list_scope_quiet(&sub).unwrap(),
+            box_list_scope(&sub).unwrap()
+        );
+
         // A read of the stopped session box.
         let shown = ShowBoxResponse {
             record: stopped.clone(),
@@ -1150,6 +1168,7 @@ ID                                    TYPE     NAME          ENTRY  STATE       
             live_execs: Vec::new(),
             disk_bytes: None,
             missing_build_row: false,
+            created_before_0_8: false,
         };
         let mut out = Vec::new();
         render_box_show(&mut out, &shown, "local", "local0").unwrap();
@@ -1195,6 +1214,7 @@ Host:          local0
             }],
             disk_bytes: None,
             missing_build_row: false,
+            created_before_0_8: false,
         };
         let mut out = Vec::new();
         render_box_show(&mut out, &shown, "local", "local0").unwrap();
@@ -1543,6 +1563,7 @@ ID                                    TYPE     NAME   ENTRY  STATE            AD
             live_execs: Vec::new(),
             disk_bytes: None,
             missing_build_row: false,
+            created_before_0_8: false,
         };
         let mut out = Vec::new();
         render_box_show(&mut out, &shown, "local-minvmd", "local-minvmd0").unwrap();
@@ -1587,6 +1608,7 @@ Host:          local-minvmd0
             live_execs: Vec::new(),
             disk_bytes: None,
             missing_build_row: false,
+            created_before_0_8: false,
         };
         let mut out = Vec::new();
         render_box_show(&mut out, &shown, "local", "local0").unwrap();
@@ -1697,6 +1719,7 @@ ID                                    TYPE     NAME       ENTRY    STATE    ADDR
             live_execs: Vec::new(),
             disk_bytes: None,
             missing_build_row: false,
+            created_before_0_8: false,
         };
         let mut out = Vec::new();
         render_box_show(&mut out, &shown, "local", "local0").unwrap();
@@ -1755,5 +1778,69 @@ Host:          local0
         assert!(text.contains("Entry:         -\n"), "{text}");
         // With no project name, Project shows the root alone.
         assert!(text.contains("Project:       /home/dev/proj\n"), "{text}");
+    }
+
+    /// #3936: a box that Minimal 0.7 created has no stored spec. Once the
+    /// daemon start has completed its record, `min box show` shows its
+    /// entry and project, and a `Spec:` line says the spec is not stored.
+    /// Any other box gets no such line.
+    #[test]
+    fn box_show_says_a_box_from_before_0_8_has_no_stored_spec() {
+        let listed = named_boxes();
+        let mut record = listed[0].record.clone();
+        record.box_type = Some("session".to_string());
+        record.name = Some("webapp".to_string());
+        record.name_origin = boxes::NameOrigin::Written;
+        record.entry = Some("default".to_string());
+        record.project_name = Some("webapp".to_string());
+        record.project_root = Some(paths::HostAbsPath::try_new("/home/dev/webapp").unwrap());
+        let shown = ShowBoxResponse {
+            record,
+            identity: BoxIdentity::None,
+            live_execs: Vec::new(),
+            disk_bytes: None,
+            missing_build_row: false,
+            created_before_0_8: true,
+        };
+        let mut out = Vec::new();
+        render_box_show(&mut out, &shown, "local", "local0").unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!(
+                "\
+ID:            0199e0a0-0000-7000-8000-000000000001
+Name:          webapp
+Name origin:   written
+Entry:         default
+Type:          session
+Parent:        -
+Project:       webapp (/home/dev/webapp)
+State:         running
+Created:       {created}
+Last activity: -
+Title:         -
+Address:       -
+Egress:        -
+Ports:         -
+Spec:          not stored (created before Minimal 0.8)
+Identity:      none
+Provider:      local
+Host:          local0
+",
+                created = created_cell("0199e0a0-0000-7000-8000-000000000001")
+            )
+        );
+
+        let typed = ShowBoxResponse {
+            created_before_0_8: false,
+            ..shown
+        };
+        let mut out = Vec::new();
+        render_box_show(&mut out, &typed, "local", "local0").unwrap();
+        let text = String::from_utf8(out).unwrap();
+        // A box from 0.8 on has a `Spec:` line about its stored spec, never
+        // the pre-0.8 one.
+        assert!(!text.contains(SPEC_NOT_STORED), "{text}");
+        assert!(text.contains("\nSpec:          -\n"), "{text}");
     }
 }

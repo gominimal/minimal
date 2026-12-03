@@ -115,6 +115,11 @@ object.
 
 ## Commands
 
+A command or flag that release 0.8 removed exits 2 before it runs, as any
+command line that `min` cannot parse does. Its error has a tip that names
+the command that replaced it. [Old command names](../concepts/sessions.md#old-command-names)
+lists each one with its replacement.
+
 ### `ls`
 
 ```
@@ -1126,9 +1131,11 @@ unit. On macOS the program copy is the app bundle, and `--undo` also removes
 the bare program and the range script that an earlier release installed.
 On macOS the local range addresses come off the loopback too, and `--undo`
 removes the resolver file's directory when it holds nothing else. While a VM
-is running, the addresses stay and a note says so: stop every VM, then run
-`--undo` again. The check counts any `minvmd` process on the host, so end one
-that `min host stop` leaves behind too.
+is running, the addresses stay and a note says so. Nothing else that `--undo`
+removes needs a VM stopped, so `min finalize-install` can follow it at once to
+install the service again. To remove the addresses as well, stop every VM, then
+run `--undo` again. The check counts any `minvmd` process on the host, so end
+one that `min host stop` leaves behind too.
 `install.sh --uninstall` points at `min finalize-install --undo` while any of
 these host files remain.
 

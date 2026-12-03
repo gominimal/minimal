@@ -845,12 +845,127 @@ fn cli_reference_has_no_retired_commands() {
     );
 
     // The refusal `min` prints names the verb that replaced the retired one.
-    let rendered = with_retired_command_hint(err).to_string();
+    let rendered = with_retired_command_hint(
+        err,
+        &[
+            "ssh-forward".to_owned(),
+            "dev".to_owned(),
+            "18080:127.0.0.1:80".to_owned(),
+        ],
+    )
+    .to_string();
     assert!(
         rendered.contains("unrecognized subcommand 'ssh-forward'")
             && rendered.contains("min net forward <SESSION> <LOCAL>:<PORT>"),
         "the refusal must name the replacement, got: {rendered}"
     );
+}
+
+/// BCLI-042 (owner ruling, Karl, 2026-12-02): each removed spelling still
+/// fails as an unknown command or flag, with exit code 2, and the refusal
+/// `min` prints names the command that replaced it.
+#[test]
+fn removed_spellings_name_their_replacement() {
+    let hint = |argv: &[&str]| -> String {
+        let err = Cli::try_parse_from(argv)
+            .map(|_| ())
+            .expect_err("a removed spelling does not parse");
+        assert_eq!(err.exit_code(), 2, "{argv:?}: {err}");
+        let args: Vec<String> = argv.iter().skip(1).map(|arg| (*arg).to_owned()).collect();
+        with_retired_command_hint(err, &args).to_string()
+    };
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["session", "activate"],
+            "start a session with `min session start`",
+        ),
+        (
+            &["session", "destroy", "web"],
+            "remove a box with `min box rm --force <BOX>`",
+        ),
+        (
+            &["session", "exec", "web"],
+            "`min box exec <BOX> -- <COMMAND>`",
+        ),
+        (
+            &["session", "rename", "web", "w2"],
+            "`min box rename <BOX> <NEW_NAME>`",
+        ),
+        (
+            &["session", "policy", "web"],
+            "`min box show <BOX> --network`",
+        ),
+        (&["session", "hooks", "web"], "`min box spec <BOX>`"),
+        (&["session", "run"], "`min task run <TASK>`"),
+        (&["stop"], "`min host stop <HOST>`"),
+        (&["-C", "/tmp", "stop", "--force"], "`min host stop <HOST>`"),
+        (
+            &["task", "run", "--path", "sub", "build"],
+            "`min -C <DIR> task run <TASK>`",
+        ),
+        (
+            &["tasks", "run", "--path=sub", "build"],
+            "`min -C <DIR> task run <TASK>`",
+        ),
+        (
+            &["box", "start", "web", "--new"],
+            "run `min box start <ENTRY>`",
+        ),
+        (
+            &["session", "start", "--new"],
+            "run `min session start <ENTRY>`",
+        ),
+        (
+            &["box", "start", "--detach", "--new"],
+            "run `min box start <ENTRY>`",
+        ),
+        // A global option and its value, before or after the noun, are
+        // never read as the command.
+        (
+            &["session", "-C", "/tmp", "activate"],
+            "`min session start`",
+        ),
+        (
+            &["-C", "activate", "session", "activate"],
+            "`min session start`",
+        ),
+        (
+            &["task", "-C", "/tmp", "run", "--path", "sub", "build"],
+            "`min -C <DIR> task run <TASK>`",
+        ),
+    ];
+    for (words, replacement) in cases {
+        for noun in ["session", "sessions"] {
+            let argv: Vec<&str> = std::iter::once("min")
+                .chain(
+                    words
+                        .iter()
+                        .map(|word| if *word == "session" { noun } else { word }),
+                )
+                .collect();
+            let rendered = hint(&argv);
+            assert!(rendered.contains(replacement), "{argv:?}: {rendered}");
+            assert!(rendered.contains("was removed"), "{argv:?}: {rendered}");
+        }
+    }
+    // A word that was never a verb, and a verb another noun never had, get
+    // the parser's refusal alone.
+    for argv in [
+        &["min", "session", "bogus"][..],
+        &["min", "net", "stop"],
+        &["min", "box", "activate"],
+        &["min", "task", "start", "--path", "x"],
+        // A directory named like a noun is the value of `-C`.
+        &["min", "-C", "session", "activate"],
+        // Words that are a positional value are not the command.
+        &["min", "box", "rename", "task", "run", "--path", "x"],
+        // A flag refused before the command it was retired from.
+        &["min", "--new", "box", "start", "web"],
+        &["min", "box", "--new", "start", "web"],
+    ] {
+        let rendered = hint(argv);
+        assert!(!rendered.contains("was removed"), "{argv:?}: {rendered}");
+    }
 }
 
 /// The `min session` verbs that BCLI-042 removes.
@@ -1158,7 +1273,8 @@ async fn run_min_captured(argv: &[&str]) -> GrammarRun {
     let cli = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
         Err(err) => {
-            let err = with_retired_command_hint(err);
+            let args: Vec<String> = argv.iter().skip(1).map(|arg| (*arg).to_owned()).collect();
+            let err = with_retired_command_hint(err, &args);
             return GrammarRun {
                 argv: argv_owned,
                 stdout: String::new(),
@@ -15429,6 +15545,7 @@ fn hold_record(
         project_name: None,
         entry: None,
         name_origin: boxes::NameOrigin::Written,
+        created_before_0_8: false,
     }
 }
 

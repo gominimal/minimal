@@ -2292,6 +2292,7 @@ fn preview_prune_and_show_disk_round_trip() {
         live_execs: Vec::new(),
         disk_bytes: Some(8192),
         missing_build_row: true,
+        created_before_0_8: false,
     };
     assert_eq!(round_trip(&show), show);
     let older: ShowBoxResponse = serde_json_lenient::from_str(&format!(
