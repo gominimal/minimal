@@ -2964,6 +2964,16 @@ pub(crate) mod tests {
             "[secret-store-rules.npm-token]\n\
              authorities = [\"registry.npmjs.org\"]\n\
              header = \"Authorization\"\n\
+             prefix = \"Bearer \"\n",
+        )
+        .unwrap();
+        // Only the organization configuration keeps `action` (BEP-094).
+        std::fs::create_dir_all(organization.parent().unwrap()).unwrap();
+        std::fs::write(
+            &organization,
+            "[secret-store-rules.npm-token]\n\
+             authorities = [\"registry.npmjs.org\"]\n\
+             header = \"Authorization\"\n\
              prefix = \"Bearer \"\n\
              action = \"deny\"\n",
         )
@@ -2974,8 +2984,9 @@ pub(crate) mod tests {
             err.to_string(),
             format!(
                 "min did not mint a store handle for npm-token: the store rules that bep serve \
-                 reads from {} set action = \"deny\" for npm-token.",
-                bep_config.display()
+                 reads from {} and {} set action = \"deny\" for npm-token.",
+                bep_config.display(),
+                organization.display()
             )
         );
     }

@@ -2109,6 +2109,16 @@ mod tests {
              header = \"Authorization\"\nprefix = \"Bearer \"\n",
         )
         .unwrap();
+        // BEP-105: the project is approved for its credential.
+        std::fs::write(
+            config.path().join("minimal/user_policy.toml"),
+            format!(
+                "[credential-rules]\nrules = [{{ project = {:?}, credential = {{ source = \
+                 \"store\", store = \"keychain\", id = \"npm-token\" }}, action = \"allow\" }}]\n",
+                dir.path()
+            ),
+        )
+        .unwrap();
         let global = crate::GlobalArgs {
             config_dir: Some(config.path().to_path_buf()),
             no_input: true,

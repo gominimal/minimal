@@ -5750,11 +5750,51 @@ pub(crate) fn check_project(
         ),
         &bep::signin::HostKeychain,
     )?;
+    // BEP-105, BEP-108: the credentials the box would hold are approved for
+    // this project, after every check that the user holds each one, so
+    // nobody is asked to approve a credential that is then refused.
+    approve_credentials(global, project, &project_secrets, can_ask)?;
     Ok(ProjectChecks {
         policy,
         github_grants,
         store_grants,
     })
+}
+
+/// Approve every credential of `secrets` for the project at `project`, or
+/// refuse the creation (BEP-105 to BEP-108): exit 5 for a denial or a no, exit
+/// 2 for an `ask` that `can_ask` cannot answer, and exit 3 for a table that is
+/// not valid. A project file never supplies a table.
+fn approve_credentials(
+    global: &GlobalArgs,
+    project: &camino::Utf8Path,
+    secrets: &boxes::core::bep::SecretGrants,
+    can_ask: bool,
+) -> Result<(), anyhow::Error> {
+    if secrets.is_empty() {
+        return Ok(());
+    }
+    let policy_path = crate::config::user_policy_path(global);
+    let organization = std::path::Path::new(crate::config::ORGANIZATION_CONFIG_PATH);
+    let home = ::dirs::home_dir().unwrap_or_default();
+    let (user, organization_rules) =
+        crate::credential_approval::read_tables(&policy_path, organization, &home)?;
+    let project = crate::credential_approval::project_of(project.as_std_path());
+    crate::credential_approval::approve(
+        secrets,
+        &project,
+        &crate::credential_approval::Tables {
+            user: &user,
+            organization: &organization_rules,
+            policy_path: &policy_path,
+            organization_path: organization,
+        },
+        can_ask,
+        &mut crate::credential_approval::ask_at_terminal,
+        &mut |rule, error| {
+            crate::credential_approval::report_unsaved(&policy_path, rule, error);
+        },
+    )
 }
 
 /// The activation flow that bare `min` and `min session start` share.

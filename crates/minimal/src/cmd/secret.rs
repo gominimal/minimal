@@ -2866,7 +2866,7 @@ attributes:
     /// rule for another item.
     const EXISTING: &str = "# my settings\n\
         [secrets]\nacknowledge_full_breadth_unenrolled = true\n\n\
-        [secret-store-rules.claude]\nauthorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\naction = \"ask\"\n\n\
+        [secret-store-rules.claude]\nauthorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\n\n\
         [secret-store-rules.other]\nauthorities = [\"api.example.com\"]\nbasic_auth = \"password\"\n";
 
     #[test]
@@ -3391,8 +3391,8 @@ attributes:
             shown,
             [format!(
                 "{} has a different secret-store rule for anthropic-oauth-token.\n\
-                 Current rule:\n  authorities: api.anthropic.com\n  injection:   header x-api-key\n  consent:     ask\n\
-                 New rule:\n  authorities: api.anthropic.com\n  injection:   header Authorization, prefix \"Bearer \"\n  consent:     ask",
+                 Current rule:\n  authorities: api.anthropic.com\n  injection:   header x-api-key\n  consent:     none\n\
+                 New rule:\n  authorities: api.anthropic.com\n  injection:   header Authorization, prefix \"Bearer \"\n  consent:     none",
                 path.display()
             )]
         );
@@ -3423,13 +3423,14 @@ attributes:
             Some(&b"typed"[..])
         );
         let rules = written_rules(&path);
-        // The hand-set `ask` stays (review finding 4371881769).
+        // The rule carries no consent (BEP-094).
         assert_eq!(
             rules.get("anthropic-oauth-token"),
-            Some(&StoreRuleConfig {
-                action: Some(StoreAction::Ask),
-                ..header_rule("api.anthropic.com", "Authorization", Some("Bearer "))
-            })
+            Some(&header_rule(
+                "api.anthropic.com",
+                "Authorization",
+                Some("Bearer ")
+            ))
         );
         assert!(rules.contains_key("other"));
 
@@ -3537,10 +3538,11 @@ attributes:
             // 4371881769).
             assert_eq!(
                 rules.get("anthropic-oauth-token"),
-                Some(&StoreRuleConfig {
-                    action: Some(StoreAction::Ask),
-                    ..header_rule("api.anthropic.com", "Authorization", Some("Bearer "))
-                })
+                Some(&header_rule(
+                    "api.anthropic.com",
+                    "Authorization",
+                    Some("Bearer ")
+                ))
             );
             assert!(rules.contains_key("other"));
         }
@@ -3560,7 +3562,7 @@ attributes:
         std::fs::write(
             &path,
             "[secret-store-rules.claude]\nstore = \"keychain\"\n\
-             authorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\naction = \"deny\"\n",
+             authorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\n",
         )
         .unwrap();
         let store = MemorySecretStore::default();
@@ -3597,11 +3599,9 @@ attributes:
         assert_eq!(store.value("claude").as_deref(), Some(&b"piped"[..]));
         let written = written_rules(&path).remove("claude").expect("the rule");
         assert_eq!(written.store.as_deref(), Some("keychain"));
-        // A test-only pin, not a spec 24 requirement (Karl, 2026-12-02): a
-        // hand-set `deny` survives the replacement, so `--yes` never loosens
-        // consent, until gominimal/inbox#1327 moves consent off the
-        // user-level `[secret-store-rules]` and this assertion goes with it.
-        assert_eq!(written.action, Some(StoreAction::Deny));
+        // The user configuration carries no consent (BEP-094), so the
+        // rule `--yes` writes has none.
+        assert_eq!(written.action, None);
         assert_eq!(
             StoreRuleConfig {
                 store: None,

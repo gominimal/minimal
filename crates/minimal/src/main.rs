@@ -431,6 +431,17 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if e.downcast_ref::<minimal::GrantNotDelivered>().is_some() {
         return 3;
     }
+    // BEP-108: a credential that no rule approves for the project (2), or
+    // that a rule or the person denies (5).
+    if let Some(refused) = e.downcast_ref::<minimal::credential_approval::CredentialRefusal>() {
+        return refused.exit_code();
+    }
+    // BEP-106: a `[credential-rules]` table that is not valid.
+    if e.downcast_ref::<boxes::credential_rules::CredentialRulesError>()
+        .is_some()
+    {
+        return 3;
+    }
     if e.downcast_ref::<minimal_client::box_registration::HostUnreachable>()
         .is_some()
     {

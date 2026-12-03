@@ -14,6 +14,7 @@ pub mod client_file;
 pub mod completion;
 pub mod completions;
 pub mod config;
+pub mod credential_approval;
 pub mod dash;
 pub mod diag;
 pub mod dirs;

@@ -52,6 +52,15 @@ pub struct Config {
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
     )]
     pub secret_store_rules: StoreRules,
+    /// `[credential-rules]` section: the approval of a credential for a
+    /// project (BEP-106). Only the organization configuration's table is
+    /// read from here. A user's is in the user policy file.
+    #[serde(
+        default,
+        rename = "credential-rules",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub credential_rules: Option<crate::credential_rules::CredentialRules>,
     /// `[telemetry]` section: the daily update check's switch
     /// (gominimal/inbox#589), `enabled` alone. The export keys of spec 25
     /// get a typed table when gominimal/arch#101 defines them; until then
@@ -281,6 +290,21 @@ pub enum ConfigError {
         #[source]
         source: ValidationError,
     },
+    /// A rule in the user configuration sets `action`, which only the
+    /// organization configuration supports (BEP-094).
+    #[error(
+        "`{path}` sets `action` in [secret-store-rules.{item}]. The user configuration does not \
+         support the key. Set the consent for {item} in the user policy file first, as a \
+         [credential-rules] rule that names the item and no project, and then remove the key \
+         from `{path}`. The consent of {item} then comes from the user policy file and from the \
+         organization configuration, and a consent of `ask` or `deny` in either applies."
+    )]
+    UserAction {
+        /// The user configuration file.
+        path: PathBuf,
+        /// The item whose rule sets the key.
+        item: String,
+    },
 }
 
 /// Parse and validate the config at `path`.
@@ -307,15 +331,34 @@ pub fn read_config_file(path: &Path) -> Result<Config, ConfigError> {
     Ok(cfg)
 }
 
-/// Parse the config at `path`, or return [`Config::default`] when
+/// Parse the user configuration at `path`, or return [`Config::default`] when
 /// the file doesn't exist. Any other read or parse failure
-/// propagates as [`ConfigError`].
+/// propagates as [`ConfigError`]. A rule that sets `action` is refused
+/// (BEP-094): a user's consent is a `[credential-rules]` rule in the user
+/// policy file, and only the organization configuration keeps `action`.
 ///
 /// # Errors
 ///
 /// See [`ConfigError`]. `NotFound` is folded into `Ok(default)`;
 /// permission or parse failures still surface.
 pub fn read_config_or_default(path: &Path) -> Result<Config, ConfigError> {
+    let config = read_config_lenient(path)?;
+    if let Some((item, _)) = config
+        .secret_store_rules
+        .iter()
+        .find(|(_, rule)| rule.action.is_some())
+    {
+        return Err(ConfigError::UserAction {
+            path: path.to_path_buf(),
+            item: item.clone(),
+        });
+    }
+    Ok(config)
+}
+
+/// [`read_config_or_default`] with no check of `action`, for the
+/// organization configuration.
+fn read_config_lenient(path: &Path) -> Result<Config, ConfigError> {
     match read_config_file(path) {
         Ok(cfg) => Ok(cfg),
         Err(ConfigError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
@@ -365,15 +408,28 @@ pub fn read_trusted_cas(path: &Path) -> Result<Vec<TrustedCaItem>, ConfigError> 
 /// and it applies to every user of this machine.
 pub const ORGANIZATION_CONFIG_PATH: &str = "/etc/minimal/config.toml";
 
-/// Read the client config at `path` and take its `[secret-store-rules]`
-/// out of it. A missing file is the default config with no rules.
+/// Read the user configuration at `path` and take its
+/// `[secret-store-rules]` out of it. A missing file is the default config
+/// with no rules.
 ///
 /// # Errors
 ///
 /// See [`ConfigError`]: a file that exists but is not read, does not parse
-/// or is not valid.
+/// or is not valid, or a rule that sets `action` (BEP-094).
 pub fn read_config_parts(path: &Path) -> Result<(Config, StoreRules), ConfigError> {
     let mut config = read_config_or_default(path)?;
+    let rules = std::mem::take(&mut config.secret_store_rules);
+    Ok((config, rules))
+}
+
+/// [`read_config_parts`] for the organization configuration, which keeps
+/// `action`.
+///
+/// # Errors
+///
+/// See [`ConfigError`].
+pub fn read_organization_config_parts(path: &Path) -> Result<(Config, StoreRules), ConfigError> {
+    let mut config = read_config_lenient(path)?;
     let rules = std::mem::take(&mut config.secret_store_rules);
     Ok((config, rules))
 }
@@ -418,7 +474,7 @@ pub fn read_client_store_rules(
     deny: StoreDenySet<'_>,
 ) -> Result<ClientStoreRules, ConfigError> {
     let (config, user_read) = read_config_parts(user)?;
-    let (org_read, organization_error) = match read_config_parts(organization) {
+    let (org_read, organization_error) = match read_organization_config_parts(organization) {
         Ok((_, rules)) => (rules, None),
         Err(e) => (StoreRules::new(), Some(e)),
     };
@@ -1212,7 +1268,7 @@ mod tests {
             dir.path(),
             "user.toml",
             "[secret-store-rules.item]\nauthorities = [\"api.example.com\"]\n\
-             header = \"x-key\"\naction = \"allow\"\n\
+             header = \"x-key\"\n\
              [secret-store-rules.leak]\nauthorities = [\"api.github.com\"]\n\
              header = \"x-key\"\n",
         );
@@ -1230,7 +1286,31 @@ mod tests {
             read.organization_error,
             Some(ConfigError::Parse { .. })
         ));
-        assert_eq!(read.rules["item"].action, Some(StoreAction::Allow));
+        assert_eq!(read.rules["item"].action, None);
         assert!(read_client_store_rules(&broken, &org, deny()).is_err());
+    }
+
+    #[test]
+    fn user_config_action_key_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let user = write_file(
+            dir.path(),
+            "config.toml",
+            "[secret-store-rules.item]\nauthorities = [\"api.example.com\"]\n\
+             header = \"x-key\"\naction = \"allow\"\n",
+        );
+        let text = read_config_or_default(&user).unwrap_err().to_string();
+        assert!(text.contains(&user.display().to_string()), "{text}");
+        assert!(text.contains("`action`"), "{text}");
+        assert!(text.contains("does not support the key"), "{text}");
+        assert!(text.contains("user policy file first"), "{text}");
+        assert!(text.contains("then remove the key"), "{text}");
+        assert!(text.contains("`ask` or `deny` in either applies"), "{text}");
+        // Every reader of the user configuration refuses it.
+        read_config_parts(&user).unwrap_err();
+        read_client_store_rules(&user, &dir.path().join("none.toml"), deny()).unwrap_err();
+        // The organization configuration keeps the key.
+        let (_, rules) = read_organization_config_parts(&user).unwrap();
+        assert_eq!(rules["item"].action, Some(StoreAction::Allow));
     }
 }

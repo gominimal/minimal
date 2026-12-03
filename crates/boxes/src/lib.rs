@@ -13,6 +13,7 @@ use paths::HostAbsPath;
 pub mod client;
 pub mod core;
 pub mod daemon;
+pub use client_config::credential_rules;
 pub use client_config::keys;
 pub mod events;
 pub mod store;

@@ -1264,7 +1264,8 @@ fn loadout_mode(
 /// The client sections that a project file can carry but never sets. The
 /// fold leaves each one out of the spec and lists it in
 /// [`Expansion::ignored_sections`], so the caller can warn (BOX-065).
-pub const IGNORED_SECTIONS: [&str; 3] = [
+pub const IGNORED_SECTIONS: [&str; 4] = [
+    "credential-rules",
     "loadout-file-rules",
     "package-file-rules",
     "secret-store-rules",

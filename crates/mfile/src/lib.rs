@@ -2917,6 +2917,14 @@ impl File {
             if self.extra.contains_key(boxes::core::bep::STORE_RULES_TABLE) {
                 warn(boxes::core::bep::PROJECT_STORE_RULES_IGNORED.to_owned());
             }
+            // BEP-106: a project cannot approve its own credential. The
+            // table is ignored with its own warning.
+            if self
+                .extra
+                .contains_key(boxes::credential_rules::CREDENTIAL_RULES_TABLE)
+            {
+                warn(boxes::credential_rules::PROJECT_CREDENTIAL_RULES_IGNORED.to_owned());
+            }
             // NET-159: a project cannot open host ports to its boxes. The
             // table is ignored with its own warning, as the store rules are.
             if self
@@ -2930,6 +2938,7 @@ impl File {
             keys.sort_unstable();
             for key in keys.into_iter().filter(|key| {
                 key.as_str() != boxes::core::bep::STORE_RULES_TABLE
+                    && key.as_str() != boxes::credential_rules::CREDENTIAL_RULES_TABLE
                     && key.as_str() != boxes::core::egress::HOST_EXPOSURES_TABLE
                     // The entry tables and the project's Box Types are read
                     // by `entry` and `expand`, not by this struct.
@@ -5720,6 +5729,25 @@ mod tests {
             file.validate().unwrap_or_else(|e| panic!("{action}: {e}"));
             assert!(file.tasks["one"].extra.is_empty(), "{action}");
         }
+    }
+
+    /// BEP-106: a project's `[credential-rules]` table is ignored with its
+    /// own warning, not the generic unknown-field one.
+    #[test]
+    fn project_credential_rules_ignored_with_warning() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MFILE_NAME),
+            "[credential-rules]\nrules = [{ credential = { source = \"client_env\", name = \"X\" }, action = \"ask\" }]\n",
+        )
+        .unwrap();
+        let capture = Diags::of(&File::from_dir(dir.path()).expect("the file still reads"));
+        let out = capture.contents();
+        assert!(
+            out.contains(boxes::credential_rules::PROJECT_CREDENTIAL_RULES_IGNORED),
+            "{out}"
+        );
+        assert_eq!(count_unknown_warnings(&capture), 0, "{out}");
     }
 
     /// BEP-037: a project's `[secret-store-rules]` table, at the top level
