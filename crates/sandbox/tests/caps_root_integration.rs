@@ -576,37 +576,20 @@ async fn box_report(plan: NetPlan) -> BTreeMap<String, String> {
         )
         .expect("building the probe command");
     command.stdout(hakoniwa::Stdio::MakePipe);
-    let mut child = command.spawn().expect("spawning the probe in the box");
+    let child = command.spawn().expect("spawning the probe in the box");
 
-    let stdout = child.stdout.take().expect("the probe's stdout pipe");
-    let report = tokio::time::timeout(
-        Duration::from_secs(30),
-        tokio::task::spawn_blocking(move || {
-            let mut buf = Vec::new();
-            std::io::BufReader::new(stdout)
-                .read_to_end(&mut buf)
-                .expect("reading the probe's report");
-            buf
-        }),
-    )
-    .await
-    .expect("the probe in the box did not report in time")
-    .expect("spawn_blocking join");
-    let status = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::task::spawn_blocking(move || child.wait()),
-    )
-    .await
-    .expect("waiting for the probe in the box timed out")
-    .expect("spawn_blocking join")
-    .expect("waiting for the probe in the box");
+    let ended = read_and_reap(child, PROBE_DEADLINE).await;
+    let report = ended.out;
+    let status = ended
+        .status
+        .unwrap_or_else(|| panic!("the probe in the box did not end in time\nreport: {report}"))
+        .expect("waiting for the probe in the box");
     assert!(
         status.success(),
-        "the probe in the box failed: {status:?}\nreport: {}",
-        String::from_utf8_lossy(&report)
+        "the probe in the box failed: {status:?}\nreport: {report}"
     );
 
-    let mut report = parse_report(&String::from_utf8_lossy(&report));
+    let mut report = parse_report(&report);
     // Who owns, on disk, the file the probe wrote in its `/state` bind: the
     // daemon side of the box's writes, which no report from inside can show.
     // The keys are absent when the probe could not write it, and the proof
@@ -963,37 +946,14 @@ async fn boxes_reopen_their_standard_streams_by_path() {
     command.stdin(hakoniwa::Stdio::from(null));
     command.stdout(hakoniwa::Stdio::MakePipe);
     command.stderr(hakoniwa::Stdio::MakePipe);
-    let mut child = command.spawn().expect("spawning the probe in the box");
+    let child = command.spawn().expect("spawning the probe in the box");
 
-    let stdout = child.stdout.take().expect("the probe's stdout pipe");
-    let stderr = child.stderr.take().expect("the probe's stderr pipe");
-    let read_all = |pipe: Box<dyn std::io::Read + Send>| {
-        tokio::task::spawn_blocking(move || {
-            let mut buf = Vec::new();
-            std::io::BufReader::new(pipe)
-                .read_to_end(&mut buf)
-                .expect("reading a pipe of the probe's");
-            String::from_utf8_lossy(&buf).into_owned()
+    let Ended { status, out, err } = read_and_reap(child, PROBE_DEADLINE).await;
+    let status = status
+        .unwrap_or_else(|| {
+            panic!("the probe in the box did not end in time\nstdout: {out:?}\nstderr: {err:?}")
         })
-    };
-    let (out, err) = tokio::time::timeout(Duration::from_secs(30), async {
-        let out = read_all(Box::new(stdout));
-        let err = read_all(Box::new(stderr));
-        (
-            out.await.expect("spawn_blocking join"),
-            err.await.expect("spawn_blocking join"),
-        )
-    })
-    .await
-    .expect("the probe in the box did not finish writing in time");
-    let status = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::task::spawn_blocking(move || child.wait()),
-    )
-    .await
-    .expect("waiting for the probe in the box timed out")
-    .expect("spawn_blocking join")
-    .expect("waiting for the probe in the box");
+        .expect("waiting for the probe in the box");
 
     let daemon_uid = nix::unistd::getuid().as_raw();
     assert!(
@@ -1116,7 +1076,7 @@ async fn launch_stdio_probe(
     // The command holds this test's copies of the streams it was given: a pty
     // master reads to its end only once every copy of the slave is closed.
     drop(command);
-    let mut child = match spawned {
+    let child = match spawned {
         Ok(child) => child,
         Err(e) => {
             return StdioLaunch {
@@ -1127,41 +1087,76 @@ async fn launch_stdio_probe(
         }
     };
 
-    let read_all = |pipe: Box<dyn std::io::Read + Send>| {
+    let Ended { status, out, err } = read_and_reap(child, PROBE_DEADLINE).await;
+    let Some(status) = status else {
+        panic!("the probe in the box did not end in time\nstdout: {out:?}\nstderr: {err:?}");
+    };
+    StdioLaunch {
+        ended: status.map(|status| status.success()),
+        out,
+        err,
+    }
+}
+
+/// How long a probe in a box may run before [`read_and_reap`] kills it.
+const PROBE_DEADLINE: Duration = Duration::from_secs(40);
+
+/// How a probe's run ended: its status, or `None` when it was killed at the
+/// deadline (`Err` when waiting for it failed), and what its piped stdout and
+/// stderr carried (empty for a stream that was not a pipe).
+struct Ended {
+    status: Option<Result<hakoniwa::ExitStatus, String>>,
+    out: String,
+    err: String,
+}
+
+/// Reads a probe's stdout and stderr pipes to their ends while it runs, and
+/// waits for it. A probe still running after `deadline` is killed and reaped,
+/// so its pipes close, the readers end, and no blocking read outlives the
+/// test's runtime; the caller then fails with what the readers got.
+async fn read_and_reap(mut child: hakoniwa::Child, deadline: Duration) -> Ended {
+    let read_all = |pipe: Option<Box<dyn std::io::Read + Send>>| {
         tokio::task::spawn_blocking(move || {
             let mut buf = Vec::new();
-            std::io::BufReader::new(pipe)
-                .read_to_end(&mut buf)
-                .expect("reading a pipe of the probe's");
+            if let Some(pipe) = pipe {
+                std::io::BufReader::new(pipe)
+                    .read_to_end(&mut buf)
+                    .expect("reading a pipe of the probe's");
+            }
             String::from_utf8_lossy(&buf).into_owned()
         })
     };
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take().expect("the probe's stderr pipe");
-    let (out, err) = tokio::time::timeout(Duration::from_secs(30), async {
-        let out = stdout.map(|pipe| read_all(Box::new(pipe)));
-        let err = read_all(Box::new(stderr));
-        let out = match out {
-            Some(out) => out.await.expect("spawn_blocking join"),
-            None => String::new(),
-        };
-        (out, err.await.expect("spawn_blocking join"))
-    })
-    .await
-    .expect("the probe in the box did not finish writing in time");
-    let status = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::task::spawn_blocking(move || child.wait()),
-    )
-    .await
-    .expect("waiting for the probe in the box timed out")
-    .expect("spawn_blocking join");
-    StdioLaunch {
-        ended: status
-            .map(|status| status.success())
-            .map_err(|e| format!("{e:?}")),
-        out,
-        err,
+    let out = read_all(
+        child
+            .stdout
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn std::io::Read + Send>),
+    );
+    let err = read_all(
+        child
+            .stderr
+            .take()
+            .map(|pipe| Box::new(pipe) as Box<dyn std::io::Read + Send>),
+    );
+    let until = tokio::time::Instant::now() + deadline;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(Ok(status)),
+            Err(e) => break Some(Err(format!("{e:?}"))),
+            Ok(None) if tokio::time::Instant::now() >= until => {
+                // SIGKILL to the box's main process ends its pid namespace,
+                // and every holder of the pipes with it.
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    };
+    Ended {
+        status,
+        out: out.await.expect("spawn_blocking join"),
+        err: err.await.expect("spawn_blocking join"),
     }
 }
 
