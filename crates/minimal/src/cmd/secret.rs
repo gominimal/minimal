@@ -2645,7 +2645,7 @@ attributes:
         let path = dir.path().join("config.toml");
         let store = MemorySecretStore::default();
         let sentry = ["sentry.io", "us.sentry.io", "de.sentry.io"];
-        let expected: [(&str, &[&str], &str, Option<&str>); 5] = [
+        let expected: [(&str, &[&str], &str, Option<&str>); 6] = [
             (
                 "anthropic-api-key",
                 &["api.anthropic.com"],
@@ -2654,6 +2654,12 @@ attributes:
             ),
             (
                 "anthropic-auth-token",
+                &["api.anthropic.com"],
+                "Authorization",
+                Some("Bearer "),
+            ),
+            (
+                "anthropic-oauth-token",
                 &["api.anthropic.com"],
                 "Authorization",
                 Some("Bearer "),
@@ -2781,7 +2787,7 @@ attributes:
             ),
             "{err}"
         );
-        // The old `anthropic` preset is the `anthropic-auth-token` service.
+        // The old `anthropic` preset is the `anthropic-oauth-token` service.
         // A preset no service matches, and a bare `--preset`, list the
         // services rather than name one that does not exist.
         let names = services::SERVICE_LIBRARY
@@ -2801,7 +2807,7 @@ attributes:
             (
                 &["min", "secret", "set", "claude", "--preset", "anthropic"][..],
                 "--preset is replaced by --service. Run the command again with \
-                 --service anthropic-auth-token"
+                 --service anthropic-oauth-token"
                     .to_owned(),
             ),
             (
@@ -3125,6 +3131,11 @@ attributes:
         assert_eq!(store.value("claude").as_deref(), Some(&b"piped"[..]));
         let written = written_rules(&path).remove("claude").expect("the rule");
         assert_eq!(written.store.as_deref(), Some("keychain"));
+        // A test-only pin, not a spec 24 requirement (Karl, 2026-12-02): a
+        // hand-set `deny` survives the replacement, so `--yes` never loosens
+        // consent, until gominimal/inbox#1327 moves consent off the
+        // user-level `[secret-store-rules]` and this assertion goes with it.
+        assert_eq!(written.action, Some(StoreAction::Deny));
         assert_eq!(
             StoreRuleConfig {
                 store: None,

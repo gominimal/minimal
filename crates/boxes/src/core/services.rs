@@ -46,6 +46,11 @@ pub struct Service {
     pub hosts: &'static [&'static str],
     /// The service's secret form.
     pub secret: ServiceSecret,
+    /// The other entries whose stored secret goes to an authority this
+    /// entry's goes to: alternate forms of one provider's credential.
+    /// gominimal/arch#209 has an authority that two entries share marked in
+    /// both, and the library test checks that it is.
+    pub alternates: &'static [&'static str],
 }
 
 /// The library, in name order. Each stored-secret entry is named for its
@@ -63,6 +68,7 @@ pub const SERVICE_LIBRARY: &[Service] = &[
             header: "x-api-key",
             prefix: None,
         },
+        alternates: &["anthropic-auth-token", "anthropic-oauth-token"],
     },
     Service {
         name: "anthropic-auth-token",
@@ -72,6 +78,20 @@ pub const SERVICE_LIBRARY: &[Service] = &[
             header: "Authorization",
             prefix: Some("Bearer "),
         },
+        alternates: &["anthropic-api-key", "anthropic-oauth-token"],
+    },
+    // The OAuth token of a Claude subscription, which Claude Code reads
+    // from `CLAUDE_CODE_OAUTH_TOKEN` and sends as a bearer token (Karl's
+    // owner ruling of 2026-12-02 on spec 24's roster).
+    Service {
+        name: "anthropic-oauth-token",
+        hosts: &["api.anthropic.com"],
+        secret: ServiceSecret::Store {
+            authorities: &["api.anthropic.com"],
+            header: "Authorization",
+            prefix: Some("Bearer "),
+        },
+        alternates: &["anthropic-api-key", "anthropic-auth-token"],
     },
     Service {
         name: "cloudflare-api-token",
@@ -81,12 +101,14 @@ pub const SERVICE_LIBRARY: &[Service] = &[
             header: "Authorization",
             prefix: Some("Bearer "),
         },
+        alternates: &[],
     },
     Service {
         name: "github",
         // The GitHub module's hosts.
         hosts: &[],
         secret: ServiceSecret::Module { module: "github" },
+        alternates: &[],
     },
     Service {
         name: "linear-api-key",
@@ -98,6 +120,7 @@ pub const SERVICE_LIBRARY: &[Service] = &[
             header: "Authorization",
             prefix: None,
         },
+        alternates: &[],
     },
     Service {
         name: "sentry-auth-token",
@@ -108,6 +131,7 @@ pub const SERVICE_LIBRARY: &[Service] = &[
             header: "Authorization",
             prefix: Some("Bearer "),
         },
+        alternates: &[],
     },
 ];
 
@@ -157,5 +181,94 @@ mod tests {
             Some(ServiceSecret::Module { module: "github" })
         );
         assert!(service("openai").is_none());
+    }
+
+    // gominimal/arch#209: an authority that two entries share is marked in
+    // both as an alternate form of one provider, and no other entry is.
+    #[test]
+    fn service_library_marks_entries_that_share_an_authority() {
+        let authorities = |entry: &Service| match entry.secret {
+            ServiceSecret::Store { authorities, .. } => authorities.to_vec(),
+            _ => Vec::new(),
+        };
+        for a in SERVICE_LIBRARY {
+            for b in SERVICE_LIBRARY {
+                if a.name == b.name {
+                    continue;
+                }
+                let shares = authorities(a).iter().any(|x| authorities(b).contains(x));
+                assert_eq!(
+                    a.alternates.contains(&b.name),
+                    shares,
+                    "{} and {}: shares an authority = {shares}",
+                    a.name,
+                    b.name
+                );
+            }
+        }
+    }
+
+    // gominimal/arch#209: the library matches a reviewed list of each
+    // name's host set, injection form and alternates, so a change to an
+    // entry shows in review as a change to this list. Spec 24 has the
+    // roster (Karl's owner rulings of 2026-12-01 and 2026-12-02).
+    #[test]
+    fn service_library_matches_the_reviewed_list() {
+        type Reviewed = (
+            &'static str,
+            &'static [&'static str],
+            Option<(&'static str, Option<&'static str>)>,
+            &'static [&'static str],
+        );
+        let reviewed: &[Reviewed] = &[
+            (
+                "anthropic-api-key",
+                &["api.anthropic.com"],
+                Some(("x-api-key", None)),
+                &["anthropic-auth-token", "anthropic-oauth-token"],
+            ),
+            (
+                "anthropic-auth-token",
+                &["api.anthropic.com"],
+                Some(("Authorization", Some("Bearer "))),
+                &["anthropic-api-key", "anthropic-oauth-token"],
+            ),
+            (
+                "anthropic-oauth-token",
+                &["api.anthropic.com"],
+                Some(("Authorization", Some("Bearer "))),
+                &["anthropic-api-key", "anthropic-auth-token"],
+            ),
+            (
+                "cloudflare-api-token",
+                &["api.cloudflare.com"],
+                Some(("Authorization", Some("Bearer "))),
+                &[],
+            ),
+            ("github", &[], None, &[]),
+            (
+                "linear-api-key",
+                &["api.linear.app"],
+                Some(("Authorization", None)),
+                &[],
+            ),
+            (
+                "sentry-auth-token",
+                &["sentry.io", "us.sentry.io", "de.sentry.io"],
+                Some(("Authorization", Some("Bearer "))),
+                &[],
+            ),
+        ];
+        let actual: Vec<Reviewed> = SERVICE_LIBRARY
+            .iter()
+            .map(|entry| {
+                let injection = match entry.secret {
+                    ServiceSecret::Store { header, prefix, .. } => Some((header, prefix)),
+                    _ => None,
+                };
+                (entry.name, entry.hosts, injection, entry.alternates)
+            })
+            .collect();
+        assert_eq!(actual, reviewed);
     }
 }

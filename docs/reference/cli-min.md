@@ -1181,17 +1181,21 @@ does not change it. The entries are:
 |---|---|---|
 | `anthropic-api-key` | `api.anthropic.com` | `x-api-key: <value>` |
 | `anthropic-auth-token` | `api.anthropic.com` | `Authorization: Bearer <value>` |
+| `anthropic-oauth-token` | `api.anthropic.com` | `Authorization: Bearer <value>` |
 | `cloudflare-api-token` | `api.cloudflare.com` | `Authorization: Bearer <value>` |
 | `linear-api-key` | `api.linear.app` | `Authorization: <value>` |
 | `sentry-auth-token` | `sentry.io`, `us.sentry.io`, `de.sentry.io` | `Authorization: Bearer <value>` |
+
+The three `anthropic-` services are three forms of one provider's credential,
+and all three send it to `api.anthropic.com`.
 
 The library also has `github`, whose secret is your GitHub sign-in and whose
 hosts are those of the GitHub module.
 `min secret set` refuses `--service github` and names `min auth login`. It
 refuses an unknown name and lists the services. Both refusals come before the
 command reads the value. `--service` replaces `--preset`, which is now a usage error that names
-`--service`. For the old `anthropic` preset it names `--service anthropic-auth-token`, which
-writes the same rule. For `github` it names `min auth login`. For any other preset it lists the
+`--service`. For the old `anthropic` preset it names `--service anthropic-oauth-token`, the
+token of a Claude subscription, which writes the same rule. For `github` it names `min auth login`. For any other preset it lists the
 services that hold a stored secret. The old `cloudflare`, `linear`
 and `sentry` presets sent the value to an MCP host. Each service sends it to the provider's API
 host.
