@@ -90,16 +90,21 @@ impl DeltaSource {
     /// computed — including a re-walk that overruns [`WALK_TIMEOUT`] — and
     /// the caller should not claim anything about the workspace.
     pub(crate) async fn changed_files(self: &Arc<Self>) -> Option<Vec<String>> {
+        self.changed_rows().await.ok()
+    }
+
+    /// [`Self::changed_files`], with what failed when the delta could not
+    /// be computed.
+    async fn changed_rows(self: &Arc<Self>) -> Result<Vec<String>, Unread> {
         let src = Arc::clone(self);
         let walk = crate::traced::spawn_blocking(move || {
-            let now = snapshot(&src.root).ok()?;
-            Some(diff(&src.baseline, &now))
+            snapshot(&src.root).map(|now| diff(&src.baseline, &now))
         });
-        tokio::time::timeout(WALK_TIMEOUT, walk)
-            .await
-            .ok()?
-            .ok()
-            .flatten()
+        match tokio::time::timeout(WALK_TIMEOUT, walk).await {
+            Err(_) => Err(Unread::too_slow(&self.root)),
+            Ok(Err(_)) => Err(Unread::stopped(&self.root)),
+            Ok(Ok(rows)) => rows,
+        }
     }
 
     /// Re-walks the workspace and returns the workspace-relative paths of the
@@ -236,22 +241,133 @@ pub(crate) fn from_sidecar_bytes(
 /// fully committed-and-pushed tree is proven clean even though it differs
 /// from the activation baseline. Otherwise it falls back to the
 /// activation-delta walk (which may include committed work), and when that
-/// too is unavailable it says so. Best-effort throughout: every arm is
-/// bounded by [`WALK_TIMEOUT`] and failures degrade down the ladder, never
-/// error.
+/// too fails it answers `Unchecked` with the path and the failure. Every arm
+/// is bounded by [`WALK_TIMEOUT`], and failures degrade down the ladder,
+/// never error.
 pub(crate) async fn assess(
     root: PathBuf,
     delta: Option<Arc<DeltaSource>>,
 ) -> minimald_rpc::SessionDeltaResponse {
-    if let Some(vcs) = vcs_at_risk(&root).await {
-        return vcs;
-    }
+    let git = match vcs_at_risk_or_why(&root).await {
+        Ok(vcs) => return vcs,
+        Err(decline) => decline,
+    };
     match delta {
-        Some(delta) => match delta.changed_files().await {
-            Some(rows) => minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows },
-            None => minimald_rpc::SessionDeltaResponse::Unavailable,
+        Some(delta) => match delta.changed_rows().await {
+            Ok(rows) => minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows },
+            Err(unread) => unread.into_response(),
         },
-        None => minimald_rpc::SessionDeltaResponse::Unavailable,
+        None => Unread {
+            path: root,
+            error: git.without_baseline(),
+        }
+        .into_response(),
+    }
+}
+
+/// [`assess`] for a box that is not running (BCLI-004; owner ruling
+/// 2026-12-03, gominimal/minimal#3994): when the box has a first-launch
+/// baseline, the baseline alone decides whether it has changed files, so a
+/// project that was already dirty or unpushed when the box was created does
+/// not read as changed. Git state decides only when there is no baseline.
+pub(crate) async fn assess_baseline_first(
+    root: PathBuf,
+    delta: Option<Arc<DeltaSource>>,
+) -> minimald_rpc::SessionDeltaResponse {
+    if let Some(delta) = delta {
+        return match delta.changed_rows().await {
+            Ok(rows) => minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows },
+            Err(unread) => unread.into_response(),
+        };
+    }
+    match vcs_at_risk_or_why(&root).await {
+        Ok(vcs) => vcs,
+        Err(git) => Unread {
+            path: root,
+            error: git.without_baseline(),
+        }
+        .into_response(),
+    }
+}
+
+/// What failed when a check of the workspace could not finish: the path it
+/// could not check, and the failure in plain words, lower-case.
+#[derive(Debug)]
+struct Unread {
+    path: PathBuf,
+    error: String,
+}
+
+impl Unread {
+    /// The failure of a walk of `root` that overran [`WALK_TIMEOUT`].
+    fn too_slow(root: &Path) -> Self {
+        Self {
+            path: root.to_path_buf(),
+            error: format!(
+                "reading the files took longer than {} seconds",
+                WALK_TIMEOUT.as_secs()
+            ),
+        }
+    }
+
+    /// The failure of a walk of `root` whose task ended before it answered.
+    fn stopped(root: &Path) -> Self {
+        Self {
+            path: root.to_path_buf(),
+            error: "reading the files stopped before it finished".to_owned(),
+        }
+    }
+
+    /// The failure of the walk entry error `e`, under `root`.
+    fn of_walk(root: &Path, e: &walkdir::Error) -> Self {
+        Self {
+            path: e.path().unwrap_or(root).to_path_buf(),
+            error: e.io_error().map_or_else(|| e.to_string(), plain_io_error),
+        }
+    }
+
+    /// The `SessionDelta` answer for this failure.
+    fn into_response(self) -> minimald_rpc::SessionDeltaResponse {
+        minimald_rpc::SessionDeltaResponse::Unchecked {
+            path: self.path.display().to_string(),
+            error: self.error,
+        }
+    }
+}
+
+/// `e` in plain words: its text without the trailing `(os error N)`, with a
+/// lower-case first letter so it reads after a colon.
+fn plain_io_error(e: &std::io::Error) -> String {
+    let text = e.to_string();
+    let text = match text.rsplit_once(" (os error ") {
+        Some((head, _)) if text.ends_with(')') => head,
+        _ => text.as_str(),
+    };
+    let mut chars = text.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_lowercase().chain(chars).collect()
+    })
+}
+
+/// Why the VCS mode gave no answer for a workspace.
+#[derive(Debug, PartialEq, Eq)]
+enum VcsDecline {
+    /// The workspace is not the root of a git repository.
+    NoRepository,
+    /// It is, but git did not answer: why, in plain words.
+    GitFailed(String),
+}
+
+impl VcsDecline {
+    /// The failure to report when there is also no activation baseline to
+    /// fall back to.
+    fn without_baseline(self) -> String {
+        const NO_BASELINE: &str =
+            "there is no readable record of the files from when the box started";
+        match self {
+            Self::NoRepository => format!("it is not a git repository, and {NO_BASELINE}"),
+            Self::GitFailed(why) => format!("{why}, and {NO_BASELINE}"),
+        }
     }
 }
 
@@ -267,33 +383,59 @@ pub(crate) async fn assess(
 /// are not looked into. Since status then hides a submodule's own work and a
 /// change to its recorded commit, a repository whose index has any submodule
 /// (gitlink) is not assessed here either: the caller falls back.
+#[cfg(test)]
 async fn vcs_at_risk(root: &Path) -> Option<minimald_rpc::SessionDeltaResponse> {
+    vcs_at_risk_or_why(root).await.ok()
+}
+
+/// [`vcs_at_risk`], with the reason when the VCS mode gives no answer.
+async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaResponse, VcsDecline> {
     let open_root = root.to_path_buf();
     let open = crate::traced::spawn_blocking(move || crate::box_git::BoxRepo::open(&open_root));
-    let repo = match tokio::time::timeout(WALK_TIMEOUT, open).await.ok()?.ok()? {
-        Ok(repo) => repo,
-        Err(refusal) => {
+    let repo = match tokio::time::timeout(WALK_TIMEOUT, open).await {
+        Err(_) => {
+            return Err(VcsDecline::GitFailed(format!(
+                "checking its git repository took longer than {} seconds",
+                WALK_TIMEOUT.as_secs()
+            )));
+        }
+        Ok(Err(_)) => {
+            return Err(VcsDecline::GitFailed(
+                "checking its git repository stopped before it finished".to_owned(),
+            ));
+        }
+        Ok(Ok(Ok(repo))) => repo,
+        Ok(Ok(Err(crate::box_git::Refusal::NoRepository))) => {
+            return Err(VcsDecline::NoRepository);
+        }
+        Ok(Ok(Err(refusal))) => {
             tracing::debug!(
                 %refusal,
                 detail = refusal.detail().unwrap_or_default(),
                 "workspace repository not assessed"
             );
-            return None;
+            return Err(VcsDecline::GitFailed(refusal.to_string()));
         }
     };
     // The git directory and work tree are named on the command line, so git
     // never walks up to an enclosing repository; the check stays as a guard
     // that the work tree git reports is this one.
-    let top = run_git(&repo, &["rev-parse", "--show-toplevel"]).await?;
+    let top = run_git(&repo, &["rev-parse", "--show-toplevel"])
+        .await
+        .map_err(VcsDecline::GitFailed)?;
     if !is_same_dir(Path::new(top.trim()), root) {
-        return None;
+        return Err(VcsDecline::NoRepository);
     }
     // `--ignore-submodules=all` below hides everything about a submodule,
     // so a repository with one is not proven clean by it.
-    let index = run_git(&repo, &["ls-files", "--stage", "-z"]).await?;
+    let index = run_git(&repo, &["ls-files", "--stage", "-z"])
+        .await
+        .map_err(VcsDecline::GitFailed)?;
     if has_gitlink(&index) {
         tracing::debug!("workspace repository has submodules; not assessed");
-        return None;
+        return Err(VcsDecline::GitFailed(
+            "its git repository has submodules, which are not checked".to_owned(),
+        ));
     }
     let status = run_git(
         &repo,
@@ -304,15 +446,30 @@ async fn vcs_at_risk(root: &Path) -> Option<minimald_rpc::SessionDeltaResponse> 
             "--ignore-submodules=all",
         ],
     )
-    .await?;
-    let count = run_git(
-        &repo,
-        &["rev-list", "--branches", "--not", "--remotes", "--count"],
-    )
-    .await?;
-    Some(minimald_rpc::SessionDeltaResponse::Vcs {
+    .await
+    .map_err(VcsDecline::GitFailed)?;
+    // A commit reachable only from a detached HEAD is unpushed too, so HEAD
+    // is counted beside the branches when the repository has one. A
+    // repository with no commit yet has no HEAD to name.
+    let has_head = run_git(&repo, &["rev-parse", "--verify", "--quiet", "HEAD"])
+        .await
+        .is_ok();
+    let mut rev_list = vec!["rev-list"];
+    if has_head {
+        rev_list.push("HEAD");
+    }
+    rev_list.extend(["--branches", "--not", "--remotes", "--count"]);
+    let count = run_git(&repo, &rev_list)
+        .await
+        .map_err(VcsDecline::GitFailed)?;
+    let unpushed_commits = count.trim().parse::<u64>().map_err(|e| {
+        VcsDecline::GitFailed(format!(
+            "git rev-list printed a count that is not a number: {e}"
+        ))
+    })?;
+    Ok(minimald_rpc::SessionDeltaResponse::Vcs {
         uncommitted: parse_porcelain(&status),
-        unpushed_commits: count.trim().parse::<u64>().ok()?,
+        unpushed_commits,
     })
 }
 
@@ -335,22 +492,39 @@ fn is_same_dir(a: &Path, b: &Path) -> bool {
 }
 
 /// Runs one git command in `repo`'s tree, on the blocking pool with the walk
-/// timeout. `None` on spawn failure (no git binary), non-zero exit,
-/// non-UTF-8 output, or timeout — the abandoned process keeps running
-/// detached until it finishes; nothing awaits it.
-async fn run_git(repo: &crate::box_git::BoxRepo, args: &[&str]) -> Option<String> {
+/// timeout. The git directory and work tree are named on the command line
+/// ([`crate::box_git::BoxRepo::command`]), so no setting or program of the
+/// repository's runs. `Err` says in plain words why it gave no output: spawn
+/// failure (no git binary), non-zero exit, non-UTF-8 output, or timeout. The
+/// abandoned process keeps running detached until it finishes; nothing
+/// awaits it.
+async fn run_git(repo: &crate::box_git::BoxRepo, args: &[&str]) -> Result<String, String> {
+    let sub = args.first().copied().unwrap_or_default();
     let mut cmd = repo.command();
     cmd.args(args);
     let task = crate::traced::spawn_blocking(move || cmd.output());
-    let out = tokio::time::timeout(WALK_TIMEOUT, task)
-        .await
-        .ok()?
-        .ok()?
-        .ok()?;
+    let out = match tokio::time::timeout(WALK_TIMEOUT, task).await {
+        Err(_) => {
+            return Err(format!(
+                "git {sub} took longer than {} seconds",
+                WALK_TIMEOUT.as_secs()
+            ));
+        }
+        Ok(Err(_)) => return Err(format!("git {sub} stopped before it finished")),
+        Ok(Ok(Err(e))) => return Err(format!("git could not run: {}", plain_io_error(&e))),
+        Ok(Ok(Ok(out))) => out,
+    };
     if !out.status.success() {
-        return None;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(
+            match stderr.lines().map(str::trim).find(|l| !l.is_empty()) {
+                Some(line) => format!("git {sub} failed: {line}"),
+                None => format!("git {sub} failed"),
+            },
+        );
     }
-    String::from_utf8(out.stdout).ok()
+    String::from_utf8(out.stdout)
+        .map_err(|e| format!("git {sub} printed text that is not UTF-8: {e}"))
 }
 
 /// Renders `git status --porcelain=v1` output as the delta's `A/M/D <path>`
@@ -393,21 +567,24 @@ fn parse_porcelain(status: &str) -> Vec<String> {
 /// module docs for the tradeoff). Unreadable entries fail the whole
 /// snapshot: a partial baseline would misreport their contents as added
 /// later.
-fn snapshot(root: &Path) -> std::io::Result<Snapshot> {
+fn snapshot(root: &Path) -> Result<Snapshot, Unread> {
     let mut out = Snapshot::new();
     for entry in WalkDir::new(root)
         .into_iter()
         .filter_entry(|e| !(e.depth() == 1 && e.file_name() == ".git"))
     {
-        let entry = entry?;
+        let entry = entry.map_err(|e| Unread::of_walk(root, &e))?;
         if entry.file_type().is_dir() {
             continue;
         }
         // With symlink-following off, this is the entry's own (symlink)
         // metadata, matching what the walk saw rather than the link target.
-        let meta = entry.metadata()?;
+        let meta = entry.metadata().map_err(|e| Unread::of_walk(root, &e))?;
         let digest = if entry.file_type().is_file() && meta.len() <= DIGEST_CAP_BYTES {
-            Some(hash_file(entry.path())?)
+            Some(hash_file(entry.path()).map_err(|e| Unread {
+                path: entry.path().to_path_buf(),
+                error: plain_io_error(&e),
+            })?)
         } else {
             None
         };
@@ -897,6 +1074,134 @@ mod tests {
         // Control: plain git reports the submodule's work.
         let status = git(&root, &["status", "--porcelain=v1"]);
         assert!(status.contains(" M sub"), "{status:?}");
+    }
+
+    /// An io error reads in plain words after a colon: no `(os error N)`,
+    /// and a lower-case first letter.
+    #[test]
+    fn plain_io_error_drops_the_os_code_and_lowers_the_first_letter() {
+        let e = std::io::Error::from_raw_os_error(13);
+        assert_eq!(plain_io_error(&e), "permission denied");
+        let e = std::io::Error::other("Disk on fire");
+        assert_eq!(plain_io_error(&e), "disk on fire");
+    }
+
+    /// A commit reachable only from a detached HEAD counts as unpushed, and
+    /// a repository with no commit yet still answers.
+    #[tokio::test]
+    async fn a_detached_head_commit_counts_as_unpushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("git runs")
+        };
+        if !git(&["init", "-q"]).status.success() {
+            eprintln!("skipping: git is not available");
+            return;
+        }
+        assert!(
+            matches!(
+                vcs_at_risk_or_why(&root).await,
+                Ok(minimald_rpc::SessionDeltaResponse::Vcs {
+                    unpushed_commits: 0,
+                    ..
+                })
+            ),
+            "a repository with no commit answers"
+        );
+        write(&root, "a.txt", "1");
+        assert!(git(&["add", "a.txt"]).status.success());
+        assert!(git(&["commit", "-q", "-m", "one"]).status.success());
+        assert!(git(&["checkout", "-q", "--detach"]).status.success());
+        assert!(
+            git(&["branch", "-q", "-D", "master"]).status.success()
+                || git(&["branch", "-q", "-D", "main"]).status.success()
+        );
+        write(&root, "b.txt", "2");
+        assert!(git(&["add", "b.txt"]).status.success());
+        assert!(git(&["commit", "-q", "-m", "two"]).status.success());
+        assert!(
+            matches!(
+                vcs_at_risk_or_why(&root).await,
+                Ok(minimald_rpc::SessionDeltaResponse::Vcs {
+                    unpushed_commits: 2,
+                    ..
+                })
+            ),
+            "both commits are only on the detached HEAD"
+        );
+    }
+
+    /// gominimal/minimal#3994: for a box that is not running, a first-launch
+    /// baseline decides. A tree whose git state was already dirty when the
+    /// box first launched, and that is unchanged since, has no changed files.
+    #[tokio::test]
+    async fn a_stopped_box_with_a_baseline_ignores_a_dirty_git_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .expect("git runs")
+        };
+        if !git(&["init", "-q"]).status.success() {
+            eprintln!("skipping: git is not available");
+            return;
+        }
+        write(&root, "uncommitted.txt", "dirty before the box started");
+        let delta = DeltaSource::arm(root.clone())
+            .await
+            .expect("an armed baseline");
+
+        assert_eq!(
+            assess_baseline_first(root.clone(), Some(Arc::clone(&delta))).await,
+            minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows: Vec::new() },
+            "unchanged since the first launch"
+        );
+        // A file the box adds after its launch is still a changed file.
+        write(&root, "made-in-the-box.txt", "new");
+        assert!(matches!(
+            assess_baseline_first(root.clone(), Some(delta)).await,
+            minimald_rpc::SessionDeltaResponse::ChangedSinceActivation { rows } if !rows.is_empty()
+        ));
+    }
+
+    /// gominimal/minimal#3991: a walk that cannot read a directory names
+    /// that directory and the failure, so the client can say what failed.
+    #[tokio::test]
+    async fn a_failed_re_walk_names_the_path_and_the_failure() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        write(&root, "kept.txt", "same");
+        let delta = DeltaSource::arm(root.clone())
+            .await
+            .expect("an armed baseline");
+        let locked = root.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&locked).is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipping: this user reads a directory with mode 000");
+            return;
+        }
+        let resp = assess(root.clone(), Some(delta)).await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            resp,
+            minimald_rpc::SessionDeltaResponse::Unchecked {
+                path: locked.display().to_string(),
+                error: "permission denied".to_owned(),
+            }
+        );
     }
 
     /// Symlinks are entries, never traversal: a link out of the root must not

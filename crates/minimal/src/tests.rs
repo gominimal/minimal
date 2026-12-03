@@ -845,12 +845,127 @@ fn cli_reference_has_no_retired_commands() {
     );
 
     // The refusal `min` prints names the verb that replaced the retired one.
-    let rendered = with_retired_command_hint(err).to_string();
+    let rendered = with_retired_command_hint(
+        err,
+        &[
+            "ssh-forward".to_owned(),
+            "dev".to_owned(),
+            "18080:127.0.0.1:80".to_owned(),
+        ],
+    )
+    .to_string();
     assert!(
         rendered.contains("unrecognized subcommand 'ssh-forward'")
             && rendered.contains("min net forward <SESSION> <LOCAL>:<PORT>"),
         "the refusal must name the replacement, got: {rendered}"
     );
+}
+
+/// BCLI-042 (owner ruling, Karl, 2026-12-02): each removed spelling still
+/// fails as an unknown command or flag, with exit code 2, and the refusal
+/// `min` prints names the command that replaced it.
+#[test]
+fn removed_spellings_name_their_replacement() {
+    let hint = |argv: &[&str]| -> String {
+        let err = Cli::try_parse_from(argv)
+            .map(|_| ())
+            .expect_err("a removed spelling does not parse");
+        assert_eq!(err.exit_code(), 2, "{argv:?}: {err}");
+        let args: Vec<String> = argv.iter().skip(1).map(|arg| (*arg).to_owned()).collect();
+        with_retired_command_hint(err, &args).to_string()
+    };
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["session", "activate"],
+            "start a session with `min session start`",
+        ),
+        (
+            &["session", "destroy", "web"],
+            "remove a box with `min box rm --force <BOX>`",
+        ),
+        (
+            &["session", "exec", "web"],
+            "`min box exec <BOX> -- <COMMAND>`",
+        ),
+        (
+            &["session", "rename", "web", "w2"],
+            "`min box rename <BOX> <NEW_NAME>`",
+        ),
+        (
+            &["session", "policy", "web"],
+            "`min box show <BOX> --network`",
+        ),
+        (&["session", "hooks", "web"], "`min box spec <BOX>`"),
+        (&["session", "run"], "`min task run <TASK>`"),
+        (&["stop"], "`min host stop <HOST>`"),
+        (&["-C", "/tmp", "stop", "--force"], "`min host stop <HOST>`"),
+        (
+            &["task", "run", "--path", "sub", "build"],
+            "`min -C <DIR> task run <TASK>`",
+        ),
+        (
+            &["tasks", "run", "--path=sub", "build"],
+            "`min -C <DIR> task run <TASK>`",
+        ),
+        (
+            &["box", "start", "web", "--new"],
+            "run `min box start <ENTRY>`",
+        ),
+        (
+            &["session", "start", "--new"],
+            "run `min session start <ENTRY>`",
+        ),
+        (
+            &["box", "start", "--detach", "--new"],
+            "run `min box start <ENTRY>`",
+        ),
+        // A global option and its value, before or after the noun, are
+        // never read as the command.
+        (
+            &["session", "-C", "/tmp", "activate"],
+            "`min session start`",
+        ),
+        (
+            &["-C", "activate", "session", "activate"],
+            "`min session start`",
+        ),
+        (
+            &["task", "-C", "/tmp", "run", "--path", "sub", "build"],
+            "`min -C <DIR> task run <TASK>`",
+        ),
+    ];
+    for (words, replacement) in cases {
+        for noun in ["session", "sessions"] {
+            let argv: Vec<&str> = std::iter::once("min")
+                .chain(
+                    words
+                        .iter()
+                        .map(|word| if *word == "session" { noun } else { word }),
+                )
+                .collect();
+            let rendered = hint(&argv);
+            assert!(rendered.contains(replacement), "{argv:?}: {rendered}");
+            assert!(rendered.contains("was removed"), "{argv:?}: {rendered}");
+        }
+    }
+    // A word that was never a verb, and a verb another noun never had, get
+    // the parser's refusal alone.
+    for argv in [
+        &["min", "session", "bogus"][..],
+        &["min", "net", "stop"],
+        &["min", "box", "activate"],
+        &["min", "task", "start", "--path", "x"],
+        // A directory named like a noun is the value of `-C`.
+        &["min", "-C", "session", "activate"],
+        // Words that are a positional value are not the command.
+        &["min", "box", "rename", "task", "run", "--path", "x"],
+        // A flag refused before the command it was retired from.
+        &["min", "--new", "box", "start", "web"],
+        &["min", "box", "--new", "start", "web"],
+    ] {
+        let rendered = hint(argv);
+        assert!(!rendered.contains("was removed"), "{argv:?}: {rendered}");
+    }
 }
 
 /// The `min session` verbs that BCLI-042 removes.
@@ -1158,7 +1273,8 @@ async fn run_min_captured(argv: &[&str]) -> GrammarRun {
     let cli = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
         Err(err) => {
-            let err = with_retired_command_hint(err);
+            let args: Vec<String> = argv.iter().skip(1).map(|arg| (*arg).to_owned()).collect();
+            let err = with_retired_command_hint(err, &args);
             return GrammarRun {
                 argv: argv_owned,
                 stdout: String::new(),
@@ -2428,6 +2544,17 @@ fn assess_at_risk_classifies_clean_dirty_and_unknowable() {
     assert_eq!(
         assess_at_risk(Some(R::Unavailable)),
         AtRiskState::Unknowable
+    );
+    // A failed check keeps what failed, for the gate to name.
+    assert_eq!(
+        assess_at_risk(Some(R::Unchecked {
+            path: "/s/tree/locked".to_owned(),
+            error: "permission denied".to_owned(),
+        })),
+        AtRiskState::Unreadable(CheckFailure {
+            path: "/s/tree/locked".to_owned(),
+            error: "permission denied".to_owned(),
+        })
     );
 
     // Committed and pushed: proven clean.
@@ -4011,6 +4138,242 @@ async fn start_typed_session_entry_stores_its_own_body() {
     ));
 }
 
+/// The project of gominimal/minimal#3990's test plan (N176): a project Box
+/// Type that extends `session` and gives an egress default, and one entry
+/// of that type.
+const NETSESS_PROJECT: &str = "[box_types.netsess]\nextends = \"session\"\n\n\
+    [box_types.netsess.defaults.network.egress]\nallow_dns_hosts = [\"t.example\"]\n\n\
+    [boxes.web]\ntype = \"netsess\"\n";
+
+/// The text of `error`, a refusal of an entry whose type does not resolve:
+/// an invalid `minimal.toml` that carries the Box Type error, exit 3.
+fn box_type_refusal(error: &anyhow::Error) -> String {
+    let invalid = error
+        .downcast_ref::<crate::ProjectFileInvalid>()
+        .unwrap_or_else(|| panic!("an invalid minimal.toml: {error:#}"));
+    assert!(
+        matches!(invalid.error, mfile::Error::BoxType(_)),
+        "{error:#}"
+    );
+    assert_eq!(invalid.error.exit_code(), Some(3), "{error:#}");
+    invalid.to_string()
+}
+
+/// The refusal of a start by `verb` of `entry` in the project `toml`.
+fn refused_start(verb: StartVerb, toml: &str, entry: &str) -> StartEntryRefusal {
+    let error = plan_start(&typed_start(verb, Some(entry)), &start_entries(toml), true)
+        .expect_err("the start is refused");
+    error
+        .downcast::<StartEntryRefusal>()
+        .unwrap_or_else(|e| panic!("a start refusal: {e:#}"))
+}
+
+// BCLI-089: an entry of a project Box Type starts through the verbs of its
+// type's built-in root. A `session`-rooted entry starts with `min box
+// start` and `min session start`, typed or picked as the only session
+// entry, and plans the session start. Any other root is refused before
+// anything is created, and the refusal names the roots that start.
+#[test]
+fn project_type_entry_starts_by_its_root() {
+    let entries = start_entries(NETSESS_PROJECT);
+    for verb in [StartVerb::Session, StartVerb::Box] {
+        for typed in [Some("web"), None] {
+            let plan = plan_start(&typed_start(verb, typed), &entries, true);
+            assert!(
+                matches!(
+                    plan,
+                    Ok(StartPlan::Session { ref entry, ref options, .. })
+                        if entry == "web" && options.entry.as_deref() == Some("web")
+                ),
+                "{verb:?} {typed:?}: {plan:?}"
+            );
+        }
+    }
+    // A derived type of a derived type keeps the root.
+    let entries = start_entries(&format!(
+        "{NETSESS_PROJECT}\n[box_types.web-dev]\nextends = \"netsess\"\n\n\
+         [boxes.api]\ntype = \"web-dev\"\n"
+    ));
+    assert!(matches!(
+        plan_start(&typed_start(StartVerb::Session, Some("api")), &entries, true),
+        Ok(StartPlan::Session { ref entry, .. }) if entry == "api"
+    ));
+    // Off a terminal, the session root's terminal needs `--detach`.
+    let error = plan_start(&typed_start(StartVerb::Box, Some("api")), &entries, false)
+        .expect_err("a terminal is needed");
+    assert!(
+        error.downcast_ref::<StartNeedsTerminal>().is_some(),
+        "{error:#}"
+    );
+
+    // A `task`-rooted project type: `min box start` reaches the `[boxes]`
+    // task refusal (#3213), which names the type and no move to `[tasks]`.
+    // `min session start` finds no session entry by that name.
+    let ci = "[box_types.ci]\nextends = \"task\"\n\n[boxes.check]\ntype = \"ci\"\n";
+    let refusal = refused_start(StartVerb::Box, ci, "check");
+    assert_eq!(
+        refusal,
+        StartEntryRefusal::TaskNotInTasks {
+            entry: "check".into(),
+            box_type: "ci".into(),
+        }
+    );
+    assert_eq!(refusal.exit_code(), 2);
+    assert_eq!(
+        refusal.to_string(),
+        "Cannot start check. min box start runs only the tasks declared as [tasks.<name>] \
+         in minimal.toml, and check is declared as [boxes.check] with the type \"ci\", \
+         which extends task."
+    );
+    let refusal = refused_start(StartVerb::Session, ci, "check");
+    assert_eq!(refusal.exit_code(), 4);
+    assert_eq!(
+        refusal.to_string(),
+        "Cannot start check as a session. Its entry in minimal.toml has the type \"ci\"."
+    );
+
+    // Another built-in root is refused by `min box start` with exit 2.
+    for (toml, text) in [
+        (
+            "[box_types.helper]\nextends = \"agent\"\n\n[boxes.bot]\ntype = \"helper\"\n",
+            "Cannot start bot. Its entry in minimal.toml has the type \"helper\", which \
+             extends the built-in type \"agent\". min box start starts only entries whose type \
+             is session or task, or a [box_types] type that extends one of them.",
+        ),
+        (
+            "[boxes.bot]\ntype = \"agent\"\n",
+            "Cannot start bot. Its entry in minimal.toml has the type \"agent\". min box \
+             start starts only entries whose type is session or task, or a [box_types] type \
+             that extends one of them.",
+        ),
+    ] {
+        let refusal = refused_start(StartVerb::Box, toml, "bot");
+        assert!(
+            matches!(refusal, StartEntryRefusal::UnsupportedType { .. }),
+            "{toml}: {refusal:?}"
+        );
+        assert_eq!(refusal.exit_code(), 2, "{toml}");
+        assert_eq!(refusal.to_string(), text, "{toml}");
+    }
+
+    // A type that does not resolve, and a missing type, are invalid
+    // configuration: both verbs refuse with the Box Type error, exit 3. A
+    // broken `[box_types]` refuses the entries of every type that is not
+    // built in with its first error: `web`, of the valid type `netsess`
+    // beside the broken `loop`, too. Built-in entries still start.
+    let cycle = "Cannot start the box: the project's minimal.toml does not load: \
+                 `[box_types.loop]` extends itself through `loop` -> `loop`. Change one \
+                 `extends` so that the chain ends at a built-in type.";
+    let with_loop = format!(
+        "{NETSESS_PROJECT}\n[box_types.loop]\nextends = \"loop\"\n\n\
+         [boxes.cyc]\ntype = \"loop\"\n\n[sessions.dev]\n\n\
+         [tasks.build]\nbash = \"true\"\n"
+    );
+    for (toml, entry, text) in [
+        (with_loop.as_str(), "cyc", cycle),
+        (with_loop.as_str(), "web", cycle),
+        (
+            "[box_types.orphan]\nextends = \"nope\"\n\n[boxes.orph]\ntype = \"orphan\"\n",
+            "orph",
+            "Cannot start the box: the project's minimal.toml does not load: \
+             `[box_types.orphan]` extends `nope`, which is not a built-in type and not \
+             in `[box_types]`.",
+        ),
+        (
+            "[sessions.default]\n\n[boxes.odd]\ntype = \"nope\"\n",
+            "odd",
+            "Cannot start the box: the project's minimal.toml does not load: \
+             `[boxes.odd]` has the type `nope`, which is not a built-in type and not in \
+             `[box_types]`.",
+        ),
+        (
+            "[sessions.default]\n\n[boxes.bare]\n",
+            "bare",
+            "Cannot start the box: the project's minimal.toml does not load: \
+             `[boxes.bare]` sets no `type`. Set `type` to `session`, `task` or a type in \
+             `[box_types]`.",
+        ),
+    ] {
+        let entries = start_entries(toml);
+        for verb in [StartVerb::Box, StartVerb::Session] {
+            let error = plan_start(&typed_start(verb, Some(entry)), &entries, true)
+                .expect_err("an unresolved type is refused");
+            assert_eq!(box_type_refusal(&error), text, "{verb:?} {entry}");
+        }
+    }
+    let entries = start_entries(&with_loop);
+    for verb in [StartVerb::Box, StartVerb::Session] {
+        assert!(
+            matches!(
+                plan_start(&typed_start(verb, Some("dev")), &entries, true),
+                Ok(StartPlan::Session { ref entry, .. }) if entry == "dev"
+            ),
+            "{verb:?}: a built-in session entry beside the broken type starts"
+        );
+    }
+    assert!(
+        matches!(
+            plan_start(&typed_start(StartVerb::Box, Some("build")), &entries, false),
+            Ok(StartPlan::Detached { ref entry, .. }) if entry == "build"
+        ),
+        "a built-in task entry beside the broken type starts"
+    );
+}
+
+// BCLI-089, BOX-233 (N176 of gominimal/minimal#3990): a start of an entry
+// of a project Box Type that extends `session` and gives a
+// `defaults.network` egress sends that egress, by both verbs: on the
+// create request's policy and in the spec it stores. The daemon creates
+// the box and stores that spec.
+#[tokio::test]
+async fn project_type_entry_start_takes_its_type_network() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(project.path().join(mfile::MFILE_NAME), NETSESS_PROJECT).unwrap();
+    let root = camino::Utf8Path::from_path(project.path()).unwrap();
+    let mut planned = Vec::new();
+    for verb in [StartVerb::Session, StartVerb::Box] {
+        let (request, spec) = planned_entry_spec(verb, "web", root);
+        assert_eq!(
+            request
+                .config
+                .policy
+                .egress
+                .as_ref()
+                .and_then(|egress| egress.allow_dns_hosts.clone()),
+            Some(vec!["t.example".to_owned()]),
+            "{verb:?}: the type's egress is the box's policy"
+        );
+        assert_eq!(spec.entry, "web", "{verb:?}");
+        assert!(spec.pty_enabled, "{verb:?}: the session root's terminal");
+        assert_eq!(
+            spec.network
+                .policy
+                .egress
+                .as_ref()
+                .and_then(|egress| egress.allow_dns_hosts.clone()),
+            Some(vec!["t.example".to_owned()]),
+            "{verb:?}: the stored spec carries the type's egress"
+        );
+        planned.push((request, spec));
+    }
+    assert_eq!(planned[0].1, planned[1].1, "both verbs store the same spec");
+
+    let (_state, mut global, server) = show_network_daemon().await;
+    global.repo_dir = Some(project.path().to_path_buf());
+    let request = &planned[0].0;
+    let id = create_box_from(&server, request).await;
+    let stored = box_spec_text(
+        &global,
+        &["min", "box", "spec", &id.to_string(), "-o", "json"],
+    )
+    .await
+    .expect("the stored spec renders");
+    let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&stored).unwrap();
+    assert_eq!(Some(doc["spec"].clone()), request.spec, "{stored}");
+    assert_eq!(doc["spec"]["entry"], "web", "{stored}");
+    assert!(stored.contains("t.example"), "{stored}");
+}
+
 // BCLI-029: a session entry whose `[box]` sets `lifetime = "until_stopped"`
 // stores `until_stopped` in its spec, by both verbs. One that sets none
 // stores `until_complete`.
@@ -4499,25 +4862,21 @@ fn session_start_without_entry_blocked_default_exit2_names_fix() {
          to minimal.toml, or rename the entry \"default\"."
     );
 
-    // An entry of a project Box Type can be a session, so it can block the
-    // implicit default too. The client cannot tell, so both verbs refuse
-    // with exit 2, and neither starts `default`.
+    // An entry whose type does not resolve could be a session, so it can
+    // block the implicit default too. It is invalid configuration, so both
+    // verbs refuse with its Box Type error, exit 3, and neither starts
+    // `default`.
     let entries = start_entries("[boxes.dev]\ntype = \"mydev\"\n");
     for verb in [StartVerb::Session, StartVerb::Box] {
         for typed in [None, Some("default")] {
             let error = plan_start(&typed_start(verb, typed), &entries, true)
-                .expect_err("a project Box Type is refused");
-            assert_eq!(
-                error.downcast_ref::<SessionEntryUndecided>(),
-                Some(&SessionEntryUndecided::TypeUnresolved {
-                    name: "dev".into(),
-                    box_type: Some("mydev".into()),
-                }),
+                .expect_err("an unresolved type is refused");
+            assert!(
+                box_type_refusal(&error).contains("`[boxes.dev]` has the type `mydev`"),
                 "{verb:?} {typed:?}: {error:#}"
             );
         }
     }
-    assert_eq!(SessionEntryUndecided::EXIT_CODE, 2);
 
     // The refusal applies only when the pick must count the entries. An
     // explicit `default` entry, or a typed entry, needs no unresolved type.
@@ -4567,13 +4926,10 @@ fn session_start_without_entry_blocked_default_exit2_names_fix() {
         "{refusal:?}"
     );
     assert_eq!(refusal.exit_code(), 4);
-    // A typed entry whose own type is unresolved still refuses, exit 2.
+    // A typed entry whose own type is unresolved still refuses, exit 3.
     let error = pick_session_start_entry(&entries, Some("dev")).expect_err("type unresolved");
     assert!(
-        matches!(
-            error.downcast_ref::<SessionEntryUndecided>(),
-            Some(SessionEntryUndecided::TypeUnresolved { name, .. }) if name == "dev"
-        ),
+        box_type_refusal(&error).contains("`[boxes.dev]` has the type `mydev`"),
         "{error:#}"
     );
 }
@@ -4618,7 +4974,8 @@ fn box_start_without_entry_picks_default_else_sole() {
     assert_eq!(
         refusal,
         &StartEntryRefusal::TaskNotInTasks {
-            entry: "build".into()
+            entry: "build".into(),
+            box_type: "task".into(),
         }
     );
     assert_eq!(refusal.exit_code(), 2);
@@ -10417,6 +10774,10 @@ fn address_host(provider: &'static str, host: &str, selected: bool) -> LocalHost
 /// One box record for the box address tests.
 fn address_entry(id: &str, name: &str, state: &str) -> minimald_rpc::BoxListingEntry {
     minimald_rpc::BoxListingEntry {
+        title: None,
+        last_activity: None,
+        network: None,
+        host_ip_enforcement: None,
         box_id: boxes::SessionId::parse_str(id).expect("a valid box id"),
         name: Some(name.to_owned()),
         box_type: Some("session".to_owned()),
@@ -11161,14 +11522,60 @@ async fn box_rm_without_force_gates_changed_files() {
         )]
     );
 
+    // gominimal/minimal#3991: a check that failed names the path and the
+    // failure, on a terminal and in the refusal off one.
+    let unreadable = AtRiskState::Unreadable(CheckFailure {
+        path: "/s/boxes/web/tree/locked".to_owned(),
+        error: "permission denied".to_owned(),
+    });
+    let mut asked = Vec::new();
+    let mut prompt = RmPrompt {
+        no_input: false,
+        stdin_is_terminal: true,
+        ask: Box::new(|lines: &[String], question: &str| {
+            asked.push((lines.to_vec(), question.to_owned()));
+            Ok(true)
+        }),
+    };
+    rm_gate("web", false, &unreadable, &mut prompt).expect("yes removes the box");
+    drop(prompt);
+    assert_eq!(
+        asked,
+        vec![(
+            vec![
+                "The files of web could not be checked for changes.".to_owned(),
+                "Checking /s/boxes/web/tree/locked failed: permission denied.".to_owned(),
+            ],
+            question.clone()
+        )]
+    );
+    let err = rm_gate("web", false, &unreadable, &mut headless_rm()).expect_err("refused headless");
+    assert_eq!(
+        box_command_ending(&Err(err)),
+        (
+            "The files of web could not be checked for changes, \
+             so it was not removed. \
+             Checking /s/boxes/web/tree/locked failed: permission denied. \
+             Run min box rm web --force to remove it anyway."
+                .to_owned(),
+            2
+        )
+    );
+
     // `--force`: removed, and nobody is asked.
-    for state in [AtRiskState::Clean, dirty, AtRiskState::Unknowable] {
+    for state in [
+        AtRiskState::Clean,
+        dirty,
+        AtRiskState::Unknowable,
+        unreadable,
+    ] {
         rm_gate("web", true, &state, &mut headless_rm()).expect("--force removes the box");
     }
 
-    // Over a harness daemon: the daemon cannot read the files of a stopped
-    // box, so a headless `min box rm` refuses it with exit 2 and the box
-    // stays. `min box rm --force` removes it.
+    // Over a harness daemon: a box that never launched has no record of
+    // its files from its start, and its tree is not a git repository. So
+    // a headless `min box rm` refuses it with exit 2, names why, and the
+    // box stays. `min box rm --force` removes it.
     let state = tempfile::tempdir().expect("a temp minimal state dir");
     let global = GlobalArgs {
         repo_dir: None,
@@ -11191,8 +11598,9 @@ async fn box_rm_without_force_gates_changed_files() {
         "web",
         project.path().to_str().expect("a UTF-8 project path"),
     )
-    .await
-    .to_string();
+    .await;
+    let tree = server.workspace_dir(id).await;
+    let id = id.to_string();
     let listed = async || -> Vec<String> {
         let mut client = connect_daemon(&global).await.expect("the daemon");
         list_box_records(&mut client, None)
@@ -11217,10 +11625,14 @@ async fn box_rm_without_force_gates_changed_files() {
     assert_eq!(
         box_command_ending(&result),
         (
-            "The files of web could not be checked for changes, \
-             so it was not removed. \
-             Run min box rm web --force to remove it anyway."
-                .to_owned(),
+            format!(
+                "The files of web could not be checked for changes, \
+                 so it was not removed. \
+                 Checking {} failed: it is not a git repository, \
+                 and there is no readable record of the files from when the box started. \
+                 Run min box rm web --force to remove it anyway.",
+                tree.display()
+            ),
             2
         )
     );
@@ -11235,6 +11647,109 @@ async fn box_rm_without_force_gates_changed_files() {
     .await
     .expect("--force removes the box");
     assert!(!listed().await.contains(&id), "the box is removed");
+}
+
+// gominimal/minimal#3991: a stopped box keeps its tree, and the daemon
+// checks it with no host running. When nothing in it is at risk, a plain
+// `min box rm` off a terminal removes the box, with no `--force`. This
+// crate's harness daemon cannot launch a box, so the tree is a git
+// repository whose work is committed and pushed, which the check reads as
+// unchanged. minimald's own tests read a launched box against the record
+// of its files from its launch.
+#[tokio::test]
+async fn box_rm_removes_an_unchanged_stopped_box_without_force() {
+    if std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipping: no git binary in this environment");
+        return;
+    }
+    let state = tempfile::tempdir().expect("a temp minimal state dir");
+    let global = GlobalArgs {
+        repo_dir: None,
+        minimal_dir: Some(state.path().to_path_buf()),
+        config_dir: None,
+        provider: Some(Provider::LocalMinimald),
+        no_input: true,
+        vm: None,
+    };
+    let sock = client::resolve_socket_path(global.minimal_dir.as_deref(), global.use_minvmd())
+        .expect("the native daemon's socket path");
+    std::fs::create_dir_all(sock.parent().expect("the socket has a dir"))
+        .expect("the native daemon's state dir");
+    let server = minimald::test_harness::TestServer::new().await;
+    server.listen_on_uds(&sock).await;
+    let project = tempfile::tempdir().expect("a temp project dir");
+    let mut daemon = server.connect().await;
+    let id = minimald::test_harness::create_configured_session(
+        &mut daemon,
+        "web",
+        project.path().to_str().expect("a UTF-8 project path"),
+    )
+    .await;
+
+    // The box's tree: one file, committed and pushed.
+    let tree = server.workspace_dir(id).await;
+    std::fs::write(tree.join("notes.txt"), "kept").expect("a file in the box's tree");
+    let remote = tempfile::tempdir().expect("a temp remote");
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(remote.path(), &["init", "--bare", "-b", "main"]);
+    git(&tree, &["init", "-b", "main"]);
+    git(&tree, &["add", "-A"]);
+    git(&tree, &["commit", "-m", "initial"]);
+    git(
+        &tree,
+        &[
+            "remote",
+            "add",
+            "origin",
+            remote.path().to_str().expect("a UTF-8 remote path"),
+        ],
+    );
+    git(&tree, &["push", "origin", "main"]);
+
+    stop_box_on_hosts(local_hosts(&global).unwrap(), &mut Vec::new(), "web", false)
+        .await
+        .expect("the box stops");
+
+    rm_box_on_hosts(
+        local_hosts(&global).unwrap(),
+        "web",
+        false,
+        &mut headless_rm(),
+    )
+    .await
+    .expect("an unchanged stopped box is removed without --force");
+    let mut client = connect_daemon(&global).await.expect("the daemon");
+    let listed = list_box_records(&mut client, None)
+        .await
+        .expect("the listing");
+    assert!(
+        !listed.iter().any(|entry| entry.box_id == id),
+        "the box is removed: {listed:?}"
+    );
 }
 
 // The first slice end to end (BCLI-001, BCLI-003, BCLI-004, BCLI-051,
@@ -11293,10 +11808,17 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
                 record,
             })
             .collect();
-        render_box_list(out, &listed, false)?;
+        render_box_list(out, &listed, false, cmd::BoxListView::Wide, None)?;
         Ok(())
     };
-    let exit = run_box_command(&mut runs, "list", "min box list --all".into(), &id, list).await;
+    let exit = run_box_command(
+        &mut runs,
+        "list",
+        "min box list --all -o wide".into(),
+        &id,
+        list,
+    )
+    .await;
     let transcript = box_transcript(&runs);
     assert_eq!(exit, 0, "{transcript}");
     let listing = &runs[0].stdout;
@@ -11315,7 +11837,7 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
         .split_whitespace()
         .collect();
     assert_eq!(row.first(), Some(&id.as_str()), "{transcript}");
-    assert_eq!(row.get(1), Some(&"web"), "{transcript}");
+    assert_eq!(row.get(2), Some(&"web"), "{transcript}");
     let type_column = header.iter().position(|column| *column == "TYPE");
     assert_eq!(
         type_column.and_then(|column| row.get(column)),
@@ -11323,12 +11845,11 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
         "the TYPE cell\n{transcript}"
     );
     assert!(row.contains(&"running"), "{transcript}");
-    assert_eq!(
-        row.get(row.len().wrapping_sub(2)),
-        Some(&"local"),
-        "{transcript}"
+    assert!(row.contains(&"local"), "the PROVIDER cell\n{transcript}");
+    assert!(
+        row.contains(&host.host.as_str()),
+        "the HOST cell\n{transcript}"
     );
-    assert_eq!(row.last(), Some(&host.host.as_str()), "{transcript}");
     assert_eq!(lines.next(), None, "one box, one row\n{transcript}");
 
     // `min box show web`: the record with its state and identity, and the
@@ -15050,6 +15571,10 @@ impl EventLines for FakeLines {
 
 fn fake_listed(id: boxes::BoxId, parent: Option<boxes::BoxId>) -> minimald_rpc::BoxListingEntry {
     minimald_rpc::BoxListingEntry {
+        title: None,
+        last_activity: None,
+        network: None,
+        host_ip_enforcement: None,
         box_id: id,
         name: None,
         box_type: None,
@@ -15415,6 +15940,7 @@ fn hold_record(
         project_name: None,
         entry: None,
         name_origin: boxes::NameOrigin::Written,
+        created_before_0_8: false,
     }
 }
 
@@ -15715,7 +16241,7 @@ async fn show_and_prune_dry_run_report_disk() {
     // no disk line.
     let (shown, text) = show(web).await;
     let bytes = shown.disk_bytes.expect("the daemon measures a stopped box");
-    let disk = format!("Disk:         {}", format_disk(bytes));
+    let disk = format!("Disk:          {}", format_disk(bytes));
     assert!(text.lines().any(|line| line == disk), "{text}");
     let (_, text) = show(live).await;
     assert!(!text.contains("Disk:"), "{text}");
@@ -16716,7 +17242,7 @@ async fn task_list_shows_exited_until_pruned() {
     assert!(lines[1].contains("  build  "), "{text}");
     assert!(lines[1].contains("  exited (exit 3)  "), "{text}");
     assert!(lines[1].contains("  task  "), "{text}");
-    assert!(lines[1].ends_with("local0"), "{text}");
+    assert!(lines[0].ends_with("PROJECT"), "{text}");
     assert!(
         !text.contains("  web  "),
         "a session is not a task:\n{text}"
@@ -16803,7 +17329,14 @@ async fn task_list_in_a_session_only_project_says_no_task_boxes() {
         })
         .collect();
     let mut box_list = Vec::new();
-    cmd::render_box_list(&mut box_list, &listed, true).unwrap();
+    cmd::render_box_list(
+        &mut box_list,
+        &listed,
+        true,
+        cmd::BoxListView::Default,
+        None,
+    )
+    .unwrap();
     let box_list = String::from_utf8(box_list).unwrap();
     let rows: Vec<&str> = box_list.lines().collect();
     assert_eq!(rows.len(), 2, "a header and the session box:\n{box_list}");
@@ -16926,7 +17459,7 @@ async fn type_noun_verbs_alias_box_forms() {
         }));
     }
     let mut box_list = Vec::new();
-    cmd::render_box_list(&mut box_list, &all, false).unwrap();
+    cmd::render_box_list(&mut box_list, &all, false, cmd::BoxListView::Default, None).unwrap();
     let box_list = String::from_utf8(box_list).unwrap();
     let columns = |text: &str| -> Vec<String> {
         let header = text.lines().next().expect("a header");
@@ -18044,76 +18577,172 @@ fn conflicting_loadout_var_refused_before_create() {
         .expect("an ignored name does not conflict");
 }
 
-// BOX-206, BOX-207: a loadout file that still sets `vars` or `vars_lenient`,
-// or an `env_vars` name that is not POSIX-shaped, refuses the start with
-// exit 3 and names the file. The entry's expansion refuses it, and so does
-// a start in a folder with no minimal.toml.
+/// A 0.7 loadout file, written as 0.7 wrote it: the `[vars]` table of the
+/// loadouts that broke on upgrade (#3876), shaped like gominimal/broker's
+/// `loadouts/openrouter.toml`, and a `[[vars_lenient]]` entry.
+const SEVEN_LOADOUT: &str = r#"description = "Claude Code model slots pointed at an OpenRouter model"
+
+[vars]
+OPENROUTER_API_KEY_NAME = "openrouter"
+EXAMPLE = "value"
+ANTHROPIC_DEFAULT_HAIKU_MODEL = "deepseek/deepseek-v4-flash-0731:nitro"
+
+[[vars_lenient]]
+name = "PAGER"
+value = "less"
+"#;
+
+/// The hints for [`SEVEN_LOADOUT`] at `file`.
+fn seven_loadout_hints(file: &std::path::Path) -> Vec<String> {
+    vec![
+        format!(
+            "hint: Rename `vars` to `env_vars` in the loadout file {}. \
+             Release 0.9.0 and later refuse `vars`.",
+            file.display()
+        ),
+        format!(
+            "hint: Move each `vars_lenient` entry to `env_vars` as \
+             `<name> = <value>` in the loadout file {}. Release 0.9.0 and later \
+             refuse `vars_lenient`.",
+            file.display()
+        ),
+    ]
+}
+
+// BOX-206, owner ruling 2026-12-03 (#3971): a 0.7 loadout file's `[vars]`
+// and `[[vars_lenient]]` read as `env_vars` on 0.8, from `--loadout` and
+// from `default_loadouts` alike. The start keeps one hint for each, which
+// names the file, and the box takes the variables. A loadout that sets one
+// name to two values, or a name that is not POSIX-shaped, refuses the start
+// with exit 3 and carries the hints. The project's own `vars` read the same
+// way.
 #[test]
-fn loadout_file_with_retired_key_refused_exit3() {
-    let config = tempfile::tempdir().expect("a config dir");
-    let dir = config.path().join("minimal/loadouts");
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("ed.toml");
-    std::fs::write(&file, "[vars]\nEDITOR = \"vi\"\n").unwrap();
-    let global = GlobalArgs {
-        config_dir: Some(config.path().to_path_buf()),
-        no_input: true,
-        ..Default::default()
-    };
-    let selection = || loadouts::LoadoutSelection::Cli(vec!["ed".to_owned()]);
-    let cfg = boxes::client::config::Config::default();
-    let active = loadouts::resolve_active_loadouts(selection(), &cfg, &global)
-        .expect("a file with a retired key still parses");
-    assert_eq!(active.loadouts[0].path(), Some(file.as_path()));
-    let retired = format!(
-        "the loadout file {} sets `vars` at its top level. This key is no longer \
-         read. Move its variables to an `[env_vars]` table in that file.",
-        file.display()
+fn loadout_0_7_vars_read_as_env_vars_with_hint() {
+    let (project, config, global) = loadout_project(
+        "[sessions.default]\nloadout_mode = \"open\"\n",
+        "[loadouts]\ndefault_loadouts = ['ed']\n",
+        &[("ed.toml", SEVEN_LOADOUT)],
     );
+    let file = config.path().join("minimal/loadouts/ed.toml");
+    let hints = seven_loadout_hints(&file);
+    let root = utf8(&project);
+    let cfg = crate::config::read_client_config(&global).expect("the client config reads");
+    let selections = [
+        loadouts::LoadoutSelection::Cli(vec!["ed".to_owned()]),
+        loadouts::LoadoutSelection::Defaults,
+    ];
+    for selection in selections {
+        let active = loadouts::resolve_active_loadouts(selection.clone(), &cfg, &global)
+            .unwrap_or_else(|e| panic!("{selection:?}: a 0.7 loadout reads: {e:#}"));
+        assert_eq!(active.legacy_hints, hints, "{selection:?}");
+        let names: Vec<&str> = active.loadouts[0]
+            .vars()
+            .keys()
+            .map(AsRef::as_ref)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                "EXAMPLE",
+                "OPENROUTER_API_KEY_NAME",
+                "PAGER"
+            ]
+        );
 
-    // The entry's expansion refuses it.
-    let project = tempfile::tempdir().expect("a project dir");
-    std::fs::write(
-        project.path().join(mfile::MFILE_NAME),
-        "[sessions.default]\n",
-    )
-    .unwrap();
-    let root = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 project path");
-    let selected = crate::SelectedLoadouts {
-        loadouts: active.loadouts,
-        ignore: None,
-    };
-    let error = crate::session_box_expansion(root, None, true, &selected)
-        .expect_err("the loadout sets vars");
-    let refusal = start_project_error(&error);
-    assert_eq!(refusal.exit_code(), Some(3));
-    assert_eq!(refusal.to_string(), retired);
+        // The entry's expansion takes the variables.
+        let selected = crate::SelectedLoadouts {
+            loadouts: active.loadouts,
+            ignore: None,
+        };
+        let expanded = crate::session_box_expansion(&root, None, true, &selected)
+            .unwrap_or_else(|e| panic!("{selection:?}: the entry expands: {e:#}"))
+            .expect("the project declares a session entry");
+        assert_eq!(
+            expanded.spec["env_vars"]["OPENROUTER_API_KEY_NAME"].as_str(),
+            Some("openrouter")
+        );
+        assert_eq!(expanded.spec["env_vars"]["PAGER"].as_str(), Some("less"));
 
-    // A start in a folder with no minimal.toml refuses it too.
-    let bare = tempfile::tempdir().expect("a folder with no minimal.toml");
-    let bare_root = camino::Utf8Path::from_path(bare.path()).expect("a UTF-8 path");
+        // The start keeps the hints for the CLI to print, and the box's
+        // contribution carries the variables.
+        let inputs = loadouts::prepare_activation_inputs(
+            &global,
+            &root,
+            selection.clone(),
+            loadouts::HookPrep::Disabled,
+            Some(boxes::core::policy::UserPolicy::default()),
+        )
+        .unwrap_or_else(|e| panic!("{selection:?}: the start prepares: {e:#}"));
+        assert_eq!(inputs.diagnostics.lines(), hints.as_slice());
+        assert!(
+            inputs
+                .contribution
+                .vars
+                .iter()
+                .any(|v| v.var.name == "EXAMPLE" && v.var.value == "value"),
+            "{:?}",
+            inputs.contribution.vars
+        );
+    }
+
     let start = || {
         loadouts::prepare_activation_inputs(
             &global,
-            bare_root,
-            selection(),
+            &root,
+            loadouts::LoadoutSelection::Defaults,
             loadouts::HookPrep::Disabled,
             Some(boxes::core::policy::UserPolicy::default()),
         )
     };
+
+    // One name in `[env_vars]` and in `[vars]` with two values refuses.
+    std::fs::write(
+        &file,
+        "[env_vars]\nEDITOR = \"hx\"\n\n[vars]\nEDITOR = \"vi\"\n",
+    )
+    .unwrap();
     let Err(error) = start() else {
-        panic!("a loadout that sets vars must refuse the start");
+        panic!("a loadout that sets EDITOR twice must refuse the start");
     };
     let refusal = start_project_error(&error);
     assert_eq!(refusal.exit_code(), Some(3));
-    assert_eq!(refusal.to_string(), retired);
+    assert_eq!(
+        refusal.to_string(),
+        format!(
+            "The loadout file {} sets the variable `EDITOR` in `env_vars` and in \
+             `vars`, with two different values. Remove `EDITOR` from `vars`.",
+            file.display()
+        )
+    );
+    // With one value it starts.
+    std::fs::write(
+        &file,
+        "[env_vars]\nEDITOR = \"vi\"\n\n[vars]\nEDITOR = \"vi\"\n",
+    )
+    .unwrap();
+    if let Err(error) = start() {
+        panic!("one value for EDITOR starts: {error:#}");
+    }
 
-    // A name that is not POSIX-shaped is refused the same way.
-    std::fs::write(&file, "[env_vars]\n\"my.var\" = \"1\"\n").unwrap();
+    // A `[[vars_lenient]]` name that is not POSIX-shaped is refused as an
+    // `env_vars` name is (BOX-207), and the refusal carries the hint.
+    std::fs::write(
+        &file,
+        "[[vars_lenient]]\nname = \"my.var\"\nvalue = \"1\"\n",
+    )
+    .unwrap();
     let Err(error) = start() else {
         panic!("a loadout with the name my.var must refuse the start");
     };
-    let refusal = start_project_error(&error);
+    let carried = error
+        .downcast_ref::<crate::FileRefusal>()
+        .unwrap_or_else(|| panic!("the refusal carries the hint: {error:#}"));
+    assert_eq!(
+        carried.diagnostics.lines(),
+        &seven_loadout_hints(&file)[1..]
+    );
+    let refusal = start_project_error(&carried.error);
     assert_eq!(refusal.exit_code(), Some(3));
     assert_eq!(
         refusal.to_string(),
@@ -18125,42 +18754,145 @@ fn loadout_file_with_retired_key_refused_exit3() {
         )
     );
 
-    // The same file in `[env_vars]` starts.
+    // The project's own `vars` read as `env_vars` too, with the hint on the
+    // file's load.
     std::fs::write(&file, "[env_vars]\nEDITOR = \"vi\"\n").unwrap();
-    if let Err(error) = start() {
-        panic!("a loadout with env_vars starts: {error:#}");
-    }
+    std::fs::write(
+        project.path().join(mfile::MFILE_NAME),
+        "[sessions.default]\nloadout_mode = \"open\"\n[sessions.default.vars]\nA = \"1\"\n",
+    )
+    .unwrap();
+    let (_, diagnostics) =
+        crate::session_loadout_mode_and_diagnostics(&root, None, &[]).expect("the project reads");
+    assert_eq!(
+        diagnostics.lines(),
+        [
+            "hint: Rename `vars` to `env_vars` in `[sessions.default]` in minimal.toml. \
+             Release 0.9.0 and later refuse `vars`."
+                .to_owned()
+        ]
+    );
+    let expanded =
+        crate::session_box_expansion(&root, None, true, &crate::SelectedLoadouts::default())
+            .expect("the entry expands")
+            .expect("the project declares a session entry");
+    assert_eq!(expanded.spec["env_vars"]["A"].as_str(), Some("1"));
 }
 
-/// BOX-206, BOX-207: `min box spec <entry>` refuses a selected loadout file
-/// that sets `vars` or `vars_lenient`, or an `env_vars` name such as
-/// `my.var`, with exit 3 and the text the start prints.
+// #3971: a refusal keeps the hints of the loadouts read before it. A
+// loadout read with a hint, then one that sets a variable to two values,
+// refuses with the first loadout's hint carried. So does a hook script that
+// fails to stage after a loadout was read with a hint.
+#[test]
+fn loadout_refusals_carry_earlier_0_7_hints() {
+    let (project, config, global) = loadout_project(
+        "[sessions.default]\nloadout_mode = \"open\"\n",
+        "",
+        &[
+            ("a.toml", "[vars]\nEXAMPLE = \"value\"\n"),
+            (
+                "b.toml",
+                "[env_vars]\nEDITOR = \"hx\"\n\n[vars]\nEDITOR = \"vi\"\n",
+            ),
+            (
+                "c.toml",
+                "[vars]\nEXAMPLE = \"value\"\n\n[[lifecycle_hooks]]\n\
+                 on_activate = { type = \"external\", value = \"./missing.sh\" }\n",
+            ),
+        ],
+    );
+    let dir = config.path().join("minimal/loadouts");
+    let hint = |name: &str| {
+        format!(
+            "hint: Rename `vars` to `env_vars` in the loadout file {}. \
+             Release 0.9.0 and later refuse `vars`.",
+            dir.join(name).display()
+        )
+    };
+    let root = utf8(&project);
+    let cfg = crate::config::read_client_config(&global).expect("the client config reads");
+    let both = || loadouts::LoadoutSelection::Cli(vec!["a".to_owned(), "b".to_owned()]);
+
+    let error =
+        loadouts::resolve_active_loadouts(both(), &cfg, &global).expect_err("b sets EDITOR twice");
+    let carried = error
+        .downcast_ref::<crate::FileRefusal>()
+        .unwrap_or_else(|| panic!("the refusal carries a's hint: {error:#}"));
+    assert_eq!(carried.diagnostics.lines(), [hint("a.toml")]);
+    assert_eq!(start_project_error(&carried.error).exit_code(), Some(3));
+
+    let prepare = |selection, hooks| {
+        loadouts::prepare_activation_inputs(
+            &global,
+            &root,
+            selection,
+            hooks,
+            Some(boxes::core::policy::UserPolicy::default()),
+        )
+    };
+    let Err(error) = prepare(both(), loadouts::HookPrep::Disabled) else {
+        panic!("b sets EDITOR twice");
+    };
+    let refusal = error
+        .downcast_ref::<crate::FileRefusal>()
+        .unwrap_or_else(|| panic!("the start's refusal carries a's hint: {error:#}"));
+    assert_eq!(refusal.diagnostics.lines(), [hint("a.toml")]);
+
+    // The hook script of c is missing, so staging it fails.
+    let Err(error) = prepare(
+        loadouts::LoadoutSelection::Cli(vec!["c".to_owned()]),
+        loadouts::HookPrep::StageOnly,
+    ) else {
+        panic!("c's hook script is missing");
+    };
+    let refusal = error
+        .downcast_ref::<crate::FileRefusal>()
+        .unwrap_or_else(|| panic!("the staging error carries c's hint: {error:#}"));
+    assert_eq!(refusal.diagnostics.lines(), [hint("c.toml")]);
+    assert!(
+        format!("{:#}", refusal.error).contains("missing.sh"),
+        "{:#}",
+        refusal.error
+    );
+}
+
+/// BOX-206, BOX-207, #3971: `min box spec <entry>` reads a selected 0.7
+/// loadout's `[vars]` as `env_vars`, as the start does, and refuses a
+/// `[[vars_lenient]]` name such as `my.var` with exit 3 and the text the
+/// start prints.
 #[tokio::test]
-async fn box_spec_loadout_file_with_retired_key_refused_exit3() {
-    let (_project, global) = spec_project("[sessions.default]\n");
+async fn box_spec_loadout_0_7_vars_read_as_env_vars() {
+    let (_project, global) = spec_project("[sessions.default]\nloadout_mode = \"open\"\n");
     let dir = global.config_dir.clone().unwrap().join("minimal/loadouts");
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("ed.toml");
     let argv = ["min", "box", "spec", "default", "--loadout", "ed"];
 
-    for key in ["vars", "vars_lenient"] {
-        std::fs::write(&file, format!("[{key}]\nEDITOR = \"vi\"\n")).unwrap();
-        let error = box_spec_text(&global, &argv)
-            .await
-            .expect_err("the loadout sets a retired key");
-        let refusal = spec_project_error(&error);
-        assert_eq!(refusal.exit_code(), Some(3));
-        assert_eq!(
-            refusal.to_string(),
-            format!(
-                "the loadout file {} sets `{key}` at its top level. This key is no longer \
-                 read. Move its variables to an `[env_vars]` table in that file.",
-                file.display()
-            )
-        );
-    }
+    std::fs::write(&file, SEVEN_LOADOUT).unwrap();
+    box_spec_text(&global, &argv)
+        .await
+        .expect("a 0.7 loadout renders");
+    let json = [
+        "min",
+        "box",
+        "spec",
+        "default",
+        "--loadout",
+        "ed",
+        "-o",
+        "json",
+    ];
+    let doc = box_spec_text(&global, &json)
+        .await
+        .expect("a 0.7 loadout renders as JSON");
+    serde_json_lenient::from_str::<serde_json_lenient::Value>(&doc)
+        .expect("stdout is the JSON document only");
 
-    std::fs::write(&file, "[env_vars]\n\"my.var\" = \"1\"\n").unwrap();
+    std::fs::write(
+        &file,
+        "[[vars_lenient]]\nname = \"my.var\"\nvalue = \"1\"\n",
+    )
+    .unwrap();
     let error = box_spec_text(&global, &argv)
         .await
         .expect_err("the loadout sets my.var");
@@ -18372,7 +19104,14 @@ fn planned_session_request_checked(
     let (port_mappings, flags) = flag_network_overrides(args).expect("the flags parse");
     let mut project = project_egress(root, options.entry.as_deref()).expect("the project loads");
     let (network, port_mappings) = session_box_network(args, &mut project, port_mappings)?;
-    let egress = effective_egress(project.policy, flags, args.egress.deny_all_egress);
+    let mut egress = effective_egress(project.policy, flags, args.egress.deny_all_egress);
+    // gominimal/arch#209: as `session_effective_egress` resolves them.
+    resolve_services(
+        &project.uses,
+        network.into(),
+        args.egress.deny_all_egress,
+        &mut egress,
+    );
     // As `activate_box` sets them, for a project with no secret grants.
     let policy = boxes::BoxPolicy {
         credentialed_upstream: args
@@ -19359,8 +20098,8 @@ async fn box_show_output_json_writes_box_with_execs() {
         ("Name", "name"),
         ("Type", "type"),
         ("Parent", "parent"),
-        ("Project", "project"),
         ("State", "state"),
+        ("Address", "loopback_address"),
         ("Identity", "identity"),
         ("Provider", "provider"),
         ("Host", "host"),
@@ -19373,6 +20112,22 @@ async fn box_show_output_json_writes_box_with_execs() {
         let value = doc[field].as_str().unwrap_or(NO_VALUE);
         assert_eq!(value, shown, "{field} in {json}");
     }
+    // gominimal/minimal#3937: the text's Project line is the project's
+    // name and its root, which the document keeps apart.
+    let project = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Project:"))
+        .unwrap_or_else(|| panic!("no Project in {text}"))
+        .trim();
+    assert_eq!(
+        project,
+        format!(
+            "{} ({})",
+            doc["project_name"].as_str().unwrap(),
+            doc["project"].as_str().unwrap()
+        ),
+        "{json}"
+    );
     assert_eq!(
         doc["execs"],
         serde_json_lenient::json!([
@@ -19490,6 +20245,16 @@ async fn box_show_output_yaml_matches_json() {
         "identity",
         "provider",
         "host",
+        "loopback_address",
+        "egress_posture",
+        "host_ip_enforcement",
+        "ports",
+        "declared_ports_unread",
+        "runtime_ports_unread",
+        "spec_stored",
+        "created",
+        "last_activity",
+        "title",
     ] {
         if let Some(value) = doc.get(key) {
             expected.push_str(&format!("{key}: {}\n", quoted(value)));
@@ -19598,7 +20363,7 @@ async fn box_stop_exec_stops_that_exec() {
     // The box runs on, with its other exec.
     let text = box_show_text(&alpha.host, "web").await;
     assert!(
-        text.lines().any(|line| line == "State:        running"),
+        text.lines().any(|line| line == "State:         running"),
         "{text}"
     );
     assert_eq!(
@@ -20358,7 +21123,7 @@ async fn box_exec_show_logs_wait_stop_end_to_end() {
         let text = box_show_text(&alpha.host, "web").await;
         ran.push("min box show web", text.as_bytes(), b"", 0);
         assert!(
-            text.lines().any(|line| line == "State:        running"),
+            text.lines().any(|line| line == "State:         running"),
             "the box runs on\n{ran}"
         );
         assert_eq!(
@@ -21052,8 +21817,10 @@ async fn box_spec_bare_reads_defaults_network_bep_undecided_entry_own_ip_egress(
 }
 
 // D3598: bare `min box spec` falls back to the merged `[defaults]` rows
-// only for several session entries with no `default`. A `default` entry of
-// a project Box Type keeps the start's refusal and prints no proxy rows.
+// only for several session entries with no `default`. A `default` entry
+// whose type resolves to no built-in root keeps the start's refusal and
+// prints no proxy rows. One of a project Box Type that extends `session`
+// is the session entry, and renders (#3990).
 #[tokio::test]
 async fn box_spec_bare_reads_defaults_network_bep_project_type_refuses() {
     let (_project, global) = spec_project(
@@ -21061,14 +21828,28 @@ async fn box_spec_bare_reads_defaults_network_bep_project_type_refuses() {
          [box_types.mydev]\nextends = \"session\"\n\n\
          [boxes.default]\ntype = \"mydev\"\n",
     );
+    box_spec_text(&global, &["min", "box", "spec", "--network", "host_ip"])
+        .await
+        .expect("a session-rooted default entry renders");
+
+    let (_project, global) = spec_project(
+        "[defaults.network.bep]\nsteering = \"proxy_env\"\n\n\
+         [boxes.default]\ntype = \"mydev\"\n",
+    );
     let error = box_spec_text(&global, &["min", "box", "spec", "--network", "host_ip"])
         .await
-        .expect_err("a project Box Type keeps the refusal");
+        .expect_err("an unresolved type keeps the refusal");
     assert!(
         matches!(
-            error.downcast_ref::<crate::SessionEntryUndecided>(),
-            Some(crate::SessionEntryUndecided::TypeUnresolved { name, .. }) if name == "default"
+            error.downcast_ref::<crate::SpecFileInvalid>(),
+            Some(crate::SpecFileInvalid {
+                error: mfile::Error::BoxType(_)
+            })
         ),
+        "{error:#}"
+    );
+    assert!(
+        format!("{error:#}").contains("`[boxes.default]` has the type `mydev`"),
         "{error:#}"
     );
     assert!(!format!("{error:#}").contains("steering"), "{error:#}");
@@ -21749,6 +22530,21 @@ async fn box_spec_box_renders_stored_copy() {
         format!(
             "min box spec does not take --network when it shows a box's stored spec. \
              Run min box spec {id_text} without --network."
+        )
+    );
+    // gominimal/arch#209: nor `--allow-service`.
+    let error = box_spec_text(
+        &global,
+        &["min", "box", "spec", &id_text, "--allow-service", "github"],
+    )
+    .await
+    .expect_err("--allow-service is refused for a box");
+    assert_eq!(spec_refusal_code(&error), 2);
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "min box spec does not take --allow-service when it shows a box's stored spec. \
+             Run min box spec {id_text} without --allow-service."
         )
     );
 }
@@ -23460,7 +24256,13 @@ async fn start_attach_resume_end_to_end() {
         );
         let (port_mappings, flags) = flag_network_overrides(&args).expect("the flags parse");
         let project = project_egress(root, options.entry.as_deref()).expect("the project loads");
-        let egress = effective_egress(project.policy, flags, args.egress.deny_all_egress);
+        let mut egress = effective_egress(project.policy, flags, args.egress.deny_all_egress);
+        resolve_services(
+            &project.uses,
+            args.network_mode().into(),
+            args.egress.deny_all_egress,
+            &mut egress,
+        );
         let policy = network_override_policy(&args, port_mappings, egress.policy);
         let mut request = minimald_rpc::CreateSessionRequest::new(
             String::new(),
@@ -28430,6 +29232,383 @@ fn visible_long_flags(cmd: &clap::Command) -> Vec<String> {
         .filter(|arg| !arg.is_hide_set())
         .filter_map(|arg| arg.get_long().map(|long| format!("--{long}")))
         .collect()
+}
+
+/// gominimal/minimal#3937: `min box show --help` says what each value of
+/// `Name origin` and of `Identity` means.
+#[test]
+fn box_show_help_explains_name_origin_and_identity() {
+    let help = rendered_help(&["box", "show"]);
+    let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for phrase in [
+        "`Name origin` says where the box's name came from: `written` for a name given with `--name` or the spec's `[box] name`, and `derived` for a name Minimal made",
+        "`Identity` is the per-box identity the box runs under. `none` means the box has none, because this host is not enrolled with a Gatehouse.",
+        "`unknown` means the host reports an identity that this `min` does not know.",
+    ] {
+        assert!(flat.contains(phrase), "{phrase:?} in:\n{help}");
+    }
+}
+
+/// gominimal/minimal#3916: `min secret set --help` lists each service
+/// that holds a stored secret with its variable, and lists no sign-in
+/// service.
+#[test]
+fn secret_set_help_names_each_service_with_its_variable() {
+    let help = rendered_help(&["secret", "set"]);
+    for (name, env) in [
+        ("anthropic-api-key", "ANTHROPIC_API_KEY"),
+        ("anthropic-oauth-token", "CLAUDE_CODE_OAUTH_TOKEN"),
+        ("cloudflare-api-token", "CLOUDFLARE_API_TOKEN"),
+        ("linear-api-key", "LINEAR_API_KEY"),
+        ("sentry-auth-token", "SENTRY_AUTH_TOKEN"),
+    ] {
+        assert!(
+            help.lines()
+                .any(|line| line.trim_start().starts_with(name) && line.trim_end().ends_with(env)),
+            "{name} with {env} in:\n{help}"
+        );
+    }
+    assert!(!help.contains("GH_TOKEN"), "github is a sign-in:\n{help}");
+}
+
+/// gominimal/arch#209: a service's host set is its own hosts, the host of
+/// each authority its stored secret goes to, and a deep module's hosts,
+/// each once. `github` takes the GitHub module's four hosts and adds
+/// `release-assets.githubusercontent.com`, which no credential goes to
+/// (#3972).
+#[test]
+fn service_host_set_joins_hosts_authorities_and_module_hosts() {
+    let set = |name: &str| service_host_set(boxes::core::services::service(name).unwrap());
+    assert_eq!(set("anthropic-api-key"), ["api.anthropic.com"]);
+    assert_eq!(
+        set("claude-code"),
+        ["api.anthropic.com", "platform.claude.com"]
+    );
+    assert_eq!(set("claude-ai-connectors"), ["mcp-proxy.anthropic.com"]);
+    assert_eq!(
+        set("github"),
+        [
+            "release-assets.githubusercontent.com",
+            "github.com",
+            "api.github.com",
+            "uploads.github.com",
+            "codeload.github.com",
+        ]
+    );
+    assert_eq!(
+        set("sentry-auth-token"),
+        ["sentry.io", "us.sentry.io", "de.sentry.io"]
+    );
+}
+
+/// gominimal/arch#209: resolution adds each host a named service needs and
+/// the egress does not admit yet, once, and records the service. A
+/// `host_ip` box with no egress section admits every name, so a service
+/// adds nothing there, and neither does a box with no network or a
+/// `--deny-all-egress` start. A `host_ip` box with an egress section gets
+/// the names, and then refuses them as it refuses a literal name.
+#[test]
+fn resolve_services_adds_each_missing_host_once() {
+    let uses = vec!["claude-code".to_owned(), "anthropic-api-key".to_owned()];
+    let with = |hosts: Option<Vec<&str>>| EffectiveEgress {
+        policy: hosts.map(|hosts| boxes::EgressPolicy {
+            allow_dns_hosts: Some(hosts.into_iter().map(str::to_owned).collect()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let hosts = |egress: &EffectiveEgress| {
+        egress
+            .policy
+            .as_ref()
+            .and_then(|p| p.allow_dns_hosts.clone())
+            .unwrap_or_default()
+    };
+
+    // An own-address box with no egress: both of claude-code's hosts, and
+    // api.anthropic.com once although anthropic-api-key names it too.
+    let mut egress = with(None);
+    resolve_services(&uses, boxes::NetworkMode::OwnIp, false, &mut egress);
+    assert_eq!(hosts(&egress), ["api.anthropic.com", "platform.claude.com"]);
+    assert_eq!(
+        egress
+            .service_hosts
+            .iter()
+            .map(|h| (h.service.as_str(), h.host.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("claude-code", "api.anthropic.com"),
+            ("claude-code", "platform.claude.com")
+        ]
+    );
+    assert!(
+        egress
+            .sources
+            .contains(&("allow_dns_hosts", EgressSource::Service))
+    );
+
+    // A name the egress already lists, in any case and with a trailing
+    // dot, is not added again, and the box's own names stay first.
+    let mut egress = with(Some(vec!["API.Anthropic.com.", "example.com"]));
+    resolve_services(&uses, boxes::NetworkMode::OwnIp, false, &mut egress);
+    assert_eq!(
+        hosts(&egress),
+        ["API.Anthropic.com.", "example.com", "platform.claude.com"]
+    );
+
+    // A host_ip box with no egress section admits every name.
+    let mut egress = with(None);
+    resolve_services(&uses, boxes::NetworkMode::HostNet, false, &mut egress);
+    assert_eq!(egress, with(None));
+    // A host_ip box with a section gets the names, as a literal list.
+    let mut egress = with(Some(vec![]));
+    resolve_services(&uses, boxes::NetworkMode::HostNet, false, &mut egress);
+    assert_eq!(hosts(&egress), ["api.anthropic.com", "platform.claude.com"]);
+    // No network, and --deny-all-egress, add nothing.
+    for (network, deny_all) in [
+        (boxes::NetworkMode::NoNet, false),
+        (boxes::NetworkMode::OwnIp, true),
+    ] {
+        let mut egress = with(Some(vec![]));
+        resolve_services(&uses, network, deny_all, &mut egress);
+        assert!(hosts(&egress).is_empty(), "{network:?} {deny_all}");
+        assert!(egress.service_hosts.is_empty());
+    }
+}
+
+/// gominimal/arch#209: a session entry that `uses` a service starts with
+/// the service's hosts in its egress, from the file's `network.uses`, and
+/// `min box spec` shows them with the service and the table that named it.
+#[test]
+fn session_start_takes_the_hosts_of_the_services_it_uses() {
+    let toml = r#"
+[sessions.default]
+network = { mode = "own_ip", uses = ["github"] }
+"#;
+    let project = tempfile::tempdir().expect("a project dir");
+    std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
+    let root = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 project path");
+    let egress = project_egress(root, None).expect("the project loads");
+    assert_eq!(egress.uses, ["github"]);
+    assert_eq!(egress.uses_layer.as_deref(), Some("[sessions.default]"));
+
+    let start = parsed_start(&["min", "box", "start"]);
+    let StartPlan::Session { args, options, .. } =
+        plan_start(&start, &start_entries(toml), true).expect("the start is planned")
+    else {
+        panic!("the default entry is a session");
+    };
+    let request = planned_session_request(&args, &options, root);
+    let allowed = request
+        .config
+        .policy
+        .egress
+        .as_ref()
+        .and_then(|e| e.allow_dns_hosts.clone())
+        .expect("the services' hosts");
+    for host in [
+        "github.com",
+        "api.github.com",
+        "codeload.github.com",
+        "release-assets.githubusercontent.com",
+    ] {
+        assert!(allowed.iter().any(|h| h == host), "{host} in {allowed:?}");
+    }
+    // The spec the request stores, which the projection (BOX-071) reads,
+    // carries the hosts in `egress` and never `uses`.
+    let spec = request.spec.clone().expect("a stamped spec");
+    assert!(spec["network"].get("uses").is_none(), "{spec}");
+    let sent: mfile::spec::BoxSpec = serde_json_lenient::from_value(spec).unwrap();
+    assert_eq!(
+        sent.network.policy.egress.and_then(|e| e.allow_dns_hosts),
+        Some(allowed.clone())
+    );
+
+    // An unknown name refuses the start with exit 3 and names the services.
+    std::fs::write(
+        project.path().join(mfile::MFILE_NAME),
+        "[sessions.default]\nnetwork = { mode = \"own_ip\", uses = [\"openai\"] }\n",
+    )
+    .unwrap();
+    let err = project_egress(root, None).expect_err("openai is no service");
+    // A project file refusal, which `min` ends with exit 3.
+    assert!(
+        err.downcast_ref::<ProjectFileInvalid>().is_some(),
+        "{err:#}"
+    );
+    let text = format!("{err:#}");
+    assert!(text.contains("network.uses"), "{text}");
+    assert!(text.contains("openai"), "{text}");
+    assert!(text.contains("anthropic-api-key"), "{text}");
+}
+
+/// gominimal/arch#209: `uses` merges as a `network` key. A more specific
+/// place replaces the list whole, `uses = []` drops what a less specific
+/// place named, and a place that sets no `uses` keeps the inherited list.
+#[test]
+fn network_uses_merges_as_a_network_key() {
+    let uses = |entry: &str| {
+        let toml = format!(
+            "[defaults.network]\nmode = \"own_ip\"\nuses = [\"github\", \"claude-code\"]\n\n[sessions.default]\n{entry}\n"
+        );
+        let project = tempfile::tempdir().expect("a project dir");
+        std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
+        let root = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 project path");
+        let egress = project_egress(root, None).expect("the project loads");
+        (egress.uses, egress.uses_layer)
+    };
+    assert_eq!(
+        uses("env_vars = {}"),
+        (
+            vec!["github".to_owned(), "claude-code".to_owned()],
+            Some("[defaults]".to_owned())
+        )
+    );
+    assert_eq!(
+        uses("network = { uses = [\"linear-api-key\"] }"),
+        (
+            vec!["linear-api-key".to_owned()],
+            Some("[sessions.default]".to_owned())
+        )
+    );
+    assert_eq!(
+        uses("network = { uses = [] }"),
+        (Vec::new(), Some("[sessions.default]".to_owned()))
+    );
+}
+
+/// gominimal/arch#209: the session start resolves the services its entry
+/// `uses` in `session_effective_egress`, after the flags, and
+/// `--deny-all-egress` leaves none of their hosts.
+#[test]
+fn session_effective_egress_resolves_the_entry_services() {
+    let project = ProjectEgress {
+        uses: vec!["claude-ai-connectors".to_owned()],
+        ..Default::default()
+    };
+    let egress = session_effective_egress(
+        project,
+        None,
+        boxes::NetworkMode::OwnIp,
+        &crate::EgressArgs::default(),
+    )
+    .expect("an own_ip box takes egress");
+    assert_eq!(
+        egress.policy.and_then(|p| p.allow_dns_hosts),
+        Some(vec!["mcp-proxy.anthropic.com".to_owned()])
+    );
+
+    let project = ProjectEgress {
+        uses: vec!["claude-ai-connectors".to_owned()],
+        ..Default::default()
+    };
+    let deny_all = crate::EgressArgs {
+        deny_all_egress: true,
+        ..Default::default()
+    };
+    let egress = session_effective_egress(project, None, boxes::NetworkMode::OwnIp, &deny_all)
+        .expect("deny-all is accepted");
+    assert!(egress.service_hosts.is_empty());
+    assert_eq!(
+        egress
+            .policy
+            .and_then(|p| p.allow_dns_hosts)
+            .unwrap_or_default(),
+        Vec::<String>::new()
+    );
+}
+
+/// gominimal/arch#209: `min box spec <entry>` renders the hosts a service
+/// added in `network.egress`, never `uses` itself, and names the service
+/// and the table that named it as the source of each, for a session entry
+/// and a task entry alike.
+#[tokio::test]
+async fn box_spec_entry_shows_the_hosts_each_service_added() {
+    for (file, entry, table) in [
+        (
+            "[sessions.default]\nnetwork = { mode = \"own_ip\", uses = [\"claude-code\"] }\n",
+            "default",
+            "[sessions.default]",
+        ),
+        (
+            "[tasks.ci]\necho = 'x'\nnetwork = { mode = \"own_ip\", uses = [\"claude-code\"] }\n",
+            "ci",
+            "[tasks.ci]",
+        ),
+    ] {
+        let (_project, global) = spec_project(file);
+        let json = box_spec_text(&global, &["min", "box", "spec", entry, "-o", "json"])
+            .await
+            .expect("the entry renders");
+        let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
+        let network = &doc["spec"]["network"];
+        assert!(network.get("uses").is_none(), "{entry}: {network}");
+        assert_eq!(
+            network["egress"]["allow_dns_hosts"],
+            serde_json_lenient::json!(["api.anthropic.com", "platform.claude.com"]),
+            "{entry}"
+        );
+        let label = format!("the service claude-code, which {table} uses");
+        assert_eq!(
+            doc["sources"]["network.egress.allow_dns_hosts[platform.claude.com]"],
+            serde_json_lenient::json!([label]),
+            "{entry}"
+        );
+        assert!(
+            doc["sources"]["network.egress"]
+                .as_array()
+                .is_some_and(|s| s.iter().any(|v| v == &serde_json_lenient::json!(label))),
+            "{entry}: {}",
+            doc["sources"]
+        );
+    }
+}
+
+/// gominimal/arch#209: `--allow-service <name>` is `--allow-dns-hosts` with
+/// the service's host set written out, and derives no secret. An unknown
+/// name, and the flag with `--deny-all-egress`, are usage errors.
+#[test]
+fn allow_service_writes_out_the_host_set() {
+    let args = |argv: &[&str]| {
+        let mut line = vec!["min", "box", "start"];
+        line.extend_from_slice(argv);
+        crate::Cli::try_parse_from(line)
+    };
+    let parsed = args(&[
+        "--allow-service",
+        "claude-code",
+        "--allow-dns-hosts",
+        "example.com",
+    ])
+    .expect("the flags parse");
+    let Some(crate::Command::Box(crate::BoxArgs {
+        command: crate::BoxCommand::Start(start),
+    })) = parsed.command
+    else {
+        panic!("a box start");
+    };
+    let egress = flag_egress(&start.overrides.egress)
+        .expect("the flags read")
+        .expect("an egress");
+    assert_eq!(
+        egress.allow_dns_hosts.as_deref(),
+        Some(
+            &[
+                "example.com".to_owned(),
+                "api.anthropic.com".to_owned(),
+                "platform.claude.com".to_owned()
+            ][..]
+        )
+    );
+    let err = args(&["--allow-service", "openai"])
+        .err()
+        .expect("openai is no service");
+    assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    assert!(err.to_string().contains("claude-code"), "{err}");
+    let err = args(&["--allow-service", "github", "--deny-all-egress"])
+        .err()
+        .expect("a conflict");
+    assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
 }
 
 /// The help that `min <argv> --help` prints, rendered from the command model.

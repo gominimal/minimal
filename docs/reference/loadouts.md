@@ -211,11 +211,26 @@ for the rule on every surface that accepts the form.
 
 #### Retired keys {#retired-var-keys}
 
-Older loadouts set variables in a `[vars]` table, and names that were not
-POSIX-shaped in a `[[vars_lenient]]` table. Both keys are retired. A
-loadout that sets either one fails the start, and `min box spec <entry>`,
-with exit code 3. The error names the file, the table and the key. Move
-the variables to `[env_vars]`.
+A 0.7 loadout sets variables in a `[vars]` table, and names that were not
+POSIX-shaped in a `[[vars_lenient]]` table. Release 0.8 reads `[vars]` as
+`[env_vars]`. It reads each `[[vars_lenient]]` entry as `<name> = <value>`
+in `[env_vars]`. Each time it reads one of these keys, the start prints a
+hint that names the loadout file and the change to make.
+`min box spec <entry>` prints the same hint. Release 0.9.0 and later refuse
+both keys with exit code 3 and the same hint. To fix a loadout, rename
+`[vars]` to `[env_vars]`.
+
+`[env_vars]` refuses a name that is not POSIX-shaped. So 0.8 refuses a
+`[[vars_lenient]]` name such as `A-B` with exit code 3, and the error names
+the variable. Rename the variable to a POSIX-shaped name, such as `A_B`.
+Then update each script and file that reads the old name.
+
+A name that `[env_vars]` and `[vars]` both set must have one value. Two
+different values fail the start with exit code 3. The error names the file
+and the variable.
+
+`minimal.toml` reads its own `vars` and `vars_lenient` the same way. See
+[Legacy tables](./minimal-dot-toml.md#legacy).
 
 A name in `[env_vars]` that is empty, holds any other character, or
 starts with a digit fails in the same way, with exit code 3. The error

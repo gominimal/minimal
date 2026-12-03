@@ -261,16 +261,19 @@ impl std::fmt::Display for ProjectFileInvalid {
 impl std::error::Error for ProjectFileInvalid {}
 
 /// The session entry of the project's `minimal.toml` that egress is read from
-/// (NET-060): `[sessions.default]`, or `[boxes.default]` with
-/// `type = "session"`, else the only session entry, else the implicit
-/// default session entry. Every other case refuses the start, before the
-/// create request.
+/// (NET-060): the session entry named `default`, else the only session
+/// entry, else the implicit default session entry. A session entry is one
+/// whose type's built-in root is `session`, a project Box Type that extends
+/// `session` included. Every other case refuses the start, before the
+/// create request: [`SessionEntryUndecided`] with exit 2, or the
+/// [`type_unresolved_refusal`] of an entry whose type does not resolve, with
+/// exit 3.
 fn pick_session_entry(
     entries: &[mfile::entry::BoxEntry],
-) -> Result<mfile::entry::BoxEntry, SessionEntryUndecided> {
+) -> Result<mfile::entry::BoxEntry, anyhow::Error> {
     let candidates: Vec<&mfile::entry::BoxEntry> = entries
         .iter()
-        .filter(|entry| entry.box_type.as_deref() == Some(boxes::SESSION_BOX_TYPE))
+        .filter(|entry| is_session_entry(entry))
         .collect();
     if let Some(entry) = candidates
         .iter()
@@ -278,37 +281,29 @@ fn pick_session_entry(
     {
         return Ok((*entry).clone());
     }
-    // An entry whose type is not built in has a session root that only
-    // mfile can resolve, so the client cannot tell whether it is a session.
-    // gominimal/minimal#3140 tracks resolving a project Box Type's session
-    // root here. The refusal stays until then.
-    if let Some(entry) = entries.iter().find(|entry| {
-        entry
-            .box_type
-            .as_deref()
-            .is_none_or(|t| !mfile::expand::BUILTIN_BOX_TYPES.contains(&t))
-    }) {
-        return Err(SessionEntryUndecided::TypeUnresolved {
-            name: entry.name.clone(),
-            box_type: entry.box_type.clone(),
-        });
+    // An entry whose type resolves to no built-in root is invalid
+    // configuration, and the start cannot count the session entries
+    // without it.
+    if let Some(entry) = entries.iter().find(|entry| type_unresolved(entry)) {
+        return Err(type_unresolved_refusal(entry));
     }
     match candidates.as_slice() {
         [only] => Ok((*only).clone()),
-        [] => mfile::entry::implicit_default_entry(entries, |t| {
-            mfile::expand::BUILTIN_BOX_TYPES
-                .into_iter()
-                .find(|builtin| *builtin == t)
-        })
-        .ok_or_else(|| SessionEntryUndecided::DefaultNotSession {
-            box_type: entries
-                .iter()
-                .find(|entry| entry.name == mfile::entry::DEFAULT_ENTRY_NAME)
-                .and_then(|entry| entry.box_type.clone()),
-        }),
+        [] => mfile::entry::implicit_default_entry(entries, mfile::box_types::builtin).ok_or_else(
+            || {
+                SessionEntryUndecided::DefaultNotSession {
+                    box_type: entries
+                        .iter()
+                        .find(|entry| entry.name == mfile::entry::DEFAULT_ENTRY_NAME)
+                        .and_then(|entry| entry.box_type.clone()),
+                }
+                .into()
+            },
+        ),
         several => Err(SessionEntryUndecided::NoDefault {
             candidates: several.iter().map(|entry| entry.name.clone()).collect(),
-        }),
+        }
+        .into()),
     }
 }
 
@@ -326,14 +321,6 @@ pub enum SessionEntryUndecided {
     /// session, so no implicit default session entry applies.
     DefaultNotSession {
         /// The type of the `default` entry, when the file gives one.
-        box_type: Option<String>,
-    },
-    /// No session entry named `default`, and an entry whose type is not a
-    /// built-in Box Type, so the client cannot tell whether it is a session.
-    TypeUnresolved {
-        /// The name of the entry.
-        name: String,
-        /// The type of the entry, when the file gives one.
         box_type: Option<String>,
     },
 }
@@ -360,33 +347,6 @@ impl std::fmt::Display for SessionEntryUndecided {
                      Its entry \"default\" has {kind}, so the start has no session entry \
                      to use. Add a [sessions.<name>] entry to {file}."
                 )
-            }
-            SessionEntryUndecided::TypeUnresolved { name, box_type } => {
-                let kind = box_type.as_deref().map_or_else(
-                    || "no type".to_owned(),
-                    |t| format!("the type \"{}\"", printable(t)),
-                );
-                write!(
-                    f,
-                    "Cannot start the box: the project's {file} declares the entry \"{name}\" \
-                     with {kind}, so the start cannot tell whether it is a session entry. "
-                )?;
-                // An entry already holds the name `default`, so no other
-                // entry can take it.
-                if name == mfile::entry::DEFAULT_ENTRY_NAME {
-                    write!(
-                        f,
-                        "Set type = \"session\" in the entry \"{name}\", or rename that entry \
-                         and add a [sessions.default] entry to {file}."
-                    )
-                } else {
-                    write!(
-                        f,
-                        "If \"{name}\" is the session to start, set type = \"session\" in it. \
-                         Otherwise, name the session entry to start \"default\", or add a \
-                         [sessions.default] entry to {file}."
-                    )
-                }
             }
         }
     }
@@ -458,28 +418,34 @@ impl From<SessionStartArgs> for StartEntry {
     }
 }
 
-/// The built-in root of a Box Type, for a built-in type. The client cannot
-/// resolve a project Box Type, so it has none here.
-fn builtin_root(box_type: &str) -> Option<&'static str> {
-    mfile::expand::BUILTIN_BOX_TYPES
-        .into_iter()
-        .find(|builtin| *builtin == box_type)
-}
-
-/// Whether the client cannot resolve `entry`'s type to a built-in root. Such
-/// an entry can be a session.
-/// <https://github.com/gominimal/minimal/issues/3140> tracks resolving a
-/// project Box Type's root here.
+/// Whether `entry`'s type resolves to no built-in root (BOX-059): it has no
+/// type, its type is neither built in nor declared in `[box_types]`, or its
+/// type chain does not reach a built-in type.
 pub(crate) fn type_unresolved(entry: &mfile::entry::BoxEntry) -> bool {
-    entry.box_type.as_deref().and_then(builtin_root).is_none()
+    entry.root.is_none()
 }
 
-/// The refusal for `entry`, whose type the client cannot resolve.
-pub(crate) fn type_unresolved_refusal(entry: &mfile::entry::BoxEntry) -> SessionEntryUndecided {
-    SessionEntryUndecided::TypeUnresolved {
-        name: entry.name.clone(),
-        box_type: entry.box_type.clone(),
+/// The refusal for `entry`, whose type resolves to no built-in root: the
+/// [`mfile::box_types::BoxTypeError`] that says why, as an invalid
+/// `minimal.toml`, which `main.rs` ends with exit 3.
+pub(crate) fn type_unresolved_refusal(entry: &mfile::entry::BoxEntry) -> anyhow::Error {
+    use mfile::box_types::BoxTypeError;
+    let error = entry.type_error.clone().unwrap_or_else(|| {
+        let table = entry.table.key();
+        let name = entry.name.clone();
+        match &entry.box_type {
+            None => BoxTypeError::NoType { table, entry: name },
+            Some(box_type) => BoxTypeError::UnknownType {
+                table,
+                entry: name,
+                box_type: box_type.clone(),
+            },
+        }
+    });
+    ProjectFileInvalid {
+        error: mfile::Error::BoxType(Box::new(error)),
     }
+    .into()
 }
 
 /// The entries a refusal lists: the [`start_candidates`], else the
@@ -495,28 +461,27 @@ pub(crate) fn listed_entries(entries: &[mfile::entry::BoxEntry]) -> Vec<mfile::e
 ///
 /// # Errors
 ///
-/// [`SessionEntryUndecided::TypeUnresolved`] when an entry's type does not
-/// resolve to a built-in root. Such an entry can be a session, so the start
-/// can tell neither which entries are sessions nor whether the implicit
-/// `default` applies. <https://github.com/gominimal/minimal/issues/3140>
-/// tracks resolving a project Box Type's root here. Remove this refusal
-/// when the client resolves that root.
+/// The [`type_unresolved_refusal`], exit 3, when an entry's type does not
+/// resolve to a built-in root. Without its root, the start can tell neither
+/// which entries are sessions nor whether the implicit `default` applies.
 pub(crate) fn start_candidates(
     entries: &[mfile::entry::BoxEntry],
-) -> Result<Vec<mfile::entry::BoxEntry>, SessionEntryUndecided> {
+) -> Result<Vec<mfile::entry::BoxEntry>, anyhow::Error> {
     if let Some(entry) = entries.iter().find(|entry| type_unresolved(entry)) {
         return Err(type_unresolved_refusal(entry));
     }
     let mut candidates = entries.to_vec();
-    if let Some(implicit) = mfile::entry::implicit_default_entry(entries, builtin_root) {
+    if let Some(implicit) = mfile::entry::implicit_default_entry(entries, mfile::box_types::builtin)
+    {
         candidates.push(implicit);
     }
     Ok(candidates)
 }
 
-/// Whether `entry` is a session entry.
+/// Whether `entry` is a session entry: its type's built-in root is
+/// `session` (BOX-059), so a project Box Type that extends `session` is one.
 pub(crate) fn is_session_entry(entry: &mfile::entry::BoxEntry) -> bool {
-    entry.box_type.as_deref() == Some(boxes::SESSION_BOX_TYPE)
+    entry.root == Some(boxes::SESSION_BOX_TYPE)
 }
 
 /// The entry `min box start` starts (BCLI-072): the typed entry, else the
@@ -529,8 +494,8 @@ pub(crate) fn is_session_entry(entry: &mfile::entry::BoxEntry) -> bool {
 ///
 /// # Errors
 ///
-/// [`SessionEntryUndecided::TypeUnresolved`] from [`start_candidates`],
-/// only when the pick depends on the implicit `default` or on the count.
+/// The [`type_unresolved_refusal`] from [`start_candidates`], exit 3, only
+/// when the pick depends on the implicit `default` or on the count.
 /// Else a [`StartEntryRefusal`] when no entry can be picked.
 pub(crate) fn pick_box_start_entry(
     entries: &[mfile::entry::BoxEntry],
@@ -609,19 +574,28 @@ pub enum StartEntryRefusal {
     /// (<https://github.com/gominimal/minimal/issues/3163> for `--ingress`,
     /// <https://github.com/gominimal/minimal/issues/3237> for `--loadout`).
     FlagUnsupported { entry: String, flag: &'static str },
-    /// A task entry declared as `[boxes.<name>]` with `type = "task"`: the
-    /// run path finds its task in `[tasks]` only. This refusal is an
-    /// interim. <https://github.com/gominimal/minimal/issues/3213> tracks
-    /// those entries. Remove this refusal when `declared_task` reads the
-    /// task entries of `[boxes]`.
-    TaskNotInTasks { entry: String },
-    /// `min box start` named an entry of a type it cannot start yet: an
-    /// agent, service or user-defined type. This refusal is an interim.
+    /// A task entry declared as `[boxes.<name>]`, with `type = "task"` or a
+    /// project Box Type that extends `task`: the run path finds its task in
+    /// `[tasks]` only. This refusal is an interim.
+    /// <https://github.com/gominimal/minimal/issues/3213> tracks those
+    /// entries. Remove this refusal when `declared_task` reads the task
+    /// entries of `[boxes]`.
+    TaskNotInTasks {
+        entry: String,
+        /// The entry's type: `task`, or the project type that extends it.
+        box_type: String,
+    },
+    /// `min box start` named an entry whose type's built-in root is
+    /// `agent`, `service`, `build` or `container-build`. The refusal for an
+    /// `agent` or `service` root is an interim.
     /// <https://github.com/gominimal/minimal/issues/3197> tracks the start
-    /// of those entries.
+    /// of those entries. An entry whose type resolves to no root is invalid
+    /// configuration instead ([`type_unresolved_refusal`], exit 3).
     UnsupportedType {
         entry: String,
-        box_type: Option<String>,
+        box_type: String,
+        /// The built-in root of `box_type`.
+        root: &'static str,
     },
 }
 
@@ -730,20 +704,45 @@ impl std::fmt::Display for StartEntryRefusal {
                  take {flag}. Run min box start {entry} without {flag}.",
                 entry = printable(entry),
             ),
-            Self::TaskNotInTasks { entry } => write!(
+            // A `[tasks.<name>]` entry cannot name a project type, so the
+            // move to `[tasks]` is the remedy for a `task` entry only.
+            Self::TaskNotInTasks { entry, box_type } if box_type == boxes::TASK_BOX_TYPE => {
+                write!(
+                    f,
+                    "Cannot start {entry}. min box start runs only the tasks declared as \
+                     [tasks.<name>] in {file}, and {entry} is declared as [boxes.{entry}]. \
+                     Declare it as [tasks.{entry}] to start it.",
+                    entry = printable(entry),
+                )
+            }
+            Self::TaskNotInTasks { entry, box_type } => write!(
                 f,
                 "Cannot start {entry}. min box start runs only the tasks declared as \
-                 [tasks.<name>] in {file}, and {entry} is declared as [boxes.{entry}]. \
-                 Declare it as [tasks.{entry}] to start it.",
+                 [tasks.<name>] in {file}, and {entry} is declared as [boxes.{entry}] \
+                 with the type \"{box_type}\", which extends task.",
                 entry = printable(entry),
+                box_type = printable(box_type),
             ),
-            Self::UnsupportedType { entry, box_type } => write!(
-                f,
-                "Cannot start {entry}. Its entry in {file} has {kind}, and min box start \
-                 starts session and task entries only.",
-                entry = printable(entry),
-                kind = entry_kind(box_type.as_deref()),
-            ),
+            Self::UnsupportedType {
+                entry,
+                box_type,
+                root,
+            } => {
+                write!(
+                    f,
+                    "Cannot start {entry}. Its entry in {file} has {kind}",
+                    entry = printable(entry),
+                    kind = entry_kind(Some(box_type)),
+                )?;
+                if box_type != root {
+                    write!(f, ", which extends the built-in type \"{root}\"")?;
+                }
+                write!(
+                    f,
+                    ". min box start starts only entries whose type is session or task, or a \
+                     [box_types] type that extends one of them."
+                )
+            }
         }
     }
 }
@@ -1078,10 +1077,16 @@ pub(crate) fn plan_start(
             crate::cmd::session::pick_session_start_entry(entries, start.entry.as_deref())?
         }
     };
-    match entry.box_type.as_deref() {
+    // The entry's built-in root decides the path, never its type's name, so
+    // an entry of a project Box Type starts as its root does (BOX-059). The
+    // root's constraints fix `pty_enabled` (BOX-160): `true` for `session`
+    // and `false` for `task`. So the root says whether the box has a
+    // terminal, which is what the two paths differ in.
+    match entry.root {
         // A session box has a terminal: its spec sets `pty_enabled`
         // (`BoxSpec::for_session_entry`). The activation builds the spec
-        // from the picked entry's own expansion (`stamp_session_spec_as`).
+        // from the picked entry's own expansion (`stamp_session_spec_as`),
+        // its type's defaults included (BOX-233).
         Some(boxes::SESSION_BOX_TYPE) => {
             if !start.detach && !has_terminal {
                 return Err(StartNeedsTerminal::new(&entry.name).into());
@@ -1125,7 +1130,13 @@ pub(crate) fn plan_start(
         // task entry is refused first. That refusal is the #3213 interim:
         // remove it when `declared_task` reads the task entries of `[boxes]`.
         Some(boxes::TASK_BOX_TYPE) if entry.table != mfile::entry::EntryTable::Tasks => {
-            Err(StartEntryRefusal::TaskNotInTasks { entry: entry.name }.into())
+            Err(StartEntryRefusal::TaskNotInTasks {
+                box_type: entry
+                    .box_type
+                    .unwrap_or_else(|| boxes::TASK_BOX_TYPE.to_owned()),
+                entry: entry.name,
+            }
+            .into())
         }
         // The run path takes `--network` and the egress flags, as `min box
         // run` does, but neither `--ingress` (#3163) nor `--loadout`
@@ -1158,11 +1169,17 @@ pub(crate) fn plan_start(
             },
             entry: entry.name,
         }),
-        // Agent, service and user-defined-type entries: an interim refusal
-        // until gominimal/minimal#3197 lets `min box start` start them.
-        box_type => Err(StartEntryRefusal::UnsupportedType {
-            box_type: box_type.map(str::to_owned),
+        // A type that resolves to no root is invalid configuration: exit 3
+        // with the reason (BOX-059).
+        None => Err(type_unresolved_refusal(&entry)),
+        // An entry whose root is `agent`, `service`, `build` or
+        // `container-build`. The `agent` and `service` roots are an interim
+        // refusal until gominimal/minimal#3197 lets `min box start` start
+        // them.
+        Some(root) => Err(StartEntryRefusal::UnsupportedType {
+            box_type: entry.box_type.unwrap_or_else(|| root.to_owned()),
             entry: entry.name,
+            root,
         }
         .into()),
     }
@@ -1218,6 +1235,12 @@ impl FileDiagnostics {
         add_file_diagnostics(&mut self.lines, file.diagnostics());
     }
 
+    /// Adds each of `lines` that this does not hold yet, in order: the
+    /// hints of a loadout file's 0.7 keys (#3971).
+    pub(crate) fn add_lines(&mut self, lines: &[String]) {
+        add_file_diagnostics(&mut self.lines, lines);
+    }
+
     /// Adds each hint of a refused load that this does not hold yet, in
     /// order.
     pub(crate) fn add_refusal(&mut self, refusal: &mfile::Refusal) {
@@ -1262,6 +1285,20 @@ impl FileRefusal {
         Self {
             error,
             diagnostics: FileDiagnostics::of_refusal(refusal),
+        }
+        .into()
+    }
+}
+
+impl FileRefusal {
+    /// `error`, with the lines of `diagnostics` when it has any.
+    pub(crate) fn with_lines(error: anyhow::Error, diagnostics: &FileDiagnostics) -> anyhow::Error {
+        if diagnostics.lines().is_empty() {
+            return error;
+        }
+        Self {
+            error,
+            diagnostics: diagnostics.clone(),
         }
         .into()
     }
@@ -1825,6 +1862,8 @@ pub(crate) enum EgressSource {
     ProjectFile,
     /// A flag of the creating command.
     Flag,
+    /// A service the box `uses` (gominimal/arch#209).
+    Service,
 }
 
 /// A box's effective egress (NET-060): the policy, and the source of each
@@ -1833,6 +1872,99 @@ pub(crate) enum EgressSource {
 pub(crate) struct EffectiveEgress {
     pub(crate) policy: Option<boxes::EgressPolicy>,
     pub(crate) sources: Vec<(&'static str, EgressSource)>,
+    /// Each name that a service the box `uses` added to `allow_dns_hosts`,
+    /// with the service (gominimal/arch#209). Empty when the box names no
+    /// service, or its egress already admits every name.
+    pub(crate) service_hosts: Vec<ServiceHost>,
+}
+
+/// One name a service added to a box's `allow_dns_hosts`, for the
+/// provenance `min box spec` prints (gominimal/arch#209).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServiceHost {
+    /// The service, as `uses` names it.
+    pub(crate) service: String,
+    /// The name it added.
+    pub(crate) host: String,
+}
+
+/// A Service Library entry's host set (gominimal/arch#209): its hosts,
+/// the host of each authority its stored secret is sent to, and for a deep
+/// module's secret the module's host set, which the entry never restates.
+/// In the entry's order, each name once.
+pub(crate) fn service_host_set(service: &boxes::core::services::Service) -> Vec<String> {
+    use boxes::core::services::ServiceSecret;
+    let mut hosts: Vec<String> = service.hosts.iter().map(|h| (*h).to_owned()).collect();
+    let secret_hosts: Vec<String> = match service.secret {
+        ServiceSecret::Store { authorities, .. } => authorities
+            .iter()
+            .map(|authority| authority.split(':').next().unwrap_or(authority).to_owned())
+            .collect(),
+        ServiceSecret::Module { module } if module == bep::module::GITHUB.id => bep::module::GITHUB
+            .hosts
+            .iter()
+            .map(|authority| authority.host.to_owned())
+            .collect(),
+        ServiceSecret::Module { .. } | ServiceSecret::None => Vec::new(),
+    };
+    for host in secret_hosts {
+        if !hosts.contains(&host) {
+            hosts.push(host);
+        }
+    }
+    hosts
+}
+
+/// Resolves the services a box `uses` against its effective egress, once,
+/// after every layer and every flag (gominimal/arch#209, Named services).
+/// Each name of a service's host set that the egress does not already
+/// admit joins `allow_dns_hosts`. Where the egress admits every name (a
+/// `host_ip` box with no egress section), a service adds nothing. A box
+/// with no network adds nothing either. `--deny-all-egress` empties `uses`
+/// with the allow lists, so no service adds anything then. A name the
+/// library does not hold never gets here: `mfile::network::canonicalize`
+/// refused it.
+pub(crate) fn resolve_services(
+    uses: &[String],
+    network: boxes::NetworkMode,
+    deny_all_egress: bool,
+    egress: &mut EffectiveEgress,
+) {
+    if uses.is_empty()
+        || deny_all_egress
+        || network == boxes::NetworkMode::NoNet
+        || boxes::core::bep::egress_admits_every_name(network, egress.policy.as_ref())
+    {
+        return;
+    }
+    let normal = |host: &str| host.trim_end_matches('.').to_ascii_lowercase();
+    for name in uses {
+        let Some(service) = boxes::core::services::service(name) else {
+            continue;
+        };
+        for host in service_host_set(service) {
+            let policy = egress.policy.get_or_insert_with(Default::default);
+            let allowed = policy.allow_dns_hosts.get_or_insert_with(Vec::new);
+            if allowed.iter().any(|have| normal(have) == normal(&host)) {
+                continue;
+            }
+            allowed.push(host.clone());
+            egress.service_hosts.push(ServiceHost {
+                service: name.clone(),
+                host,
+            });
+        }
+    }
+    if !egress.service_hosts.is_empty()
+        && !egress
+            .sources
+            .iter()
+            .any(|(field, _)| *field == "allow_dns_hosts")
+    {
+        egress
+            .sources
+            .push(("allow_dns_hosts", EgressSource::Service));
+    }
 }
 
 /// The `network.egress` table that the project's `minimal.toml` declares for
@@ -1862,6 +1994,12 @@ pub(crate) struct ProjectEgress {
     /// The table that set the expanded entry's `network.ingress`, named as
     /// [`ProjectEgress::layer`] names a table. `None` when no layer sets it.
     pub(crate) ingress_layer: Option<String>,
+    /// The services the expanded entry `uses` (gominimal/arch#209), each a
+    /// name the Service Library holds. Empty when no layer names one.
+    pub(crate) uses: Vec<String>,
+    /// The table that set `network.uses`, named as [`ProjectEgress::layer`]
+    /// names a table. `None` when no layer sets it.
+    pub(crate) uses_layer: Option<String>,
 }
 
 /// The loadout mode of the session box a start creates, from the project
@@ -1961,6 +2099,8 @@ fn bare_entry(
         box_type: Some(box_type.to_owned()),
         body: toml::Table::new(),
         implicit: true,
+        root: mfile::box_types::builtin(box_type),
+        type_error: None,
     }
 }
 
@@ -2000,10 +2140,11 @@ pub(crate) fn task_project_egress(
 }
 
 /// Whether a `network` key appears in a layer that a session start can
-/// read: `[defaults]`, `[defaults.session]`, a session entry, or a project
-/// Box Type's entry, `[defaults.<name>]` or `[box_types.<name>.defaults]`,
-/// whose root the client cannot resolve (#3140). A key in a task entry or in `[defaults.task]`
-/// never reaches a session, so it never refuses a session start.
+/// read: `[defaults]`, `[defaults.session]`, a session entry, an entry whose
+/// type resolves to no built-in root, or a project Box Type's
+/// `[defaults.<name>]` or `[box_types.<name>.defaults]`. A key in a task
+/// entry or in `[defaults.task]` never reaches a session, so it never
+/// refuses a session start.
 fn declares_network(file: &toml::Table, entries: &[mfile::entry::BoxEntry]) -> bool {
     let defaults = file.get("defaults").and_then(toml::Value::as_table);
     // `[defaults.<name>]` reaches every entry of type `<name>`. A built-in
@@ -2029,11 +2170,12 @@ fn declares_network(file: &toml::Table, entries: &[mfile::entry::BoxEntry]) -> b
                 .filter_map(|box_type| box_type.get("defaults").and_then(toml::Value::as_table))
                 .any(|defaults| defaults.contains_key("network"))
         });
-    // A built-in type other than `session` is never a session's entry.
-    let can_be_session = |entry: &mfile::entry::BoxEntry| match entry.box_type.as_deref() {
-        Some(t) if t == boxes::SESSION_BOX_TYPE => true,
-        Some(t) => !mfile::expand::BUILTIN_BOX_TYPES.contains(&t),
-        None => true,
+    // An entry whose type resolves to another built-in root is never a
+    // session's entry. One whose type resolves to none can be.
+    let can_be_session = |entry: &mfile::entry::BoxEntry| {
+        entry
+            .root
+            .is_none_or(|root| root == boxes::SESSION_BOX_TYPE)
     };
     in_defaults
         || in_type_defaults
@@ -2063,7 +2205,7 @@ fn project_egress_from(bytes: &[u8], entry: Option<&str>) -> anyhow::Result<Proj
         // A file that declares no egress does not need a session entry for
         // it, so an undecided pick does not refuse its start.
         Err(_) if !declares_network(&file, &entries) => return Ok(ProjectEgress::default()),
-        Err(undecided) => return Err(undecided.into()),
+        Err(undecided) => return Err(undecided),
     };
     entry_egress(&file, entry)
 }
@@ -2085,11 +2227,12 @@ fn task_egress_from(bytes: &[u8], task: &str) -> anyhow::Result<ProjectEgress> {
 }
 
 /// The `[network]` keys a task box takes from `minimal.toml`: the mode, the
-/// egress in its nested or its flat spelling, and `vpn_network_names`,
-/// which `put_task_spec` keeps on the stored spec. Every other key reaches
+/// egress in its nested or its flat spelling, `vpn_network_names`, which
+/// `put_task_spec` keeps on the stored spec, and `uses`, which the run
+/// resolves into the egress (gominimal/arch#209). Every other key reaches
 /// a task box only by its run flag. This list is interim (#3671): it goes
 /// with [`refuse_unapplied_task_network`].
-const TASK_NETWORK_KEYS: [&str; 3] = ["mode", "egress", "vpn_network_names"];
+const TASK_NETWORK_KEYS: [&str; 4] = ["mode", "egress", "vpn_network_names", "uses"];
 
 /// A `network` key that a task's own layers declare and that a task box
 /// does not apply, such as `quic443`, interim (#3671). The message names
@@ -2269,7 +2412,20 @@ pub(crate) fn entry_egress(
         .unwrap_or_else(|| last_layer.clone());
     let mode_layer = layer_of("mode");
     let ingress_layer = layer_of("ingress");
+    let uses_layer = layer_of("uses");
     let network = expansion.spec.get("network");
+    // `canonicalize` has checked each name against the Service Library.
+    let uses: Vec<String> = network
+        .and_then(|network| network.get("uses"))
+        .and_then(toml::Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
     // `canonicalize` has rewritten a legacy spelling and refused a value
     // that is not a mode, so the word is a current one.
     let mode = match network
@@ -2294,6 +2450,8 @@ pub(crate) fn entry_egress(
             layer: Some(layer),
             mode_layer,
             ingress_layer,
+            uses,
+            uses_layer,
         });
     };
     let mut egress: boxes::EgressPolicy =
@@ -2313,6 +2471,8 @@ pub(crate) fn entry_egress(
         layer: Some(layer),
         mode_layer,
         ingress_layer,
+        uses,
+        uses_layer,
     })
 }
 
@@ -2897,6 +3057,21 @@ fn network_key_invalid(
             _ => "another kind of value",
         }
     };
+    // gominimal/arch#209: a name the Service Library does not hold names
+    // the library's services.
+    if let NetworkError::UnknownService(name) = error {
+        return ProjectFileInvalid {
+            error: mfile::Error::InvalidSpecKey {
+                key: "network.uses".to_owned(),
+                layer: mfile::MFILE_NAME.to_owned(),
+                in_project_file: true,
+                problem: mfile::SpecKeyProblem::UnknownValue {
+                    found: name,
+                    accepted: boxes::core::services::service_names_slice(),
+                },
+            },
+        };
+    }
     const MODES: &str = "\"none\", \"host_ip\" or \"own_ip\"";
     let (key, expected, found) = match error {
         NetworkError::UnknownMode(_) => (
@@ -2912,6 +3087,7 @@ fn network_key_invalid(
         NetworkError::ModeNoneWithEgress { key } => {
             (key, "no value while `network.mode` is \"none\"", "a value")
         }
+        NetworkError::UnknownService(_) => unreachable!("returned above"),
     };
     ProjectFileInvalid {
         error: mfile::Error::InvalidSpecKey {
@@ -2939,7 +3115,8 @@ pub(crate) fn session_effective_egress(
     args: &crate::EgressArgs,
 ) -> anyhow::Result<EffectiveEgress> {
     let file_layer = project.layer.filter(|_| project.policy.is_some());
-    let egress = effective_egress(project.policy, flags, args.deny_all_egress);
+    let mut egress = effective_egress(project.policy, flags, args.deny_all_egress);
+    resolve_services(&project.uses, network, args.deny_all_egress, &mut egress);
     // A session's own_ip box is available on every host kind.
     crate::task::refuse_egress_on_none(
         network,
@@ -3036,6 +3213,7 @@ pub(crate) fn effective_egress(
             deny_subnets,
         }),
         sources,
+        service_hosts: Vec::new(),
     }
 }
 
@@ -4942,14 +5120,26 @@ pub(crate) fn flag_egress(
     // `None` — its allow-all/none-denied default — so `--deny-subnets` alone
     // records an allow-all policy that denies one range. `--deny-all-egress`
     // is not a rule: [`effective_egress`] applies it to the file's lists.
+    // gominimal/arch#209: `--allow-service` is `--allow-dns-hosts` with each
+    // host of the service's host set written out, each name once.
+    let mut allow_dns_hosts = args.allow_dns_hosts.clone();
+    for name in &args.allow_service {
+        if let Some(service) = boxes::core::services::service(name) {
+            for host in service_host_set(service) {
+                if !allow_dns_hosts.contains(&host) {
+                    allow_dns_hosts.push(host);
+                }
+            }
+        }
+    }
     let has_egress = !args.allow_subnets.is_empty()
         || !allow_protocols.is_empty()
-        || !args.allow_dns_hosts.is_empty()
+        || !allow_dns_hosts.is_empty()
         || !args.deny_subnets.is_empty();
     Ok(has_egress.then_some(boxes::EgressPolicy {
         allow_subnets: (!args.allow_subnets.is_empty())
             .then(|| normalize_subnets(&args.allow_subnets)),
-        allow_dns_hosts: (!args.allow_dns_hosts.is_empty()).then(|| args.allow_dns_hosts.clone()),
+        allow_dns_hosts: (!allow_dns_hosts.is_empty()).then_some(allow_dns_hosts),
         allow_protocols: (!allow_protocols.is_empty()).then_some(allow_protocols),
         deny_subnets: (!args.deny_subnets.is_empty())
             .then(|| normalize_subnets(&args.deny_subnets)),
@@ -5435,7 +5625,8 @@ pub(crate) async fn activate_box(
                 selection.clone(),
                 hooks,
                 None,
-            )?;
+            )
+            .map_err(print_file_refusal)?;
             inputs.diagnostics.print();
             // BOX-064, BOX-179: the gated loadouts again, whole, for the
             // selected-loadouts layer of the entry's expansion. The read
@@ -6659,10 +6850,18 @@ mod tests {
                 entry: bad.clone(),
                 box_type: Some(boxes::TASK_BOX_TYPE.to_owned()),
             },
-            StartEntryRefusal::TaskNotInTasks { entry: bad.clone() },
+            StartEntryRefusal::TaskNotInTasks {
+                entry: bad.clone(),
+                box_type: boxes::TASK_BOX_TYPE.to_owned(),
+            },
+            StartEntryRefusal::TaskNotInTasks {
+                entry: bad.clone(),
+                box_type: bad.clone(),
+            },
             StartEntryRefusal::UnsupportedType {
                 entry: bad.clone(),
-                box_type: Some("agent".to_owned()),
+                box_type: "agent".to_owned(),
+                root: "agent",
             },
         ];
         let mut texts: Vec<String> = refusals.iter().map(ToString::to_string).collect();
@@ -9391,8 +9590,10 @@ mod tests {
             .expect_err("[defaults.mydev] needs a resolved type");
         assert!(
             matches!(
-                error.downcast_ref::<SessionEntryUndecided>(),
-                Some(SessionEntryUndecided::TypeUnresolved { name, .. }) if name == "dev"
+                error.downcast_ref::<ProjectFileInvalid>(),
+                Some(ProjectFileInvalid {
+                    error: mfile::Error::BoxType(_)
+                })
             ),
             "{error}"
         );
@@ -9773,41 +9974,32 @@ mod tests {
              to use. Add a [sessions.<name>] entry to minimal.toml."
         );
 
-        // An entry whose type is not built in: the client cannot resolve its
-        // session root, so the start refuses rather than skip the entry.
-        let refusal = project_egress_from(
-            b"[boxes.dev]\ntype = \"devbox\"\n\n\
-              [boxes.dev.network.egress]\nallow_dns_hosts = [\"dev.example\"]\n",
-            None,
-        )
-        .expect_err("an entry of an unresolved type refuses the start");
-        let undecided = refusal
-            .downcast_ref::<SessionEntryUndecided>()
-            .expect("the refusal is an undecided session entry");
-        assert_eq!(
-            undecided.to_string(),
-            "Cannot start the box: the project's minimal.toml declares the entry \"dev\" \
-             with the type \"devbox\", so the start cannot tell whether it is a session entry. \
-             If \"dev\" is the session to start, set type = \"session\" in it. \
-             Otherwise, name the session entry to start \"default\", or add a \
-             [sessions.default] entry to minimal.toml."
-        );
-        let refusal = project_egress_from(
-            b"[defaults.network.egress]\nallow_dns_hosts = [\"a.example\"]\n\n\
-              [boxes.default]\ntype = \"devbox\"\n",
-            None,
-        )
-        .expect_err("a default entry of an unresolved type refuses the start");
-        let undecided = refusal
-            .downcast_ref::<SessionEntryUndecided>()
-            .expect("the refusal is an undecided session entry");
-        assert_eq!(
-            undecided.to_string(),
-            "Cannot start the box: the project's minimal.toml declares the entry \"default\" \
-             with the type \"devbox\", so the start cannot tell whether it is a session entry. \
-             Set type = \"session\" in the entry \"default\", or rename that entry \
-             and add a [sessions.default] entry to minimal.toml."
-        );
+        // An entry whose type does not resolve is invalid configuration:
+        // the start refuses with its Box Type error, exit 3, rather than
+        // skip the entry.
+        for (file, text) in [
+            (
+                &b"[boxes.dev]\ntype = \"devbox\"\n\n\
+                   [boxes.dev.network.egress]\nallow_dns_hosts = [\"dev.example\"]\n"[..],
+                "Cannot start the box: the project's minimal.toml does not load: \
+                 `[boxes.dev]` has the type `devbox`, which is not a built-in type and not \
+                 in `[box_types]`.",
+            ),
+            (
+                &b"[defaults.network.egress]\nallow_dns_hosts = [\"a.example\"]\n\n\
+                   [boxes.default]\ntype = \"devbox\"\n"[..],
+                "Cannot start the box: the project's minimal.toml does not load: \
+                 `[boxes.default]` has the type `devbox`, which is not a built-in type and \
+                 not in `[box_types]`.",
+            ),
+        ] {
+            let refusal = project_egress_from(file, None).expect_err("an unresolved type refuses");
+            let invalid = refusal
+                .downcast_ref::<ProjectFileInvalid>()
+                .expect("the refusal is an invalid minimal.toml");
+            assert_eq!(invalid.error.exit_code(), Some(3));
+            assert_eq!(invalid.to_string(), text);
+        }
 
         // The fix the refusal names works: a `[sessions.default]` entry
         // beside the unresolved entry is picked, and gives the egress.
@@ -9822,34 +10014,32 @@ mod tests {
         .expect("the defaults layer declares egress");
         assert_eq!(fixed.allow_dns_hosts, Some(vec!["a.example".to_owned()]));
 
-        // Egress only in a project Box Type's defaults is still egress: an
-        // undecided pick refuses the start rather than drop it.
-        let refusal = project_egress_from(
+        // An entry of a project Box Type that extends `session` is a session
+        // entry (#3140, #3990): the only one is picked, and the egress of its
+        // type's defaults is the box's.
+        let picked = project_egress_from(
             b"[box_types.devbox]\nextends = \"session\"\n\n\
               [box_types.devbox.defaults.network.egress]\nallow_dns_hosts = [\"t.example\"]\n\n\
               [boxes.dev]\ntype = \"devbox\"\n",
             None,
         )
-        .expect_err("egress in a type's defaults refuses an undecided start");
-        assert!(
-            matches!(
-                refusal.downcast_ref::<SessionEntryUndecided>(),
-                Some(SessionEntryUndecided::TypeUnresolved { name, .. }) if name == "dev"
-            ),
-            "{refusal:#}"
-        );
-
-        // The entry's type is any TOML string, so the refusal escapes it: a
-        // hostile file cannot write a terminal escape sequence to stderr.
-        let refusal = SessionEntryUndecided::TypeUnresolved {
-            name: "dev".to_owned(),
-            box_type: Some("dev\u{1b}[31mbox".to_owned()),
-        }
-        .to_string();
-        assert!(!refusal.contains('\u{1b}'), "{refusal:?}");
-        assert!(
-            refusal.contains("the type \"dev\\u{1b}[31mbox\""),
-            "{refusal:?}"
+        .expect("the only session entry is picked")
+        .policy
+        .expect("the type's defaults declare egress");
+        assert_eq!(picked.allow_dns_hosts, Some(vec!["t.example".to_owned()]));
+        // One that extends `task` is not, so the implicit default applies.
+        let task_typed = project_egress_from(
+            b"[defaults.session.network.egress]\nallow_dns_hosts = [\"s.example\"]\n\n\
+              [box_types.ci]\nextends = \"task\"\n\n\
+              [boxes.check]\ntype = \"ci\"\n",
+            None,
+        )
+        .expect("the implicit default session entry is picked")
+        .policy
+        .expect("[defaults.session] declares egress");
+        assert_eq!(
+            task_typed.allow_dns_hosts,
+            Some(vec!["s.example".to_owned()])
         );
 
         // A file that declares no egress starts with no project egress, even

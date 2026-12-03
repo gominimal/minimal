@@ -1343,6 +1343,10 @@ impl fmt::Debug for SealedDelivery {
 
 /// The on-disk row/record pertaining to a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool is a separate stored fact with its own serde default, not a state machine"
+)]
 pub struct Record {
     /// The record's key: the id the store files this record under, and
     /// the id every event and reply names the box by. On a VM guest it is
@@ -1581,6 +1585,14 @@ pub struct Record {
     /// A record that predates the field reads as written.
     #[serde(default)]
     pub name_origin: NameOrigin,
+
+    /// Whether a release before Minimal 0.8 created the box. Such a box
+    /// has no stored spec. Daemon-owned: the daemon start sets it on a
+    /// record that has no project root, when it fills that root from
+    /// [`Self::project_path`] (#3936), and no create sets it. `false` for
+    /// every other record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub created_before_0_8: bool,
 
     /// Free-form attributes.
     pub attrs: BTreeMap<String, String>,
@@ -3027,6 +3039,7 @@ mod tests {
             project_name: None,
             entry: None,
             name_origin: crate::NameOrigin::Written,
+            created_before_0_8: false,
         }
     }
 

@@ -67,14 +67,30 @@ three reasons, each with a test:
    `minimal.vm=<name>`, as the first two resource attributes, and drops
    any `minimal.*` attribute the guest wrote at any level: resource,
    scope, span, span event and link, and log record. So a receiver tells a
-   guest's records apart by what the host says. What the host spools and
-   sends is serialized again from the parsed, stamped value, never the
-   guest's text, so the collector reads what the host's parser read.
+   guest's records apart by what the host says. After those two the host
+   adds its own `OTEL_RESOURCE_ATTRIBUTES`, the labels its own records
+   carry, replacing a guest attribute under the same key; they never go on
+   the boot line.
+   A pair is carried only when its key is letters, digits, `.`, `_` and
+   `-` up to 128 bytes, its value printable ASCII up to 256 bytes, neither
+   looks like a credential by the rules a diagnostic bundle masks by, and
+   the key is not `minimal.*` or one the guest's own resource sets (such
+   as `service.version`); of those, at most 16 are carried, and at most
+   1 KiB as written in a record (the first pair past that ends the set).
+   The stamp is part of the spooled line the guest's budget is charged
+   for: uncharged, a guest's smallest frame would grow by the whole set.
+   The door's count line gives the bytes the set adds to a record.
+   What the host spools and sends is serialized again from the parsed,
+   stamped value, never the guest's text, so the collector reads what the
+   host's parser read.
    The guest never names an endpoint or a header, and nothing the guest
    sent is logged on the host: lengths, counts and error kinds only.
    Tests: `guest_telemetry::tests::only_one_otlp_request_per_line_is_accepted`,
    `a_batch_is_one_strict_json_request_serialized_from_the_parsed_lines`,
    `a_guests_minimal_attributes_are_dropped_at_every_level`,
+   `the_hosts_resource_attributes_are_stamped_on_forwarded_lines`,
+   `only_bounded_plain_attributes_without_credentials_are_carried`,
+   `the_hosts_attributes_are_charged_to_the_guests_budget`,
    `a_reconnect_does_not_reset_the_byte_budget`,
    `the_guest_budget_fills_only_the_guests_own_spool`,
    `an_oversized_or_empty_frame_ends_the_connection_after_a_flush`,
