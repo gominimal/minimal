@@ -255,7 +255,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
        BOX-181: the type whose constraint holds `loadout_mode`, the key and the layer that set the other value, as BOX-061 names them. The expansion fails before any loadout is read.
        BOX-182: the file and the `ask` rule in the client's `[loadout-file-rules]` that met no terminal. The read is denied.
        BOX-183: the variable and both sources that set it to different resolved values, and the remedy of adding the variable to the `ignore` list of the user policy.
-       BOX-206: the file, the table that sets `vars` or `vars_lenient` as its own key, and the key, and to move the variables to `env_vars`.
+       BOX-206: the file, the table and the variable that two of its variable keys set to two different values. From the release that refuses `vars` and `vars_lenient`, the file, the key, and the hint that BOX-206 prints (owner ruling 2026-12-03, gominimal/minimal#3971).
        BOX-207: the variable and the file, and which characters a variable name can hold -->
   tier:     T0
   verify:   cargo nextest run -p minimal expansion_refusals_exit3_on_spec_and_create_verbs

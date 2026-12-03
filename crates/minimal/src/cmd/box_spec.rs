@@ -951,6 +951,10 @@ struct EntrySpec {
     /// The expander's warnings about `env_vars` names that look like a
     /// secret's (BOX-231). Only `min box spec` prints them (BCLI-084).
     secret_name_warnings: Vec<mfile::expand::SecretNameWarning>,
+    /// The hints for a selected loadout's 0.7 keys (#3971) that a machine
+    /// `-o` format holds until the spec renders. Empty in the TOML format,
+    /// which prints them as it reads the loadouts.
+    held_hints: Vec<String>,
 }
 
 /// `min box spec <entry>` (BCLI-021): the entry's expanded spec in the
@@ -1017,6 +1021,7 @@ fn entry_spec(
             write_document(&serde_json_lenient::Value::Object(doc), format, &mut text)?;
         }
     }
+    mfile::print_diagnostics(None, None, &rendered.held_hints);
     // BCLI-084, BOX-231: each warning goes to stderr, so stdout stays the
     // spec in every `-o` format. No other command prints them.
     for warning in &rendered.secret_name_warnings {
@@ -1030,6 +1035,20 @@ fn entry_spec(
     );
     out.extend_from_slice(&text);
     Ok(())
+}
+
+/// The loadout hints (#3971) that `min box spec` prints as it reads the
+/// loadouts, and the ones it holds until the spec renders. The TOML format
+/// prints them at once, as the start does. A machine `-o` format holds
+/// them, so a failure puts no plain line on stderr.
+fn split_hints(
+    output: Option<BoxSpecOutputFormat>,
+    hints: &[String],
+) -> (Vec<String>, Vec<String>) {
+    match output.unwrap_or_default() {
+        BoxSpecOutputFormat::Toml => (hints.to_vec(), Vec::new()),
+        _ => (Vec::new(), hints.to_vec()),
+    }
 }
 
 /// Expands `entry` of the project at `project` as `min box start` does,
@@ -1112,7 +1131,23 @@ fn expand_entry(
         ),
         &cfg,
         global,
-    )?;
+    )
+    .map_err(|error| match error.downcast::<crate::FileRefusal>() {
+        // A loadout refused after others were read with a hint: the TOML
+        // format prints their hints before the error, as the start does.
+        Ok(refusal) => {
+            let (now, _) = split_hints(args.output, refusal.diagnostics.lines());
+            mfile::print_diagnostics(None, None, &now);
+            refusal.error
+        }
+        Err(error) => error,
+    })?;
+    // #3971: the hints for a loadout's 0.7 keys print as the start prints
+    // them, on stderr, beside minimal.toml's legacy-table hints. A machine
+    // `-o` format keeps stderr free of plain lines on a failure, so it holds
+    // them until the spec renders, and a failure drops them.
+    let (now, held_hints) = split_hints(args.output, &active.legacy_hints);
+    mfile::print_diagnostics(None, None, &now);
     // BOX-172: a loadout that sets `loadout_mode` fails the start, so it
     // fails the spec the same way.
     if let Some(loadout) = active.loadouts.iter().find(|l| l.sets_loadout_mode()) {
@@ -1123,10 +1158,9 @@ fn expand_entry(
     }
     // BCLI-077, BOX-064, BOX-183: each selected loadout is a layer of the
     // expansion, with the user policy's var `ignore` list applied, as
-    // `min box start` builds its selected-loadouts layer. BOX-206, BOX-207:
-    // a loadout that sets `vars` or `vars_lenient`, or a variable name that
-    // is not POSIX-shaped, fails the start, so it fails the spec the same
-    // way.
+    // `min box start` builds its selected-loadouts layer. BOX-207: a
+    // variable name that is not POSIX-shaped, a 0.7 key's included, fails
+    // the start, so it fails the spec the same way.
     let selected = crate::SelectedLoadouts {
         loadouts: active.loadouts,
         ignore: Some(
@@ -1368,6 +1402,7 @@ fn expand_entry(
             proxy_rows: Vec::new(),
             loadouts,
             secret_name_warnings,
+            held_hints,
         });
     }
     let bep: BepSettings = network
@@ -1415,6 +1450,7 @@ fn expand_entry(
         proxy_rows: rows_text,
         loadouts,
         secret_name_warnings,
+        held_hints,
     })
 }
 
@@ -1797,6 +1833,24 @@ fn write_yaml(value: &serde_json_lenient::Value, indent: usize, out: &mut String
 mod tests {
     use super::*;
     use boxes::core::bep::{ActivationRefused, BepRefusal, GrantSource};
+
+    // #3971: `-o toml` prints a loadout's 0.7-key hints as it reads the
+    // loadouts, as the start does. `-o json` and `-o yaml` hold them until
+    // the spec renders, so a failure puts only its error on stderr.
+    #[test]
+    fn machine_formats_hold_the_loadout_hints() {
+        let hints = vec!["hint: one".to_owned()];
+        for output in [None, Some(BoxSpecOutputFormat::Toml)] {
+            assert_eq!(split_hints(output, &hints), (hints.clone(), Vec::new()));
+        }
+        for output in [BoxSpecOutputFormat::Json, BoxSpecOutputFormat::Yaml] {
+            assert_eq!(
+                split_hints(Some(output), &hints),
+                (Vec::new(), hints.clone()),
+                "{output:?}"
+            );
+        }
+    }
 
     const HOSTS: &[&str] = &[
         "github.com",

@@ -1472,11 +1472,40 @@ impl File {
     /// It then reads the legacy tables (BOX-050, BOX-051, BOX-052) and
     /// keeps one hint for each on the file's diagnostics. It prints nothing.
     fn parse(bytes: &[u8], path: Option<&Path>) -> Result<Self, Error> {
-        let mut file = Self::deserialize_bytes(bytes, path)?;
-        let hints = legacy::settle(&mut file, legacy::this_release(), path)?;
+        let (mut file, mut hints) = Self::deserialize_var_keys(bytes, path)?;
+        hints.extend(legacy::settle(&mut file, legacy::this_release(), path)?);
         file.diagnostics
             .extend(hints.into_iter().map(|legacy| legacy.to_string()));
         Ok(file)
+    }
+
+    /// Deserializes `minimal.toml` bytes with each layer's 0.7 `vars` and
+    /// `vars_lenient` read as its `env_vars`, and returns one hint for each
+    /// (BOX-206). A file that sets neither deserializes as it is, so its
+    /// errors keep their place in the file. A file that sets one and does
+    /// not deserialize gets the error of its own bytes, so a bad link table
+    /// keeps its line and table ([`Error::LinkConfig`]).
+    fn deserialize_var_keys(
+        bytes: &[u8],
+        path: Option<&Path>,
+    ) -> Result<(Self, Vec<legacy::LegacyTable>), Error> {
+        let Ok(mut doc) = toml::from_slice::<toml::Table>(bytes) else {
+            return Ok((Self::deserialize_bytes(bytes, path)?, Vec::new()));
+        };
+        let hints = legacy::fold_var_keys(&mut doc, legacy::this_release(), path)?;
+        if hints.is_empty() {
+            return Ok((Self::deserialize_bytes(bytes, path)?, hints));
+        }
+        let file = toml::Value::Table(doc).try_into().map_err(|folded| {
+            // The legacy keys do not change whether the rest of the file
+            // deserializes, so the original bytes fail the same way, with
+            // their places in the file.
+            match Self::deserialize_bytes(bytes, path) {
+                Err(error) => error,
+                Ok(_) => Error::Format(folded),
+            }
+        })?;
+        Ok((file, hints))
     }
 
     fn deserialize_bytes(bytes: &[u8], path: Option<&Path>) -> Result<Self, Error> {
@@ -5993,6 +6022,52 @@ bash = \"true\"
         assert!(msg.contains("[[upstream.sideload]]"), "message: {msg}");
         assert!(msg.contains("line 7"), "message: {msg}");
         assert!(!msg.contains("untagged"), "message: {msg}");
+    }
+
+    /// #3971: a file that sets a 0.7 `vars` key and a link table with no
+    /// `repo` or `dir` gets the same mapped error, with its line and table,
+    /// as the same file without the `vars` key.
+    #[test]
+    fn link_config_error_keeps_its_place_with_a_legacy_vars_key() {
+        let control = indoc! {b"
+            [sessions.dev]
+
+            [upstream]
+            branch = \"main\"
+        "};
+        let legacy = indoc! {b"
+            [sessions.dev.vars]
+            A = \"1\"
+
+            [upstream]
+            branch = \"main\"
+        "};
+        for (what, bytes, table, line) in [
+            ("no legacy key", &control[..], "[upstream]", "line 3"),
+            ("a legacy vars key", &legacy[..], "[upstream]", "line 4"),
+        ] {
+            let err = File::from_toml_bytes(bytes).unwrap_err();
+            assert!(matches!(err, Error::LinkConfig { .. }), "{what}: {err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains(table), "{what}: {msg}");
+            assert!(msg.contains(line), "{what}: {msg}");
+            assert!(msg.contains("`repo`"), "{what}: {msg}");
+        }
+        let sideload = indoc! {b"
+            [sessions.dev.vars]
+            A = \"1\"
+
+            [upstream]
+            repo = \"https://example.com/pkgs.git\"
+
+            [[upstream.sideload]]
+            branch = \"main\"
+        "};
+        let err = File::from_toml_bytes(sideload).unwrap_err();
+        assert!(matches!(err, Error::LinkConfig { .. }), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("[[upstream.sideload]]"), "{msg}");
+        assert!(msg.contains("line 7"), "{msg}");
     }
 
     /// A second editor waits while the lock is held, including one that

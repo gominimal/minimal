@@ -1147,8 +1147,11 @@ fn check_project_declarers(
 /// leaves it out, and [`merge_vars`] merges it by variable name (BOX-180).
 pub const ENV_VARS_KEY: &str = "env_vars";
 
-/// The keys that held a layer's variables before `env_vars`. A layer that
-/// sets one as its own key fails the expansion (BOX-206).
+/// The keys that held a layer's variables before `env_vars`. The read of a
+/// file or a loadout moves them to `env_vars` first
+/// ([`crate::legacy::fold_var_keys`]), so a layer that still sets one as
+/// its own key has a shape that 0.7 did not read either, or never passed
+/// through that read. It fails the expansion (BOX-206).
 pub const RETIRED_VAR_KEYS: [&str; 2] = ["vars", "vars_lenient"];
 
 /// One variable as the merge holds it.
@@ -4456,66 +4459,110 @@ mod tests {
         assert!(!written.contains_key("vars") && !written.contains_key("vars_lenient"));
     }
 
-    // BOX-206: a layer that sets `vars` or `vars_lenient` as its own key
-    // fails with exit 3, naming the file, the table and the key, and the
-    // move to `env_vars`.
+    /// Reads `file` as a load reads it, with its legacy spellings in their
+    /// new places, and expands its entry `name`. Returns the expansion and
+    /// the hints the read gave.
+    fn expand_read(file: &str, name: &str) -> (Expansion, Vec<String>) {
+        let mut doc = table(file);
+        let hints = crate::legacy::canonicalize(&mut doc, "0.8.0-dev.412.gd9915d40")
+            .expect("inside the grace window")
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let bytes = toml::to_string(&doc).expect("writes");
+        let types = BoxTypes::from_file(&doc).expect("the types resolve");
+        let entries = read_entries(bytes.as_bytes()).expect("entries read");
+        let entry = entries
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap_or_else(|| panic!("entry {name} read"));
+        let resolved = expandable_type(entry, &types).expect("the type resolves");
+        let project_types = types.project().keys().cloned().collect();
+        let defaults = doc
+            .get("defaults")
+            .and_then(toml::Value::as_table)
+            .cloned()
+            .unwrap_or_default();
+        let layers = Layers {
+            type_defaults: resolved.defaults,
+            type_constraints: resolved.constraints,
+            ..Layers::default()
+        }
+        .with_file_defaults(&defaults, entry.box_type.as_deref(), &project_types);
+        (expand(entry, &layers).expect("the entry expands"), hints)
+    }
+
+    // BOX-206, owner ruling 2026-12-03 (#3971): a layer of minimal.toml that
+    // sets `vars` or `vars_lenient` as its own key reads it as its
+    // `env_vars` on 0.8, with a hint that names the table and the change.
+    // A loadout layer that still carries one when it reaches the expansion
+    // is refused: the loadout's read moves it first.
     #[test]
-    fn retired_var_keys_refused_exit3() {
-        let project = |table: &str, key: &str| {
-            format!(
-                "{table} in minimal.toml sets `{key}`. This key is no longer read. \
-                 Move its variables to `env_vars` in {table}."
-            )
+    fn retired_var_keys_read_as_env_vars_with_hint() {
+        let hint = |table: &str, key: &str| match key {
+            "vars" => format!(
+                "hint: Rename `vars` to `env_vars` in {table} in minimal.toml. \
+                 Release 0.9.0 and later refuse `vars`."
+            ),
+            _ => format!(
+                "hint: Move each `vars_lenient` entry to `env_vars` as \
+                 `<name> = <value>` in {table} in minimal.toml. Release 0.9.0 \
+                 and later refuse `vars_lenient`."
+            ),
         };
         let cases = [
             (
-                "the entry",
                 "[sessions.dev]\nvars = { A = \"1\" }\n",
                 "dev",
-                project("`[sessions.dev]`", "vars"),
+                hint("`[sessions.dev]`", "vars"),
             ),
             (
-                "[defaults]",
-                "[defaults]\nvars_lenient = [{ name = \"my.var\", value = \"1\" }]\n[sessions.dev]\n",
+                "[defaults]\nvars_lenient = [{ name = \"A\", value = \"1\" }]\n[sessions.dev]\n",
                 "dev",
-                project("`[defaults]`", "vars_lenient"),
+                hint("`[defaults]`", "vars_lenient"),
             ),
             (
-                "[defaults.task]",
                 "[defaults.task]\nvars = { A = \"1\" }\n[tasks.lint]\nexec = \"true\"\n",
                 "lint",
-                project("`[defaults.task]`", "vars"),
+                hint("`[defaults.task]`", "vars"),
             ),
             (
-                "a task entry",
                 "[tasks.lint]\nexec = \"true\"\nvars = { A = \"1\" }\n",
                 "lint",
-                project("`[tasks.lint]`", "vars"),
+                hint("`[tasks.lint]`", "vars"),
+            ),
+            (
+                "[tasks.lint]\nexec = \"true\"\n[tasks.lint.vars]\nA = \"1\"\n",
+                "lint",
+                hint("`[tasks.lint]`", "vars"),
+            ),
+            (
+                "[box_types.web]\nextends = \"session\"\ndefaults = { vars = { A = \"1\" } }\n\
+                 [boxes.site]\ntype = \"web\"\n",
+                "site",
+                hint("the `defaults` table of `[box_types.web]`", "vars"),
             ),
         ];
-        for (what, file, name, msg) in cases {
-            let err = expand_in(file, name, Layers::default()).expect_err(what);
-            assert!(
-                matches!(err, Error::RetiredVarKey { .. }),
-                "{what}: {err:?}"
-            );
-            assert!(err.is_in_project_file(), "{what}: {err:?}");
-            assert_eq!(err.exit_code(), Some(3), "{what}");
-            assert_eq!(err.to_string(), msg, "{what}");
+        for (file, name, want) in cases {
+            let (e, hints) = expand_read(file, name);
+            assert_eq!(hints, [want], "{file}");
+            assert_eq!(e.spec["env_vars"]["A"].as_str(), Some("1"), "{file}");
+            assert!(!e.spec.contains_key("vars"), "{file}");
         }
 
-        // A project Box Type's defaults.
-        let typed = "[box_types.web]\nextends = \"session\"\ndefaults = { vars = { A = \"1\" } }\n\
-                     [boxes.site]\ntype = \"web\"\n";
-        let err = expand_typed_with(typed, "site", toml::Table::new())
-            .expect("the type resolves")
-            .expect_err("the type's defaults set vars");
+        // A legacy `[session]` reads its `vars` before it moves.
+        let mut doc = table("[session]\nvars = { A = \"1\" }\n");
+        let hints = crate::legacy::canonicalize(&mut doc, "0.8.0-dev.412.gd9915d40")
+            .expect("inside the grace window");
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[1].to_string(), hint("`[session]`", "vars"));
         assert_eq!(
-            err.to_string(),
-            project("the `defaults` table of `[box_types.web]`", "vars")
+            doc["defaults"]["session"]["env_vars"]["A"].as_str(),
+            Some("1")
         );
 
-        // A loadout file, named by its path.
+        // A loadout layer that still carries `vars` is refused, named by its
+        // path.
         let open = "[sessions.dev]\nloadout_mode = \"open\"\n";
         let path = std::path::PathBuf::from("/home/u/.config/minimal/loadouts/ed.toml");
         let layers = Layers {
@@ -4527,6 +4574,7 @@ mod tests {
             ..Layers::default()
         };
         let err = expand_in(open, "dev", layers.clone()).expect_err("the loadout sets vars");
+        assert!(matches!(err, Error::RetiredVarKey { .. }), "{err:?}");
         assert!(!err.is_in_project_file(), "{err:?}");
         assert_eq!(err.exit_code(), Some(3));
         assert_eq!(
@@ -4549,14 +4597,6 @@ mod tests {
         )
         .expect("the names are variables");
         assert_eq!(e.spec["env_vars"]["vars"].as_str(), Some("1"));
-
-        // A legacy `[session]` is refused under its own name, before it
-        // reads as `[defaults.session]`.
-        let mut doc = table("[session]\nvars = { A = \"1\" }\n");
-        let err = crate::legacy::canonicalize(&mut doc, "0.8.0-dev.412.gd9915d40")
-            .expect_err("the legacy table sets vars");
-        assert_eq!(err.exit_code(), Some(3));
-        assert_eq!(err.to_string(), project("`[session]`", "vars"));
     }
 
     // BOX-207: an `env_vars` name that is empty, holds a character other

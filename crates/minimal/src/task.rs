@@ -2416,9 +2416,11 @@ pub(crate) fn task_activation_inputs(
         selection,
         hook_prep,
         Some(policy),
-    )?;
+    )
+    .map_err(crate::print_file_refusal)?;
     // The loads of the project's minimal.toml print nothing. Its legacy-table
-    // hints and unknown-field warnings print here, on stderr, each once.
+    // hints and unknown-field warnings print here, on stderr, each once, with
+    // the hints for a selected loadout's 0.7 keys (#3971).
     inputs.diagnostics.print();
     Ok(inputs)
 }
