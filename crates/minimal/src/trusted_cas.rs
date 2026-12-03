@@ -282,7 +282,7 @@ pub(crate) fn write_ca_comments(
     }
     writeln!(out, "# {title}:")?;
     for row in rows {
-        writeln!(out, "#{}", row.comment())?;
+        writeln!(out, "# {}", row.comment())?;
     }
     Ok(())
 }
