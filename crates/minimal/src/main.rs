@@ -2095,6 +2095,16 @@ mod tests {
                 Box::new(move || var_name(None, "the loadout file /tmp/l.toml")),
             ),
             (
+                "a variable set twice in a loadout file (#3971)",
+                Box::new(|| mfile::Error::VarSetTwice {
+                    name: "EDITOR".to_owned(),
+                    table: None,
+                    file: "the loadout file /tmp/l.toml".to_owned(),
+                    first: "env_vars",
+                    second: "vars",
+                }),
+            ),
+            (
                 "a retired key in a built-in box type",
                 Box::new(move || var_key("vars", None, "the built-in `session` box type")),
             ),

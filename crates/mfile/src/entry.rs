@@ -166,7 +166,9 @@ impl EntryTables {
 /// [`Error::Format`] when the bytes are not TOML or an entry table is not a
 /// table of tables. [`Error::InvalidEntryName`] for the first entry whose
 /// name is `self`, is not DNS-safe, or names an earlier entry, or whose
-/// `type` is not a string or differs from its sugar table's noun.
+/// `type` is not a string or differs from its sugar table's noun. The
+/// errors of [`crate::legacy::fold_var_keys`] for an entry that sets a 0.7
+/// `vars` or `vars_lenient`.
 pub fn read_entries(bytes: &[u8]) -> Result<Vec<BoxEntry>, Error> {
     let mut tables: EntryTables = toml::from_slice(bytes).map_err(Error::Format)?;
     let mut seen: BTreeMap<String, EntryTable> = BTreeMap::new();
@@ -184,6 +186,13 @@ pub fn read_entries(bytes: &[u8]) -> Result<Vec<BoxEntry>, Error> {
                 });
             }
             seen.insert(name.clone(), table);
+            // BOX-206: a 0.7 `vars` or `vars_lenient` reads as `env_vars`.
+            // The load of the file gives the hint.
+            crate::legacy::fold_entry_var_keys(
+                &mut body,
+                &crate::legacy::entry_label(table.key(), &name),
+                crate::legacy::this_release(),
+            )?;
             let box_type = entry_type(table, &name, body.get("type"))?;
             if let Some(t) = &box_type {
                 body.insert("type".to_owned(), toml::Value::String(t.clone()));

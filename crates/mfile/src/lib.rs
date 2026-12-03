@@ -1472,11 +1472,30 @@ impl File {
     /// It then reads the legacy tables (BOX-050, BOX-051, BOX-052) and
     /// keeps one hint for each on the file's diagnostics. It prints nothing.
     fn parse(bytes: &[u8], path: Option<&Path>) -> Result<Self, Error> {
-        let mut file = Self::deserialize_bytes(bytes, path)?;
-        let hints = legacy::settle(&mut file, legacy::this_release(), path)?;
+        let (mut file, mut hints) = Self::deserialize_var_keys(bytes, path)?;
+        hints.extend(legacy::settle(&mut file, legacy::this_release(), path)?);
         file.diagnostics
             .extend(hints.into_iter().map(|legacy| legacy.to_string()));
         Ok(file)
+    }
+
+    /// Deserializes `minimal.toml` bytes with each layer's 0.7 `vars` and
+    /// `vars_lenient` read as its `env_vars`, and returns one hint for each
+    /// (BOX-206). A file that sets neither deserializes as it is, so its
+    /// errors keep their place in the file.
+    fn deserialize_var_keys(
+        bytes: &[u8],
+        path: Option<&Path>,
+    ) -> Result<(Self, Vec<legacy::LegacyTable>), Error> {
+        let Ok(mut doc) = toml::from_slice::<toml::Table>(bytes) else {
+            return Ok((Self::deserialize_bytes(bytes, path)?, Vec::new()));
+        };
+        let hints = legacy::fold_var_keys(&mut doc, legacy::this_release(), path)?;
+        if hints.is_empty() {
+            return Ok((Self::deserialize_bytes(bytes, path)?, hints));
+        }
+        let file = toml::Value::Table(doc).try_into().map_err(Error::Format)?;
+        Ok((file, hints))
     }
 
     fn deserialize_bytes(bytes: &[u8], path: Option<&Path>) -> Result<Self, Error> {

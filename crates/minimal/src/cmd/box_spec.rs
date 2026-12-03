@@ -1113,6 +1113,9 @@ fn expand_entry(
         &cfg,
         global,
     )?;
+    // #3971: the hints for a loadout's 0.7 keys print as the start prints
+    // them, on stderr, beside minimal.toml's legacy-table hints.
+    mfile::print_diagnostics(None, None, &active.legacy_hints);
     // BOX-172: a loadout that sets `loadout_mode` fails the start, so it
     // fails the spec the same way.
     if let Some(loadout) = active.loadouts.iter().find(|l| l.sets_loadout_mode()) {
@@ -1123,10 +1126,9 @@ fn expand_entry(
     }
     // BCLI-077, BOX-064, BOX-183: each selected loadout is a layer of the
     // expansion, with the user policy's var `ignore` list applied, as
-    // `min box start` builds its selected-loadouts layer. BOX-206, BOX-207:
-    // a loadout that sets `vars` or `vars_lenient`, or a variable name that
-    // is not POSIX-shaped, fails the start, so it fails the spec the same
-    // way.
+    // `min box start` builds its selected-loadouts layer. BOX-207: a
+    // variable name that is not POSIX-shaped, a 0.7 key's included, fails
+    // the start, so it fails the spec the same way.
     let selected = crate::SelectedLoadouts {
         loadouts: active.loadouts,
         ignore: Some(

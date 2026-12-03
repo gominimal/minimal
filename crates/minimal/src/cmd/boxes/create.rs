@@ -1218,6 +1218,12 @@ impl FileDiagnostics {
         add_file_diagnostics(&mut self.lines, file.diagnostics());
     }
 
+    /// Adds each of `lines` that this does not hold yet, in order: the
+    /// hints of a loadout file's 0.7 keys (#3971).
+    pub(crate) fn add_lines(&mut self, lines: &[String]) {
+        add_file_diagnostics(&mut self.lines, lines);
+    }
+
     /// Adds each hint of a refused load that this does not hold yet, in
     /// order.
     pub(crate) fn add_refusal(&mut self, refusal: &mfile::Refusal) {
@@ -1262,6 +1268,20 @@ impl FileRefusal {
         Self {
             error,
             diagnostics: FileDiagnostics::of_refusal(refusal),
+        }
+        .into()
+    }
+}
+
+impl FileRefusal {
+    /// `error`, with the lines of `diagnostics` when it has any.
+    pub(crate) fn with_lines(error: anyhow::Error, diagnostics: &FileDiagnostics) -> anyhow::Error {
+        if diagnostics.lines().is_empty() {
+            return error;
+        }
+        Self {
+            error,
+            diagnostics: diagnostics.clone(),
         }
         .into()
     }
@@ -5435,7 +5455,8 @@ pub(crate) async fn activate_box(
                 selection.clone(),
                 hooks,
                 None,
-            )?;
+            )
+            .map_err(print_file_refusal)?;
             inputs.diagnostics.print();
             // BOX-064, BOX-179: the gated loadouts again, whole, for the
             // selected-loadouts layer of the entry's expansion. The read
