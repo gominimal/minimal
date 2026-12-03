@@ -356,8 +356,8 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     tier:   T0
     verify: cargo nextest run -p minimald no_hooks_box_runs_no_hook_on_resume_attach_detach_end
 
-- **BCLI-025** WHEN `min box show <box> --network` runs THE SYSTEM SHALL render the box's effective network policy: the ingress and egress rules in force, with the default a box gets where it declares none, and each dynamic ingress mapping the box published while it runs. Under `-o json` it SHALL write the one `min/v1/session-policy` document to stdout in place of the text. IF `-o yaml` comes with `--network` THEN THE SYSTEM SHALL refuse the command with exit 2 and look up no box.
-  <!-- amended by T55: the successor of `min session policy` (BCLI-042), so it renders the policy the gate enforces, not the stored `[network]` TOML section -->
+- **BCLI-025** WHEN `min box show <box> --network` runs THE SYSTEM SHALL render the box's effective network policy: the ingress and egress rules in force, with the default a box gets where it declares none, each dynamic ingress mapping the box published while it runs, and the names its egress refused (NET-172). Under `-o json` it SHALL write the one `min/v1/session-policy` document to stdout in place of the text. IF `-o yaml` comes with `--network` THEN THE SYSTEM SHALL refuse the command with exit 2 and look up no box.
+  <!-- amended by T55: the successor of `min session policy` (BCLI-042), so it renders the policy the gate enforces, not the stored `[network]` TOML section; amended by #3970: the refused names NET-172 records, which `box_show_network_lists_refused_names` pins in the text and the document -->
   tier:     T0
   verify:   cargo nextest run -p minimal box_show_network_renders_effective_policy
 
