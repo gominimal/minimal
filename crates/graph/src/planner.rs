@@ -1493,9 +1493,11 @@ mod tests {
 
     /// Today: the planner does read the runtime_deps of a replace_on_cycle spec, but only to
     /// find what to build. Package "c" is reachable from "b" through the inline spec of "a"
-    /// alone. With the list, the plan builds "c" two times and fetches "c (prebuilt)", and no
-    /// build box of "a" or of "b" holds either. Without the list, the plan has no "c" at all
-    /// and each build box of "a" and of "b" is the same.
+    /// alone. With the list, the plan builds "c" two times, and no build box of "a" or of "b"
+    /// holds it. Without the list, the plan has no "c" at all and each build box of "a" and of
+    /// "b" is the same. (Before the fix of the path shadowing in make_reachable, both plans
+    /// also brought in the replace_on_cycle specs in their first phase, and the plan with the
+    /// list fetched "c (prebuilt)", which no box used. The boxes are the same either way.)
     ///
     /// D-29 / OQ-63 flips the first plan. Under that rule the name "c" in the inline spec means
     /// "c (prebuilt)", so the package "c" is not built for it, and "c (prebuilt)" is in the box
@@ -1506,11 +1508,8 @@ mod tests {
         assert_eq!(
             with_list,
             vec![
-                vec![
-                    "a (prebuilt) <- (nothing)",
-                    "c (prebuilt) <- (nothing)",
-                    "d <- (nothing)",
-                ],
+                vec!["d <- (nothing)"],
+                vec!["a (prebuilt) <- (nothing)"],
                 vec![
                     "b <- a (prebuilt) [in place of a], d",
                     "c <- a (prebuilt) [in place of a], d",
@@ -1524,7 +1523,8 @@ mod tests {
         assert_eq!(
             without_list,
             vec![
-                vec!["a (prebuilt) <- (nothing)", "d <- (nothing)"],
+                vec!["d <- (nothing)"],
+                vec!["a (prebuilt) <- (nothing)"],
                 vec!["b <- a (prebuilt) [in place of a], d"],
                 vec!["a <- b [first build], d"],
                 vec!["b <- a, d"],
@@ -1544,15 +1544,16 @@ mod tests {
     #[test]
     fn loop_of_prebuilt_breakers_through_runtime_deps_plans_to_the_end() {
         // "a (prebuilt)" -> package "c" (-> "c (prebuilt)") -> package "a" (-> "a (prebuilt)").
+        //
+        // Since the fix of the path shadowing in make_reachable, "c (prebuilt)" never enters
+        // this plan: nothing is a cycle through "c", so this half no longer plans the loop of
+        // prebuilts. The second half does.
         let by_package = breaker_runtime_deps_plan(&breaker_runtime_deps_graph("c", "a"));
         assert_eq!(
             by_package,
             vec![
-                vec![
-                    "a (prebuilt) <- (nothing)",
-                    "c (prebuilt) <- (nothing)",
-                    "d <- (nothing)",
-                ],
+                vec!["d <- (nothing)"],
+                vec!["a (prebuilt) <- (nothing)"],
                 vec![
                     "b <- a (prebuilt) [in place of a], d",
                     "c <- a (prebuilt) [in place of a], d",
@@ -1570,11 +1571,8 @@ mod tests {
         assert_eq!(
             by_breaker,
             vec![
-                vec![
-                    "a (prebuilt) <- (nothing)",
-                    "c (prebuilt) <- (nothing)",
-                    "d <- (nothing)",
-                ],
+                vec!["d <- (nothing)"],
+                vec!["a (prebuilt) <- (nothing)", "c (prebuilt) <- (nothing)"],
                 vec!["b <- a (prebuilt) [in place of a], d"],
                 vec!["a <- b [first build], d"],
                 vec!["b <- a, d"],
