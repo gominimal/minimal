@@ -649,22 +649,41 @@ impl Default for AddressBook {
 impl AddressBook {
     /// `Ok` unless handing `node`'s user one more address would pass the
     /// per-user cap; the refusal names the count and the cap.
-    fn within_user_cap(&self, node: &str) -> Result<(), String> {
+    ///
+    /// The user's released addresses still in their quarantine at `now`
+    /// count too: no one may take them until it passes, so a user who
+    /// released and allocated again in a loop would otherwise hold the
+    /// whole range away from the others, held or quarantined.
+    fn within_user_cap(&self, node: &str, now: Instant) -> Result<(), String> {
         let (Some(cap), Some((_, uid))) = (self.per_user_cap, node_uid(node)) else {
             return Ok(());
         };
-        let held = self
-            .held
+        let theirs =
+            |holder: &AddressHolder| node_uid(&holder.node).is_some_and(|(_, by)| by == uid);
+        let held = self.held.values().filter(|holder| theirs(holder)).count();
+        let quarantined = self
+            .released
             .values()
-            .filter(|holder| node_uid(&holder.node).is_some_and(|(_, held_by)| held_by == uid))
+            .filter(|(holder, at)| {
+                theirs(holder) && now.saturating_duration_since(*at) < REUSE_QUARANTINE
+            })
             .count();
-        if held < cap {
+        if held.saturating_add(quarantined) < cap {
             return Ok(());
         }
+        if quarantined == 0 {
+            return Err(format!(
+                "the nodes of uid {uid} hold {held} box addresses, the most one user may on \
+                 the host's shared answerer service; a box of theirs must end before another \
+                 gets an address"
+            ));
+        }
         Err(format!(
-            "the nodes of uid {uid} hold {held} box addresses, the most one user may on \
-             the host's shared answerer service; a box of theirs must end before another \
-             gets an address"
+            "the nodes of uid {uid} hold {held} box addresses and released {quarantined} \
+             less than {secs} s ago, which count until they are {secs} s old; {cap} is the \
+             most one user may on the host's shared answerer service, so a box of theirs \
+             must end, or those releases age past it, before another gets an address",
+            secs = REUSE_QUARANTINE.as_secs()
         ))
     }
 }
@@ -785,7 +804,7 @@ impl AddressBook {
         // fresh one all the same and counts against their user's share: it
         // once did not, and one member could name the whole range.
         if came_back.is_none() && own.is_some() {
-            self.within_user_cap(node)?;
+            self.within_user_cap(node, now)?;
         }
         let (first, last) = switch::box_loopback_interior();
         let free = own.or_else(|| {
@@ -826,7 +845,7 @@ impl AddressBook {
         if own.is_none() {
             // A fresh address counts against its user's share; a box's own
             // address coming back does not.
-            self.within_user_cap(node)?;
+            self.within_user_cap(node, now)?;
             let probe = range_probe();
             if !probe.present() {
                 if let Some((address, kind)) = probe.first_failure
@@ -900,7 +919,7 @@ impl AddressBook {
                 .get(&address)
                 .is_some_and(|(was, _)| *was == holder);
         if !already_theirs {
-            self.within_user_cap(node)?;
+            self.within_user_cap(node, now)?;
         }
         if let Some((was, at)) = self.released.get(&address)
             && now.saturating_duration_since(*at) < REUSE_QUARANTINE
@@ -1091,22 +1110,35 @@ impl RegisteredTables {
         // first's holder record, so its release would free an address the
         // first box still answers at.
         let mut claimed: Vec<(Ipv4Addr, String)> = Vec::new();
-        // The names this user's other connections hold: with the names this
-        // publish has been granted so far, what the per-user cap counts. A
-        // re-publish replaces this connection's own table, so that is not
-        // in it.
-        let names_elsewhere = match (self.per_user_names, uid) {
-            (Some(_), Some(uid)) => held
-                .iter()
-                .filter(|(other, held)| {
-                    **other != connection
-                        && node_uid(&held.node).is_some_and(|(_, held_by)| held_by == uid)
-                })
-                .map(|(_, held)| held.rows.iter().filter(|row| !row.address_only).count())
-                .sum::<usize>(),
-            _ => 0,
-        };
-        let mut names_granted = 0_usize;
+        // What the per-user cap counts: every name the user's connections
+        // hold, this one's included, and every name the user released that
+        // is still in its quarantine, each once, with the names this
+        // publish is granted added as it goes. A name already in it costs
+        // nothing again, so a re-publish of the same table, or a node's new
+        // connection taking over its stale one's names, is never refused by
+        // the cap. A name this publish drops is counted as the release it
+        // becomes, so publishing fresh tables in a loop cannot hold more
+        // names out of everyone's reach than the cap.
+        let mut counted: BTreeSet<String> = BTreeSet::new();
+        if let (Some(_), Some(uid)) = (self.per_user_names, uid) {
+            for held in held
+                .values()
+                .filter(|held| node_uid(&held.node).is_some_and(|(_, held_by)| held_by == uid))
+            {
+                counted.extend(
+                    held.rows
+                        .iter()
+                        .filter(|row| !row.address_only)
+                        .map(|row| canonical(&row.name)),
+                );
+            }
+            counted.extend(
+                released_names
+                    .iter()
+                    .filter(|(_, (owner, _))| *owner == uid)
+                    .map(|(name, _)| name.clone()),
+            );
+        }
         for row in rows {
             let name = canonical(&row.name);
             // An address-only row holds no name, so the name rules below
@@ -1132,14 +1164,17 @@ impl RegisteredTables {
             // a row, not a scan of the zone a row.
             if !row.address_only
                 && let (Some(cap), Some(uid)) = (self.per_user_names, uid)
-                && names_elsewhere.saturating_add(names_granted) >= cap
+                && !counted.contains(&name)
+                && counted.len() >= cap
             {
                 refused.push(RefusedRow {
                     name: row.name,
                     reason: format!(
-                        "the nodes of uid {uid} hold {cap} names, the most one user may on \
-                         the host's shared answerer service; a name of theirs must go \
-                         before another is held"
+                        "the nodes of uid {uid} hold {cap} names, counting those they \
+                         released less than {} s ago, the most one user may on the host's \
+                         shared answerer service; a name of theirs must go, and be that \
+                         old, before another is held",
+                        REUSE_QUARANTINE.as_secs()
                     ),
                 });
                 continue;
@@ -1227,8 +1262,8 @@ impl RegisteredTables {
                 };
                 match claimed {
                     Ok(()) => {
-                        if !row.address_only {
-                            names_granted = names_granted.saturating_add(1);
+                        if !row.address_only && self.per_user_names.is_some() {
+                            counted.insert(canonical(&row.name));
                         }
                         accepted.push(row);
                     }
@@ -1279,8 +1314,8 @@ impl RegisteredTables {
                 }
                 claimed.push((address, name));
             }
-            if !row.address_only {
-                names_granted = names_granted.saturating_add(1);
+            if !row.address_only && self.per_user_names.is_some() {
+                counted.insert(canonical(&row.name));
             }
             accepted.push(row);
         }
@@ -2540,11 +2575,23 @@ pub fn group_id(name: &str) -> io::Result<Option<u32>> {
             buf.resize(buf.len() * 2, 0);
             continue;
         }
+        if group_not_found(rc) {
+            return Ok(None);
+        }
         if rc != 0 {
             return Err(io::Error::from_raw_os_error(rc));
         }
         return Ok((!out.is_null()).then_some(gr.gr_gid));
     }
+}
+
+/// Whether a `getgrnam_r` return says the group is not there rather than
+/// that the lookup failed. Found-nothing is a zero return with no entry,
+/// but glibc documents `ENOENT` and `ESRCH` as other ways some name
+/// service modules say it; those are "no such group", not a lookup this
+/// host could not make. Pure, so the reading is unit-tested.
+fn group_not_found(rc: libc::c_int) -> bool {
+    rc == libc::ENOENT || rc == libc::ESRCH
 }
 
 /// Binds the answerer channel's listener beside the interim holder's socket
@@ -2615,6 +2662,8 @@ fn serve_channel(
     let foreign_warns = Arc::new(Mutex::new(ForeignWarns::default()));
     // The connections each uid holds open, for the shared service's cap.
     let seats = Arc::new(Mutex::new(BTreeMap::<u32, usize>::new()));
+    // Each uid's log budget, shared by its connections (see [`LineBudgets`]).
+    let line_budgets: LineBudgets = Arc::new(Mutex::new(BTreeMap::new()));
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -2680,6 +2729,7 @@ fn serve_channel(
                         let own = own.clone();
                         let stop = Arc::clone(&stop);
                         let foreign_warns = Arc::clone(&foreign_warns);
+                        let lines = UserLines::of(&line_budgets, uid);
                         let spawned = std::thread::Builder::new()
                             .name("minvmd-zone-publish".to_string())
                             .spawn(move || {
@@ -2699,7 +2749,7 @@ fn serve_channel(
                                     return;
                                 }
                                 serve_registration(
-                                    connection, uid, stream, registered, own, holder, stop,
+                                    connection, lines, stream, registered, own, holder, stop,
                                 )
                             });
                         if let Err(error) = spawned {
@@ -2750,23 +2800,25 @@ fn bound_connection(stream: &UnixStream) -> io::Result<()> {
     stream.set_write_timeout(Some(CHANNEL_REPLY_TIMEOUT))
 }
 
-/// How many log lines one connection's requests may write in one
-/// [`CONNECTION_LINES_WINDOW`]: well above what a daemon's boxes coming
-/// and going write, and a ceiling on what a member's loop of requests can
-/// add to the service's log.
-const CONNECTION_LINES_MAX: usize = 32;
+/// How many log lines one user's connections may write in one
+/// [`USER_LINES_WINDOW`], all of them together: their connects and
+/// disconnects, their hellos refused for the protocol, and their
+/// requests. Well above what a user's daemons and their boxes coming and
+/// going write, and a ceiling on what a member's loop of connections or
+/// requests can add to the service's log.
+const USER_LINES_MAX: usize = 32;
 
-/// The window [`CONNECTION_LINES_MAX`] is counted over.
-const CONNECTION_LINES_WINDOW: Duration = Duration::from_secs(10);
+/// The window [`USER_LINES_MAX`] is counted over.
+const USER_LINES_WINDOW: Duration = Duration::from_secs(10);
 
 /// The most refused rows one publish's log line names; the reply to the
 /// node names every one.
 const REFUSED_NAMES_LOGGED: usize = 8;
 
-/// One connection's budget of log lines ([`CONNECTION_LINES_MAX`]). Every
-/// request is still answered in full; only the service's own log of it is
-/// bounded, and the first line of the next window says how many were left
-/// out.
+/// One user's budget of log lines ([`USER_LINES_MAX`]), held for them by
+/// [`UserLines`]. Every request is still answered in full; only the
+/// service's own log of it is bounded, and the first line of the next
+/// window says how many were left out.
 #[derive(Debug)]
 struct LineBudget {
     window: Instant,
@@ -2787,13 +2839,13 @@ impl LineBudget {
     /// window that just ended left out (to be reported once).
     fn take(&mut self, now: Instant) -> (bool, usize) {
         let mut left_out = 0;
-        if now.saturating_duration_since(self.window) >= CONNECTION_LINES_WINDOW {
+        if now.saturating_duration_since(self.window) >= USER_LINES_WINDOW {
             left_out = self.dropped;
             self.window = now;
             self.written = 0;
             self.dropped = 0;
         }
-        if self.written < CONNECTION_LINES_MAX {
+        if self.written < USER_LINES_MAX {
             self.written = self.written.saturating_add(1);
             (true, left_out)
         } else {
@@ -2801,17 +2853,53 @@ impl LineBudget {
             (false, left_out)
         }
     }
+}
+
+/// The log budgets of the users with channel connections, one per uid,
+/// kept beside the seats for the life of the channel: a user's budget
+/// outlives each of their connections, so a loop of connections spends
+/// the one budget rather than a fresh one each. The map holds an entry per
+/// admitted uid, never per connection.
+type LineBudgets = Arc<Mutex<BTreeMap<u32, LineBudget>>>;
+
+/// One connection's handle on its user's [`LineBudget`].
+struct UserLines {
+    budgets: LineBudgets,
+    uid: u32,
+}
+
+impl UserLines {
+    fn of(budgets: &LineBudgets, uid: u32) -> Self {
+        Self {
+            budgets: Arc::clone(budgets),
+            uid,
+        }
+    }
+
+    /// [`LineBudget::take`] on the user's budget, which their first line
+    /// starts.
+    fn take(&self, now: Instant) -> (bool, usize) {
+        // A poisoned budget is still a budget: a line more or less is all
+        // a panic in another holder can have cost it.
+        self.budgets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(self.uid)
+            .or_insert_with(|| LineBudget::new(now))
+            .take(now)
+    }
 
     /// [`Self::take`], now, writing the left-out count when there is one.
-    fn allow(&mut self, node: &str) -> bool {
+    fn allow(&self, node: &str) -> bool {
         let (allowed, left_out) = self.take(Instant::now());
         if left_out > 0 {
             tracing::warn!(
                 component = COMPONENT,
                 node = %node,
+                uid = self.uid,
                 left_out,
-                "this connection's requests wrote more log lines than one connection \
-                 may; that many were left out (every request was still answered)"
+                "this user's channel connections wrote more log lines than one user may; \
+                 that many were left out (every connection and request was still answered)"
             );
         }
         allowed
@@ -2859,10 +2947,12 @@ fn holder_label(holder: &str, asker: &str) -> String {
 /// ends. The reads between publishes are polls ([`CONNECTION_POLL`], the
 /// stop handle's slice), resuming across them, so a harness can retire
 /// the loop without stranding a thread per connection; a node's exit —
-/// the one event that retires its rows — is the read's own EOF.
+/// the one event that retires its rows — is the read's own EOF. `lines`
+/// is the peer's uid with its log budget, which its connect and
+/// disconnect lines spend as its requests' do.
 fn serve_registration(
     connection: u64,
-    uid: u32,
+    lines: UserLines,
     mut stream: UnixStream,
     registered: Arc<RegisteredTables>,
     own: Option<Arc<BoxRegistry>>,
@@ -2903,14 +2993,16 @@ fn serve_registration(
             if let Err(error) = write_reply(&mut stream, &reply) {
                 tracing::debug!(component = COMPONENT, %error, "channel hello reply failed");
             }
-            tracing::warn!(
-                component = COMPONENT,
-                node = %hello.node,
-                said = hello.version,
-                speaks = CHANNEL_PROTOCOL_VERSION,
-                "refused a node speaking a different answerer channel protocol; \
-                 re-running the privileged step re-installs the answerer it speaks"
-            );
+            if lines.allow(&hello.node) {
+                tracing::warn!(
+                    component = COMPONENT,
+                    node = %hello.node,
+                    said = hello.version,
+                    speaks = CHANNEL_PROTOCOL_VERSION,
+                    "refused a node speaking a different answerer channel protocol; \
+                     re-running the privileged step re-installs the answerer it speaks"
+                );
+            }
             return;
         }
         Err(error) => {
@@ -2927,20 +3019,21 @@ fn serve_registration(
     // cannot replace or release this user's rows, and a name clash between
     // them is the ordinary first-publisher clash with the holder named.
     // Nothing is remembered across a restart, because nothing needs to be.
-    let node = qualified_node(&node, uid);
+    let node = qualified_node(&node, lines.uid);
     if let Err(error) = write_reply(&mut stream, &RegistrationReply::hello(holder)) {
         tracing::debug!(component = COMPONENT, %error, "channel hello reply failed");
         return;
     }
     // One info line per node connection — the observability contract's —
-    // naming the machine that connected.
-    tracing::info!(
-        component = COMPONENT,
-        node = %node,
-        "a node connected to the zone answerer channel"
-    );
+    // naming the machine that connected, inside the user's log budget.
+    if lines.allow(&node) {
+        tracing::info!(
+            component = COMPONENT,
+            node = %node,
+            "a node connected to the zone answerer channel"
+        );
+    }
     let mut partial = Vec::new();
-    let mut lines = LineBudget::new(Instant::now());
     if let Err(error) = stream.set_read_timeout(Some(CONNECTION_POLL)) {
         tracing::debug!(
             component = COMPONENT,
@@ -2962,7 +3055,7 @@ fn serve_registration(
                     &line,
                     &registered,
                     own.as_ref(),
-                    &mut lines,
+                    &lines,
                 ) {
                     break;
                 }
@@ -2990,21 +3083,24 @@ fn serve_registration(
     let withdrawn = registered.remove(connection);
     // One info line per node disconnection, naming the machine that left
     // and the rows that went with it — a node that exits never leaves
-    // names answering behind it.
-    tracing::info!(
-        component = COMPONENT,
-        node = %node,
-        rows = withdrawn
-            .map(|held| held
-                .rows
-                .iter()
-                .map(|row| row.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", "))
-            .unwrap_or_default(),
-        "a node disconnected from the zone answerer channel; its rows answer \
-         here no more"
-    );
+    // names answering behind it — inside the user's log budget, as the
+    // connect line is.
+    if lines.allow(&node) {
+        tracing::info!(
+            component = COMPONENT,
+            node = %node,
+            rows = withdrawn
+                .map(|held| held
+                    .rows
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "))
+                .unwrap_or_default(),
+            "a node disconnected from the zone answerer channel; its rows answer \
+             here no more"
+        );
+    }
 }
 
 /// Holds or refuses one publish line, answering it. Returns whether the
@@ -3018,7 +3114,7 @@ fn accept_publish(
     line: &str,
     registered: &RegisteredTables,
     own: Option<&Arc<BoxRegistry>>,
-    lines: &mut LineBudget,
+    lines: &UserLines,
 ) -> bool {
     let publish = match parse_node_line(line) {
         Ok(NodeLine::Publish(publish)) => Ok(publish),
@@ -5563,6 +5659,13 @@ mod tests {
             None,
             "a missing group is None, not an error"
         );
+        // The not-found codes some name service modules return instead of
+        // a zero with no entry read as no such group; a real failure does
+        // not.
+        assert!(group_not_found(libc::ENOENT) && group_not_found(libc::ESRCH));
+        assert!(
+            !group_not_found(0) && !group_not_found(libc::EIO) && !group_not_found(libc::ERANGE)
+        );
     }
 
     /// The shared service's seat per user: the cap refuses the one past it
@@ -5673,21 +5776,53 @@ mod tests {
         );
     }
 
-    /// One connection's log lines are budgeted per window: the lines past
-    /// the budget are left out and counted, and the next window reports
-    /// the count once and starts afresh.
+    /// A user's log lines are budgeted per window: the lines past the
+    /// budget are left out and counted, and the next window reports the
+    /// count once and starts afresh.
     #[test]
-    fn a_connections_log_lines_are_budgeted() {
+    fn a_users_log_lines_are_budgeted() {
         let t0 = Instant::now();
         let mut lines = LineBudget::new(t0);
-        for i in 0..CONNECTION_LINES_MAX {
+        for i in 0..USER_LINES_MAX {
             assert_eq!(lines.take(t0), (true, 0), "line {i} is inside the budget");
         }
         assert_eq!(lines.take(t0), (false, 0));
         assert_eq!(lines.take(t0), (false, 0));
-        let next = t0 + CONNECTION_LINES_WINDOW;
+        let next = t0 + USER_LINES_WINDOW;
         assert_eq!(lines.take(next), (true, 2), "the next window reports them");
         assert_eq!(lines.take(next), (true, 0), "once");
+    }
+
+    /// The budget is the user's, not a connection's: a second connection
+    /// of the same uid (a reconnect in a loop) spends the budget the first
+    /// one left, and another user's connections have their own.
+    #[test]
+    fn a_users_connections_share_one_log_budget() {
+        let t0 = Instant::now();
+        let budgets: LineBudgets = Arc::new(Mutex::new(BTreeMap::new()));
+        let first = UserLines::of(&budgets, 501);
+        for i in 0..USER_LINES_MAX {
+            assert_eq!(first.take(t0), (true, 0), "line {i} is inside the budget");
+        }
+        drop(first);
+        let again = UserLines::of(&budgets, 501);
+        assert_eq!(
+            again.take(t0),
+            (false, 0),
+            "a new connection of the same user starts no new budget"
+        );
+        let other = UserLines::of(&budgets, 502);
+        assert_eq!(
+            other.take(t0),
+            (true, 0),
+            "another user's budget is their own"
+        );
+        assert_eq!(
+            again.take(t0 + USER_LINES_WINDOW),
+            (true, 1),
+            "the user's next window reports what their connections left out"
+        );
+        assert_eq!(budgets.lock().unwrap().len(), 2, "one budget per uid");
     }
 
     /// The shared service's share of names per user: counted over all the
@@ -5736,6 +5871,87 @@ mod tests {
         let single = RegisteredTables::new();
         let all = single.install_validated(1, &alice, names("a", PER_USER_NAMES + 1), &[]);
         assert!(all.refused.is_empty(), "one operator is not capped");
+    }
+
+    /// The name share counts the names a user released that are still in
+    /// their quarantine, out of everyone's reach, so publishing fresh
+    /// tables in a loop holds no more names than the share; and a node's
+    /// new connection taking over its stale one's names counts each name
+    /// once, so a reconnect is never refused by the node's own stale
+    /// connection.
+    #[test]
+    fn the_name_share_holds_through_churn_and_reconnects() {
+        fn names(prefix: &str, count: usize) -> Vec<RegisteredRow> {
+            (0..count)
+                .map(|i| RegisteredRow {
+                    name: format!("{prefix}{i}.{}", zone_answer::ZONE_APEX),
+                    address: Some(Ipv4Addr::LOCALHOST),
+                    live: true,
+                    address_only: false,
+                    node_address: false,
+                })
+                .collect()
+        }
+        let alice = qualified_node("vm-a", 501);
+        let bob = qualified_node("vm-b", 502);
+
+        // Churn: a whole share, then fresh tables on the same connection
+        // and on a new one, inside the quarantine.
+        let tables = RegisteredTables::shared();
+        let t0 = Instant::now();
+        let first = tables.install_validated_at(1, &alice, names("a", PER_USER_NAMES), &[], t0);
+        assert!(first.refused.is_empty(), "{:?}", first.refused);
+        let fresh = tables.install_validated_at(1, &alice, names("b", PER_USER_NAMES), &[], t0);
+        assert!(fresh.held.is_empty(), "the dropped names still count");
+        assert!(
+            fresh.refused.iter().all(|row| row.reason.contains(&format!(
+                "uid 501 hold {PER_USER_NAMES} names, counting those"
+            ))),
+            "{:?}",
+            fresh.refused
+        );
+        assert!(tables.remove(1).is_some(), "the connection ends");
+        let soon = t0 + Duration::from_secs(1);
+        let again = tables.install_validated_at(2, &alice, names("c", 3), &[], soon);
+        assert!(
+            again.held.is_empty() && again.refused.len() == 3,
+            "a new connection inside the quarantine gets no fresh share: {:?}",
+            again.refused
+        );
+        let back = tables.install_validated_at(2, &alice, names("a", 3), &[], soon);
+        assert!(
+            back.refused.is_empty(),
+            "the user's own released names come back: {:?}",
+            back.refused
+        );
+        let theirs = tables.install_validated_at(3, &bob, names("d", 2), &[], soon);
+        assert!(
+            theirs.refused.is_empty(),
+            "another user's share is their own"
+        );
+        let later = t0 + REUSE_QUARANTINE + Duration::from_secs(1);
+        let past = tables.install_validated_at(2, &alice, names("c", 3), &[], later);
+        assert!(
+            past.refused.is_empty(),
+            "past the quarantine the share is free again: {:?}",
+            past.refused
+        );
+
+        // A reconnect: the node's new connection republishes its names
+        // before the old one has read its end.
+        let tables = RegisteredTables::shared();
+        let held = PER_USER_NAMES / 2 + 72;
+        let old = tables.install_validated(1, &alice, names("r", held), &[]);
+        assert!(old.refused.is_empty(), "{:?}", old.refused);
+        let new = tables.install_validated(2, &alice, names("r", held), &[]);
+        assert!(
+            new.refused.is_empty(),
+            "the stale connection's names are the same names: {:?}",
+            new.refused
+        );
+        assert!(tables.remove(1).is_some(), "the stale connection retires");
+        let grown = tables.install_validated(2, &alice, names("r", PER_USER_NAMES), &[]);
+        assert!(grown.refused.is_empty(), "{:?}", grown.refused);
     }
 
     /// The shared service's share of the range per user: a fresh address
@@ -5859,6 +6075,42 @@ mod tests {
             assert_eq!(book.release(&alice, "box1"), Some(at(1)));
             book.claim(&alice, "box1", at(1))
                 .expect("its own address comes back");
+        }
+
+        // Churn: released addresses sit in their quarantine, out of
+        // everyone's reach, so they count against the share until it
+        // passes. Allocating under fresh names and releasing in a loop
+        // once held the whole range away from the other users.
+        {
+            let tables = RegisteredTables::shared();
+            let mut book = tables.book();
+            book.range_probe = range_present;
+            let t0 = Instant::now();
+            let mut granted = 0;
+            for round in 0..4 {
+                for i in 0..PER_USER_ADDRESSES {
+                    let name = format!("churn{round}-{i}");
+                    if book.allocate_at(&alice, &name, t0, range_present).is_ok() {
+                        granted += 1;
+                        book.release_at(&alice, &name, t0);
+                    }
+                }
+            }
+            past_the_share(granted);
+            let soon = t0 + Duration::from_secs(1);
+            let refused = book
+                .allocate_at(&alice, "one-more", soon, range_present)
+                .expect_err("the quarantined share is still the user's");
+            assert!(
+                refused.contains(&format!("released {PER_USER_ADDRESSES} less than")),
+                "{refused}"
+            );
+            book.allocate_at(&alice, "churn0-0", soon, range_present)
+                .expect("a box's own address comes back from its quarantine");
+            book.allocate_at(&bob, "theirs", soon, range_present)
+                .expect("another user still gets one");
+            book.allocate_at(&alice, "later", t0 + REUSE_QUARANTINE, range_present)
+                .expect("past the quarantine the share is free again");
         }
     }
 
@@ -7453,6 +7705,150 @@ mod tests {
             "the gate never warned about the foreign peer",
         );
 
+        stop.store(true, Ordering::SeqCst);
+        handle
+            .join()
+            .expect("the gate's thread ends when its stop is set");
+    }
+
+    /// The shared service's admission through the accept loop itself: a
+    /// member by group is judged on its connection's thread and its rows
+    /// are held; a user past the connection cap is refused on the loop
+    /// with the count, and a seat given back is free again; a peer in
+    /// neither the uid nor the group is refused from its thread with the
+    /// group and the way in.
+    #[test]
+    fn the_channel_admits_a_group_and_caps_each_user() {
+        fn serve(
+            dir: &tempfile::TempDir,
+            group: AdmittedGroup,
+        ) -> (
+            PathBuf,
+            Arc<RegisteredTables>,
+            Arc<AtomicBool>,
+            std::thread::JoinHandle<()>,
+        ) {
+            let channel = dir.path().join(CHANNEL_SOCK_FILE);
+            let listener = UnixListener::bind(&channel).expect("the channel binds");
+            let registered = Arc::new(RegisteredTables::shared());
+            let tables = Arc::clone(&registered);
+            let stop = Arc::new(AtomicBool::new(false));
+            let gate = Arc::clone(&stop);
+            // SAFETY: geteuid only reads the process's own uid.
+            let service_uid = unsafe { libc::geteuid() } ^ 1;
+            let handle = std::thread::Builder::new()
+                .name("test-zone-group-gate".to_string())
+                .spawn(move || {
+                    serve_channel(
+                        listener,
+                        registered,
+                        Admission::uid_and_group(service_uid, group),
+                        None,
+                        SERVICE_HOLDER,
+                        gate,
+                    );
+                })
+                .expect("the gate's thread spawns");
+            (channel, tables, stop, handle)
+        }
+        let _slots = hold_refusal_slots();
+        // SAFETY: geteuid only reads the process's own uid.
+        let own = unsafe { libc::geteuid() };
+        let (name, primary) = account_of(own).expect("the test process has an account");
+        let groups = account_group_list(&name, primary).expect("the account's groups read");
+        let no_such_group = (0..u32::MAX)
+            .rev()
+            .find(|g| !groups.contains(g) && !uid_in_group(own, *g))
+            .expect("a gid the account is not in");
+
+        // A member by its primary group, up to the cap.
+        let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
+        let (channel, tables, stop, handle) = serve(
+            &dir,
+            AdmittedGroup {
+                name: "members",
+                gid: primary,
+            },
+        );
+        let mut open: Vec<Published> = (0..PER_USER_CONNECTIONS)
+            .map(|i| {
+                let published = connect_and_publish(
+                    &channel,
+                    &format!("vm-{i}"),
+                    vec![published_row(&format!("member{i}"), Ipv4Addr::LOCALHOST)],
+                )
+                .unwrap_or_else(|e| panic!("member connection {i} is admitted: {e}"));
+                assert!(published.refused.is_empty(), "{:?}", published.refused);
+                published
+            })
+            .collect();
+        assert!(!tables.is_empty(), "the member's rows are held");
+        let past = connect_and_publish(&channel, "vm-past", Vec::new());
+        let Err(past) = past else {
+            panic!("a connection past the user's cap is refused");
+        };
+        assert_eq!(past.kind(), io::ErrorKind::PermissionDenied, "{past}");
+        assert!(
+            past.to_string().contains(&format!(
+                "holds {PER_USER_CONNECTIONS} channel connections for uid {own} already"
+            )),
+            "the refusal names the count and the uid: {past}"
+        );
+        // A connection that ends gives its seat back.
+        drop(open.pop());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match connect_and_publish(&channel, "vm-again", Vec::new()) {
+                Ok(published) => {
+                    open.push(published);
+                    break;
+                }
+                Err(error) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the seat never came back: {error}"
+                    );
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+        drop(open);
+        stop.store(true, Ordering::SeqCst);
+        handle
+            .join()
+            .expect("the gate's thread ends when its stop is set");
+
+        // A peer in a group it is not in, and not the service's uid.
+        let dir = tempfile::TempDir::new().expect("a temp dir for the channel socket");
+        let (channel, tables, stop, handle) = serve(
+            &dir,
+            AdmittedGroup {
+                name: "nosuch",
+                gid: no_such_group,
+            },
+        );
+        let outside = connect_and_publish(
+            &channel,
+            "vm-out",
+            vec![published_row("outside", Ipv4Addr::LOCALHOST)],
+        );
+        if own == 0 {
+            // Root is admitted to the shared service outright.
+            assert!(outside.is_ok(), "root is admitted");
+        } else {
+            let Err(refused) = outside else {
+                panic!("a peer outside the group is refused");
+            };
+            assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");
+            let reason = refused.to_string();
+            assert!(
+                reason.contains(&format!("members of group nosuch (gid {no_such_group})"))
+                    && reason.contains(&format!("({name}, uid {own}) is refused"))
+                    && reason.ends_with(&add_to_group_command(&name, "nosuch")),
+                "the refusal names the group, the user and the way in: {reason}"
+            );
+            assert!(tables.is_empty(), "the refused peer's rows were never held");
+        }
         stop.store(true, Ordering::SeqCst);
         handle
             .join()
