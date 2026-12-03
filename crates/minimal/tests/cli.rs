@@ -3347,10 +3347,13 @@ async fn activate_and_ls_report_native_surface() {
         "the surface row must name where the proxy serves and end with the install clause: \
          {ls_stdout}"
     );
-    assert!(
-        !ls_stdout.contains("resolves on this machine"),
-        "a host with no hook must not be told native DNS is live: {ls_stdout}"
-    );
+    // Both of the native wordings that `box_name_opens` has.
+    for native in ["resolves on this machine", "at its name on this machine"] {
+        assert!(
+            !ls_stdout.contains(native),
+            "a host with no hook must not be told native DNS is live ({native}): {ls_stdout}"
+        );
+    }
 
     // `min session activate`, at the moment the user is about to rely on the
     // names — and before the upload and the loadout, so the line is not lost

@@ -2483,12 +2483,22 @@ fn spin_absent_in_release() {
     );
 }
 
-/// `--raw` and `--json` select mutually exclusive output formats, so
-/// passing both must be rejected rather than silently letting one win.
+/// `min ls --json` is `-o json`, so it conflicts with `-o`: a usage error,
+/// never one of the two winning silently.
 #[test]
-fn ls_raw_and_json_conflict() {
+fn ls_json_conflicts_with_output() {
     use clap::Parser as _;
-    assert!(Cli::try_parse_from(["min", "ls", "--raw", "--json"]).is_err());
+    for output in ["json", "wide"] {
+        let err = Cli::try_parse_from(["min", "ls", "--json", "-o", output])
+            .err()
+            .unwrap_or_else(|| panic!("--json with -o {output} parses"));
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{output}"
+        );
+    }
+    assert!(Cli::try_parse_from(["min", "ls", "--json"]).is_ok());
 }
 
 /// `repo_dir` and `minimal_dir` are global, so they must be accepted after

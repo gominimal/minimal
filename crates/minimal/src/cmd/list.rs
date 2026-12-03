@@ -337,9 +337,9 @@ pub(crate) async fn ls_listings_best_effort(global: &GlobalArgs) -> Vec<VmListin
 
 /// The listing behind [`ls_listings`] and [`ls_listings_best_effort`].
 /// `strict` keeps `min ls`'s rule that a failure on the selected VM is the
-/// failure to report; without it that VM is skipped like any other. It also
-/// selects `min ls`'s wording of the skipped-VM warning, which says that
-/// VM's sessions are not listed: a strict caller is one that lists sessions.
+/// failure to report; without it that VM is skipped like any other. A strict
+/// caller logs a skipped VM instead of warning: `min ls` names a host that
+/// does not answer once, in its box table.
 async fn listings_across_vms(
     global: &GlobalArgs,
     strict: bool,
@@ -392,12 +392,13 @@ async fn listings_across_vms(
                 }),
                 Ok(None) if strict => listings.extend(stopped_vm_listing(&vm)),
                 Ok(None) => {}
-                // Only `min ls` lists sessions: `min finalize-install`
-                // reads the same listings for an answerer port, so the
-                // consequence would be false there.
-                Err(e) if strict => eprintln!(
-                    "warning: skipping VM {}, so its sessions are not listed: {e:#}",
-                    vm.vm
+                // `min ls` reads these listings for its host rows only. Its
+                // box table reads every host again and names one that does
+                // not answer, so a second line here would name the same VM
+                // twice. The log keeps the reason.
+                Err(e) if strict => tracing::info!(
+                    vm = %vm.vm,
+                    "skipped a VM in the host rows: {e:#}"
                 ),
                 Err(e) => eprintln!("warning: skipping VM {}: {e:#}", vm.vm),
             }
@@ -779,7 +780,7 @@ pub async fn ls_on(
     )?;
     // The boxes of every project, in `min box list`'s table (NET-146,
     // NET-147, NET-152). A host that does not answer is named once, on
-    // stderr, by the listing.
+    // stderr, by the box listing; the host rows above only log it.
     let listed = crate::cmd::listed_boxes_on_hosts(local_hosts(global)?, None, err).await?;
     crate::cmd::render_box_list(
         out,
@@ -789,9 +790,10 @@ pub async fn ls_on(
         crate::cmd::home().as_deref(),
     )?;
     // NET-129: after the table, one stderr line per port a box yields at a
-    // shared address.
+    // shared address. The note is advisory, so a closed stderr does not fail
+    // the listing.
     for line in shared_port_collision_lines(&listings) {
-        writeln!(err, "{line}")?;
+        let _ = writeln!(err, "{line}");
     }
     Ok(())
 }

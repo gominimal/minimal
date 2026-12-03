@@ -151,8 +151,7 @@ fi
 echo "minted $count/$N sessions concurrently"
 
 # Every minted session must be listed — the daemon tracked all N under load.
-# The ids `min box list --all -o json` lists, one per line (`min ls --raw`
-# is gone since #3937).
+# The ids `min box list --all -o json` lists, one per line.
 listing="$(mnl box list --all -o json 2>/dev/null | jq -r '.[] | .id // empty' || true)"
 for sid in $sids; do
   printf '%s\n' "$listing" | grep -Fqx "$sid" \

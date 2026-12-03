@@ -91,8 +91,8 @@ pub(crate) async fn listed_boxes_on_hosts(
                     host = %host.host,
                     "{error:#}"
                 );
-                // An advisory note: a closed stderr does not fail the
-                // listing, as `eprintln!` did not.
+                // The note is advisory, so a closed stderr does not fail
+                // the listing.
                 let _ = writeln!(err, "{}", unreachable_host_line(&host.host));
             }
         }

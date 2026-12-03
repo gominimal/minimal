@@ -2368,7 +2368,8 @@ pub struct LsArgs {
     #[arg(long, conflicts_with = "output")]
     pub json: bool,
     /// `json` writes the boxes as one JSON array; `wide` adds the PARENT,
-    /// PROVIDER and HOST columns, as `min box list -o wide` does
+    /// PROVIDER, HOST and LAST ACTIVITY columns, as `min box list -o wide`
+    /// does
     #[arg(short = 'o', long = "output", value_enum)]
     pub output: Option<BoxListOutputFormat>,
 }

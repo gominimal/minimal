@@ -1082,9 +1082,8 @@ mnl() {
   fi
 }
 
-# The ids of the boxes `min box list --all -o json` lists, one per line: what
-# `min ls --raw` printed before #3937 removed it. A build box's row has no id
-# and prints none. Fails with the listing's own status when it fails.
+# The ids of the boxes `min box list --all -o json` lists, one per line. A
+# build box's row has no id and prints none. Fails with the listing's own status when it fails.
 box_ids() {
   local json
   json="$(mnl box list --all -o json)" || return $?
@@ -32231,12 +32230,12 @@ exit' python3 "$ROOT/scripts/e2e-attach-pty.py" - \
     echo "--- min ls stderr ---"; printf '%s\n' "$tw_ls_err"
     fail
   fi
-  # NET-152 lists a stopped VM's boxes as stopped, but box B exited before
-  # the stop, and the listing reads a stopped VM's boxes from its name
-  # registry, which an exited box has left. Box B's row is not asserted
-  # here until #3985 lists it.
+  # An exited box keeps its record until `min box rm` or `min box prune`, so
+  # NET-152 lists box B, marked stopped, on its stopped VM. The listing reads
+  # a stopped VM's boxes from its name registry, which an exited box has
+  # left, so this row is asserted once #3985 lists it.
   if [ -n "$(two_vm_ls_proxy_port "$tw_name" "$tw_ls_after")" ]; then
-    echo "::error::the stopped named VM's proxy discovery line is still in the listing — a stopped VM must contribute nothing"
+    echo "::error::the stopped named VM's proxy discovery line is still in the listing — with no daemon serving it, it must be gone"
     echo "--- min ls output ---"; printf '%s\n' "$tw_ls_after"
     fail
   fi
