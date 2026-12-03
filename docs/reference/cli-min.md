@@ -406,6 +406,15 @@ allow-all addresses: the box reaches every address directly, and the names
 bound nothing. The start does not warn about it. Add `--allow-subnets` to
 bound the addresses there.
 
+When a tool in the box fails behind an allow list, find the names it was
+refused with `min box show <box> --network`. The box's resolver answers
+such a name as not found, and the name is listed under
+`refused names (looked up, not in allow_dns_hosts)`. To let a new box reach
+a name, add it to `network.egress.allow_dns_hosts` in `minimal.toml`, or
+pass it with `--allow-dns-hosts` when you start the box. On a VM host, the
+host's audit log also records a refused name, at most once a minute for
+each name, beside the connections the box's egress rules dropped.
+
 Known issue: own-address boxes take their addresses from 100.64.0.0/16,
 a block inside 100.64.0.0/10. Some VPNs, such as Tailscale, use addresses in
 100.64.0.0/10. While such a VPN is up, a box's connections to addresses the
@@ -808,20 +817,37 @@ min box show --network [-o json] <BOX>
 ```
 
 Shows one box: its id, name, type, parent, project and state, how it ended,
-the identity it runs under, and its provider and host. It also lists the
+when it was created, its last activity and its title, its address and egress,
+its ports, whether the host stores its spec, the
+identity it runs under, and its provider and host. `Project` reads as in
+[`box list`](#box-list). `Ports` lists the ports the box declared, then the
+ports it published at runtime, marked `(runtime)`. `Spec` names
+`min box spec <BOX>` when the host stores the spec. `Name origin` is
+`written` for a name given with `--name` or the spec's `[box] name`, and
+`derived` for a name Minimal made from the project's name and the entry's.
+`Identity` is `none` when the host is not enrolled with a Gatehouse, so the
+box has no per-box identity. It also lists the
 box's running commands, each with its exec id, its argv, and whether it has
 a terminal (`tty`), is connected without one (`attached`) or runs on its own
 (`detached`).
 
 | Flag | Short | Description |
 |------|-------|-------------|
-| `--network` | | Show the box's effective network policy in place of the box: the ingress and egress rules in force, the ports the box published while it runs, and the VPN networks the box keeps |
+| `--network` | | Show the box's effective network policy in place of the box: the ingress and egress rules in force, the ports the box published while it runs, the names its egress refused, and the VPN networks the box keeps |
 | `--output <json\|yaml>` | `-o` | Write the box and its running commands in this format instead of text. With `--network`, only `json` is available |
 
 `--network` prints the rules the box runs under. A box with no egress rules
 of its own shows the default it gets, such as `deny-all (default)`. The ports
 the box published while it runs follow, under
-`live ingress (published at runtime)`. The VPN networks the box keeps
+`live ingress (published at runtime)`. The names the box looked up that
+its `allow_dns_hosts` does not list follow under
+`refused names (looked up, not in allow_dns_hosts)`. Each row gives the
+name, how many lookups of it were refused, and the time of the last one, in
+UTC. The most recent refusal comes first. A repeat of a name adds to its
+count and adds no row. The host keeps up to 32 names for each box, and a
+last row counts the older names it no longer keeps. A stopped box still
+shows the names refused while it ran. A restart of the host daemon clears
+them. With `-o json`, the document lists them in `refused_names`. The VPN networks the box keeps
 follow last, under `vpn networks (not connected yet)`. They are the
 entry's `network.vpn_network_names`, then each `--vpn-network-names`
 value. `minimald` does not connect the box to a VPN yet. With `-o json`,

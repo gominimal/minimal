@@ -15846,7 +15846,7 @@ async fn show_and_prune_dry_run_report_disk() {
     // no disk line.
     let (shown, text) = show(web).await;
     let bytes = shown.disk_bytes.expect("the daemon measures a stopped box");
-    let disk = format!("Disk:         {}", format_disk(bytes));
+    let disk = format!("Disk:          {}", format_disk(bytes));
     assert!(text.lines().any(|line| line == disk), "{text}");
     let (_, text) = show(live).await;
     assert!(!text.contains("Disk:"), "{text}");
@@ -18182,76 +18182,172 @@ fn conflicting_loadout_var_refused_before_create() {
         .expect("an ignored name does not conflict");
 }
 
-// BOX-206, BOX-207: a loadout file that still sets `vars` or `vars_lenient`,
-// or an `env_vars` name that is not POSIX-shaped, refuses the start with
-// exit 3 and names the file. The entry's expansion refuses it, and so does
-// a start in a folder with no minimal.toml.
+/// A 0.7 loadout file, written as 0.7 wrote it: the `[vars]` table of the
+/// loadouts that broke on upgrade (#3876), shaped like gominimal/broker's
+/// `loadouts/openrouter.toml`, and a `[[vars_lenient]]` entry.
+const SEVEN_LOADOUT: &str = r#"description = "Claude Code model slots pointed at an OpenRouter model"
+
+[vars]
+OPENROUTER_API_KEY_NAME = "openrouter"
+EXAMPLE = "value"
+ANTHROPIC_DEFAULT_HAIKU_MODEL = "deepseek/deepseek-v4-flash-0731:nitro"
+
+[[vars_lenient]]
+name = "PAGER"
+value = "less"
+"#;
+
+/// The hints for [`SEVEN_LOADOUT`] at `file`.
+fn seven_loadout_hints(file: &std::path::Path) -> Vec<String> {
+    vec![
+        format!(
+            "hint: Rename `vars` to `env_vars` in the loadout file {}. \
+             Release 0.9.0 and later refuse `vars`.",
+            file.display()
+        ),
+        format!(
+            "hint: Move each `vars_lenient` entry to `env_vars` as \
+             `<name> = <value>` in the loadout file {}. Release 0.9.0 and later \
+             refuse `vars_lenient`.",
+            file.display()
+        ),
+    ]
+}
+
+// BOX-206, owner ruling 2026-12-03 (#3971): a 0.7 loadout file's `[vars]`
+// and `[[vars_lenient]]` read as `env_vars` on 0.8, from `--loadout` and
+// from `default_loadouts` alike. The start keeps one hint for each, which
+// names the file, and the box takes the variables. A loadout that sets one
+// name to two values, or a name that is not POSIX-shaped, refuses the start
+// with exit 3 and carries the hints. The project's own `vars` read the same
+// way.
 #[test]
-fn loadout_file_with_retired_key_refused_exit3() {
-    let config = tempfile::tempdir().expect("a config dir");
-    let dir = config.path().join("minimal/loadouts");
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("ed.toml");
-    std::fs::write(&file, "[vars]\nEDITOR = \"vi\"\n").unwrap();
-    let global = GlobalArgs {
-        config_dir: Some(config.path().to_path_buf()),
-        no_input: true,
-        ..Default::default()
-    };
-    let selection = || loadouts::LoadoutSelection::Cli(vec!["ed".to_owned()]);
-    let cfg = boxes::client::config::Config::default();
-    let active = loadouts::resolve_active_loadouts(selection(), &cfg, &global)
-        .expect("a file with a retired key still parses");
-    assert_eq!(active.loadouts[0].path(), Some(file.as_path()));
-    let retired = format!(
-        "the loadout file {} sets `vars` at its top level. This key is no longer \
-         read. Move its variables to an `[env_vars]` table in that file.",
-        file.display()
+fn loadout_0_7_vars_read_as_env_vars_with_hint() {
+    let (project, config, global) = loadout_project(
+        "[sessions.default]\nloadout_mode = \"open\"\n",
+        "[loadouts]\ndefault_loadouts = ['ed']\n",
+        &[("ed.toml", SEVEN_LOADOUT)],
     );
+    let file = config.path().join("minimal/loadouts/ed.toml");
+    let hints = seven_loadout_hints(&file);
+    let root = utf8(&project);
+    let cfg = crate::config::read_client_config(&global).expect("the client config reads");
+    let selections = [
+        loadouts::LoadoutSelection::Cli(vec!["ed".to_owned()]),
+        loadouts::LoadoutSelection::Defaults,
+    ];
+    for selection in selections {
+        let active = loadouts::resolve_active_loadouts(selection.clone(), &cfg, &global)
+            .unwrap_or_else(|e| panic!("{selection:?}: a 0.7 loadout reads: {e:#}"));
+        assert_eq!(active.legacy_hints, hints, "{selection:?}");
+        let names: Vec<&str> = active.loadouts[0]
+            .vars()
+            .keys()
+            .map(AsRef::as_ref)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                "EXAMPLE",
+                "OPENROUTER_API_KEY_NAME",
+                "PAGER"
+            ]
+        );
 
-    // The entry's expansion refuses it.
-    let project = tempfile::tempdir().expect("a project dir");
-    std::fs::write(
-        project.path().join(mfile::MFILE_NAME),
-        "[sessions.default]\n",
-    )
-    .unwrap();
-    let root = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 project path");
-    let selected = crate::SelectedLoadouts {
-        loadouts: active.loadouts,
-        ignore: None,
-    };
-    let error = crate::session_box_expansion(root, None, true, &selected)
-        .expect_err("the loadout sets vars");
-    let refusal = start_project_error(&error);
-    assert_eq!(refusal.exit_code(), Some(3));
-    assert_eq!(refusal.to_string(), retired);
+        // The entry's expansion takes the variables.
+        let selected = crate::SelectedLoadouts {
+            loadouts: active.loadouts,
+            ignore: None,
+        };
+        let expanded = crate::session_box_expansion(&root, None, true, &selected)
+            .unwrap_or_else(|e| panic!("{selection:?}: the entry expands: {e:#}"))
+            .expect("the project declares a session entry");
+        assert_eq!(
+            expanded.spec["env_vars"]["OPENROUTER_API_KEY_NAME"].as_str(),
+            Some("openrouter")
+        );
+        assert_eq!(expanded.spec["env_vars"]["PAGER"].as_str(), Some("less"));
 
-    // A start in a folder with no minimal.toml refuses it too.
-    let bare = tempfile::tempdir().expect("a folder with no minimal.toml");
-    let bare_root = camino::Utf8Path::from_path(bare.path()).expect("a UTF-8 path");
+        // The start keeps the hints for the CLI to print, and the box's
+        // contribution carries the variables.
+        let inputs = loadouts::prepare_activation_inputs(
+            &global,
+            &root,
+            selection.clone(),
+            loadouts::HookPrep::Disabled,
+            Some(boxes::core::policy::UserPolicy::default()),
+        )
+        .unwrap_or_else(|e| panic!("{selection:?}: the start prepares: {e:#}"));
+        assert_eq!(inputs.diagnostics.lines(), hints.as_slice());
+        assert!(
+            inputs
+                .contribution
+                .vars
+                .iter()
+                .any(|v| v.var.name == "EXAMPLE" && v.var.value == "value"),
+            "{:?}",
+            inputs.contribution.vars
+        );
+    }
+
     let start = || {
         loadouts::prepare_activation_inputs(
             &global,
-            bare_root,
-            selection(),
+            &root,
+            loadouts::LoadoutSelection::Defaults,
             loadouts::HookPrep::Disabled,
             Some(boxes::core::policy::UserPolicy::default()),
         )
     };
+
+    // One name in `[env_vars]` and in `[vars]` with two values refuses.
+    std::fs::write(
+        &file,
+        "[env_vars]\nEDITOR = \"hx\"\n\n[vars]\nEDITOR = \"vi\"\n",
+    )
+    .unwrap();
     let Err(error) = start() else {
-        panic!("a loadout that sets vars must refuse the start");
+        panic!("a loadout that sets EDITOR twice must refuse the start");
     };
     let refusal = start_project_error(&error);
     assert_eq!(refusal.exit_code(), Some(3));
-    assert_eq!(refusal.to_string(), retired);
+    assert_eq!(
+        refusal.to_string(),
+        format!(
+            "The loadout file {} sets the variable `EDITOR` in `env_vars` and in \
+             `vars`, with two different values. Remove `EDITOR` from `vars`.",
+            file.display()
+        )
+    );
+    // With one value it starts.
+    std::fs::write(
+        &file,
+        "[env_vars]\nEDITOR = \"vi\"\n\n[vars]\nEDITOR = \"vi\"\n",
+    )
+    .unwrap();
+    if let Err(error) = start() {
+        panic!("one value for EDITOR starts: {error:#}");
+    }
 
-    // A name that is not POSIX-shaped is refused the same way.
-    std::fs::write(&file, "[env_vars]\n\"my.var\" = \"1\"\n").unwrap();
+    // A `[[vars_lenient]]` name that is not POSIX-shaped is refused as an
+    // `env_vars` name is (BOX-207), and the refusal carries the hint.
+    std::fs::write(
+        &file,
+        "[[vars_lenient]]\nname = \"my.var\"\nvalue = \"1\"\n",
+    )
+    .unwrap();
     let Err(error) = start() else {
         panic!("a loadout with the name my.var must refuse the start");
     };
-    let refusal = start_project_error(&error);
+    let carried = error
+        .downcast_ref::<crate::FileRefusal>()
+        .unwrap_or_else(|| panic!("the refusal carries the hint: {error:#}"));
+    assert_eq!(
+        carried.diagnostics.lines(),
+        &seven_loadout_hints(&file)[1..]
+    );
+    let refusal = start_project_error(&carried.error);
     assert_eq!(refusal.exit_code(), Some(3));
     assert_eq!(
         refusal.to_string(),
@@ -18263,42 +18359,145 @@ fn loadout_file_with_retired_key_refused_exit3() {
         )
     );
 
-    // The same file in `[env_vars]` starts.
+    // The project's own `vars` read as `env_vars` too, with the hint on the
+    // file's load.
     std::fs::write(&file, "[env_vars]\nEDITOR = \"vi\"\n").unwrap();
-    if let Err(error) = start() {
-        panic!("a loadout with env_vars starts: {error:#}");
-    }
+    std::fs::write(
+        project.path().join(mfile::MFILE_NAME),
+        "[sessions.default]\nloadout_mode = \"open\"\n[sessions.default.vars]\nA = \"1\"\n",
+    )
+    .unwrap();
+    let (_, diagnostics) =
+        crate::session_loadout_mode_and_diagnostics(&root, None, &[]).expect("the project reads");
+    assert_eq!(
+        diagnostics.lines(),
+        [
+            "hint: Rename `vars` to `env_vars` in `[sessions.default]` in minimal.toml. \
+             Release 0.9.0 and later refuse `vars`."
+                .to_owned()
+        ]
+    );
+    let expanded =
+        crate::session_box_expansion(&root, None, true, &crate::SelectedLoadouts::default())
+            .expect("the entry expands")
+            .expect("the project declares a session entry");
+    assert_eq!(expanded.spec["env_vars"]["A"].as_str(), Some("1"));
 }
 
-/// BOX-206, BOX-207: `min box spec <entry>` refuses a selected loadout file
-/// that sets `vars` or `vars_lenient`, or an `env_vars` name such as
-/// `my.var`, with exit 3 and the text the start prints.
+// #3971: a refusal keeps the hints of the loadouts read before it. A
+// loadout read with a hint, then one that sets a variable to two values,
+// refuses with the first loadout's hint carried. So does a hook script that
+// fails to stage after a loadout was read with a hint.
+#[test]
+fn loadout_refusals_carry_earlier_0_7_hints() {
+    let (project, config, global) = loadout_project(
+        "[sessions.default]\nloadout_mode = \"open\"\n",
+        "",
+        &[
+            ("a.toml", "[vars]\nEXAMPLE = \"value\"\n"),
+            (
+                "b.toml",
+                "[env_vars]\nEDITOR = \"hx\"\n\n[vars]\nEDITOR = \"vi\"\n",
+            ),
+            (
+                "c.toml",
+                "[vars]\nEXAMPLE = \"value\"\n\n[[lifecycle_hooks]]\n\
+                 on_activate = { type = \"external\", value = \"./missing.sh\" }\n",
+            ),
+        ],
+    );
+    let dir = config.path().join("minimal/loadouts");
+    let hint = |name: &str| {
+        format!(
+            "hint: Rename `vars` to `env_vars` in the loadout file {}. \
+             Release 0.9.0 and later refuse `vars`.",
+            dir.join(name).display()
+        )
+    };
+    let root = utf8(&project);
+    let cfg = crate::config::read_client_config(&global).expect("the client config reads");
+    let both = || loadouts::LoadoutSelection::Cli(vec!["a".to_owned(), "b".to_owned()]);
+
+    let error =
+        loadouts::resolve_active_loadouts(both(), &cfg, &global).expect_err("b sets EDITOR twice");
+    let carried = error
+        .downcast_ref::<crate::FileRefusal>()
+        .unwrap_or_else(|| panic!("the refusal carries a's hint: {error:#}"));
+    assert_eq!(carried.diagnostics.lines(), [hint("a.toml")]);
+    assert_eq!(start_project_error(&carried.error).exit_code(), Some(3));
+
+    let prepare = |selection, hooks| {
+        loadouts::prepare_activation_inputs(
+            &global,
+            &root,
+            selection,
+            hooks,
+            Some(boxes::core::policy::UserPolicy::default()),
+        )
+    };
+    let Err(error) = prepare(both(), loadouts::HookPrep::Disabled) else {
+        panic!("b sets EDITOR twice");
+    };
+    let refusal = error
+        .downcast_ref::<crate::FileRefusal>()
+        .unwrap_or_else(|| panic!("the start's refusal carries a's hint: {error:#}"));
+    assert_eq!(refusal.diagnostics.lines(), [hint("a.toml")]);
+
+    // The hook script of c is missing, so staging it fails.
+    let Err(error) = prepare(
+        loadouts::LoadoutSelection::Cli(vec!["c".to_owned()]),
+        loadouts::HookPrep::StageOnly,
+    ) else {
+        panic!("c's hook script is missing");
+    };
+    let refusal = error
+        .downcast_ref::<crate::FileRefusal>()
+        .unwrap_or_else(|| panic!("the staging error carries c's hint: {error:#}"));
+    assert_eq!(refusal.diagnostics.lines(), [hint("c.toml")]);
+    assert!(
+        format!("{:#}", refusal.error).contains("missing.sh"),
+        "{:#}",
+        refusal.error
+    );
+}
+
+/// BOX-206, BOX-207, #3971: `min box spec <entry>` reads a selected 0.7
+/// loadout's `[vars]` as `env_vars`, as the start does, and refuses a
+/// `[[vars_lenient]]` name such as `my.var` with exit 3 and the text the
+/// start prints.
 #[tokio::test]
-async fn box_spec_loadout_file_with_retired_key_refused_exit3() {
-    let (_project, global) = spec_project("[sessions.default]\n");
+async fn box_spec_loadout_0_7_vars_read_as_env_vars() {
+    let (_project, global) = spec_project("[sessions.default]\nloadout_mode = \"open\"\n");
     let dir = global.config_dir.clone().unwrap().join("minimal/loadouts");
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("ed.toml");
     let argv = ["min", "box", "spec", "default", "--loadout", "ed"];
 
-    for key in ["vars", "vars_lenient"] {
-        std::fs::write(&file, format!("[{key}]\nEDITOR = \"vi\"\n")).unwrap();
-        let error = box_spec_text(&global, &argv)
-            .await
-            .expect_err("the loadout sets a retired key");
-        let refusal = spec_project_error(&error);
-        assert_eq!(refusal.exit_code(), Some(3));
-        assert_eq!(
-            refusal.to_string(),
-            format!(
-                "the loadout file {} sets `{key}` at its top level. This key is no longer \
-                 read. Move its variables to an `[env_vars]` table in that file.",
-                file.display()
-            )
-        );
-    }
+    std::fs::write(&file, SEVEN_LOADOUT).unwrap();
+    box_spec_text(&global, &argv)
+        .await
+        .expect("a 0.7 loadout renders");
+    let json = [
+        "min",
+        "box",
+        "spec",
+        "default",
+        "--loadout",
+        "ed",
+        "-o",
+        "json",
+    ];
+    let doc = box_spec_text(&global, &json)
+        .await
+        .expect("a 0.7 loadout renders as JSON");
+    serde_json_lenient::from_str::<serde_json_lenient::Value>(&doc)
+        .expect("stdout is the JSON document only");
 
-    std::fs::write(&file, "[env_vars]\n\"my.var\" = \"1\"\n").unwrap();
+    std::fs::write(
+        &file,
+        "[[vars_lenient]]\nname = \"my.var\"\nvalue = \"1\"\n",
+    )
+    .unwrap();
     let error = box_spec_text(&global, &argv)
         .await
         .expect_err("the loadout sets my.var");
@@ -19497,8 +19696,8 @@ async fn box_show_output_json_writes_box_with_execs() {
         ("Name", "name"),
         ("Type", "type"),
         ("Parent", "parent"),
-        ("Project", "project"),
         ("State", "state"),
+        ("Address", "loopback_address"),
         ("Identity", "identity"),
         ("Provider", "provider"),
         ("Host", "host"),
@@ -19511,6 +19710,22 @@ async fn box_show_output_json_writes_box_with_execs() {
         let value = doc[field].as_str().unwrap_or(NO_VALUE);
         assert_eq!(value, shown, "{field} in {json}");
     }
+    // gominimal/minimal#3937: the text's Project line is the project's
+    // name and its root, which the document keeps apart.
+    let project = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Project:"))
+        .unwrap_or_else(|| panic!("no Project in {text}"))
+        .trim();
+    assert_eq!(
+        project,
+        format!(
+            "{} ({})",
+            doc["project_name"].as_str().unwrap(),
+            doc["project"].as_str().unwrap()
+        ),
+        "{json}"
+    );
     assert_eq!(
         doc["execs"],
         serde_json_lenient::json!([
@@ -19628,6 +19843,16 @@ async fn box_show_output_yaml_matches_json() {
         "identity",
         "provider",
         "host",
+        "loopback_address",
+        "egress_posture",
+        "host_ip_enforcement",
+        "ports",
+        "declared_ports_unread",
+        "runtime_ports_unread",
+        "spec_stored",
+        "created",
+        "last_activity",
+        "title",
     ] {
         if let Some(value) = doc.get(key) {
             expected.push_str(&format!("{key}: {}\n", quoted(value)));
@@ -19736,7 +19961,7 @@ async fn box_stop_exec_stops_that_exec() {
     // The box runs on, with its other exec.
     let text = box_show_text(&alpha.host, "web").await;
     assert!(
-        text.lines().any(|line| line == "State:        running"),
+        text.lines().any(|line| line == "State:         running"),
         "{text}"
     );
     assert_eq!(
@@ -20496,7 +20721,7 @@ async fn box_exec_show_logs_wait_stop_end_to_end() {
         let text = box_show_text(&alpha.host, "web").await;
         ran.push("min box show web", text.as_bytes(), b"", 0);
         assert!(
-            text.lines().any(|line| line == "State:        running"),
+            text.lines().any(|line| line == "State:         running"),
             "the box runs on\n{ran}"
         );
         assert_eq!(
@@ -28568,6 +28793,21 @@ fn visible_long_flags(cmd: &clap::Command) -> Vec<String> {
         .filter(|arg| !arg.is_hide_set())
         .filter_map(|arg| arg.get_long().map(|long| format!("--{long}")))
         .collect()
+}
+
+/// gominimal/minimal#3937: `min box show --help` says what each value of
+/// `Name origin` and of `Identity` means.
+#[test]
+fn box_show_help_explains_name_origin_and_identity() {
+    let help = rendered_help(&["box", "show"]);
+    let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for phrase in [
+        "`Name origin` says where the box's name came from: `written` for a name given with `--name` or the spec's `[box] name`, and `derived` for a name Minimal made",
+        "`Identity` is the per-box identity the box runs under. `none` means the box has none, because this host is not enrolled with a Gatehouse.",
+        "`unknown` means the host reports an identity that this `min` does not know.",
+    ] {
+        assert!(flat.contains(phrase), "{phrase:?} in:\n{help}");
+    }
 }
 
 /// gominimal/minimal#3916: `min secret set --help` lists each service

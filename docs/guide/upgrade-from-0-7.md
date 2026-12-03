@@ -34,12 +34,17 @@ platform from [Install](./install.md).
   [Box Host](./glossary.md#box-host) has that name, in any state, the command
   refuses and creates nothing.
 - One table, `env_vars`, sets environment variables in `minimal.toml` and in
-  [loadout](./glossary.md#loadout) files. A session, task or defaults table,
-  or a loadout file, that sets `vars` or `vars_lenient` fails with exit
-  code 3. The message names the file and the key. Rename `vars` to `env_vars`. Move each
-  `vars_lenient` entry into `env_vars` as `NAME = "value"`. Minimal refuses a
-  name in `env_vars` that starts with a digit, or that holds a character
-  other than a letter, a digit or `_`.
+  [loadout](./glossary.md#loadout) files. Release 0.8 still reads `vars` and
+  `vars_lenient` in a session, task or defaults table and in a loadout file.
+  It reads them as `env_vars` and prints a hint that names the file and the
+  key. Release 0.9.0 and later refuse them: `min` exits with code 3. Rename
+  `vars` to `env_vars`. Move each `vars_lenient` entry into `env_vars` as
+  `NAME = "value"`. Minimal refuses a name in `env_vars` that starts with a
+  digit, or that holds a character other than a letter, a digit or `_`, with
+  exit code 3. Rename such a variable, for example `A-B` to `A_B`, and
+  update each script and file that reads the old name.
+  [Legacy tables](../reference/minimal-dot-toml.md#legacy) lists every older
+  spelling that 0.8 still reads.
 - `min init` writes the session entry as `[sessions.default]`, which holds the
   session's packages, and writes no `[boxes]` or `[defaults]` table.
 

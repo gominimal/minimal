@@ -3966,6 +3966,115 @@ async fn own_ip_session(client: &mut TestClient, name: &str, policy: BoxPolicy) 
     own_ip_create_reply(client, name, policy).await.id
 }
 
+/// gominimal/minimal#3957: a box is named by its `box_id`, which a VM
+/// guest's record holds apart from its record id. `GetEffectiveSessionPolicy`
+/// and `GetLiveIngress` answer for that id over the wire, as `ShowBox`
+/// does, so `min box show` reads the ports of a VM guest. The record id
+/// still answers, and an id no record names is still not found.
+#[tokio::test]
+async fn network_views_answer_for_a_box_id_apart_from_the_record_id() {
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let egress = EgressPolicy {
+        allow_subnets: Some(vec!["10.0.0.0/8".to_string()]),
+        allow_dns_hosts: None,
+        allow_protocols: None,
+        deny_subnets: None,
+    };
+    // A finalized box, which a restart keeps (an unfinalized one it drops).
+    let id = client
+        .call::<CreateSession>(&CreateSessionRequest::new(
+            "guest-views",
+            HostAbsPath::try_new("/uwu").unwrap(),
+            NetworkMode::HostNet,
+            BoxPolicy::new(Some(egress.clone()), None),
+        ))
+        .await
+        .unwrap()
+        .id;
+    crate::test_harness::unwrap_ready(
+        client
+            .call::<minimald_rpc::ConfigureLoadout>(&minimald_rpc::ConfigureLoadoutRequest {
+                session_id: id,
+                contribution: Default::default(),
+            })
+            .await
+            .unwrap(),
+    );
+    assert!(matches!(
+        client
+            .call::<minimald_rpc::FinalizeSession>(&minimald_rpc::FinalizeSessionRequest {
+                session_id: id,
+                report_shared_port_collisions: false,
+            })
+            .await,
+        minimald_rpc::Errorable::Ok(_)
+    ));
+    server
+        .state
+        .sessions_manager()
+        .await
+        .shutdown(true)
+        .await
+        .expect("a forced shutdown has nothing left to refuse it");
+    drop(client);
+    let state = server.into_state_dir();
+
+    // The record a VM guest has: a `box_id` apart from its record id.
+    let box_id = SessionId::mint();
+    assert_ne!(box_id, id);
+    let store = crate::store::Store::init(
+        paths::DaemonAbsPath::try_new(state.path().to_str().unwrap()).unwrap(),
+    )
+    .await
+    .unwrap();
+    let handle = store
+        .find(crate::store::RecordPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the record is retained");
+    let mut record = handle.record().await.unwrap();
+    record.box_id = Some(box_id);
+    handle.write(record).await.unwrap();
+    drop(store);
+
+    let server = TestServer::new_in(state).await;
+    let mut client = server.connect().await;
+    for asked in [box_id, id] {
+        let reply = client
+            .call::<GetEffectiveSessionPolicy>(&GetEffectiveSessionPolicyRequest::Id(asked))
+            .await;
+        let minimald_rpc::Errorable::Ok(reply) = reply else {
+            panic!("the policy of {asked} is not found: {reply:?}");
+        };
+        assert!(
+            matches!(
+                &reply.egress,
+                EffectiveEgress::Declared(declared)
+                    if declared.allow_subnets == egress.allow_subnets
+            ),
+            "the policy of {asked}: {:?}",
+            reply.egress
+        );
+        // A stopped box publishes nothing, so the list is empty, but the
+        // box is found.
+        let live = client
+            .call::<minimald_rpc::GetLiveIngress>(&minimald_rpc::GetLiveIngressRequest::Id(asked))
+            .await;
+        let minimald_rpc::Errorable::Ok(live) = live else {
+            panic!("the live ingress of {asked} is not found: {live:?}");
+        };
+        assert!(live.is_empty(), "{live:?}");
+    }
+    let stranger = SessionId::mint();
+    assert!(matches!(
+        client
+            .call::<GetEffectiveSessionPolicy>(&GetEffectiveSessionPolicyRequest::Id(stranger))
+            .await,
+        minimald_rpc::Errorable::Err { .. }
+    ));
+}
+
 /// NET-074/NET-075: `GetEffectiveSessionPolicy` answers, over the real
 /// SSH wire, what the gate enforces. The wire half asserts the reply the
 /// shipped phase resolves — in force, so `deny_all` — and the in-force

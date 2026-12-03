@@ -672,6 +672,12 @@ mod tests {
     use minimald_rpc::{BoxIdentity, BoxListingEntry, ShowBoxResponse};
 
     /// `entry` as the native host `local0` lists it.
+    /// The Created line's value `min box show` prints for the box `id`.
+    fn created_cell(id: &str) -> String {
+        let id = boxes::SessionId::parse_str(id).unwrap();
+        last_activity_cell(super::super::show::box_created(id).expect("a UUIDv7 id"))
+    }
+
     fn local(entry: BoxListingEntry) -> ListedBox {
         ListedBox {
             provider: "local".to_string(),
@@ -1168,24 +1174,33 @@ ID                                    TYPE     NAME          ENTRY  STATE       
         render_box_show(&mut out, &shown, "local", "local0").unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "\
-ID:           0199e0a0-0000-7000-8000-000000000001
-Name:         kept-session
-Name origin:  written
-Entry:        -
-Type:         session
-Parent:       -
-Project name: -
-Project:      /home/dev/proj
-State:        stopped
-Reason:       stopped
-Exit code:    -
-Signal:       15
-Disk:         -
-Identity:     none
-Provider:     local
-Host:         local0
-"
+            format!(
+                "\
+ID:            0199e0a0-0000-7000-8000-000000000001
+Name:          kept-session
+Name origin:   written
+Entry:         -
+Type:          session
+Parent:        -
+Project:       /home/dev/proj
+State:         stopped
+Reason:        stopped
+Exit code:     -
+Signal:        15
+Disk:          -
+Created:       {created}
+Last activity: -
+Title:         -
+Address:       -
+Egress:        -
+Ports:         -
+Spec:          -
+Identity:      none
+Provider:      local
+Host:          local0
+",
+                created = created_cell("0199e0a0-0000-7000-8000-000000000001")
+            )
         );
 
         // A read of a child task box that exited, with a live exec.
@@ -1205,26 +1220,35 @@ Host:         local0
         render_box_show(&mut out, &shown, "local", "local0").unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "\
-ID:           0199e0a0-0000-7000-8000-000000000002
-Name:         -
-Name origin:  written
-Entry:        -
-Type:         task
-Parent:       0199e0a0-0000-7000-8000-000000000001
-Project name: -
-Project:      /home/dev/proj
-State:        exited
-Reason:       exit
-Exit code:    0
-Signal:       -
-Disk:         -
-Identity:     unknown
-Provider:     local
-Host:         local0
+            format!(
+                "\
+ID:            0199e0a0-0000-7000-8000-000000000002
+Name:          -
+Name origin:   written
+Entry:         -
+Type:          task
+Parent:        0199e0a0-0000-7000-8000-000000000001
+Project:       /home/dev/proj
+State:         exited
+Reason:        exit
+Exit code:     0
+Signal:        -
+Disk:          -
+Created:       {created}
+Last activity: -
+Title:         -
+Address:       -
+Egress:        -
+Ports:         -
+Spec:          -
+Identity:      unknown
+Provider:      local
+Host:          local0
 Live execs:
   exec-1  detached  sleep 60
-"
+",
+                created = created_cell("0199e0a0-0000-7000-8000-000000000002")
+            )
         );
 
         // The argument to `min box show` finds the box the listing prints.
@@ -1545,20 +1569,29 @@ ID                                    TYPE     NAME   ENTRY  STATE            AD
         render_box_show(&mut out, &shown, "local-minvmd", "local-minvmd0").unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "\
-ID:           0199e0a0-0000-7000-8000-000000000001
-Name:         dev
-Name origin:  written
-Entry:        -
-Type:         session
-Parent:       -
-Project name: -
-Project:      /home/dev/proj
-State:        running
-Identity:     unknown
-Provider:     local-minvmd
-Host:         local-minvmd0
-"
+            format!(
+                "\
+ID:            0199e0a0-0000-7000-8000-000000000001
+Name:          dev
+Name origin:   written
+Entry:         -
+Type:          session
+Parent:        -
+Project:       /home/dev/proj
+State:         running
+Created:       {created}
+Last activity: -
+Title:         -
+Address:       -
+Egress:        -
+Ports:         -
+Spec:          -
+Identity:      unknown
+Provider:      local-minvmd
+Host:          local-minvmd0
+",
+                created = created_cell("0199e0a0-0000-7000-8000-000000000001")
+            )
         );
 
         let mut stopped = entry(
@@ -1580,11 +1613,11 @@ Host:         local-minvmd0
         let mut out = Vec::new();
         render_box_show(&mut out, &shown, "local", "local0").unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("State:        stopped\n"), "{text}");
-        assert!(text.contains("Signal:       9\n"), "{text}");
-        assert!(text.contains("Identity:     none\n"), "{text}");
+        assert!(text.contains("State:         stopped\n"), "{text}");
+        assert!(text.contains("Signal:        9\n"), "{text}");
+        assert!(text.contains("Identity:      none\n"), "{text}");
         assert!(
-            text.contains("Provider:     local\nHost:         local0\n"),
+            text.contains("Provider:      local\nHost:          local0\n"),
             "{text}"
         );
     }
@@ -1692,20 +1725,29 @@ ID                                    TYPE     NAME       ENTRY    STATE    ADDR
         render_box_show(&mut out, &shown, "local", "local0").unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "\
-ID:           0199e0a0-0000-7000-8000-000000000001
-Name:         proj-lint
-Name origin:  derived
-Entry:        lint
-Type:         task
-Parent:       -
-Project name: proj
-Project:      /home/dev/proj
-State:        running
-Identity:     none
-Provider:     local
-Host:         local0
-"
+            format!(
+                "\
+ID:            0199e0a0-0000-7000-8000-000000000001
+Name:          proj-lint
+Name origin:   derived
+Entry:         lint
+Type:          task
+Parent:        -
+Project:       proj (/home/dev/proj)
+State:         running
+Created:       {created}
+Last activity: -
+Title:         -
+Address:       -
+Egress:        -
+Ports:         -
+Spec:          -
+Identity:      none
+Provider:      local
+Host:          local0
+",
+                created = created_cell("0199e0a0-0000-7000-8000-000000000001")
+            )
         );
 
         let mut out = Vec::new();
@@ -1732,9 +1774,10 @@ Host:         local0
         let mut out = Vec::new();
         render_box_show(&mut out, &legacy, "local", "local0").unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("Name origin:  written\n"), "{text}");
-        assert!(text.contains("Entry:        -\n"), "{text}");
-        assert!(text.contains("Project name: -\n"), "{text}");
+        assert!(text.contains("Name origin:   written\n"), "{text}");
+        assert!(text.contains("Entry:         -\n"), "{text}");
+        // With no project name, Project shows the root alone.
+        assert!(text.contains("Project:       /home/dev/proj\n"), "{text}");
     }
 
     /// #3936: a box that Minimal 0.7 created has no stored spec. Once the
@@ -1763,21 +1806,29 @@ Host:         local0
         render_box_show(&mut out, &shown, "local", "local0").unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "\
-ID:           0199e0a0-0000-7000-8000-000000000001
-Name:         webapp
-Name origin:  written
-Entry:        default
-Type:         session
-Parent:       -
-Project name: webapp
-Project:      /home/dev/webapp
-Spec:         not stored (created before Minimal 0.8)
-State:        running
-Identity:     none
-Provider:     local
-Host:         local0
-"
+            format!(
+                "\
+ID:            0199e0a0-0000-7000-8000-000000000001
+Name:          webapp
+Name origin:   written
+Entry:         default
+Type:          session
+Parent:        -
+Project:       webapp (/home/dev/webapp)
+State:         running
+Created:       {created}
+Last activity: -
+Title:         -
+Address:       -
+Egress:        -
+Ports:         -
+Spec:          not stored (created before Minimal 0.8)
+Identity:      none
+Provider:      local
+Host:          local0
+",
+                created = created_cell("0199e0a0-0000-7000-8000-000000000001")
+            )
         );
 
         let typed = ShowBoxResponse {
@@ -1787,6 +1838,9 @@ Host:         local0
         let mut out = Vec::new();
         render_box_show(&mut out, &typed, "local", "local0").unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(!text.contains("Spec:"), "{text}");
+        // A box from 0.8 on has a `Spec:` line about its stored spec, never
+        // the pre-0.8 one.
+        assert!(!text.contains(SPEC_NOT_STORED), "{text}");
+        assert!(text.contains("\nSpec:          -\n"), "{text}");
     }
 }

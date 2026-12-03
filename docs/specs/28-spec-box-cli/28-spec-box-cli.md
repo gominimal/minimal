@@ -38,7 +38,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   <!-- the architecture's "The project name": a listing shows the project name as the box's project. Karl's ruling 2026-12-02 (gominimal/minimal#3937): the columns `min ls` showed join this table, and `min ls` delegates to `min box list --all`. TYPE follows ID. The project is the last column and reads `<name> (<root>)`, with the home directory written as `~`, so the path `min ls` showed stays. Parent, provider and host move to `-o wide`, which also shows the last activity, when the box's terminal last wrote output or else read input (ruling E). The title and the last activity come from the live attributes `min ls` read; they are not in the record. The address and the posture are NET-147's and NET-146's. The list shows no name origin, for space -->
   tier:     T0
   verify:   cargo nextest run -p minimal box_list_prints_columns_and_schema
-  - WHEN `min box list` writes a `"schema": "min/v1/box"` object THE SYSTEM SHALL include `loopback_address`, `egress_posture`, `host_ip_enforcement`, `title` and `last_activity` as the host reports them for the box, and `null` for each one the host does not report.
+  - WHEN `min box list` or `min box show` writes a `"schema": "min/v1/box"` object THE SYSTEM SHALL include `loopback_address`, `egress_posture`, `host_ip_enforcement`, `title` and `last_activity` as the host reports them for the box, and `null` for each one the host does not report.
     <!-- event-driven; gominimal/minimal#3937. The names are the ones `min ls --json` used, so a script that read them there reads them here. A daemon that predates the fields reports none, so all three are `null` -->
     tier:   T0
     verify: cargo nextest run -p minimal box_list_shows_project_address_and_egress
@@ -69,6 +69,14 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     <!-- event-driven; BOX-159 returns these fields and BOX-228 keeps the origin. No line says that a box took a number: a trailing `-<n>` on a derived name shows it -->
     tier:   T0
     verify: cargo nextest run -p minimal box_show_renders_project_entry_and_name_origin
+  - WHEN `min box show <box>` runs THE SYSTEM SHALL show the box's project as `min box list` shows it, when the box was created, its last activity and its title, its host loopback address, its egress posture as `min box list` shows it, the ports it declared and the ports it published at runtime, and whether the host stores its spec, naming `min box spec <box>` when it does.
+    <!-- event-driven; Karl's ruling 2026-12-02 (gominimal/minimal#3937). The address and posture are the facts NET-147 and NET-146 list. A read the host does not answer shows `-` for its part, and a failed read of the runtime ports says so after the declared ones. Ruling E: the creation time is the one the box's UUIDv7 id holds, so no record change is needed, and `-o json` writes it in RFC 3339 UTC. The last activity and the title are the live attributes `min box list -o wide` shows. There is no last-started time -->
+    tier:   T0
+    verify: cargo nextest run -p minimal box_show_names_address_egress_ports_and_spec
+  - WHEN `min box show --help` runs THE SYSTEM SHALL say what each value of `Name origin` and of `Identity` means.
+    <!-- event-driven; Karl's ruling 2026-12-02 (gominimal/minimal#3937) -->
+    tier:   T0
+    verify: cargo nextest run -p minimal box_show_help_explains_name_origin_and_identity
 
 - **BCLI-004** IF `min box rm` targets a running box without `--force` THEN THE SYSTEM SHALL report BOX-019's refusal with exit 2 naming `--force`.
   <!-- the refusal itself is BOX-019's -->
@@ -255,7 +263,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
        BOX-181: the type whose constraint holds `loadout_mode`, the key and the layer that set the other value, as BOX-061 names them. The expansion fails before any loadout is read.
        BOX-182: the file and the `ask` rule in the client's `[loadout-file-rules]` that met no terminal. The read is denied.
        BOX-183: the variable and both sources that set it to different resolved values, and the remedy of adding the variable to the `ignore` list of the user policy.
-       BOX-206: the file, the table that sets `vars` or `vars_lenient` as its own key, and the key, and to move the variables to `env_vars`.
+       BOX-206: the file, the table and the variable that two of its variable keys set to two different values. From the release that refuses `vars` and `vars_lenient`, the file, the key, and the hint that BOX-206 prints (owner ruling 2026-12-03, gominimal/minimal#3971).
        BOX-207: the variable and the file, and which characters a variable name can hold -->
   tier:     T0
   verify:   cargo nextest run -p minimal expansion_refusals_exit3_on_spec_and_create_verbs
@@ -360,8 +368,8 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     tier:   T0
     verify: cargo nextest run -p minimald no_hooks_box_runs_no_hook_on_resume_attach_detach_end
 
-- **BCLI-025** WHEN `min box show <box> --network` runs THE SYSTEM SHALL render the box's effective network policy: the ingress and egress rules in force, with the default a box gets where it declares none, and each dynamic ingress mapping the box published while it runs. Under `-o json` it SHALL write the one `min/v1/session-policy` document to stdout in place of the text. IF `-o yaml` comes with `--network` THEN THE SYSTEM SHALL refuse the command with exit 2 and look up no box.
-  <!-- amended by T55: the successor of `min session policy` (BCLI-042), so it renders the policy the gate enforces, not the stored `[network]` TOML section -->
+- **BCLI-025** WHEN `min box show <box> --network` runs THE SYSTEM SHALL render the box's effective network policy: the ingress and egress rules in force, with the default a box gets where it declares none, each dynamic ingress mapping the box published while it runs, and the names its egress refused (NET-172). Under `-o json` it SHALL write the one `min/v1/session-policy` document to stdout in place of the text. IF `-o yaml` comes with `--network` THEN THE SYSTEM SHALL refuse the command with exit 2 and look up no box.
+  <!-- amended by T55: the successor of `min session policy` (BCLI-042), so it renders the policy the gate enforces, not the stored `[network]` TOML section; amended by #3970: the refused names NET-172 records, which `box_show_network_lists_refused_names` pins in the text and the document -->
   tier:     T0
   verify:   cargo nextest run -p minimal box_show_network_renders_effective_policy
 

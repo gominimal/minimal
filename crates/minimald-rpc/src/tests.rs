@@ -1053,8 +1053,22 @@ fn effective_policy_reply_decodes_in_the_old_clients_strict_shape() {
         unaudited_listen_ports: Vec::new(),
         audit_log: None,
         shared_port_collisions: Vec::new(),
+        refused_names: Vec::new(),
+        refused_names_not_kept: 0,
     };
     assert_eq!(round_trip(&facts), facts);
+    let refused = BoxRuntimeFacts {
+        refused_names: vec![RefusedName {
+            name: "telemetry.example.com".to_string(),
+            query_type: "A".to_string(),
+            count: 3,
+            first_refused: 1_764_756_000,
+            last_refused: 1_764_756_060,
+        }],
+        refused_names_not_kept: 2,
+        ..facts.clone()
+    };
+    assert_eq!(round_trip(&refused), refused);
     let unaudited = BoxRuntimeFacts {
         unaudited_listen_ports: vec![3000, 3001],
         audit_log: Some("/state/audit/decisions.log".to_string()),
@@ -1063,7 +1077,9 @@ fn effective_policy_reply_decodes_in_the_old_clients_strict_shape() {
     assert_eq!(round_trip(&unaudited), unaudited);
     let empty = serde_json_lenient::to_string(&facts).expect("facts serialize");
     assert!(
-        !empty.contains("unaudited_listen_ports") && !empty.contains("audit_log"),
+        !empty.contains("unaudited_listen_ports")
+            && !empty.contains("audit_log")
+            && !empty.contains("refused_names"),
         "an empty unaudited list is omitted from the wire: {empty}"
     );
     match serde_json_lenient::from_str::<Errorable<BoxRuntimeFacts>>(
@@ -1089,6 +1105,8 @@ fn effective_policy_reply_decodes_in_the_old_clients_strict_shape() {
                 unaudited_listen_ports: Vec::new(),
                 audit_log: None,
                 shared_port_collisions: Vec::new(),
+                refused_names: Vec::new(),
+                refused_names_not_kept: 0,
             },
             "the facts this client knows decode beside a key it does not"
         ),

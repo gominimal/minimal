@@ -199,9 +199,10 @@ _Optional_
 `env_vars` sets environment variables in the tasks' runtime environment. Variables
 set here take precedence over any inherited from the stack.
 
-`env_vars` is the only key that sets a task's variables. A task that sets
-`vars` or `vars_lenient` fails with exit code 3, and the error names
-the file, the table and the key. Move the variables to `env_vars`. A name
+`env_vars` is the key that sets a task's variables. Release 0.8 reads a
+task's 0.7 `vars` as its `env_vars`, and prints a hint that names the task's
+table and the change. Release 0.9.0 and later refuse `vars` with exit code 3.
+See [Legacy tables](./minimal-dot-toml.md#legacy). A name
 holds only ASCII letters, digits and `_`, and does not start with a digit.
 
 A task's `env_vars` merges by name with the `env_vars` of
