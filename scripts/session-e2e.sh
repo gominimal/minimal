@@ -7961,8 +7961,20 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     fi
   done
 
+  # The box must run a command and have curl before any network probe, so
+  # an exec or setup failure fails the case and is never read as weather.
+  if ! mnl box exec "$pt_sid" -- sh -c 'command -v curl' >"$WORK/pt-curl.out" 2>"$WORK/pt-curl.err"; then
+    echo "::error::'min box exec $pt_sid -- sh -c \"command -v curl\"' failed: the box of e2e-pt-web cannot run a command, or has no curl, so its egress cannot be probed"
+    echo "--- stdout ---"; cat "$WORK/pt-curl.out" 2>/dev/null || true
+    echo "--- stderr ---"; cat "$WORK/pt-curl.err" 2>/dev/null || true
+    pt_cleanup
+    fail
+  fi
+
   # The type's egress is enforced in the last box: example.com answers
   # (three attempts), and only then must example.org fail at resolution.
+  # Only a resolve failure (curl 6) or a timeout (curl 28) of the allowed
+  # host is weather. Any other failure fails the case.
   pt_reached=""
   for pt_try in 1 2 3; do
     mnl box exec "$pt_sid" -- curl -fsS --max-time 30 -o /dev/null https://example.com \
@@ -7973,10 +7985,17 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
       pt_reached=1
       break
     fi
+    if [ "$pt_rc" -ne 6 ] && [ "$pt_rc" -ne 28 ]; then
+      echo "::error::the box of e2e-pt-web exited $pt_rc on https://example.com, which its type allows: not a resolve failure (6) or a timeout (28), so not weather"
+      cat "$WORK/pt-com.err" 2>/dev/null || true
+      pt_cleanup
+      fail
+    fi
     [ "$pt_try" -lt 3 ] && sleep "$((pt_try * 3))"
   done
+  pt_enforced=""
   if [ -z "$pt_reached" ]; then
-    echo "::warning::the box of e2e-pt-web could not reach https://example.com, which its type allows, in 3 attempts; the refusal of example.org is skipped as weather"
+    echo "::warning::the box of e2e-pt-web could not resolve or reach https://example.com, which its type allows, in 3 attempts (last exit $pt_rc); the refusal of example.org is skipped as weather"
     cat "$WORK/pt-com.err" 2>/dev/null || true
   else
     mnl box exec "$pt_sid" -- curl -fsS --max-time 10 -o /dev/null https://example.org \
@@ -7993,9 +8012,14 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
       fail
     fi
     echo "the box of e2e-pt-web: https://example.com reachable, https://example.org refused at resolution (exit 6)"
+    pt_enforced=1
   fi
   pt_cleanup
-  echo "project Box Type network proof OK (min session start and min box start start an entry of a type that extends session; its box takes the type's defaults.network)"
+  if [ -n "$pt_enforced" ]; then
+    echo "project Box Type network proof OK (min session start and min box start start an entry of a type that extends session; its box takes the type's defaults.network, and the box enforces it)"
+  else
+    echo "project Box Type network proof INCOMPLETE (both verbs start the entry and its policy names the type's egress; enforcement unverified: example.com did not answer, skipped as weather)"
+  fi
   echo "::endgroup::"
   fi
 fi

@@ -4134,6 +4134,20 @@ const NETSESS_PROJECT: &str = "[box_types.netsess]\nextends = \"session\"\n\n\
     [box_types.netsess.defaults.network.egress]\nallow_dns_hosts = [\"t.example\"]\n\n\
     [boxes.web]\ntype = \"netsess\"\n";
 
+/// The text of `error`, a refusal of an entry whose type does not resolve:
+/// an invalid `minimal.toml` that carries the Box Type error, exit 3.
+fn box_type_refusal(error: &anyhow::Error) -> String {
+    let invalid = error
+        .downcast_ref::<crate::ProjectFileInvalid>()
+        .unwrap_or_else(|| panic!("an invalid minimal.toml: {error:#}"));
+    assert!(
+        matches!(invalid.error, mfile::Error::BoxType(_)),
+        "{error:#}"
+    );
+    assert_eq!(invalid.error.exit_code(), Some(3), "{error:#}");
+    invalid.to_string()
+}
+
 /// The refusal of a start by `verb` of `entry` in the project `toml`.
 fn refused_start(verb: StartVerb, toml: &str, entry: &str) -> StartEntryRefusal {
     let error = plan_start(&typed_start(verb, Some(entry)), &start_entries(toml), true)
@@ -4207,54 +4221,81 @@ fn project_type_entry_starts_by_its_root() {
         "Cannot start check as a session. Its entry in minimal.toml has the type \"ci\"."
     );
 
-    // Any other root, and a type with no root, is refused by `min box
-    // start` with exit 2.
-    for (toml, entry, text) in [
+    // Another built-in root is refused by `min box start` with exit 2.
+    for (toml, text) in [
         (
             "[box_types.helper]\nextends = \"agent\"\n\n[boxes.bot]\ntype = \"helper\"\n",
-            "bot",
             "Cannot start bot. Its entry in minimal.toml has the type \"helper\", which \
              extends the built-in type \"agent\". min box start starts only entries whose type \
              is session or task, or a [box_types] type that extends one of them.",
         ),
         (
             "[boxes.bot]\ntype = \"agent\"\n",
-            "bot",
             "Cannot start bot. Its entry in minimal.toml has the type \"agent\". min box \
              start starts only entries whose type is session or task, or a [box_types] type \
              that extends one of them.",
         ),
-        (
-            "[sessions.default]\n\n[boxes.odd]\ntype = \"nope\"\n",
-            "odd",
-            "Cannot start odd. Its entry in minimal.toml has the type \"nope\", which does \
-             not resolve to a built-in type. min box start starts only entries whose type is \
-             session or task, or a [box_types] type that extends one of them. Run min type \
-             list to check the types in minimal.toml.",
-        ),
-        (
-            "[box_types.loop]\nextends = \"loop\"\n\n[boxes.odd]\ntype = \"loop\"\n",
-            "odd",
-            "Cannot start odd. Its entry in minimal.toml has the type \"loop\", which does \
-             not resolve to a built-in type. min box start starts only entries whose type is \
-             session or task, or a [box_types] type that extends one of them. Run min type \
-             list to check the types in minimal.toml.",
-        ),
-        (
-            "[boxes.bare]\n",
-            "bare",
-            "Cannot start bare. Its entry in minimal.toml has no type. min box start starts \
-             only entries whose type is session or task, or a [box_types] type that extends \
-             one of them. Set type = \"session\" or type = \"task\" in [boxes.bare].",
-        ),
     ] {
-        let refusal = refused_start(StartVerb::Box, toml, entry);
+        let refusal = refused_start(StartVerb::Box, toml, "bot");
         assert!(
             matches!(refusal, StartEntryRefusal::UnsupportedType { .. }),
             "{toml}: {refusal:?}"
         );
         assert_eq!(refusal.exit_code(), 2, "{toml}");
         assert_eq!(refusal.to_string(), text, "{toml}");
+    }
+
+    // A type that does not resolve, and a missing type, are invalid
+    // configuration: both verbs refuse with the Box Type error, exit 3. A
+    // broken type fails only its own entries: `web`, of the valid type
+    // `netsess` beside it, still starts.
+    let broken = format!(
+        "{NETSESS_PROJECT}\n[box_types.loop]\nextends = \"loop\"\n\n\
+         [box_types.orphan]\nextends = \"nope\"\n\n\
+         [boxes.cyc]\ntype = \"loop\"\n\n[boxes.orph]\ntype = \"orphan\"\n\n\
+         [boxes.odd]\ntype = \"nope\"\n\n[boxes.bare]\n"
+    );
+    let entries = start_entries(&broken);
+    for (entry, text) in [
+        (
+            "cyc",
+            "Cannot start the box: the project's minimal.toml does not load: \
+             `[box_types.loop]` extends itself through `loop` -> `loop`. Change one \
+             `extends` so that the chain ends at a built-in type.",
+        ),
+        (
+            "orph",
+            "Cannot start the box: the project's minimal.toml does not load: \
+             `[box_types.orphan]` extends `nope`, which is not a built-in type and not \
+             in `[box_types]`.",
+        ),
+        (
+            "odd",
+            "Cannot start the box: the project's minimal.toml does not load: \
+             `[boxes.odd]` has the type `nope`, which is not a built-in type and not in \
+             `[box_types]`.",
+        ),
+        (
+            "bare",
+            "Cannot start the box: the project's minimal.toml does not load: \
+             `[boxes.bare]` sets no `type`. Set `type` to `session`, `task` or a type in \
+             `[box_types]`.",
+        ),
+    ] {
+        for verb in [StartVerb::Box, StartVerb::Session] {
+            let error = plan_start(&typed_start(verb, Some(entry)), &entries, true)
+                .expect_err("an unresolved type is refused");
+            assert_eq!(box_type_refusal(&error), text, "{verb:?} {entry}");
+        }
+    }
+    for verb in [StartVerb::Box, StartVerb::Session] {
+        assert!(
+            matches!(
+                plan_start(&typed_start(verb, Some("web")), &entries, true),
+                Ok(StartPlan::Session { ref entry, .. }) if entry == "web"
+            ),
+            "{verb:?}: the valid entry beside the broken types starts"
+        );
     }
 }
 
@@ -4800,25 +4841,21 @@ fn session_start_without_entry_blocked_default_exit2_names_fix() {
          to minimal.toml, or rename the entry \"default\"."
     );
 
-    // An entry of a project Box Type can be a session, so it can block the
-    // implicit default too. The client cannot tell, so both verbs refuse
-    // with exit 2, and neither starts `default`.
+    // An entry whose type does not resolve could be a session, so it can
+    // block the implicit default too. It is invalid configuration, so both
+    // verbs refuse with its Box Type error, exit 3, and neither starts
+    // `default`.
     let entries = start_entries("[boxes.dev]\ntype = \"mydev\"\n");
     for verb in [StartVerb::Session, StartVerb::Box] {
         for typed in [None, Some("default")] {
             let error = plan_start(&typed_start(verb, typed), &entries, true)
-                .expect_err("a project Box Type is refused");
-            assert_eq!(
-                error.downcast_ref::<SessionEntryUndecided>(),
-                Some(&SessionEntryUndecided::TypeUnresolved {
-                    name: "dev".into(),
-                    box_type: Some("mydev".into()),
-                }),
+                .expect_err("an unresolved type is refused");
+            assert!(
+                box_type_refusal(&error).contains("`[boxes.dev]` has the type `mydev`"),
                 "{verb:?} {typed:?}: {error:#}"
             );
         }
     }
-    assert_eq!(SessionEntryUndecided::EXIT_CODE, 2);
 
     // The refusal applies only when the pick must count the entries. An
     // explicit `default` entry, or a typed entry, needs no unresolved type.
@@ -4868,13 +4905,10 @@ fn session_start_without_entry_blocked_default_exit2_names_fix() {
         "{refusal:?}"
     );
     assert_eq!(refusal.exit_code(), 4);
-    // A typed entry whose own type is unresolved still refuses, exit 2.
+    // A typed entry whose own type is unresolved still refuses, exit 3.
     let error = pick_session_start_entry(&entries, Some("dev")).expect_err("type unresolved");
     assert!(
-        matches!(
-            error.downcast_ref::<SessionEntryUndecided>(),
-            Some(SessionEntryUndecided::TypeUnresolved { name, .. }) if name == "dev"
-        ),
+        box_type_refusal(&error).contains("`[boxes.dev]` has the type `mydev`"),
         "{error:#}"
     );
 }
@@ -21625,9 +21659,15 @@ async fn box_spec_bare_reads_defaults_network_bep_project_type_refuses() {
         .expect_err("an unresolved type keeps the refusal");
     assert!(
         matches!(
-            error.downcast_ref::<crate::SessionEntryUndecided>(),
-            Some(crate::SessionEntryUndecided::TypeUnresolved { name, .. }) if name == "default"
+            error.downcast_ref::<crate::SpecFileInvalid>(),
+            Some(crate::SpecFileInvalid {
+                error: mfile::Error::BoxType(_)
+            })
         ),
+        "{error:#}"
+    );
+    assert!(
+        format!("{error:#}").contains("`[boxes.default]` has the type `mydev`"),
         "{error:#}"
     );
     assert!(!format!("{error:#}").contains("steering"), "{error:#}");

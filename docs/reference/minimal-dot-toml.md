@@ -321,7 +321,10 @@ This release starts a box only from an entry whose type is `session` or
 `[box_types]` type starts as the type it extends, and its box takes the
 type's `defaults`, its `network` among them. So `min session start` and
 `min box start` start an entry whose type extends `session`.
-`min box start` refuses any other entry with exit code 2.
+`min box start` refuses an entry of another built-in type, or of a type
+that extends one, with exit code 2. An entry whose type does not resolve,
+or that has no `type`, is invalid configuration: a start refuses it with
+exit code 3.
 `min box start` also refuses a `[boxes.<name>]` entry with `type = "task"`
 with exit code 2. Declare that task in `[tasks.<name>]` instead. A
 `[boxes.<name>]` entry of a type that extends `task` is refused the same

@@ -1481,8 +1481,8 @@ mod tests {
             (
                 StartEntryRefusal::UnsupportedType {
                     entry: entry(),
-                    box_type: Some("agent".to_owned()),
-                    root: Some("agent"),
+                    box_type: "agent".to_owned(),
+                    root: "agent",
                 },
                 2,
             ),

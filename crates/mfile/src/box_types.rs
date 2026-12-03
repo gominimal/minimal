@@ -483,6 +483,79 @@ impl BoxTypes {
     }
 }
 
+/// The project's Box Types, each read on its own, for resolving one entry's
+/// built-in root (BOX-059). [`BoxTypes::from_file`] fails a file as a whole
+/// on its first broken type. Here a broken type fails only the entries
+/// whose type chain reaches it, so an entry of a valid type keeps its root
+/// beside a broken one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EntryRoots {
+    /// Every type that reads.
+    types: BoxTypes,
+    /// The read error of each type that does not read, by name.
+    broken: BTreeMap<String, BoxTypeError>,
+    /// The error of a `[box_types]` that is not a table.
+    table: Option<BoxTypeError>,
+}
+
+impl EntryRoots {
+    /// Reads each `[box_types.<name>]` of a parsed `minimal.toml`.
+    #[must_use]
+    pub fn from_file(doc: &toml::Table) -> Self {
+        let mut roots = Self::default();
+        match doc.get(BOX_TYPES_TABLE).map(toml::Value::as_table) {
+            None => {}
+            Some(None) => roots.table = Some(BoxTypeError::NotATable(None)),
+            Some(Some(table)) => {
+                for (name, value) in table {
+                    match read_type(name, value) {
+                        Ok(project) => {
+                            roots.types.project.insert(name.clone(), project);
+                        }
+                        Err(error) => {
+                            roots.broken.insert(name.clone(), error);
+                        }
+                    }
+                }
+            }
+        }
+        roots
+    }
+
+    /// The built-in root of `entry`'s type.
+    ///
+    /// # Errors
+    ///
+    /// The [`BoxTypeError`] of an entry with no type, of a type that is not
+    /// built in and not declared, and of a type whose chain does not reach a
+    /// built-in root: a cycle, an `extends` that names no type, a type that
+    /// does not read, or a constraint that loosens its parent's.
+    pub fn root(&self, entry: &BoxEntry) -> Result<&'static str, BoxTypeError> {
+        if let Some(root) = entry.box_type.as_deref().and_then(builtin) {
+            return Ok(root);
+        }
+        if let Some(error) = &self.table
+            && entry.box_type.is_some()
+        {
+            return Err(error.clone());
+        }
+        if let Some(error) = entry.box_type.as_deref().and_then(|t| self.broken.get(t)) {
+            return Err(error.clone());
+        }
+        match self.types.resolve_entry(entry) {
+            Ok(resolved) => Ok(resolved.root),
+            // The chain reaches a type that does not read: its own error
+            // says why.
+            Err(BoxTypeError::UnknownExtends { name, extends }) => Err(self
+                .broken
+                .get(&extends)
+                .cloned()
+                .unwrap_or(BoxTypeError::UnknownExtends { name, extends })),
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// Checks that each type of a chain, root first, only narrows the
 /// constraints of the type before it (BOX-156).
 fn check_narrowing(chain: &[(String, toml::Table)]) -> Result<(), BoxTypeError> {
