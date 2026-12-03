@@ -2330,21 +2330,6 @@ pub(crate) fn effective_policy_reply(
     }
 }
 
-/// `GetEffectiveSessionPolicy`: the same record
-/// [`serve_get_session_policy`] serves, with the egress half resolved to what
-/// the gate enforces — the answer `min session policy` renders (NET-075).
-///
-/// Resolved here rather than in the client because the inputs are this
-/// daemon's own facts: the rollout phase its build ships
-/// ([`boxes::EGRESS_DEFAULT_PHASE`]) and its opt-out flag (NET-077). An
-/// own-address box with no `egress` section answers `deny_all` with the
-/// default in force (NET-074) and `allow_all` behind the opt-out; a declared
-/// section answers as the gate resolves it — the lists it declared
-/// verbatim, and under the in-force default, on a box of any network mode,
-/// a destination list it left absent present and empty, the wire meaning
-/// being "what this box is held to", never "what it wrote"; the strict
-/// declaration the record holds is never rewritten to say any of this, and
-/// `GetSessionPolicy` is the reply that echoes it.
 /// The record id of the box that `id` names: its `box_id` first, its
 /// record id second, as [`crate::box_manager::BoxManagerHandle::record_ids`]
 /// resolves a listed id (gominimal/arch Addressing). An id no record names
@@ -2360,6 +2345,21 @@ async fn record_id_of(
     Ok(ids.first().copied().unwrap_or(id))
 }
 
+/// `GetEffectiveSessionPolicy`: the same record
+/// [`serve_get_session_policy`] serves, with the egress half resolved to what
+/// the gate enforces — the answer `min session policy` renders (NET-075).
+///
+/// Resolved here rather than in the client because the inputs are this
+/// daemon's own facts: the rollout phase its build ships
+/// ([`boxes::EGRESS_DEFAULT_PHASE`]) and its opt-out flag (NET-077). An
+/// own-address box with no `egress` section answers `deny_all` with the
+/// default in force (NET-074) and `allow_all` behind the opt-out; a declared
+/// section answers as the gate resolves it — the lists it declared
+/// verbatim, and under the in-force default, on a box of any network mode,
+/// a destination list it left absent present and empty, the wire meaning
+/// being "what this box is held to", never "what it wrote"; the strict
+/// declaration the record holds is never rewritten to say any of this, and
+/// `GetSessionPolicy` is the reply that echoes it.
 async fn serve_get_effective_session_policy(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
