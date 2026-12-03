@@ -268,11 +268,13 @@ case "${1:-}" in
         fi
         if [ -f "$HOME/sessions.live" ] && [ -s "$HOME/sessions.ids" ]; then
             # The ids in $HOME/sessions.ids, each a running box, with a
-            # build box whose id is null beside them.
+            # stopped box (a stopped VM's) and a build box whose id is null
+            # beside them: neither is a live session.
             printf '['
             while read -r _sid; do
                 printf '\n  {\n    "id": "%s",\n    "state": "running"\n  },' "$_sid"
             done <"$HOME/sessions.ids"
+            printf '\n  {\n    "id": "stopped-on-a-stopped-vm",\n    "state": "stopped"\n  },'
             printf '\n  {\n    "id": null,\n    "state": "running"\n  }\n]\n'
         elif [ -f "$HOME/sessions.live" ]; then
             printf '[\n  {\n    "id": "session-alpha",\n    "state": "running"\n  }\n]\n'

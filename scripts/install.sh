@@ -1266,17 +1266,25 @@ pre_swap_sessions=
 # listed_box_ids prints the id of every box the installed min lists, one per
 # line. A min from 0.7 or from the 0.8 development line before #3937 has
 # `min ls --raw`. A later one removed it, so its ids come from
-# `min box list --all -o json`, which writes each object's keys one per line:
-# a line that starts with `"id": "` holds a box's id. A build box's id is
-# null, and a string value cannot start a line, so neither is read as an id.
-# Fails when neither listing works.
+# `min box list --all -o json`, kept to the running boxes, since the consent
+# covers live sessions: a stopped box on a stopped VM is in that listing and
+# in no question the user answered. The JSON writes each object's keys one
+# per line, an object opening and closing at two spaces: a line that starts
+# with `"id": "` holds a box's id, and `"state": "running"` marks it live. A
+# build box's id is null, and a string value cannot start a line, so neither
+# is read as an id. Fails when neither listing works.
 listed_box_ids() {
     if _ids="$("$bindir/min" ls --raw 2>/dev/null </dev/null)"; then
         printf '%s\n' "$_ids"
         return 0
     fi
     _json="$("$bindir/min" box list --all -o json 2>/dev/null </dev/null)" || return 1
-    printf '%s\n' "$_json" | sed -n 's/^ *"id": *"\([^"]*\)".*$/\1/p'
+    printf '%s\n' "$_json" | awk '
+        /^  \{/ { id = ""; running = 0 }
+        /^ *"id": *"/ { id = $0; sub(/^ *"id": *"/, "", id); sub(/".*$/, "", id) }
+        /^ *"state": *"running"/ { running = 1 }
+        /^  \}/ { if (id != "" && running) print id }
+    '
 }
 stop_running_daemon() {
     [ "$daemon_stop_tried" -eq 0 ] || return 0
