@@ -142,7 +142,8 @@ pub(crate) fn uninstall_on(
         writeln!(
             err,
             "min uninstall: {problem}, so it is not run as root. Reinstall the package to \
-             put it back, or remove the package through your MDM."
+             put it back, or install the uninstaller package, minimal-uninstall-<version>.pkg, \
+             which brings its own copy of the script (an MDM can push it)."
         )?;
         return Ok(1);
     }
@@ -559,6 +560,7 @@ mod tests {
                 err.contains("it is writable, so it is not run as root"),
                 "{err}"
             );
+            assert!(err.contains("minimal-uninstall-<version>.pkg"), "{err}");
             assert!(host.asked.is_empty() && host.ran.is_empty());
         }
     }

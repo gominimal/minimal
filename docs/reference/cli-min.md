@@ -1136,7 +1136,9 @@ even as root. Everything else is gone. Run the command the removal printed
 from a Terminal that has Full Disk Access, or push the uninstaller through
 your MDM agent. Before it runs anything as root, the command checks that the
 uninstaller and each directory above it belong to root and that no group or
-other user can write them, and refuses with exit 1 when one does not.
+other user can write them, and refuses with exit 1 when one does not. The
+refusal names the uninstaller package, `minimal-uninstall-<version>.pkg`,
+which brings its own copy of the script.
 
 With no terminal, or with `--no-input`, it refuses with exit 2 unless
 `--yes` is given, and then runs `sudo -n -v` and `sudo -n`, which fails rather than asks
