@@ -368,22 +368,15 @@ impl BoxTypeError {
     }
 }
 
-/// The message, with every control character in a name or key that
-/// `minimal.toml` wrote printed as its escape, so a hostile type name cannot
-/// move the cursor or rewrite the refusal it is printed in.
+/// The message, with every control character and every invisible format
+/// character (a bidi override, a zero-width character) in a name or key that
+/// `minimal.toml` wrote printed as its escape ([`boxes::terminal::printable`]),
+/// so a hostile type name cannot move the cursor or reorder the refusal.
 impl fmt::Display for BoxTypeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use fmt::Write as _;
         let mut raw = String::new();
         self.write_raw(&mut raw)?;
-        for c in raw.chars() {
-            if c.is_control() {
-                write!(f, "{}", c.escape_default())?;
-            } else {
-                f.write_char(c)?;
-            }
-        }
-        Ok(())
+        f.write_str(&boxes::terminal::printable(&raw))
     }
 }
 
@@ -813,6 +806,11 @@ mod tests {
             "`[box_types.evil\\u{1b}[2J]` extends `nope`, which is not a built-in type and not \
              in `[box_types]`."
         );
+        let bidi = BoxTypeError::UnknownExtends {
+            name: "ok\u{202e}gnp".to_owned(),
+            extends: "nope".to_owned(),
+        };
+        assert!(bidi.to_string().contains("ok\\u{202e}gnp"), "{bidi}");
     }
 
     use proptest::prelude::*;
