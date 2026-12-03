@@ -57,8 +57,13 @@ async fn run() -> ExitCode {
 
     // Parse before installing the subscriber, so the shell completion handler can
     // be configured to log to stderr instead of stdout.
-    let cli = minimal::Cli::try_parse()
-        .unwrap_or_else(|err| minimal::with_retired_command_hint(err).exit());
+    let cli = minimal::Cli::try_parse().unwrap_or_else(|err| {
+        let args: Vec<String> = std::env::args_os()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        minimal::with_retired_command_hint(err, &args).exit()
+    });
     minimal::theme::install();
 
     // Publish `--vm` before any path resolution, so the socket, the state dir,
@@ -365,6 +370,10 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     // BCLI-005: `min box prune` off a terminal without `--yes`.
     if e.downcast_ref::<minimal::PruneNeedsYes>().is_some() {
         return minimal::PruneNeedsYes::EXIT_CODE;
+    }
+    // `min uninstall` of the macOS package off a terminal without `--yes`.
+    if e.downcast_ref::<minimal::UninstallNeedsYes>().is_some() {
+        return minimal::UninstallNeedsYes::EXIT_CODE;
     }
     // BCLI-029: a start off a terminal of an entry with a terminal.
     if e.downcast_ref::<minimal::StartNeedsTerminal>().is_some() {
@@ -748,7 +757,7 @@ fn machine_output_mode(cli: &minimal::Cli) -> bool {
         // `min/v1/error` object (BCLI-001).
         Some(minimal::Command::Box(minimal::BoxArgs {
             command: minimal::BoxCommand::List(args),
-        })) => args.output.is_some(),
+        })) => args.output == Some(minimal::BoxListOutputFormat::Json),
         // BCLI-016: a `min box events -o jsonl` failure is one
         // `min/v1/error` object too.
         Some(minimal::Command::Box(minimal::BoxArgs {
@@ -1830,6 +1839,23 @@ mod tests {
         };
         let e = anyhow::Error::new(refused).context("activating the session");
         assert_eq!(failure_exit_code(&e), 3);
+    }
+
+    /// `min uninstall` of the macOS package off a terminal without `--yes`
+    /// ends with exit 2, as a refused prune does, and the text names `--yes`.
+    #[test]
+    fn uninstall_off_tty_needs_yes_exits_2() {
+        let e = anyhow::Error::new(minimal::UninstallNeedsYes);
+        assert_eq!(failure_exit_code(&e), 2);
+        let mut stderr = Vec::new();
+        let code = answer_failure(&e, false, false, None, &mut stderr);
+        assert_eq!(code, ExitCode::from(2));
+        assert!(
+            String::from_utf8(stderr)
+                .unwrap()
+                .contains("Pass --yes to confirm"),
+            "the refusal names --yes"
+        );
     }
 
     /// BCLI-005: `min box prune` off a terminal without `--yes` ends with

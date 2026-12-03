@@ -117,7 +117,7 @@ jobs:
               run: ./scripts/kani.sh
 
     # The network kernel's default set, as scripts/kani-netcore-harnesses.txt
-    # names it (104 harnesses), four at a time
+    # names it, four at a time
     # (scripts/kani.sh). Beside the job above, not after it.
     kani-netcore:
         needs: [changes]

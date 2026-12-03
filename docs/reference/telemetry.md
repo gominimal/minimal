@@ -105,7 +105,9 @@ so trust both. They never enter a VM or a box.
 
 The OpenTelemetry library reads other standard variables too, such as
 `OTEL_RESOURCE_ATTRIBUTES` and the batch settings. They apply to `min` and
-to the daemons on your machine once telemetry is on.
+to the daemons on your machine once telemetry is on. Your
+`OTEL_RESOURCE_ATTRIBUTES` labels also reach the records of a daemon in a
+microVM, within the limits below.
 
 ### Sessions in a microVM
 
@@ -125,6 +127,29 @@ forwards the record. Both the spool copy and the records in your collector
 carry these attributes. Use `minimal.vm` to tell VMs apart in the
 collector. `min bug` collects that directory beside the host's spool. The guest daemon keeps its own spool on
 the VM's state volume as well.
+
+After those two attributes, `minvmd` adds the labels from your
+`OTEL_RESOURCE_ATTRIBUTES`, so a guest record carries the same labels as a
+record from your machine. The guest never receives them. A label is left
+out when:
+
+- its key is in `minimal.*`, or is one the guest's own records set
+  (`service.name`, `service.instance.id`, `service.version`, `os.type`,
+  `host.arch`, `process.pid`);
+- its key has a character other than a letter, a digit, `.`, `_` or `-`,
+  or is longer than 128 bytes;
+- its value has a character other than printable ASCII, or is longer than
+  256 bytes;
+- its key or its value looks like a credential, by the rules `min bug`
+  masks by.
+
+At most 16 labels are added, and at most 1 KiB of them as written in a
+record. The first label past 1 KiB ends the set. When a label is left out,
+`minvmd` logs one line with the counts when the first guest connects, which
+is when it reads the labels; until then there is no such line, and
+`host_attr_bytes` reads 0. The labels count toward
+the VM's limit below, so keep them few and short: `host_attr_bytes` in the
+`guest telemetry door counts` line is what they add to every record.
 
 A VM's records may use up to 64 KiB a second of that path, after a 4 MiB
 burst, counted as the larger of what the guest sent and what `minvmd`

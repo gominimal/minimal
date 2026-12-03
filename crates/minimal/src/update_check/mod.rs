@@ -151,8 +151,9 @@ pub fn under_installer(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool
 }
 
 /// The commands that do not trigger the check: the check itself, the
-/// completion machinery (hot path, non-interactive, per keystroke), and
-/// `min version`, which must print only its own output.
+/// completion machinery (hot path, non-interactive, per keystroke),
+/// `min version`, which must print only its own output, and `min
+/// uninstall`, which makes no network call.
 pub fn skip_for(command: &Option<crate::cli::Command>) -> bool {
     use crate::cli::Command;
     matches!(
@@ -162,6 +163,7 @@ pub fn skip_for(command: &Option<crate::cli::Command>) -> bool {
                 | Command::Completions(_)
                 | Command::CompleteSessionStr(_)
                 | Command::Version
+                | Command::Uninstall(_)
         )
     )
 }

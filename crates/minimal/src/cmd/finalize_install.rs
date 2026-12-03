@@ -441,11 +441,22 @@ pub async fn cmd_finalize_install(
         eprint!("{}", run_report(&plan, &after));
         exit(status.code().unwrap_or(1));
     }
+    print!("{}", installed_lines(&plan));
     print!(
         "{}",
         closing_lines(plan.installs_other_items(), plan.adds_kvm_group())
     );
     Ok(())
+}
+
+/// The lines a completed run prints before its closing lines: one `✓` line
+/// for each item the script carried, in the form [`run_report`] gives an
+/// installed item. The script is `set -e` and carries every missing item,
+/// so an exit of 0 means each one's step ran (#3939).
+pub(crate) fn installed_lines(ran: &Plan) -> String {
+    ran.missing()
+        .map(|item| format!("  ✓ {}: installed\n", item.label))
+        .collect()
 }
 
 /// What a run whose script stopped with an error reports: one line per
@@ -809,11 +820,29 @@ async fn names_item_on_this_host(global: &GlobalArgs) -> Item {
             // daemon, and never blocks the items the script can carry
             // without one.
             match hook_port_answering(detection.0.port, crate::resolver::answerer_bound_at).await {
-                Some(found) => found,
+                Some((port, bound)) => {
+                    // A reply on the port is the package's service only
+                    // while launchd holds the job; with it booted out, any
+                    // local program can take the port and answer.
+                    #[cfg(target_os = "macos")]
+                    if let Some(cause) = crate::resolver::answer_not_the_shared_services(port).await
+                    {
+                        return Item::cannot(NAMES_ID, NAMES_LABEL, cause);
+                    }
+                    (port, bound)
+                }
                 None => {
                     let cause = match held_no_channel {
                         Some(port) => crate::resolver::port_held_no_channel_warning(port),
-                        None => NO_PORT.to_string(),
+                        // A package install serves names from a system
+                        // service, not from this user's daemons: when that
+                        // service is installed and names get no answer, the
+                        // item says which of two causes it is. The hook's
+                        // port did not answer (the service is not running),
+                        // or the hook names no port and nothing was probed
+                        // (the resolver file is missing).
+                        None => crate::resolver::shared_service_silent_on_this_host(&detection.0)
+                            .unwrap_or_else(|| NO_PORT.to_string()),
                     };
                     return reinstall_or_waiting_over(
                         &detection,
@@ -2907,6 +2936,43 @@ mod tests {
         };
         assert!(both.adds_kvm_group() && both.installs_other_items());
         assert_eq!(closing(&both), format!("{PICKED_UP}\n{NEEDS_LOGIN}\n"));
+    }
+
+    /// #3939: a completed run names each item it installed with a `✓` line,
+    /// in the form a stopped run gives an installed item, and names none
+    /// that was already done.
+    #[test]
+    fn finalize_install_success_names_each_installed_item() {
+        let plan = Plan {
+            items: vec![
+                Item::done("names", "a done item"),
+                Item::missing(
+                    "range",
+                    "the loopback IPs boxes use",
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+                Item::missing(
+                    KVM_ID,
+                    "KVM access for the Linux VM provider",
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ),
+            ],
+        };
+        assert_eq!(
+            installed_lines(&plan),
+            "  ✓ the loopback IPs boxes use: installed\n  \
+             ✓ KVM access for the Linux VM provider: installed\n"
+        );
+        assert_eq!(
+            installed_lines(&Plan {
+                items: vec![done("names")]
+            }),
+            ""
+        );
     }
 
     /// `--undo` takes `--show` only with `--script`: `--undo --show` alone

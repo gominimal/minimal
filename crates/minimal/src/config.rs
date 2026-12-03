@@ -200,8 +200,8 @@ pub fn user_config_path(global: &GlobalArgs) -> PathBuf {
     resolve_minimal_config_dir(global).join("config.toml")
 }
 
-/// What [`write_store_rule`] changed: the file it wrote, after any
-/// symlink, with its bytes before and after the write.
+/// What [`write_store_rule`] or [`remove_store_rule`] changed: the file it
+/// wrote, after any symlink, with its bytes before and after the write.
 /// [`restore_config`] puts the old bytes back.
 #[derive(Debug)]
 pub struct ConfigSnapshot {
@@ -215,13 +215,44 @@ pub struct ConfigSnapshot {
 
 /// The file a write to `path` changes: the target when `path` is a
 /// symlink, so the rename keeps the link. A dangling link stays `path`.
-fn write_target(path: &Path) -> PathBuf {
-    match std::fs::symlink_metadata(path) {
+///
+/// # Errors
+///
+/// A file that is the organization configuration, by a symlink or by its
+/// own path: `min secret` changes only the user's rules.
+fn write_target(path: &Path) -> Result<PathBuf, anyhow::Error> {
+    write_target_outside(path, Path::new(ORGANIZATION_CONFIG_PATH))
+}
+
+/// [`write_target`], with the organization configuration at `organization`.
+fn write_target_outside(path: &Path, organization: &Path) -> Result<PathBuf, anyhow::Error> {
+    let file = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
         }
         _ => path.to_path_buf(),
+    };
+    // A file that does not exist yet is resolved by its directory, so a
+    // directory that links to the organization's is caught before the
+    // write creates the file there.
+    let resolved = |path: &Path| {
+        std::fs::canonicalize(path).unwrap_or_else(|_| match (path.parent(), path.file_name()) {
+            (Some(dir), Some(name)) => {
+                std::fs::canonicalize(dir).map_or_else(|_| path.to_path_buf(), |dir| dir.join(name))
+            }
+            _ => path.to_path_buf(),
+        })
+    };
+    if resolved(&file) == resolved(organization) {
+        anyhow::bail!(
+            "`{}` is the organization configuration {}, and min secret changes only your own \
+             rules. Make `{}` a file of your own, and run the command again",
+            path.display(),
+            organization.display(),
+            path.display()
+        );
     }
+    Ok(file)
 }
 
 /// Write `rule` as the `[secret-store-rules.<id>]` rule of the client
@@ -239,7 +270,7 @@ pub fn write_store_rule(
     id: &str,
     rule: &boxes::core::bep::StoreRuleConfig,
 ) -> Result<ConfigSnapshot, anyhow::Error> {
-    let file = write_target(path);
+    let file = write_target(path)?;
     let before = match std::fs::read(&file) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -277,6 +308,72 @@ pub fn write_store_rule(
         before,
         written,
     })
+}
+
+/// Remove the `[secret-store-rules.<id>]` rule from the client
+/// configuration at `path` (`min secret rm`). Every other line of the file
+/// stays as it is, and a `[secret-store-rules]` table that the removal
+/// leaves empty goes too. The file is replaced in one rename, so a failed
+/// write leaves the old file. A symlinked file is written at its target.
+/// Returns the file as it was before, or `None` when there is no file or
+/// no rule for `id` in it, and nothing was written.
+///
+/// `confirmed` is the rule the person agreed to remove. The file is read
+/// again here, and a rule for `id` that differs from it stays: the file
+/// changed after the confirmation.
+///
+/// # Errors
+///
+/// A file that is not read or does not parse, a rule for `id` that differs
+/// from `confirmed`, or a write that fails, naming the path.
+pub fn remove_store_rule(
+    path: &Path,
+    id: &str,
+    confirmed: &boxes::core::bep::StoreRuleConfig,
+) -> Result<Option<ConfigSnapshot>, anyhow::Error> {
+    let file = write_target(path)?;
+    let before = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => anyhow::bail!("read `{}`: {e}", path.display()),
+    };
+    let text = std::str::from_utf8(&before)
+        .map_err(|e| anyhow::anyhow!("parse `{}`: {e}", path.display()))?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| anyhow::anyhow!("parse `{}`: {e}", path.display()))?;
+    let key = boxes::core::bep::STORE_RULES_TABLE;
+    let Some(table) = doc
+        .get_mut(key)
+        .and_then(toml_edit::Item::as_table_like_mut)
+    else {
+        return Ok(None);
+    };
+    if !table.contains_key(id) {
+        return Ok(None);
+    }
+    let current = toml::from_str::<toml::Table>(text)
+        .ok()
+        .and_then(|doc| doc.get(key)?.get(id).cloned())
+        .and_then(|rule| rule.try_into::<boxes::core::bep::StoreRuleConfig>().ok());
+    if current.as_ref() != Some(confirmed) {
+        anyhow::bail!(
+            "the rule for {id} in `{}` changed after you confirmed its removal. Run the \
+             command again to see the rule it holds now",
+            path.display()
+        );
+    }
+    table.remove(id);
+    if table.is_empty() {
+        doc.remove(key);
+    }
+    let written = doc.to_string().into_bytes();
+    write_config_bytes(&file, &written)?;
+    Ok(Some(ConfigSnapshot {
+        file,
+        before: Some(before),
+        written,
+    }))
 }
 
 /// `rule` as a TOML table, with the fields in the order the docs show.
@@ -324,7 +421,7 @@ pub fn restore_config(snapshot: &ConfigSnapshot) -> Result<(), anyhow::Error> {
     };
     if now.as_deref() != Some(snapshot.written.as_slice()) {
         anyhow::bail!(
-            "`{}` changed after min secret set wrote the rule, so it was left as it is",
+            "`{}` changed after min secret changed the rule, so it was left as it is",
             path.display()
         );
     }
@@ -564,6 +661,107 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "# mine\n");
     }
 
+    // A user configuration that is the organization's file, by a symlink
+    // or by its own path, is never written; an ordinary symlink is.
+    #[test]
+    fn write_target_refuses_the_organization_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let organization = dir.path().join("org.toml");
+        std::fs::write(&organization, "# org\n").unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&organization, &link).unwrap();
+        for path in [&link, &organization] {
+            let err = write_target_outside(path, &organization).expect_err("refused");
+            assert!(
+                format!("{err:#}").contains("organization configuration"),
+                "{err:#}"
+            );
+        }
+        let mine = dir.path().join("mine.toml");
+        std::fs::write(&mine, "# mine\n").unwrap();
+        let other = dir.path().join("other-link.toml");
+        std::os::unix::fs::symlink(&mine, &other).unwrap();
+        assert_eq!(
+            write_target_outside(&other, &organization).unwrap(),
+            std::fs::canonicalize(&mine).unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&organization).unwrap(), "# org\n");
+
+        // A user directory that links to the organization's directory, with
+        // no organization file yet, is refused before the file is created;
+        // a missing file in a directory of the user's own is not.
+        let org_dir = dir.path().join("etc-minimal");
+        std::fs::create_dir(&org_dir).unwrap();
+        let user_dir = dir.path().join("user-minimal");
+        std::os::unix::fs::symlink(&org_dir, &user_dir).unwrap();
+        let err = write_target_outside(&user_dir.join("config.toml"), &org_dir.join("config.toml"))
+            .expect_err("refused");
+        assert!(
+            format!("{err:#}").contains("organization configuration"),
+            "{err:#}"
+        );
+        assert!(!org_dir.join("config.toml").exists());
+        let own = dir.path().join("own");
+        std::fs::create_dir(&own).unwrap();
+        assert!(
+            write_target_outside(&own.join("config.toml"), &org_dir.join("config.toml")).is_ok()
+        );
+    }
+
+    // `min secret rm`: the last rule goes with its table, other settings
+    // stay, and a file or rule that is not there changes nothing.
+    #[test]
+    fn remove_store_rule_keeps_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let rule = boxes::core::bep::StoreRuleConfig {
+            store: None,
+            authorities: vec!["api.anthropic.com".into()],
+            header: Some("x-api-key".into()),
+            prefix: None,
+            basic_auth: None,
+            action: None,
+        };
+        assert!(remove_store_rule(&path, "claude", &rule).unwrap().is_none());
+        assert!(!path.exists());
+        let text = "provider = \"local\"\n\n[secret-store-rules.claude]\n\
+                    authorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\n";
+        std::fs::write(&path, text).unwrap();
+        assert!(remove_store_rule(&path, "other", &rule).unwrap().is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let snapshot = remove_store_rule(&path, "claude", &rule)
+            .unwrap()
+            .expect("removed");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "provider = \"local\"\n"
+        );
+        restore_config(&snapshot).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    // BEP-053: a rule that changed after the confirmation stays, and the
+    // file is not written.
+    #[test]
+    fn remove_store_rule_keeps_a_rule_changed_after_confirmation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let confirmed = boxes::core::bep::StoreRuleConfig {
+            store: None,
+            authorities: vec!["api.anthropic.com".into()],
+            header: Some("x-api-key".into()),
+            prefix: None,
+            basic_auth: None,
+            action: None,
+        };
+        let text = "[secret-store-rules.claude]\nstore = \"1password\"\n\
+                    authorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\n";
+        std::fs::write(&path, text).unwrap();
+        let err = remove_store_rule(&path, "claude", &confirmed).expect_err("changed");
+        assert!(format!("{err:#}").contains("changed after you confirmed its removal"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
     /// BEP-079: an edit made after the rule write is not lost by the
     /// restore. The restore refuses and names the file.
     #[test]
@@ -574,7 +772,7 @@ mod tests {
         let snapshot = write_store_rule(&path, "claude", &sample_rule()).unwrap();
         std::fs::write(&path, "# edited\n").unwrap();
         let err = restore_config(&snapshot).expect_err("the file changed");
-        assert!(format!("{err:#}").contains("changed after min secret set wrote the rule"));
+        assert!(format!("{err:#}").contains("changed after min secret changed the rule"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# edited\n");
     }
 }

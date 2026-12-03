@@ -379,35 +379,31 @@ pub(crate) const ANSWERER_PLIST_PATH: &str = "/Library/LaunchDaemons/dev.gominim
 /// walk. `/private/var/log` is root's with no group write on a stock
 /// macOS, which the walk requires and `/Library/Logs` does not give.
 #[cfg(any(test, target_os = "macos"))]
-pub(crate) const MACOS_ANSWERER_LOG_DIR: &str = "/private/var/log/minimal";
+pub(crate) const MACOS_ANSWERER_LOG_DIR: &str = minvmd::net::answerer_log::MACOS_LOG_DIR;
 
 /// The file the macOS answerer service's stdout and stderr go to
 /// (`StandardOutPath` and `StandardErrorPath`), and the file `min bug`
 /// collects. The step makes it the operator's, mode 0644, so the service
 /// and the size cap ([`ANSWERER_LOG_CAP_PLIST`]) both run as the operator.
 #[cfg(any(test, target_os = "macos"))]
-pub(crate) const MACOS_ANSWERER_LOG_PATH: &str = "/private/var/log/minimal/minzoned.log";
+pub(crate) const MACOS_ANSWERER_LOG_PATH: &str = minvmd::net::answerer_log::MACOS_LOG_PATH;
 
 /// The size past which the cap job cuts the log down
 /// ([`ANSWERER_LOG_KEEP_BYTES`]): 1 MiB.
 #[cfg(any(test, target_os = "macos"))]
-const ANSWERER_LOG_MAX_BYTES: u64 = 1024 * 1024;
+const ANSWERER_LOG_MAX_BYTES: u64 = minvmd::net::answerer_log::MAX_BYTES;
 
 /// What the cap job keeps of an oversized log: its last 256 KiB.
 #[cfg(any(test, target_os = "macos"))]
-const ANSWERER_LOG_KEEP_BYTES: u64 = 256 * 1024;
-
-/// How often the cap job runs, in seconds: hourly.
-#[cfg(any(test, target_os = "macos"))]
-const ANSWERER_LOG_CAP_INTERVAL_SECS: u32 = 3600;
+const ANSWERER_LOG_KEEP_BYTES: u64 = minvmd::net::answerer_log::KEEP_BYTES;
 
 /// launchd's job label for the log's size cap.
 #[cfg(any(test, target_os = "macos"))]
-const ANSWERER_LOG_CAP_LABEL: &str = "dev.gominimal.zone.logcap";
+const ANSWERER_LOG_CAP_LABEL: &str = minvmd::net::answerer_log::CAP_LABEL;
 
-/// The plist of the log's size cap ([`ANSWERER_LOG_CAP_TEMPLATE`]).
+/// The plist of the log's size cap ([`minvmd::net::answerer_log::cap_plist`]).
 #[cfg(any(test, target_os = "macos"))]
-const ANSWERER_LOG_CAP_PLIST_PATH: &str = "/Library/LaunchDaemons/dev.gominimal.zone.logcap.plist";
+const ANSWERER_LOG_CAP_PLIST_PATH: &str = minvmd::net::answerer_log::CAP_PLIST_PATH;
 
 /// The root-owned path the answerer program is copied to on Linux — never
 /// a user-writable binary, the same rule as [`MACOS_ANSWERER_PROGRAM_PATH`]'s
@@ -533,41 +529,6 @@ const ANSWERER_PLIST_TEMPLATE: &str = "\
 \t<key>RunAtLoad</key>
 \t<true/>
 \t<key>KeepAlive</key>
-\t<true/>
-</dict>
-</plist>
-";
-
-/// The launchd unit that keeps the answerer's log ([`MACOS_ANSWERER_LOG_PATH`])
-/// bounded. launchd has no size limit for `StandardOutPath`, and the
-/// service holds the file open for as long as it runs, so a rename-based
-/// rotation would leave it writing to the renamed file. launchd opens the
-/// log for append, so a cut in place is safe: every
-/// [`ANSWERER_LOG_CAP_INTERVAL_SECS`], a log over [`ANSWERER_LOG_MAX_BYTES`]
-/// is cut to its last [`ANSWERER_LOG_KEEP_BYTES`]. The job runs as the
-/// operator, who owns the log, never as root.
-///
-/// The script writes the body under a quoted heredoc, so nothing in it
-/// expands. `__SCRIPT__` is XML-escaped text.
-#[cfg(any(test, target_os = "macos"))]
-const ANSWERER_LOG_CAP_TEMPLATE: &str = "\
-<?xml version=\"1.0\" encoding=\"UTF-8\"?>
-<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
-<plist version=\"1.0\">
-<dict>
-\t<key>Label</key>
-\t<string>dev.gominimal.zone.logcap</string>
-\t<key>ProgramArguments</key>
-\t<array>
-\t\t<string>/bin/sh</string>
-\t\t<string>-c</string>
-\t\t<string>__SCRIPT__</string>
-\t</array>
-\t<key>UserName</key>
-\t<string>__OPERATOR__</string>
-\t<key>StartInterval</key>
-\t<integer>__INTERVAL__</integer>
-\t<key>RunAtLoad</key>
 \t<true/>
 </dict>
 </plist>
@@ -1597,36 +1558,34 @@ fn unit_program_argument(text: &str) -> Option<&str> {
 /// socket owner-only and the operator's when it exists — *and* the copy
 /// answers the probe with this daemon's version; custody failed, naming
 /// the first check that did not hold; protocol mismatch when the copy
-/// answers anything else, or nothing at all.
+/// answers anything else, or nothing at all. The macOS log checks
+/// ([`answerer_log_checks`]) come after the protocol, the bytes and the
+/// job: they fail on every install older than the log, and must not hide
+/// a copy that speaks an older protocol behind a custody failure, which
+/// `min finalize-install` does not reinstall while that copy holds the
+/// port ([`AnswererStep::reinstall_offered`]).
 ///
 /// Pure over the facts, so every check is unit-tested on every platform
 /// the suite runs on; the detection is the reader that gathers them
 /// ([`read_answerer_step`]).
 pub(crate) fn answerer_step_over(facts: &AnswererFacts, daemon: u32) -> AnswererStep {
+    answerer_step_over_with_log(facts, daemon, answerer_log_checks(facts))
+}
+
+/// [`answerer_step_over`] with the failed log check, if any, read
+/// beforehand ([`answerer_log_checks`]), so its order against the protocol,
+/// the bytes and the job is unit-tested on every platform the suite runs on.
+fn answerer_step_over_with_log(
+    facts: &AnswererFacts,
+    daemon: u32,
+    log_check: Option<String>,
+) -> AnswererStep {
     // Nothing at any path: the service is not installed, and no custody
     // question arises.
     if facts.program.is_none() && facts.units.iter().all(Option::is_none) {
         return AnswererStep::Absent;
     }
     let mut checks = Vec::new();
-    // The log the unit names: an install from before the unit kept a log
-    // is re-surfaced, so the step re-runs and adds it.
-    #[cfg(target_os = "macos")]
-    if facts.units.iter().all(Option::is_some)
-        && let Some(check) = answerer_log_check(facts.unit_log.as_deref())
-    {
-        checks.push(check);
-    }
-    // The log's size cap: a missing cap unit, one root does not own, or
-    // one that runs other arguments leaves the log without a bound, so
-    // the step re-runs and writes it again.
-    #[cfg(target_os = "macos")]
-    if facts.units.iter().all(Option::is_some)
-        && let Some(check) =
-            answerer_log_cap_check(facts.log_cap, facts.log_cap_arguments.as_deref())
-    {
-        checks.push(check);
-    }
     let mut walked = Vec::new();
     for path in std::iter::once(ANSWERER_PROGRAM_PATH)
         .chain(ANSWERER_UNIT_PATHS.iter().copied())
@@ -1793,13 +1752,37 @@ pub(crate) fn answerer_step_over(facts: &AnswererFacts, daemon: u32) -> Answerer
                     AnswererStep::CopyDiffers
                 }
                 _ if facts.job == AnswererJob::NotRunning => AnswererStep::NotRunning,
-                _ => AnswererStep::Installed,
+                _ => match log_check {
+                    Some(check) => AnswererStep::CustodyFailed {
+                        failed_check: check,
+                    },
+                    None => AnswererStep::Installed,
+                },
             },
         },
         Some(check) => AnswererStep::CustodyFailed {
             failed_check: check.clone(),
         },
     }
+}
+
+/// The first of the macOS unit's log checks that fails: the log the unit
+/// names, then the log's size cap. An install from before the unit kept a
+/// log, or before the cap, fails them, and the step re-runs and writes
+/// both. [`answerer_step_over`] reads them only once the copy speaks this
+/// daemon's protocol, matches the shipped bytes and runs, so an older
+/// install that also speaks an older protocol reads as the protocol
+/// mismatch it is (gominimal/minimal#3925). `None` on Linux, whose service
+/// keeps its output in the journal.
+fn answerer_log_checks(facts: &AnswererFacts) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if facts.units.iter().all(Option::is_some) {
+        return answerer_log_check(facts.unit_log.as_deref())
+            .or_else(|| answerer_log_cap_check(facts.log_cap, facts.log_cap_arguments.as_deref()));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = facts;
+    None
 }
 
 /// The check on the log the macOS unit names (`unit_log`, its
@@ -1871,7 +1854,8 @@ fn plist_string_array(text: &str, key: &str) -> Option<Vec<String>> {
     Some(values)
 }
 
-/// `text` with the five XML escapes [`xml_escape`] writes undone.
+/// `text` with the five XML escapes
+/// [`minvmd::net::answerer_log::xml_escape`] writes undone.
 #[cfg(any(test, target_os = "macos"))]
 fn xml_unescape(text: &str) -> String {
     text.replace("&lt;", "<")
@@ -1883,7 +1867,7 @@ fn xml_unescape(text: &str) -> String {
 
 /// The log paths whose directories the custody walk covers: the macOS log
 /// when the unit names it. A unit that names no log, or another one, fails
-/// [`answerer_log_check`] first, so its directories are not walked. Linux
+/// [`answerer_log_check`] instead, so its directories are not walked. Linux
 /// keeps the service's output in the journal and walks none.
 fn answerer_log_walk(unit_log: Option<&str>) -> Option<&'static str> {
     #[cfg(target_os = "macos")]
@@ -2150,8 +2134,9 @@ fn shared_service_fault(step: &AnswererStep) -> String {
 /// unit passing `--admit-group`.
 #[cfg(target_os = "macos")]
 pub(crate) const SHARED_SERVICE_REMEDY: &str = "A newer minimal package upgrades it \
-    (sudo installer -pkg minimal-<version>.pkg -target /), and the package that installed \
-    it is what removes it; `min finalize-install` does neither";
+    (sudo installer -pkg minimal-<version>.pkg -target /), and its uninstaller removes it \
+    (sudo \"/Library/Application Support/minimal/uninstall.sh\"); `min finalize-install` does \
+    neither";
 
 /// See the macOS [`SHARED_SERVICE_REMEDY`].
 #[cfg(not(target_os = "macos"))]
@@ -4147,40 +4132,20 @@ fn answerer_unit_plist(install: &AnswererInstall) -> String {
         .replace("__CHANNEL__", &install.channel)
 }
 
-/// The shell line the cap job runs ([`ANSWERER_LOG_CAP_TEMPLATE`]): when
-/// the log is over [`ANSWERER_LOG_MAX_BYTES`], copy its tail to a temp
-/// file and write it back over the log. The operator cannot create a file
-/// in the root-owned log directory, so the temp file is `mktemp`'s.
+#[cfg(test)]
+use minvmd::net::answerer_log::xml_escape;
+
+/// The shell line the cap job runs, from the one definition `minzoned
+/// log-cap-unit` prints too ([`minvmd::net::answerer_log`]).
 #[cfg(any(test, target_os = "macos"))]
 fn answerer_log_cap_script() -> String {
-    format!(
-        "f={MACOS_ANSWERER_LOG_PATH}; \
-         [ \"$(stat -f %z \"$f\" 2>/dev/null || echo 0)\" -gt {ANSWERER_LOG_MAX_BYTES} ] || exit 0; \
-         t=$(mktemp) || exit 1; \
-         tail -c {ANSWERER_LOG_KEEP_BYTES} \"$f\" > \"$t\" && cat \"$t\" > \"$f\"; \
-         rm -f \"$t\""
-    )
+    minvmd::net::answerer_log::cap_script()
 }
 
-/// The cap's launchd unit, rendered from [`ANSWERER_LOG_CAP_TEMPLATE`]
-/// for the operator the answerer runs as.
+/// The cap's launchd unit for the operator the answerer runs as.
 #[cfg(any(test, target_os = "macos"))]
 fn answerer_log_cap_plist(install: &AnswererInstall) -> String {
-    ANSWERER_LOG_CAP_TEMPLATE
-        .replace("__SCRIPT__", &xml_escape(&answerer_log_cap_script()))
-        .replace("__OPERATOR__", &install.operator)
-        .replace("__INTERVAL__", &ANSWERER_LOG_CAP_INTERVAL_SECS.to_string())
-}
-
-/// `text` with the five XML special characters escaped, for a value the
-/// plist carries inside a `<string>`.
-#[cfg(any(test, target_os = "macos"))]
-fn xml_escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    minvmd::net::answerer_log::cap_plist(&install.operator)
 }
 
 /// The answerer's systemd socket unit, rendered from
@@ -4472,9 +4437,11 @@ const MACOS_UNDO_WHAT: &str = "Remove what `min finalize-install` installed on t
 /// process on the host, not only the caller's VM, so the note covers one
 /// left behind too. Echoed inside single quotes, so it holds none.
 #[cfg(any(test, target_os = "macos"))]
-const MACOS_UNDO_VM_RUNNING_NOTE: &str = "note: the loopback IPs boxes use stay on lo0 while a \
-     VM is running; stop every VM (run min host stop <host> for each host that min host \
-     list shows as running, and end any minvmd process still running), then run min finalize-install --undo again";
+const MACOS_UNDO_VM_RUNNING_NOTE: &str = "note: a VM is running, so the loopback IPs boxes use \
+     stay on lo0. The other items come off without stopping a VM, and min finalize-install can \
+     install them again with the IPs in place. To remove the IPs as well, stop every VM (run min \
+     host stop <host> for each host that min host list shows as running, and end any minvmd \
+     process still running), then run min finalize-install --undo again";
 
 /// The lead-in sentence of the removal script on Linux.
 #[cfg(any(test, not(target_os = "macos")))]
@@ -4895,6 +4862,178 @@ pub(crate) fn shared_service_undo_refusal(unit_text: &str) -> Option<String> {
          them and leave the rest of the package, so nothing was run. \
          {SHARED_SERVICE_REMEDY}"
     ))
+}
+
+/// What `min finalize-install --show` says of the names item when no daemon
+/// reports a port and box names get no answer, on a host whose installed
+/// answerer unit is a shared service's (the minimal package's). "No daemon
+/// is reachable" sends a user to their own daemons, which a package install
+/// does not use for names. `None` when no unit is installed, it cannot be
+/// read, or it is one operator's: the caller keeps its own wording.
+pub(crate) fn shared_service_silent_on_this_host(hook: &Hook) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let path = ANSWERER_PLIST_PATH;
+    #[cfg(not(target_os = "macos"))]
+    let path = ANSWERER_UNIT_SERVICE_PATH;
+    match read_installed_unit(path) {
+        UnitRead::Text(text) => shared_service_silent(&text, hook),
+        UnitRead::Absent | UnitRead::Unreadable(_) => None,
+    }
+}
+
+/// [`shared_service_silent_on_this_host`] over a unit's text and the
+/// host's hook. Pure. Two causes, told apart by the hook: when it names a
+/// port, that port was probed and did not answer, so the service is the one
+/// not running ([`shared_service_not_running`]); when it names none, no
+/// probe ran and the lookups never reach the service
+/// ([`shared_service_hook_missing`]).
+pub(crate) fn shared_service_silent(unit_text: &str, hook: &Hook) -> Option<String> {
+    match hook.port {
+        Some(_) => shared_service_not_running(unit_text),
+        None => shared_service_hook_missing(unit_text, hook),
+    }
+}
+
+/// The shared service's names wording when the host's hook names no port:
+/// the resolver file is missing or names no port, so lookups of box names
+/// never reach the service, whatever its state. The package's postinstall
+/// writes the file, so installing the package again is the repair.
+pub(crate) fn shared_service_hook_missing(unit_text: &str, hook: &Hook) -> Option<String> {
+    let group = unit_admit_group(unit_text)?;
+    Some(format!(
+        "{source} does not send box names to the DNS service the minimal package \
+         installed for the group {group} ({detail}), so box names do not resolve; \
+         installing the package again writes it \
+         (sudo installer -pkg minimal-<version>.pkg -target /)",
+        source = hook.source,
+        detail = hook.detail,
+    ))
+}
+
+/// [`shared_service_not_running_on_this_host`] over a unit's text. Pure.
+pub(crate) fn shared_service_not_running(unit_text: &str) -> Option<String> {
+    let group = unit_admit_group(unit_text)?;
+    #[cfg(target_os = "macos")]
+    let look = format!(
+        "an administrator sees why with `sudo launchctl print system/{ANSWERER_LAUNCHD_LABEL}`; \
+         when it was switched off (System Settings > General > Login Items, or `launchctl \
+         disable`), they switch it on and install the package again"
+    );
+    #[cfg(not(target_os = "macos"))]
+    let look = "an administrator sees why with `systemctl status` on the service".to_string();
+    Some(format!(
+        "the DNS service the minimal package installed for the group {group} is not \
+         answering on this machine, so box names do not resolve: {look}"
+    ))
+}
+
+/// What the service manager says of the job the installed shared service
+/// runs under. launchd makes that job's UDP listener and holds it for as
+/// long as the job is loaded, whether or not the program is running
+/// (measured on a package install: a user's bind of the port is refused
+/// with every reuse option, the program stopped or not). So on a host
+/// with a shared service, a reply on the port is the service's only
+/// while the job is loaded; with it booted out, the port is any local
+/// program's to take, and a DNS reply from there proves nothing.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SharedServiceJob {
+    /// No shared service is installed here (no unit, one operator's, or
+    /// one that could not be read): there is no job to tie the port to.
+    NotShared,
+    /// The job is loaded: the port is the service manager's.
+    Loaded,
+    /// The service manager has no such job.
+    NotLoaded,
+    /// The service manager did not say.
+    Unread,
+}
+
+/// `launchctl print`'s status for a job that is not loaded ("Could not
+/// find service"), measured as root and as a standard user.
+#[cfg(any(test, target_os = "macos"))]
+const LAUNCHCTL_NO_SUCH_JOB: i32 = 113;
+
+/// [`SharedServiceJob`] from a `launchctl print system/<label>` of the
+/// shared service's job: `None` when the call did not run or outlived
+/// its bound, else its exit status (`None` again when a signal ended
+/// it). Only launchd's own "no such job" reads as not loaded: a call
+/// that could not look is not a job that is gone. Pure.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn shared_service_job_from(print: Option<Option<i32>>) -> SharedServiceJob {
+    match print {
+        Some(Some(0)) => SharedServiceJob::Loaded,
+        Some(Some(LAUNCHCTL_NO_SUCH_JOB)) => SharedServiceJob::NotLoaded,
+        Some(_) | None => SharedServiceJob::Unread,
+    }
+}
+
+/// [`SharedServiceJob`] on this host: the root-owned unit says whether a
+/// shared service is installed, and one read-only `launchctl print` of
+/// the system's own tool, with an empty environment and bounded by
+/// [`LAUNCHCTL_BOUND`], says whether its job is loaded. A standard user
+/// may ask. macOS only: a systemd socket unit holds the port the same
+/// way, but that has not been measured, so Linux judges nothing here.
+#[cfg(target_os = "macos")]
+async fn shared_service_job_on_this_host() -> SharedServiceJob {
+    let shared = match read_installed_unit(ANSWERER_PLIST_PATH) {
+        UnitRead::Text(text) => unit_admit_group(&text).is_some(),
+        UnitRead::Absent | UnitRead::Unreadable(_) => false,
+    };
+    if !shared {
+        return SharedServiceJob::NotShared;
+    }
+    let print = tokio::time::timeout(
+        LAUNCHCTL_BOUND,
+        tokio::process::Command::new("/bin/launchctl")
+            .arg("print")
+            .arg(format!("system/{ANSWERER_LAUNCHD_LABEL}"))
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .map(|status| status.code());
+    shared_service_job_from(print)
+}
+
+/// [`port_not_the_shared_services`] over this host's own job read: what
+/// the names item says instead of "done" when a reply on `port` is not
+/// the installed shared service's to give.
+#[cfg(target_os = "macos")]
+pub(crate) async fn answer_not_the_shared_services(port: u16) -> Option<String> {
+    port_not_the_shared_services(port, shared_service_job_on_this_host().await)
+}
+
+/// What the names item says when something answers DNS on `port` and the
+/// shared service's job is not what holds it (`job` is
+/// [`SharedServiceJob::NotLoaded`] or [`SharedServiceJob::Unread`]):
+/// whose answer it is not, and what an administrator runs. `None` for a
+/// job that is loaded or a host with no shared service, where the reply
+/// stands. Pure.
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) fn port_not_the_shared_services(port: u16, job: SharedServiceJob) -> Option<String> {
+    match job {
+        SharedServiceJob::NotShared | SharedServiceJob::Loaded => None,
+        SharedServiceJob::NotLoaded => Some(format!(
+            "a program is answering DNS on 127.0.0.1:{port}, and it is not the service the \
+             minimal package installed (launchd has no job {ANSWERER_LAUNCHD_LABEL} loaded), \
+             so what box names resolve to on this machine is that program's say: an \
+             administrator finds it with `sudo lsof -nP -iUDP:{port}`, stops it, and \
+             installs the package again"
+        )),
+        SharedServiceJob::Unread => Some(format!(
+            "launchd did not say whether the DNS service the minimal package installed is \
+             loaded, so what answers on 127.0.0.1:{port} is unconfirmed: `launchctl print \
+             system/{ANSWERER_LAUNCHD_LABEL}` shows the job, and `min finalize-install \
+             --show` reads it again"
+        )),
+    }
 }
 
 /// [`other_operator_refusal`] over this host's installed answerer unit and
@@ -6827,6 +6966,52 @@ pub(crate) mod tests {
         );
     }
 
+    /// Only launchd's own "no such job" says the shared service's job is
+    /// gone; a print that did not run, timed out, was killed or failed
+    /// some other way is unread, and neither lets a reply on the port
+    /// stand as the service's.
+    #[test]
+    fn a_reply_on_the_port_is_the_shared_services_only_while_its_job_is_loaded() {
+        assert_eq!(
+            shared_service_job_from(Some(Some(0))),
+            SharedServiceJob::Loaded
+        );
+        assert_eq!(
+            shared_service_job_from(Some(Some(113))),
+            SharedServiceJob::NotLoaded
+        );
+        for unread in [None, Some(None), Some(Some(1)), Some(Some(64))] {
+            assert_eq!(
+                shared_service_job_from(unread),
+                SharedServiceJob::Unread,
+                "{unread:?}"
+            );
+        }
+        assert_eq!(
+            port_not_the_shared_services(7656, SharedServiceJob::Loaded),
+            None
+        );
+        assert_eq!(
+            port_not_the_shared_services(7656, SharedServiceJob::NotShared),
+            None
+        );
+        let foreign = port_not_the_shared_services(7656, SharedServiceJob::NotLoaded)
+            .expect("a reply with no job loaded is named");
+        assert!(
+            foreign.contains("it is not the service the minimal package installed"),
+            "{foreign}"
+        );
+        assert!(foreign.contains("sudo lsof -nP -iUDP:7656"), "{foreign}");
+        assert!(foreign.contains("dev.gominimal.zone"), "{foreign}");
+        let unread = port_not_the_shared_services(7656, SharedServiceJob::Unread)
+            .expect("an unread job is named");
+        assert!(unread.contains("is unconfirmed"), "{unread}");
+        assert!(
+            unread.contains("launchctl print system/dev.gominimal.zone"),
+            "{unread}"
+        );
+    }
+
     /// The liveness query's negative arms, the ones a unit test can pin
     /// without the answerer: a port nothing answers — held by a silent
     /// process, or free — is not a bound answerer, whatever the status
@@ -7984,6 +8169,21 @@ exit 0
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stderr}\n{script}");
         assert!(stderr.contains(MACOS_UNDO_VM_RUNNING_NOTE), "{stderr}");
+        // #3939: the note asks for the VMs to stop only to take the IPs
+        // off, and says the other items need no VM stopped.
+        let note = MACOS_UNDO_VM_RUNNING_NOTE;
+        assert!(
+            note.starts_with(
+                "note: a VM is running, so the loopback IPs boxes use stay on lo0. The other \
+                 items come off without stopping a VM"
+            ),
+            "{note}"
+        );
+        let stop = note.find("stop every VM").expect("the note names the stop");
+        assert!(
+            note[..stop].ends_with("To remove the IPs as well, "),
+            "the stop is only for removing the IPs: {note}"
+        );
         assert!(
             !calls.exists(),
             "no alias comes off lo0 while a VM runs: {}",
@@ -8302,6 +8502,43 @@ exit 0
                 None
             );
             assert_eq!(unit_admit_group(&shared), Some("_minimal"));
+            // The status line for a shared service that does not answer
+            // names the service and who looks, and says nothing for one
+            // operator's unit.
+            let stopped = shared_service_not_running(&shared)
+                .expect("a shared service's unit has its own status wording");
+            assert!(
+                stopped.contains("the minimal package installed for the group _minimal"),
+                "{stopped}"
+            );
+            assert!(stopped.contains("an administrator sees why"), "{stopped}");
+            assert_eq!(shared_service_not_running(text), None);
+            // Only a hook that names a port had a port probed: with none,
+            // the wording says the resolver file is missing and names no
+            // stopped service.
+            let probed = Hook::configured(RESOLVER_FILE, Some(7656), "routes the zone");
+            assert_eq!(
+                shared_service_silent(&shared, &probed),
+                Some(stopped.clone())
+            );
+            let missing = resolver_file_hook(None);
+            let unrouted = shared_service_silent(&shared, &missing)
+                .expect("a shared service's unit has its own wording for a missing hook");
+            assert!(unrouted.starts_with(RESOLVER_FILE), "{unrouted}");
+            assert!(
+                unrouted.contains("no resolver file for the zone"),
+                "{unrouted}"
+            );
+            assert!(
+                unrouted.contains("installing the package again")
+                    && unrouted.contains("minimal-<version>.pkg")
+                    && !unrouted.contains("VERSION"),
+                "{unrouted}"
+            );
+            assert!(!unrouted.contains("not answering"), "{unrouted}");
+            assert!(!unrouted.contains("launchctl"), "{unrouted}");
+            assert_eq!(shared_service_silent(text, &missing), None);
+            assert_eq!(shared_service_silent(text, &probed), None);
             assert_eq!(
                 unit_admit_group("ExecStart=/x/minzoned --admit-group minimal --bindings /f"),
                 Some("minimal")
@@ -8397,6 +8634,39 @@ exit 0
                 None
             );
         }
+    }
+
+    /// The macOS package installs the log and its size cap for the shared
+    /// service from its own postinstall. It carries no copy of the cap's
+    /// unit: it asks the service's program for it (`minzoned log-cap-unit`),
+    /// which prints the text these checks read. The log's place is still
+    /// written in the script, so it is checked here.
+    #[test]
+    fn the_macos_package_installs_the_log_and_cap_these_checks_expect() {
+        let postinstall = include_str!("../../../packaging/macos/pkg/scripts/postinstall");
+        assert!(
+            postinstall.contains("minzoned\" log-cap-unit --user \"$role\" > \"$cap\""),
+            "the postinstall writes the unit minzoned prints"
+        );
+        assert!(
+            !postinstall.contains("stat -f %z"),
+            "and keeps no copy of the cap's shell line"
+        );
+        let unit = minvmd::net::answerer_log::cap_plist("_minimal");
+        let arguments =
+            plist_string_array(&unit, "ProgramArguments").expect("the cap names its arguments");
+        let root = Some(FileCustody {
+            owner: 0,
+            mode: 0o644,
+        });
+        assert_eq!(answerer_log_cap_check(root, Some(&arguments)), None);
+        assert!(
+            postinstall.contains(&format!("logdir={MACOS_ANSWERER_LOG_DIR}\n"))
+                && postinstall.contains("log=\"$logdir/minzoned.log\"\n")
+                && MACOS_ANSWERER_LOG_PATH == format!("{MACOS_ANSWERER_LOG_DIR}/minzoned.log")
+                && postinstall.contains("<key>StandardErrorPath</key>\n    <string>$log</string>"),
+            "the service's unit logs where answerer_log_check expects"
+        );
     }
 
     /// The log's size-cap unit is one of the step's custody checks: the
@@ -11826,6 +12096,112 @@ resolvectl domain minzone0 '~min.internal'
             ..root_owned_answerer_facts(Some(daemon))
         };
         assert!(answerer_step_over(&unread, daemon).holds());
+    }
+
+    // gominimal/minimal#3925: a macOS service installed before its unit
+    // kept a log fails the log checks, and its copy speaks an older
+    // protocol, so it holds the port with no daemon's channel behind it.
+    // The protocol, the bytes and the job decide the step before the log
+    // checks do, so `min finalize-install` offers the reinstall instead of
+    // reporting a custody failure and waiting on a daemon.
+    #[test]
+    fn a_stale_copy_outranks_a_unit_from_before_the_log() {
+        let daemon = minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION;
+        let no_log = answerer_log_check(None).expect("a unit with no log fails the check");
+        assert_eq!(
+            no_log,
+            "its unit keeps no log at /private/var/log/minimal/minzoned.log"
+        );
+        let no_cap = answerer_log_cap_check(None, None).expect("a missing cap fails the check");
+
+        for log_check in [no_log.clone(), no_cap] {
+            let behind = AnswererFacts {
+                installed_sha256: Some("a".repeat(64)),
+                shipped_sha256: Some("b".repeat(64)),
+                ..root_owned_answerer_facts(Some(daemon - 1))
+            };
+            let step = answerer_step_over_with_log(&behind, daemon, Some(log_check.clone()));
+            assert_eq!(
+                step,
+                AnswererStep::ProtocolMismatch {
+                    installed: Some(daemon - 1),
+                    daemon
+                },
+                "{log_check}"
+            );
+            assert!(verified(step).reinstall_offered(), "{log_check}");
+
+            // A copy that answers the version probe with nothing reads as a
+            // protocol mismatch too.
+            let silent = root_owned_answerer_facts(None);
+            let step = answerer_step_over_with_log(&silent, daemon, Some(log_check.clone()));
+            assert_eq!(
+                step,
+                AnswererStep::ProtocolMismatch {
+                    installed: None,
+                    daemon
+                },
+                "{log_check}"
+            );
+            assert!(verified(step).reinstall_offered(), "{log_check}");
+
+            let differs = AnswererFacts {
+                installed_sha256: Some("a".repeat(64)),
+                shipped_sha256: Some("b".repeat(64)),
+                ..root_owned_answerer_facts(Some(daemon))
+            };
+            let step = answerer_step_over_with_log(&differs, daemon, Some(log_check.clone()));
+            assert_eq!(step, AnswererStep::CopyDiffers, "{log_check}");
+            assert!(verified(step).reinstall_offered(), "{log_check}");
+
+            let exiting = AnswererFacts {
+                job: AnswererJob::NotRunning,
+                ..root_owned_answerer_facts(Some(daemon))
+            };
+            let step = answerer_step_over_with_log(&exiting, daemon, Some(log_check.clone()));
+            assert_eq!(step, AnswererStep::NotRunning, "{log_check}");
+            assert!(verified(step).reinstall_offered(), "{log_check}");
+        }
+
+        // A current copy that runs still fails the log check, which the
+        // step re-runs to add.
+        let current = answerer_step_over_with_log(
+            &root_owned_answerer_facts(Some(daemon)),
+            daemon,
+            Some(no_log.clone()),
+        );
+        assert_eq!(
+            current,
+            AnswererStep::CustodyFailed {
+                failed_check: no_log.clone()
+            }
+        );
+
+        // A current copy that fails both a log check and another custody
+        // check names the other check.
+        let mut misnamed = root_owned_answerer_facts(Some(daemon));
+        misnamed.unit_program = Some("/usr/local/bin/minzoned".to_string());
+        assert_eq!(
+            answerer_step_over_with_log(&misnamed, daemon, Some(no_log)),
+            AnswererStep::CustodyFailed {
+                failed_check: format!(
+                    "its unit names /usr/local/bin/minzoned, not the root-owned \
+                     {ANSWERER_PROGRAM_PATH}"
+                )
+            }
+        );
+
+        // A custody check outranks the protocol: a program another account
+        // owns is a custody failure whatever it answers.
+        let mut foreign = root_owned_answerer_facts(Some(daemon - 1));
+        foreign.program = Some(FileCustody {
+            owner: 501,
+            mode: 0o755,
+        });
+        assert!(matches!(
+            answerer_step_over_with_log(&foreign, daemon, None),
+            AnswererStep::CustodyFailed { .. }
+        ));
     }
 
     // D3472: a loaded job whose program keeps exiting holds the port with

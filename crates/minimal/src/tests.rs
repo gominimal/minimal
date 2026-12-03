@@ -845,12 +845,127 @@ fn cli_reference_has_no_retired_commands() {
     );
 
     // The refusal `min` prints names the verb that replaced the retired one.
-    let rendered = with_retired_command_hint(err).to_string();
+    let rendered = with_retired_command_hint(
+        err,
+        &[
+            "ssh-forward".to_owned(),
+            "dev".to_owned(),
+            "18080:127.0.0.1:80".to_owned(),
+        ],
+    )
+    .to_string();
     assert!(
         rendered.contains("unrecognized subcommand 'ssh-forward'")
             && rendered.contains("min net forward <SESSION> <LOCAL>:<PORT>"),
         "the refusal must name the replacement, got: {rendered}"
     );
+}
+
+/// BCLI-042 (owner ruling, Karl, 2026-12-02): each removed spelling still
+/// fails as an unknown command or flag, with exit code 2, and the refusal
+/// `min` prints names the command that replaced it.
+#[test]
+fn removed_spellings_name_their_replacement() {
+    let hint = |argv: &[&str]| -> String {
+        let err = Cli::try_parse_from(argv)
+            .map(|_| ())
+            .expect_err("a removed spelling does not parse");
+        assert_eq!(err.exit_code(), 2, "{argv:?}: {err}");
+        let args: Vec<String> = argv.iter().skip(1).map(|arg| (*arg).to_owned()).collect();
+        with_retired_command_hint(err, &args).to_string()
+    };
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["session", "activate"],
+            "start a session with `min session start`",
+        ),
+        (
+            &["session", "destroy", "web"],
+            "remove a box with `min box rm --force <BOX>`",
+        ),
+        (
+            &["session", "exec", "web"],
+            "`min box exec <BOX> -- <COMMAND>`",
+        ),
+        (
+            &["session", "rename", "web", "w2"],
+            "`min box rename <BOX> <NEW_NAME>`",
+        ),
+        (
+            &["session", "policy", "web"],
+            "`min box show <BOX> --network`",
+        ),
+        (&["session", "hooks", "web"], "`min box spec <BOX>`"),
+        (&["session", "run"], "`min task run <TASK>`"),
+        (&["stop"], "`min host stop <HOST>`"),
+        (&["-C", "/tmp", "stop", "--force"], "`min host stop <HOST>`"),
+        (
+            &["task", "run", "--path", "sub", "build"],
+            "`min -C <DIR> task run <TASK>`",
+        ),
+        (
+            &["tasks", "run", "--path=sub", "build"],
+            "`min -C <DIR> task run <TASK>`",
+        ),
+        (
+            &["box", "start", "web", "--new"],
+            "run `min box start <ENTRY>`",
+        ),
+        (
+            &["session", "start", "--new"],
+            "run `min session start <ENTRY>`",
+        ),
+        (
+            &["box", "start", "--detach", "--new"],
+            "run `min box start <ENTRY>`",
+        ),
+        // A global option and its value, before or after the noun, are
+        // never read as the command.
+        (
+            &["session", "-C", "/tmp", "activate"],
+            "`min session start`",
+        ),
+        (
+            &["-C", "activate", "session", "activate"],
+            "`min session start`",
+        ),
+        (
+            &["task", "-C", "/tmp", "run", "--path", "sub", "build"],
+            "`min -C <DIR> task run <TASK>`",
+        ),
+    ];
+    for (words, replacement) in cases {
+        for noun in ["session", "sessions"] {
+            let argv: Vec<&str> = std::iter::once("min")
+                .chain(
+                    words
+                        .iter()
+                        .map(|word| if *word == "session" { noun } else { word }),
+                )
+                .collect();
+            let rendered = hint(&argv);
+            assert!(rendered.contains(replacement), "{argv:?}: {rendered}");
+            assert!(rendered.contains("was removed"), "{argv:?}: {rendered}");
+        }
+    }
+    // A word that was never a verb, and a verb another noun never had, get
+    // the parser's refusal alone.
+    for argv in [
+        &["min", "session", "bogus"][..],
+        &["min", "net", "stop"],
+        &["min", "box", "activate"],
+        &["min", "task", "start", "--path", "x"],
+        // A directory named like a noun is the value of `-C`.
+        &["min", "-C", "session", "activate"],
+        // Words that are a positional value are not the command.
+        &["min", "box", "rename", "task", "run", "--path", "x"],
+        // A flag refused before the command it was retired from.
+        &["min", "--new", "box", "start", "web"],
+        &["min", "box", "--new", "start", "web"],
+    ] {
+        let rendered = hint(argv);
+        assert!(!rendered.contains("was removed"), "{argv:?}: {rendered}");
+    }
 }
 
 /// The `min session` verbs that BCLI-042 removes.
@@ -1158,7 +1273,8 @@ async fn run_min_captured(argv: &[&str]) -> GrammarRun {
     let cli = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
         Err(err) => {
-            let err = with_retired_command_hint(err);
+            let args: Vec<String> = argv.iter().skip(1).map(|arg| (*arg).to_owned()).collect();
+            let err = with_retired_command_hint(err, &args);
             return GrammarRun {
                 argv: argv_owned,
                 stdout: String::new(),
@@ -2129,6 +2245,23 @@ fn provider_local_minimald_is_the_host_backend() {
     use clap::Parser as _;
     let cli = Cli::try_parse_from(["min", "--provider", "local-minimald", "ls"]).unwrap();
     assert!(!cli.global_args.use_minvmd());
+}
+
+/// `min uninstall [--yes] [--dry-run]` parses, `-y` included.
+#[test]
+fn uninstall_parses_its_flags() {
+    use clap::Parser as _;
+    for (argv, yes, dry_run) in [
+        (&["min", "uninstall"][..], false, false),
+        (&["min", "uninstall", "--yes"], true, false),
+        (&["min", "uninstall", "-y", "--dry-run"], true, true),
+    ] {
+        let cli = Cli::try_parse_from(argv).unwrap();
+        let Some(Command::Uninstall(args)) = &cli.command else {
+            panic!("{argv:?} parses to uninstall");
+        };
+        assert_eq!((args.yes, args.dry_run), (yes, dry_run), "{argv:?}");
+    }
 }
 
 #[test]
@@ -10417,6 +10550,10 @@ fn address_host(provider: &'static str, host: &str, selected: bool) -> LocalHost
 /// One box record for the box address tests.
 fn address_entry(id: &str, name: &str, state: &str) -> minimald_rpc::BoxListingEntry {
     minimald_rpc::BoxListingEntry {
+        title: None,
+        last_activity: None,
+        network: None,
+        host_ip_enforcement: None,
         box_id: boxes::SessionId::parse_str(id).expect("a valid box id"),
         name: Some(name.to_owned()),
         box_type: Some("session".to_owned()),
@@ -11293,10 +11430,17 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
                 record,
             })
             .collect();
-        render_box_list(out, &listed, false)?;
+        render_box_list(out, &listed, false, cmd::BoxListView::Wide, None)?;
         Ok(())
     };
-    let exit = run_box_command(&mut runs, "list", "min box list --all".into(), &id, list).await;
+    let exit = run_box_command(
+        &mut runs,
+        "list",
+        "min box list --all -o wide".into(),
+        &id,
+        list,
+    )
+    .await;
     let transcript = box_transcript(&runs);
     assert_eq!(exit, 0, "{transcript}");
     let listing = &runs[0].stdout;
@@ -11315,7 +11459,7 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
         .split_whitespace()
         .collect();
     assert_eq!(row.first(), Some(&id.as_str()), "{transcript}");
-    assert_eq!(row.get(1), Some(&"web"), "{transcript}");
+    assert_eq!(row.get(2), Some(&"web"), "{transcript}");
     let type_column = header.iter().position(|column| *column == "TYPE");
     assert_eq!(
         type_column.and_then(|column| row.get(column)),
@@ -11323,12 +11467,11 @@ async fn box_first_slice_list_show_stop_rm_end_to_end() {
         "the TYPE cell\n{transcript}"
     );
     assert!(row.contains(&"running"), "{transcript}");
-    assert_eq!(
-        row.get(row.len().wrapping_sub(2)),
-        Some(&"local"),
-        "{transcript}"
+    assert!(row.contains(&"local"), "the PROVIDER cell\n{transcript}");
+    assert!(
+        row.contains(&host.host.as_str()),
+        "the HOST cell\n{transcript}"
     );
-    assert_eq!(row.last(), Some(&host.host.as_str()), "{transcript}");
     assert_eq!(lines.next(), None, "one box, one row\n{transcript}");
 
     // `min box show web`: the record with its state and identity, and the
@@ -15050,6 +15193,10 @@ impl EventLines for FakeLines {
 
 fn fake_listed(id: boxes::BoxId, parent: Option<boxes::BoxId>) -> minimald_rpc::BoxListingEntry {
     minimald_rpc::BoxListingEntry {
+        title: None,
+        last_activity: None,
+        network: None,
+        host_ip_enforcement: None,
         box_id: id,
         name: None,
         box_type: None,
@@ -15415,6 +15562,7 @@ fn hold_record(
         project_name: None,
         entry: None,
         name_origin: boxes::NameOrigin::Written,
+        created_before_0_8: false,
     }
 }
 
@@ -16716,7 +16864,7 @@ async fn task_list_shows_exited_until_pruned() {
     assert!(lines[1].contains("  build  "), "{text}");
     assert!(lines[1].contains("  exited (exit 3)  "), "{text}");
     assert!(lines[1].contains("  task  "), "{text}");
-    assert!(lines[1].ends_with("local0"), "{text}");
+    assert!(lines[0].ends_with("PROJECT"), "{text}");
     assert!(
         !text.contains("  web  "),
         "a session is not a task:\n{text}"
@@ -16803,7 +16951,14 @@ async fn task_list_in_a_session_only_project_says_no_task_boxes() {
         })
         .collect();
     let mut box_list = Vec::new();
-    cmd::render_box_list(&mut box_list, &listed, true).unwrap();
+    cmd::render_box_list(
+        &mut box_list,
+        &listed,
+        true,
+        cmd::BoxListView::Default,
+        None,
+    )
+    .unwrap();
     let box_list = String::from_utf8(box_list).unwrap();
     let rows: Vec<&str> = box_list.lines().collect();
     assert_eq!(rows.len(), 2, "a header and the session box:\n{box_list}");
@@ -16926,7 +17081,7 @@ async fn type_noun_verbs_alias_box_forms() {
         }));
     }
     let mut box_list = Vec::new();
-    cmd::render_box_list(&mut box_list, &all, false).unwrap();
+    cmd::render_box_list(&mut box_list, &all, false, cmd::BoxListView::Default, None).unwrap();
     let box_list = String::from_utf8(box_list).unwrap();
     let columns = |text: &str| -> Vec<String> {
         let header = text.lines().next().expect("a header");
@@ -25609,6 +25764,364 @@ async fn export_through_escaping_symlink_writes_nothing() {
     );
 }
 
+// BOX-235: a folder export leaves out every entry named `.git`, in any
+// letter case, with all below it, says so on stderr for each, and copies
+// the rest. The export still counts as copied.
+#[tokio::test]
+async fn directory_export_leaves_out_git_dirs() {
+    let project = tempfile::tempdir().expect("a temp project dir");
+    let root = project.path();
+
+    let mut source = ExportBox::default()
+        .dir("/workbench/site")
+        .dir("/workbench/site/.git")
+        .dir("/workbench/site/.git/hooks")
+        .file("/workbench/site/.git/hooks/pre-commit", b"hook")
+        .file("/workbench/site/.git/config", b"config")
+        .dir("/workbench/site/sub")
+        .dir("/workbench/site/sub/.GIT")
+        .file("/workbench/site/sub/.GIT/config", b"config")
+        .file("/workbench/site/sub/.Git", b"a file of that name")
+        .file("/workbench/site/sub/.gitignore", b"kept")
+        .file("/workbench/site/index.html", b"page");
+    let mut err = Vec::new();
+    let outcomes =
+        cmd::copy_exports(&mut source, &["site".to_owned()], root, "web", &mut err).await;
+
+    assert_eq!(
+        std::fs::read(root.join("site/index.html")).unwrap(),
+        b"page"
+    );
+    assert_eq!(
+        std::fs::read(root.join("site/sub/.gitignore")).unwrap(),
+        b"kept"
+    );
+    assert!(
+        !root.join("site/.git").exists(),
+        "no .git folder is written"
+    );
+    assert!(
+        !root.join("site/sub/.GIT").exists(),
+        "no .GIT folder is written"
+    );
+    assert!(
+        !root.join("site/sub/.Git").exists(),
+        "no .Git file is written"
+    );
+    assert!(
+        source.reads.iter().all(|read| read
+            .split('/')
+            .all(|part| !part.eq_ignore_ascii_case(".git"))),
+        "nothing below a .git entry is read: {:?}",
+        source.reads
+    );
+    assert_eq!(outcomes.len(), 1);
+    assert!(outcomes[0].copied);
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Export site left out site/.git: an export never writes into a git folder.\n\
+         Export site left out site/sub/.GIT: an export never writes into a git folder.\n\
+         Export site left out site/sub/.Git: an export never writes into a git folder.\n"
+    );
+}
+
+// BOX-235: a folder export that fails part way through its copy still
+// names each `.git` entry it left out, since it wrote some of its tree.
+#[tokio::test]
+async fn partly_copied_directory_export_names_left_out_git_dirs() {
+    let project = tempfile::tempdir().expect("a temp project dir");
+    let root = project.path();
+
+    let mut source = ExportBox::default()
+        .dir("/workbench/site")
+        .dir("/workbench/site/.git")
+        .file("/workbench/site/.git/config", b"config")
+        .file("/workbench/site/a.txt", b"written")
+        .file("/workbench/site/b.txt", b"fails part way");
+    source.fails = Some("/workbench/site/b.txt".to_owned());
+    let mut err = Vec::new();
+    let outcomes =
+        cmd::copy_exports(&mut source, &["site".to_owned()], root, "web", &mut err).await;
+
+    assert_eq!(std::fs::read(root.join("site/a.txt")).unwrap(), b"written");
+    assert!(!root.join("site/.git").exists());
+    assert!(!outcomes[0].copied);
+    let err = String::from_utf8(err).unwrap();
+    let lines: Vec<&str> = err.lines().collect();
+    assert_eq!(lines.len(), 2, "{err}");
+    assert_eq!(
+        lines[0],
+        "Export site left out site/.git: an export never writes into a git folder."
+    );
+    assert!(
+        lines[1].starts_with("Export site was not copied: "),
+        "{err}"
+    );
+}
+
+// BOX-236: where the project's `.git` is a file that places the git
+// folder, and through its `commondir` the common folder, inside the project
+// under other names, those folders are covered as a `.git` folder is: an
+// export into one is refused, a folder export leaves one out and copies the
+// rest, and a link into one is refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn export_into_git_dir_under_another_name_is_refused_or_left_out() {
+    let project = tempfile::tempdir().expect("a temp project dir");
+    let root = project.path();
+    std::fs::create_dir_all(root.join("meta/store/hooks")).unwrap();
+    std::fs::create_dir_all(root.join("common")).unwrap();
+    std::fs::write(root.join(".git"), b"gitdir: meta/store\n").unwrap();
+    std::fs::write(root.join("meta/store/commondir"), b"../../common\n").unwrap();
+    std::os::unix::fs::symlink(root.join("common"), root.join("shared")).unwrap();
+
+    let mut source = ExportBox::default()
+        .file("/workbench/meta/store/hooks/pre-commit", b"hook")
+        .file("/workbench/common/config", b"config")
+        .file("/workbench/shared/config", b"through a link")
+        .dir("/workbench/meta")
+        .dir("/workbench/meta/store")
+        .file("/workbench/meta/store/config", b"config")
+        .file("/workbench/meta/readme.txt", b"copied");
+    let mut err = Vec::new();
+    let outcomes = cmd::copy_exports(
+        &mut source,
+        &[
+            "meta/store/hooks/pre-commit".to_owned(),
+            "common/config".to_owned(),
+            "shared/config".to_owned(),
+            "meta".to_owned(),
+        ],
+        root,
+        "web",
+        &mut err,
+    )
+    .await;
+
+    assert_eq!(
+        std::fs::read_dir(root.join("meta/store/hooks"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(!root.join("meta/store/config").exists());
+    assert_eq!(std::fs::read_dir(root.join("common")).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read(root.join("meta/readme.txt")).unwrap(),
+        b"copied"
+    );
+    let copied: Vec<_> = outcomes.iter().map(|o| o.copied).collect();
+    assert_eq!(copied, [false, false, false, true]);
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Export meta/store/hooks/pre-commit was not copied: it leads into a git folder.\n\
+         Export common/config was not copied: it leads into a git folder.\n\
+         Export shared/config was not copied: it leads into a git folder.\n\
+         Export meta left out meta/store: an export never writes into a git folder.\n"
+    );
+}
+
+// BOX-236: a `.git` link's target folder in the project is a git folder
+// under another name, as is the common folder that a plain `.git` folder's
+// `commondir` names, a `gitdir: ` path keeps its spaces as git reads it,
+// and a `.git` file that names no folder refuses the copy rather than
+// leave the git folder unprotected.
+#[cfg(unix)]
+#[tokio::test]
+async fn git_dir_named_by_a_link_or_a_spaced_path_is_covered() {
+    let linked = tempfile::tempdir().expect("a temp project dir");
+    let root = linked.path();
+    std::fs::create_dir_all(root.join("metadata")).unwrap();
+    std::os::unix::fs::symlink("metadata", root.join(".git")).unwrap();
+    let mut source = ExportBox::default().file("/workbench/metadata/config", b"config");
+    let mut err = Vec::new();
+    let outcomes = cmd::copy_exports(
+        &mut source,
+        &["metadata/config".to_owned()],
+        root,
+        "web",
+        &mut err,
+    )
+    .await;
+    assert!(!outcomes[0].copied);
+    assert!(!root.join("metadata/config").exists());
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Export metadata/config was not copied: it leads into a git folder.\n"
+    );
+
+    let spaced = tempfile::tempdir().expect("a temp project dir");
+    let root = spaced.path();
+    std::fs::create_dir_all(root.join("store ")).unwrap();
+    std::fs::write(root.join(".git"), b"gitdir: store \r\n").unwrap();
+    let mut source = ExportBox::default()
+        .file("/workbench/store /config", b"config")
+        .file("/workbench/store/config", b"another folder");
+    let mut err = Vec::new();
+    let outcomes = cmd::copy_exports(
+        &mut source,
+        &["store /config".to_owned(), "store/config".to_owned()],
+        root,
+        "web",
+        &mut err,
+    )
+    .await;
+    let copied: Vec<_> = outcomes.iter().map(|o| o.copied).collect();
+    assert_eq!(copied, [false, true]);
+    assert!(!root.join("store /config").exists());
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Export store /config was not copied: it leads into a git folder.\n"
+    );
+
+    let common = tempfile::tempdir().expect("a temp project dir");
+    let root = common.path();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::create_dir_all(root.join("shared-git")).unwrap();
+    std::fs::write(root.join(".git/commondir"), b"../shared-git\n").unwrap();
+    let mut source = ExportBox::default().file("/workbench/shared-git/config", b"config");
+    let mut err = Vec::new();
+    let outcomes = cmd::copy_exports(
+        &mut source,
+        &["shared-git/config".to_owned()],
+        root,
+        "web",
+        &mut err,
+    )
+    .await;
+    assert!(!outcomes[0].copied);
+    assert!(!root.join("shared-git/config").exists());
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Export shared-git/config was not copied: it leads into a git folder.\n"
+    );
+
+    // A common folder that git cannot reach yet, because a part of its path
+    // is missing, refuses the export rather than guess where it lands
+    // (BOX-237): here `not-yet` and a link through it to `metadata`.
+    for commondir in ["../not-yet", "../not-yet/../alias"] {
+        let missing = tempfile::tempdir().expect("a temp project dir");
+        let root = missing.path();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("metadata")).unwrap();
+        std::os::unix::fs::symlink("metadata", root.join("alias")).unwrap();
+        std::fs::write(root.join(".git/commondir"), format!("{commondir}\n")).unwrap();
+        let mut source = ExportBox::default()
+            .file("/workbench/not-yet/config", b"config")
+            .file("/workbench/metadata/config", b"config");
+        let mut err = Vec::new();
+        let outcomes = cmd::copy_exports(
+            &mut source,
+            &["not-yet/config".to_owned(), "metadata/config".to_owned()],
+            root,
+            "web",
+            &mut err,
+        )
+        .await;
+        let copied: Vec<_> = outcomes.iter().map(|o| o.copied).collect();
+        assert_eq!(copied, [false, false], "{commondir}");
+        assert!(!root.join("not-yet").exists(), "{commondir}");
+        assert!(!root.join("metadata/config").exists(), "{commondir}");
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(err.lines().count(), 2, "{commondir}: {err}");
+        for (line, path) in err.lines().zip(["not-yet/config", "metadata/config"]) {
+            assert!(
+                line.starts_with(&format!(
+                    "Export {path} was not copied: the git folder that "
+                )) && line.ends_with("/.git/commondir names is not in the project yet."),
+                "{commondir}: {err}"
+            );
+        }
+    }
+
+    let unreadable = tempfile::tempdir().expect("a temp project dir");
+    let root = unreadable.path();
+    std::fs::write(root.join(".git"), b"not a pointer\n").unwrap();
+    let mut source = ExportBox::default().file("/workbench/out.txt", b"out");
+    let mut err = Vec::new();
+    let outcomes =
+        cmd::copy_exports(&mut source, &["out.txt".to_owned()], root, "web", &mut err).await;
+    assert!(!outcomes[0].copied);
+    assert!(!root.join("out.txt").exists());
+    let err = String::from_utf8(err).unwrap();
+    assert!(
+        err.starts_with("Export out.txt was not copied: could not read the git folder that ")
+            && err.ends_with("/.git names.\n"),
+        "{err}"
+    );
+}
+
+// BOX-236: an export whose destination, or a destination inside a folder
+// export, leads through a link in the project into a `.git` folder there,
+// in any letter case, writes nothing at all. Its line names its path, and
+// the next export is copied, and a refused folder export names no entry
+// that it left out (BOX-235). BOX-234: a stored path with a `.git`
+// component is refused at the copy too.
+#[cfg(unix)]
+#[tokio::test]
+async fn export_through_symlink_into_git_dir_writes_nothing() {
+    let project = tempfile::tempdir().expect("a temp project dir");
+    let root = project.path();
+    std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(root.join("vendor/.Git")).unwrap();
+    std::os::unix::fs::symlink(root.join(".git/hooks"), root.join("hooks")).unwrap();
+    std::fs::create_dir_all(root.join("site")).unwrap();
+    std::os::unix::fs::symlink(root.join("vendor/.Git"), root.join("site/meta")).unwrap();
+    std::os::unix::fs::symlink(".git", root.join("repo")).unwrap();
+
+    let mut source = ExportBox::default()
+        .file("/workbench/hooks/pre-commit", b"hook")
+        .dir("/workbench/site")
+        .dir("/workbench/site/meta")
+        .dir("/workbench/site/.git")
+        .file("/workbench/site/.git/config", b"config")
+        .file("/workbench/site/index.html", b"page")
+        .file("/workbench/site/meta/config", b"config")
+        .file("/workbench/repo", b"over the link itself")
+        .file("/workbench/.git/config", b"config")
+        .file("/workbench/inside.txt", b"copied");
+    let mut err = Vec::new();
+    let outcomes = cmd::copy_exports(
+        &mut source,
+        &[
+            "hooks/pre-commit".to_owned(),
+            "site".to_owned(),
+            "repo".to_owned(),
+            ".git/config".to_owned(),
+            "inside.txt".to_owned(),
+        ],
+        root,
+        "web",
+        &mut err,
+    )
+    .await;
+
+    assert_eq!(
+        std::fs::read_dir(root.join(".git/hooks")).unwrap().count(),
+        0
+    );
+    assert_eq!(std::fs::read_dir(root.join(".git")).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read_dir(root.join("vendor/.Git")).unwrap().count(),
+        0
+    );
+    assert!(
+        !root.join("site/index.html").exists(),
+        "a refused folder export writes none of its files"
+    );
+    assert_eq!(source.reads, ["/workbench/inside.txt"]);
+    assert_eq!(std::fs::read(root.join("inside.txt")).unwrap(), b"copied");
+    let copied: Vec<_> = outcomes.iter().map(|o| o.copied).collect();
+    assert_eq!(copied, [false, false, false, false, true]);
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "Export hooks/pre-commit was not copied: it leads into a git folder.\n\
+         Export site was not copied: it leads into a git folder.\n\
+         Export repo was not copied: it leads into a git folder.\n\
+         Export .git/config was not copied: it leads into a git folder.\n"
+    );
+}
+
 // BOX-196: an export whose path in the box, or a file inside a folder
 // export, is a link that leads out of /workbench, here into the box's
 // home, writes nothing. Its line names its path, and the next export is
@@ -28074,6 +28587,28 @@ fn visible_long_flags(cmd: &clap::Command) -> Vec<String> {
         .collect()
 }
 
+/// gominimal/minimal#3916: `min secret set --help` lists each service
+/// that holds a stored secret with its variable, and lists no sign-in
+/// service.
+#[test]
+fn secret_set_help_names_each_service_with_its_variable() {
+    let help = rendered_help(&["secret", "set"]);
+    for (name, env) in [
+        ("anthropic-api-key", "ANTHROPIC_API_KEY"),
+        ("anthropic-oauth-token", "CLAUDE_CODE_OAUTH_TOKEN"),
+        ("cloudflare-api-token", "CLOUDFLARE_API_TOKEN"),
+        ("linear-api-key", "LINEAR_API_KEY"),
+        ("sentry-auth-token", "SENTRY_AUTH_TOKEN"),
+    ] {
+        assert!(
+            help.lines()
+                .any(|line| line.trim_start().starts_with(name) && line.trim_end().ends_with(env)),
+            "{name} with {env} in:\n{help}"
+        );
+    }
+    assert!(!help.contains("GH_TOKEN"), "github is a sign-in:\n{help}");
+}
+
 /// The help that `min <argv> --help` prints, rendered from the command model.
 fn rendered_help(argv: &[&str]) -> String {
     use clap::Parser as _;
@@ -28620,6 +29155,11 @@ fn exit_code_table_refusal_codes() {
             USAGE,
         ),
         ("prune off a terminal", PruneNeedsYes::EXIT_CODE, USAGE),
+        (
+            "uninstall off a terminal",
+            UninstallNeedsYes::EXIT_CODE,
+            USAGE,
+        ),
         ("network flag refused", NetworkFlagRefusal::EXIT_CODE, USAGE),
         (
             "session entry undecided",
