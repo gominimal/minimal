@@ -41,7 +41,8 @@ pub mod types;
 pub(crate) use box_verbs::{daemon_host_kind, vm_host_control_sock, withdraw_box_row};
 // The `min box spec` render, for the in-process daemon tests.
 #[cfg(test)]
-pub(crate) use box_spec::{box_spec_to, one_line_string};
+pub(crate) use box_spec::box_spec_to;
+pub(crate) use box_spec::one_line_string;
 
 pub use admin::*;
 pub use auth::{cmd_auth_login, cmd_auth_logout, cmd_auth_status};

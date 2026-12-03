@@ -1654,7 +1654,6 @@ mod host {
     /// keychain search list and then in the System keychain. A certificate
     /// has no access control, so the search asks for no access.
     pub(super) fn certificates(name: &str) -> Result<Vec<Vec<u8>>, StoreError> {
-        use security_framework::os::macos::item::ItemSearchOptionsExt as _;
         use security_framework::os::macos::keychain::SecKeychain;
         let refused = |detail: String| StoreError::Refused {
             store: NATIVE_STORE,
@@ -2870,7 +2869,7 @@ access: 1 entries
         } else {
             "the keychain store"
         };
-        assert_eq!(HostStore.place(), host);
+        assert_eq!(SecretStore::place(&HostStore), host);
     }
 
     // On Linux, `min secret` and the proxy's read use Secret Service: set,
