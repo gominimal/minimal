@@ -995,20 +995,30 @@ Setting secrets
   tier:     T0
   verify:   cargo nextest run -p bep replaced_secret_is_injected_on_next_request
 
-- **BEP-079** WHEN `min secret set <id>` is run with `--authority <authority>` and an injection form, `--header <name>` with an optional `--prefix <text>` or `--basic-auth <field>`, or with `--preset <name>` THE SYSTEM SHALL write the `[secret-store-rules]` rule for `<id>` with those fields and no consent `action` to the user-level client configuration, replacing any rule for `<id>` there.
+- **BEP-079** WHEN `min secret set <id>` is run with `--authority <authority>` and an injection form, `--header <name>` with an optional `--prefix <text>` or `--basic-auth <field>`, or with `--service <name>` THE SYSTEM SHALL write the `[secret-store-rules]` rule for `<id>` with those fields to the user-level client configuration, and SHALL give a rule it writes where none was there no consent `action`.
   tier:     T0
   verify:   cargo nextest run -p minimal secret_set_writes_user_level_store_rule
   <!-- the rule is client-owned (BEP-037), so the verb writes the one file the operator owns; consent stays a hand-set field, in the organization configuration's rule or in the user policy file (BEP-094, BEP-097) -->
   - THE SYSTEM SHALL write store rules from `min secret set` to the user-level client configuration alone, and to no project `minimal.toml` and no organization configuration.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_writes_no_project_or_org_config
-  - THE SYSTEM SHALL resolve `--preset anthropic` to `api.anthropic.com` with header `Authorization` and prefix `Bearer `, `--preset anthropic-api-key` to `api.anthropic.com` with header `x-api-key` and no prefix, `--preset linear` to `mcp.linear.app` with header `Authorization` and prefix `Bearer `, `--preset sentry` to `mcp.sentry.dev` with header `Authorization` and prefix `Sentry-Bearer `, and `--preset cloudflare` to `mcp.cloudflare.com` with header `Authorization` and prefix `Bearer `.
+  - THE SYSTEM SHALL resolve `--service <name>` to a copy of the authorities and injection form of the Service Library's entry: `anthropic-api-key` to `api.anthropic.com` with header `x-api-key` and no prefix, `anthropic-oauth-token` to `api.anthropic.com` with header `Authorization` and prefix `Bearer `, `cloudflare-api-token` to `api.cloudflare.com` with header `Authorization` and prefix `Bearer `, `linear-api-key` to `api.linear.app` with header `Authorization` and no prefix, and `sentry-auth-token` to `sentry.io`, `us.sentry.io` and `de.sentry.io` with header `Authorization` and prefix `Bearer `.
     tier:   T0
-    verify: cargo nextest run -p minimal secret_set_presets_resolve_to_their_rules
-    <!-- fixed-token upstreams only; an upstream whose client signs in through OAuth with expiring tokens needs a module (Non-goals); `anthropic` fits a box that sets `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_AUTH_TOKEN`, and `anthropic-api-key` fits one that sets `ANTHROPIC_API_KEY`, which Claude Code sends in `x-api-key` (docs/spikes/2026-10-20-sealed-handle-bearer-clients.md) -->
-  - IF `--preset` does not name a built-in preset THEN THE SYSTEM SHALL refuse the command before reading the value and print the preset names it knows.
+    verify: cargo nextest run -p minimal secret_set_services_resolve_to_their_rules
+    <!-- Owner ruling, Karl, 2026-12-01 (not an arch#209 ruling): each stored-secret entry is named for its provider and the form of its credential, and gives the API hosts that the clients of its environment variable call. The variables are `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLOUDFLARE_API_TOKEN`, `LINEAR_API_KEY` and `SENTRY_AUTH_TOKEN`, and `GH_TOKEN` for the `github` entry. The entries for the MCP hosts `mcp.cloudflare.com`, `mcp.linear.app` and `mcp.sentry.dev` are not in 0.8, and the `Sentry-Bearer` scheme is gone. arch#209 started the library from the five presets of the 0.8 development line and the GitHub module, whose entry has the module's host set and the sign-in as its secret. -->
+    <!-- Owner ruling, Karl, 2026-12-03: the roster drops `anthropic-auth-token`. `ANTHROPIC_AUTH_TOKEN` is mostly used with `ANTHROPIC_BASE_URL` pointing at a gateway, so a library entry sending it to `api.anthropic.com` serves few users; such a user writes a rule for the gateway's host with `--authority`. Agreed with Norrie. -->
+    <!-- Owner ruling, Karl, 2026-12-02: the roster adds `anthropic-oauth-token`, the OAuth token of a Claude subscription, under the variable `CLAUDE_CODE_OAUTH_TOKEN`, sent to `api.anthropic.com` as `Authorization: Bearer`. The 0.8 development line's `anthropic` preset gave that form, and the retired `--preset anthropic` names this service. `anthropic-api-key` and `anthropic-oauth-token` share the authority `api.anthropic.com`, so each marks the other as an alternate form of one provider (gominimal/arch#209), and `service_library_matches_the_reviewed_list` pins the roster. Each secret-holding entry carries its variable as `env` in the library (Karl, 2026-12-02: "env now", ahead of `uses`), and `service_library_env_names_are_valid_unique_and_not_runtime` checks arch#209's rules on it: a name a `[secrets]` entry may have, unique in the library, and no runtime variable (`PATH`, `LD_*`, the proxy and trust variables, `GIT_*`). -->
+    <!-- Provider documentation: Anthropic sends `Authorization: Bearer` or `x-api-key` to `api.anthropic.com` (platform.claude.com/docs/en/api/overview), and Claude Code sends `ANTHROPIC_AUTH_TOKEN` as a bearer token and `ANTHROPIC_API_KEY` in `x-api-key` (code.claude.com/docs/en/env-vars). Cloudflare takes `Authorization: Bearer <API_TOKEN>` at `api.cloudflare.com` (developers.cloudflare.com/fundamentals/api/how-to/make-api-calls). Linear takes a personal API key as `Authorization: <API_KEY>` at `api.linear.app` (linear.app/developers/graphql). Sentry takes `Authorization: Bearer <TOKEN>` (docs.sentry.io/api/auth), at `sentry.io` and the region domains `us.sentry.io` and `de.sentry.io` (docs.sentry.io/organization/data-storage-location). -->
+    <!-- fixed-token upstreams only; an upstream whose client signs in through OAuth with expiring tokens needs a module (Non-goals) -->
+  - IF `--service` names no entry of the Service Library, or an entry whose secret is a deep module's sign-in, THEN THE SYSTEM SHALL refuse the command before reading the value, printing the names the library holds for an unknown name and naming `min auth login` for a sign-in.
     tier:   T0
-    verify: cargo nextest run -p minimal secret_set_unknown_preset_lists_known_ones
+    verify: cargo nextest run -p minimal secret_set_service_refusals_and_retired_preset
+  - IF `min secret set` is run with `--preset` THEN THE SYSTEM SHALL refuse it as a usage error, exit 2, that names `--service`.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_set_service_refusals_and_retired_preset
+  - WHEN `min secret list` lists an item whose identifier is the name of a stored-secret service THE SYSTEM SHALL name the service and say whether the item's rule sends the value only to the entry's authorities, in the entry's injection form, with header names compared in any case.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_list_marks_service_items
   - IF the configuration reader refuses the rule that `min secret set` writes (BEP-034) THEN THE SYSTEM SHALL refuse the command, naming what the rule names, before reading the value and before writing the item or the rule.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_refuses_deny_set_rule_before_reading_value
@@ -1021,6 +1031,12 @@ Setting secrets
   - WHERE the command carries `--yes` THE SYSTEM SHALL replace a rule whose fields differ without asking.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_yes_replaces_rule_without_asking
+  - WHEN `min secret set <id>` replaces a rule for `<id>`, on confirmation or with `--yes`, THE SYSTEM SHALL keep that rule's `store`.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_set_yes_replaces_rule_without_asking_keeps_store
+  - IF `min secret set <id>` is run with a rule flag and `<id>` holds `*`, `?`, `[`, `{` or `\` THEN THE SYSTEM SHALL refuse the command before it reads the value, so that the rule's `id_glob` names that item and no other.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_set_refuses_a_pattern_character_in_a_rule_id
   - IF storing the item fails THEN THE SYSTEM SHALL restore the rule to its state before the command and report that storing the item failed.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_item_failure_restores_rule
@@ -1327,11 +1343,17 @@ then stores a key and says where the proxy sends it. The alternative was a
 rule the operator edits by hand. We set it aside because a missing or mistyped
 rule leaves a stored key that no box can use. The verb writes only the
 user-level configuration. The organization configuration is not the
-operator's, and the proxy ignores a project rule (BEP-037). Presets cover only
-services that take a fixed token. A service that signs in through OAuth needs a
-renewal that no stored value can give. Anthropic has two presets because Claude
-Code sends an API key and a token in different headers. With one preset, one
-of the two travels in a header the proxy never fills.
+operator's, and the proxy ignores a project rule (BEP-037). `--service` copies
+an entry of the Service Library, which replaced the presets of the 0.8
+development line. A stored-secret entry covers only a service that takes a
+fixed token. A service that signs in through OAuth needs a renewal that no
+stored value can give. An entry's name gives its provider and the form of
+its credential, because the form decides the header. Anthropic has two entries
+because Claude Code sends an API key and a token in different headers. With one
+entry, one of the two travels in a header the proxy never fills. The entries
+give the API hosts that a client of the credential's environment variable
+calls. The presets gave MCP hosts, which a client of that variable never
+calls, so Karl ruled them out of 0.8.
 
 **Prior art.** The `docs/spec-credential-lane` branch's policy gate, resolver
 seam, `min session credentials` review surface and the "tasks stop mapping
