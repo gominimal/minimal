@@ -32175,13 +32175,14 @@ exit' python3 "$ROOT/scripts/e2e-attach-pty.py" - \
   # VMM (crates/minvmd/src/cmd/stop.rs → rpc_client.rs, force: true), so a
   # user stopping a VM with work still in it is the normal case. The default
   # VM must not notice.
-  tw_ls_pre="$(mnl ls 2>"$WORK/two-vm-ls-pre.err")" \
+  tw_ls_pre="$(mnl ls -o wide 2>"$WORK/two-vm-ls-pre.err")" \
     || { echo "::error::'min ls' failed with both VMs running — the pre-stop baseline the beats below compare against needs it"
          echo "--- min ls stdout ---"; printf '%s\n' "$tw_ls_pre"
          echo "--- min ls stderr ---"; cat "$WORK/two-vm-ls-pre.err" 2>/dev/null || true
          fail; }
   # `min ls` is `min box list --all` (#3937): the box's id is the first
-  # column, and a box on VM <vm> names `<vm>.<host>` in its HOST column.
+  # column, and with `-o wide` a box on VM <vm> names `<vm>.<host>` in its
+  # HOST column.
   if ! printf '%s\n' "$tw_ls_pre" | awk -v vm="$tw_name" -v sid="$tw_b_sid" \
        '$1 == sid { for (i = 2; i <= NF; i++) if (index($i, vm ".") == 1) found = 1 }
         END { exit !found }'; then
@@ -32213,19 +32214,15 @@ exit' python3 "$ROOT/scripts/e2e-attach-pty.py" - \
   fi
   echo "stop: minvmd --vm $tw_name stop -> '$(minvmd --vm "$tw_name" status --json 2>/dev/null || true)'"
   two_vm_diag_forwarders after-stop
-  # The stopped VM contributes nothing to the one listing, silently. Both of
-  # the contributions the pre-stop listing above asserted are now gone, and
-  # the stop is the only thing that ran between: the listing spans every VM
-  # on the host — it enumerates state directories, so the down VM is still
-  # walked and its stale socket probed — and one that is down answers "not
-  # running": exit 0, no warning, no row for the box that was live in it, no
-  # discovery line for its proxy (list_other_vm → ProbeRefusal::NotRunning,
-  # crates/minimal/src/cmd/list.rs). And the default VM did not move: its box
-  # is still listed, its daemon still running, its published port still
-  # routing its box's name. The table keeps its VM column whatever the count
-  # of VMs (every row prints it, crates/minimal/src/cmd/list.rs), so the
-  # default's row is asserted by its id alone — the identity no stop can move.
-  tw_ls_after="$(mnl ls 2>"$WORK/two-vm-ls-after.err")" \
+  # The stopped VM changes the one listing silently: exit 0 and no warning.
+  # Its proxy's discovery line is gone, because no daemon serves it. Its box
+  # stays listed, marked stopped, from the VM's persisted records (NET-152,
+  # stopped_host_boxes in crates/minimal/src/cmd/boxes/list.rs). The stop is
+  # the only thing that ran between the two listings. And the default VM did
+  # not move: its box is still listed, its daemon still running, its
+  # published port still routing its box's name. The default's row is
+  # asserted by its id alone, the identity no stop can move.
+  tw_ls_after="$(mnl ls -o wide 2>"$WORK/two-vm-ls-after.err")" \
     || { echo "::error::'min ls' failed with $tw_name stopped — a listing spanning every VM cannot error on one that is down (NET-055)"
          echo "--- min ls stdout ---"; printf '%s\n' "$tw_ls_after"
          echo "--- min ls stderr ---"; cat "$WORK/two-vm-ls-after.err" 2>/dev/null || true
@@ -32236,8 +32233,12 @@ exit' python3 "$ROOT/scripts/e2e-attach-pty.py" - \
     echo "--- min ls stderr ---"; printf '%s\n' "$tw_ls_err"
     fail
   fi
-  if printf '%s\n' "$tw_ls_after" | grep -Fq -- "$tw_b_sid"; then
-    echo "::error::the stopped named VM's box is still in the listing — the box was live at the stop; a stopped VM must contribute nothing"
+  # NET-152: `min ls` is `min box list --all`, which still lists a stopped
+  # VM's box, marked stopped, on its VM.
+  if ! printf '%s\n' "$tw_ls_after" | awk -v vm="$tw_name" -v sid="$tw_b_sid" \
+       '$1 == sid { for (i = 2; i <= NF; i++) { if ($i == "stopped") s = 1; if (index($i, vm ".") == 1) v = 1 } }
+        END { exit !(s && v) }'; then
+    echo "::error::min ls does not list box B as a stopped box on the stopped VM $tw_name (NET-152)"
     echo "--- min ls output ---"; printf '%s\n' "$tw_ls_after"
     fail
   fi
