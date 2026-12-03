@@ -4151,7 +4151,7 @@ const MACOS_UNDO_VM_RUNNING_NOTE: &str = "note: a VM is running, so the loopback
 #[cfg(any(test, not(target_os = "macos")))]
 const LINUX_UNDO_WHAT: &str = "Remove what `min finalize-install` installed on this host: the \
      resolver setting for box names, Minimal's DNS service, the user-namespace profile, \
-     the classifier tree, and the kvm group membership the step added";
+     the classifier tree, and the kvm and TPM device group memberships the step added";
 
 /// The AppArmor profile directory the user-namespace profile installs under.
 #[cfg(any(test, not(target_os = "macos")))]
@@ -4168,6 +4168,12 @@ pub(crate) const CLASSIFIER_TREE_ROOT: &str = "/sys/fs/cgroup/minimald.slice";
 /// membership the step gave.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const KVM_GROUP_RECORD: &str = "/var/lib/minimal/finalize-install-kvm-group";
+
+/// The record the step leaves when it adds the operator to the group of
+/// the TPM device: the group and the user it added, on one line, so the
+/// removal takes back only the membership the step gave.
+#[cfg(any(test, not(target_os = "macos")))]
+pub(crate) const TPM_GROUP_RECORD: &str = "/var/lib/minimal/finalize-install-tpm-group";
 
 /// The record the step leaves when it installs the user-namespace
 /// profile, so the removal takes away only a profile the step put there;
@@ -4287,6 +4293,15 @@ fn linux_host_items_removal(root: &str) -> String {
          \x20   [ -z \"$kvm_user\" ] || gpasswd -d \"$kvm_user\" kvm 2>/dev/null || true\n\
          \x20 done < {root}{KVM_GROUP_RECORD}\n\
          \x20 rm -f {root}{KVM_GROUP_RECORD}\n\
+         fi\n\
+         \n\
+         # The TPM device group memberships the step added, one group and user per\n\
+         # line of its record.\n\
+         if [ -f {root}{TPM_GROUP_RECORD} ] ; then\n\
+         \x20 while read -r tpm_group tpm_user ; do\n\
+         \x20   [ -z \"$tpm_user\" ] || gpasswd -d \"$tpm_user\" \"$tpm_group\" 2>/dev/null || true\n\
+         \x20 done < {root}{TPM_GROUP_RECORD}\n\
+         \x20 rm -f {root}{TPM_GROUP_RECORD}\n\
          fi\n\
          \n\
          # The classifier tree: the step's own removal, by the step's record and while\n\
@@ -7288,6 +7303,11 @@ pub(crate) mod tests {
             "    [ -z \"$kvm_user\" ] || gpasswd -d \"$kvm_user\" kvm 2>/dev/null || true"
                 .to_string(),
             format!("  done < {KVM_GROUP_RECORD}"),
+            format!("if [ -f {TPM_GROUP_RECORD} ] ; then"),
+            "  while read -r tpm_group tpm_user ; do".to_string(),
+            "    [ -z \"$tpm_user\" ] || gpasswd -d \"$tpm_user\" \"$tpm_group\" 2>/dev/null || true"
+                .to_string(),
+            format!("  done < {TPM_GROUP_RECORD}"),
         ] {
             assert!(
                 linux.contains(&step),
@@ -7496,6 +7516,7 @@ pub(crate) mod tests {
             ANSWERER_UNIT_SERVICE_PATH,
             ZONE_LINK_UNIT_PATH,
             KVM_GROUP_RECORD,
+            TPM_GROUP_RECORD,
             CLASSIFIER_TREE_ROOT,
             "/run/minimal/answerer.sock",
         ] {
@@ -7779,6 +7800,8 @@ exit 0
         let record = rooted(root, KVM_GROUP_RECORD);
         // Two users ran the step: both memberships come away.
         std::fs::write(&record, "alice\nbob\n").unwrap();
+        let tpm_record = rooted(root, TPM_GROUP_RECORD);
+        std::fs::write(&tpm_record, "tss alice\n").unwrap();
         let script = linux_undo_command_under(root.to_str().unwrap(), "/run/minimal/answerer.sock");
         let output = run_confined(root, &stubs, &script);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -7793,6 +7816,11 @@ exit 0
             "every recorded membership comes away before the classifier runs: {calls}"
         );
         assert!(!record.exists(), "its record goes with it");
+        assert!(
+            calls.contains("gpasswd -d alice tss\n"),
+            "the recorded TPM device group membership comes away: {calls}"
+        );
+        assert!(!tpm_record.exists(), "its record goes with it");
         assert!(calls.contains("bash -s -- --uninstall"), "{calls}");
         assert!(
             stderr.contains("classifier tree") && stderr.contains("still held"),
