@@ -273,7 +273,11 @@ async fn vcs_at_risk(root: &Path) -> Option<minimald_rpc::SessionDeltaResponse> 
     let repo = match tokio::time::timeout(WALK_TIMEOUT, open).await.ok()?.ok()? {
         Ok(repo) => repo,
         Err(refusal) => {
-            tracing::debug!(%refusal, "workspace repository not assessed");
+            tracing::debug!(
+                %refusal,
+                detail = refusal.detail().unwrap_or_default(),
+                "workspace repository not assessed"
+            );
             return None;
         }
     };

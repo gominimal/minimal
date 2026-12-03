@@ -111,7 +111,11 @@ pub(super) async fn handle_git_receive(
         let repo = match open_repo(working).await {
             Some(Ok(repo)) => repo,
             Some(Err(refusal)) => {
-                tracing::warn!(%refusal, "git-receive-pack rejected");
+                tracing::warn!(
+                    %refusal,
+                    detail = refusal.detail().unwrap_or_default(),
+                    "git-receive-pack rejected"
+                );
                 refuse_repository(&channel, &refusal).await;
                 return;
             }
@@ -259,7 +263,11 @@ pub(super) async fn handle_git_upload(
         let repo = match open_repo(working).await {
             Some(Ok(repo)) => repo,
             Some(Err(refusal)) => {
-                tracing::warn!(%refusal, "git-upload-pack rejected");
+                tracing::warn!(
+                    %refusal,
+                    detail = refusal.detail().unwrap_or_default(),
+                    "git-upload-pack rejected"
+                );
                 refuse_repository(&channel, &refusal).await;
                 return;
             }
@@ -384,11 +392,11 @@ fn pack_env(repo: &BoxRepo, hooks_path: &str) -> BTreeMap<String, String> {
     repo.env(hooks_path).into_iter().collect()
 }
 
-/// What a push's or fetch's git does not inherit from the daemon.
+/// What a push's or fetch's git does not inherit from the daemon: the
+/// variables that would move the repository or add settings and programs
+/// ([`REMOVED_ENV`]).
 fn pack_drop_env() -> BTreeSet<String> {
-    let mut names = git_repo_location_env();
-    names.extend(REMOVED_ENV.iter().map(|name| (*name).to_owned()));
-    names
+    REMOVED_ENV.iter().map(|name| (*name).to_owned()).collect()
 }
 
 /// Checks the session's repository on the blocking pool; `None` when the
@@ -399,10 +407,21 @@ async fn open_repo(working: std::path::PathBuf) -> Option<Result<BoxRepo, Refusa
         .ok()
 }
 
+/// The line a push or fetch refused for the session's repository leaves on
+/// the client's stderr: what was refused, and what to change in the
+/// session. Git's own message for a configuration it could not read stays
+/// in the daemon's log ([`Refusal::detail`]).
+pub(super) fn refusal_notice(refusal: &Refusal) -> String {
+    format!(
+        "session repository not used: {refusal}; {}\n",
+        refusal.remedy()
+    )
+}
+
 /// Tells the client why the session's repository is not used, and ends the
 /// channel.
 async fn refuse_repository(channel: &Channel<Msg>, refusal: &Refusal) {
-    let notice = format!("session repository not used: {refusal}\n");
+    let notice = refusal_notice(refusal);
     let _ = channel.extended_data(1, notice.as_bytes()).await;
     let _ = channel.exit_status(1).await;
     let _ = channel.eof().await;
@@ -415,7 +434,7 @@ mod tests {
 
     use super::{POST_RECEIVE, RECEIVE_PACK_ARGV, pack_drop_env, pack_env};
     use crate::box_git::BoxRepo;
-    use crate::box_git::test_fixture::{Hostile, git_available, plain_git, run};
+    use crate::box_git::test_fixture::{Hostile, RECEIVE_MARKERS, git_available, plain_git, run};
 
     fn sh_quote(s: &str) -> String {
         format!("'{}'", s.replace('\'', r"'\''"))
@@ -476,14 +495,29 @@ mod tests {
         );
         assert_eq!(fixture.ran(), Vec::<String>::new());
 
-        // Control: plain receive-pack in the same repository runs its hooks.
-        let mut plain = plain_git(&fixture.client);
-        plain
-            .args(["push", "-q"])
-            .arg(&fixture.root)
-            .arg("main:other");
-        run(plain);
+        // Control: plain receive-pack in the same repository runs every
+        // program only receive-pack reaches: the alternate refs command, the
+        // hooks of a push to another branch and the housekeeping after it,
+        // proc-receive for refs/for/ (the push then fails), and
+        // push-to-checkout for the branch checked out.
+        let push = |refspec: &str| {
+            let mut cmd = plain_git(&fixture.client);
+            cmd.args(["push", "-q"]).arg(&fixture.root).arg(refspec);
+            cmd
+        };
+        run(push("main:other"));
+        let _ = push("main:refs/for/main").output();
+        std::fs::write(fixture.client.join("a.txt"), "v4\n").unwrap();
+        let mut commit = plain_git(&fixture.client);
+        commit.args(["commit", "-q", "-am", "four"]);
+        run(commit);
+        run(push("main:main"));
         let ran = fixture.ran();
-        assert!(ran.iter().any(|m| m == "hook-pre-receive"), "{ran:?}");
+        for marker in RECEIVE_MARKERS {
+            assert!(
+                ran.iter().any(|m| m == marker),
+                "{marker} did not run: {ran:?}"
+            );
+        }
     }
 }

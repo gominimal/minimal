@@ -21,10 +21,16 @@
 //!   partial clone's missing objects is off where git supports turning it
 //!   off (`GIT_NO_LAZY_FETCH`; with no transport it fails in any case);
 //! * are refused for a repository whose `.git`, configuration, `info`
-//!   directory or attribute file is a symlink, whose `.git` is a file
-//!   naming a directory elsewhere, which names another common directory, or
-//!   whose configuration includes other files: each would have git read
-//!   configuration from outside the workspace.
+//!   directory or attribute file is a symlink or not of its expected kind,
+//!   whose `.git` is a file (naming a directory elsewhere), which names
+//!   another common directory, or whose configuration includes other files:
+//!   each would have git read configuration from outside the workspace. A
+//!   configuration file over [`MAX_CONFIG_BYTES`] is refused before git
+//!   reads it, and the daemon reads it itself, once, so the box cannot swap
+//!   or grow it in between;
+//! * are refused on a host whose git is older than [`MIN_GIT`], which
+//!   ignores `GIT_CONFIG_COUNT` and `GIT_CONFIG_GLOBAL` without an error and
+//!   so would apply the repository's settings again.
 //!
 //! The settings travel as `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_<n>`/
 //! `GIT_CONFIG_VALUE_<n>`, so a driver name needs no quoting and the git
@@ -156,12 +162,23 @@ pub(crate) const REMOVED_ENV: &[&str] = &[
 /// Most driver sections a repository may define before it is refused.
 const MAX_DRIVERS: usize = 256;
 
+/// Largest configuration file (`config`, `config.worktree`) the daemon
+/// reads; a larger one refuses the repository. A repository's own
+/// configuration is a few kilobytes even with many remotes and branches.
+pub(crate) const MAX_CONFIG_BYTES: u64 = 1 << 20;
+
+/// The oldest git whose commands read `GIT_CONFIG_COUNT` (2.31) and
+/// `GIT_CONFIG_GLOBAL` (2.32). An older one ignores both without an error.
+pub(crate) const MIN_GIT: (u32, u32) = (2, 32);
+
 /// Why a box's repository is not used.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum Refusal {
     #[error("the workspace has no repository")]
     NoRepository,
-    #[error("the repository's {0} is a symlink or a file naming another place")]
+    /// A part of the repository (`.git`, `config`, `config.worktree`,
+    /// `info`, `info/attributes`) that is a symlink or not of its kind.
+    #[error("the repository's {0} is not a {kind}", kind = expected_kind(.0))]
     NotOwn(&'static str),
     #[error("the repository names another common directory")]
     CommonDir,
@@ -169,8 +186,68 @@ pub(crate) enum Refusal {
     Include,
     #[error("the repository's configuration defines too many drivers or protocols")]
     TooManyDrivers,
-    #[error("the repository's configuration could not be read: {0}")]
+    #[error("the repository's {0} is larger than {max} bytes", max = MAX_CONFIG_BYTES)]
+    TooLarge(&'static str),
+    #[error("the host's {0} is older than git {min}", min = min_git())]
+    OldGit(String),
+    /// What went wrong is for the daemon's log ([`Self::detail`]): git's
+    /// message names the daemon's paths and may run to several lines.
+    #[error("the repository's configuration could not be read")]
     Config(String),
+}
+
+/// [`MIN_GIT`] as git writes a version.
+fn min_git() -> String {
+    format!("{}.{}", MIN_GIT.0, MIN_GIT.1)
+}
+
+/// What a part of the repository [`Refusal::NotOwn`] names must be.
+fn expected_kind(part: &str) -> &'static str {
+    match part {
+        ".git" | "info" => "directory",
+        _ => "regular file",
+    }
+}
+
+impl Refusal {
+    /// What the person who owns the session can do about the refusal: one
+    /// clause, naming the paths in the session's workspace.
+    pub(crate) fn remedy(&self) -> String {
+        match self {
+            Self::NoRepository => "run git init in the session".to_owned(),
+            Self::NotOwn(".git") => {
+                "make .git in the session a directory of the workspace's own".to_owned()
+            }
+            Self::NotOwn(part) => format!(
+                "make .git/{part} in the session a {} of its own, not a symlink",
+                expected_kind(part)
+            ),
+            Self::CommonDir => "remove .git/commondir in the session".to_owned(),
+            Self::Include => {
+                "remove the include and includeIf sections from .git/config in the session"
+                    .to_owned()
+            }
+            Self::TooManyDrivers => "remove unused filter, diff, merge and protocol sections \
+                                     from .git/config in the session"
+                .to_owned(),
+            Self::TooLarge(part) => format!("shrink .git/{part} in the session"),
+            Self::OldGit(_) => format!(
+                "ask the host's administrator to install git {} or later",
+                min_git()
+            ),
+            Self::Config(_) => {
+                "check that git config --list reads .git/config in the session".to_owned()
+            }
+        }
+    }
+
+    /// The daemon-side detail of a [`Refusal::Config`], for the log only.
+    pub(crate) fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Config(detail) => Some(detail.as_str()),
+            _ => None,
+        }
+    }
 }
 
 /// A box's repository, checked for the daemon's use: the workspace root and
@@ -190,6 +267,7 @@ impl BoxRepo {
     ///
     /// A [`Refusal`]: no repository, or one the daemon does not use.
     pub(crate) fn open(root: &Path) -> Result<Self, Refusal> {
+        git_supported()?;
         let git_dir = root.join(".git");
         match std::fs::symlink_metadata(&git_dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -219,14 +297,14 @@ impl BoxRepo {
                         return Err(Refusal::NotOwn(rel));
                     }
                     if rel.starts_with("config") {
-                        files.push(path);
+                        files.push((rel, path));
                     }
                 }
             }
         }
         let mut names = Vec::new();
-        for file in &files {
-            names.extend(config_names(file)?);
+        for (rel, file) in &files {
+            names.extend(config_names(&read_config(file, rel)?)?);
         }
         Ok(Self {
             root: root.to_path_buf(),
@@ -303,14 +381,94 @@ fn settings_env(settings: &[(String, String)]) -> Vec<(String, String)> {
     env
 }
 
-/// The names of the settings in one configuration file, as git reads it
-/// without following its includes.
-fn config_names(file: &Path) -> Result<Vec<String>, Refusal> {
+/// Whether the host's git is [`MIN_GIT`] or later, asked once per daemon.
+fn git_supported() -> Result<(), Refusal> {
+    static CHECKED: std::sync::OnceLock<Result<(), Refusal>> = std::sync::OnceLock::new();
+    CHECKED
+        .get_or_init(|| {
+            let mut cmd = Command::new("git");
+            for name in REMOVED_ENV {
+                cmd.env_remove(name);
+            }
+            let out = cmd
+                .arg("--version")
+                .current_dir("/")
+                .output()
+                .map_err(|e| Refusal::Config(format!("git --version: {e}")))?;
+            let text = String::from_utf8_lossy(&out.stdout);
+            match parse_git_version(&text) {
+                Some(version) if version >= MIN_GIT => Ok(()),
+                Some(_) => Err(Refusal::OldGit(text.trim().to_owned())),
+                None => Err(Refusal::Config(format!(
+                    "git --version said {:?}",
+                    text.trim()
+                ))),
+            }
+        })
+        .clone()
+}
+
+/// The major and minor version in `git --version`'s line (`git version
+/// 2.43.0`, `git version 2.39.5 (Apple Git-154)`).
+fn parse_git_version(line: &str) -> Option<(u32, u32)> {
+    let version = line
+        .strip_prefix("git version ")?
+        .split_whitespace()
+        .next()?;
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// One configuration file's bytes, read by the daemon: opened without
+/// following a symlink or blocking on a FIFO, a regular file, and at most
+/// [`MAX_CONFIG_BYTES`] long, read once so what git parses is what was
+/// checked.
+fn read_config(path: &Path, rel: &'static str) -> Result<Vec<u8>, Refusal> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                Refusal::NotOwn(rel)
+            } else {
+                Refusal::Config(format!("{}: {e}", path.display()))
+            }
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| Refusal::Config(format!("{}: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(Refusal::NotOwn(rel));
+    }
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Err(Refusal::TooLarge(rel));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| Refusal::Config(format!("{}: {e}", path.display())))?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(Refusal::TooLarge(rel));
+    }
+    Ok(bytes)
+}
+
+/// The names of the settings in one configuration file's bytes, as git
+/// reads them without following includes. Git reads the bytes on its stdin,
+/// so its output is bounded by them.
+fn config_names(config: &[u8]) -> Result<Vec<String>, Refusal> {
+    use std::io::Write as _;
+    use std::process::Stdio;
     let mut cmd = Command::new("git");
     for name in REMOVED_ENV {
         cmd.env_remove(name);
     }
-    let out = cmd
+    let mut child = cmd
         .envs(ENV.iter().copied())
         .env("GIT_CONFIG_COUNT", "0")
         .args([
@@ -320,15 +478,32 @@ fn config_names(file: &Path) -> Result<Vec<String>, Refusal> {
             "--name-only",
             "--list",
             "--file",
+            "-",
         ])
-        .arg(file)
         .current_dir("/")
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| Refusal::Config(e.to_string()))?;
+    // Git may write before it has read all of its input: feed it from a
+    // thread of its own while its output is read here.
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    let input = config.to_vec();
+    let feeder = std::thread::spawn(move || stdin.write_all(&input));
+    let out = child
+        .wait_with_output()
+        .map_err(|e| Refusal::Config(e.to_string()))?;
+    let fed = feeder.join();
     if !out.status.success() {
         return Err(Refusal::Config(
             String::from_utf8_lossy(&out.stderr).trim().to_owned(),
         ));
+    }
+    match fed {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(Refusal::Config(format!("writing to git config: {e}"))),
+        Err(_) => return Err(Refusal::Config("writing to git config panicked".to_owned())),
     }
     out.stdout
         .split(|byte| *byte == 0)
@@ -404,6 +579,45 @@ pub(crate) mod test_fixture {
         "post-index-change",
         "pre-auto-gc",
     ];
+
+    /// The markers of the programs the fixture's configuration names (the
+    /// hooks leave `hook-<name>`).
+    pub(crate) const PROGRAMS: &[&str] = &[
+        "alternate-refs",
+        "credential",
+        "diff-command",
+        "diff-external",
+        "filter-clean",
+        "filter-process",
+        "filter-smudge",
+        "fsmonitor",
+        "gpg",
+        "merge-driver",
+        "textconv",
+    ];
+
+    /// The markers only receive-pack reaches: a push's control
+    /// (`exec::git`) shows each running in plain git. The control in
+    /// [`super::tests`] shows every other one of [`markers`].
+    pub(crate) const RECEIVE_MARKERS: &[&str] = &[
+        "alternate-refs",
+        "hook-post-receive",
+        "hook-post-update",
+        "hook-pre-auto-gc",
+        "hook-pre-receive",
+        "hook-proc-receive",
+        "hook-push-to-checkout",
+        "hook-reference-transaction",
+        "hook-update",
+    ];
+
+    /// Every marker the fixture can leave: [`PROGRAMS`] and one per hook.
+    pub(crate) fn markers() -> Vec<String> {
+        let mut all: Vec<String> = PROGRAMS.iter().map(|p| (*p).to_owned()).collect();
+        all.extend(HOOKS.iter().map(|hook| format!("hook-{hook}")));
+        all.sort();
+        all
+    }
 
     pub(crate) fn git_available() -> bool {
         Command::new("git").arg("--version").output().is_ok()
@@ -481,11 +695,15 @@ pub(crate) mod test_fixture {
                 &format!(
                     "#!/bin/sh\n: > '{}'/\"$1\"\ncase \"$1\" in\n  filter-*) exec cat ;;\n  \
                      hook-pre-receive|hook-post-receive|hook-reference-transaction|\
-                     hook-proc-receive|hook-push-to-checkout) cat > /dev/null ;;\nesac\nexit 0\n",
+                     hook-push-to-checkout) cat > /dev/null ;;\nesac\nexit 0\n",
                     markers.display()
                 ),
             );
             let mark = mark.display().to_string();
+            // `gpg.program` is run as a program, not through the shell, so
+            // it names a script of its own.
+            let gpg = dir.path().join("gpg");
+            write_exec(&gpg, &format!("#!/bin/sh\nexec {mark} gpg \"$@\"\n"));
 
             let git = |args: &[&str]| {
                 let mut cmd = plain_git(&root);
@@ -516,6 +734,12 @@ pub(crate) mod test_fixture {
             let mut other_init = plain_git(&other);
             other_init.args(["init", "-q"]);
             run(other_init);
+            // One pack now, so the pack a push keeps (`receive.unpackLimit`
+            // below) makes two, over `gc.autoPackLimit`: housekeeping is due
+            // after the push. Before the settings, so nothing runs here.
+            let mut repack = plain_git(&root);
+            repack.args(["repack", "-q", "-d"]);
+            run(repack);
 
             for hook in HOOKS {
                 let text = format!("#!/bin/sh\nexec {mark} hook-{hook}\n");
@@ -556,8 +780,19 @@ pub(crate) mod test_fixture {
             set("gc.auto", "1");
             set("gc.autoDetach", "false");
             set("receive.autogc", "true");
-            set("gpg.program", &format!("{mark} gpg"));
+            set("gpg.program", &gpg.display().to_string());
             set("credential.helper", &format!("{mark} credential"));
+            // Housekeeping after a push: receive-pack runs `git maintenance
+            // run --auto` (`gc --auto` on older git), whose gc runs the
+            // pre-auto-gc hook once there are more packs than the limit.
+            set("receive.unpackLimit", "1");
+            set("gc.autoPackLimit", "1");
+            set("maintenance.gc.enabled", "true");
+            set("maintenance.autoDetach", "false");
+            // A push to the checked-out branch runs push-to-checkout, and a
+            // push to refs/for/ runs proc-receive.
+            set("receive.denyCurrentBranch", "updateInstead");
+            set("receive.procReceiveRefs", "refs/for");
             Self {
                 dir,
                 root,
@@ -576,10 +811,12 @@ pub(crate) mod test_fixture {
             names
         }
 
-        /// Rewrites `a.txt` with its own content: same size, new mtime, so a
-        /// status has to read it (and, with a clean filter, run the filter).
+        /// Rewrites `a.txt` and `p.bin` with their own content: same size,
+        /// new mtime, so a status has to read them (and, with a clean or
+        /// process filter, run it).
         pub(crate) fn touch(&self) {
             std::fs::write(self.root.join("a.txt"), "v1\n").unwrap();
+            std::fs::write(self.root.join("p.bin"), "p\n").unwrap();
         }
     }
 
@@ -712,7 +949,7 @@ pub(crate) mod test_fixture {
 
 #[cfg(test)]
 mod tests {
-    use super::test_fixture::{Hostile, git_available, plain_git, run};
+    use super::test_fixture::{Hostile, RECEIVE_MARKERS, git_available, markers, plain_git, run};
     use super::*;
 
     /// The settings from the environment, as git reads them back.
@@ -869,22 +1106,57 @@ mod tests {
             "v2\n"
         );
         git(&["checkout", "-qf", "main"]);
+        // Without `--no-ext-diff` and `--no-textconv` the settings alone
+        // keep the external diff, the driver's diff command and textconv
+        // from running (git may stop at the empty command instead).
+        std::fs::write(fixture.root.join("p.bin"), "q\n").unwrap();
+        for args in [
+            &["diff", "HEAD", "side"][..],
+            &["diff", "--no-ext-diff", "HEAD", "side"][..],
+            &["diff"][..],
+        ] {
+            let mut cmd = repo.command();
+            cmd.args(args);
+            let _ = cmd.output().expect("git runs");
+        }
+        std::fs::write(fixture.root.join("p.bin"), "p\n").unwrap();
         assert_eq!(fixture.ran(), Vec::<String>::new());
 
-        // Control: plain git in the same repository runs them.
+        // Control: plain git in the same repository runs every program the
+        // fixture names that these commands can reach; the ones only
+        // receive-pack reaches are the push's control, in `exec::git`.
+        let plain = |args: &[&str]| {
+            let mut cmd = plain_git(&fixture.root);
+            cmd.args(args);
+            cmd
+        };
         fixture.touch();
-        let mut status = plain_git(&fixture.root);
-        status.args(["status", "--porcelain"]);
-        run(status);
-        let mut checkout = plain_git(&fixture.root);
-        checkout.args(["checkout", "-qf", "side"]);
-        run(checkout);
+        run(plain(&["status", "--porcelain"]));
+        run(plain(&["checkout", "-qf", "side"]));
+        run(plain(&["checkout", "-qf", "main"]));
+        let _ = plain(&["diff", "--no-ext-diff", "main", "side"]).output();
+        let _ = plain(&["diff", "main", "side"]).output();
+        std::fs::write(fixture.root.join("p.bin"), "q\n").unwrap();
+        let _ = plain(&["diff"]).output();
+        std::fs::write(fixture.root.join("p.bin"), "p\n").unwrap();
+        std::fs::write(fixture.root.join("a.txt"), "v3\n").unwrap();
+        run(plain(&["commit", "-q", "-am", "three"]));
+        run(plain(&["merge", "-q", "--no-ff", "-m", "merge", "side"]));
+        // Signing and the credential helper fail (the marker prints
+        // nothing), after they ran.
+        let _ = plain(&["commit", "-q", "-S", "--allow-empty", "-m", "signed"]).output();
+        let request = fixture.dir.path().join("credential-request");
+        std::fs::write(&request, "protocol=https\nhost=example.invalid\n\n").unwrap();
+        let mut fill = plain(&["credential", "fill"]);
+        fill.env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::fs::File::open(&request).unwrap());
+        let _ = fill.output();
         let ran = fixture.ran();
-        for marker in ["fsmonitor", "filter-smudge", "hook-post-checkout"] {
-            assert!(
-                ran.iter().any(|m| m == marker),
-                "{marker} did not run: {ran:?}"
-            );
+        for marker in markers()
+            .into_iter()
+            .filter(|m| !RECEIVE_MARKERS.contains(&m.as_str()))
+        {
+            assert!(ran.contains(&marker), "{marker} did not run: {ran:?}");
         }
     }
 
@@ -1040,8 +1312,76 @@ mod tests {
             );
         }
 
+        // A configuration over the limit is refused before git reads it.
+        let large = fresh();
+        let path = large.path().join(".git/config");
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(&format!(
+            "[x]\n\ty = {}\n",
+            "z".repeat(usize::try_from(MAX_CONFIG_BYTES).unwrap())
+        ));
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(
+            BoxRepo::open(large.path()).unwrap_err(),
+            Refusal::TooLarge("config")
+        );
+
         // The control: a plain repository is used.
         let plain = fresh();
         assert!(BoxRepo::open(plain.path()).is_ok());
+    }
+
+    /// The version check reads the major and minor version from each form
+    /// of `git --version`'s line, and the minimum is the first git that
+    /// reads both `GIT_CONFIG_COUNT` and `GIT_CONFIG_GLOBAL`.
+    #[test]
+    fn the_git_version_is_read_from_its_line() {
+        assert_eq!(parse_git_version("git version 2.43.0\n"), Some((2, 43)));
+        assert_eq!(
+            parse_git_version("git version 2.39.5 (Apple Git-154)"),
+            Some((2, 39))
+        );
+        assert_eq!(
+            parse_git_version("git version 2.31.1.windows.1"),
+            Some((2, 31))
+        );
+        assert_eq!(parse_git_version("not git"), None);
+        assert_eq!(MIN_GIT, (2, 32));
+        assert!(parse_git_version("git version 2.31.8").unwrap() < MIN_GIT);
+    }
+
+    /// Each refusal reads as one line with a next step, and a configuration
+    /// git could not read says so without git's message, which names the
+    /// daemon's paths; the message stays for the log.
+    #[test]
+    fn a_refusal_names_a_next_step_and_no_daemon_path() {
+        let detail = "fatal: bad config line 1 in file /var/lib/x/.git/config\nmore";
+        let refusals = [
+            Refusal::NoRepository,
+            Refusal::NotOwn(".git"),
+            Refusal::NotOwn("config"),
+            Refusal::NotOwn("info"),
+            Refusal::CommonDir,
+            Refusal::Include,
+            Refusal::TooManyDrivers,
+            Refusal::TooLarge("config"),
+            Refusal::OldGit("git version 2.30.1".to_owned()),
+            Refusal::Config(detail.to_owned()),
+        ];
+        for refusal in &refusals {
+            let text = format!("{refusal}; {}", refusal.remedy());
+            assert!(!text.contains('\n'), "{text:?}");
+            assert!(!text.contains("/var/lib"), "{text:?}");
+            assert!(!refusal.remedy().is_empty(), "{refusal:?}");
+        }
+        assert_eq!(refusals[9].detail(), Some(detail));
+        assert_eq!(
+            Refusal::NotOwn("info").to_string(),
+            "the repository's info is not a directory"
+        );
+        assert_eq!(
+            Refusal::NotOwn("config").to_string(),
+            "the repository's config is not a regular file"
+        );
     }
 }
