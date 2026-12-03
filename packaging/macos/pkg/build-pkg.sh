@@ -48,6 +48,10 @@
 #                                    [--out DIR]
 #
 #   --version V      The staged release to package (versions/V/ in the bucket).
+#                    The channel the package names (in pkg-info, and in the
+#                    curl uninstall line the postinstall prints) is stable
+#                    for a release version X.Y.Z, and unstable for any
+#                    other, such as a nightly's.
 #   --channel C      Resolve V from a channel pointer (stable, unstable).
 #   --with D=P       Replace the artifact at manifest dest D (bin/min,
 #                    bin/minvmd, bin/bep, bin/Minimal.app for the whole bundle)
@@ -178,6 +182,12 @@ fi
 case "$VERSION" in
     *[!A-Za-z0-9._-]*|'') die "version '$VERSION' has characters a bucket path cannot carry" ;;
 esac
+# A version given by itself comes from the channel its kind is published
+# on: a release X.Y.Z from stable, anything else (a nightly's commit, a
+# prerelease) from unstable.
+if [ -z "$CHANNEL" ]; then
+    if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then CHANNEL=stable; else CHANNEL=unstable; fi
+fi
 
 # The bill of materials records the staging tree's modes, and the installer
 # applies them, to /usr/local/bin and the other directories that exist
@@ -387,13 +397,13 @@ for line in bundle_signing=developer-id channel=stable test_build=0; do
     grep -qx "$line" "$SCRIPTS_SRC/postinstall" \
         || die "scripts/postinstall has no line '$line' for this build's value to replace"
 done
-case "$CHANNEL" in stable|unstable) pkg_channel="$CHANNEL" ;; *) pkg_channel=stable ;; esac
 sed -e "s/^bundle_signing=developer-id\$/bundle_signing=$bundle_signing/" \
-    -e "s/^channel=stable\$/channel=$pkg_channel/" \
+    -e "s/^channel=stable\$/channel=$CHANNEL/" \
     -e "s/^test_build=0\$/test_build=$test_build/" \
     "$SCRIPTS_SRC/postinstall" >"$scripts/postinstall"
 chmod 0755 "$scripts/postinstall"
 grep -qx "bundle_signing=$bundle_signing" "$scripts/postinstall" || die "the postinstall did not take bundle_signing=$bundle_signing"
+grep -qx "channel=$CHANNEL" "$scripts/postinstall" || die "the postinstall did not take channel=$CHANNEL"
 
 # macOS 27 stamps com.apple.provenance on every file written; cleared so the
 # bill of materials carries no AppleDouble entries.
