@@ -1863,6 +1863,21 @@ mod tests {
         let spool_dir = tmp.path().join("spool");
         std::fs::create_dir_all(&spool_dir).unwrap();
         let name = format!("minvmd-{}-1700000000000.jsonl", producer.id());
+        // Right after the spawn, the kernel may not show the child's own
+        // environment yet (#3979), and the scrub learns the value from it.
+        // A real producer writes its spool file only once it runs, so wait,
+        // bounded, until the producer's header is visible.
+        let shown_by = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !diagnostics::redact::spool_file_header_values(&name, &[])
+            .iter()
+            .any(|value| value.contains("minvmdONLYtoken42"))
+        {
+            assert!(
+                std::time::Instant::now() < shown_by,
+                "the producer's environment never showed its header"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         std::fs::write(
             spool_dir.join(&name),
             concat!(
