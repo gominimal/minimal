@@ -160,10 +160,16 @@ pub(crate) fn log_for(id: SessionId) -> Arc<RefusedNameLog> {
 }
 
 /// Forgets the records no live gate holds, the oldest last refusal first,
-/// until `logs` holds fewer than `bound`. A record a gate still holds (a
-/// strong count above the map's own) is never forgotten.
+/// until fewer than `bound` of them are left. A record a gate still holds (a
+/// strong count above the map's own) is never forgotten, and does not count
+/// against `bound`.
 fn evict_past_bound(logs: &mut HashMap<SessionId, Arc<RefusedNameLog>>, bound: usize) {
-    while logs.len() >= bound {
+    let ended = |logs: &HashMap<SessionId, Arc<RefusedNameLog>>| {
+        logs.values()
+            .filter(|log| Arc::strong_count(log) == 1)
+            .count()
+    };
+    while ended(logs) >= bound {
         let oldest = logs
             .iter()
             .filter(|(_, log)| Arc::strong_count(log) == 1)
@@ -212,12 +218,22 @@ mod tests {
             .or_default()
             .record("old.example.com", "A", 50);
 
-        // The live record has the oldest last refusal (0), but a gate holds it.
+        // A live record does not count against the bound: one ended record
+        // is under a bound of 2, so it stays beside the live one.
         evict_past_bound(&mut logs, 2);
+        assert!(logs.contains_key(&live), "a live gate's record stays");
+        assert!(
+            logs.contains_key(&ended),
+            "one ended record is under the bound"
+        );
+
+        // At a bound of 1 the ended record goes. The live record has the
+        // oldest last refusal (0), but a gate holds it.
+        evict_past_bound(&mut logs, 1);
         assert!(logs.contains_key(&live), "a live gate's record stays");
         assert!(!logs.contains_key(&ended), "an ended box's record goes");
 
-        // Only live records left: none is forgotten, even past the bound.
+        // Only live records left: none is forgotten.
         evict_past_bound(&mut logs, 1);
         assert!(logs.contains_key(&live));
         gate.record("new.example.com", "A", 60);
