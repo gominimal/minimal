@@ -4904,7 +4904,7 @@ pub(crate) fn shared_service_hook_missing(unit_text: &str, hook: &Hook) -> Optio
         "{source} does not send box names to the DNS service the minimal package \
          installed for the group {group} ({detail}), so box names do not resolve; \
          installing the package again writes it \
-         (sudo installer -pkg minimal-VERSION.pkg -target /)",
+         (sudo installer -pkg minimal-<version>.pkg -target /)",
         source = hook.source,
         detail = hook.detail,
     ))
@@ -8530,7 +8530,9 @@ exit 0
                 "{unrouted}"
             );
             assert!(
-                unrouted.contains("installing the package again"),
+                unrouted.contains("installing the package again")
+                    && unrouted.contains("minimal-<version>.pkg")
+                    && !unrouted.contains("VERSION"),
                 "{unrouted}"
             );
             assert!(!unrouted.contains("not answering"), "{unrouted}");
