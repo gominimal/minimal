@@ -202,6 +202,19 @@ pub trait Items {
     /// secret or the new one.
     fn store(&self, label: &str, attributes: &[(&str, &str)], secret: &[u8]) -> Result<(), Cause>;
 
+    /// Checks that [`store`](Items::store) has somewhere to put an item
+    /// now. Writes nothing and shows no prompt. A command asks before a
+    /// person types a secret or signs in.
+    ///
+    /// # Errors
+    ///
+    /// As [`store`](Items::store) before it writes: [`Cause::NoCollection`]
+    /// when there is no default collection, and [`Cause::Locked`] when it
+    /// is locked.
+    fn writable(&self) -> Result<(), Cause> {
+        Ok(())
+    }
+
     /// Removes every item under `attributes`, and gives the count.
     ///
     /// # Errors
@@ -362,23 +375,17 @@ impl Items for SessionItems {
     fn store(&self, label: &str, attributes: &[(&str, &str)], secret: &[u8]) -> Result<(), Cause> {
         let attributes = owned(attributes);
         self.run(async |ss| {
-            let collection = ss.get_default_collection().await.map_err(|err| match err {
-                Error::NoResult => {
-                    Cause::NoCollection("Secret Service has no default collection".into())
-                }
-                err => sort(err),
-            })?;
-            // `CreateItem` on a locked collection answers with a prompt to
-            // unlock it, so the write asks first and never shows one.
-            if collection.is_locked().await.map_err(sort)? {
-                return Err(Cause::Locked("the default collection is locked".into()));
-            }
+            let collection = unlocked_default(ss).await?;
             collection
                 .create_item(label, borrowed(&attributes), secret, true, CONTENT_TYPE)
                 .await
                 .map(|_| ())
                 .map_err(sort_sent)
         })
+    }
+
+    fn writable(&self) -> Result<(), Cause> {
+        self.run(async |ss| unlocked_default(ss).await.map(|_| ()))
     }
 
     fn clear(&self, attributes: &[(&str, &str)]) -> Result<usize, Cause> {
@@ -437,6 +444,22 @@ impl Items for SessionItems {
 /// The session encrypts each secret on the bus (`EncryptionType::Dh`), and
 /// a Secret Service that refuses that is refused here. No call falls back
 /// to a session that carries secrets in the clear.
+/// The default collection, which takes a write. `CreateItem` on a locked
+/// collection answers with a prompt to unlock it, so a write asks first
+/// and never shows one.
+async fn unlocked_default<'a>(
+    ss: &'a SecretService<'static>,
+) -> Result<secret_service::Collection<'a>, Cause> {
+    let collection = ss.get_default_collection().await.map_err(|err| match err {
+        Error::NoResult => Cause::NoCollection("Secret Service has no default collection".into()),
+        err => sort(err),
+    })?;
+    if collection.is_locked().await.map_err(sort)? {
+        return Err(Cause::Locked("the default collection is locked".into()));
+    }
+    Ok(collection)
+}
+
 async fn connect(
     timeout: Duration,
     address: Option<&str>,
@@ -764,6 +787,13 @@ impl Items for MemoryItems {
         match held {
             Some(at) => memory.items[at] = item,
             None => memory.items.push(item),
+        }
+        Ok(())
+    }
+
+    fn writable(&self) -> Result<(), Cause> {
+        if self.answering()?.locked {
+            return Err(Cause::Locked("the default collection is locked".into()));
         }
         Ok(())
     }

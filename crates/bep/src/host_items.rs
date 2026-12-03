@@ -154,8 +154,8 @@ pub const fn when_absent(call: Call, marked: bool) -> Absent {
 /// `cause`, on a host whose `marker` exists.
 fn elsewhere(cause: &Cause, marker: &Path) -> Cause {
     Cause::Elsewhere(format!(
-        "a Secret Service keyring has held this user's secrets on this machine, and this session cannot reach it: {cause}. Run the command again from the desktop session. If this machine no longer has that keyring, run `rm '{}'`, and Minimal then keeps secrets in its encrypted file store",
-        marker.display()
+        "a Secret Service keyring has held this user's secrets on this machine, and this session cannot reach it: {cause}. Run the command again from the desktop session. If this machine no longer has that keyring, run `rm {}`, and Minimal then keeps secrets in its encrypted file store",
+        crate::file_items::quoted(marker)
     ))
 }
 
@@ -287,21 +287,27 @@ impl<P: Items, K: KeySource> HostItems<P, K> {
         }
     }
 
-    /// Checks that a write has a store to go to: Secret Service when it
-    /// answers, and otherwise the encrypted file store, whose key is made
+    /// Checks that a write has a store to go to, as [`store`](Items::store)
+    /// chooses it: the default collection of Secret Service when it takes
+    /// a write, and otherwise the encrypted file store, whose key is made
     /// now when it has none. A command asks before a person types a secret
     /// or signs in.
     ///
     /// # Errors
     ///
-    /// Any error of Secret Service that does not say it is absent, and any
-    /// error of the file store.
+    /// Any error of Secret Service that does not say it is absent or has
+    /// no default collection, a locked one among them, and any error of
+    /// the file store.
     pub fn ready(&self) -> Result<(), Cause> {
-        match self.service.attribute_values(&[(PROBE, "absent")], PROBE) {
-            Ok(_) => Ok(()),
+        match self.service.writable() {
+            Ok(()) => Ok(()),
             Err(cause) if absent(&cause) => {
                 self.files_after(Call::Write, cause)?.ready().map(|_| ())
             }
+            Err(cause @ Cause::NoCollection(_)) => match &self.files {
+                Some(files) => files.ready().map(|_| ()),
+                None => Err(cause),
+            },
             Err(cause) => Err(cause),
         }
     }
@@ -450,6 +456,10 @@ impl<P: Items, K: KeySource> Items for HostItems<P, K> {
         }
     }
 
+    fn writable(&self) -> Result<(), Cause> {
+        self.ready()
+    }
+
     fn clear(&self, attributes: &[(&str, &str)]) -> Result<usize, Cause> {
         // Secret Service first: a locked keyring then stops the removal
         // before the file store loses its copy.
@@ -584,6 +594,9 @@ mod tests {
             self.0.lookup(attributes)
         }
         fn store(&self, _: &str, _: &[(&str, &str)], _: &[u8]) -> Result<(), Cause> {
+            self.writable()
+        }
+        fn writable(&self) -> Result<(), Cause> {
             Err(Cause::NoCollection(
                 "Secret Service has no default collection".into(),
             ))
@@ -856,6 +869,18 @@ mod tests {
         ))
     }
 
+    // A home directory with an apostrophe stays one word of the `rm`.
+    #[test]
+    fn the_refusal_quotes_an_apostrophe_in_the_marker_path() {
+        let marker = Path::new("/home/o'neil/.local/share/minimal/secret-service-used");
+        assert_eq!(
+            elsewhere(&unreachable(), marker).to_string(),
+            refusal(&unreachable(), marker)
+                .to_string()
+                .replace("o'neil", "o'\\''neil")
+        );
+    }
+
     #[test]
     fn a_user_who_has_used_secret_service_gets_no_file_store_when_it_is_absent() {
         const B: [(&str, &str); 1] = [("service", "b")];
@@ -971,6 +996,57 @@ mod tests {
         host.service.set_failure(Some(locked.clone()));
         assert_eq!(host.items.ready(), Err(locked.clone()));
         assert_eq!(host.items.searched(), Err(locked));
+    }
+
+    // A search finds locked items too, so it does not show that the
+    // default collection takes a write. The check asks the collection, as
+    // the write does.
+    #[test]
+    fn a_locked_default_collection_fails_the_check_before_a_write() {
+        let host = host();
+        host.service.set_locked(true);
+        assert_eq!(
+            host.items.ready(),
+            Err(Cause::Locked("the default collection is locked".into()))
+        );
+        assert!(!host.files.dir().exists());
+        assert_eq!(
+            host.files.backend().unwrap(),
+            None,
+            "the file store made a key"
+        );
+    }
+
+    // A Secret Service with no default collection sends the write to the
+    // file store, so the check is the file store's.
+    #[test]
+    fn a_secret_service_with_no_default_collection_checks_the_file_store() {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = FileItems::new(dir.path().join("secrets"), MemoryKeys::default());
+        let items = HostItems::over(NoCollection(MemoryItems::default()), Some(files.clone()));
+        items.ready().expect("the file store takes a write");
+        assert!(files.backend().unwrap().is_some(), "no key was made");
+
+        // A store that holds items without their key is refused before a
+        // person gives a secret.
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&secrets)
+            .unwrap();
+        std::fs::write(secrets.join(format!("{}.item", "0".repeat(64))), b"x").unwrap();
+        let items = HostItems::over(
+            NoCollection(MemoryItems::default()),
+            Some(FileItems::new(secrets, MemoryKeys::default())),
+        );
+        assert!(
+            matches!(items.ready(), Err(Cause::Files(ref text)) if text.contains("holds items, and the key")),
+            "{:?}",
+            items.ready()
+        );
     }
 
     #[test]

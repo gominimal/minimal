@@ -289,7 +289,7 @@ fn beside(dir: &Path, suffix: &str) -> PathBuf {
 }
 
 /// `path` as one word of a shell command, in single quotes.
-fn quoted(path: &Path) -> String {
+pub(crate) fn quoted(path: &Path) -> String {
     format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
 }
 
@@ -854,6 +854,12 @@ impl<K: KeySource> Items for FileItems<K> {
         self.settle("the item is written")
     }
 
+    /// As [`ready`](FileItems::ready), so it makes the key when the store
+    /// has none.
+    fn writable(&self) -> Result<(), Cause> {
+        self.ready().map(|_| ())
+    }
+
     fn clear(&self, attributes: &[(&str, &str)]) -> Result<usize, Cause> {
         let matching = self.search(attributes)?;
         if matching.is_empty() {
@@ -956,8 +962,9 @@ fn check_private(path: &Path, meta: &fs::Metadata, mode: &str) -> Result<(), Cau
     let held = meta.mode() & 0o7777;
     if held & 0o077 != 0 {
         return Err(Cause::Files(format!(
-            "other users can read or write {path} (mode {held:04o}), so the encrypted file store does not use it. Run `chmod {mode} '{path}'`, then run the command again",
-            path = path.display()
+            "other users can read or write {} (mode {held:04o}), so the encrypted file store does not use it. Run `chmod {mode} {}`, then run the command again",
+            path.display(),
+            quoted(path)
         )));
     }
     Ok(())
@@ -1486,6 +1493,32 @@ mod tests {
         }
         set_mode(&item, 0o600);
         assert_eq!(items.lookup(ONE).unwrap().unwrap().as_slice(), b"1");
+    }
+
+    // A path with an apostrophe stays one word of the command printed.
+    #[test]
+    fn a_printed_command_quotes_an_apostrophe_in_the_path() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("it's/secrets");
+        let items = FileItems::new(dir.clone(), MemoryKeys::default());
+        items.store("one", ONE, b"1").unwrap();
+        set_mode(&dir, 0o755);
+        let shell = format!("{}/it'\\''s/secrets", root.path().display());
+        assert_eq!(
+            text(items.lookup(ONE)),
+            format!(
+                "other users can read or write {} (mode 0755), so the encrypted file store does not use it. Run `chmod 700 '{shell}'`, then run the command again",
+                dir.display()
+            )
+        );
+        set_mode(&dir, 0o700);
+        let host = HostKeys::new(&dir, MemoryTpm::usable());
+        assert!(
+            host.recovery()
+                .contains(&format!("`rm '{shell}-key.tpm'` and `rm -r '{shell}'`")),
+            "{}",
+            host.recovery()
+        );
     }
 
     #[test]
