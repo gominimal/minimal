@@ -216,24 +216,45 @@ fn system_package_candidates() -> Vec<&'static Path> {
     candidates
 }
 
-/// Whether only root can change what `path` names: the file and the
-/// directory holding it are root's, neither is writable by group or others,
-/// and the file is no link. A file that is absent or cannot be read is not
-/// kept.
+/// Whether only root can change what `path` names: the file and every
+/// directory above it, up to `/`, are root's, none is writable by group or
+/// others, and none is a link. A user who owns any directory on the way
+/// (`/usr/local` on some Macs) can rename the one below it and put another
+/// tree in its place, so one parent is not enough. A path that is not
+/// absolute, or a file that is absent or cannot be read, is not kept.
 fn root_keeps(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt as _;
+    root_keeps_by(path, |p| {
+        std::fs::symlink_metadata(p).ok().map(|m| Node {
+            uid: m.uid(),
+            mode: m.mode(),
+            is_file: m.file_type().is_file(),
+            is_dir: m.file_type().is_dir(),
+        })
+    })
+}
+
+/// What [`root_keeps`] reads of one path, without following a link: a link
+/// is neither a file nor a directory.
+#[derive(Debug, Clone, Copy)]
+struct Node {
+    uid: u32,
+    mode: u32,
+    is_file: bool,
+    is_dir: bool,
+}
+
+/// [`root_keeps`] over `stat`, which reads a path's [`Node`] (`None` when
+/// it cannot). Pure over `stat`.
+fn root_keeps_by(path: &Path, stat: impl Fn(&Path) -> Option<Node>) -> bool {
     let closed = |p: &Path, file: bool| {
-        std::fs::symlink_metadata(p).is_ok_and(|m| {
-            m.uid() == 0
-                && m.mode() & 0o022 == 0
-                && if file {
-                    m.file_type().is_file()
-                } else {
-                    m.is_dir()
-                }
+        stat(p).is_some_and(|n| {
+            n.uid == 0 && n.mode & 0o022 == 0 && if file { n.is_file } else { n.is_dir }
         })
     };
-    closed(path, true) && path.parent().is_some_and(|dir| closed(dir, false))
+    path.is_absolute()
+        && closed(path, true)
+        && path.ancestors().skip(1).all(|dir| closed(dir, false))
 }
 
 /// The system package's copy: the first of `candidates` that exists, else the
@@ -1137,6 +1158,77 @@ mod tests {
         let link = tmp.path().join("ls");
         std::os::unix::fs::symlink("/bin/ls", &link).unwrap();
         assert!(!root_keeps(&link));
+    }
+
+    /// Every directory up to `/` is checked, not the file's own alone: a
+    /// user who owns `/usr/local` can swap `/usr/local/bin` under a check
+    /// that stops there (review of the macOS package, finding on root_keeps).
+    #[test]
+    fn a_user_owned_directory_anywhere_above_the_file_is_not_roots() {
+        let program = Path::new("/usr/local/bin/gvproxy-min");
+        let root_dir = Node {
+            uid: 0,
+            mode: 0o40755,
+            is_file: false,
+            is_dir: true,
+        };
+        let root_file = Node {
+            uid: 0,
+            mode: 0o100755,
+            is_file: true,
+            is_dir: false,
+        };
+        // Every node root's and closed, except the one `odd` names.
+        let tree = |odd: &'static str, node: Option<Node>| {
+            move |p: &Path| {
+                if p == Path::new(odd) {
+                    node
+                } else if p == program {
+                    Some(root_file)
+                } else {
+                    Some(root_dir)
+                }
+            }
+        };
+        assert!(root_keeps_by(program, tree("/nowhere", None)));
+        let users = Node {
+            uid: 501,
+            ..root_dir
+        };
+        let open = Node {
+            mode: 0o40775,
+            ..root_dir
+        };
+        let link = Node {
+            is_dir: false,
+            ..root_dir
+        };
+        for dir in ["/usr/local/bin", "/usr/local", "/usr", "/"] {
+            for (what, node) in [
+                ("a user's", Some(users)),
+                ("group-writable", Some(open)),
+                ("a link", Some(link)),
+                ("unreadable", None),
+            ] {
+                assert!(
+                    !root_keeps_by(program, tree(dir, node)),
+                    "{dir} {what} must not be kept"
+                );
+            }
+        }
+        // A world-writable directory with the sticky bit is refused too, as
+        // the privileged step refuses it: the check reads owners and write
+        // bits, and a sticky bit changes neither.
+        let sticky = Node {
+            mode: 0o41777,
+            ..root_dir
+        };
+        assert!(!root_keeps_by(program, tree("/usr/local", Some(sticky))));
+        // A relative path names nothing fixed.
+        assert!(!root_keeps_by(
+            Path::new("usr/local/bin/gvproxy-min"),
+            tree("/nowhere", None)
+        ));
     }
 
     #[cfg_attr(miri, ignore)]
