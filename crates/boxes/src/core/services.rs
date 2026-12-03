@@ -174,6 +174,16 @@ pub fn service(name: &str) -> Option<&'static Service> {
     SERVICE_LIBRARY.iter().find(|service| service.name == name)
 }
 
+/// The store that a grant derived from a stored-secret service references,
+/// the default store of `min secret`: the item is the one whose identifier
+/// is the service's name (gominimal/arch#209). The `minimal` crate checks
+/// that it is `bep::store::NATIVE_STORE`.
+pub const DEFAULT_STORE: &str = "keychain";
+
+/// The scope of the broker grant that a deep module's service derives: the
+/// signed-in account's user token (gominimal/arch#209).
+pub const GITHUB_USER_TOKEN_SCOPE: &str = "github:user-token";
+
 /// The names the library holds, in order, for a message that lists them.
 #[must_use]
 pub fn service_names() -> Vec<&'static str> {

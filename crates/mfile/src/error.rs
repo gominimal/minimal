@@ -119,6 +119,16 @@ pub enum Error {
         /// Whether `file` is the project's `minimal.toml`.
         in_project_file: bool,
     },
+    /// A service that `network.uses` names would deliver its secret under a
+    /// variable that the box already gets as a plain value: an `env_vars`
+    /// variable, or a `[secrets]` entry with `source = "client_env"`
+    /// (gominimal/arch#209, One name, one delivery). Carries the variable,
+    /// the service, and how the box gets the plain value. Exits 3.
+    DeliveryConflict {
+        var: String,
+        service: String,
+        plain: PlainDelivery,
+    },
     /// One layer sets one variable in two of its variable tables, one of
     /// them a 0.7 key that this release reads as `env_vars`, with two
     /// different values (BOX-206). Carries the variable, the layer's table
@@ -257,6 +267,7 @@ impl Error {
             | Error::LoadoutVarConflict { .. }
             | Error::RetiredVarKey { .. }
             | Error::VarSetTwice { .. }
+            | Error::DeliveryConflict { .. }
             | Error::InvalidVarName { .. }
             | Error::ExportOutsideProject { .. }
             | Error::ExportIntoGitDir { .. }
@@ -551,6 +562,25 @@ impl fmt::Display for Error {
                      read. Move its variables to an `[env_vars]` table in that file."
                 ),
             },
+            Error::DeliveryConflict {
+                var,
+                service,
+                plain,
+            } => {
+                let (sets, remove) = match plain {
+                    PlainDelivery::EnvVars => ("env_vars sets it", format!("{var} from env_vars")),
+                    PlainDelivery::ClientEnv => (
+                        "a [secrets] entry with source = \"client_env\" copies it",
+                        format!("the [secrets] entry {var}"),
+                    ),
+                };
+                write!(
+                    f,
+                    "The box gets {var} twice: {sets} as a plain value, and the service \
+                     {service}, which network.uses names, delivers it as a sealed secret. \
+                     Remove {remove}, or remove \"{service}\" from network.uses."
+                )
+            }
             Error::VarSetTwice {
                 name,
                 table,
@@ -617,6 +647,16 @@ impl fmt::Display for Error {
     }
 }
 
+/// How a box gets a variable as a plain value, for
+/// [`Error::DeliveryConflict`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlainDelivery {
+    /// An `env_vars` variable.
+    EnvVars,
+    /// A `[secrets]` entry with `source = "client_env"`.
+    ClientEnv,
+}
+
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -646,6 +686,7 @@ impl std::error::Error for Error {
             Error::LoadoutVarConflict { .. } => None,
             Error::RetiredVarKey { .. } => None,
             Error::VarSetTwice { .. } => None,
+            Error::DeliveryConflict { .. } => None,
             Error::InvalidVarName { .. } => None,
             Error::ExportOutsideProject { .. } => None,
             Error::ExportIntoGitDir { .. } => None,

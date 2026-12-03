@@ -15,7 +15,7 @@ pub mod box_types;
 pub mod duration;
 pub mod entry;
 mod error;
-pub use error::{EntryNameRule, Error, SpecKeyProblem};
+pub use error::{EntryNameRule, Error, PlainDelivery, SpecKeyProblem};
 pub mod expand;
 pub mod legacy;
 pub mod network;
