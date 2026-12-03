@@ -515,26 +515,12 @@ pub fn restore_config(snapshot: &ConfigSnapshot) -> Result<(), anyhow::Error> {
     }
 }
 
-/// Replace the file at `path` with `bytes` in one rename, creating its
-/// directory when it is missing.
+/// Replace the client file at `path` with `bytes` by the one rule for client
+/// files ([`crate::client_file::replace`]). The error holds a
+/// [`crate::client_file::WriteError`], so a caller tells a file `min` cannot
+/// replace from a write that failed.
 fn write_config_bytes(path: &Path, bytes: &[u8]) -> Result<(), anyhow::Error> {
-    let dir = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("create `{}`: {e}", dir.display()))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)
-        .map_err(|e| anyhow::anyhow!("write `{}`: {e}", path.display()))?;
-    if let Ok(meta) = std::fs::metadata(path) {
-        // Keep the old file's mode. A failure leaves the default mode.
-        let _ = tmp.as_file().set_permissions(meta.permissions());
-    }
-    tmp.write_all(bytes)
-        .and_then(|()| tmp.as_file().sync_all())
-        .map_err(|e| anyhow::anyhow!("write `{}`: {e}", path.display()))?;
-    tmp.persist(path)
-        .map_err(|e| anyhow::anyhow!("write `{}`: {}", path.display(), e.error))?;
-    Ok(())
+    crate::client_file::replace(path, bytes).map_err(anyhow::Error::new)
 }
 
 /// The hosts of every deep module, for [`store_deny_set`].

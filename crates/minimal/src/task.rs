@@ -1151,10 +1151,19 @@ pub(crate) fn gate_task_env(
         if after != user_policy {
             match crate::prompt::save_user_policy(policy_path, &after) {
                 Ok(()) => eprintln!("Updated {}", policy_path.display()),
-                Err(e) => eprintln!("warning: failed to update {}: {e}", policy_path.display()),
+                Err(e) => {
+                    crate::client_file::defer(&crate::prompt::policy_save_report(
+                        policy_path,
+                        &after,
+                        &e,
+                    ));
+                }
             }
         }
-        Ok((task_env?, after))
+        let task_env = task_env?;
+        // CFW-007, CFW-008: print what was not saved, and fail for a write that failed.
+        crate::client_file::finish_after_attach(Ok(()))?;
+        Ok((task_env, after))
     }
 }
 
@@ -1972,10 +1981,17 @@ pub(crate) async fn run_entry(
             if final_policy != initial_policy {
                 match crate::prompt::save_user_policy(&policy_path, &final_policy) {
                     Ok(()) => eprintln!("Updated {}", policy_path.display()),
-                    Err(e) => eprintln!("warning: failed to update {}: {e}", policy_path.display()),
+                    Err(e) => {
+                        crate::client_file::defer(&crate::prompt::policy_save_report(
+                            &policy_path,
+                            &final_policy,
+                            &e,
+                        ));
+                    }
                 }
             }
             result?;
+            crate::client_file::finish_after_attach(Ok(()))?;
         }
     }
     let _ = initial_policy;

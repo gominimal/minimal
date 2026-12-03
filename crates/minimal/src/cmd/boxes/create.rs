@@ -6843,10 +6843,14 @@ pub(crate) async fn activate_box(
                         // the true failure.
                         match prompt::save_user_policy(&policy_path, &final_policy) {
                             Ok(()) => eprintln!("Updated {}", policy_path.display()),
-                            Err(e) => eprintln!(
-                                "warning: failed to update {}: {e}",
-                                policy_path.display()
-                            ),
+                            // CFW-004, CFW-007, CFW-012: the message waits for the
+                            // end of the attach, so the shell's first paint does not
+                            // replace it.
+                            Err(e) => crate::client_file::defer(&prompt::policy_save_report(
+                                &policy_path,
+                                &final_policy,
+                                &e,
+                            )),
                         }
                     }
                     if result.is_err() {
@@ -7072,10 +7076,12 @@ pub(crate) async fn activate_box(
         let attach_args = AttachArgs {
             session: Some(id.to_string()),
         };
-        return cmd_attach(global, attach_args).await;
+        let attached = cmd_attach(global, attach_args).await;
+        return crate::client_file::finish_after_attach(attached);
     }
 
-    Ok(())
+    // No attach: nothing paints over the lines, so they print now (CFW-012).
+    crate::client_file::finish_after_attach(Ok(()))
 }
 
 /// The normalized form of each subnet flag entry, so the stored policy

@@ -189,7 +189,7 @@ impl InteractivePrompt {
         let (vars, patches, hooks) = initial.into_parts();
         Self {
             prompter: Box::new(InquirePrompter),
-            can_persist: is_writable(policy_path),
+            can_persist: crate::client_file::can_replace(policy_path).is_ok(),
             vars_policy: RefCell::new(vars),
             patches_policy: RefCell::new(patches),
             hooks_policy: RefCell::new(hooks),
@@ -231,61 +231,6 @@ impl InteractivePrompt {
         } else {
             UserChoice::readonly_only()
         }
-    }
-}
-
-/// Whether the current user could actually write `path` — the guard
-/// for offering permanent policy edits.
-///
-/// The check has to reflect the *effective* access of the caller,
-/// not just the file's mode bits: a root-owned `user_policy.toml`
-/// with mode `0o644` looks writable to `std::fs::Permissions::readonly`
-/// (owner-write is set) but a non-root user can't rewrite it, and
-/// offering the permanent choices only for `save_user_policy` to die
-/// with `EACCES` after the daemon has been prompted through is the
-/// specific outcome this filter exists to avoid. `access(2)` with
-/// `W_OK` asks the kernel the same question `open(..., O_WRONLY)`
-/// would answer.
-///
-/// If `path` doesn't exist, walk *every* missing ancestor: a fresh
-/// install where `~/.config/minimal/` doesn't exist yet still needs
-/// the permanent choices offered, because `save_user_policy` calls
-/// `create_dir_all(parent)` and lands the file only if the first
-/// existing ancestor is writable.
-///
-/// Falls back to "not writable" on any unexpected failure — better
-/// to hide choices we can't honor than to promise persistence and
-/// fail.
-fn is_writable(path: &Path) -> bool {
-    use nix::unistd::{AccessFlags, access};
-    match access(path, AccessFlags::W_OK) {
-        Ok(()) => true,
-        Err(nix::errno::Errno::ENOENT) => {
-            let mut cur = path.parent();
-            while let Some(dir) = cur {
-                // A relative path like `user_policy.toml` has parent
-                // `""` (per `Path::parent` semantics). Treat empty as
-                // "the current working directory" via `.` so
-                // `access(2)` gets a real path to consult instead of
-                // returning ENOENT and terminating the walk with a
-                // spurious false. Without this, any caller resolving
-                // the policy to a bare filename (test harnesses,
-                // `MINIMAL_CONFIG_DIR=.`) permanently loses the
-                // *Permanent choices.
-                let probe: &Path = if dir.as_os_str().is_empty() {
-                    Path::new(".")
-                } else {
-                    dir
-                };
-                match access(probe, AccessFlags::W_OK) {
-                    Ok(()) => return true,
-                    Err(nix::errno::Errno::ENOENT) => cur = dir.parent(),
-                    Err(_) => return false,
-                }
-            }
-            false
-        }
-        Err(_) => false,
     }
 }
 
@@ -887,86 +832,71 @@ pub fn save_user_policy(
     policy_path: &Path,
     policy: &boxes::core::policy::UserPolicy,
 ) -> Result<(), anyhow::Error> {
+    use crate::client_file::{self, WriteError};
+    let failed = |cause: String| {
+        anyhow::Error::new(WriteError::Failed {
+            path: policy_path.to_path_buf(),
+            cause,
+        })
+    };
     // Parse the existing file if present. A missing file yields an
     // empty document, which the merge logic treats identically to a
     // freshly-created file.
     let existing = match std::fs::read_to_string(policy_path) {
         Ok(s) => s,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            return Err(anyhow::anyhow!("reading {}: {e}", policy_path.display()));
-        }
+        Err(e) => return Err(failed(format!("it cannot be read: {e}"))),
     };
     let mut doc: toml_edit::DocumentMut = existing
         .parse()
-        .map_err(|e| anyhow::anyhow!("parsing {}: {e}", policy_path.display()))?;
+        .map_err(|e| failed(format!("it does not parse: {e}")))?;
 
     merge_policy_into_document(&mut doc, policy);
 
     let serialized = doc.to_string();
 
-    // Ensure the parent dir exists. `create_dir_all` is idempotent
-    // so a re-run doesn't churn.
-    if let Some(parent) = policy_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| anyhow::anyhow!("creating {}: {e}", parent.display()))?;
+    // CFW-001: a file that cannot be replaced is left as it is, with no
+    // backup written beside it either.
+    client_file::can_replace(policy_path).map_err(anyhow::Error::new)?;
+
+    // CFW-013, CFW-014: the backup goes through a temporary file, and a
+    // backup that fails does not stop the save, which is one rename that
+    // keeps the old file when it fails.
+    if let Err(why) = client_file::write_backup(policy_path) {
+        tracing::warn!(file = %policy_path.display(), %why, "user policy backup not written");
     }
 
-    // Backup the existing file. On a fresh install nothing to back up.
+    client_file::replace(policy_path, serialized.as_bytes()).map_err(anyhow::Error::new)
+}
+
+/// What the person reads when [`save_user_policy`] did not save `policy` to
+/// `policy_path`, built from `error` (CFW-004, CFW-007, CFW-011). The lines
+/// are the rule arrays the policy holds, which come from rule patterns and
+/// never from a secret value (CFW-005).
+#[must_use]
+pub fn policy_save_report(
+    policy_path: &Path,
+    policy: &boxes::core::policy::UserPolicy,
+    error: &anyhow::Error,
+) -> crate::client_file::Report {
+    use crate::client_file::{Report, WriteError};
+    let write_error = error
+        .downcast_ref::<WriteError>()
+        .cloned()
+        .unwrap_or_else(|| WriteError::Failed {
+            path: policy_path.to_path_buf(),
+            cause: format!("{error:#}"),
+        });
+    let mut doc = toml_edit::DocumentMut::new();
+    merge_policy_into_document(&mut doc, policy);
+    let lines = doc.to_string().lines().map(str::to_string).collect();
+    let mut report = Report::add(write_error, lines);
     if policy_path.exists() {
-        let bak = with_extension_bak(policy_path);
-        std::fs::copy(policy_path, &bak)
-            .map_err(|e| anyhow::anyhow!("backing up to {}: {e}", bak.display()))?;
+        report = report.replacing(
+            "rule arrays under [vars], [patches] or [hooks]. Each array here holds the whole              list, not only the new entries, so it replaces the array of the same name",
+        );
     }
-
-    let tmp = with_extension_tmp(policy_path);
-    // Unlink the tmp on any early return between `write` and a
-    // successful `rename` — a failed rename (cross-device, EACCES,
-    // ENOSPC) would otherwise leave a stale `<policy>.tmp` next to
-    // the real file every time the caller aborts the activation.
-    // Uses `RemoveOnDrop` rather than a manual `let _ =
-    // std::fs::remove_file(&tmp)` on every error branch so we can't
-    // forget it if a new fallible step is inserted later. On the
-    // rename-succeeded path the guard is disarmed so the moved file
-    // stays put.
-    let mut guard = RemoveOnDrop::arm(&tmp);
-    std::fs::write(&tmp, serialized.as_bytes())
-        .map_err(|e| anyhow::anyhow!("writing {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, policy_path).map_err(|e| {
-        anyhow::anyhow!(
-            "atomic rename {} → {}: {e}",
-            tmp.display(),
-            policy_path.display()
-        )
-    })?;
-    guard.disarm();
-    Ok(())
-}
-
-/// Deletes `path` when dropped unless [`Self::disarm`] was called.
-/// Used by [`save_user_policy`] to guarantee the tmp file doesn't
-/// outlive a failed rename.
-struct RemoveOnDrop<'p> {
-    path: &'p Path,
-    armed: bool,
-}
-
-impl<'p> RemoveOnDrop<'p> {
-    fn arm(path: &'p Path) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for RemoveOnDrop<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = std::fs::remove_file(self.path);
-        }
-    }
+    report
 }
 
 /// Upsert the nine rule arrays (`vars`, `patches`, and `hooks`, each
@@ -1055,34 +985,6 @@ fn remove_empty_section(doc: &mut toml_edit::DocumentMut, section: &str) {
     if table.is_empty() {
         doc.remove(section);
     }
-}
-
-fn with_extension_bak(path: &Path) -> PathBuf {
-    let mut p = path.to_path_buf();
-    let new_name = match path.file_name() {
-        Some(name) => {
-            let mut n = name.to_os_string();
-            n.push(".bak");
-            n
-        }
-        None => "user_policy.toml.bak".into(),
-    };
-    p.set_file_name(new_name);
-    p
-}
-
-fn with_extension_tmp(path: &Path) -> PathBuf {
-    let mut p = path.to_path_buf();
-    let new_name = match path.file_name() {
-        Some(name) => {
-            let mut n = name.to_os_string();
-            n.push(".tmp");
-            n
-        }
-        None => "user_policy.toml.tmp".into(),
-    };
-    p.set_file_name(new_name);
-    p
 }
 
 // =====================================================================
@@ -1559,34 +1461,63 @@ allow = [\"DIAGRAM\"]
         );
     }
 
-    // ---- is_writable ----
-
-    /// Non-existent file with writable parent → we can create it.
+    /// A read-only policy file is left as it is, with no backup beside it
+    /// (CFW-001, CFW-002), and the error says the file cannot be replaced.
     #[test]
-    fn is_writable_missing_file_writable_parent_returns_true() {
+    fn unwritable_policy_file_is_left_unchanged_and_not_backed_up() {
+        if nix::unistd::Uid::effective().is_root() {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt as _;
         let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("does-not-exist.toml");
-        assert!(is_writable(&path));
+        let path = tmp.path().join("user_policy.toml");
+        std::fs::write(&path, "# old\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let policy =
+            UserPolicy::empty().with_vars(VarsPolicy::empty().try_with_allow(["FOO"]).unwrap());
+        let err = save_user_policy(&path, &policy).expect_err("read-only");
+        let write_error = err
+            .downcast_ref::<crate::client_file::WriteError>()
+            .unwrap();
+        assert!(write_error.is_unwritable(), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# old\n");
+        assert!(!tmp.path().join("user_policy.toml.bak").exists());
+        let report = policy_save_report(&path, &policy, &err).render();
+        assert!(report.contains("user_policy.toml"), "{report}");
+        assert!(report.contains("FOO"), "{report}");
     }
 
-    /// A file that exists and is writable → true.
+    /// A symlinked policy file keeps its link (CFW-010).
     #[test]
-    fn is_writable_existing_writable_file_returns_true() {
+    fn save_user_policy_keeps_a_symlink() {
         let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("policy.toml");
-        std::fs::write(&path, "").unwrap();
-        assert!(is_writable(&path));
+        let real = tmp.path().join("real.toml");
+        std::fs::write(&real, "# old\n").unwrap();
+        let link = tmp.path().join("user_policy.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let policy =
+            UserPolicy::empty().with_vars(VarsPolicy::empty().try_with_allow(["FOO"]).unwrap());
+        save_user_policy(&link, &policy).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(std::fs::read_to_string(&real).unwrap().contains("FOO"));
     }
 
-    /// A file with the read-only bit set → false.
+    /// A backup that cannot be written does not stop the save (CFW-014).
     #[test]
-    fn is_writable_readonly_file_returns_false() {
+    fn failed_backup_write_does_not_stop_client_file_save() {
         let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("policy.toml");
-        std::fs::write(&path, "").unwrap();
-        let mut perms = std::fs::metadata(&path).unwrap().permissions();
-        perms.set_readonly(true);
-        std::fs::set_permissions(&path, perms).unwrap();
-        assert!(!is_writable(&path));
+        let path = tmp.path().join("user_policy.toml");
+        std::fs::write(&path, "# old\n").unwrap();
+        // A folder where the backup goes makes the backup rename fail.
+        std::fs::create_dir(tmp.path().join("user_policy.toml.bak")).unwrap();
+        let policy =
+            UserPolicy::empty().with_vars(VarsPolicy::empty().try_with_allow(["FOO"]).unwrap());
+        save_user_policy(&path, &policy).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("FOO"));
     }
 }
