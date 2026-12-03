@@ -8654,14 +8654,20 @@ int main(void) {
         command.stdout(hakoniwa::Stdio::MakePipe);
         command.stderr(hakoniwa::Stdio::MakePipe);
         let mut child = command.spawn().expect("spawning the box");
-        let status = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            tokio::task::spawn_blocking(move || child.wait()),
-        )
-        .await
-        .expect("the box ends in time")
-        .expect("spawn_blocking join")
-        .expect("waiting for the box");
+        // Polled, with the child kept here: a box that stalls is killed and
+        // reaped before the test fails, so no blocking wait outlives it.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("polling the box") {
+                break status;
+            }
+            if tokio::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the box did not end in time");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
         assert!(
             !status.success(),
             "a missing program cannot run: {status:?}"
