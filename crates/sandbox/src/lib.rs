@@ -1968,7 +1968,9 @@ pub unsafe fn mark_fds_cloexec_from(first: libc::c_int) -> std::io::Result<()> {
 }
 
 /// Marks `fd` close-on-exec if it is open and not marked yet. A closed
-/// descriptor is not an error; failing to mark an open one is.
+/// descriptor (`EBADF`) is not an error; any other failure to read or set
+/// the flag is, since the descriptor may be open and would then go with the
+/// exec.
 ///
 /// # Safety
 ///
@@ -1977,7 +1979,14 @@ pub unsafe fn mark_fds_cloexec_from(first: libc::c_int) -> std::io::Result<()> {
 unsafe fn mark_fd_cloexec(fd: libc::c_int) -> std::io::Result<()> {
     // SAFETY: `fcntl(2)` on a descriptor number; a closed one is `EBADF`.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 || flags & libc::FD_CLOEXEC != 0 {
+    if flags < 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::EBADF) => Ok(()),
+            _ => Err(error),
+        };
+    }
+    if flags & libc::FD_CLOEXEC != 0 {
         return Ok(());
     }
     // SAFETY: as above, on a descriptor the call just found open.
@@ -1991,7 +2000,10 @@ unsafe fn mark_fd_cloexec(fd: libc::c_int) -> std::io::Result<()> {
 /// descriptor from `first` up that `/proc/self/fd` lists, so the cost is one
 /// `fcntl` pair per open descriptor, whatever the open-file limit. `None`
 /// when the directory cannot be opened (no `/proc`, or a `/proc` of another
-/// pid namespace), for the caller to fall back on.
+/// pid namespace) or read (a seccomp filter that refuses `getdents64`), for
+/// the caller to fall back on; marking is idempotent, so the fallback may
+/// revisit what a partial listing marked. A descriptor the listing found but
+/// could not mark is an error, not a fallback.
 ///
 /// # Safety
 ///
@@ -2012,7 +2024,20 @@ unsafe fn mark_fds_cloexec_listed(first: libc::c_int) -> Option<std::io::Result<
     let marked = unsafe { mark_listed_in(dir, first) };
     // SAFETY: as above.
     unsafe { libc::close(dir) };
-    Some(marked)
+    match marked {
+        Ok(()) => Some(Ok(())),
+        Err(ListFailure::Read) => None,
+        Err(ListFailure::Mark(error)) => Some(Err(error)),
+    }
+}
+
+/// Why [`mark_listed_in`] stopped: the directory could not be read, which
+/// the caller falls back from, or a listed descriptor could not be marked,
+/// which it reports.
+#[cfg(target_os = "linux")]
+enum ListFailure {
+    Read,
+    Mark(std::io::Error),
 }
 
 /// The listing loop of [`mark_fds_cloexec_listed`]: `getdents64(2)` into a
@@ -2022,7 +2047,7 @@ unsafe fn mark_fds_cloexec_listed(first: libc::c_int) -> Option<std::io::Result<
 ///
 /// As [`mark_fds_cloexec_from`]; `dir` is an open directory descriptor.
 #[cfg(target_os = "linux")]
-unsafe fn mark_listed_in(dir: libc::c_int, first: libc::c_int) -> std::io::Result<()> {
+unsafe fn mark_listed_in(dir: libc::c_int, first: libc::c_int) -> Result<(), ListFailure> {
     /// Where a `linux_dirent64`'s record length and name sit:
     /// `d_ino` (8 bytes), `d_off` (8), `d_reclen` (2), `d_type` (1), `d_name`.
     const RECLEN_AT: usize = 16;
@@ -2040,11 +2065,8 @@ unsafe fn mark_listed_in(dir: libc::c_int, first: libc::c_int) -> std::io::Resul
                 std::mem::size_of_val(&buf),
             )
         };
-        if n < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
         let Ok(n) = usize::try_from(n) else {
-            return Err(std::io::Error::from_raw_os_error(libc::EIO));
+            return Err(ListFailure::Read);
         };
         if n == 0 {
             return Ok(());
@@ -2066,7 +2088,7 @@ unsafe fn mark_listed_in(dir: libc::c_int, first: libc::c_int) -> std::io::Resul
                 .filter(|&fd| fd >= first && fd != dir)
             {
                 // SAFETY: as this function's own contract.
-                unsafe { mark_fd_cloexec(fd) }?;
+                unsafe { mark_fd_cloexec(fd) }.map_err(ListFailure::Mark)?;
             }
             at += reclen;
         }
@@ -9811,15 +9833,15 @@ mod inherited_fd_tests {
         assert_eq!(descriptor_number(b"99999999999\0"), None);
     }
 
-    /// A seccomp filter that refuses `close_range(2)` with `EPERM`, as an
-    /// older container runtime's default profile does: the mark falls back to
-    /// the walk, so the box still starts and still holds only its standard
-    /// streams, even with its open-file limit lowered below a descriptor it
-    /// holds.
-    #[test]
-    fn close_range_refused_by_seccomp_falls_back_to_the_walk() {
+    /// A seccomp program that refuses each listed syscall of the native ABI
+    /// with `EPERM`, where the second element, when given, is the value the
+    /// syscall's second argument must have (its low word, little-endian);
+    /// everything else is allowed. Built before the fork, installed in the
+    /// child by [`install_filter`].
+    fn eperm_filter(rules: &[(libc::c_long, Option<libc::c_int>)]) -> Vec<libc::sock_filter> {
         const OFFSET_NR: u32 = 0;
         const OFFSET_ARCH: u32 = 4;
+        const OFFSET_ARG1_LOW: u32 = 24;
         let load = |offset: u32| libc::sock_filter {
             code: (libc::BPF_LD | libc::BPF_ABS | libc::BPF_W) as u16,
             jt: 0,
@@ -9838,16 +9860,70 @@ mod inherited_fd_tests {
             jf: 0,
             k: action,
         };
-        // Another ABI is allowed: this filter only has to refuse the native
-        // close_range the mark calls.
-        let program = [
-            load(OFFSET_ARCH),
-            jeq(AUDIT_ARCH, 0, 3),
-            load(OFFSET_NR),
-            jeq(libc::SYS_close_range as u32, 0, 1),
-            ret(libc::SECCOMP_RET_ERRNO | (libc::EPERM as u32)),
-            ret(libc::SECCOMP_RET_ALLOW),
-        ];
+        let mut body = Vec::new();
+        for &(nr, arg1) in rules {
+            body.push(load(OFFSET_NR));
+            match arg1 {
+                None => body.push(jeq(nr as u32, 0, 1)),
+                Some(arg) => {
+                    body.push(jeq(nr as u32, 0, 3));
+                    body.push(load(OFFSET_ARG1_LOW));
+                    body.push(jeq(arg as u32, 0, 1));
+                }
+            }
+            body.push(ret(libc::SECCOMP_RET_ERRNO | (libc::EPERM as u32)));
+        }
+        // Another ABI is allowed: the filter only has to refuse the native
+        // calls the mark makes.
+        let skip = u8::try_from(body.len()).expect("a short filter");
+        let mut program = vec![load(OFFSET_ARCH), jeq(AUDIT_ARCH, 0, skip)];
+        program.extend(body);
+        program.push(ret(libc::SECCOMP_RET_ALLOW));
+        program
+    }
+
+    /// Installs `program` on the calling thread; async-signal-safe, for a
+    /// pre-exec closure.
+    fn install_filter(program: &[libc::sock_filter]) -> std::io::Result<()> {
+        let prog = libc::sock_fprog {
+            len: program.len() as u16,
+            filter: program.as_ptr().cast_mut(),
+        };
+        // SAFETY: prctl and syscall are async-signal-safe; `prog` points at
+        // the filter the caller owns, which outlives the call.
+        unsafe {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1
+                || libc::syscall(
+                    libc::SYS_seccomp,
+                    libc::SECCOMP_SET_MODE_FILTER as i64,
+                    0i64,
+                    &prog as *const libc::sock_fprog as i64,
+                ) == -1
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    /// The control for a filter: `refused` must fail with `EPERM` now that the
+    /// filter is in force, or the test is not testing what it says.
+    fn filter_in_force(refused: libc::c_long) -> std::io::Result<()> {
+        if refused == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+            Ok(())
+        } else {
+            Err(std::io::Error::from_raw_os_error(libc::ENOTRECOVERABLE))
+        }
+    }
+
+    /// A seccomp filter that refuses `close_range(2)` with `EPERM`, as an
+    /// older container runtime's default profile does: the mark falls back to
+    /// the walk, so the box still starts and still holds only its standard
+    /// streams, even with its open-file limit lowered below a descriptor it
+    /// holds.
+    #[test]
+    fn close_range_refused_by_seccomp_falls_back_to_the_walk() {
+        let program = eperm_filter(&[(libc::SYS_close_range, None)]);
         let held = inheritable_fd();
         let number = held.as_raw_fd();
         assert!(
@@ -9855,38 +9931,88 @@ mod inherited_fd_tests {
             "the control child must hold fd {number}"
         );
         let held_after_refusal = held_by_child_after(move || {
-            let prog = libc::sock_fprog {
-                len: program.len() as u16,
-                filter: program.as_ptr().cast_mut(),
-            };
-            // SAFETY: prctl and syscall are async-signal-safe; `prog` points
-            // at the filter this closure owns, which outlives the call.
-            unsafe {
-                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1
-                    || libc::syscall(
-                        libc::SYS_seccomp,
-                        libc::SECCOMP_SET_MODE_FILTER as i64,
-                        0i64,
-                        &prog as *const libc::sock_fprog as i64,
-                    ) == -1
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            // The control: the filter is in force, so close_range itself is
-            // refused with EPERM before the mark runs.
+            install_filter(&program)?;
             // SAFETY: close_range on no descriptor at all (an empty range).
-            let rc = unsafe { libc::syscall(libc::SYS_close_range, 1u32, 0u32, 0u32) };
-            let probe = std::io::Error::last_os_error();
-            if rc != -1 || probe.raw_os_error() != Some(libc::EPERM) {
-                return Err(std::io::Error::from_raw_os_error(libc::ENOTRECOVERABLE));
-            }
+            filter_in_force(unsafe { libc::syscall(libc::SYS_close_range, 1u32, 0u32, 0u32) })?;
             lower_open_file_limit()?;
             // SAFETY: `mark_fds_cloexec_from` is async-signal-safe.
             unsafe { mark_fds_cloexec_from(FIRST_UNHANDED_FD) }
         });
         assert_eq!(held_after_refusal, [0, 1, 2]);
         drop(held);
+    }
+
+    /// `/proc/self/fd` opens but cannot be read (`getdents64` refused, with
+    /// `close_range`): the mark falls back to the number walk rather than
+    /// failing, so the box still starts and holds only its standard streams.
+    #[test]
+    fn an_unreadable_proc_fd_falls_back_to_the_number_walk() {
+        let program = eperm_filter(&[(libc::SYS_close_range, None), (libc::SYS_getdents64, None)]);
+        let held = inheritable_fd();
+        let number = held.as_raw_fd();
+        assert!(
+            held_by_child(None).contains(&number),
+            "the control child must hold fd {number}"
+        );
+        let held_after_refusal = held_by_child_after(move || {
+            install_filter(&program)?;
+            // SAFETY: getdents64 with no buffer; the filter answers before the
+            // kernel looks at the descriptor.
+            let refused = unsafe {
+                libc::syscall(libc::SYS_getdents64, -1, std::ptr::null_mut::<u8>(), 0usize)
+            };
+            filter_in_force(refused)?;
+            // SAFETY: `mark_fds_cloexec_from` is async-signal-safe.
+            unsafe { mark_fds_cloexec_from(FIRST_UNHANDED_FD) }
+        });
+        assert_eq!(held_after_refusal, [0, 1, 2]);
+        drop(held);
+    }
+
+    /// `F_GETFD` refused with `EPERM` (and `close_range` with it, so the
+    /// walk runs): the descriptor may be open, so the mark fails and the exec
+    /// does not happen, instead of reading the refusal as a closed descriptor
+    /// and handing the box whatever it was. Only `EBADF` means closed.
+    #[test]
+    fn a_refused_f_getfd_fails_the_mark() {
+        let program = eperm_filter(&[
+            (libc::SYS_close_range, None),
+            (libc::SYS_fcntl, Some(libc::F_GETFD)),
+        ]);
+        let held = inheritable_fd();
+        let mut command = std::process::Command::new("/bin/true");
+        let closure = move || -> std::io::Result<()> {
+            install_filter(&program)?;
+            // SAFETY: F_GETFD on stdin only reads its flags.
+            let refused = unsafe { libc::fcntl(0, libc::F_GETFD) };
+            filter_in_force(libc::c_long::from(refused))?;
+            // SAFETY: `mark_fds_cloexec_from` is async-signal-safe.
+            unsafe { mark_fds_cloexec_from(FIRST_UNHANDED_FD) }?;
+            // A mark that passed despite the refusal: report it as such rather
+            // than exec, so the outcome does not depend on what the exec does
+            // under the filter.
+            Err(std::io::Error::from_raw_os_error(libc::ECANCELED))
+        };
+        // SAFETY: the closure makes only async-signal-safe calls.
+        unsafe {
+            command.pre_exec(closure);
+        }
+        let error = command.spawn().expect_err("the closure never execs");
+        assert_eq!(
+            error.raw_os_error(),
+            Some(libc::EPERM),
+            "the refused F_GETFD must fail the mark: {error}"
+        );
+        drop(held);
+    }
+
+    /// The other side of [`a_refused_f_getfd_fails_the_mark`]: a descriptor
+    /// that is not open (`EBADF`) is no error.
+    #[test]
+    fn a_closed_descriptor_is_no_error() {
+        // SAFETY: far above any descriptor this test binary opens; F_GETFD on
+        // it is `EBADF` and nothing is changed.
+        unsafe { mark_fd_cloexec(1 << 19) }.expect("a closed descriptor is skipped");
     }
 
     /// Marked, not closed: the spawn's own pipe still carries a failed exec
