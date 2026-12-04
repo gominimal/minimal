@@ -4857,8 +4857,10 @@ impl BoxRegistry {
             self.kept_box_set()
                 .keys()
                 .filter(|box_id| !guest.contains_key(box_id))
+                // A box with no stamp yet is one a keep or a reload is still
+                // adding, so it is inside its grace.
                 .filter(|box_id| {
-                    since.get(box_id).is_none_or(|kept| {
+                    since.get(box_id).is_some_and(|kept| {
                         now.saturating_duration_since(*kept) >= KEPT_BOX_RECONCILE_GRACE
                     })
                 })
@@ -12326,6 +12328,24 @@ mod tests {
             persisted_box_names(dir.path()).is_empty(),
             "its destroy ends it"
         );
+    }
+
+    /// #3988, #3989: a reconcile that runs between a keep's two steps, after
+    /// the box is kept and before its stamp, leaves the box: a box with no
+    /// stamp is inside its grace.
+    #[test]
+    fn a_reconcile_leaves_a_kept_box_it_has_no_stamp_for() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let registry = persisted_registry(&dir);
+        let fresh = boxes::SessionId::mint();
+        registry.kept_box_set().insert(fresh, None);
+        registry.advance_clock(KEPT_BOX_RECONCILE_GRACE);
+        registry.reconcile_host_ip_boxes(
+            &BTreeMap::new(),
+            registry.host_ip_admit_mark(),
+            HostIpReconcileTrigger::BoxEvent,
+        );
+        assert!(registry.kept_box_set().contains_key(&fresh));
     }
 
     /// NET-148, NET-152: a VM's persisted box records read without a daemon
