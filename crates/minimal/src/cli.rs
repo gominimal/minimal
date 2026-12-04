@@ -12,11 +12,73 @@ use crate::completion;
 use crate::completions;
 use crate::diag;
 
+/// The top-level `min -h` and `min --help`, written by hand because clap
+/// cannot group subcommands. Every visible top-level command appears in it
+/// once, and it names no other command:
+/// `top_level_help_names_every_visible_command` in `tests.rs` holds it to
+/// that. `$computer` is the indented list under "This computer:", the one
+/// part that changes with the `remote-access` feature. `{options}` renders
+/// the short option help for `-h` and the long help for `--help`.
+macro_rules! top_level_help {
+    ($computer:literal) => {
+        concat!(
+            "{about-with-newline}\n",
+            "{usage-heading} {usage}\n",
+            "\n",
+            "Run min with no command to attach to this project's\n",
+            "box, or to start one.\n",
+            "\n",
+            "Get started:\n",
+            "  auth       Sign in to GitHub for your boxes\n",
+            "  secret     Store the secrets that boxes use by name\n",
+            "  init       Write minimal.toml for this project\n",
+            "  session    Start, attach to and stop session boxes\n",
+            "\n",
+            "Work with boxes:\n",
+            "  ls         List your boxes and their projects\n",
+            "  box        Create, inspect, stop and remove any box\n",
+            "  task       Run the project's tasks, each in a box\n",
+            "  loadout    List the loadouts that add your tools\n",
+            "  net        Forward a box's ports to this computer\n",
+            "  dash       Browse and manage boxes full screen\n",
+            "\n",
+            "Project:\n",
+            "  add        Add a package to minimal.toml\n",
+            "  update     Re-pin the registry to its latest commit\n",
+            "  type       List the Box Types this project can use\n",
+            "\n",
+            "This computer:\n",
+            $computer,
+            "\n",
+            "Options:\n",
+            "{options}\n",
+            "\n",
+            "Examples:\n",
+            "  min auth login\n",
+            "  min init\n",
+            "  min session start\n",
+            "\n",
+            "Docs: https://minimal.dev/docs",
+        )
+    };
+}
+
+/// The top-level help: see the `top_level_help` macro.
+#[cfg(not(feature = "remote-access"))]
+pub(crate) const TOP_LEVEL_HELP: &str = top_level_help!(
+    "  host, provider, finalize-install, doctor,\n  bug, diag, dirs, version, completions\n"
+);
+
+/// The top-level help: see the `top_level_help` macro. This build has `min mesh`.
+#[cfg(feature = "remote-access")]
+pub(crate) const TOP_LEVEL_HELP: &str = top_level_help!(
+    "  host, provider, finalize-install, doctor,\n  bug, diag, dirs, version, completions,\n  mesh\n"
+);
+
 #[derive(Parser)]
 #[command(name = "min", version = version::VERSION, long_version = version::LONG_VERSION)]
-#[command(
-    about = "min, the Minimal session CLI — create, attach to, and manage sandboxed development sessions"
-)]
+#[command(about = "min runs your coding agent in a box on this computer.")]
+#[command(help_template = TOP_LEVEL_HELP)]
 #[command(subcommand_required = false)]
 pub struct Cli {
     // Optional: a bare `min` (no subcommand) routes into a session in a
@@ -295,12 +357,15 @@ pub enum Command {
     #[command(visible_alias = "secrets")]
     Secret(SecretArgs),
     // NET-109: `min login` is the alias for `min auth login`, so it takes
-    // the same arguments and runs the same sign-in.
+    // the same arguments and runs the same sign-in. Hidden: `min auth` is
+    // the one sign-in command the help shows, and `min login` keeps
+    // working for the people who type it.
     /// Sign in to GitHub (the same as min auth login)
     ///
     /// Opens GitHub in your browser. With `--device`, or in a build with no
     /// browser sign-in, prints a code to enter at github.com instead. The
     /// token is kept in the host keychain and never written to a file.
+    #[command(hide = true)]
     Login(AuthLoginArgs),
     // `init`, `add`, and `update` are deliberate exceptions to the
     // `<noun> <verb>` convention (documented in docs/reference/cli.md): they
@@ -1751,54 +1816,55 @@ pub struct MeshJoinArgs {
 // top-level `min --help` description with this text.
 #[derive(Debug, Default, Clone, Args)]
 pub struct GlobalArgs {
-    /// Use the given directory as the repository root, instead of the current
-    /// working directory.
+    /// Use this directory as the project, not the current directory
+    ///
+    /// min takes this directory as the project root and does not look in
+    /// the directories above it. Without the flag, min looks for the
+    /// project from the current directory up.
     #[arg(long, short = 'C', global = true)]
     pub repo_dir: Option<PathBuf>,
-    /// Override the base directory for minimal's state (default: platform
-    /// state dir).
+    /// Keep min's state in this directory
     ///
-    /// The session store, provider instances, and other on-disk state live
-    /// under `<minimal_dir>/`. Defaults to `$XDG_STATE_HOME/minimal` on Linux
-    /// (or `$HOME/.local/state/minimal` when that's unset); macOS also uses
-    /// `$HOME/.local/state/minimal`.
-    #[arg(long, global = true)]
+    /// The box records, the provider instances and the rest of min's state
+    /// live in this directory. The default is $XDG_STATE_HOME/minimal when
+    /// XDG_STATE_HOME is an absolute path, else $HOME/.local/state/minimal.
+    /// Linux and macOS use the same rule.
+    #[arg(long, global = true, hide_short_help = true)]
     pub minimal_dir: Option<PathBuf>,
-    /// Override the user config directory (default: platform config dir).
+    /// Read your settings from this directory
     ///
-    /// Everything under `<config_dir>/minimal/` (config.toml, loadouts/,
-    /// ...) is resolved relative to this. Defaults to the platform's config
-    /// dir — `$XDG_CONFIG_HOME` on Linux (or `$HOME/.config` when
-    /// that's unset). macOS uses `$HOME/.config` for consistency with
-    /// state and cache dirs, not `~/Library/Application Support`.
-    #[arg(long, global = true)]
+    /// min reads config.toml, your loadouts and its other settings from the
+    /// minimal directory inside this one. The default is $XDG_CONFIG_HOME
+    /// when it is an absolute path, else $HOME/.config. macOS uses the same
+    /// rule, not ~/Library/Application Support.
+    #[arg(long, global = true, hide_short_help = true)]
     pub config_dir: Option<PathBuf>,
-    /// Select the daemon backend that hosts sessions.
+    /// Choose the provider that runs your boxes
     ///
-    /// On Linux, `local` runs minimald on the host and `local-minvmd` runs it
-    /// inside the minvmd microVM. Without this flag, `min` uses
-    /// `MIN_PROVIDER`, then the `provider` key of config.toml, then
-    /// `local-minvmd` where /dev/kvm opens for you and `local` where it does
-    /// not. No effect on macOS, where minvmd is the only backend. `min
-    /// provider list --all` lists the providers on this machine.
+    /// On Linux, local runs minimald on this computer, and local-minvmd runs
+    /// it in the minvmd microVM. Without this flag, min uses MIN_PROVIDER,
+    /// then the provider key in config.toml. After those, it uses
+    /// local-minvmd where /dev/kvm opens for you, and local where it does
+    /// not. On macOS minvmd is the only provider, so the flag changes
+    /// nothing there. min provider list --all lists the providers on this
+    /// computer.
     #[arg(long, global = true, value_name = "PROVIDER")]
     pub provider: Option<Provider>,
-    /// Skip interactive prompts that need a terminal.
+    /// Fail with the choices instead of asking you to pick
     ///
-    /// Affects e.g. the session picker shown by `min session attach` with no
-    /// session argument. When a choice is ambiguous, the command errors with a
-    /// list of candidates instead of opening a picker. Implied when
-    /// stdin/stdout is not a terminal.
+    /// When a command needs you to pick, it prints the choices and fails
+    /// instead of opening a picker. min session attach does this when you
+    /// name no box and more than one box fits. min acts as if you gave this
+    /// flag when stdin or stdout is not a terminal.
     #[arg(long, global = true, default_value_t = false)]
     pub no_input: bool,
-    /// Talk to this named minvmd VM instead of the default one.
+    /// Use this named minvmd VM, not the default one
     ///
-    /// A named VM keeps its own state directory, socket, and in-VM daemon
-    /// under a per-name subdirectory of the provider dir, so several VMs can
-    /// run side by side on one host. Refused on the native `local`
-    /// backend, which hosts no VMs — named VMs need
-    /// `--provider local-minvmd` — and no effect on the default VM's paths
-    /// when the name is `default` or omitted.
+    /// A named VM keeps its own state directory, socket and in-VM daemon,
+    /// so several VMs can run side by side on this computer. It needs the
+    /// local-minvmd provider. The local provider runs no VMs, so it refuses
+    /// this flag. The name default, or no name, means the default
+    /// VM.
     #[arg(long, global = true, value_name = "NAME")]
     pub vm: Option<String>,
 }
