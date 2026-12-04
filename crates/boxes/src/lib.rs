@@ -1002,6 +1002,25 @@ fn hooks_enabled_default() -> bool {
     true
 }
 
+/// Deserialize [`Record::infrastructure_cas`]: a list, or the one PEM
+/// string that a record's `root_certificate` held.
+fn deserialize_infrastructure_cas<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Cas {
+        One(String),
+        List(Vec<String>),
+    }
+    Ok(match Option::<Cas>::deserialize(deserializer)? {
+        None => Vec::new(),
+        Some(Cas::One(pem)) => vec![pem],
+        Some(Cas::List(cas)) => cas,
+    })
+}
+
 /// Deserialize a session name, collapsing an empty string to `None`.
 ///
 /// An empty-string name could reach storage before the rename/activate
@@ -1535,12 +1554,18 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sealed_deliveries: Vec<SealedDelivery>,
 
-    /// The CAs the box's provider added for a box created with no spec
+    /// The CAs the box's provider added that no stored spec holds
     /// (BEP-011), each PEM-encoded: the Box Egress Proxy's interception
-    /// anchor. A box with a stored spec holds them in the spec's
-    /// `infrastructure_cas` instead. Every host launch adds them to the
-    /// box's trust store.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// anchor of a box created with no spec, or of a record written while
+    /// the anchor was the one string `root_certificate`. A box created
+    /// with a spec holds them in the spec's `infrastructure_cas` instead.
+    /// Every host launch adds them to the box's trust store.
+    #[serde(
+        default,
+        alias = "root_certificate",
+        deserialize_with = "deserialize_infrastructure_cas",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub infrastructure_cas: Vec<String>,
 
     /// The Box Type this box was created as (BOX-001): the type the
@@ -3092,6 +3117,38 @@ mod tests {
         }"#;
         let r: Record = serde_json_lenient::from_str(json).expect("legacy record must still load");
         assert!(!r.ends_with_run);
+    }
+
+    /// A record that kept the proxy's anchor as the one string
+    /// `root_certificate` loads it into `infrastructure_cas`, and writes it
+    /// back under that name. A record with neither key holds none.
+    #[test]
+    fn record_reads_root_certificate_into_infrastructure_cas() {
+        let json = r#"{
+            "id": "00000000-0000-0000-0000-000000000001",
+            "name": null,
+            "username": null,
+            "project_path": "/p",
+            "root_certificate": "PEM",
+            "attrs": {}
+        }"#;
+        let r: Record = serde_json_lenient::from_str(json).expect("legacy record must still load");
+        assert_eq!(r.infrastructure_cas, ["PEM"]);
+        let written = serde_json_lenient::to_value(&r).unwrap();
+        assert_eq!(
+            written["infrastructure_cas"],
+            serde_json_lenient::json!(["PEM"])
+        );
+        assert!(written.get("root_certificate").is_none());
+        let back: Record = serde_json_lenient::from_value(written).unwrap();
+        assert_eq!(back.infrastructure_cas, ["PEM"]);
+
+        let none: Record = serde_json_lenient::from_str(
+            r#"{"id": "00000000-0000-0000-0000-000000000001", "name": null,
+                "username": null, "project_path": "/p", "attrs": {}}"#,
+        )
+        .unwrap();
+        assert!(none.infrastructure_cas.is_empty());
     }
 
     /// An explicit `ends_with_run: true` survives deserialization rather

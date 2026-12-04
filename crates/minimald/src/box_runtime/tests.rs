@@ -7818,12 +7818,14 @@ fn launch_cas_come_from_the_stored_spec() {
         launch_trust_cas(&record, Some(&anchored)),
         ["trusted", "anchor"]
     );
-    // A box with no spec takes the anchor its record holds.
+    // The anchor a record holds joins every launch: a box with no spec,
+    // and a record written while the anchor was `root_certificate`.
     record.infrastructure_cas = vec![ca("anchor").pem];
     assert_eq!(launch_trust_cas(&record, None), ["anchor"]);
+    assert_eq!(launch_trust_cas(&record, Some(&plain)), ["anchor"]);
     assert_eq!(
-        launch_trust_cas(&record, Some(&plain)),
-        Vec::<String>::new()
+        launch_trust_cas(&record, Some(&trusting)),
+        ["trusted", "anchor"]
     );
     record.infrastructure_cas.clear();
 
