@@ -344,8 +344,10 @@ This release starts a box only from an entry whose type is `session` or
 type's `defaults`, its `network` among them. So `min session start` and
 `min box start` start an entry whose type extends `session`, and
 `min task run` and `min box start` run an entry whose type extends `task`.
-A task's box takes the `network` of its type's `defaults`, and its
-`timeout` from its own entry table, as [`timeout`](#timeout) says.
+A task's box takes the `packages` of its type's `defaults` and the
+`network` keys that a task box applies, as `min task run` in the CLI
+reference says. It takes its `timeout` from its own entry table, as
+[`timeout`](#timeout) says.
 `min box start` refuses an entry of another built-in type, or of a type
 that extends one, with exit code 2. An entry whose type does not resolve,
 or that has no `type`, is invalid configuration: a start refuses it with

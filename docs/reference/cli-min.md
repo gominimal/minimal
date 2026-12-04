@@ -397,8 +397,12 @@ min task run [OPTIONS] <TASK> [ARGS]...
 Runs a task that the project's `minimal.toml` declares, in a box of its own.
 A task is a `[tasks.<name>]` entry, or a `[boxes.<name>]` entry whose type is
 `task` or a `[box_types]` type that extends `task`. The box takes the
-`network` that the `defaults` of the entry's type set. A `[box_types]`
-type that does not resolve refuses the run of an entry of any other
+`packages` of the `defaults` of the entry's type and of each type it
+extends. Of their `network` keys, the box applies `mode`, `egress`,
+`vpn_network_names` and `uses`. Any other `network` key, such as `quic443`
+or `ingress`, in the entry, in `[defaults.<type>]` or in the `defaults` of
+one of those types refuses the run with exit code 3, and the refusal names
+the table that sets it. A `[box_types]` type that does not resolve refuses the run of an entry of any other
 `[box_types]` type with exit code 3. The command exits with the task's exit
 code. The task runs without a
 terminal. Its stdin, stdout and stderr are the command's. The box takes the
