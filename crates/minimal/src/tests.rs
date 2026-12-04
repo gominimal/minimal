@@ -21519,7 +21519,7 @@ async fn box_spec_keeps_earlier_network_egress_until_mode_none() {
         "{toml}"
     );
 
-    let egress = task_project_egress(root, "offline").expect("the task loads");
+    let egress = task_project_egress(root, "offline", None).expect("the task loads");
     assert_eq!(egress.mode, Some(boxes::NetworkMode::NoNet));
     assert_eq!(egress.mode_layer.as_deref(), Some("[tasks.offline]"));
     assert_eq!(egress.policy, None);
@@ -21549,7 +21549,7 @@ async fn box_spec_keeps_earlier_network_egress_refuses_mode_none_with_egress() {
         "{error:#}"
     );
 
-    let error = task_project_egress(root, "offline").expect_err("the run is refused");
+    let error = task_project_egress(root, "offline", None).expect_err("the run is refused");
     let invalid = error
         .downcast_ref::<ProjectFileInvalid>()
         .expect("an invalid minimal.toml");
@@ -23333,6 +23333,40 @@ fn sealed_task_run_prints_nothing_about_loadouts() {
         inputs.loadouts_line().as_deref(),
         Some("Applying loadouts: default")
     );
+}
+
+// BOX-059, BCLI-090: `min task run default` of a `[boxes.default]` entry
+// whose type does not resolve is refused with the Box Type error, exit 3,
+// and never as the implicit session's terminal, exit 2. The run checks the
+// type before the terminal.
+#[test]
+fn task_run_of_an_unresolved_default_entry_refuses_its_type() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join(mfile::MFILE_NAME),
+        "[boxes.default]\ntype = \"nope\"\nexec = \"true\"\n",
+    )
+    .unwrap();
+    let root = camino::Utf8Path::from_path(project.path()).unwrap();
+    let error =
+        crate::refuse_unresolved_run_entry(root, "default").expect_err("the type does not resolve");
+    assert_eq!(
+        box_type_refusal(&error),
+        "Cannot start the box: the project's minimal.toml does not load: \
+         `[boxes.default]` has the type `nope`, which is not a built-in type and not in \
+         `[box_types]`."
+    );
+
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(manifest.join("src/task.rs")).unwrap();
+    let body = function_body(&text, "run_entry").expect("task.rs defines run_entry");
+    let unresolved = body
+        .find("refuse_unresolved_run_entry(")
+        .expect("the run checks the entry's type");
+    let terminal = body
+        .find("refuse_terminal_entry(Some(&file)")
+        .expect("the run checks the terminal");
+    assert!(unresolved < terminal, "the type is checked first");
 }
 
 // BCLI-090, BOX-171: an entry of a project Box Type that extends `task`

@@ -276,7 +276,7 @@ fn task_box_network(
     kind: paths::HostKind,
 ) -> Result<TaskBoxNetwork, anyhow::Error> {
     let flag_egress = crate::flag_egress(flags)?;
-    let mut project_egress = crate::task_project_egress(project, task)?;
+    let mut project_egress = crate::task_project_egress(project, task, network)?;
     // BCLI-024: `--network none` clears the egress and the ingress the
     // task's layers set, as it does for a session box.
     crate::clear_file_network_on_none_flag(&mut project_egress, network);
@@ -1596,12 +1596,14 @@ pub(crate) async fn run_entry(
             // The load prints nothing: its legacy-table hints and
             // unknown-field warnings print here, on stderr, each once.
             file.print_diagnostics();
-            refuse_terminal_entry(Some(&file), &args.entry)?;
             // BOX-059: an entry whose type does not resolve is invalid
-            // configuration, exit 3, not an unknown task.
+            // configuration, exit 3, not an unknown task. Checked first, so
+            // a `[boxes.default]` of such a type is not read as the
+            // implicit session.
             if file.task(&args.entry).is_none() {
                 crate::refuse_unresolved_run_entry(&utf8_path, &args.entry)?;
             }
+            refuse_terminal_entry(Some(&file), &args.entry)?;
         }
         Err(mfile::Error::NotFound) => refuse_terminal_entry(None, &args.entry)?,
         Err(_) => {}
@@ -3436,26 +3438,27 @@ mod tests {
     }
 
     /// BCLI-024, gominimal/arch#200: `min task run --network none` clears
-    /// the egress that the task inherits, as a session start does, and is
-    /// not refused. A task box applies no file ingress: `ingress` in any of
-    /// its layers, `[defaults]` included, refuses the run (BCLI-090). An
-    /// egress flag on a `none` box is still refused (NET-065).
+    /// the egress and the ingress that the task inherits, as a session
+    /// start does, and is not refused. Without the flag, a task box applies
+    /// no file ingress, so `ingress` in `[defaults]` refuses the run
+    /// (BCLI-090). An egress flag on a `none` box is still refused
+    /// (NET-065).
     #[test]
     fn network_none_flag_drops_file_egress_and_ingress_on_task_run() {
-        let (_dir, with_ingress) = project_with(
-            "[defaults.network]\ningress = [{ port = 8080 }]\n\n[tasks.build]\nexec = 'true'\n",
-        );
-        box_network(&with_ingress, "build", None, &crate::EgressArgs::default())
-            .expect_err("a task box applies no [defaults] ingress");
         let (_dir, project) = project_with(
             "[defaults.network]\nmode = \"own_ip\"\n\
-             egress = { allow_dns_hosts = [\"a.example\"] }\n\n\
+             egress = { allow_dns_hosts = [\"a.example\"] }\n\
+             ingress = [{ port = 8080 }]\n\n\
              [tasks.build]\nexec = 'true'\n",
         );
-        let net = box_network(&project, "build", None, &crate::EgressArgs::default())
-            .expect("the inherited network applies");
-        assert_eq!(net.mode, boxes::NetworkMode::OwnIp);
-        assert!(net.policy.egress.is_some());
+        let refusal = box_network(&project, "build", None, &crate::EgressArgs::default())
+            .expect_err("a task box applies no [defaults] ingress");
+        assert!(
+            refusal
+                .downcast_ref::<crate::TaskNetworkUnapplied>()
+                .is_some(),
+            "{refusal:#}"
+        );
 
         let net = box_network(
             &project,
@@ -3938,10 +3941,11 @@ mod tests {
         );
     }
 
-    /// #3252: a `network` key that a task box does not apply, declared in
-    /// the task's own table or `[defaults.task]`, refuses the run and names
-    /// the key, the table and the next step. A key in `[defaults]` does not
-    /// refuse a task, and the task box drops it: the known gap of #3671.
+    /// #3252, BCLI-090: a `network` key that a task box does not apply,
+    /// declared in the task's own table, `[defaults.task]` or `[defaults]`,
+    /// refuses the run and names the key, the table and the next step. A
+    /// key in `[defaults.session]` is no layer of a task and does not
+    /// refuse it.
     #[test]
     fn task_box_network_refuses_a_network_key_a_task_does_not_apply() {
         let (_dir, project) = project_with(

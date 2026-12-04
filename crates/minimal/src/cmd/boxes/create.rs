@@ -2117,9 +2117,10 @@ pub(crate) fn project_egress(
 pub(crate) fn task_project_egress(
     project: &camino::Utf8Path,
     task: &str,
+    network: Option<crate::CliNetworkMode>,
 ) -> anyhow::Result<ProjectEgress> {
     match project_file_bytes(project)? {
-        Some(bytes) => task_egress_from(&bytes, task),
+        Some(bytes) => task_egress_from(&bytes, task, network),
         None => Ok(ProjectEgress::default()),
     }
 }
@@ -2196,7 +2197,11 @@ fn project_egress_from(bytes: &[u8], entry: Option<&str>) -> anyhow::Result<Proj
 }
 
 /// [`task_project_egress`] over the bytes of a `minimal.toml`.
-fn task_egress_from(bytes: &[u8], task: &str) -> anyhow::Result<ProjectEgress> {
+fn task_egress_from(
+    bytes: &[u8],
+    task: &str,
+    network: Option<crate::CliNetworkMode>,
+) -> anyhow::Result<ProjectEgress> {
     let file: toml::Table = toml::from_slice(bytes).map_err(|e| ProjectFileInvalid {
         error: mfile::Error::Format(e),
     })?;
@@ -2208,7 +2213,7 @@ fn task_egress_from(bytes: &[u8], task: &str) -> anyhow::Result<ProjectEgress> {
     else {
         return Ok(ProjectEgress::default());
     };
-    refuse_unapplied_task_network(&file, &entry)?;
+    refuse_unapplied_task_network(&file, &entry, network)?;
     entry_egress(&file, entry)
 }
 
@@ -2254,7 +2259,9 @@ impl std::error::Error for TaskNetworkUnapplied {}
 /// every entry, and the `[box_types.<t>.defaults]` of each project type in
 /// its type chain. A key meant for sessions only belongs in
 /// `[defaults.session]`. The refusal names the first layer, most specific
-/// first, that sets such a key.
+/// first, that sets such a key. An `ingress` that a more specific
+/// `mode = "none"`, or the run's `network` flag `none`, clears is not
+/// refused.
 ///
 /// This is interim (#3671): the refusal and [`TASK_NETWORK_KEYS`] go when
 /// `task_box_network`/`put_task_spec` carry `quic443`, `bep`, `ingress`
@@ -2263,6 +2270,7 @@ impl std::error::Error for TaskNetworkUnapplied {}
 fn refuse_unapplied_task_network(
     file: &toml::Table,
     entry: &mfile::entry::BoxEntry,
+    network: Option<crate::CliNetworkMode>,
 ) -> anyhow::Result<()> {
     let network_in = |table: &toml::Table| {
         table
@@ -2305,8 +2313,9 @@ fn refuse_unapplied_task_network(
     );
     // gominimal/arch#188: `mode = "none"` clears the `ingress` that a less
     // specific layer sets, so that `ingress` never reaches the box and is
-    // not refused.
-    let mut ingress_cleared = false;
+    // not refused. `--network none`, the most specific layer, clears the
+    // `ingress` of every layer (BCLI-024).
+    let mut ingress_cleared = network == Some(crate::CliNetworkMode::NoNet);
     let mut found = None;
     for (layer, table) in &candidates {
         let Some(network) = network_in(table) else {
@@ -9448,7 +9457,7 @@ mod tests {
         )
         .expect("write minimal.toml");
         let root = camino::Utf8Path::from_path(project.path()).expect("utf-8 project dir");
-        let run = task_project_egress(root, "build").expect_err("min task run refuses");
+        let run = task_project_egress(root, "build", None).expect_err("min task run refuses");
         let global = GlobalArgs {
             repo_dir: Some(project.path().to_path_buf()),
             minimal_dir: Some(home.path().join("state")),
@@ -9493,7 +9502,7 @@ mod tests {
             std::fs::write(project.path().join(mfile::MFILE_NAME), toml)
                 .expect("write minimal.toml");
             let root = camino::Utf8Path::from_path(project.path()).expect("utf-8 project dir");
-            task_project_egress(root, "build")
+            task_project_egress(root, "build", None)
                 .unwrap_or_else(|err| panic!("{toml}: the task is not refused: {err:#}"));
         }
     }

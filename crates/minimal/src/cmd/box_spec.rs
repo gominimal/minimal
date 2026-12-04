@@ -1260,7 +1260,8 @@ fn expand_entry(
     let (mode, mode_source, egress, ingress, service_hosts, uses_layer) = if box_type
         == boxes::TASK_BOX_TYPE
     {
-        let project_egress = super::box_verbs::task_project_egress(&root, &entry.name)?;
+        let project_egress =
+            super::box_verbs::task_project_egress(&root, &entry.name, overrides.network)?;
         let flags = super::box_verbs::flag_egress(&overrides.egress)?;
         let mut egress = super::box_verbs::effective_egress(
             project_egress.policy,

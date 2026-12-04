@@ -403,7 +403,8 @@ extends. Of their `network` keys, the box applies `mode`, `egress`,
 or `ingress`, in the entry, in `[defaults.<type>]`, in `[defaults]` or in
 the `defaults` of one of those types refuses the run with exit code 3, and
 the refusal names the table that sets it. This holds for a `[tasks.<name>]`
-entry too. Put a `network` key meant only for sessions in
+entry too. An `ingress` that `--network none`, or a more specific
+`mode = "none"`, clears does not refuse the run. Put a `network` key meant only for sessions in
 `[defaults.session]`. A `[box_types]` type that does not resolve refuses the run of an entry of any other
 `[box_types]` type with exit code 3. The command exits with the task's exit
 code. The task runs without a
