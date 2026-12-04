@@ -6,7 +6,7 @@ owner: bryan-minimal
 epic: gominimal/inbox#583
 arch: https://github.com/gominimal/arch/blob/90e3c006ebf048c27e4894216f7a889bd63cde21/architecture.md#d31--the-build-spec-hash-keyspace-contract-and-epochs
 arch_sha: "90e3c006ebf048c27e4894216f7a889bd63cde21"
-updated: 2026-12-01
+updated: 2026-12-03
 ---
 
 # EPOCH — spec-hash epoch 1: an injective, machine-checked BuildSpec encoding
@@ -300,12 +300,15 @@ build-infra operator. Release manager.
     has no harness, since there is no width to vary
 
 - **EPOCH-005** THE SYSTEM SHALL derive an epoch-1 spec key under the
-  epoch-1 context, 32 bytes wide. A spec on no cycle is keyed from its own
-  encoding; a member of a cycle is keyed with its cycle (EPOCH-026).
+  epoch-1 context, 32 bytes wide. A spec on no cycle that means the same as
+  no member of a cycle is keyed from its own encoding; a member of a cycle is
+  keyed with its cycle (EPOCH-026), and a spec that means the same as a
+  member takes that member's key (EPOCH-025).
   tier:     T1
   verify:   cargo nextest run -p graph epoch1_domain_separation_and_width
-  property: for all specs s on no cycle: hash_1(s) ==
-    blake3_derive_key(epoch-1 context, encode(s)), and len(hash_1(s)) == 32
+  property: for all specs s on no cycle that mean the same as no member of a
+    cycle: hash_1(s) == blake3_derive_key(epoch-1 context, encode(s)), and
+    len(hash_1(s)) == 32
 
 - **EPOCH-006** WHEN the system encodes a number THE SYSTEM SHALL normalize
   negative zero to zero.
@@ -541,6 +544,11 @@ build-infra operator. Release manager.
   verify:   cargo nextest run -p graph epoch1_equal_meaning_gives_one_key
   property: for all graphs g, specs a and b of g that mean the same: key(a)
     == key(b), a member of a cycle and a copy of it off the cycle included
+  - WHERE a spec on no cycle means the same as a member of a cycle THE
+    SYSTEM SHALL key it with that member's key (EPOCH-026), not from its own
+    encoding.
+    tier:   T1
+    verify: cargo nextest run -p graph epoch1_off_cycle_copy_takes_member_key
 
 - **EPOCH-026** WHEN the system keys a member of a cycle THE SYSTEM SHALL
   key the cycle as one unit. The member digest is derived under the epoch-1
