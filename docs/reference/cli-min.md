@@ -1109,7 +1109,7 @@ the `kvm` group ends with
 `KVM group membership starts at your next login: log out and back in, or restart the daemon from a new login.`
 When both apply, both lines print, the login line last. A run that added you
 to the group of the TPM device prints one more line after them,
-`TPM device group membership starts at your next login: log out and back in.`
+`TPM device group membership starts at your next login: log out and back in, or restart the daemon from a new login.`
 When the step that
 enforces deny-all egress installs while a daemon is running, on a host with
 systemd, the script also prints `note: a Minimal daemon is running. If a box you start next still says this machine cannot enforce its egress yet, restart the daemon. Run min host stop local0 --provider local, which stops each running box and then the daemon. Then run min ls --provider local, which starts the daemon again.`

@@ -162,11 +162,35 @@ pub const fn decide(held: Option<Backend>, tpm_usable: bool) -> Backend {
 /// Why the TPM did not seal or unseal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TpmFailure {
-    /// This process has no TPM that it can use. The text says why, as the
-    /// first words of a sentence for a person.
+    /// This host has no TPM device. The text says why, as the first words
+    /// of a sentence for a person.
     Absent(String),
+    /// A TPM device is there, and this process's user cannot open it. The
+    /// text says why, as the first words of a sentence for a person.
+    Denied(String),
+    /// The TPM's owner hierarchy has a password, which Minimal does not
+    /// have ([`OWNER_PASSWORD`]).
+    OwnerPassword,
     /// A TPM is there and did not do it.
     Failed(String),
+}
+
+/// Why a TPM whose owner hierarchy has a password is not one Minimal uses,
+/// as the first words of a sentence.
+pub const OWNER_PASSWORD: &str =
+    "The owner hierarchy of this host's TPM has a password, which Minimal does not have";
+
+impl TpmFailure {
+    /// Why this process has no TPM that it can use, or `None` for a TPM
+    /// that is there and failed.
+    #[must_use]
+    pub fn unusable(&self) -> Option<&str> {
+        match self {
+            Self::Absent(why) | Self::Denied(why) => Some(why),
+            Self::OwnerPassword => Some(OWNER_PASSWORD),
+            Self::Failed(_) => None,
+        }
+    }
 }
 
 /// A TPM that seals the store's key.
@@ -396,13 +420,27 @@ impl<T: TpmSeal> HostKeys<T> {
     fn open_tpm(&self) -> Result<(Key, Backend), Cause> {
         let path = &self.tpm_file;
         let blob = read_private(path)?.ok_or_else(|| gone(path))?;
+        // Each refusal says what brings the store back. Only a TPM that is
+        // gone or fails can mean that the items are lost.
         let secret = match self.tpm.unseal(&blob) {
             Ok(secret) => secret,
             Err(TpmFailure::Absent(why)) => {
                 return Err(Cause::Files(format!(
-                    "{why}, and a TPM seals the key of the encrypted file store, in {}. {}",
+                    "{why}, and a TPM seals the key of the encrypted file store, in {}. If this machine's TPM is turned off in its firmware, the store opens again once it is on. {}",
                     path.display(),
                     self.recovery()
+                )));
+            }
+            Err(TpmFailure::Denied(why)) => {
+                return Err(Cause::Files(format!(
+                    "{why}, and a TPM seals the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key. The store opens again for a program whose user is in the group that owns the TPM device: run `min finalize-install`, then log out and back in, or restart the daemon from a new login",
+                    path.display()
+                )));
+            }
+            Err(TpmFailure::OwnerPassword) => {
+                return Err(Cause::Files(format!(
+                    "{OWNER_PASSWORD}, and a TPM seals the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key. The store opens again once the owner hierarchy of the TPM has no password",
+                    path.display()
                 )));
             }
             Err(TpmFailure::Failed(why)) => {
@@ -464,19 +502,19 @@ impl<T: TpmSeal> HostKeys<T> {
         let key = new_key()?;
         let sealed = match self.tpm.seal(key.as_slice()) {
             Ok(blob) => Some(blob),
-            Err(TpmFailure::Absent(why)) => {
-                tracing::info!(
-                    why = %why,
-                    "no TPM seals the key of the encrypted file store, so the key is in a file"
-                );
-                None
-            }
             // A TPM that is there and fails can work at the next call, so
             // the key does not go to a file in its place.
             Err(TpmFailure::Failed(why)) => {
                 return Err(Cause::Files(format!(
                     "the TPM did not seal a key for the encrypted file store: {why}"
                 )));
+            }
+            Err(failure) => {
+                tracing::info!(
+                    why = failure.unusable().unwrap_or_default(),
+                    "no TPM seals the key of the encrypted file store, so the key is in a file"
+                );
+                None
             }
         };
         let text;
@@ -556,6 +594,7 @@ impl<T: TpmSeal> KeySource for HostKeys<T> {
         // One lock for both backends: a program that would seal the key
         // and one that would put it in a file make one key between them.
         let _locked = Locked::take(&self.lock_file)?;
+        remove_key_temporaries(parent);
         if self.held()?.is_none() {
             self.create()?;
         }
@@ -578,6 +617,7 @@ impl<T: TpmSeal> KeySource for HostKeys<T> {
 
 /// A file that [`FileItems::publish`] put in place of the item.
 #[derive(Debug)]
+#[must_use = "`settled` says whether the file is on disk"]
 pub struct Published {
     /// The file's bytes, for [`FileItems::forget_written`].
     pub bytes: Vec<u8>,
@@ -899,7 +939,7 @@ impl<K: KeySource> FileItems<K> {
         plaintext.push(b'\n');
         plaintext.extend_from_slice(secret);
         let file = encrypt(&key, &plaintext)?;
-        let temporary = write_temporary(&self.dir, &file)?;
+        let temporary = write_temporary(&self.dir, ".", &file)?;
         // Under the lock, so a removal by `forget_written` sees this file
         // whole or not at all.
         let locked = match Locked::take(&beside(&self.dir, LOCK_FILE)).and_then(|locked| {
@@ -1017,19 +1057,39 @@ impl<K: KeySource> Items for FileItems<K> {
         if !check_dir(&self.dir)? {
             return Ok(0);
         }
+        // A filter that names one key twice is no item's own set of
+        // attributes, and its file name would keep one value of the two.
+        let own_set = sorted(attributes).len() == attributes.len();
         let own = self.dir.join(file_name(attributes));
-        let removed_own = match fs::remove_file(&own) {
-            Ok(()) => true,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-            Err(err) => return Err(io_cause("remove", &own, &err)),
-        };
+        let removed_own = own_set
+            && match fs::remove_file(&own) {
+                Ok(()) => true,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                Err(err) => return Err(io_cause("remove", &own, &err)),
+            };
         let matching = match self.search(attributes) {
             Ok(matching) => matching,
+            // The item is removed. Items that carry more attributes were
+            // not checked, so the caller learns that the removal can be
+            // part of what it asked for.
             Err(cause) if removed_own => {
-                tracing::warn!(error = %cause, "the encrypted file store removed the item, and did not search for others");
-                Vec::new()
+                return Err(match self.settle("the item is removed") {
+                    Ok(()) => Cause::Unsettled(format!(
+                        "the encrypted file store removed the item, and could not check for other items that match: {cause}"
+                    )),
+                    Err(unsynced) => unsynced,
+                });
             }
-            Err(cause) => return Err(cause),
+            // An earlier call can have removed the item and failed the
+            // sync, so the directory is synced before the search's error
+            // is returned. A failed sync is logged, and the search's error
+            // is the answer.
+            Err(cause) => {
+                if let Err(unsynced) = self.settle("the items are removed") {
+                    tracing::warn!(error = %unsynced, "the encrypted file store's directory was not synced");
+                }
+                return Err(cause);
+            }
         };
         for (removed, item) in matching.iter().enumerate() {
             if let Err(cause) = remove(&item.path) {
@@ -1067,7 +1127,19 @@ impl<K: KeySource> Items for FileItems<K> {
 
     fn place(&self, attributes: &[(&str, &str)]) -> Result<Option<Place>, Cause> {
         // The contract of `Items::place`: an empty filter names no item.
-        if attributes.is_empty() || self.first(attributes)?.is_none() {
+        if attributes.is_empty() {
+            return Ok(None);
+        }
+        // Every item of Minimal is written under one fixed set of
+        // attributes, so its own file answers with no key and no read. A
+        // listing asks this once for each item.
+        if sorted(attributes).len() == attributes.len()
+            && check_dir(&self.dir)?
+            && fs::symlink_metadata(self.dir.join(file_name(attributes))).is_ok()
+        {
+            return Ok(self.keys.held()?.map(Backend::place));
+        }
+        if self.first(attributes)?.is_none() {
             return Ok(None);
         }
         Ok(self.keys.held()?.map(Backend::place))
@@ -1285,14 +1357,19 @@ fn discard(temporary: &Path) {
     }
 }
 
+/// The start of the name of a temporary file that holds a key. A program
+/// killed between its write and its removal leaves it, so a program that
+/// takes the lock removes it.
+const KEY_TEMPORARY: &str = ".secrets-key.";
+
 /// Writes `bytes` to a new file of mode 0600 in `dir`, and gives its path.
-/// The name starts with a dot and ends in `.tmp`, so no listing of items
-/// reads it.
-fn write_temporary(dir: &Path, bytes: &[u8]) -> Result<PathBuf, Cause> {
+/// The name starts with `prefix`, a dot, and ends in `.tmp`, so no listing
+/// of items reads it.
+fn write_temporary(dir: &Path, prefix: &str, bytes: &[u8]) -> Result<PathBuf, Cause> {
     let mut random = [0u8; 8];
     getrandom::fill(&mut random)
         .map_err(|err| Cause::Files(format!("the random source failed: {err}")))?;
-    let path = dir.join(format!(".{:016x}.tmp", u64::from_le_bytes(random)));
+    let path = dir.join(format!("{prefix}{:016x}.tmp", u64::from_le_bytes(random)));
     let written = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1313,7 +1390,7 @@ fn write_temporary(dir: &Path, bytes: &[u8]) -> Result<PathBuf, Cause> {
 /// that file is left as it was.
 fn write_new(path: &Path, bytes: &[u8]) -> Result<bool, Cause> {
     let parent = path.parent().unwrap_or(Path::new("/"));
-    let temporary = write_temporary(parent, bytes)?;
+    let temporary = write_temporary(parent, KEY_TEMPORARY, bytes)?;
     // A hard link fails when the name is taken, where a rename replaces.
     let linked = fs::hard_link(&temporary, path);
     discard(&temporary);
@@ -1321,6 +1398,22 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<bool, Cause> {
         Ok(()) => Ok(true),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
         Err(err) => Err(io_cause("write", path, &err)),
+    }
+}
+
+/// Removes the key's temporary files that a killed program left in `dir`.
+/// The caller holds the lock, so no program is writing one. Other
+/// temporary files stay: the marker's is written without that lock.
+fn remove_key_temporaries(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(KEY_TEMPORARY) && name.ends_with(".tmp") {
+            discard(&entry.path());
+        }
     }
 }
 
@@ -1808,7 +1901,15 @@ mod tests {
         items.store("two", TWO, b"2").unwrap();
         fs::write(items.dir().join(file_name(TWO)), b"damaged").unwrap();
         set_mode(&items.dir().join(file_name(TWO)), 0o600);
-        assert_eq!(items.clear(ONE).unwrap(), 1);
+        match items.clear(ONE) {
+            Err(Cause::Unsettled(detail)) => assert!(
+                detail.starts_with(
+                    "the encrypted file store removed the item, and could not check for other items that match: "
+                ),
+                "{detail}"
+            ),
+            other => panic!("the removal did not say what it could not check: {other:?}"),
+        }
         assert!(!items.dir().join(file_name(ONE)).exists());
         // A filter that names no item's own file still searches, and the
         // damaged file fails it.
@@ -1821,6 +1922,19 @@ mod tests {
         assert_eq!(no_key.clear(ONE).unwrap(), 0);
     }
 
+    // A filter that names one key twice removes no item by its file name.
+    #[test]
+    fn a_filter_with_a_repeated_key_removes_no_item_by_name() {
+        let (_root, items) = store();
+        let b = [("service", "b")];
+        items.store("b", &b, b"1").unwrap();
+        assert_eq!(
+            items.clear(&[("service", "a"), ("service", "b")]).unwrap(),
+            0
+        );
+        assert_eq!(items.lookup(&b).unwrap().unwrap().as_slice(), b"1");
+    }
+
     // An empty filter names no item, so it has no place.
     #[test]
     fn an_empty_filter_has_no_place() {
@@ -1828,6 +1942,49 @@ mod tests {
         items.store("one", ONE, b"1").unwrap();
         assert_eq!(items.place(&[]).unwrap(), None);
         assert_eq!(items.place(ONE).unwrap(), Some(Place::FileStoreTpm));
+    }
+
+    // A key's temporary file that a killed program left is removed at the
+    // next use of the key, and no other temporary file is.
+    #[test]
+    fn a_key_left_in_a_temporary_file_is_removed_under_the_lock() {
+        let host = Host::new();
+        let data = host.key_file().parent().unwrap().to_path_buf();
+        fs::create_dir_all(&data).unwrap();
+        let stale = data.join(format!("{KEY_TEMPORARY}0123456789abcdef.tmp"));
+        let other = data.join(".0123456789abcdef.tmp");
+        fs::write(&stale, "ab".repeat(KEY_LEN)).unwrap();
+        fs::write(&other, b"marker").unwrap();
+        host.no_tpm().store("one", ONE, b"1").unwrap();
+        assert!(!stale.exists());
+        assert!(other.exists());
+        let left: Vec<_> = fs::read_dir(&data)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(KEY_TEMPORARY))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    // The item with exactly these attributes is found by its file name,
+    // so a listing that asks for each item's place unseals nothing. A
+    // filter that names part of an item still reads the store.
+    #[test]
+    fn the_place_of_an_item_by_its_own_attributes_needs_no_unseal() {
+        let host = Host::new();
+        let tpm = MemoryTpm::usable();
+        let unseals = || tpm.unseals.load(std::sync::atomic::Ordering::SeqCst);
+        let items = host.items(tpm.clone());
+        items.store("one", ONE, b"1").unwrap();
+        let before = unseals();
+        assert_eq!(items.place(ONE).unwrap(), Some(Place::FileStoreTpm));
+        assert_eq!(items.place(TWO).unwrap(), None);
+        assert_eq!(unseals(), before + 1);
+        assert_eq!(
+            items.place(&[("id", "one")]).unwrap(),
+            Some(Place::FileStoreTpm)
+        );
     }
 
     // A key line is hex digits alone. A sign that `from_str_radix` would
@@ -2182,7 +2339,7 @@ mod tests {
             host.secrets().display()
         );
         let refusal = format!(
-            "{NO_TPM}, and a TPM seals the key of the encrypted file store, in {}. {recovery}",
+            "{NO_TPM}, and a TPM seals the key of the encrypted file store, in {}. If this machine's TPM is turned off in its firmware, the store opens again once it is on. {recovery}",
             host.tpm_file().display()
         );
         assert_eq!(text(gone.lookup(ONE)), refusal);
@@ -2197,6 +2354,39 @@ mod tests {
                 host.tpm_file().display()
             )
         );
+        // A TPM that this user cannot open, or whose owner hierarchy has a
+        // password, has not lost the store: each refusal says what opens it
+        // again, and neither removes anything.
+        let denied = host.items(MemoryTpm::failing(TpmFailure::Denied(
+            "This user cannot open the TPM device /dev/tpmrm0, which belongs to another user and group".into(),
+        )));
+        assert_eq!(
+            text(denied.lookup(ONE)),
+            format!(
+                "This user cannot open the TPM device /dev/tpmrm0, which belongs to another user and group, and a TPM seals the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key. The store opens again for a program whose user is in the group that owns the TPM device: run `min finalize-install`, then log out and back in, or restart the daemon from a new login",
+                host.tpm_file().display()
+            )
+        );
+        let owned = host.items(MemoryTpm::failing(TpmFailure::OwnerPassword));
+        assert_eq!(
+            text(owned.lookup(ONE)),
+            format!(
+                "The owner hierarchy of this host's TPM has a password, which Minimal does not have, and a TPM seals the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key. The store opens again once the owner hierarchy of the TPM has no password",
+                host.tpm_file().display()
+            )
+        );
+        // A new store keeps its key in a file in both cases.
+        for failure in [
+            TpmFailure::Denied("denied".into()),
+            TpmFailure::OwnerPassword,
+        ] {
+            let other = Host::new();
+            other
+                .items(MemoryTpm::failing(failure))
+                .store("one", ONE, b"v")
+                .unwrap();
+            assert!(other.key_file().exists());
+        }
         assert_eq!(fs::read(host.tpm_file()).unwrap(), sealed);
         assert!(!host.key_file().exists());
     }

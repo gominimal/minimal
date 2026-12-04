@@ -1721,6 +1721,54 @@ mod tests {
         );
     }
 
+    // A user whose secrets were in Secret Service, signing out from a
+    // session that cannot reach it, is refused, and the copy in the
+    // encrypted file store stays.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sign_out_without_the_keyring_that_held_the_sign_in_is_refused() {
+        use bep::file_items::{FileItems, HostKeys, TpmFailure, TpmSeal};
+        use bep::host_items::HostItems;
+        use bep::secret_items::{Cause, Items as _, MemoryItems};
+
+        struct NoTpm;
+        impl TpmSeal for NoTpm {
+            fn seal(&self, _: &[u8]) -> Result<Vec<u8>, TpmFailure> {
+                Err(TpmFailure::Absent("This host has no TPM device".into()))
+            }
+            fn unseal(&self, _: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>, TpmFailure> {
+                Err(TpmFailure::Absent("This host has no TPM device".into()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets");
+        let marker = dir.path().join("secret-service-used");
+        let files = || FileItems::new(secrets.clone(), HostKeys::new(&secrets, NoTpm));
+        let attributes = [("service", SERVICE), ("account", "octocat")];
+        files().store("sign-in", &attributes, b"value").unwrap();
+        std::fs::write(&marker, b"").unwrap();
+
+        let service = MemoryItems::default();
+        let absent = Cause::Unreachable("no session bus answered".into());
+        service.set_failure(Some(absent.clone()));
+        let items = HostItems::over(service, Some(files())).marked_at(marker.clone());
+        assert_eq!(
+            host_delete_in(&items).unwrap_err().to_string(),
+            format!(
+                "min auth logout did not delete the GitHub sign-in: a Secret Service keyring has held this user's secrets on this machine, and this session cannot reach it: {absent}. Run the command again from the desktop session. If this machine no longer has that keyring, run `rm '{}'`, and Minimal then keeps secrets in its encrypted file store.",
+                marker.display()
+            )
+        );
+        assert_eq!(
+            files()
+                .lookup(&attributes)
+                .unwrap()
+                .map(|value| value.to_vec()),
+            Some(b"value".to_vec())
+        );
+    }
+
     const ACCESS: &str = "ghu_testaccesstoken0123456789";
     const REFRESH: &str = "ghr_testrefreshtoken0123456789";
 

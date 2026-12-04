@@ -331,13 +331,7 @@ fn a_tpm_with_an_owner_password_is_one_minimal_cannot_use() {
 
     // The response code is the one the store reads: TPM_RC_BAD_AUTH for
     // the first session, and nothing else.
-    assert_eq!(
-        tpm.tpm().seal(&[0; 32]),
-        Err(TpmFailure::Absent(
-            "The owner hierarchy of this host's TPM has a password, which Minimal does not have"
-                .into()
-        ))
-    );
+    assert_eq!(tpm.tpm().seal(&[0; 32]), Err(TpmFailure::OwnerPassword));
 
     // A new store on this host keeps its key in a file.
     let new = Host::new();
@@ -359,9 +353,13 @@ fn a_tpm_with_an_owner_password_is_one_minimal_cannot_use() {
     assert!(
         detail.starts_with(
             "The owner hierarchy of this host's TPM has a password, which Minimal does not have, and a TPM seals the key of the encrypted file store, in "
+        ) && detail.ends_with(
+            ". Minimal keeps the file and makes no other key. The store opens again once the owner hierarchy of the TPM has no password"
         ),
         "{detail}"
     );
+    // The store is not lost, so the refusal removes nothing.
+    assert!(!detail.contains("rm "), "{detail}");
     assert!(matches!(
         sealed_before.store(&tpm).store("an item", &ITEM, b"other"),
         Err(Cause::Files(_))
@@ -605,7 +603,9 @@ fn a_writer_killed_at_any_moment_leaves_a_store_that_reads() {
             Ok(Some(value)) if value.as_slice() == b"after" => {}
             Ok(Some(value)) => {
                 assert!(
-                    value.len() == VALUE_LEN && value.chunks(8).all(|chunk| chunk == &value[..8]),
+                    value.len() == VALUE_LEN
+                        && value[..8].iter().all(u8::is_ascii_digit)
+                        && value.chunks(8).all(|chunk| chunk == &value[..8]),
                     "kill {kill}: a part of a value, {} bytes",
                     value.len()
                 );

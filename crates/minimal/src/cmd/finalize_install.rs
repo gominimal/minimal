@@ -51,8 +51,8 @@ pub(crate) const KVM_ID: &str = "kvm-group";
 
 /// The last line of a completed run that added the operator to the group
 /// of the TPM device: a membership is read at login.
-pub(crate) const TPM_NEEDS_LOGIN: &str =
-    "TPM device group membership starts at your next login: log out and back in.";
+pub(crate) const TPM_NEEDS_LOGIN: &str = "TPM device group membership starts at your next login: log out and back in, or restart the \
+     daemon from a new login.";
 
 /// The TPM device item's id, read by the run to pick its closing line.
 pub(crate) const TPM_ID: &str = "tpm-group";
@@ -3052,7 +3052,8 @@ mod tests {
         assert_eq!(closing(&tpm_only), format!("{TPM_NEEDS_LOGIN}\n"));
         assert_eq!(
             TPM_NEEDS_LOGIN,
-            "TPM device group membership starts at your next login: log out and back in."
+            "TPM device group membership starts at your next login: log out and back in, or restart \
+             the daemon from a new login."
         );
         let all = Plan {
             items: vec![

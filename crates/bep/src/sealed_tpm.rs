@@ -83,7 +83,7 @@ fn device_failure(device: &str, err: &std::io::Error) -> TpmFailure {
         std::io::ErrorKind::NotFound => {
             TpmFailure::Absent(format!("This host has no TPM device at {device}"))
         }
-        std::io::ErrorKind::PermissionDenied => TpmFailure::Absent(format!(
+        std::io::ErrorKind::PermissionDenied => TpmFailure::Denied(format!(
             "This user cannot open the TPM device {device}, which belongs to another user and group"
         )),
         _ => TpmFailure::Failed(format!("the TPM device {device} did not open: {err}")),
@@ -222,11 +222,6 @@ impl Transport {
     }
 }
 
-/// Why a TPM whose owner hierarchy has a password is not one Minimal uses,
-/// as the first words of a sentence.
-pub const OWNER_PASSWORD: &str =
-    "The owner hierarchy of this host's TPM has a password, which Minimal does not have";
-
 /// Whether `rc` is the TPM's answer to the empty owner password when the
 /// owner hierarchy has one: `TPM_RC_BAD_AUTH`. The owner hierarchy is
 /// exempt from dictionary-attack lockout, so a TPM answers a wrong owner
@@ -298,7 +293,7 @@ impl Session {
             // give, so this TPM is one it cannot use, as an absent one is.
             // Every other refusal is a failure of a TPM that is there.
             Err(rc) if owner_has_password(rc) => {
-                return Err(TpmFailure::Absent(OWNER_PASSWORD.into()));
+                return Err(TpmFailure::OwnerPassword);
             }
             Err(rc) => return Err(failed(action, rc)),
         };
@@ -433,7 +428,7 @@ mod tests {
         let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         assert_eq!(
             device_failure("/dev/tpmrm0", &denied),
-            TpmFailure::Absent(
+            TpmFailure::Denied(
                 "This user cannot open the TPM device /dev/tpmrm0, which belongs to another user and group".into()
             )
         );

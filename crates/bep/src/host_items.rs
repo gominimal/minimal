@@ -508,16 +508,23 @@ impl<P: Items, K: KeySource> Items for HostItems<P, K> {
                 if self.service.lookup(attributes)?.is_some() {
                     return Err(cause);
                 }
-                let written = files.write(label, attributes, secret)?;
+                let published = files.publish(label, attributes, secret, || Ok(()))?;
                 // Another session can store the item in Secret Service
                 // while this write is under way. A read would then never
                 // reach this copy, so it goes, and the write is refused as
-                // above.
-                if self.service.lookup(attributes)?.is_some() {
-                    files.forget_written(attributes, &written)?;
-                    return Err(cause);
+                // above. This runs whether the directory's sync worked or
+                // not. A failed question leaves the copy, which can be the
+                // only one, and says that it is written.
+                match self.service.lookup(attributes) {
+                    Ok(Some(_)) => {
+                        files.forget_written(attributes, &published.bytes)?;
+                        Err(cause)
+                    }
+                    Ok(None) => published.settled,
+                    Err(asked) => Err(Cause::Unsettled(format!(
+                        "the encrypted file store holds the new value, and Secret Service did not say whether it holds the item too: {asked}"
+                    ))),
                 }
-                Ok(())
             }
             Err(cause) => Err(cause),
         }
