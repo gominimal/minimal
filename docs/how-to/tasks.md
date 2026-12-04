@@ -120,7 +120,7 @@ the list does not name.
 [What the network allows](../concepts/supply-chain-and-sandboxing.md#what-the-network-allows)
 explains the network modes.
 
-A task cannot use your GitHub sign-in in this release. `min task run`
+A task cannot use your GitHub sign-in. `min task run`
 refuses a task that declares a [grant](../guide/glossary.md#grant) for the
 sign-in. It exits with code 5 and creates no box. Run work that needs the
 sign-in in a session, as [GitHub access](./github-access.md) shows.

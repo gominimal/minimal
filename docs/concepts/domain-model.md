@@ -29,25 +29,21 @@ of Linux namespaces, mounts and cgroups.
 [How a box is isolated](./supply-chain-and-sandboxing.md#how-a-box-is-isolated)
 says what the sandbox separates.
 
-## Box Types: session, task and agent
+## Box Types: session and task
 
 A [Box Type](../guide/glossary.md#box-type) is a named set of default
 settings and limits for a box. It is not a different kind of box. Every box
 has one type.
 
-The binary has six built-in types: `session`, `task`, `agent`, `service`,
-`build` and `container-build`. Release 0.8 starts a box only from an
-[entry](#entries-and-the-box-spec) whose type is `session` or `task`.
+You start a box from an [entry](#entries-and-the-box-spec) of type `session`
+or `task`, or of a project type that extends one of them.
 
 | Box Type | What the box does | Command |
 |---|---|---|
 | `session` | Gives you a terminal that you can leave and attach to again. It runs until its shell exits or you stop it. It takes your loadouts by default | [`min session start`](../reference/cli-min.md#session-start) |
 | `task` | Runs one command to completion without a terminal and returns its exit code. It takes no loadouts by default | [`min task run`](../reference/cli-min.md#task-run) |
 
-The `agent` type is meant for a long-lived box that runs an LLM agent.
-Release 0.8 does not start agent entries. `min box start` refuses an
-`[agents.<name>]` entry with exit code 2. `min session start` refuses it with
-exit code 4. Run an agent in a session, as
+To run an LLM agent, start it in a session, as
 [Run an agent](../how-to/run-an-agent.md) shows.
 
 [`min type list`](../reference/cli-min.md#type-list-alias-ls-and-type-show)

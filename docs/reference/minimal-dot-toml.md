@@ -347,11 +347,9 @@ tables is a shorter way to write `[boxes.<name>]` with its `type` set:
 |---|---|
 | `[sessions.<name>]` | `[boxes.<name>]` with `type = "session"` |
 | `[tasks.<name>]` | `[boxes.<name>]` with `type = "task"` |
-| `[agents.<name>]` | `[boxes.<name>]` with `type = "agent"` |
-| `[services.<name>]` | `[boxes.<name>]` with `type = "service"` |
 
-This release starts a box only from an entry whose type is `session` or
-`task`, or a `[box_types]` type that extends one of them. An entry of a
+A box starts from an entry whose type is `session` or `task`, or a
+`[box_types]` type that extends one of them. An entry of a
 `[box_types]` type starts as the type it extends, and its box takes the
 type's `defaults`, its `network` among them. So `min session start` and
 `min box start` start an entry whose type extends `session`, and
@@ -364,8 +362,7 @@ only for sessions in `[defaults.session]`. An `ingress` does not refuse the
 run when a more specific table sets `mode = "none"`, or when the run uses
 `--network none`, because that mode clears it. A task takes its `timeout`
 from its own entry table, as [`timeout`](#timeout) says.
-`min box start` refuses an entry of another built-in type, or of a type
-that extends one, with exit code 2. An entry whose type does not resolve,
+An entry whose type does not resolve,
 or that has no `type`, is invalid configuration: a start refuses it with
 exit code 3. A `[box_types]` type that does not resolve also refuses the
 start of an entry of any other `[box_types]` type with exit code 3. An
@@ -378,8 +375,7 @@ in the same way as a `[tasks.<name>]` entry. It sets one action key, such as
 does not read as a task, fails with exit code 3.
 A `[tasks.<name>]` entry always has the type `task`, so an entry of a type
 that extends `task` is declared as `[boxes.<name>]`.
-`min session start` starts only session entries. It refuses an entry from
-`[agents.<name>]` or `[services.<name>]` with exit code 4.
+`min session start` starts only session entries.
 
 An entry name is 1 to 63 lowercase letters, digits, or hyphens, and does not
 start or end with a hyphen. Each name is used once in the file, whichever
@@ -398,8 +394,8 @@ below.
 `timeout` sets how long a box can run. Set it in `[defaults]`,
 `[defaults.session]`, the legacy `[session]` table or a session entry for a
 session. Set it in a task's own `[tasks.<name>]` or `[boxes.<name>]` table
-for a task. In this release, a task does not read `timeout` from
-`[defaults]`, `[defaults.task]` or its type's `defaults` ([#3885](https://github.com/gominimal/minimal/issues/3885)):
+for a task. A task does not read `timeout` from `[defaults]`,
+`[defaults.task]` or its type's `defaults`:
 
 ```toml
 [defaults.session]

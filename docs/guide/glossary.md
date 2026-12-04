@@ -18,9 +18,8 @@ Spec names.
 
 ### Box Type
 
-A named set of default settings and limits for a box. Session, task, agent
-and service are Box Types, and 0.8 starts boxes of the session and task types
-only. [`min type list`](../reference/cli-min.md#type-list-alias-ls-and-type-show)
+A named set of default settings and limits for a box. Session and task are
+Box Types. [`min type list`](../reference/cli-min.md#type-list-alias-ls-and-type-show)
 prints the Box Types a project can use, and [Box types](../how-to/box-types.md)
 shows how to define one in `minimal.toml`.
 
@@ -36,11 +35,6 @@ The Box Type for one command that runs to completion without a terminal and
 returns its exit code. [`min task run`](../reference/cli-min.md#task-run)
 starts one. The [tasks reference](../reference/tasks.md) lists the keys of a
 task.
-
-### Agent
-
-The Box Type meant for a long-lived box that runs an LLM agent. 0.8 does not
-start agent [entries](#entry), so run an agent in a session.
 
 ### Box Spec
 
@@ -214,8 +208,7 @@ A host, or a host and port, that a secret rule lets a secret be sent to.
 A named set of hosts for a system outside the box, such as `github`. Some
 services also hold one credential. An entry lists the name in `network.uses`.
 The box may then reach the service's hosts. When the service holds a
-credential, the box may use that too. A service is not the Box Type named
-service, which 0.8 does not start.
+credential, the box may use that too.
 
 ### Service Library
 

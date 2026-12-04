@@ -125,8 +125,8 @@ embedded standard library, in
 
 ## Build boxes
 
-A package build for a box runs in a build box. A build box is a box of the
-`build` type. It holds the package's declared inputs and dependency outputs,
+A package build for a box runs in a build box, a box that `min` makes for
+that one build. It holds the package's declared inputs and dependency outputs,
 and nothing of the box it builds for. A build that
 declares neither `needs.dns` nor `needs.internet`, on the package or in its
 dependencies, runs its steps in an empty network namespace.
