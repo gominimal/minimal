@@ -1443,16 +1443,18 @@ async fn box_grammar_and_migration_end_to_end() {
         (&["box", "rename", "web", "api"], 0, ""),
         (&["box", "show", "api"], 0, "api"),
         (&["box", "show", "web"], 4, ""),
+        // Each rm form refuses a running box and names `--force`.
         (&["box", "rm", "api"], 2, ""),
+        (&["session", "rm", "api"], 2, ""),
+        (&["task", "rm", "check"], 2, ""),
         (&["session", "stop", "api"], 0, ""),
         (&["box", "prune", "--dry-run"], 0, "api"),
-        (&["session", "rm", "api"], 2, ""),
-        (&["session", "rm", "--force", "api"], 0, ""),
+        // Stopped and unchanged since it was created, a box that never
+        // attached is removed without `--force`.
+        (&["session", "rm", "api"], 0, ""),
         (&["task", "stop", "check"], 0, ""),
         (&["box", "stop", "check"], 0, ""),
-        (&["box", "rm", "check"], 2, ""),
-        (&["task", "rm", "check"], 2, ""),
-        (&["task", "rm", "--force", "check"], 0, ""),
+        (&["task", "rm", "check"], 0, ""),
         (&["box", "list", "--all"], 0, ""),
     ];
     for (args, exit, shows) in steps {
@@ -11468,10 +11470,11 @@ async fn box_rm_without_force_gates_changed_files() {
         rm_gate("web", true, &state, &mut headless_rm()).expect("--force removes the box");
     }
 
-    // Over a harness daemon: a box that never launched has no record of
-    // its files from its start, and its tree is not a git repository. So
-    // a headless `min box rm` refuses it with exit 2, names why, and the
-    // box stays. `min box rm --force` removes it.
+    // Over a harness daemon: a box that never launched, started detached
+    // and then stopped, has the record of its files from its finalize. Its
+    // tree is not a git repository, and nothing in it changed. So a
+    // headless `min box rm` removes it with no `--force` (pc's run on
+    // 0.8.0-dev.818, E4).
     let state = tempfile::tempdir().expect("a temp minimal state dir");
     let global = GlobalArgs {
         repo_dir: None,
@@ -11495,7 +11498,6 @@ async fn box_rm_without_force_gates_changed_files() {
         project.path().to_str().expect("a UTF-8 project path"),
     )
     .await;
-    let tree = server.workspace_dir(id).await;
     let id = id.to_string();
     let listed = async || -> Vec<String> {
         let mut client = connect_daemon(&global).await.expect("the daemon");
@@ -11510,38 +11512,14 @@ async fn box_rm_without_force_gates_changed_files() {
     stop_box_on_hosts(local_hosts(&global).unwrap(), &mut Vec::new(), "web", false)
         .await
         .expect("the box stops");
-    let result = rm_box_on_hosts(
+    rm_box_on_hosts(
         local_hosts(&global).unwrap(),
         "web",
         false,
         &mut headless_rm(),
     )
     .await
-    .map(drop);
-    assert_eq!(
-        box_command_ending(&result),
-        (
-            format!(
-                "The files of web could not be checked for changes, \
-                 so it was not removed. \
-                 Checking {} failed: it is not a git repository, \
-                 and there is no readable record of the files from when the box started. \
-                 Run min box rm web --force to remove it anyway.",
-                tree.display()
-            ),
-            2
-        )
-    );
-    assert!(listed().await.contains(&id), "the refused box stays");
-
-    rm_box_on_hosts(
-        local_hosts(&global).unwrap(),
-        "web",
-        true,
-        &mut headless_rm(),
-    )
-    .await
-    .expect("--force removes the box");
+    .expect("an unchanged never-attached box is removed without --force");
     assert!(!listed().await.contains(&id), "the box is removed");
 }
 
@@ -11579,16 +11557,18 @@ async fn box_rm_removes_an_unchanged_stopped_box_without_force() {
     server.listen_on_uds(&sock).await;
     let project = tempfile::tempdir().expect("a temp project dir");
     let mut daemon = server.connect().await;
-    let id = minimald::test_harness::create_configured_session(
+    let id = minimald::test_harness::create_unfinalized_session(
         &mut daemon,
         "web",
         project.path().to_str().expect("a UTF-8 project path"),
     )
     .await;
 
-    // The box's tree: one file, committed and pushed.
+    // The box's tree: one file, there when the box is created, as the
+    // workspace upload puts it, then committed and pushed.
     let tree = server.workspace_dir(id).await;
     std::fs::write(tree.join("notes.txt"), "kept").expect("a file in the box's tree");
+    minimald::test_harness::finalize_configured_session(&mut daemon, id).await;
     let remote = tempfile::tempdir().expect("a temp remote");
     let git = |dir: &std::path::Path, args: &[&str]| {
         let out = std::process::Command::new("git")

@@ -839,10 +839,21 @@ pub async fn create_configured_session(
     name: &str,
     project: &str,
 ) -> SessionId {
-    use minimald_rpc::{
-        ConfigureLoadout, ConfigureLoadoutRequest, CreateSession, FinalizeSession,
-        FinalizeSessionRequest,
-    };
+    let id = create_unfinalized_session(client, name, project).await;
+    finalize_configured_session(client, id).await;
+    id
+}
+
+/// [`create_configured_session`] up to, but not including, the finalize:
+/// the box is composed and its tree exists, as after the client's
+/// workspace upload. A test seeds the tree here, so the files are part of
+/// the box as created, then calls [`finalize_configured_session`].
+pub async fn create_unfinalized_session(
+    client: &mut TestClient,
+    name: &str,
+    project: &str,
+) -> SessionId {
+    use minimald_rpc::{ConfigureLoadout, ConfigureLoadoutRequest, CreateSession};
     let id = client
         .call::<CreateSession>(&create_session_req(name, project))
         .await
@@ -857,6 +868,12 @@ pub async fn create_configured_session(
             .await
             .unwrap(),
     );
+    id
+}
+
+/// Finalizes the box `id` that [`create_unfinalized_session`] created.
+pub async fn finalize_configured_session(client: &mut TestClient, id: SessionId) {
+    use minimald_rpc::{FinalizeSession, FinalizeSessionRequest};
     // Empty composition → no patches. FinalizeSession short-
     // circuits the marker check in that case (there's nothing to
     // upload), so calling it directly is fine.
@@ -872,7 +889,6 @@ pub async fn create_configured_session(
             panic!("FinalizeSession failed in create_configured_session: {error}");
         }
     }
-    id
 }
 
 #[cfg(test)]
