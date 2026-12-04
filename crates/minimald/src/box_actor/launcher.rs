@@ -97,6 +97,12 @@ impl BoxActor {
         // Built here, per launch, so a respawn starts from an empty set and
         // nothing a dead spawn published can answer for its successor.
         self.publications = Default::default();
+        // A start builds its context first, and with no minimal.toml that
+        // scaffold fetches over the network, so the VM's own store takes
+        // the box's host CAs before it. The activation added them already.
+        if matches!(phase, LaunchPhase::Attached) {
+            self.add_trusted_cas_to_vm_store().await;
+        }
         Ok(box_runtime::SandboxLauncher {
             ctx: match phase {
                 LaunchPhase::Attached => self.context(true).await,
