@@ -30225,7 +30225,7 @@ fn cli_reference_documents_box_grammar() {
         verbs.extend(list.iter().map(|verb| (noun, *verb)));
     }
     // `--vpn-network-names` only stores names that no daemon acts on, so
-    // the user docs leave it out (#3999 review).
+    // the user docs leave it out.
     const UNDOCUMENTED: &[&str] = &["--vpn-network-names"];
     let mut missing = Vec::new();
     for (noun, verb) in verbs {
