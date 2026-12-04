@@ -185,8 +185,16 @@ with no `egress` already reaches every name, so `uses` adds nothing to it. A
 `--deny-all-egress` and `--network none` leave out the hosts of every
 service. A name that is not a service fails with exit code 3, and the error
 lists the services. The box's spec never holds `uses`. `min box spec` shows
-each host a service added and names the service. `uses` adds the service's
-hosts only. Declare the service's secret in `[secrets]`.
+each host a service added and names the service.
+
+A service that has a secret also gives the box that secret, as a
+`[secrets]` entry under the service's variable. For a GitHub sign-in it is
+a broker grant. For a token you store with `min secret set`, it is a
+reference to the item named for the service in your system's secret store.
+A `broker` or `store` entry for that variable in `[secrets]` takes the
+place of the one the service gives. A `client_env` entry for that variable
+fails with exit code 3, and so does an `env_vars` value for it.
+`min box spec` shows the entry and names the service that added it.
 
 ```toml
 [sessions.agent.network]

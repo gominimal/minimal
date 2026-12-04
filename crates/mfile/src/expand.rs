@@ -3024,6 +3024,10 @@ fn unknown_key(key: &str) -> SpecKeyProblem {
             "An entry's packages are its `packages` key. Move the list to \
              `packages` in the same table."
         }
+        "execution.exec" => {
+            "A task entry's command is its `exec` key. Move the value to \
+             `exec` in the same table."
+        }
         "box.type" => {
             "An entry's Box Type is its `type` key. Move the value to `type` \
              in the same table."
@@ -4446,7 +4450,10 @@ mod tests {
             (
                 "execution = { exec = \"x\" }",
                 "execution.exec",
-                replaced(generic),
+                replaced(
+                    "A task entry's command is its `exec` key. Move the value to \
+                     `exec` in the same table.",
+                ),
             ),
         ];
         for (setting, key, tail) in &cases {
@@ -4512,7 +4519,10 @@ mod tests {
                 "lint",
                 "[defaults]",
                 "execution.exec",
-                replaced(generic),
+                replaced(
+                    "A task entry's command is its `exec` key. Move the value to \
+                     `exec` in the same table.",
+                ),
             ),
         ] {
             let err = expand_in(file, name, Layers::default()).expect_err(file);
