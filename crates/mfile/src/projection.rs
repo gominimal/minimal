@@ -43,7 +43,7 @@ use sha2::{Digest as _, Sha256};
 use crate::box_types::{ResolvedType, builtin};
 
 /// The version of the projection record, its `v` field.
-pub const PROJECTION_VERSION: i64 = 1;
+pub const PROJECTION_VERSION: i64 = 2;
 
 /// Where a Box Type is defined: its `type.source` in the projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
