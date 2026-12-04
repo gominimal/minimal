@@ -987,7 +987,7 @@ fn cli_reference_has_no_retired_commands() {
     .to_string();
     assert!(
         rendered.contains("unrecognized subcommand 'ssh-forward'")
-            && rendered.contains("min net forward <SESSION> <LOCAL>:<PORT>"),
+            && rendered.contains("min net forward <BOX> <LOCAL>:<PORT>"),
         "the refusal must name the replacement, got: {rendered}"
     );
 }

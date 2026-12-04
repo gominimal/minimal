@@ -110,7 +110,7 @@ const RETIRED_COMMANDS: &[(&[&str], Retired, &str)] = &[
         &[],
         Retired::Verb("ssh-forward"),
         "`min ssh-forward` was removed: forward a box port with \
-         `min net forward <SESSION> <LOCAL>:<PORT>`",
+         `min net forward <BOX> <LOCAL>:<PORT>`",
     ),
     (
         &[],
@@ -306,13 +306,38 @@ pub enum Command {
         after_long_help = "Examples:\n  min session start\n  min session list\n  min session stop <box>"
     )]
     Session(SessionArgs),
-    /// Loadout management subcommands
-    #[command(visible_alias = "loadouts")]
+    /// List the loadouts that add your tools
+    ///
+    /// A loadout is a TOML file that adds packages, environment variables
+    /// and patches to a box. min reads your loadouts from the loadouts
+    /// directory in ~/.config/minimal, as NAME.toml or NAME/loadout.toml.
+    /// --config-dir or $XDG_CONFIG_HOME moves that directory. min session
+    /// start and min box start apply the loadouts you name with --loadout,
+    /// else the ones that the default_loadouts key of the [loadouts] table
+    /// in config.toml lists. With neither, min applies your loadout named
+    /// default, else the built-in default loadout.
+    #[command(
+        visible_alias = "loadouts",
+        after_long_help = "Examples:\n  min loadout list\n  min session start --loadout <name>"
+    )]
     Loadout(LoadoutArgs),
-    /// Task subcommands: run the project's tasks, each in a box of its own
-    #[command(visible_alias = "tasks")]
+    /// Run the project's tasks, each in a box
+    ///
+    /// A task is an entry in the [tasks] table of minimal.toml. Each min
+    /// task run creates a box of the task Box Type. The box stays after the
+    /// task ends, so you can read its output and its exit code.
+    #[command(
+        visible_alias = "tasks",
+        after_long_help = "Examples:\n  min task run <task>\n  min task list\n  min task logs <box>"
+    )]
     Task(TaskArgs),
-    /// Network subcommands: bring a box's services to the laptop
+    /// Forward a box's ports to this computer
+    ///
+    /// min net forward makes a service that runs in a box answer on
+    /// localhost on this computer.
+    #[command(
+        after_long_help = "Examples:\n  min net forward <box> 8080:3000\n  min net forward <box> 0:3000"
+    )]
     Net(NetArgs),
     /// Create, inspect, stop and remove any box
     ///
@@ -330,8 +355,15 @@ pub enum Command {
     /// Provider subcommands: the kinds of local host this machine runs
     #[command(visible_alias = "providers")]
     Provider(ProviderArgs),
-    /// Type subcommands: the box types this project can use
-    #[command(visible_alias = "types")]
+    /// List the Box Types this project can use
+    ///
+    /// A Box Type sets the defaults and constraints of a box. min has
+    /// built-in types, such as session and task. A project can add its own
+    /// types in the [box_types] table of minimal.toml.
+    #[command(
+        visible_alias = "types",
+        after_long_help = "Examples:\n  min type list\n  min type show task\n  min type list -o json"
+    )]
     Type(TypeArgs),
     /// Finish the install on this host: every privileged step it still needs, in one run (`--show` names them, `--show --script` prints the script, `--undo` removes them)
     FinalizeInstall(FinalizeInstallArgs),
@@ -938,12 +970,17 @@ pub struct TypeArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum TypeCommand {
-    /// List the box types: the built-in types and the types this
-    /// project's minimal.toml defines, each with where it comes from
+    /// List the Box Types this project can use
+    ///
+    /// The list has the built-in types and each type in the [box_types]
+    /// table of minimal.toml. Each row shows where the type comes from and
+    /// the type it extends.
     #[command(visible_alias = "ls")]
     List(TypeListArgs),
-    /// Show one box type: the type it extends, and its defaults and
-    /// constraints, each with the type that sets it
+    /// Show the defaults and constraints of one Box Type
+    ///
+    /// The output names the type it extends. Each default and constraint
+    /// names the type that sets it.
     Show(TypeShowArgs),
 }
 
@@ -958,8 +995,7 @@ pub struct TypeListArgs {
 // BCLI-020: `min type show <name> [-o json|yaml|toml]`.
 #[derive(Debug, Args)]
 pub struct TypeShowArgs {
-    /// The type, as `min type list` prints it (`session`, `task`, or a
-    /// type of this project)
+    /// The Box Type, as min type list prints it, such as session or task
     pub name: String,
     /// Write the type in this format instead of text
     #[arg(short = 'o', long = "output", value_enum)]
@@ -969,11 +1005,11 @@ pub struct TypeShowArgs {
 /// The formats `min type list` and `min type show` write, beside text.
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum TypeOutputFormat {
-    /// JSON: one object for each type
+    /// One JSON object for each type
     Json,
-    /// YAML: one mapping for each type
+    /// One YAML mapping for each type
     Yaml,
-    /// TOML: one table for each type
+    /// One TOML table for each type
     Toml,
 }
 
@@ -1556,15 +1592,24 @@ pub struct LoadoutArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum LoadoutCommand {
-    /// List loadouts from the user's config directory
+    /// List your loadouts
+    ///
+    /// Each row shows a loadout's name and description, and how many
+    /// packages, variables and patches it adds. A * marks each loadout
+    /// that the default_loadouts key of the [loadouts] table in config.toml
+    /// lists. The built-in default loadout is listed too, unless you have a
+    /// loadout named default. When a loadout does not load, min prints its
+    /// error on stderr, lists the other loadouts and exits with an error.
     #[command(visible_alias = "ls")]
     List(LoadoutListArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct LoadoutListArgs {
-    /// Override the loadouts directory (default:
-    /// `<config>/minimal/loadouts` per platform, e.g. `~/.config/minimal/loadouts` on Linux)
+    /// Read the loadouts from this directory
+    ///
+    /// The default is the loadouts directory in CONFIG/minimal. CONFIG is
+    /// the --config-dir directory, else $XDG_CONFIG_HOME, else ~/.config.
     #[arg(long)]
     pub dir: Option<PathBuf>,
 }
@@ -1577,59 +1622,60 @@ pub struct TaskArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum TaskCommand {
-    /// Run a declared task in a task box
+    /// Run a task of minimal.toml in a new box
     ///
-    /// Creates a box for the project (named `<task>-<n>`), uploads the
-    /// project like `min session start`, runs the task inside it, and
-    /// exits with the task's exit code.
+    /// min task run creates a box, puts the project in it and runs the task
+    /// there. It exits with the task's exit code. --detach starts the box,
+    /// prints its id and returns.
     ///
-    /// The task runs without a terminal. A piped or redirected stdin goes to
-    /// the task, and the task reads EOF when that input ends. The task's
-    /// stdout is this command's stdout, and this command prints its own
-    /// lines on stderr, beside the task's stderr. So
-    /// `cat q.sql | min task run query > out.csv` gives the task q.sql and
+    /// The task runs without a terminal. Piped or redirected input goes to
+    /// the task, and the task reads end of file when that input ends. The
+    /// task's stdout is this command's stdout. min prints its own lines on
+    /// stderr, beside the task's stderr. So
+    /// cat q.sql | min task run query > out.csv gives the task q.sql and
     /// writes only the task's output to out.csv.
-    /// `--detach` starts the box, prints its id and returns.
     ///
-    /// When the task ends, the box stays with its exit code: see it with
-    /// `min box show <task>-<n>` and remove it with `min box rm <task>-<n>`.
-    /// Ctrl-C stops the box as `min box stop` does, the box stays, and this
-    /// command exits 130. For a task declared with `interactive = true`,
-    /// Ctrl-C destroys its box instead. Use `min session attach` for
-    /// interactive work.
+    /// When the task ends, its box stays with the task's exit code. min
+    /// task list shows the box, and min task rm removes it. Ctrl-C stops the
+    /// box as min box stop does. The box stays, and min exits with code 130.
+    /// For interactive work, start a session box with min session start.
     ///
-    /// The box's network mode is `--network`, else the `network.mode`
-    /// minimal.toml declares for the task, else host_ip. Its egress rules
-    /// are the `network.egress` keys minimal.toml declares for the task, in
-    /// `[defaults]`, `[defaults.task]` or the task's own entry.
-    /// `--allow-subnets`, `--allow-dns-hosts` and `--deny-subnets` add to
-    /// the file's lists, and `--allow-protocols` replaces its list.
-    /// `--deny-all-egress` drops the file's `allow_subnets` and
-    /// `allow_dns_hosts`, and cannot be combined with `--allow-subnets` or
-    /// `--allow-dns-hosts`. On a host that runs boxes in a VM, which every
-    /// macOS host is, `own_ip` is refused.
+    /// The box's network mode comes from --network, else the network.mode
+    /// that minimal.toml declares for the task, else host_ip. Its egress
+    /// rules are the network.egress keys that minimal.toml declares in
+    /// [defaults], [defaults.task] or the task's own entry.
+    /// --allow-subnets, --allow-dns-hosts, --allow-service and
+    /// --deny-subnets add to the file's lists. --allow-protocols replaces its list. --deny-all-egress
+    /// drops the file's allow_subnets and allow_dns_hosts.
     ///
-    /// This command's flags go before the task's own arguments. A network
-    /// or egress flag after a task argument is refused. A task argument
-    /// that shares a flag's name goes after `--`.
+    /// This command's flags go before the task's own arguments. min refuses
+    /// a network or egress flag after a task argument. A task argument that
+    /// has a flag's name goes after --.
     Run(TaskRunArgs),
     // BCLI-015, BCLI-030: `min box list`, filtered to task boxes.
-    /// List the task boxes of the current project, in any state, as
-    /// `min box list` lists boxes. A task that ended shows its exit code,
-    /// as `exited (exit 3)`, until `min box prune` removes it. `--all`
-    /// lists the tasks of every project
+    /// List this project's task boxes
+    ///
+    /// The list has task boxes in any state, in the table that min box list
+    /// prints. A task that ended shows its exit code, such as exited (exit
+    /// 3), until min task rm or min box prune removes its box. --all lists
+    /// the task boxes of every project.
     List(TypedBoxListArgs),
-    /// Show what a task printed, from its start. `-f` keeps showing new
-    /// output until the task's box is removed or the command is interrupted
+    /// Show what a task printed
+    ///
+    /// min shows the output from the moment the box started. -f keeps showing new output
+    /// until the box is removed or you interrupt the command.
     Logs(BoxLogsArgs),
     // BCLI-030: `min box stop`, filtered to task boxes.
-    /// Stop a running task box and keep it, as `min box stop` does.
-    /// `--force` kills every process in the box at once, with no grace
-    /// period
+    /// Stop a running task box and keep it
+    ///
+    /// It works as min box stop does. --force kills every process in the
+    /// box at once, with no grace period.
     Stop(BoxStopArgs),
     // BCLI-030: `min box rm`, filtered to task boxes.
-    /// Remove a stopped or exited task box, as `min box rm` does. A running
-    /// box is refused unless `--force` is given
+    /// Remove a stopped or exited task box
+    ///
+    /// It works as min box rm does. min refuses a running box unless you
+    /// give --force.
     Rm(BoxRmArgs),
 }
 
@@ -1637,9 +1683,9 @@ pub enum TaskCommand {
 // the task's `[box] name`.
 #[derive(Debug, Args)]
 pub struct TaskRunArgs {
-    /// Name of a task declared in the project's minimal.toml
+    /// The task of minimal.toml to run
     pub task: String,
-    /// Name the box. This replaces the `[box] name` in minimal.toml
+    /// Name the box, in place of the [box] name in minimal.toml
     #[arg(long)]
     pub name: Option<String>,
     // BCLI-042: no `--path`. The global `-C <dir>` names the project.
@@ -1658,10 +1704,12 @@ pub struct TaskRunArgs {
     pub egress: EgressArgs,
     #[command(flatten)]
     pub other: BoxOverrideArgs,
-    /// Start the box, print its id and return. The task gets no input.
+    /// Start the box, print its id and return
+    ///
+    /// The task gets no input.
     #[arg(long)]
     pub detach: bool,
-    /// Arguments to the task, passed through to its declared `args`.
+    /// Arguments for the task, passed to the args it declares
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
     pub args: Vec<String>,
 }
@@ -2596,24 +2644,27 @@ pub struct NetArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum NetCommand {
-    /// Forward a box port to the laptop over the session
+    /// Forward a port of a box to localhost on this computer
     ///
-    /// Binds `localhost:<LOCAL>` and relays every accepted connection over
-    /// the session's SSH channel to `127.0.0.1:<PORT>` inside the box, so a
-    /// service running in the session answers on the laptop with nothing
-    /// installed or configured on the remote side. Stays in the foreground
-    /// and closes with the session.
+    /// min listens on localhost:LOCAL and sends each connection it accepts
+    /// to 127.0.0.1:PORT inside the box. You install nothing in the box.
+    /// min stays in the foreground. The forward ends when you
+    /// press Ctrl-C, when the box is removed, or when the daemon that runs
+    /// the box stops.
     Forward(NetForwardArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct NetForwardArgs {
-    /// Session identifier (UUID, unique id prefix, or session name)
-    #[arg(add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    /// The box: its name, its id or the start of its id
+    #[arg(value_name = "BOX", add = completion::box_completer(), value_parser = clap::builder::NonEmptyStringValueParser::new())]
     pub session: String,
-    /// Ports to relay, as `<LOCAL>:<PORT>` — the laptop-side listener and
-    /// the box-side port it forwards to (`8080:3000` answers on
-    /// `localhost:8080` from port 3000 in the box)
+    /// The ports, as LOCAL:PORT
+    ///
+    /// LOCAL is the port on this computer, and PORT is the port in the box.
+    /// 8080:3000 answers on localhost:8080 with the service on port 3000 in
+    /// the box. A LOCAL of 0 picks a free port, and min prints the port it
+    /// picked.
     #[arg(value_name = "LOCAL:PORT")]
     pub spec: String,
 }
