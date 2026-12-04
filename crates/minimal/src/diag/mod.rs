@@ -40,25 +40,27 @@ pub struct DiagArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum DiagCommand {
-    /// Collect a diagnostic bundle (what `min bug` does)
+    /// Collect a diagnostic bundle for a bug report
+    ///
+    /// It is the same command as min bug, with the same flags.
     Collect(BugArgs),
-    /// Send a bundle collected earlier to the diag portal
+    /// Send a bundle you collected before to the diag portal
     ///
-    /// Prints the report URL and the command that deletes the bundle. Use
-    /// this for a bundle someone handed you, or one collected before the
-    /// portal was reachable; `min diag collect --upload` does both steps in
-    /// one.
+    /// min prints the report URL and the command that deletes the bundle.
+    /// Use it for a bundle that someone gave you, or for one you collected
+    /// while the portal was out of reach. min diag collect --upload
+    /// collects and sends in one step.
     Upload(UploadArgs),
-    /// Delete an uploaded bundle before it expires
+    /// Delete a bundle from the diag portal before it expires
     ///
-    /// Takes the id and delete token an upload printed. The portal deletes
-    /// the bundle and any diagnosis made from it.
+    /// Give the id and the delete token that the upload printed. The
+    /// portal deletes the bundle and any diagnosis made from it.
     Delete(DeleteArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct UploadArgs {
-    /// The bundle to send
+    /// The bundle file to send
     pub path: PathBuf,
     #[command(flatten)]
     pub portal: PortalArgs,
@@ -66,11 +68,11 @@ pub struct UploadArgs {
 
 #[derive(Debug, Args)]
 pub struct DeleteArgs {
-    /// The diagnosis id the upload printed
+    /// The id that the upload printed
     pub id: String,
-    /// The delete token the upload printed
+    /// The delete token that the upload printed
     pub token: String,
-    /// The portal's base URL
+    /// Use the diag portal at this base URL
     #[arg(long, default_value = DEFAULT_ENDPOINT)]
     pub endpoint: String,
 }
@@ -83,54 +85,57 @@ pub struct DeleteArgs {
 /// person signs in on the report page to start its diagnosis.
 #[derive(Debug, Args)]
 pub struct PortalArgs {
-    /// What went wrong, in a sentence; shown beside the report and given to
-    /// the agent that reads the bundle
+    /// Say in one sentence what went wrong
     ///
-    /// Worth writing. The agent is told what the bundle contains but not what
-    /// you were doing when it stopped working.
+    /// The report shows it, and the agent that reads the bundle gets it.
+    /// The bundle tells the agent what ran, but not what you were doing
+    /// when it broke.
     #[arg(long)]
     pub context: Option<String>,
-    /// Send this as a security report, for a suspected vulnerability
+    /// Send the bundle as a security report
     ///
-    /// Only portal owners can read the report. Its description is never
-    /// public, it is never filed to public GitHub, and the results go to a
-    /// private channel. The report page only confirms receipt. `min bug` and
-    /// `min diag collect` refuse this flag without `--upload`.
+    /// Use it for a suspected vulnerability. Only the portal owners can
+    /// read the report. Its description is never public, it is never filed
+    /// on public GitHub, and the results go to a private channel. The
+    /// report page only confirms that the portal got it. min bug and min
+    /// diag collect refuse --security without --upload.
     #[arg(long)]
     pub security: bool,
-    /// The portal's base URL
+    /// Use the diag portal at this base URL
     #[arg(long, default_value = DEFAULT_ENDPOINT)]
     pub endpoint: String,
 }
 
 #[derive(Debug, Args)]
 pub struct BugArgs {
-    /// Output path (default: ./minimal-diag-<timestamp>.tar.zst)
+    /// Write the bundle to this file
+    ///
+    /// The default is minimal-diag-<timestamp>.tar.zst in the current
+    /// directory.
     #[arg(long, short)]
     pub output: Option<PathBuf>,
-    /// Skip contacting daemons; collect host-side state only
+    /// Collect from this computer only, and ask no daemon for its bundle
     #[arg(long)]
     pub no_guest: bool,
-    /// Deadline in seconds for each provider's daemon-bundle download
+    /// Wait this many seconds for each daemon's bundle
     #[arg(long, default_value_t = 60)]
     pub guest_timeout_secs: u64,
-    /// Bytes of each log file to capture, counted from the end
+    /// Keep this many bytes from the end of each log file
     ///
-    /// Raise this when the interesting window is older than the tail the
-    /// default buys you. A daemon at `RUST_LOG=debug` can outrun any cap —
-    /// most of that volume is dependency chatter, not minimal's own records —
-    /// and the current day's file is not size-rotated, so a fixed tail can
-    /// start well after the incident.
+    /// Raise it when the problem happened earlier than the default keeps.
+    /// A daemon with RUST_LOG=debug writes a lot, and today's log file
+    /// does not rotate by size. So the end of the file can start well after
+    /// the problem.
     #[arg(long, default_value_t = LOG_TAIL_CAP, value_parser = parse_log_tail_bytes)]
     pub log_tail_bytes: u64,
     /// Send the bundle to the diag portal and print its report URL
     ///
-    /// The bundle leaves this machine. It is the same archive either way —
-    /// secret-shaped values redacted, file contents never included — but
-    /// collecting one is local and this is not. The portal stores it for the
-    /// minimal team for 7 days and does not diagnose it until someone signs
-    /// in at the report URL and starts the diagnosis. The upload also prints
-    /// the `min diag delete` command that removes it sooner.
+    /// The bundle leaves this computer. It is the same file that min bug
+    /// writes without --upload. min redacts values that look like secrets,
+    /// and the bundle holds no file contents. The portal keeps it for the
+    /// Minimal team for 7 days. No one diagnoses it until someone signs in
+    /// at the report URL and starts the diagnosis. min also prints the min diag delete command
+    /// that removes it sooner.
     #[arg(long)]
     pub upload: bool,
     #[command(flatten)]

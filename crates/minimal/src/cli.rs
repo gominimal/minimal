@@ -121,7 +121,7 @@ const RETIRED_COMMANDS: &[(&[&str], Retired, &str)] = &[
     (
         &["session"],
         Retired::Verb("activate"),
-        "`min session activate` was removed: start a session with `min session start`",
+        "`min session activate` was removed: start a session box with `min session start`",
     ),
     (
         &["session"],
@@ -285,7 +285,13 @@ pub fn with_retired_command_hint(mut err: clap::Error, args: &[String]) -> clap:
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// List sessions
+    /// List your boxes and their projects
+    ///
+    /// min ls prints a row for each box on the selected provider's hosts,
+    /// with its id, name, address, state, egress, title, last activity and
+    /// project path. With more than one VM, each row also names its VM.
+    /// Above the rows, it says how box names and the hostname proxy work
+    /// on this computer. It starts the daemon when none runs.
     //
     // Deliberate exception to the `<noun> <verb>` convention (documented in
     // docs/reference/cli.md): `min ls` — the highest-traffic command in the
@@ -294,6 +300,7 @@ pub enum Command {
     // `min session list`, which is `min box list` filtered to session boxes
     // (BCLI-030) and takes the `min box list` flags. Not an oversight — do
     // not remove it.
+    #[command(after_long_help = "Examples:\n  min ls\n  min ls --json\n  min ls --raw")]
     Ls(LsArgs),
     // BCLI-042: no bare `min stop`. `min host stop` takes its place.
     /// Start, attach to and stop session boxes
@@ -383,31 +390,59 @@ pub enum Command {
         after_long_help = "Examples:\n  min type list\n  min type show task\n  min type list -o json"
     )]
     Type(TypeArgs),
-    /// Finish the install on this host: every privileged step it still needs, in one run (`--show` names them, `--show --script` prints the script, `--undo` removes them)
-    FinalizeInstall(FinalizeInstallArgs),
-    /// Print important directories and file paths for debugging
-    Dirs,
-    /// Check this host for problems: today, that no record of the audit log
-    /// was changed or removed
+    /// Run the root steps this computer still needs for boxes
     ///
-    /// Exits 0 when the audit log verifies or audit files are missing, and 6
-    /// when a record was changed or removed.
+    /// min finalize-install checks each part of the install that needs
+    /// root, such as box names, egress enforcement and KVM access. It lists
+    /// each part and its state. Then it writes one script for the parts
+    /// that are missing and runs it with sudo, so sudo asks once. When
+    /// nothing is missing, it runs nothing and exits 0. --show lists the
+    /// parts and runs nothing. --undo removes what the script installed.
+    #[command(
+        after_long_help = "Examples:\n  min finalize-install --show\n  min finalize-install\n  min finalize-install --undo"
+    )]
+    FinalizeInstall(FinalizeInstallArgs),
+    /// Print the directories and files that min uses
+    ///
+    /// min dirs prints the config, state and cache paths, such as
+    /// config.toml, the loadouts directory and the daemon logs. It marks
+    /// each path that exists. --config-dir moves the config paths, and
+    /// --minimal-dir moves the state paths.
+    Dirs,
+    /// Check that no record of the egress audit log was changed
+    ///
+    /// The Box Egress Proxy writes an audit log of the requests that boxes
+    /// make. min doctor reads that log on this computer and checks that no
+    /// record was changed or removed. It exits 0 when the log checks out or
+    /// has no records. It also exits 0 when old audit files are missing
+    /// and the files that remain check out, because min removes old audit
+    /// files itself. It exits 6 and names the record when a record was
+    /// changed or removed.
     // BEP-049: whole-log verification of the audit chain is a `min doctor`
     // check, never a `min box audit` flag.
     Doctor,
-    /// Collect a diagnostic bundle (logs, state, config) to send to the
-    /// minimal dev team.
+    /// Collect a diagnostic bundle for a bug report
     ///
-    /// Writes `minimal-diag-<timestamp>.tar.zst` to the current directory.
-    /// Secret-shaped values (env vars, tokens) are redacted and session/
-    /// project file contents are never included — only name/size listings.
-    /// Works even when no daemon is running; never starts one.
-    ///
-    /// The same command as `min diag collect`, kept under its own name
-    /// because it is what everyone already types and what every bug report
-    /// asks for.
+    /// min bug writes minimal-diag-<timestamp>.tar.zst to the current
+    /// directory. The bundle holds logs, config, state and process and
+    /// network listings from this computer and from each daemon. min
+    /// redacts values that look like secrets, such as tokens. It lists the
+    /// files of boxes and projects by name and size, and never copies
+    /// their contents. It never starts a daemon, so it works when none
+    /// runs. --upload sends the bundle to the diag portal. min bug is the
+    /// same command as min diag collect.
+    #[command(
+        after_long_help = "Examples:\n  min bug\n  min bug --upload --context \"min session start hangs\"\n  min bug --no-guest"
+    )]
     Bug(diag::BugArgs),
-    /// Collect diagnostic bundles and send them for diagnosis
+    /// Collect a diagnostic bundle, send it, or delete it
+    ///
+    /// min diag collect writes the same bundle as min bug. min diag upload
+    /// sends a bundle to the diag portal and prints its report URL. min
+    /// diag delete removes a bundle from the portal before it expires.
+    #[command(
+        after_long_help = "Examples:\n  min diag collect --upload\n  min diag upload minimal-diag-20261204T031500Z.tar.zst\n  min diag delete <id> <token>"
+    )]
     Diag(diag::DiagArgs),
     /// WireGuard mesh: join, leave, and inspect remote-access state
     #[cfg(feature = "remote-access")]
@@ -458,30 +493,57 @@ pub enum Command {
     // more than the hierarchy. Do not move them under a noun. The flags can
     // differ: the host `min add` names the session-packages flag `--box`,
     // while `mip add` keeps `--session`.
-    /// Automatically initialize minimal configuration based on your source tree
+    /// Write minimal.toml for this project
+    ///
+    /// min init reads the files in this directory and writes a minimal.toml
+    /// that fits them. It shows the file and asks before it writes. --yes
+    /// writes without asking. min init refuses to replace a minimal.toml
+    /// that exists unless you give --force.
+    ///
+    /// With an entry name and --type, min init adds that entry to the
+    /// minimal.toml that exists instead. --session NAME and --task NAME
+    /// do the same for those types.
+    #[command(
+        after_long_help = "Examples:\n  min init\n  min init --yes\n  min init web --type session"
+    )]
     Init(InitArgs),
-    /// Add a new tool or dependency
+    /// Add a package to minimal.toml
+    ///
+    /// min add writes the packages to one list in this project's
+    /// minimal.toml, and you pick the list with one flag. --box adds them
+    /// to every new session box. --runtime and --build add them as runtime
+    /// or build dependencies. --task NAME adds them to a task that
+    /// minimal.toml declares. With the local provider, min downloads the
+    /// packages now. With the local-minvmd provider, the next min session
+    /// start downloads them.
+    #[command(
+        after_long_help = "Examples:\n  min add --box git gh\n  min add --build protobuf\n  min add --task lint ruff"
+    )]
     Add(AddArgs),
-    /// Re-pin upstream & sideloads to their latest commits (not a self-update)
+    /// Re-pin the registry to its latest commit
     ///
-    /// Re-pins the project's `[upstream]` link (and any sideloads) in
-    /// `minimal.toml` to the current head of each tracking branch, rewriting
-    /// `locked_commit`, then refreshes the local checkouts to match. The
-    /// standard library is embedded in the `min` binary and is only refreshed
-    /// or verified locally — its commit is not re-pinned. This leaves
-    /// `minimal.toml` modified in your working tree (a diff to commit),
-    /// and the next `min session start` materializes the new closure, which
-    /// can take several minutes on the first start.
+    /// min update moves locked_commit in minimal.toml to the head of the
+    /// branch that [upstream] tracks, and does the same for each sideload
+    /// that names a branch. Then it refreshes the local copies. The
+    /// standard library is part of the min binary, so its commit does not
+    /// move. Commit the change to minimal.toml. With the local provider,
+    /// min downloads the new packages now. With the local-minvmd provider,
+    /// the next min session start downloads them, and that can take
+    /// several minutes.
     ///
-    /// This does not update the `min` binary itself; reinstall it with the
-    /// installer to do that.
+    /// min update does not update min itself. Run the installer again to
+    /// do that.
     Update(UpdateArgs),
-    /// Print CLI and daemon version information
-    Version,
-    /// Check now whether your channel has a newer release.
+    /// Print the version of min and of the daemon
     ///
-    /// min makes this check by itself once a day; see
-    /// https://docs.minimal.dev/reference/telemetry#update-check for what
+    /// min version always prints the min version. When the daemon answers,
+    /// it also prints the daemon version and the standard library version.
+    /// It never starts a daemon.
+    Version,
+    /// Check now whether your channel has a newer release
+    ///
+    /// min makes this check by itself once a day. See
+    /// https://minimal.dev/docs/reference/telemetry#update-check for what
     /// it sends and how to turn it off.
     #[command(name = "update-check", hide = true)]
     UpdateCheck(UpdateCheckArgs),
@@ -514,16 +576,24 @@ pub enum Command {
     /// Never starts a daemon and never fails: no daemon means no output.
     #[command(name = completion::COMPLETE_SESSION_STR, hide = true)]
     CompleteSessionStr(CompleteSessionStrArgs),
-    /// Open the interactive session manager TUI (`dash`)
+    /// Browse and manage boxes full screen
     ///
-    /// Full-screen terminal UI for browsing, inspecting, and managing
-    /// sessions across every running provider on the host (native minimald
-    /// and the minvmd microVM). Requires a terminal.
+    /// min dash opens a full-screen view of the boxes on every host that
+    /// runs on this computer. It covers the local and local-minvmd
+    /// providers. Pick
+    /// a box to see its details, and press Enter to attach to it. You can
+    /// also create, rename and remove boxes there. It needs a terminal.
+    /// When no daemon runs, min starts one first.
     Dash,
-    /// Print or install the shell tab-completion integration
+    /// Set up tab completion of min commands in your shell
+    ///
+    /// Tab completion fills in min commands, flags and box names as you
+    /// type. min completions install sets it up for bash, zsh and fish.
+    /// min completions print prints the setup for one shell, for you to
+    /// load yourself.
     #[command(
         visible_alias = "completion",
-        long_about = "Print or install the shell tab-completion integration for the min CLI.\n\n   source <(min completions print bash)\n   min completions install"
+        after_long_help = "Examples:\n  min completions install\n  min completions install zsh\n  source <(min completions print bash)"
     )]
     Completions(CompletionsArgs),
 }
@@ -2679,11 +2749,15 @@ pub struct AttachArgs {
 
 #[derive(Debug, Args)]
 pub struct LsArgs {
-    /// Output raw session IDs (one per line) for piping into scripts
+    /// Print only the box ids, one per line
     #[arg(long)]
     pub raw: bool,
-    /// Output the full session list as JSON (pretty-printed). Conflicts
-    /// with `--raw`.
+    /// Print the boxes and their hosts as JSON
+    ///
+    /// The sessions array holds every box. With one VM, the facts of the
+    /// host, such as its resource pool and proxy ports, sit next to it.
+    /// With more than one VM, each box names its VM, and a vms array holds
+    /// the facts of each VM. You cannot give --raw with --json.
     #[arg(long, conflicts_with = "raw")]
     pub json: bool,
 }
@@ -2723,19 +2797,33 @@ pub struct NetForwardArgs {
 
 #[derive(Debug, Args)]
 pub struct FinalizeInstallArgs {
-    /// Name what is missing on this host and run nothing
+    /// List each part of the install and its state, and run nothing
     #[arg(long)]
     pub show: bool,
-    /// With --show, also print the script a run would execute, on stdout
+    /// With --show, also print the script that min would run
+    ///
+    /// The list goes to stderr and the script to stdout, so you can save
+    /// the script, read it and run it with sudo sh yourself.
     #[arg(long, requires = "show", conflicts_with = "json")]
     pub script: bool,
-    /// With --show, print the report as JSON (schema `min/v1/finalize-install`); exits non-zero while any part is missing
+    /// With --show, print the list as JSON
+    ///
+    /// The JSON follows the min/v1/finalize-install schema. min exits
+    /// non-zero while a part is missing.
     #[arg(long, requires = "show", conflicts_with = "undo")]
     pub json: bool,
-    /// Remove everything the step installed on this host (with --show --script, print the removal script instead)
+    /// Remove everything that the script installed on this computer
+    ///
+    /// The removal also runs with sudo. With --show --script, min prints
+    /// the removal script instead and runs nothing. It works with no daemon
+    /// running, and on a computer where nothing is installed.
     #[arg(long)]
     pub undo: bool,
-    /// The two contiguous connection-mark bits that egress enforcement uses, in hex (for example 0x0c000000). Use it when another firewall rule already uses the default bits. The boot service keeps the value
+    /// Set the two connection-mark bits that egress enforcement uses
+    ///
+    /// Give two bits next to each other in hex, such as 0x0c000000. Use it
+    /// when another firewall rule already uses the default bits. The boot
+    /// service keeps the value.
     #[arg(
         long,
         value_name = "MASK",
@@ -2747,33 +2835,53 @@ pub struct FinalizeInstallArgs {
 
 #[derive(Debug, Args)]
 pub struct InitArgs {
-    /// Skip confirmation, writing configuration based on auto-detection
+    /// Write minimal.toml without showing it and asking first
     #[arg(long, short, default_value_t = false)]
     pub yes: bool,
-    /// Overwrite an existing minimal.toml; without it, init refuses when one
-    /// already exists.
+    /// Replace a minimal.toml that exists
+    ///
+    /// Without --force, min init refuses when the file exists. min keeps
+    /// no copy of the old file.
     #[arg(long, default_value_t = false)]
     pub force: bool,
     // BCLI-018: `<entry> --type <type>` appends one entry; each noun flag is
     // the same append with that noun as the type. The flags are checked by
     // hand in `cmd_init`, not with clap conflicts, so a conflict prints the
     // one message the task fixes.
-    /// Name of the entry to append to minimal.toml (use with --type)
+    /// Add an entry with this name to minimal.toml, with --type
+    ///
+    /// The name is 1 to 63 characters of a-z, 0-9 and hyphens, and does
+    /// not start or end with a hyphen, and some names are reserved. min
+    /// looks for minimal.toml in this directory and the ones above it, or
+    /// only in the -C directory when you give one.
     #[arg(value_name = "ENTRY")]
     pub entry: Option<String>,
-    /// Type of the entry to append: session, task, or a type from [box_types]
+    /// Give the new entry this Box Type
+    ///
+    /// Use session, task, or a type from [box_types] that builds on one of
+    /// them.
     #[arg(long = "type", value_name = "TYPE")]
     pub box_type: Option<String>,
-    /// Append a session entry with this name (the same as <ENTRY> --type session)
+    /// Add a session entry with this name
+    ///
+    /// It does what min init NAME --type session does.
     #[arg(long, value_name = "NAME")]
     pub session: Option<String>,
-    /// Append a task entry with this name (the same as <ENTRY> --type task)
+    /// Add a task entry with this name
+    ///
+    /// It does what min init NAME --type task does.
     #[arg(long, value_name = "NAME")]
     pub task: Option<String>,
-    /// Append an agent entry with this name (the same as <ENTRY> --type agent)
+    /// Add an agent entry with this name, which min refuses today
+    ///
+    /// min does not support the agent type yet, so it adds nothing and
+    /// exits 3.
     #[arg(long, value_name = "NAME")]
     pub agent: Option<String>,
-    /// Append a service entry with this name (the same as <ENTRY> --type service)
+    /// Add a service entry with this name, which min refuses today
+    ///
+    /// min does not support the service type yet, so it adds nothing and
+    /// exits 3.
     #[arg(long, value_name = "NAME")]
     pub service: Option<String>,
 }
@@ -2783,7 +2891,7 @@ pub struct AddArgs {
     #[command(flatten)]
     pub kind: AddKind,
 
-    /// Packages to add, space-separated
+    /// The packages to add, separated by spaces
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = false, num_args = 0..)]
     pub packages: Vec<String>,
 }
@@ -2804,13 +2912,22 @@ pub struct AddKind {
     // argv holds a typed `--session`. 0.9 removes the alias.
     #[arg(long = "box", alias = "session")]
     pub in_box: bool,
-    /// Add as a runtime dependency
+    /// Add the packages as runtime dependencies of the project
+    ///
+    /// min add writes them to runtime_packages in the [stack] table of
+    /// minimal.toml.
     #[arg(long)]
     pub runtime: bool,
-    /// Add as a build dependency
+    /// Add the packages as build dependencies of the project
+    ///
+    /// min add writes them to build_packages in the [stack] table of
+    /// minimal.toml.
     #[arg(long)]
     pub build: bool,
-    /// Add to a task's package list
+    /// Add the packages to the task with this name
+    ///
+    /// min add writes them to the packages list of the task in
+    /// minimal.toml. The task must exist. min add does not create it.
     #[arg(long)]
     pub task: Option<String>,
 }
@@ -3121,27 +3238,32 @@ pub struct CompletionsArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum CompletionsCommand {
-    /// Print the shell integration on stdout
+    /// Print the tab completion setup for one shell
+    ///
+    /// min prints a short script on stdout. Load it in your shell, or
+    /// add the line that loads it to your shell's startup file. The script
+    /// asks min what to complete, so box names stay current.
     #[command(
-        long_about = "Print the shell integration for a shell on stdout.\nSupported shells include bash, zsh, elvish and fish.\n\n   source <(min completions print bash)"
+        after_long_help = "Examples:\n  source <(min completions print bash)\n  min completions print fish > ~/.config/fish/completions/min.fish"
     )]
     Print(CompletionsPrintArgs),
-    /// Write the shell integration into each shell's completion directory
+    /// Set up tab completion for bash, zsh and fish
     #[command(
-        long_about = "Write the shell integration into each shell's user-level completion directory,\nand print every path written on stdout, one per line.\n\n   bash  ${XDG_DATA_HOME:-~/.local/share}/bash-completion/completions/min\n   zsh   ${XDG_DATA_HOME:-~/.local/share}/zsh/completions/_min\n   fish  ${XDG_CONFIG_HOME:-~/.config}/fish/completions/min.fish\n\nInstalling zsh completions also clears the compinit dump cache\n(${ZDOTDIR:-$HOME}/.zcompdump), when present, so compinit rebuilds it and picks\nup the new _min; the cleared path is reported on stderr.\n\nA shell that cannot be installed for (an unwritable shared directory, say) is\na warning on stderr, not a failure."
+        long_about = "Set up tab completion for bash, zsh and fish\n\nmin writes the setup to each shell's completion directory in your home\ndirectory, and prints each path it wrote on stdout:\n\n  bash  ${XDG_DATA_HOME:-~/.local/share}/bash-completion/completions/min\n  zsh   ${XDG_DATA_HOME:-~/.local/share}/zsh/completions/_min\n  fish  ${XDG_CONFIG_HOME:-~/.config}/fish/completions/min.fish\n\nFor zsh, min also removes ${ZDOTDIR:-$HOME}/.zcompdump when it exists, so\nzsh loads the new file. min names the removed file on stderr.\n\nWhen min cannot write for one shell, it prints a warning on stderr and\ngoes on with the next shell. It still exits 0.",
+        after_long_help = "Examples:\n  min completions install\n  min completions install zsh"
     )]
     Install(CompletionsInstallArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct CompletionsPrintArgs {
-    /// The shell to print the integration for
+    /// The shell to print the setup for
     #[arg(value_parser)]
     pub shell: Shell,
 }
 
 #[derive(Debug, Args)]
 pub struct CompletionsInstallArgs {
-    /// Shells to install for (default: every supported shell)
+    /// The shells to set up, every one of them when you name none
     pub shells: Vec<completions::InstallShell>,
 }

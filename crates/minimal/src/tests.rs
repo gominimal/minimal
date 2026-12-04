@@ -1008,7 +1008,7 @@ fn removed_spellings_name_their_replacement() {
     let cases: &[(&[&str], &str)] = &[
         (
             &["session", "activate"],
-            "start a session with `min session start`",
+            "start a session box with `min session start`",
         ),
         (
             &["session", "destroy", "web"],
