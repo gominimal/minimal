@@ -65,9 +65,10 @@ $ min task run check
 ```
 
 `min box spec check` renders the entry's spec from `minimal.toml`. It shows the
-type's defaults and the entry's own keys, each with the layer that set it. Minimal does
-not save that spec anywhere. It builds it again each time from
-`minimal.toml`.
+type's defaults and the entry's own keys, each with the layer that set it.
+Minimal does not save that render. A box keeps the spec that its creation stored
+in its record, and `min box spec <box>` shows it. So an edit to `minimal.toml`
+changes the next box, not one that already exists.
 
 An entry that sets `network = { mode = "host_ip" }` falls outside the `ci`
 constraint, so `min task run check` refuses it with exit code 3 and names the
@@ -82,7 +83,8 @@ its chain:
 |---|---|
 | `session` | `min session start <entry>` or `min box start <entry>` |
 | `task` | `min task run <entry>` or `min box start <entry>` |
-| `agent`, `service`, `build`, `container-build` | Nothing yet: `min box start` refuses the entry |
+| `agent`, `service` | Nothing yet: `min box start` refuses the entry ([#3197](https://github.com/gominimal/minimal/issues/3197)) |
+| `build`, `container-build` | Nothing yet: `min box start` refuses the entry |
 
 A type whose root is `task` cannot set `env_vars` or `patches` in its
 `defaults` yet. Set them on the entry

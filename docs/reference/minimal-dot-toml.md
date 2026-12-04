@@ -360,6 +360,13 @@ A session entry applies these keys:
 A session box always has a terminal, and its first process is its login
 shell. So a session ignores the action keys of a task, such as `exec` and
 `bash`, and the other keys that only a [task](./tasks.md) reads.
+
+A session entry also accepts these keys, but this release does not apply them
+to a session box: `exec_enabled`, `nesting`, `volumes`, `file_imports`,
+`github_imports`, `otel`, `on_oom`, `restart` and the `[machine]` table. So
+`exec_enabled = false` does not stop `min box exec` on a session box. Nothing
+warns about such a key yet
+([#4035](https://github.com/gominimal/minimal/issues/4035)).
 `min box spec <name>` shows every value of the entry and the layer that set
 it.
 
@@ -523,8 +530,10 @@ depends on its type's built-in root:
   `min box start <entry>`. Its `defaults` cannot set `env_vars` or `patches`
   yet: set them on the entry
   ([#4031](https://github.com/gominimal/minimal/issues/4031)).
-- A type whose root is `agent`, `service`, `build` or `container-build`
-  cannot start yet. `min box start` refuses its entries.
+- A type whose root is `agent` or `service` cannot start yet, and
+  `min box start` refuses its entries
+  ([#3197](https://github.com/gominimal/minimal/issues/3197)). Nor can a
+  type whose root is `build` or `container-build`.
 
 `min type list` lists the types the project can use, and `min type show
 <name>` shows one type's chain, defaults and constraints. `min box spec
