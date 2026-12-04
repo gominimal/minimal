@@ -10,6 +10,10 @@
 #     `tpm2_getcap` on PATH (Debian and Ubuntu: `apt-get install swtpm
 #     swtpm-tools tpm2-tools libtss2-dev`).
 #
+# The encrypted file store's TPM proofs (file_store_tpm_integration.rs) are among
+# them. They use no TPM that BEP_TPM_TCTI names: each starts an swtpm of its
+# own, so they need `swtpm` on PATH in either case.
+#
 # The CI lane ci-linux-native runs this script; `just test-tpm` runs it here.
 set -euo pipefail
 

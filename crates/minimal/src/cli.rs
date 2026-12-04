@@ -37,7 +37,7 @@ macro_rules! top_level_help {
             "  session    Start, attach to and stop session boxes\n",
             "\n",
             "Work with boxes:\n",
-            "  ls         List your boxes and their projects\n",
+            "  ls         List the boxes of every project\n",
             "  box        Create, inspect, stop and remove any box\n",
             "  task       Run the project's tasks, each in a box\n",
             "  loadout    List the loadouts that add your tools\n",
@@ -123,7 +123,11 @@ const RETIRED_COMMANDS: &[(&[&str], Retired, &str)] = &[
     (
         &["session"],
         Retired::Verb("activate"),
-        "`min session activate` was removed: start a session box with `min session start`",
+        // 0.7's `activate` attached only with `--attach`, and `min session
+        // start` attaches unless `--detach` is given (BCLI-029).
+        "`min session activate` was removed: start a session without attaching with \
+         `min session start --detach`. For `min session activate --attach`, run \
+         `min session start`",
     ),
     (
         &["session"],
@@ -158,6 +162,11 @@ const RETIRED_COMMANDS: &[(&[&str], Retired, &str)] = &[
         Retired::Verb("run"),
         "`min session run` was removed: run a task in a box of its own with \
          `min task run <TASK>`",
+    ),
+    (
+        &["ls"],
+        Retired::Flag("raw"),
+        "`min ls --raw` was removed: list the boxes as JSON with `min ls -o json`",
     ),
     (
         &["task", "run"],
@@ -287,22 +296,19 @@ pub fn with_retired_command_hint(mut err: clap::Error, args: &[String]) -> clap:
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// List your boxes and their projects
+    /// List the boxes of every project
     ///
-    /// min ls prints a row for each box on the selected provider's hosts,
-    /// with its id, name, address, state, egress, title, last activity and
-    /// project path. With more than one VM, each row also names its VM.
-    /// Above the rows, it says how box names and the hostname proxy work
-    /// on this computer. It starts the daemon when none runs.
+    /// min ls is the shortcut for min box list --all. It prints a row for
+    /// each box of every project, and the rows of this computer's hosts.
     //
     // Deliberate exception to the `<noun> <verb>` convention (documented in
     // docs/reference/cli.md): `min ls` — the highest-traffic command in the
-    // CLI — keeps this bare top-level form, with its `--raw` and `--json`
-    // flags, for the scripts that read it. It is not an alias of
+    // CLI — keeps this bare top-level form, as the daily shortcut for
+    // `min box list --all`. It is not an alias of
     // `min session list`, which is `min box list` filtered to session boxes
     // (BCLI-030) and takes the `min box list` flags. Not an oversight — do
     // not remove it.
-    #[command(after_long_help = "Examples:\n  min ls\n  min ls --json\n  min ls --raw")]
+    #[command(after_long_help = "Examples:\n  min ls\n  min ls -o wide\n  min ls -o json")]
     Ls(LsArgs),
     // BCLI-042: no bare `min stop`. `min host stop` takes its place.
     /// Start, attach to and stop session boxes
@@ -468,7 +474,8 @@ pub enum Command {
     /// min auth login signs you in to GitHub through the Minimal GitHub App.
     /// Your boxes then reach the repositories that you let the Minimal
     /// GitHub App reach.
-    /// min keeps the sign-in in the host keychain, never in a file.
+    /// min keeps the sign-in in the host keychain, or in an encrypted file
+    /// on a Linux host with no Secret Service keyring.
     #[command(
         after_long_help = "Examples:\n  min auth login\n  min auth login --device\n  min auth status"
     )]
@@ -493,10 +500,11 @@ pub enum Command {
     ///
     /// min opens GitHub in your browser. With --device, or in a build
     /// without browser sign-in, min prints a code to enter at github.com
-    /// instead. min keeps the token in the host keychain and never writes
-    /// it to a file. When the Minimal GitHub App has no installation, min
-    /// names the page where you choose the repositories your boxes can
-    /// reach.
+    /// instead. min keeps the token in the host keychain. On a Linux host
+    /// with no Secret Service keyring, min keeps it in an encrypted file in
+    /// your home directory. When the Minimal GitHub App has no
+    /// installation, min names the page where you choose the repositories
+    /// your boxes can reach.
     #[command(hide = true)]
     Login(AuthLoginArgs),
     // `init`, `add`, and `update` are deliberate exceptions to the
@@ -1055,6 +1063,17 @@ pub enum HostCommand {
 pub struct HostShowArgs {
     /// The host, as min host list prints it, such as local0 or local-minvmd0
     pub host: String,
+    /// The format to write the host in (default: text)
+    #[arg(short = 'o', long = "output", value_enum)]
+    pub output: Option<HostShowOutputFormat>,
+}
+
+/// The rendering `min host show` writes, beside the text default.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum HostShowOutputFormat {
+    /// One `min/v1/host` JSON object, with the port the host's hostname
+    /// proxy serves boxes on
+    Json,
 }
 
 // BCLI-049: `min host stop <host> [--force]`.
@@ -2753,17 +2772,27 @@ pub struct AttachArgs {
 
 #[derive(Debug, Args)]
 pub struct LsArgs {
-    /// Print only the box ids, one per line
-    #[arg(long)]
-    pub raw: bool,
-    /// Print the boxes and their hosts as JSON
-    ///
-    /// The sessions array holds every box. With one VM, the facts of the
-    /// host, such as its resource pool and proxy ports, sit next to it.
-    /// With more than one VM, each box names its VM, and a vms array holds
-    /// the facts of each VM. You cannot give --raw with --json.
-    #[arg(long, conflicts_with = "raw")]
+    /// Write the boxes as one JSON array, as `min box list --all -o json`
+    /// does. The same as `-o json`
+    #[arg(long, conflicts_with = "output")]
     pub json: bool,
+    /// `json` writes the boxes as one JSON array; `wide` adds the PARENT,
+    /// PROVIDER, HOST and LAST ACTIVITY columns, as `min box list -o wide`
+    /// does
+    #[arg(short = 'o', long = "output", value_enum)]
+    pub output: Option<BoxListOutputFormat>,
+}
+
+impl LsArgs {
+    /// The rendering asked for: `--json` is `-o json`.
+    #[must_use]
+    pub fn output(&self) -> Option<BoxListOutputFormat> {
+        if self.json {
+            Some(BoxListOutputFormat::Json)
+        } else {
+            self.output
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -2835,6 +2864,9 @@ pub struct FinalizeInstallArgs {
         conflicts_with = "undo"
     )]
     pub ct_mark_mask: Option<u32>,
+    /// On Linux, also add you to the group of the TPM device, so the TPM seals the key of an encrypted file store that Minimal makes after your next login. A store whose key is in a file already keeps it there. The group lets every program you run send the TPM any command, which on a TPM whose owner and lockout hierarchies have no password includes clearing it
+    #[arg(long, conflicts_with = "undo")]
+    pub tpm: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2991,10 +3023,11 @@ pub enum AuthCommand {
     ///
     /// min opens GitHub in your browser. With --device, or in a build
     /// without browser sign-in, min prints a code to enter at github.com
-    /// instead. min keeps the token in the host keychain and never writes
-    /// it to a file. When the Minimal GitHub App has no installation, min
-    /// names the page where you choose the repositories your boxes can
-    /// reach.
+    /// instead. min keeps the token in the host keychain. On a Linux host
+    /// with no Secret Service keyring, min keeps it in an encrypted file in
+    /// your home directory. When the Minimal GitHub App has no
+    /// installation, min names the page where you choose the repositories
+    /// your boxes can reach.
     Login(AuthLoginArgs),
     /// Show the GitHub account you are signed in as, and when its token
     /// expires

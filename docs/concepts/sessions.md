@@ -186,17 +186,18 @@ through without prompting.
 
 ## Session lifecycle
 
-List the sessions the host is currently hosting:
+List the boxes of every project:
 
 ```console
 $ min ls
 ```
 
-`min ls` prints a table of sessions, with columns that include the id, name,
-address, status, egress, title and last activity. When the host reports a shared
-resource pool, a `RESOURCE POOL:` line above the table shows its CPU cores and
-memory. `--raw` prints bare ids one per line for
-scripting, and `--json` prints the full list as JSON.
+`min ls` is the shortcut for `min box list --all`. It prints this machine's host
+rows first, such as `RESOURCE POOL:` with the CPU cores and memory the boxes
+share. Then it prints the `min box list` table: each box's id, type, name,
+entry, state, address, egress and project. `-o wide` adds the parent, provider,
+host and last activity, and `-o json` writes the boxes as one JSON array for
+scripts.
 
 Rename a session:
 
@@ -280,13 +281,15 @@ command in its place.
 
 | Old spelling | Use |
 |--------------|---------|
-| `min session activate` | `min session start` |
+| `min session activate` | `min session start --detach`. `activate` did not attach, and `min session start` attaches unless you add `--detach` |
+| `min session activate --attach` | `min session start` |
 | `min session destroy <box>` | `min box rm --force <box>` |
 | `min session exec <box>` | `min box exec <box> -- <command>` |
 | `min session rename <box> <name>` | `min box rename <box> <name>` |
 | `min session policy <box>` | `min box show <box> --network` |
 | `min session hooks <box>` | `min box spec <box>` |
 | `min session run` | `min task run <task>`, which runs a task in a box of its own |
+| `min ls --raw` | `min ls -o json`, which writes the boxes as one JSON array |
 | `min task run --path <dir>` | `min -C <dir> task run <task>` |
 | `min stop` | `min host stop <host>`. `min host list` prints the host names |
 | `min box start --new` | `min box start <entry>`, which makes a new box when Minimal derives the box name. For an entry that writes its name, add `--name <name>` |

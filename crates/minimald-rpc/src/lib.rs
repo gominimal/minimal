@@ -650,12 +650,21 @@ pub struct BoxConfig {
     /// A daemon that predates the field ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sealed_deliveries: Vec<boxes::SealedDelivery>,
-    /// The Box Egress Proxy's root certificate, PEM-encoded, for the box to
-    /// trust. `None` until the proxy publishes the certificate
-    /// (<https://github.com/gominimal/minimal/issues/2437>), and the daemon
-    /// reads nothing from it yet.
+    /// The Box Egress Proxy's root certificate, PEM-encoded, as the client
+    /// read it from the proxy's published identity, for a box with a grant
+    /// the proxy serves. The daemon checks it against the published root,
+    /// and adds it to the stored spec's `infrastructure_cas` when the box
+    /// takes the proxy's interception. `None` for a box with no such grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_certificate: Option<String>,
+    /// The CAs of the client configuration (user and organization
+    /// `config.toml`), each in canonical PEM: the CAs the Box Host's own
+    /// trust store may take for the box's fetches. Outside the spec and its
+    /// projection. A project or a loadout never adds to it, since every box
+    /// on the host shares that store. Empty when the client configuration
+    /// names none. A daemon that predates the field ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_trusted_cas: Vec<String>,
     /// The client verb that asked for the box. The daemon stamps the
     /// record's Box Type from it. A client that predates the field sends
     /// none, and the box is a session.
@@ -2699,6 +2708,7 @@ impl CreateSessionRequest {
                 attrs: Default::default(),
                 sealed_deliveries: Vec::new(),
                 root_certificate: None,
+                host_trusted_cas: Vec::new(),
                 creating_verb: CreatingVerb::default(),
                 project_root: None,
                 host_ip_registration: None,
@@ -3477,6 +3487,12 @@ pub struct BoxListingEntry {
     /// The box's type, `None` for a record that predates the field.
     #[serde(default)]
     pub box_type: Option<String>,
+    /// The built-in type the box's type is built on (BOX-059): the type
+    /// itself for a built-in type, and the stored spec's `type.root` for a
+    /// project type. `None` when the daemon cannot tell, and from a daemon
+    /// that predates the field. [`Self::is_of_type_noun`] reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_root: Option<String>,
     /// The box that created this one, `None` for a box created outside
     /// any box.
     #[serde(default)]
@@ -3544,6 +3560,17 @@ pub struct BoxListingEntry {
     /// input, from the same live attributes. `None` when neither is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_activity: Option<chrono::DateTime<Utc>>,
+}
+
+impl BoxListingEntry {
+    /// Whether a type noun, `session` or `task`, covers this box
+    /// (BCLI-030; owner ruling 2026-12-03, gominimal/minimal#3997): the
+    /// box's type is `noun`, or its type is built on `noun`. A record
+    /// with no type is covered by no noun.
+    #[must_use]
+    pub fn is_of_type_noun(&self, noun: &str) -> bool {
+        self.box_type.as_deref() == Some(noun) || self.type_root.as_deref() == Some(noun)
+    }
 }
 
 /// A build box running for a box (NET-171). It keeps no record (BOX-210), so
@@ -4955,6 +4982,7 @@ mod box_listing_tests {
 
     fn entry(state: &str) -> BoxListingEntry {
         BoxListingEntry {
+            type_root: None,
             title: None,
             last_activity: None,
             network: None,

@@ -22,8 +22,12 @@ pub const UNREADABLE_AUDIT_LOG_REFUSAL: &str =
 pub mod boxes;
 pub mod ca;
 pub mod control;
+#[cfg(all(target_os = "linux", feature = "secret-service"))]
+pub mod file_items;
 pub mod forward;
 pub mod handle;
+#[cfg(all(target_os = "linux", feature = "secret-service"))]
+pub mod host_items;
 pub mod http;
 pub mod inject;
 pub mod keys;
@@ -37,6 +41,8 @@ pub mod redeem;
 pub mod redeemer;
 pub mod revoke;
 pub mod seal;
+#[cfg(all(target_os = "linux", feature = "secret-service"))]
+pub mod sealed_tpm;
 #[cfg(all(target_os = "linux", feature = "secret-service"))]
 pub mod secret_items;
 #[cfg(all(target_os = "linux", feature = "secret-service"))]

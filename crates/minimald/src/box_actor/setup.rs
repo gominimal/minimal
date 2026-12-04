@@ -310,6 +310,9 @@ impl BoxActor {
         // park a tokio worker. Flavor-guarded because `block_in_place`
         // panics on a current-thread runtime.
         let declared_path = self.record.record().await?.project_path;
+        // The scaffold and the compose fetch for the box, so on a microVM
+        // the box's `trusted_cas` join the VM's own store first.
+        self.add_trusted_cas_to_vm_store().await;
         let scaffold_and_compose = || {
             self.scaffold_mfile_if_missing(&workspace_path)
                 .map_err(|e| std::io::Error::other(format!("scaffolding a default mfile: {e}")))?;

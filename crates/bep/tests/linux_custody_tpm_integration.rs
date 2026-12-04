@@ -6,9 +6,10 @@
 //!   start publishes the same fingerprints. Then it removes the TPM, and
 //!   checks that the next start refuses, keeps every key file, and leaves
 //!   the published identity as it was.
-//! * `bep_without_a_tpm_or_keyring_refuses_start` starts `bep` with
-//!   `tpm2-tools` installed but no TPM behind them, and no Secret Service.
-//!   It checks that the start refuses and says why.
+//! * `bep_without_a_tpm_or_keyring_keeps_its_keys_in_the_file_store`
+//!   starts `bep` with `tpm2-tools` installed but no TPM behind them, and
+//!   no Secret Service. It checks that the start publishes software keys
+//!   that the encrypted file store holds.
 //!
 //! `bep` always reaches the TPM through `device:/dev/tpmrm0`. So each test
 //! puts a wrapper for each `tpm2-tools` command first on `PATH`. The wrapper
@@ -46,10 +47,6 @@ use tempfile::TempDir;
 
 /// A TCTI with no TPM behind it.
 const NO_TPM: &str = "device:/nonexistent/tpmrm0";
-
-/// The refusal that `bep` prints when neither the TPM nor Secret Service
-/// can hold a key.
-const NO_STORE: &str = "The proxy did not start: this host has no usable TPM and no unlocked Secret Service keyring, so the proxy has nowhere to keep its keys.";
 
 /// One host for `bep`: a home directory, and a `PATH` that holds the TPM
 /// wrappers, and a session bus address that nothing listens on.
@@ -418,28 +415,31 @@ fn bep_keeps_its_tpm_keys_across_restarts() {
 // BEP-088
 #[test]
 #[ignore = "needs tpm2-tools: set BEP_TPM_TCTI"]
-fn bep_without_a_tpm_or_keyring_refuses_start() {
+fn bep_without_a_tpm_or_keyring_keeps_its_keys_in_the_file_store() {
     let Some((tcti, tools)) = tpm_lane() else {
         return;
     };
     eprintln!(
-        "bep_without_a_tpm_or_keyring_refuses_start runs with tpm2-tools from {} and no TPM ({NO_TPM}). The lane TPM is {tcti}.",
+        "bep_without_a_tpm_or_keyring_keeps_its_keys_in_the_file_store runs with tpm2-tools from {} and no TPM ({NO_TPM}). The lane TPM is {tcti}.",
         tools.display()
     );
     let host = Host::new(&tools, NO_TPM);
 
     let out = host.start();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "bep started:\n{stderr}");
-    assert!(
-        stderr.lines().any(|line| line == NO_STORE),
-        "no refusal line in:\n{stderr}"
-    );
-    assert!(
-        !host.identity().exists(),
-        "bep published an identity. Key stores:\n{}",
-        store_lines(&out)
-    );
+    assert!(out.status.success(), "bep did not start:\n{stderr}");
+    // The TPM tools reach no TPM, so the proxy's keys are software keys in
+    // the encrypted file store. That store asks the host's own TPM device
+    // for its key, and uses a file where the host has none.
+    let identity = bep::publish::Identity::read(&host.identity()).expect("the published identity");
+    for key in [identity.sealing, identity.root, identity.signing] {
+        let store = key.expect("a published key").store;
+        assert!(
+            matches!(store.as_deref(), Some("file-store-file" | "file-store-tpm")),
+            "a key is in {store:?}. Key stores:\n{}",
+            store_lines(&out)
+        );
+    }
     let files = if host.tpm_dir().exists() {
         host.key_files()
     } else {

@@ -38,6 +38,7 @@ size.workspace = true
 hakoniwa.workspace = true
 libc.workspace = true
 nix.workspace = true
+openssl-probe.workspace = true
 russh.workspace = true
 russh-sftp.workspace = true
 serde.workspace = true
