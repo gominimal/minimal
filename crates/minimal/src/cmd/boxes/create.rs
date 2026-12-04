@@ -3021,7 +3021,7 @@ pub(crate) fn box_entry(
     // A task entry sends no `env_vars` or `patches`, so the `[defaults]`
     // and `[defaults.task]` values for them do not reach the task box.
     // gominimal/minimal#3266 tracks that gap.
-    if box_type != boxes::TASK_BOX_TYPE {
+    if entry.root != Some(boxes::TASK_BOX_TYPE) {
         wire.env_vars = wire_env_vars(spec).map_err(format_error)?;
         wire.patches = list(spec, "patches").map_err(format_error)?;
     }

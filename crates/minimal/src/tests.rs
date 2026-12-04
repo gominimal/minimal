@@ -21526,6 +21526,60 @@ async fn box_spec_keeps_earlier_network_egress_until_mode_none() {
     assert_eq!(egress.ingress, None);
 }
 
+// BCLI-090, BCLI-021: `min box spec` renders an entry of a project Box Type
+// that extends `task` on the task path, by its built-in root: the network
+// it renders is the one `min task run` gives the box, the type's defaults
+// included. A network key that a task box does not apply refuses the spec
+// as it refuses the run, exit 3, and so does `--ingress`, exit 2.
+#[tokio::test]
+async fn box_spec_renders_a_task_type_entry_as_its_run() {
+    let ci = "[box_types.ci]\nextends = \"task\"\n\n\
+              [box_types.ci.defaults.network]\nmode = \"none\"\n\n\
+              [boxes.check]\ntype = \"ci\"\necho = \"x\"\n";
+    let (project, global) = spec_project(ci);
+    let root = camino::Utf8Path::from_path(project.path()).unwrap();
+    let toml = box_spec_text(&global, &["min", "box", "spec", "check"])
+        .await
+        .expect("the entry renders");
+    let parsed: toml::Table = toml::from_str(&toml).expect("the render is TOML");
+    let run = task_project_egress(root, "check", None).expect("the run's network");
+    assert_eq!(run.mode, Some(boxes::NetworkMode::NoNet));
+    assert_eq!(parsed["network"]["mode"].as_str(), Some("none"), "{toml}");
+    assert!(
+        !parsed["network"].as_table().unwrap().contains_key("egress"),
+        "{toml}"
+    );
+    assert!(
+        toml.contains("# network.mode: from type ci defaults\n"),
+        "{toml}"
+    );
+
+    let error = box_spec_text(
+        &global,
+        &["min", "box", "spec", "check", "--ingress", "8080:80"],
+    )
+    .await
+    .expect_err("a task entry takes no --ingress");
+    assert!(format!("{error:#}").contains("--ingress"), "{error:#}");
+
+    let (_project, global) = spec_project(&format!(
+        "{ci}\n[defaults.ci.network]\nquic443 = \"block\"\n"
+    ));
+    let error = box_spec_text(&global, &["min", "box", "spec", "check"])
+        .await
+        .expect_err("an unapplied key refuses the spec");
+    assert!(
+        error.downcast_ref::<TaskNetworkUnapplied>().is_some(),
+        "{error:#}"
+    );
+    assert!(
+        error
+            .to_string()
+            .starts_with("[defaults.ci] in minimal.toml sets network.quic443"),
+        "{error:#}"
+    );
+}
+
 // gominimal/arch#188, BOX-080: `mode = "none"` with an `egress` that the
 // same table sets is still refused, and `min box spec` exits 3.
 #[tokio::test]
