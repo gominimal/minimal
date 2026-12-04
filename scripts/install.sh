@@ -1250,7 +1250,9 @@ min_stop() {
                 return 1
                 ;;
         esac
-        if printf '%s\n' "$_boxes" | grep -qE '"state": *"running"'; then
+        # A box is live while pending, materializing or running, as the
+        # daemon counts it and as listed_box_ids reads it.
+        if printf '%s\n' "$_boxes" | grep -qE '"state": *"(pending|materializing|running)"'; then
             echo "$sessions_live_msg" >&2
             return 1
         fi
@@ -1299,7 +1301,14 @@ confirm_force_stop() {
             ;;
         *)
             say "warning: the running daemon has active sessions:"
-            "$bindir/min" ls >&2 </dev/null || true
+            # Only the live boxes, the ones a yes covers: a box that is
+            # stopped or exited ends nothing. A listing that fails falls
+            # back to `min ls`, which a min of any release has.
+            if _live="$(listed_box_ids)"; then
+                printf '%s\n' "$_live" | sed '/^$/d; s/^/  /' >&2
+            else
+                "$bindir/min" ls >&2 </dev/null || true
+            fi
             ;;
     esac
     say ""
@@ -1376,7 +1385,7 @@ listed_box_ids() {
         /^ *"id": *"/ { id = $0; sub(/^ *"id": *"/, "", id); sub(/".*$/, "", id) }
         /^ *"state": *"(pending|materializing|running)"/ { running = 1 }
         /^  \}/ { closed++; if (id != "" && running) print id }
-        !/^[[:space:]]*[][]*[[:space:]]*$/ { content = 1 }
+        !/^[ \t]*[][]*[ \t]*$/ { content = 1 }
         END { if ((content && keys == 0) || closed != keys) exit 1 }
     '
 }

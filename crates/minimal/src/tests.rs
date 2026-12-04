@@ -902,6 +902,10 @@ fn removed_spellings_name_their_replacement() {
         (&["stop"], "`min host stop <HOST>`"),
         (&["-C", "/tmp", "stop", "--force"], "`min host stop <HOST>`"),
         (
+            &["ls", "--raw"],
+            "list the boxes as JSON with `min ls -o json`",
+        ),
+        (
             &["task", "run", "--path", "sub", "build"],
             "`min -C <DIR> task run <TASK>`",
         ),

@@ -125,6 +125,9 @@ grep -q '^# mock min (pre-provider)' "$0" && _pre_provider=1
 # host, the box `min` runs in, always runs, and the installer never stops it.
 _host_stop=0
 grep -q '^# mock min (host-stop)' "$0" && _host_stop=1
+# $HOME/host_stop.enabled: this case's min, the one the swap installs
+# included, has `min host stop`.
+[ -f "$HOME/host_stop.enabled" ] && _host_stop=1
 _on_vm=0
 if [ "$_pre_provider" -eq 0 ]; then
     case "${MIN_PROVIDER:-}" in
@@ -250,6 +253,18 @@ case "${1:-}" in
                 # `min host stop` stops every running box, then the daemon.
                 rm -f "$HOME/host.running" "$HOME/daemon.running" \
                     "$HOME/sessions.live" "$HOME/sessions.ids"
+                # $HOME/daemon.reconnect: a client respawns the daemon from
+                # the binary on disk, as for bare `min stop`, and
+                # $HOME/respawn.sessions opens sessions in it.
+                if [ -f "$HOME/daemon.reconnect" ] && [ -f "$HOME/bin/minimald" ]; then
+                    cat "$HOME/bin/minimald" >"$HOME/daemon.running"
+                    : >"$HOME/host.running"
+                    if [ -f "$HOME/respawn.sessions" ]; then
+                        : >"$HOME/sessions.live"
+                        [ -s "$HOME/respawn.sessions" ] \
+                            && cp "$HOME/respawn.sessions" "$HOME/sessions.ids"
+                    fi
+                fi
                 ;;
             *) echo "mock min: no such host verb: ${2:-}" >&2; exit 2 ;;
         esac
@@ -282,8 +297,14 @@ case "${1:-}" in
             while read -r _sid; do
                 printf '\n  {\n    "id": "%s",\n    "state": "%s"\n  },' "$_sid" "$_bstate"
             done <"$HOME/sessions.ids"
-            printf '\n  {\n    "id": "stopped-on-a-stopped-vm",\n    "state": "stopped"\n  },'
-            printf '\n  {\n    "id": null,\n    "state": "running"\n  }\n]\n'
+            # $HOME/boxlist.no_build_box: no build box runs, so the only
+            # live boxes are the sessions above.
+            if [ -f "$HOME/boxlist.no_build_box" ]; then
+                printf '\n  {\n    "id": "stopped-on-a-stopped-vm",\n    "state": "stopped"\n  }\n]\n'
+            else
+                printf '\n  {\n    "id": "stopped-on-a-stopped-vm",\n    "state": "stopped"\n  },'
+                printf '\n  {\n    "id": null,\n    "state": "running"\n  }\n]\n'
+            fi
         elif [ -f "$HOME/sessions.live" ]; then
             printf '[\n  {\n    "id": "session-alpha",\n    "state": "running"\n  }\n]\n'
         else
@@ -2186,6 +2207,10 @@ stop --force
 stop
 stop --force" "$(cat "$HL10R/stop.calls")" \
         "with no ls --raw, the closing stop is graceful first, then forced on the second yes (#3937)"
+    # The question lists the live boxes a yes covers, and not a stopped one.
+    want_ok "the closing question lists the live session (#3937)" grep -q '^  session-beta$' "$OUT"
+    want_err "the closing question does not list a stopped box (#3937)" \
+        grep -q 'stopped-on-a-stopped-vm' "$OUT"
 
     # The same upgrade with a min whose `box list -o json` has a layout the
     # installer does not know: the listing proves nothing, so the closing
@@ -2235,6 +2260,12 @@ stop --force" "$(cat "$HL10R/stop.calls")" \
     : >"$HL10M/ls_raw.gone"
     printf 'session-beta\n' >"$HL10M/respawn.sessions"
     printf 'materializing\n' >"$HL10M/boxlist.state"
+    # Every min of this run has `min host stop`, as every 0.8 min does, so
+    # the closing stop takes the host-stop path that reads the box list.
+    : >"$HL10M/host_stop.enabled"
+    : >"$HL10M/host.running"
+    # No build box runs, so only the materializing session is live.
+    : >"$HL10M/boxlist.no_build_box"
     printf 'y\n' >"$root/tty-yes10m"
     TTY_FILE="$root/tty-yes10m"
     run livematerializing "$HL10M"

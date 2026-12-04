@@ -96,6 +96,11 @@ const RETIRED_COMMANDS: &[(&[&str], Retired, &str)] = &[
          `min task run <TASK>`",
     ),
     (
+        &["ls"],
+        Retired::Flag("raw"),
+        "`min ls --raw` was removed: list the boxes as JSON with `min ls -o json`",
+    ),
+    (
         &["task", "run"],
         Retired::Flag("path"),
         "`min task run --path` was removed: run the task in another project with \
@@ -223,12 +228,13 @@ pub fn with_retired_command_hint(mut err: clap::Error, args: &[String]) -> clap:
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// List sessions
+    /// List the boxes of every project, with this machine's host rows: the
+    /// shortcut for `min box list --all`
     //
     // Deliberate exception to the `<noun> <verb>` convention (documented in
     // docs/reference/cli.md): `min ls` — the highest-traffic command in the
-    // CLI — keeps this bare top-level form, with its `--raw` and `--json`
-    // flags, for the scripts that read it. It is not an alias of
+    // CLI — keeps this bare top-level form, as the daily shortcut for
+    // `min box list --all`. It is not an alias of
     // `min session list`, which is `min box list` filtered to session boxes
     // (BCLI-030) and takes the `min box list` flags. Not an oversight — do
     // not remove it.

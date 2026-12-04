@@ -1142,7 +1142,7 @@ reaches its daemon on, and the daemon's version. `-o json` writes one JSON
 object with the same fields, and `hostname_proxy_port`, the port that the
 host's daemon serves its hostname proxy on for its boxes. A script that sends
 requests through the proxy reads the port there. It is `null` when the daemon
-is not running.
+is not running, does not answer, or reports no port.
 
 ### `host stop`
 

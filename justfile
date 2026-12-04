@@ -215,7 +215,7 @@ bep-replace-keys *args: bep-build minimal-cli
     done
     sealed=""
     if boxes=$("{{min-bin}}" ls --json); then
-      sealed=$(printf '%s\n' "$boxes" | jq -r '.[]? | select(.state == "running" or .state == "stopped" or .state == "exited") | "\(.name // .id) (\(.id))"')
+      sealed=$(printf '%s\n' "$boxes" | jq -r '.[]? | select(.id != null) | select(.state == "pending" or .state == "materializing" or .state == "running" or .state == "stopped" or .state == "exited") | "\(.name // .id) (\(.id))"')
     else
       echo "Could not list the boxes, so this did not check which boxes hold values sealed to the old keys. Run \`min ls\`, then re-create each box created before this run." >&2
     fi
