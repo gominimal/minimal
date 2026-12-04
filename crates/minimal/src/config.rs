@@ -632,6 +632,24 @@ pub fn client_trusted_cas(global: &GlobalArgs) -> Result<Vec<toml::Value>, anyho
     ])
 }
 
+/// A client `config.toml` that does not parse, or whose `trusted_cas` is
+/// not valid. A create that reads it ends with exit 3, the code for invalid
+/// configuration.
+#[derive(Debug)]
+pub struct TrustedCasConfigInvalid(pub boxes::client::config::ConfigError);
+
+impl std::fmt::Display for TrustedCasConfigInvalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for TrustedCasConfigInvalid {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
 /// The `trusted_cas` items of each of `paths`, in order, as
 /// [`client_trusted_cas`] reads them.
 ///
@@ -640,14 +658,19 @@ pub fn client_trusted_cas(global: &GlobalArgs) -> Result<Vec<toml::Value>, anyho
 /// A file that exists but is not read or does not parse, or whose
 /// `trusted_cas` is not valid, naming its path.
 pub fn trusted_cas_in(paths: &[PathBuf]) -> Result<Vec<toml::Value>, anyhow::Error> {
+    use boxes::client::config::ConfigError;
     let mut items = Vec::new();
     for path in paths {
-        let read =
-            boxes::client::config::read_trusted_cas(path).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let read = boxes::client::config::read_trusted_cas(path).map_err(|e| match e {
+            ConfigError::Io { .. } => anyhow::Error::new(e),
+            invalid => anyhow::Error::new(TrustedCasConfigInvalid(invalid)),
+        })?;
         let dir = path.parent().unwrap_or_else(|| Path::new("/"));
         for mut item in read {
+            // `~` alone and `~/...` name the home directory. Any other
+            // name, `~certs` included, is relative to the file.
             if let Some(file) = &item.file
-                && !file.starts_with('~')
+                && !(file == "~" || file.starts_with("~/"))
                 && Path::new(file).is_relative()
             {
                 item.file = Some(dir.join(file).to_string_lossy().into_owned());
@@ -678,7 +701,8 @@ mod tests {
         std::fs::create_dir_all(user.parent().unwrap()).unwrap();
         std::fs::write(
             &org,
-            "trusted_cas = [{ keychain = \"Corp Root\" }, { file = \"certs/ca.pem\" }]\n",
+            "trusted_cas = [{ keychain = \"Corp Root\" }, { file = \"certs/ca.pem\" }, \
+             { file = \"~certs/ca.pem\" }]\n",
         )
         .unwrap();
         std::fs::write(
@@ -692,12 +716,16 @@ mod tests {
             .iter()
             .map(|item| item.get("file").and_then(toml::Value::as_str))
             .collect();
+        // `~certs` is a name in the file's directory, not the home
+        // directory.
         let relative = org.parent().unwrap().join("certs/ca.pem");
+        let tilde_named = org.parent().unwrap().join("~certs/ca.pem");
         assert_eq!(
             files,
             [
                 None,
                 relative.to_str(),
+                tilde_named.to_str(),
                 Some("/abs/ca.pem"),
                 Some("~/ca.pem"),
                 None
@@ -707,12 +735,17 @@ mod tests {
             items[0].get("keychain").and_then(toml::Value::as_str),
             Some("Corp Root")
         );
-        assert_eq!(items[4].get("pem").and_then(toml::Value::as_str), Some("x"));
+        assert_eq!(items[5].get("pem").and_then(toml::Value::as_str), Some("x"));
 
-        // An item with two sources fails the read, naming the file.
+        // An item with two sources fails the read, naming the file, as an
+        // invalid configuration.
         std::fs::write(&org, "trusted_cas = [{ file = \"a\", pem = \"b\" }]\n").unwrap();
         let err = trusted_cas_in(std::slice::from_ref(&org)).unwrap_err();
         assert!(format!("{err:#}").contains("trusted_cas"), "{err:#}");
+        assert!(
+            err.downcast_ref::<TrustedCasConfigInvalid>().is_some(),
+            "{err:#}"
+        );
     }
 
     /// BEP-057: the `[secrets]` table the refusal text names parses through
