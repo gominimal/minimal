@@ -4108,6 +4108,7 @@ dependencies = [
  "libc",
  "paths",
  "proptest",
+ "rcgen",
  "serde",
  "sha2 0.11.1",
  "shlex",
@@ -4116,6 +4117,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "version",
+ "x509-parser",
 ]
 
 [[package]]
@@ -4203,6 +4205,7 @@ dependencies = [
  "paths",
  "proptest",
  "ratatui",
+ "rcgen",
  "reqwest",
  "russh",
  "russh-sftp",
@@ -4297,6 +4300,7 @@ dependencies = [
  "mlog",
  "nix 0.31.3",
  "op",
+ "openssl-probe",
  "opentelemetry",
  "opentelemetry_sdk",
  "orchestrator",

@@ -390,6 +390,7 @@ fn given_override_flags(args: &BoxSpecArgs, network: bool) -> Vec<&'static str> 
         (!egress.allow_subnets.is_empty(), "--allow-subnets"),
         (!egress.deny_subnets.is_empty(), "--deny-subnets"),
         (!egress.allow_dns_hosts.is_empty(), "--allow-dns-hosts"),
+        (!egress.allow_service.is_empty(), "--allow-service"),
         (!egress.allow_protocols.is_empty(), "--allow-protocols"),
         (egress.deny_all_egress, "--deny-all-egress"),
         (!overrides.loadout.is_empty(), "--loadout"),
@@ -527,6 +528,8 @@ fn session_defaults_rows(
         box_type: Some(boxes::SESSION_BOX_TYPE.to_owned()),
         body: toml::Table::new(),
         implicit: true,
+        root: Some(boxes::SESSION_BOX_TYPE),
+        type_error: None,
     };
     let expanded = crate::box_entry(
         project,
@@ -578,6 +581,8 @@ fn session_defaults_egress(project: &Path) -> anyhow::Result<crate::ProjectEgres
         box_type: Some(boxes::SESSION_BOX_TYPE.to_owned()),
         body: toml::Table::new(),
         implicit: true,
+        root: Some(boxes::SESSION_BOX_TYPE),
+        type_error: None,
     };
     super::box_verbs::entry_egress(&file, entry)
 }
@@ -738,6 +743,7 @@ fn origin_label(origin: &mfile::expand::Origin, entry: &mfile::entry::BoxEntry) 
             None => "loadouts".to_owned(),
         },
         Layer::Overrides => COMMAND_LINE.to_owned(),
+        Layer::ClientConfig => "client configuration".to_owned(),
     }
 }
 
@@ -955,6 +961,12 @@ struct EntrySpec {
     /// `-o` format holds until the spec renders. Empty in the TOML format,
     /// which prints them as it reads the loadouts.
     held_hints: Vec<String>,
+    /// One row for each CA of the spec's `trusted_cas`, in list order,
+    /// with the layer that named it.
+    trusted_ca_rows: Vec<crate::trusted_cas::CaRow>,
+    /// A warning for each intermediate CA whose issuer the list does not
+    /// hold. Printed on stderr.
+    ca_warnings: Vec<String>,
 }
 
 /// `min box spec <entry>` (BCLI-021): the entry's expanded spec in the
@@ -990,6 +1002,14 @@ fn entry_spec(
                     writeln!(text, "# {row}")?;
                 }
             }
+            if !rendered.trusted_ca_rows.is_empty() {
+                writeln!(text)?;
+                crate::trusted_cas::write_ca_comments(
+                    "Trusted CAs",
+                    &rendered.trusted_ca_rows,
+                    &mut text,
+                )?;
+            }
         }
         format => {
             let mut doc = serde_json_lenient::Map::new();
@@ -1018,6 +1038,13 @@ fn entry_spec(
                         .context("Cannot encode the proxy rows")?,
                 );
             }
+            if !rendered.trusted_ca_rows.is_empty() {
+                doc.insert(
+                    "trusted_cas".to_owned(),
+                    serde_json_lenient::to_value(&rendered.trusted_ca_rows)
+                        .context("Cannot encode the trusted CA rows")?,
+                );
+            }
             write_document(&serde_json_lenient::Value::Object(doc), format, &mut text)?;
         }
     }
@@ -1025,6 +1052,9 @@ fn entry_spec(
     // BCLI-084, BOX-231: each warning goes to stderr, so stdout stays the
     // spec in every `-o` format. No other command prints them.
     for warning in &rendered.secret_name_warnings {
+        eprintln!("warning: {warning}");
+    }
+    for warning in &rendered.ca_warnings {
         eprintln!("warning: {warning}");
     }
     tracing::info!(
@@ -1196,8 +1226,30 @@ fn expand_entry(
     // create writes them into the spec it sends. They are read once, only
     // for a spec with a store reference, and the proxy rows below use the
     // same read.
+    // The `file` and `keychain` items of `trusted_cas` read from this host,
+    // and the client configuration's items join, as the create reads them.
+    crate::trusted_cas::set_layers(&mut layers, Some(root.as_std_path()), Some(global))?;
     let (expansion, read_rules) = expand_with_store_rules(Some(global), entry, &mut layers)?;
     let store_ids = store_reference_ids(&expansion.spec);
+    // One row for each trusted CA, with the layer that named it, beside the
+    // spec and never in it.
+    let ca_pems = crate::trusted_cas::spec_pems(&expansion.spec);
+    let ca_origins = match expansion.report.values.get(mfile::expand::TRUSTED_CAS_KEY) {
+        Some(mfile::expand::ValueOrigin::List(origins)) => origins.clone(),
+        Some(mfile::expand::ValueOrigin::Value(origin)) => vec![origin.clone(); ca_pems.len()],
+        None => Vec::new(),
+    };
+    let trusted_ca_rows: Vec<crate::trusted_cas::CaRow> = ca_pems
+        .iter()
+        .enumerate()
+        .map(|(i, pem)| {
+            let source = ca_origins
+                .get(i)
+                .map_or_else(|| "-".to_owned(), |origin| origin_label(origin, entry));
+            crate::trusted_cas::CaRow::of(pem, &source)
+        })
+        .collect();
+    let ca_warnings = crate::trusted_cas::unanchored_warnings(&ca_pems);
     let secret_name_warnings = expansion.report.secret_name_warnings.clone();
     let mut spec = expansion.spec;
     let mut sources = std::collections::BTreeMap::new();
@@ -1252,10 +1304,12 @@ fn expand_entry(
     let network_source = |key: &str| network_origins.get(key).cloned().unwrap_or_default();
     let mut ingress_sources = vec![COMMAND_LINE.to_owned()];
     let mut none_flag_cleared = false;
-    let (mode, mode_source, egress, ingress) = if box_type == boxes::TASK_BOX_TYPE {
+    let (mode, mode_source, egress, ingress, service_hosts, uses_layer) = if box_type
+        == boxes::TASK_BOX_TYPE
+    {
         let project_egress = super::box_verbs::task_project_egress(&root, &entry.name)?;
         let flags = super::box_verbs::flag_egress(&overrides.egress)?;
-        let egress = super::box_verbs::effective_egress(
+        let mut egress = super::box_verbs::effective_egress(
             project_egress.policy,
             flags,
             overrides.egress.deny_all_egress,
@@ -1268,7 +1322,21 @@ fn expand_entry(
                 vec![DEFAULT_SOURCE.to_owned()],
             ),
         };
-        (mode, source, egress.policy, None)
+        // gominimal/arch#209: as `min task run` resolves them.
+        super::box_verbs::resolve_services(
+            &project_egress.uses,
+            mode,
+            overrides.egress.deny_all_egress,
+            &mut egress,
+        );
+        (
+            mode,
+            source,
+            egress.policy,
+            None,
+            egress.service_hosts,
+            project_egress.uses_layer,
+        )
     } else {
         let mut activate = crate::ActivateArgs::unflagged();
         activate.network = overrides.network;
@@ -1305,21 +1373,40 @@ fn expand_entry(
             Some(file_mappings) => super::box_verbs::union_ingress(file_mappings, port_mappings),
             None => port_mappings,
         };
-        let egress = super::box_verbs::effective_egress(
+        let mut egress = super::box_verbs::effective_egress(
             project_egress.policy,
             flags,
             activate.egress.deny_all_egress,
         );
+        // gominimal/arch#209: as `min box start` resolves them.
+        super::box_verbs::resolve_services(
+            &project_egress.uses,
+            mode,
+            activate.egress.deny_all_egress,
+            &mut egress,
+        );
+        let service_hosts = std::mem::take(&mut egress.service_hosts);
         let policy =
             super::box_verbs::network_override_policy(&activate, port_mappings, egress.policy);
         ingress_sources = ingress_source;
-        (mode, source, policy.egress, policy.ingress)
+        (
+            mode,
+            source,
+            policy.egress,
+            policy.ingress,
+            service_hosts,
+            project_egress.uses_layer,
+        )
     };
     let mut network = spec
         .get("network")
         .and_then(toml::Value::as_table)
         .cloned()
         .unwrap_or_default();
+    // gominimal/arch#209: a service's name is never in the spec. What it
+    // resolved to is in `network.egress`, with its source.
+    network.remove("uses");
+    sources.remove("network.uses");
     network.insert("mode".to_owned(), mode.word().into());
     sources.insert("network.mode".to_owned(), mode_source);
     let egress_flagged = overrides.egress != crate::EgressArgs::default();
@@ -1337,6 +1424,19 @@ fn expand_entry(
             };
             if egress_flagged {
                 source.push(COMMAND_LINE.to_owned());
+            }
+            // gominimal/arch#209: each name a service added, with the
+            // service and the table that named it in `uses`.
+            let named_in = uses_layer.as_deref().unwrap_or(mfile::MFILE_NAME);
+            for added in &service_hosts {
+                let label = format!("the service {}, which {named_in} uses", added.service);
+                if !source.contains(&label) {
+                    source.push(label.clone());
+                }
+                sources.insert(
+                    format!("network.egress.allow_dns_hosts[{}]", added.host),
+                    vec![label],
+                );
             }
             sources.insert("network.egress".to_owned(), source);
         }
@@ -1403,6 +1503,8 @@ fn expand_entry(
             loadouts,
             secret_name_warnings,
             held_hints,
+            trusted_ca_rows,
+            ca_warnings,
         });
     }
     let bep: BepSettings = network
@@ -1451,6 +1553,8 @@ fn expand_entry(
         loadouts,
         secret_name_warnings,
         held_hints,
+        trusted_ca_rows,
+        ca_warnings,
     })
 }
 
@@ -1570,6 +1674,7 @@ async fn box_spec(
             if let Some(toml::Value::Array(hooks)) = spec.get("lifecycle_hooks") {
                 write_hook_list(hooks, &mut text)?;
             }
+            write_stored_ca_lists(&spec, &mut text)?;
             write_toml(&spec, &std::collections::BTreeMap::new(), &mut text)?;
         }
         format => {
@@ -1599,6 +1704,31 @@ fn write_record_name(record: &boxes::Record, out: &mut Vec<u8>) -> anyhow::Resul
         }
     };
     writeln!(out, "# Box name: {} ({origin}).", one_line_string(name))?;
+    Ok(())
+}
+
+/// Writes the CAs of the stored `spec` as comment lines: its
+/// `trusted_cas`, and the `infrastructure_cas` the box's provider added,
+/// one line for each certificate. A spec with neither list writes nothing.
+fn write_stored_ca_lists(spec: &toml::Table, out: &mut Vec<u8>) -> anyhow::Result<()> {
+    let pems = |key: &str| crate::trusted_cas::pems_at(spec, key);
+    let trusted = pems(mfile::expand::TRUSTED_CAS_KEY);
+    let infrastructure = pems(mfile::expand::INFRASTRUCTURE_CAS_KEY);
+    if trusted.is_none() && infrastructure.is_none() {
+        return Ok(());
+    }
+    let rows = |pems: Option<Vec<String>>, source: &str| -> Vec<crate::trusted_cas::CaRow> {
+        pems.unwrap_or_default()
+            .iter()
+            .map(|pem| crate::trusted_cas::CaRow::of(pem, source))
+            .collect()
+    };
+    crate::trusted_cas::write_ca_comments("Trusted CAs", &rows(trusted, "the box's spec"), out)?;
+    crate::trusted_cas::write_ca_comments(
+        "Infrastructure CAs",
+        &rows(infrastructure, "the box's provider"),
+        out,
+    )?;
     Ok(())
 }
 
@@ -1662,7 +1792,7 @@ fn write_hook_list(hooks: &[toml::Value], out: &mut Vec<u8>) -> anyhow::Result<(
 
 /// `s` as a TOML basic string on one line: a line break or another control
 /// character is escaped, so the text cannot end the comment that holds it.
-fn one_line_string(s: &str) -> String {
+pub(crate) fn one_line_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -2379,6 +2509,62 @@ mod tests {
             "Box task-check-all-9c1e has no stored spec, because it was created before \
              Minimal 0.8. Run `min box spec check_all -C /home/dev/webapp` to see what the \
              project's minimal.toml gives a new box from that entry."
+        );
+    }
+
+    // BCLI-022: the box form lists the stored spec's `trusted_cas` and the
+    // `infrastructure_cas` its provider added, one comment line each, and
+    // a spec with neither list writes nothing.
+    #[test]
+    fn box_form_lists_trusted_and_infrastructure_cas() {
+        use crate::trusted_cas::test_certs::root;
+        let mut out = Vec::new();
+        write_stored_ca_lists(&toml::Table::new(), &mut out).unwrap();
+        assert!(out.is_empty());
+
+        let corp = root("Corp Root");
+        let forged = root("Proxy\n# on_attach = \"x\"");
+        let item = |der: &[u8]| {
+            toml::Value::Table(toml::Table::from_iter([(
+                "pem".to_owned(),
+                toml::Value::String(mfile::trusted_ca::canonical_pem(der)),
+            )]))
+        };
+        let spec = toml::Table::from_iter([
+            (
+                "trusted_cas".to_owned(),
+                toml::Value::Array(vec![item(&corp.der)]),
+            ),
+            (
+                "infrastructure_cas".to_owned(),
+                toml::Value::Array(vec![item(&forged.der)]),
+            ),
+        ]);
+        write_stored_ca_lists(&spec, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        assert!(lines.iter().all(|line| line.starts_with('#')), "{text}");
+        assert_eq!(lines[0], "# Trusted CAs:");
+        assert!(
+            lines[1].starts_with("#   subject \"CN=Corp Root\" issuer \"CN=Corp Root\""),
+            "{text}"
+        );
+        assert!(lines[1].ends_with("(from the box's spec)"), "{text}");
+        assert_eq!(lines[2], "# Infrastructure CAs:");
+        assert!(lines[3].ends_with("(from the box's provider)"), "{text}");
+        assert!(lines[3].contains("on_attach"), "{text}");
+
+        let only_trusted = toml::Table::from_iter([(
+            "trusted_cas".to_owned(),
+            toml::Value::Array(vec![item(&corp.der)]),
+        )]);
+        let mut out = Vec::new();
+        write_stored_ca_lists(&only_trusted, &mut out).unwrap();
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .ends_with("# Infrastructure CAs: none.\n")
         );
     }
 }

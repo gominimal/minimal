@@ -125,6 +125,9 @@ grep -q '^# mock min (pre-provider)' "$0" && _pre_provider=1
 # host, the box `min` runs in, always runs, and the installer never stops it.
 _host_stop=0
 grep -q '^# mock min (host-stop)' "$0" && _host_stop=1
+# $HOME/host_stop.enabled: this case's min, the one the swap installs
+# included, has `min host stop`.
+[ -f "$HOME/host_stop.enabled" ] && _host_stop=1
 _on_vm=0
 if [ "$_pre_provider" -eq 0 ]; then
     case "${MIN_PROVIDER:-}" in
@@ -208,6 +211,11 @@ case "${1:-}" in
     ls)
         # `ls --raw` prints one session id per line: those in
         # $HOME/sessions.ids, else session-alpha while sessions are live.
+        # $HOME/ls_raw.gone: a min from after #3937, which has no `--raw`.
+        if [ "${2:-}" = --raw ] && [ -f "$HOME/ls_raw.gone" ]; then
+            echo "error: unexpected argument '--raw' found" >&2
+            exit 2
+        fi
         if [ "${2:-}" = --raw ]; then
             if [ -f "$HOME/sessions.ids" ]; then
                 cat "$HOME/sessions.ids"
@@ -245,6 +253,18 @@ case "${1:-}" in
                 # `min host stop` stops every running box, then the daemon.
                 rm -f "$HOME/host.running" "$HOME/daemon.running" \
                     "$HOME/sessions.live" "$HOME/sessions.ids"
+                # $HOME/daemon.reconnect: a client respawns the daemon from
+                # the binary on disk, as for bare `min stop`, and
+                # $HOME/respawn.sessions opens sessions in it.
+                if [ -f "$HOME/daemon.reconnect" ] && [ -f "$HOME/bin/minimald" ]; then
+                    cat "$HOME/bin/minimald" >"$HOME/daemon.running"
+                    : >"$HOME/host.running"
+                    if [ -f "$HOME/respawn.sessions" ]; then
+                        : >"$HOME/sessions.live"
+                        [ -s "$HOME/respawn.sessions" ] \
+                            && cp "$HOME/respawn.sessions" "$HOME/sessions.ids"
+                    fi
+                fi
                 ;;
             *) echo "mock min: no such host verb: ${2:-}" >&2; exit 2 ;;
         esac
@@ -261,7 +281,35 @@ case "${1:-}" in
         if [ -f "$HOME/boxlist.unreached" ]; then
             echo "Could not reach host local1; its boxes are not listed." >&2
         fi
-        if [ -f "$HOME/sessions.live" ]; then
+        # $HOME/boxlist.compact: a min whose JSON is on one line, a layout
+        # the installer's parser does not know.
+        # $HOME/boxlist.only_build_box: the only live box is a build box,
+        # whose id is null.
+        if [ -f "$HOME/boxlist.only_build_box" ]; then
+            printf '[\n  {\n    "id": null,\n    "state": "running"\n  }\n]\n'
+        elif [ -f "$HOME/boxlist.compact" ] && [ -f "$HOME/sessions.live" ]; then
+            printf '[{"id":"session-alpha","state":"running"}]\n'
+        elif [ -f "$HOME/sessions.live" ] && [ -s "$HOME/sessions.ids" ]; then
+            # The ids in $HOME/sessions.ids, each a running box, with a
+            # stopped box (a stopped VM's) and a build box whose id is null
+            # beside them: neither is a live session.
+            # $HOME/boxlist.state: the state each listed session reports,
+            # for example `materializing`, a live state that is not `running`.
+            _bstate=running
+            [ -f "$HOME/boxlist.state" ] && _bstate="$(cat "$HOME/boxlist.state")"
+            printf '['
+            while read -r _sid; do
+                printf '\n  {\n    "id": "%s",\n    "state": "%s"\n  },' "$_sid" "$_bstate"
+            done <"$HOME/sessions.ids"
+            # $HOME/boxlist.no_build_box: no build box runs, so the only
+            # live boxes are the sessions above.
+            if [ -f "$HOME/boxlist.no_build_box" ]; then
+                printf '\n  {\n    "id": "stopped-on-a-stopped-vm",\n    "state": "stopped"\n  }\n]\n'
+            else
+                printf '\n  {\n    "id": "stopped-on-a-stopped-vm",\n    "state": "stopped"\n  },'
+                printf '\n  {\n    "id": null,\n    "state": "running"\n  }\n]\n'
+            fi
+        elif [ -f "$HOME/sessions.live" ]; then
             printf '[\n  {\n    "id": "session-alpha",\n    "state": "running"\n  }\n]\n'
         else
             printf '[\n  {\n    "id": "session-beta",\n    "state": "stopped"\n  }\n]\n'
@@ -298,6 +346,15 @@ case "${1:-}" in
             if [ -f "$HOME/respawn.sessions" ]; then
                 : >"$HOME/sessions.live"
                 [ -s "$HOME/respawn.sessions" ] && cp "$HOME/respawn.sessions" "$HOME/sessions.ids"
+            fi
+            # $HOME/ls_raw.gone_after_respawn: the min on disk after the swap
+            # is one from after #3937, with no `ls --raw`, while the one before
+            # the swap had it.
+            if [ -f "$HOME/ls_raw.gone_after_respawn" ]; then : >"$HOME/ls_raw.gone"; fi
+            # $HOME/boxlist.unreached.after_respawn: after the swap, a host
+            # does not answer the box listing.
+            if [ -f "$HOME/boxlist.unreached.after_respawn" ]; then
+                : >"$HOME/boxlist.unreached"
             fi
             # $HOME/respawn.notty names a terminal file that goes away at the
             # respawn: the user answered once, then left.
@@ -2042,6 +2099,27 @@ stop --force" "$(cat "$HL7/stop.calls")" \
         "the daemon the run leaves is the one just installed (R5.5)"
     check "$h_minimald" "$(hash_file "$HL7/bin/minimald")" "the upgrade still completes (R5.5)"
 
+    # The same upgrade where the min before the swap has `ls --raw` and the
+    # one after has not (#3937): the closing check reads the box listing,
+    # which also lists a stopped box. A stopped box is no live session and
+    # was in no question, so the pre-swap yes still covers the closing stop,
+    # which is forced as in the case above.
+    HL7R="$root/hl7r"; mkdir -p "$HL7R"
+    stage_live_upgrade "$HL7R" livereconnectnoraw
+    printf 'stale\n' >"$HL7R/daemon.running"
+    : >"$HL7R/daemon.reconnect"
+    : >"$HL7R/ls_raw.gone_after_respawn"
+    printf 'y\n' >"$root/tty-yes7r"
+    TTY_FILE="$root/tty-yes7r"
+    run livereconnectnoraw "$HL7R"
+    TTY_FILE=
+    check 0 "$rc" "an upgrade whose new min has no ls --raw exits 0 (#3937)"
+    want_ok "the min after the swap has no ls --raw (#3937)" test -f "$HL7R/ls_raw.gone"
+    check "stop
+stop --force
+stop --force" "$(cat "$HL7R/stop.calls")" \
+        "a stopped box in the box listing does not undo the pre-swap yes (#3937)"
+
     # A session opened in the respawned daemon while the run is still going
     # (a `min new`, an unattended job) is never ended unasked. Without
     # --force-stop or a yes on the terminal, the closing stop is graceful.
@@ -2131,6 +2209,94 @@ stop --force" "$(cat "$HL10/stop.calls")" \
         "the closing stop is graceful first, then forced on the second yes (R5.5)"
     check "$h_minimald" "$(hash_file "$HL10/daemon.running")" \
         "the daemon the run leaves is the one just installed (R5.5)"
+
+    # The same upgrade with a min from after #3937, which has no
+    # `ls --raw`: the installer reads the ids from `min box list --all -o json`
+    # instead, and the closing stop still asks about the new session.
+    HL10R="$root/hl10r"; mkdir -p "$HL10R"
+    stage_live_upgrade "$HL10R" livenewsessionyesnoraw
+    printf 'stale\n' >"$HL10R/daemon.running"
+    : >"$HL10R/daemon.reconnect"
+    : >"$HL10R/ls_raw.gone"
+    printf 'session-beta\n' >"$HL10R/respawn.sessions"
+    printf 'y\n' >"$root/tty-yes10r"
+    TTY_FILE="$root/tty-yes10r"
+    run livenewsessionyesnoraw "$HL10R"
+    TTY_FILE=
+    check 0 "$rc" "an upgrade whose min has no ls --raw exits 0 (#3937)"
+    check 2 "$(grep -c "Continue?" "$OUT")" \
+        "with no ls --raw, a session opened after the pre-swap yes is asked about again (#3937)"
+    check "stop
+stop --force
+stop
+stop --force" "$(cat "$HL10R/stop.calls")" \
+        "with no ls --raw, the closing stop is graceful first, then forced on the second yes (#3937)"
+    # The question lists the live boxes a yes covers, and not a stopped one.
+    want_ok "the closing question lists the live session (#3937)" grep -q '^  session-beta$' "$OUT"
+    want_err "the closing question does not list a stopped box (#3937)" \
+        grep -q 'stopped-on-a-stopped-vm' "$OUT"
+
+    # The same upgrade with a min whose `box list -o json` has a layout the
+    # installer does not know: the listing proves nothing, so the closing
+    # stop does not take the pre-swap yes as covering the live session and
+    # asks again, never reading the unknown layout as no live box.
+    HL10C="$root/hl10c"; mkdir -p "$HL10C"
+    stage_live_upgrade "$HL10C" livecompactjson
+    printf 'stale\n' >"$HL10C/daemon.running"
+    : >"$HL10C/daemon.reconnect"
+    : >"$HL10C/ls_raw.gone"
+    : >"$HL10C/boxlist.compact"
+    # The session the pre-swap yes covered is live again after the swap.
+    printf 'session-alpha\n' >"$HL10C/respawn.sessions"
+    printf 'y\n' >"$root/tty-yes10c"
+    TTY_FILE="$root/tty-yes10c"
+    run livecompactjson "$HL10C"
+    TTY_FILE=
+    check 0 "$rc" "an upgrade whose min lists boxes in an unknown JSON layout exits 0"
+    check 2 "$(grep -c "Continue?" "$OUT")" \
+        "an unknown JSON layout is no proof the live session was approved, so the closing stop asks again"
+
+    # The approved session is live again after the swap, but the listing
+    # also says a host did not answer: a session there could be one no yes
+    # covered, so the closing stop asks again.
+    HL10U="$root/hl10u"; mkdir -p "$HL10U"
+    stage_live_upgrade "$HL10U" liveunreachedhost
+    printf 'stale\n' >"$HL10U/daemon.running"
+    : >"$HL10U/daemon.reconnect"
+    : >"$HL10U/ls_raw.gone"
+    printf 'session-alpha\n' >"$HL10U/respawn.sessions"
+    printf 'y\n' >"$root/tty-yes10u"
+    TTY_FILE="$root/tty-yes10u"
+    : >"$HL10U/boxlist.unreached.after_respawn"
+    run liveunreachedhost "$HL10U"
+    TTY_FILE=
+    check 0 "$rc" "an upgrade whose closing listing missed a host exits 0"
+    check 2 "$(grep -c "Continue?" "$OUT")" \
+        "a listing that missed a host proves no yes covers its sessions, so the closing stop asks again"
+
+    # A session opened after the yes that is still materializing is live,
+    # as the daemon counts it: the closing stop asks about it instead of
+    # missing it because its state is not `running`.
+    HL10M="$root/hl10m"; mkdir -p "$HL10M"
+    stage_live_upgrade "$HL10M" livematerializing
+    printf 'stale\n' >"$HL10M/daemon.running"
+    : >"$HL10M/daemon.reconnect"
+    : >"$HL10M/ls_raw.gone"
+    printf 'session-beta\n' >"$HL10M/respawn.sessions"
+    printf 'materializing\n' >"$HL10M/boxlist.state"
+    # Every min of this run has `min host stop`, as every 0.8 min does, so
+    # the closing stop takes the host-stop path that reads the box list.
+    : >"$HL10M/host_stop.enabled"
+    : >"$HL10M/host.running"
+    # No build box runs, so only the materializing session is live.
+    : >"$HL10M/boxlist.no_build_box"
+    printf 'y\n' >"$root/tty-yes10m"
+    TTY_FILE="$root/tty-yes10m"
+    run livematerializing "$HL10M"
+    TTY_FILE=
+    check 0 "$rc" "an upgrade with a materializing session exits 0"
+    check 2 "$(grep -c "Continue?" "$OUT")" \
+        "a materializing session opened after the yes is asked about again"
 
     # The same session, but the terminal is gone after the pre-swap yes: the
     # closing stop never forces it. The session survives, and the user is
@@ -2325,6 +2491,20 @@ stop" "$(cat "$HL12/stop.calls")" \
         test -e "$HS8/stop.calls"
     check "stale" "$(cat "$HS8/bin/minimald")" \
         "nothing is installed when a host's boxes are not listed (BCLI-042)"
+
+    # The only live box is a build box, whose id is null: the graceful stop
+    # refuses, and the question cannot name it by id, so it shows the
+    # `min ls` rows rather than an empty list.
+    HS8B="$root/hs8b"; mkdir -p "$HS8B"
+    stage_host_stop_upgrade "$HS8B" hoststoponlybuild
+    : >"$HS8B/boxlist.only_build_box"
+    : >"$HS8B/ls_raw.gone"
+    run hoststoponlybuild "$HS8B"
+    check 1 "$rc" "an upgrade with only a build box running aborts without a terminal"
+    want_ok "the question shows the min ls rows when no session id is listed" \
+        grep -q '^session-alpha  running$' "$OUT"
+    check "stale" "$(cat "$HS8B/bin/minimald")" \
+        "nothing is installed when only a build box runs and no one confirms"
 
     # A failed `min host list` names no host to stop. The upgrade aborts
     # before it replaces an executable, says why, and stops nothing, with or

@@ -82,6 +82,9 @@ pub enum NetworkError {
     /// `mode = "none"` with an egress key. Carries the first egress key,
     /// as `network.egress.<key>`.
     ModeNoneWithEgress { key: String },
+    /// `uses` names a service the Service Library does not hold
+    /// (gominimal/arch#209). Carries the name as written.
+    UnknownService(String),
 }
 
 impl NetworkError {
@@ -113,6 +116,12 @@ impl fmt::Display for NetworkError {
                 "[network] sets mode = \"none\" and `{key}`. \
                  A box with no network has no egress rules. \
                  Remove the egress settings, or set mode to host_ip or own_ip."
+            ),
+            NetworkError::UnknownService(name) => write!(
+                f,
+                "[network] uses the service {name:?}, which Minimal does not know. \
+                 Its services are {}. Fix the name, or remove it from uses.",
+                boxes::core::services::service_names().join(", ")
             ),
         }
     }
@@ -203,6 +212,27 @@ pub fn canonicalize(spec: &mut toml::Table) -> Result<Vec<String>, NetworkError>
         }
     }
 
+    // gominimal/arch#209: `uses` is a list of the Service Library's names.
+    if let Some(uses) = network.get("uses") {
+        let toml::Value::Array(names) = uses else {
+            return Err(NetworkError::WrongShape {
+                key: "network.uses".to_owned(),
+                expected: "a list of service names",
+            });
+        };
+        for name in names {
+            let Some(name) = name.as_str() else {
+                return Err(NetworkError::WrongShape {
+                    key: "network.uses".to_owned(),
+                    expected: "a list of service names",
+                });
+            };
+            if boxes::core::services::service(name).is_none() {
+                return Err(NetworkError::UnknownService(name.to_owned()));
+            }
+        }
+    }
+
     if mode == Some("none")
         && let Some(toml::Value::Table(egress)) = network.get("egress")
         && let Some(key) = egress.keys().next()
@@ -239,6 +269,32 @@ mod tests {
         let mut expansion = expand(entry, &layers).expect("the entry expands");
         let result = canonicalize(&mut expansion.spec);
         (expansion, result)
+    }
+
+    // gominimal/arch#209: `uses` names services of the Service Library. A
+    // known name passes and stays for the client to resolve, an unknown
+    // name is refused with exit 3 and names the library's services, and a
+    // value that is not a list of names is the wrong shape.
+    #[test]
+    fn network_uses_names_library_services() {
+        let file = |uses: &str| {
+            format!("[sessions.default]\nnetwork = {{ mode = \"own_ip\", uses = {uses} }}\n")
+        };
+        let (e, r) = expand_network(&file(r#"["github", "claude-code"]"#), "default");
+        assert_eq!(r, Ok(vec![]));
+        assert_eq!(
+            e.spec["network"]["uses"],
+            toml::Value::Array(vec!["github".into(), "claude-code".into()])
+        );
+
+        let (_, r) = expand_network(&file(r#"["openai"]"#), "default");
+        let err = r.expect_err("an unknown service");
+        assert_eq!(err, NetworkError::UnknownService("openai".to_owned()));
+        assert_eq!(err.exit_code(), 3);
+        let text = err.to_string();
+        assert!(text.contains("\"openai\""), "{text}");
+        assert!(text.contains("anthropic-api-key, "), "{text}");
+        assert!(text.contains("github"), "{text}");
     }
 
     // BOX-079: a legacy mode spelling prints one hint naming the new value,

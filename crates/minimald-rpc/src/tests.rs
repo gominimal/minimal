@@ -489,6 +489,14 @@ fn session_delta_response_round_trips() {
     assert_eq!(round_trip(&unavailable), unavailable);
     let json = serde_json_lenient::to_string(&unavailable).unwrap();
     assert!(json.contains(r#""kind":"unavailable""#), "got: {json}");
+
+    let unchecked = SessionDeltaResponse::Unchecked {
+        path: "/state/boxes/x/tree/secret".to_string(),
+        error: "permission denied".to_string(),
+    };
+    assert_eq!(round_trip(&unchecked), unchecked);
+    let json = serde_json_lenient::to_string(&unchecked).unwrap();
+    assert!(json.contains(r#""kind":"unchecked""#), "got: {json}");
 }
 
 #[test]
@@ -523,6 +531,7 @@ fn create_session_request_round_trips() {
                 sealed: "sealed-value".into(),
             }],
             root_certificate: Some("-----BEGIN CERTIFICATE-----".into()),
+            host_trusted_cas: Vec::new(),
             // The non-defaults, so neither field can round-trip green
             // while it is left off the wire.
             creating_verb: CreatingVerb::Task,
@@ -603,6 +612,7 @@ fn create_request_constructor_round_trips() {
                 attrs: Default::default(),
                 sealed_deliveries: Vec::new(),
                 root_certificate: None,
+                host_trusted_cas: Vec::new(),
                 creating_verb: CreatingVerb::Session,
                 project_root: None,
                 host_ip_registration: None,

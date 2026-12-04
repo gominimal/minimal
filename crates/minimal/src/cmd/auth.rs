@@ -1792,6 +1792,9 @@ mod tests {
             fn lookup(&self, a: &[(&str, &str)]) -> Result<Option<Zeroizing<Vec<u8>>>, Cause> {
                 self.0.lookup(a)
             }
+            fn lookup_all(&self, a: &[(&str, &str)]) -> Result<Vec<Zeroizing<Vec<u8>>>, Cause> {
+                self.0.lookup_all(a)
+            }
             fn store(&self, l: &str, a: &[(&str, &str)], v: &[u8]) -> Result<(), Cause> {
                 self.0.store(l, a, v)
             }

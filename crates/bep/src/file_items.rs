@@ -1059,6 +1059,17 @@ impl<K: KeySource> Items for FileItems<K> {
         Ok(self.first(attributes)?.map(|item| item.secret))
     }
 
+    /// Every item that carries each of `attributes`, in the order of the
+    /// file names. The store has no locked item, so a match is never
+    /// out of sight.
+    fn lookup_all(&self, attributes: &[(&str, &str)]) -> Result<Vec<Zeroizing<Vec<u8>>>, Cause> {
+        Ok(self
+            .search(attributes)?
+            .into_iter()
+            .map(|item| item.secret)
+            .collect())
+    }
+
     /// Writes the item with these attributes and no others, in place of
     /// the one the store holds. An item that carries more attributes is
     /// another item and stays: every item of Minimal is written and read

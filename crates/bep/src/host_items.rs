@@ -428,6 +428,35 @@ impl<P: Items, K: KeySource> Items for HostItems<P, K> {
         }
     }
 
+    /// Every match in Secret Service and then every match in the file
+    /// store. When Secret Service is out of reach, the file store's
+    /// matches answer, and none is the absence, as for
+    /// [`lookup`](Items::lookup).
+    fn lookup_all(&self, attributes: &[(&str, &str)]) -> Result<Vec<Zeroizing<Vec<u8>>>, Cause> {
+        match self.service.lookup_all(attributes) {
+            Ok(mut found) => {
+                if !found.is_empty() {
+                    self.mark();
+                }
+                if let Some(files) = &self.files {
+                    found.extend(files.lookup_all(attributes)?);
+                }
+                Ok(found)
+            }
+            Err(cause) if absent(&cause) => {
+                let held = self
+                    .files_after(Call::Read, cause.clone())?
+                    .lookup_all(attributes)?;
+                if held.is_empty() {
+                    Err(cause)
+                } else {
+                    Ok(held)
+                }
+            }
+            Err(cause) => Err(cause),
+        }
+    }
+
     fn lookup_everywhere(
         &self,
         attributes: &[(&str, &str)],
@@ -674,6 +703,12 @@ mod tests {
     impl Items for NoCollection {
         fn lookup(&self, attributes: &[(&str, &str)]) -> Result<Option<Zeroizing<Vec<u8>>>, Cause> {
             self.0.lookup(attributes)
+        }
+        fn lookup_all(
+            &self,
+            attributes: &[(&str, &str)],
+        ) -> Result<Vec<Zeroizing<Vec<u8>>>, Cause> {
+            self.0.lookup_all(attributes)
         }
         fn store(&self, _: &str, _: &[(&str, &str)], _: &[u8]) -> Result<(), Cause> {
             self.writable()

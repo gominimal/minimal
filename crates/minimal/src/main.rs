@@ -278,7 +278,9 @@ fn answer_failure(
 /// (`minimal::task::RunFlagMisplaced`), 3
 /// when the activation refused the box spec
 /// (`boxes::core::bep::ActivationRefused`) or found the project's
-/// `minimal.toml` invalid (`minimal::ProjectFileInvalid`) or a GitHub
+/// `minimal.toml` invalid (`minimal::ProjectFileInvalid`), a client
+/// `config.toml`'s `trusted_cas` invalid
+/// (`minimal::config::TrustedCasConfigInvalid`), or a GitHub
 /// grant undeliverable (`minimal::GrantNotDelivered`), 7 when the VM host could not
 /// be reached to register or resume an own-address box's row (provider/host
 /// unreachable, #1790), 8 when the host refused the registration for want
@@ -399,6 +401,12 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     }
     // An invalid project `minimal.toml` refuses the activation with exit 3.
     if e.downcast_ref::<minimal::ProjectFileInvalid>().is_some() {
+        return 3;
+    }
+    // So does a client `config.toml` whose `trusted_cas` is not valid.
+    if e.downcast_ref::<minimal::config::TrustedCasConfigInvalid>()
+        .is_some()
+    {
         return 3;
     }
     // `min box spec` of a project whose `minimal.toml` does not load
@@ -769,6 +777,16 @@ fn machine_output_mode(cli: &minimal::Cli) -> bool {
         Some(minimal::Command::Box(minimal::BoxArgs {
             command: minimal::BoxCommand::Wait(args),
         })) => args.output.is_some(),
+        // gominimal/minimal#3937: a `min host show -o json` failure is one
+        // `min/v1/error` object.
+        Some(minimal::Command::Host(minimal::HostArgs {
+            command: minimal::HostCommand::Show(args),
+        })) => args.output.is_some(),
+        // `min ls --json` and `min ls -o json` write `min box list --all -o
+        // json`'s array, so a failure is its error object too.
+        Some(minimal::Command::Ls(args)) => {
+            args.json || args.output == Some(minimal::BoxListOutputFormat::Json)
+        }
         // BCLI-019, BCLI-020: `min type list|show -o json|yaml|toml`.
         Some(minimal::Command::Type(minimal::TypeArgs {
             command: minimal::TypeCommand::List(minimal::TypeListArgs { output }),
@@ -1199,6 +1217,18 @@ mod tests {
         };
         assert!(!machine_output_mode(&cli));
 
+        // `min ls --json` and `min ls -o json` are machine modes; the table,
+        // `-o wide` included, is not.
+        for (argv, machine) in [
+            (&["min", "ls", "--json"][..], true),
+            (&["min", "ls", "-o", "json"][..], true),
+            (&["min", "ls", "-o", "wide"][..], false),
+            (&["min", "ls"][..], false),
+        ] {
+            let cli = <minimal::Cli as clap::Parser>::try_parse_from(argv).expect("parses");
+            assert_eq!(machine_output_mode(&cli), machine, "{argv:?}");
+        }
+
         // `min box audit -o jsonl` is a machine mode, its text form is not.
         for (output, machine) in [
             (Some(minimal::BoxAuditOutputFormat::Jsonl), true),
@@ -1471,11 +1501,18 @@ mod tests {
                 2,
             ),
             (StartEntryRefusal::DefaultBlocked { box_type: None }, 2),
-            (StartEntryRefusal::TaskNotInTasks { entry: entry() }, 2),
+            (
+                StartEntryRefusal::TaskNotInTasks {
+                    entry: entry(),
+                    box_type: "task".to_owned(),
+                },
+                2,
+            ),
             (
                 StartEntryRefusal::UnsupportedType {
                     entry: entry(),
-                    box_type: Some("agent".to_owned()),
+                    box_type: "agent".to_owned(),
+                    root: "agent",
                 },
                 2,
             ),
@@ -1887,6 +1924,20 @@ mod tests {
             error: mfile::Error::HarnessTable(None),
         };
         let e = anyhow::Error::new(invalid).context("activating the session");
+        assert_eq!(failure_exit_code(&e), 3);
+    }
+
+    /// Exit codes: a client `config.toml` whose `trusted_cas` is not valid
+    /// ends the run with exit 3, through any context over it.
+    #[test]
+    fn invalid_client_trusted_cas_exits_3() {
+        let invalid = minimal::config::TrustedCasConfigInvalid(
+            boxes::client::config::ConfigError::Validation {
+                path: "/etc/minimal/config.toml".into(),
+                source: boxes::client::config::ValidationError::TrustedCaSources { item: 1 },
+            },
+        );
+        let e = anyhow::Error::new(invalid).context("starting the box");
         assert_eq!(failure_exit_code(&e), 3);
     }
 

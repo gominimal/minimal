@@ -83,7 +83,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   tier:     T0
   verify:   cargo nextest run -p minimal rm_running_box_refuses_naming_force
   - IF `min box rm` targets a box that is not running, without `--force`, and the box has changed files or the system cannot read whether it has THEN THE SYSTEM SHALL ask for a confirmation before it removes the box when stdin is a terminal and `--no-input` is absent. Otherwise it SHALL fail with exit 2 naming `--force`, and keep the box. A box with no changed files SHALL be removed without a question.
-    <!-- the gate `min session destroy` ran before BCLI-042 removed that verb. Interim: `min box rm` refuses a running box first, and `GetWorkspaceDelta` answers `Unavailable` for a box with no live host. So every box that reaches this gate is unchecked. A headless `min box rm` without `--force` always refuses as unchecked, and the clean-box clause and the changed-files refusal are not reached yet. This changes when the daemon answers `GetWorkspaceDelta` for a stopped box (gominimal/inbox#1295). The design's global `-y, --yes` (architecture.md, box-provider-api.md) answers this confirmation off a TTY. The tree has no `--yes` yet, and gominimal/inbox#1296 adds it. -->
+    <!-- the gate `min session destroy` ran before BCLI-042 removed that verb. `min box rm` refuses a running box first. The daemon reads a stopped or exited box's kept files against the baseline of its first launch, so an unchanged box is removed without a question (gominimal/minimal#3991). Where the box has that baseline, the baseline alone decides, and git state decides only where it has none (owner ruling 2026-12-03, gominimal/minimal#3994), so a project that was already dirty or unpushed when the box was created does not make the box read as changed. Where the system cannot read whether the box has changed files, the refusal and the question name the path it could not read and why. The design's global `-y, --yes` (architecture.md, box-provider-api.md) answers this confirmation off a TTY. The tree has no `--yes` yet, and gominimal/inbox#1296 adds it. -->
     tier:   T0
     verify: cargo nextest run -p minimal box_rm_without_force_gates_changed_files
 
@@ -216,8 +216,8 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   tier:     T0
   verify:   cargo nextest run -p minimal type_show_matches_shipped_table_with_sources
 
-- **BCLI-021** WHEN `min box spec <entry>` runs THE SYSTEM SHALL render the entry's expanded spec in the format `-o toml|json|yaml` names, with secrets as references only. Beside each value it SHALL name the layer and type BOX-161 reports for it. For an entry that declares a credentialed upstream, it SHALL include the rows BEP-038 renders.
-  <!-- `min box spec [path]` (BEP-038) renders a project's Box Egress Proxy rows; this spec adds the entry and box forms and `-o` on top of it, and moves the path form to `--repo-dir` (gominimal/minimal#2878) -->
+- **BCLI-021** WHEN `min box spec <entry>` runs THE SYSTEM SHALL render the entry's expanded spec in the format `-o toml|json|yaml` names, with secrets as references only. Beside each value it SHALL name the layer and type BOX-161 reports for it. For an entry that declares a credentialed upstream, it SHALL include the rows BEP-038 renders. Beside the spec, and never in it, it SHALL render one row for each certificate of the expanded spec's `trusted_cas`, giving its subject, its issuer, its expiry, its SHA-256 fingerprint and the layer that named it, and it SHALL print on stderr a warning for each intermediate whose issuer is not in that list.
+  <!-- `min box spec [path]` (BEP-038) renders a project's Box Egress Proxy rows; this spec adds the entry and box forms and `-o` on top of it, and moves the path form to `--repo-dir` (gominimal/minimal#2878). The trusted CA rows (gominimal/inbox#1300) follow the spec as a comment block in TOML and sit under a `trusted_cas` key beside `spec` in JSON and YAML, as the Box Egress Proxy rows do; the layer is a table of `minimal.toml`, a loadout or the client configuration (BOX-064) -->
   tier:     T0
   verify:   cargo nextest run -p minimal box_spec_renders_formats_secrets_as_refs
   - WHEN `min box spec` runs with no argument THE SYSTEM SHALL render BEP-038's rows for the project that the global `--repo-dir <dir>` names, else the current one.
@@ -268,7 +268,8 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   tier:     T0
   verify:   cargo nextest run -p minimal expansion_refusals_exit3_on_spec_and_create_verbs
 
-- **BCLI-022** WHEN `min box spec <box>` addresses a box (BCLI-002) THE SYSTEM SHALL render the spec stored in that box's record.
+- **BCLI-022** WHEN `min box spec <box>` addresses a box (BCLI-002) THE SYSTEM SHALL render the spec stored in that box's record. Its TOML form SHALL list each certificate of the stored spec's `trusted_cas` and `infrastructure_cas` with its subject, its issuer, its expiry and its SHA-256 fingerprint, and SHALL label each certificate of `infrastructure_cas` as added by the box's provider.
+  <!-- the stored spec names every CA that the host wrote into the box's trust store (BEP-011), the Box Egress Proxy's root among `infrastructure_cas` where the box takes one -->
   tier:     T0
   verify:   cargo nextest run -p minimal box_spec_box_renders_stored_copy
   - WHEN `min box spec` runs with an argument THE SYSTEM SHALL read it as an entry of the project that `--repo-dir` names, else as a box address. Without `--repo-dir`, it SHALL read it as an entry of the current project, else as a box address. It SHALL never read the argument as a directory.
@@ -469,6 +470,21 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   - IF `min box start` runs with no entry and the project declares several entries, none of them `default`, THEN THE SYSTEM SHALL fail with exit 2. It SHALL list the entries, with a hint naming `min box start <entry>`.
     tier:   T0
     verify: cargo nextest run -p minimal box_start_without_entry_ambiguous_exit2_lists_entries
+
+- **BCLI-089** WHEN `min box start <entry>` or `min session start <entry>` names an entry whose type is a project Box Type with the built-in root `session` THE SYSTEM SHALL start the entry as a session entry, and BCLI-071 SHALL count it as a session entry.
+  tier:     T0
+  verify:   cargo nextest run -p minimal project_type_entry_starts_by_its_root
+  <!-- event-driven; the architecture's Addressing: a built-in type noun narrows the search to entries whose type's built-in root is that type, and `min box` searches every entry regardless of type (gominimal/minimal#3990). The box's terminal, lifetime and network follow its expanded spec, the type's defaults included (BOX-064, BOX-233), and the root's constraints fix its `pty_enabled` (BOX-160). A `task`-rooted entry is declared as `[boxes.<name>]`, so its start waits on gominimal/minimal#3213, as a `[boxes.<name>] type = "task"` entry does -->
+  - WHEN `min box start <entry>` or `min session start <entry>` starts an entry whose project Box Type's defaults set `network` THE SYSTEM SHALL send the create request with that network, as BOX-233 states.
+    tier:   T0
+    verify: cargo nextest run -p minimal project_type_entry_start_takes_its_type_network
+  - IF `min box start` names an entry whose type has a built-in root other than `session` and `task` THEN THE SYSTEM SHALL fail with exit 2 before it creates the box, and create nothing. It SHALL name the entry's type, and say that it starts the entries whose type is `session` or `task` or extends one of them.
+    tier:   T0
+    verify: cargo nextest run -p minimal project_type_entry_starts_by_its_root
+  - IF `min box start` or `min session start` needs the built-in root of an entry whose type resolves to none, or that has no type, THEN THE SYSTEM SHALL fail with exit 3 and the error BOX-059's resolution gives, before it creates the box, and create nothing. A `[box_types]` type that does not resolve SHALL fail, with exit 3 and the first such error, the start of an entry of any `[box_types]` type, a type that resolves included, so the start of a typed entry and the pick that counts the entries refuse alike.
+    tier:   T0
+    verify: cargo nextest run -p minimal project_type_entry_starts_by_its_root
+    <!-- unwanted; architecture.md Box Types (line 1502) and its exit-code table (line 371): a type that does not resolve, a cycle, an unknown `extends` or a missing `type` is invalid configuration, exit 3, and a file with a broken `[box_types]` resolves no project type, as the expansion reads it (`BoxTypes::from_file`). An entry of type `session` or `task` still starts when the start names it; a start that names no entry and has to count the entries refuses on the broken one -->
 
 - **BCLI-030** THE SYSTEM SHALL provide `min session list|start|attach|logs|stop|rm` and `min task run|list|logs|stop|rm` as aliases of the `min box` forms, filtered to boxes of that type, `min session attach` included (BCLI-032).
   tier:     T0
@@ -671,6 +687,10 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 - **BCLI-048** WHEN `min host show <host>` runs THE SYSTEM SHALL add the host-side socket path and the daemon version.
   tier:     T0
   verify:   cargo nextest run -p minimal host_show_socket_and_version
+  - WHEN `min host show <host> -o json` runs THE SYSTEM SHALL write one `"schema": "min/v1/host"` object with the host's name, provider, state, socket and daemon version, and `hostname_proxy_port`, the port the host's daemon reports for its hostname proxy, or `null` when the daemon is not running or reports none.
+    <!-- event-driven; Karl's ruling on gominimal/minimal#3937: `min ls --json` carried the port until `min ls` became the shortcut for `min box list --all`, and a script, the session e2e among them, reads the port the host's boxes dial (NET-026) here. On a VM host the `HOSTNAME PROXY:` row of `min ls` names the host ports the VM host serves on, which can differ -->
+    tier:   T0
+    verify: cargo nextest run -p minimal host_show_socket_and_version
 
 - **BCLI-049** WHEN `min host stop <host>` runs THE SYSTEM SHALL stop each running box on that host as BOX-013 defines. It SHALL then stop that daemon, and its VM where one exists.
   tier:     T0
@@ -739,6 +759,8 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
 **A bare attach resolves within the project, and an unreachable host refuses rather than guesses.** The architecture's `min box attach` takes an optional address, and so does `session attach`. With none, it attaches the project's running PTY box, else the project's only retained one (BCLI-068, BCLI-032). It resolves by the project root BOX-001 records. So a developer enters their project's session from its directory, and the bare form is permanent. An ambiguous match fails with exit 2 listing the candidates instead of opening a picker. Design principle 3 admits a prompt only for destructive or file-access decisions. Resolving an unqualified name across hosts refuses with exit 7 when a host does not answer (BCLI-002). A match on the hosts that answered is not known to be the only one, and picking it bypasses BOX-005's ambiguity refusal.
 
 **A bare `start` picks `default`, else the only entry.** The architecture states this rule (gominimal/arch#124). `min session start` with no entry starts the `default` session entry, else the only session entry (BCLI-071). `min box start` with no entry starts the `default` entry, whatever its type, else the only entry (BCLI-072). Entry names are unique across a project (BOX-046), so at most one entry has the name `default`. More than one candidate is exit 2 listing them. `min box start` picks by name and never by type, as design principle 8 requires, and the preference for sessions lives in the type noun. A project with no session entry has BOX-165's implicit `default`, so bare `min session start` keeps working for every `[session]`-only project. A non-session `default` entry blocks the implicit one, and bare `min session start` then fails with exit 2 naming the fix.
+
+**An entry starts by its type's built-in root.** The architecture narrows a type noun's search to the entries whose type's built-in root is that type. So an entry of a project Box Type that extends `session` is a session entry: `min session start` and `min box start` start it, and its box takes the network, terminal and lifetime of its expanded spec (BCLI-089). Branching on the root, not the type's name, keeps one start path per root. The root's constraints fix whether the box has a terminal, which is how the two paths differ. Before this amendment, `min box start` and `min session start` refused every entry of a project Box Type, so a type's defaults reached `min box spec <entry>` but no box.
 
 **`min host stop` stops the boxes first.** BCLI-049 stops each running box as BOX-013 defines, then the daemon. `--force` forces both. So a host shuts down in one step. Each stopped PTY box can resume later, and an `until_stopped` box comes back with `min box restart`. The architecture's `host stop` paragraph says every record resumes later, and gominimal/arch#148 corrects it. Refusing while any box runs makes the caller stop each box by hand first, for no gain in safety. A record left `running` by a daemon that did not get to stop it becomes `stopped` on restart (BOX-154).
 

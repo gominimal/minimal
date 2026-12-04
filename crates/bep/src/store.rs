@@ -42,6 +42,11 @@ use zeroize::Zeroizing;
 /// The keychain service of every item `min secret` stores.
 pub const SERVICE: &str = "dev.minimal.secret";
 
+/// The Secret Service `service` attribute of every certificate that a
+/// `keychain` item of a box's `trusted_cas` names on Linux. It differs from
+/// [`SERVICE`], so a project file can never name a stored secret.
+pub const CERTIFICATE_SERVICE: &str = "dev.minimal.certificate";
+
 /// The name of the host's native store, as `--store` and a store reference
 /// write it.
 pub const NATIVE_STORE: &str = "keychain";
@@ -630,6 +635,205 @@ impl ValueReader for MemoryReader {
             return Err(ReadError::Disabled(id.to_owned()));
         }
         Ok(Zeroizing::new(item.value.to_vec()))
+    }
+}
+
+/// Why the host's native store gives no one certificate under a name, for
+/// a `keychain` item of a box's `trusted_cas`.
+#[derive(Debug, thiserror::Error)]
+pub enum CertificateError {
+    /// No certificate is stored under the name.
+    #[error("{place} holds no certificate named {name:?}")]
+    NotFound {
+        /// The store, as a message names it.
+        place: String,
+        /// The name looked up.
+        name: String,
+    },
+    /// More than one different certificate is stored under the name.
+    #[error(
+        "{place} holds {count} different certificates named {name:?}, so the name does not pick one"
+    )]
+    Ambiguous {
+        /// The store, as a message names it.
+        place: String,
+        /// The name looked up.
+        name: String,
+        /// How many different certificates it holds under the name.
+        count: usize,
+    },
+    /// The store failed or refused the lookup.
+    #[error("{place} cannot be read: {source}")]
+    Store {
+        /// The store, as a message names it.
+        place: String,
+        /// Why.
+        #[source]
+        source: StoreError,
+    },
+}
+
+/// The certificates the host's native store holds by name, which a
+/// `keychain` item of a box's `trusted_cas` names. A certificate is
+/// public, so a lookup asks for no access and shows no prompt.
+pub trait CertificateStore: Send + Sync {
+    /// The store, as a message names it.
+    fn place(&self) -> String;
+
+    /// Every certificate held under exactly `name`, each as the store
+    /// gives it: DER, or PEM text. Empty when none is.
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be reached or refuses the lookup.
+    fn certificates(&self, name: &str) -> Result<Vec<Vec<u8>>, StoreError>;
+}
+
+/// The one certificate that `store` holds under `name`. Copies of one
+/// certificate, such as the same root in two keychains, count once.
+///
+/// # Errors
+///
+/// [`CertificateError::NotFound`] when it holds none,
+/// [`CertificateError::Ambiguous`] when it holds two or more different
+/// ones, and [`CertificateError::Store`] when the lookup fails.
+pub fn find_certificate(
+    store: &dyn CertificateStore,
+    name: &str,
+) -> Result<Vec<u8>, CertificateError> {
+    let found = store
+        .certificates(name)
+        .map_err(|source| CertificateError::Store {
+            place: store.place(),
+            source,
+        })?;
+    // Copies compare by the certificate they hold, so one certificate
+    // stored as PEM with other line endings or text around it counts once.
+    let mut distinct: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for certificate in found {
+        let identity = certificate_identity(&certificate);
+        if !distinct.iter().any(|(seen, _)| *seen == identity) {
+            distinct.push((identity, certificate));
+        }
+    }
+    let mut distinct: Vec<Vec<u8>> = distinct.into_iter().map(|(_, c)| c).collect();
+    tracing::debug!(
+        found = distinct.len(),
+        "looked up a trusted CA by name in the host's native store"
+    );
+    match distinct.len() {
+        0 => Err(CertificateError::NotFound {
+            place: store.place(),
+            name: name.to_owned(),
+        }),
+        1 => Ok(distinct.remove(0)),
+        count => Err(CertificateError::Ambiguous {
+            place: store.place(),
+            name: name.to_owned(),
+            count,
+        }),
+    }
+}
+
+/// What two copies of one certificate share: the DER of the one
+/// `CERTIFICATE` block of PEM text, whatever its line endings and the text
+/// around it, or the bytes themselves, for DER or anything else.
+fn certificate_identity(certificate: &[u8]) -> Vec<u8> {
+    use base64::Engine as _;
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let Ok(text) = std::str::from_utf8(certificate) else {
+        return certificate.to_vec();
+    };
+    let Some((_, after)) = text.split_once(BEGIN) else {
+        return certificate.to_vec();
+    };
+    let Some((body, rest)) = after.split_once(END) else {
+        return certificate.to_vec();
+    };
+    if rest.contains(BEGIN) {
+        return certificate.to_vec();
+    }
+    let body: String = body.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .unwrap_or_else(|_| certificate.to_vec())
+}
+
+/// The host's native store as [`CertificateStore`]: certificates whose
+/// label is the name, in the user's keychains and the System keychain, on
+/// macOS; on Linux, the unlocked Secret Service items whose `service` is
+/// [`CERTIFICATE_SERVICE`] and whose `id` is the name, each holding a certificate as
+/// PEM. Other hosts refuse every lookup.
+impl CertificateStore for HostStore {
+    fn place(&self) -> String {
+        if cfg!(target_os = "linux") {
+            "Secret Service".to_owned()
+        } else if cfg!(target_os = "macos") {
+            "the macOS keychain".to_owned()
+        } else {
+            "this host's certificate store".to_owned()
+        }
+    }
+
+    fn certificates(&self, name: &str) -> Result<Vec<Vec<u8>>, StoreError> {
+        host::certificates(name)
+    }
+}
+
+/// Certificates held in memory by name, for tests: a [`CertificateStore`]
+/// that holds what it is given, or fails every lookup.
+#[derive(Debug, Default)]
+pub struct MemoryCertificates {
+    held: Mutex<BTreeMap<String, Vec<Vec<u8>>>>,
+    failure: Mutex<Option<String>>,
+}
+
+impl MemoryCertificates {
+    /// Holds `certificate` under `name`, beside any held there already.
+    pub fn add(&self, name: &str, certificate: &[u8]) {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(name.to_owned())
+            .or_default()
+            .push(certificate.to_vec());
+    }
+
+    /// Makes every lookup fail with `detail`, or answer again with `None`.
+    pub fn set_failure(&self, detail: Option<&str>) {
+        *self
+            .failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = detail.map(str::to_owned);
+    }
+}
+
+impl CertificateStore for MemoryCertificates {
+    fn place(&self) -> String {
+        "the test certificate store".to_owned()
+    }
+
+    fn certificates(&self, name: &str) -> Result<Vec<Vec<u8>>, StoreError> {
+        if let Some(detail) = self
+            .failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return Err(StoreError::Refused {
+                store: NATIVE_STORE,
+                action: "find the certificate",
+                detail,
+            });
+        }
+        Ok(self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(name)
+            .cloned()
+            .unwrap_or_default())
     }
 }
 
@@ -1494,6 +1698,55 @@ mod host {
         }
     }
 
+    /// The keychain that holds the roots an administrator adds for every
+    /// user.
+    const SYSTEM_KEYCHAIN: &str = "/Library/Keychains/System.keychain";
+
+    /// The DER of each certificate whose label is `name`, in the user's
+    /// keychain search list and then in the System keychain. A certificate
+    /// has no access control, so the search asks for no access.
+    pub(super) fn certificates(name: &str) -> Result<Vec<Vec<u8>>, StoreError> {
+        use security_framework::os::macos::keychain::SecKeychain;
+        let refused = |detail: String| StoreError::Refused {
+            store: NATIVE_STORE,
+            action: "find the certificate",
+            detail,
+        };
+        let search = |keychains: Option<&[SecKeychain]>| -> Result<Vec<Vec<u8>>, StoreError> {
+            let mut options = ItemSearchOptions::new();
+            options
+                .class(ItemClass::certificate())
+                .label(name)
+                .load_refs(true)
+                .limit(Limit::All);
+            if let Some(keychains) = keychains {
+                options.keychains(keychains);
+            }
+            let found = match options.search() {
+                Ok(found) => found,
+                Err(e) if e.code() == ITEM_NOT_FOUND => return Ok(Vec::new()),
+                Err(e) => return Err(refused(e.to_string())),
+            };
+            Ok(found
+                .into_iter()
+                .filter_map(|result| match result {
+                    SearchResult::Ref(Reference::Certificate(certificate)) => {
+                        Some(certificate.to_der())
+                    }
+                    _ => None,
+                })
+                .collect())
+        };
+        let mut found = search(None)?;
+        match SecKeychain::open(SYSTEM_KEYCHAIN) {
+            Ok(system) => found.extend(search(Some(std::slice::from_ref(&system)))?),
+            Err(e) => {
+                tracing::debug!(keychain = SYSTEM_KEYCHAIN, error = %e, "the System keychain did not open");
+            }
+        }
+        Ok(found)
+    }
+
     fn delete(service: &str, id: &str) -> Result<bool, StoreError> {
         let out = run(
             Path::new(SECURITY),
@@ -1545,9 +1798,9 @@ impl ValueReader for UnansweredHostStore {
 
 #[cfg(all(target_os = "linux", feature = "secret-service"))]
 mod host {
-    use super::{ItemInfo, ReadError, SERVICE, StoreError, valid_id};
+    use super::{CERTIFICATE_SERVICE, ItemInfo, ReadError, SERVICE, StoreError, valid_id};
     use crate::host_items::HostItems;
-    use crate::secret_items::{Cause, Items, Place, TIMEOUT};
+    use crate::secret_items::{Cause, Items, Place, SessionItems, TIMEOUT};
     use std::path::Path;
     use std::time::Duration;
     use zeroize::Zeroizing;
@@ -1559,7 +1812,7 @@ mod host {
     const FILE_STORE: &str = "encrypted file";
 
     /// The attribute that holds the identifier. The `service` attribute
-    /// holds [`SERVICE`].
+    /// holds [`SERVICE`], or [`CERTIFICATE_SERVICE`] for a certificate.
     const ID: &str = "id";
 
     /// An attribute that no item carries. A search for it is one call that
@@ -1656,6 +1909,19 @@ mod host {
             self.items
                 .place(&[("service", SERVICE), (ID, id)])
                 .map_err(|cause| failure("find the secret", cause))
+        }
+
+        /// The value of each item under [`CERTIFICATE_SERVICE`] whose `id`
+        /// is `name`: the certificates a `keychain` item of a box's
+        /// `trusted_cas` names, each as PEM. A locked match fails the
+        /// lookup, so a name is never taken as one certificate while a
+        /// second one is out of sight. Any text is a name here, spaces
+        /// included, since such an item is read and never written.
+        pub(super) fn certificates(&self, name: &str) -> Result<Vec<Vec<u8>>, StoreError> {
+            self.items
+                .lookup_all(&[("service", CERTIFICATE_SERVICE), (ID, name)])
+                .map(|values| values.into_iter().map(|value| value.to_vec()).collect())
+                .map_err(|cause| failure("find the certificate", cause))
         }
 
         /// The stored identifiers, or the one `id` when it is stored, in
@@ -1825,6 +2091,13 @@ mod host {
         out.resize(ids.len(), None);
         out
     }
+
+    /// The certificates under `name`. They are Secret Service items alone:
+    /// `min` never writes one, so Minimal's encrypted file store holds
+    /// none, and a lookup does not open it.
+    pub(super) fn certificates(name: &str) -> Result<Vec<Vec<u8>>, StoreError> {
+        SecretItems::new(SessionItems::within(READ_TIMEOUT)).certificates(name)
+    }
 }
 
 #[cfg(not(any(
@@ -1866,6 +2139,10 @@ mod host {
     }
 
     pub(super) fn holds(_: &str) -> Result<bool, StoreError> {
+        Err(StoreError::Unsupported)
+    }
+
+    pub(super) fn certificates(_: &str) -> Result<Vec<Vec<u8>>, StoreError> {
         Err(StoreError::Unsupported)
     }
 }
@@ -2721,7 +2998,7 @@ access: 1 entries
         // On Linux the host store names the store that answers: Secret
         // Service, or Minimal's encrypted file store on a host that has
         // none.
-        let place = HostStore.place();
+        let place = SecretStore::place(&HostStore);
         if cfg!(all(target_os = "linux", feature = "secret-service")) {
             assert!(
                 place == "Secret Service" || place.starts_with("the encrypted file store in /"),
@@ -2890,6 +3167,10 @@ access: 1 entries
                 self.count();
                 self.0.lookup(a)
             }
+            fn lookup_all(&self, a: &[(&str, &str)]) -> Result<Vec<Zeroizing<Vec<u8>>>, Cause> {
+                self.count();
+                self.0.lookup_all(a)
+            }
             fn store(&self, l: &str, a: &[(&str, &str)], v: &[u8]) -> Result<(), Cause> {
                 self.count();
                 self.0.store(l, a, v)
@@ -3048,6 +3329,163 @@ access: 1 entries
         assert_eq!(
             err.to_string(),
             "Secret Service removed 1 of 2 matching items, and then: a matching item is locked. Secret Service can still make the change, or it made a part of it. Run the command again."
+        );
+    }
+
+    // A `keychain` item of `trusted_cas` names one certificate: a name
+    // with none is not found, copies of one certificate count once, two
+    // different ones are refused, and a store that fails says so.
+    #[test]
+    fn find_certificate_wants_exactly_one_certificate() {
+        let store = MemoryCertificates::default();
+        let err = find_certificate(&store, "Corp Root").unwrap_err();
+        assert!(matches!(err, CertificateError::NotFound { .. }), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            "the test certificate store holds no certificate named \"Corp Root\""
+        );
+
+        store.add("Corp Root", b"one");
+        store.add("Corp Root", b"one");
+        assert_eq!(find_certificate(&store, "Corp Root").unwrap(), b"one");
+        assert!(matches!(
+            find_certificate(&store, "Corp"),
+            Err(CertificateError::NotFound { .. })
+        ));
+
+        store.add("Corp Root", b"two");
+        let err = find_certificate(&store, "Corp Root").unwrap_err();
+        assert!(
+            matches!(err, CertificateError::Ambiguous { count: 2, .. }),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "the test certificate store holds 2 different certificates named \"Corp Root\", \
+             so the name does not pick one"
+        );
+
+        store.set_failure(Some("no keychain"));
+        let err = find_certificate(&store, "Corp Root").unwrap_err();
+        assert!(matches!(err, CertificateError::Store { .. }), "{err:?}");
+        assert!(err.to_string().contains("no keychain"), "{err}");
+    }
+
+    // Copies of one certificate count once however they are stored: as
+    // DER, as PEM with LF or CRLF line endings, or with text around the
+    // block. A different certificate still makes the name ambiguous.
+    #[test]
+    fn find_certificate_counts_one_certificate_in_any_form_once() {
+        let der = b"\x30\x03\x02\x01\x01";
+        let store = MemoryCertificates::default();
+        store.add(
+            "Corp Root",
+            b"-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----\n",
+        );
+        store.add(
+            "Corp Root",
+            b"-----BEGIN CERTIFICATE-----\r\nMAMCAQE=\r\n-----END CERTIFICATE-----\r\n",
+        );
+        store.add(
+            "Corp Root",
+            b"Corp Root CA\n-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----",
+        );
+        store.add("Corp Root", der);
+        assert_eq!(
+            certificate_identity(
+                b"-----BEGIN CERTIFICATE-----\r\nMAMCAQE=\r\n-----END CERTIFICATE-----"
+            ),
+            der
+        );
+        assert!(find_certificate(&store, "Corp Root").is_ok());
+
+        store.add(
+            "Corp Root",
+            b"-----BEGIN CERTIFICATE-----\nMAMCAQI=\n-----END CERTIFICATE-----\n",
+        );
+        assert!(matches!(
+            find_certificate(&store, "Corp Root"),
+            Err(CertificateError::Ambiguous { count: 2, .. })
+        ));
+    }
+
+    // On Linux a certificate is the PEM value of each unlocked Secret
+    // Service certificate item whose `id` is the name, spaces and all. A locked item
+    // reads as locked, never as absent.
+    #[cfg(all(target_os = "linux", feature = "secret-service"))]
+    #[test]
+    fn linux_certificates_read_from_secret_service_by_id() {
+        use crate::secret_items::{Items as _, MemoryItems};
+
+        let items = MemoryItems::default();
+        let store = host::SecretItems::new(items.clone());
+        assert!(store.certificates("Corp Root").unwrap().is_empty());
+
+        items
+            .store(
+                "Corp Root",
+                &[("service", CERTIFICATE_SERVICE), ("id", "Corp Root")],
+                b"-----BEGIN CERTIFICATE-----\n",
+            )
+            .unwrap();
+        assert_eq!(
+            store.certificates("Corp Root").unwrap(),
+            vec![b"-----BEGIN CERTIFICATE-----\n".to_vec()]
+        );
+        // Another item under the same name, in another place.
+        items
+            .store(
+                "Corp Root",
+                &[
+                    ("service", CERTIFICATE_SERVICE),
+                    ("id", "Corp Root"),
+                    ("copy", "2"),
+                ],
+                b"other",
+            )
+            .unwrap();
+        assert_eq!(store.certificates("Corp Root").unwrap().len(), 2);
+        assert!(store.certificates("Corp").unwrap().is_empty());
+
+        items.set_locked(true);
+        assert!(matches!(
+            store.certificates("Corp Root"),
+            Err(StoreError::KeyringLocked { .. })
+        ));
+    }
+
+    // A `keychain` item never names a `min secret` item: a secret under the
+    // name, even one whose value is a certificate, is not found.
+    #[cfg(all(target_os = "linux", feature = "secret-service"))]
+    #[test]
+    fn linux_certificates_never_read_a_secret() {
+        use crate::secret_items::{Items as _, MemoryItems};
+
+        let pem = rcgen::generate_simple_self_signed(vec!["corp.example".to_owned()])
+            .unwrap()
+            .cert
+            .pem();
+        let items = MemoryItems::default();
+        let store = host::SecretItems::new(items.clone());
+        items
+            .store(
+                "Corp Root",
+                &[("service", SERVICE), ("id", "Corp Root")],
+                pem.as_bytes(),
+            )
+            .unwrap();
+        assert!(store.certificates("Corp Root").unwrap().is_empty());
+
+        items
+            .store(
+                "Corp Root",
+                &[("service", CERTIFICATE_SERVICE), ("id", "Corp Root")],
+                pem.as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(
+            store.certificates("Corp Root").unwrap(),
+            vec![pem.into_bytes()]
         );
     }
 }
