@@ -80,14 +80,31 @@ After a copy by hand, run the installer with `--skip-state-archive`.
 On macOS, the state directory holds the data volume of the virtual machine, a
 large sparse file. The copy commands below keep it sparse.
 
-1. Stop [`minimald`](./glossary.md#minimald), the 0.7 daemon, so that nothing
-   writes to the state while you copy it. `min stop` is a 0.7 command, and
-   0.8 does not have it. When sessions are active, `min stop` refuses, and
-   `min stop --force` stops the daemon anyway:
+1. Stop every [`minimald`](./glossary.md#minimald), the 0.7 daemon, so that
+   nothing writes to the state while you copy it. `min stop` is a 0.7
+   command, and 0.8 does not have it. When sessions are active, `min stop`
+   refuses, and `min stop --force` stops the daemon anyway.
+
+   Bare `min stop` stops only the default daemon. A VM that you started with
+   `--vm <name>` keeps running. Stop the default daemon, then stop each named
+   VM by its name:
 
    ```shell
    min stop
+   min --vm <name> stop
    ```
+
+   On Linux, bare `min stop` stops the native daemon. When you also ran
+   boxes with `--provider local-minvmd`, stop that VM and each of its named
+   VMs too:
+
+   ```shell
+   min --provider local-minvmd stop
+   min --provider local-minvmd --vm <name> stop
+   ```
+
+   The `VM` column of `min ls` names the VM of each box. On Linux, run `min --provider local-minvmd ls` to see the
+   VMs. Copy the state only after every daemon and VM is stopped.
 
 2. Set `state` to the state directory. Set `copy` to a path that does not
    exist yet. When `copy` exists already, the copy command puts the state
@@ -159,7 +176,10 @@ you made on 0.8 are lost when you go back.
    When the command does not print `ready`, `$state.0.7.hand` exists already,
    or the copy stopped partway. For a name that exists, choose another name
    that starts with `$state.0.7.`, and run it again. When the disk is short
-   of space, move other files that you do not need off that disk, and run it
+   of space, move other files that you do not need off that disk. The copy
+   that stopped partway left `$state.0.7.hand` behind, and `mkdir` fails on
+   it. Remove that partial directory with `rm -rf "$state.0.7.hand"`, or
+   choose another name that starts with `$state.0.7.`. Then run the command
    again. Do not delete the 0.8 state or the copy to make space. To stay on
    0.8 instead, stop here.
 
