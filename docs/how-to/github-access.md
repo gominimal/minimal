@@ -33,9 +33,11 @@ min auth login
 ```
 
 The command opens GitHub in your browser and keeps the sign-in in the
-[host keychain](../guide/glossary.md#host-keychain). It writes the token to
-no file. On a machine with no browser, run `min auth login --device`. That
-form prints a code, and you enter the code at github.com on any device.
+[host keychain](../guide/glossary.md#host-keychain). On a Linux host with
+no Secret Service keyring, it keeps the sign-in in an encrypted file in
+your home directory, and it says so. On a machine with no browser, run
+`min auth login --device`. That form prints a code, and you enter the code
+at github.com on any device.
 
 After the sign-in, the command names the accounts that have an installation
 of the Minimal GitHub App. Your boxes reach only the repositories that an

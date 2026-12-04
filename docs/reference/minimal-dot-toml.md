@@ -661,8 +661,14 @@ These rules apply to every `secrets` table:
   an entry or under `[defaults]`.
 - `secrets` does not merge by name. The most specific place that sets
   `secrets` gives the whole table.
-- A grant that a `secrets` table declares wins over a grant that
-  [`uses`](#uses) derives for the same variable.
+- A `broker` or `store` entry that a `secrets` table declares wins over a
+  grant that [`uses`](#uses) derives for the same variable. The service
+  still adds its hosts.
+- An entry with `source = "client_env"` copies the variable from your
+  environment. When a service in `uses` derives a grant for the same
+  variable, the box fails with exit code 3.
+- When `env_vars` also sets a variable that a `secrets` table declares or
+  that a service in `uses` derives, the box fails with exit code 3.
 - A box with `mode = "none"` and a grant fails with exit code 3, because
   a box with no network sends no request that can carry the secret.
 - The box's egress must allow each host that the proxy sends a secret to.
@@ -843,7 +849,7 @@ bash = "echo %{greeting}"  # `hi`, or `bye` with `--greeting bye`
 
 ```toml
 [cache]
-index_source = "auto"  # optional: "auto" (default), "pinned", or "root"
+index_source = "auto"  # optional: "auto" (default), "pinned", "root", or "closure"
 fetch_retries = 2      # optional: retry count for remote fetches
 ```
 

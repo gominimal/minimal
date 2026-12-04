@@ -212,7 +212,7 @@ and inside the microVM:
 
 **shared** covers the utilities the other planes draw on:
 
-`common`, `diagnostics`, `mctx`, `mlog`, `ot`, `paths`, `version`
+`client-config`, `common`, `diagnostics`, `mctx`, `mlog`, `ot`, `paths`, `version`
 
 The planes are descriptive. [metrics/layers.toml](../metrics/layers.toml)
 holds the dependency directions, and `just metrics-layers` checks them against

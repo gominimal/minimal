@@ -95,22 +95,24 @@ next section explains.
 
 ## Use a service in a task
 
-`network.uses` changes a task that declares `egress`. The `egress` table
-lists the hosts that the task may reach, and `uses` adds the hosts of each
-[service](../guide/glossary.md#service) that it names. A task with no
-`mode` and no `egress` shares the network of its host and already reaches
-every host, so `uses` adds nothing to it.
+`network.uses` names [services](../guide/glossary.md#service). The
+`egress` table lists the hosts that the task may reach, and `uses` adds the
+hosts of each service that it names. A task with no `mode` and no `egress`
+shares the network of its host and already reaches every host, so the
+hosts of a service change nothing for it.
 
 Name the service beside the `egress` table:
 
 ```toml
-[tasks.remote-tags]
-packages = ["git"]
-exec = "git ls-remote --tags https://github.com/gominimal/pkgs"
-network = { egress = { allow_dns_hosts = ["git.example.com"] }, uses = ["github"] }
+[tasks.api-check]
+packages = ["curl", "ca-certificates"]
+exec = "curl -sI https://api.anthropic.com"
+network = { egress = { allow_dns_hosts = ["example.com"] }, uses = ["claude-code"] }
 ```
 
-This task may reach `git.example.com` and the hosts of `github`.
+This task may reach `example.com` and the hosts of `claude-code`, which
+are `api.anthropic.com` and `platform.claude.com`. `claude-code` holds no
+secret.
 
 A task with no `mode` runs in `host_ip` mode. Minimal enforces the egress
 rules of a `host_ip` box only on a host that can filter each box. On Linux
@@ -120,10 +122,19 @@ the list does not name.
 [What the network allows](../concepts/supply-chain-and-sandboxing.md#what-the-network-allows)
 explains the network modes.
 
-A task cannot use your GitHub sign-in. `min task run`
-refuses a task that declares a [grant](../guide/glossary.md#grant) for the
-sign-in. It exits with code 5 and creates no box. Run work that needs the
-sign-in in a session, as [GitHub access](./github-access.md) shows.
+A service that holds a secret also gives the task a
+[grant](../guide/glossary.md#grant) under the service's variable. It does
+this with or without an `egress` table. For a grant, `min task run` asks
+you to approve the credential for the project before it creates the box,
+as `min session start` does.
+[Approve a credential for a project](./secrets-and-services.md#approve-a-credential-for-a-project)
+explains the question.
+
+A task cannot use your GitHub sign-in in 0.8. The secret of the `github`
+service is the sign-in. `min task run` refuses a task that holds a grant for
+the sign-in, from `uses = ["github"]` or from a `[secrets]` table. It exits
+with code 5 and creates no box. Run work that needs the sign-in in a
+session, as [GitHub access](./github-access.md) shows.
 
 Do not set `mode` in a task's `network`. `mode` is the
 [network mode](../guide/glossary.md#network-mode) of the box. A VM-backed

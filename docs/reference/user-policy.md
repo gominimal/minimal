@@ -34,6 +34,9 @@ execution rather than disclosure. A project must be allow-listed before any
 hook it declares will run. Hooks declared in your own loadouts are not gated —
 they are your files already.
 
+The file can also hold a [`[credential-rules]`](#credential-rules) table,
+which decides whether a box may hold a credential in a project.
+
 A patch is also execution when its `dest` is a file something reads at
 startup. The [session shell](./loadouts.md#session-shell) sources a patched
 `~/.bashrc` (or `~/.zshrc`, `config.fish`) on every attach, so allowing a
@@ -84,6 +87,8 @@ The file has three optional sections, `[vars]`, `[patches]`, and `[hooks]`.
 Each holds three optional keys — `allow`, `deny`, and `ignore` — and each key
 is a list of glob patterns. Every key defaults to empty, so any section or key
 may be omitted; an empty file is a valid empty policy.
+The file can also hold a [`[credential-rules]`](#credential-rules) table,
+which has its own keys.
 
 Each of the nine lists accepts either a single bare string or a list of
 strings:
@@ -271,6 +276,98 @@ decision, the activation aborts before contacting the daemon and prints a
 ready-to-paste `user_policy.toml` snippet listing what to add. Add the rules
 and re-run. When the policy already decides every item, a non-interactive
 activation proceeds normally.
+
+## Credential rules
+
+A box holds a credential from `[secrets]`, or from a service in
+`network.uses`, only in a project where a rule or your answer approves it.
+The `[credential-rules]` table holds those rules. `min` reads two tables:
+
+- the one in `user_policy.toml`, which is yours;
+- the one in the organization configuration, `/etc/minimal/config.toml`,
+  which an administrator writes.
+
+`min` ignores a `[credential-rules]` table in a project's `minimal.toml`
+and prints a warning, because a project cannot approve its own credentials.
+A table that is not valid fails the command, and the error names the file.
+The exit code is 3, except for a table in `/etc/minimal/config.toml` that
+does not parse.
+
+```toml
+[credential-rules]
+action_for_unspecified = "ask"
+rules = [
+  { project = "/home/me/work/app", credential = { source = "store", store = "keychain", id = "anthropic-oauth-token" }, action = "allow" },
+  { credential = { source = "client_env", name = "NPM_TOKEN" }, action = "deny" },
+]
+```
+
+The first rule has the form that `Yes, and remember` writes: the project
+root, the credential and `allow`. `No, and remember` writes the same rule
+with `deny`. In a linked git worktree, the remembered rule names the root
+of the main worktree.
+
+### Keys
+
+| Key | Value |
+|-----|-------|
+| `action_for_unspecified` | `allow`, `ask` or `deny`: the action of this table when none of its rules speaks for the credential. Optional |
+| `rules` | A list of rules, each a table with the keys below |
+
+| Rule key | Value |
+|----------|-------|
+| `project` | The project root that the rule speaks for: one absolute path, or a path that starts with `~/`. Optional. A rule without it speaks for every project and can only `ask` or `deny` |
+| `credential` | The credential, in one of the three forms below |
+| `action` | `allow`, `ask` or `deny` |
+
+`project` is one exact path, never a pattern. A relative path, or a path
+that holds `*`, `?`, `[`, `{` or `\`, fails the command. `min` resolves
+symbolic links in the rule's path and in the project root before it
+compares them. A rule that names the root of a main worktree also speaks
+for each linked worktree of that repository, at the same path below its
+top. A separate clone is a different project.
+
+| `source` | Other keys | The rule names |
+|----------|------------|----------------|
+| `store` | `store`, `id` | The item `id` in the secret store `store`, such as `keychain` |
+| `client_env` | `name` | The variable `name`, which `min` copies from your environment |
+| `broker` | `mode`, `scopes` | A grant with this `mode`, `user` or `installation`, and these scopes, in any order |
+
+A rule matches a credential only at the breadth the box would hold. A rule
+for one grant does not match a wider or narrower grant. Your whole GitHub
+sign-in is `mode = "user"` with `scopes = ["github:user-token"]`.
+
+### How the tables decide
+
+For each credential, `min` collects the rules of both tables that speak for
+it. A rule speaks when its credential matches and it names this project or
+no project. Within one table, a rule that names the project root itself
+sets aside a rule that covers the root only as a linked worktree. A table
+whose rules all stay silent adds its `action_for_unspecified`.
+
+`min` then takes the first of these that is present:
+
+1. A `deny`, from a rule or from an `action_for_unspecified`.
+2. An `ask` from a rule.
+3. An `allow` from a rule.
+4. An `ask` from an `action_for_unspecified`.
+5. An `allow` from an `action_for_unspecified`.
+
+When nothing speaks, `min` asks. A `deny` refuses the creation with exit
+code 5, and the error names the rule or the table. An `ask` asks at the
+terminal, as
+[Secrets and services](../how-to/secrets-and-services.md#approve-a-credential-for-a-project)
+describes. When the `ask` comes from a rule, `min` keeps no answer and asks
+again at each creation. Without a terminal, or with `--no-input`, an `ask`
+refuses the creation with exit code 2.
+
+### Store rules in `config.toml`
+
+A `[secret-store-rules.<ID>]` rule in your own client `config.toml` cannot
+set `action`, and `min` refuses a file that does. Write an `ask` or a `deny`
+for that item as a rule in this table that names no project, then remove
+the key. Only the organization configuration keeps `action` in its
+`[secret-store-rules]`.
 
 ## Interactions and notes
 

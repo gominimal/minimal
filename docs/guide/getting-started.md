@@ -123,6 +123,13 @@ same box.
 min session start
 ```
 
+The first time you start a box in this project, `min` asks you to approve
+each credential the box would hold: your GitHub sign-in and the stored
+Claude token. Choose `Yes, and remember` for each. `min` writes the answer
+to your user policy file and does not ask again in this project.
+[Secrets and services](../how-to/secrets-and-services.md#approve-a-credential-for-a-project)
+explains the other choices.
+
 `min` fetches or builds the packages, creates the box and attaches your
 terminal to it. The box works on a copy of the project, so no command in the
 box changes the files on the host. `min` names the box after the project

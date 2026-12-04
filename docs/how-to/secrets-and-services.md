@@ -19,12 +19,21 @@ host is one of these:
 
 - macOS. `min` keeps secrets in the macOS Keychain.
 - Linux where `/dev/kvm` opens for your user. `min` keeps secrets in Secret
-  Service, the keyring service of the Linux desktop. `min secret` needs a
-  login session with a D-Bus session bus and a Secret Service provider, such
-  as GNOME Keyring.
+  Service, the keyring service of the Linux desktop. When the session has
+  no D-Bus session bus or no Secret Service provider, such as GNOME
+  Keyring, `min` keeps them in its encrypted file store in
+  `~/.local/share/minimal/secrets`. `min` makes the key of that store the
+  first time it stores a secret there, and `min secret set` says when it
+  uses the store.
 
-On Linux, every program that runs as your user on the host can read an item
-in Secret Service.
+On Linux, `min` refuses to store, list or remove a secret when a Secret
+Service keyring has held your secrets on this machine and the session
+cannot reach it, such as an SSH session to a desktop machine. If the
+machine no longer has that keyring, the error gives the `rm` command that
+lets `min` use the encrypted file store.
+
+On Linux, every program that runs as your user on the host can read a
+stored secret, in Secret Service or in the encrypted file store.
 
 ## Store a secret
 
@@ -75,6 +84,39 @@ services.
 Start a box with `min session start`. The
 [`uses` reference](../reference/minimal-dot-toml.md#uses) gives the merge
 rules of the key.
+
+## Approve a credential for a project
+
+A box holds a secret only when its credential is approved for the project.
+This covers each secret that `network.uses` gives the box, your GitHub
+sign-in included, and each `secrets` table. When no rule or default in the
+policy files decides, `min` asks at the terminal before it creates the box, once for each credential.
+The question names the variable, the credential and the project directory.
+The choices are these:
+
+- `No`
+- `No, and remember`
+- `Yes, for this box only`
+- `Yes, and remember`
+
+The first choice is `No`, so Enter does not approve. A remembered answer is
+a rule under `[credential-rules]` in your
+[user policy file](../reference/user-policy.md#where-the-policy-lives). It
+applies to later boxes in the same project root that hold the same
+credential. In a linked git worktree, the rule names the root of the main
+worktree.
+
+When the command has no terminal, or it carries `--no-input`, it cannot
+ask. It then refuses with exit code 2. When a rule can name the project
+directory, the error prints the rule to add to the user policy file. A rule
+that denies the credential, or the answer `No`, refuses with exit code 5.
+`--yes` does not answer the question. A `[credential-rules]` table in
+`minimal.toml` is ignored, because a project cannot approve its own
+credentials.
+
+To change a remembered answer, edit or remove its rule in the user policy
+file. The [credential rules reference](../reference/user-policy.md#credential-rules)
+gives the keys of a rule.
 
 ## Services in the Service Library
 

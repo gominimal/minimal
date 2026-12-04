@@ -333,8 +333,18 @@ The command refuses these starts before it creates a box:
 | `--no-loadouts` and `--loadout` together | 2 |
 | A box on the host already has the name from `--name` or `[box] name`, in any state. Pass another `--name` to create the box | 2 |
 | The name from `--name` or `[box] name` breaks a box-name rule. A box name is one DNS label. It must not be a reserved name (`host`, `local`, `localhost`, `minimald` or `self`, in any case), and it must not have the form of a box id | 3 |
+| The box would hold a credential that the project is not approved for, and the command cannot ask: no terminal, or `--no-input` | 2 |
+| A credential rule denies a credential of the box, or you answer `No` to the approval question | 5 |
 
 An invalid `minimal.toml` ends the command with exit code 3.
+
+A box holds a credential when its `[secrets]` table, a service of
+`network.uses` or a service of a loadout gives it one. At a terminal, the command asks once for each
+credential that no rule approves for the project, before it creates the
+box. `--yes` does not answer the question.
+[Approve a credential for a project](../how-to/secrets-and-services.md#approve-a-credential-for-a-project)
+explains the question and the rules. `min box start` and `min task run`
+ask and refuse in the same way.
 
 #### Egress flags
 
@@ -451,8 +461,8 @@ Runs a task that the project's `minimal.toml` declares, in a box of its own.
 A task is a `[tasks.<name>]` entry, or a `[boxes.<name>]` entry whose type is
 `task` or a `[box_types]` type that extends `task`. The box takes the
 `packages` of the `defaults` of the entry's type and of each type it
-extends. Of their `network` keys, the box applies `mode`, `egress` and
-`uses`. Any other `network` key, such as `quic443`
+extends. Of their `network` keys, the box applies `mode`, `egress`,
+`uses` and `vpn_network_names`. Any other `network` key, such as `quic443`
 or `ingress`, in the entry, in `[defaults.<type>]`, in `[defaults]` or in
 the `defaults` of one of those types refuses the run with exit code 3, and
 the refusal names the table that sets it. This holds for a `[tasks.<name>]`
@@ -535,8 +545,8 @@ The command starts an entry whose type is `session` or `task`, or a
 `[box_types]` type that extends one of them. An entry of a `[box_types]` type
 starts as the type it extends, and its box takes that type's `defaults`.
 The box records the entry's own type, which `min box list` shows.
-An entry of another built-in type, or of a type that extends one, is refused
-with exit code 2 before the command creates a box. An entry whose type does
+An entry of any other type is refused with exit code 2 before the command
+creates a box. An entry whose type does
 not resolve, or that has no `type`, is an invalid `minimal.toml`: the command
 refuses it with exit code 3 and says why, before it creates a box. A
 `[box_types]` type that does not resolve also refuses the start of an entry
@@ -1506,6 +1516,17 @@ current and the new fields and replaces the rule only when you answer yes.
 `--yes` replaces it without asking. Without a terminal, and without `--yes`,
 the command refuses and changes nothing.
 
+`--service <NAME>` refuses an `<ID>` that is not `<NAME>`, because a box
+finds the secret of a service by the service's name. It also refuses a
+`--store` other than the host keychain.
+
+When `min` cannot replace your `config.toml`, `min secret set` prints the
+lines of the rule to add. When no rule for `<ID>` applies, it asks whether to
+store the secret without the rule, and `--yes` stores it. No box uses the
+secret until you add the rule. When a rule with other fields applies, it asks
+too, because the new value goes to the hosts of that rule. Only a terminal
+answers that question, and `--yes` does not.
+
 `min secret list` prints each stored secret and its store. It shows the
 secret's rule: the authorities, the injection form and the consent `action`.
 It also says whether the proxy reads the secret without a prompt. It never
@@ -1518,7 +1539,10 @@ hosts, in the service's form.
 default answer is no. `--yes` removes both without asking. Without a terminal,
 and without `--yes`, `rm` refuses and changes nothing. When the secret is
 already gone, `rm` still removes its rule, after the same question, and says
-so. A rule in the organization's `/etc/minimal/config.toml` stays.
+so. A rule in the organization's `/etc/minimal/config.toml` stays. When
+`min` cannot replace your `config.toml`, `rm` prints the lines of the rule to
+remove and asks before it removes the secret alone. `--yes` removes the
+secret without asking, and the rule stays.
 
 On Linux the host keychain is Secret Service. In a session with no Secret
 Service keyring, `min secret set` keeps the value in the
