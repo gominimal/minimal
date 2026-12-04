@@ -67,6 +67,11 @@ out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 jobs_max="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
 i=0
+# The pid of job N is pids[N]. At the limit, wait for the oldest job that has
+# not been waited for yet. `wait -n` would free a slot sooner, but it needs
+# Bash 4.3 and macOS ships 3.2, where it fails at once and would spin here.
+pids=()
+waited=0
 for f in "${files[@]}"; do
     # SC2336/SC2337 are checks newer shellcheck releases added (cp -r, and
     # grep -q at the end of a pipe under pipefail). They flag long-standing
@@ -77,10 +82,13 @@ for f in "${files[@]}"; do
             : >"$out/$i.ok"
         fi
     ) &
+    pids[i]=$!
     i=$((i + 1))
-    while [ "$(jobs -rp | wc -l)" -ge "$jobs_max" ]; do
-        wait -n || true
-    done
+    if [ $((i - waited)) -ge "$jobs_max" ]; then
+        # A job's own status is always 0; its result is the .ok marker.
+        wait "${pids[waited]}" || true
+        waited=$((waited + 1))
+    fi
 done
 wait
 

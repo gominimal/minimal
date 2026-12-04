@@ -789,9 +789,13 @@ missing_nextest_fails_mutants_mode() {   # the mutants task never passes empty
     clean_path="$(python3 - "$tmp/nonextest-shadow" <<'PY'
 import os, sys
 shadow, out = sys.argv[1], []
-for i, d in enumerate(os.environ["PATH"].split(":")):
+for i, entry in enumerate(os.environ["PATH"].split(":")):
+    # An empty entry is the current directory, and a relative one is read
+    # against it. Inspect and link the resolved directory; an absolute entry
+    # is unchanged, and an entry kept as it is stays as written.
+    d = entry if os.path.isabs(entry) else os.path.abspath(entry)
     if not os.path.exists(os.path.join(d, "cargo-nextest")):
-        out.append(d)
+        out.append(entry)
         continue
     kept = os.path.join(shadow, str(i))
     os.makedirs(kept, exist_ok=True)
