@@ -868,7 +868,9 @@ pub(crate) fn run_list(
         writeln!(out, "No secrets in {}.", store.place())?;
         return Ok(());
     }
-    for (n, item) in items.iter().enumerate() {
+    let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+    let file_stores = store.item_file_stores(&ids);
+    for (n, (item, file_store)) in items.iter().zip(file_stores).enumerate() {
         if n > 0 {
             writeln!(out)?;
         }
@@ -896,7 +898,7 @@ pub(crate) fn run_list(
         writeln!(out, "  store:                 {}", store.name())?;
         // An item in the encrypted file store names that store and how
         // its key is held. An item in the host's own store adds no line.
-        if let Some(place) = store.item_file_store(&item.id) {
+        if let Some(place) = file_store {
             writeln!(out, "  kept in:               {place}")?;
         }
         writeln!(out, "  authorities:           {authorities}")?;

@@ -460,6 +460,14 @@ pub trait SecretStore {
         None
     }
 
+    /// [`item_file_store`](Self::item_file_store) for each of `ids`, in
+    /// order, for a listing. A store that cannot answer for one item is
+    /// not asked for the rest, so a store that does not answer costs one
+    /// wait and not one for each item.
+    fn item_file_stores(&self, ids: &[&str]) -> Vec<Option<String>> {
+        ids.iter().map(|id| self.item_file_store(id)).collect()
+    }
+
     /// Whether an item's access control names one program, the proxy, as
     /// a Keychain item's does. `false` for a store where every program of
     /// the user reads every item, as in Secret Service. Then no proxy path
@@ -1043,14 +1051,20 @@ impl SecretStore for HostStore {
     }
 
     fn item_file_store(&self, id: &str) -> Option<String> {
+        self.item_file_stores(&[id]).pop().flatten()
+    }
+
+    fn item_file_stores(&self, ids: &[&str]) -> Vec<Option<String>> {
         #[cfg(all(target_os = "linux", feature = "secret-service"))]
         {
-            host::item_file_store(id)
+            host::item_file_stores(
+                &crate::host_items::HostItems::within(crate::secret_items::TIMEOUT),
+                ids,
+            )
         }
         #[cfg(not(all(target_os = "linux", feature = "secret-service")))]
         {
-            let _ = id;
-            None
+            vec![None; ids.len()]
         }
     }
 
@@ -1777,20 +1791,39 @@ mod host {
             .unwrap_or_else(|_| STORE.to_owned())
     }
 
-    pub(super) fn item_file_store(id: &str) -> Option<String> {
-        let items = HostItems::within(TIMEOUT);
-        // The answer only adds a line that names the file store: after a
-        // write, before a removal, and in a listing. A failed read leaves
-        // that line out, the command goes on as it would for an item in
-        // Secret Service, and the log says why.
-        let place = SecretItems::new(items.clone())
-            .place(id)
-            .inspect_err(|err| {
-                tracing::warn!(id, error = %err, "the store that holds the secret was not read");
-            })
-            .ok()
-            .flatten()?;
-        place.is_file_store().then(|| items.named(place))
+    /// The file store that holds each of `ids`, through `items`.
+    ///
+    /// The answer only adds a line that names the file store: after a
+    /// write, before a removal, and in a listing. A failed read leaves
+    /// that line out, the command goes on as it would for an item in
+    /// Secret Service, and the log says why. The ids after a failed read
+    /// are not asked about, because each ask waits for the same Secret
+    /// Service.
+    pub(super) fn item_file_stores<P, K>(
+        items: &HostItems<P, K>,
+        ids: &[&str],
+    ) -> Vec<Option<String>>
+    where
+        P: Items + Clone,
+        K: crate::file_items::KeySource + Clone,
+    {
+        let store = SecretItems::new(items.clone());
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            match store.place(id) {
+                Ok(place) => out.push(
+                    place
+                        .filter(|place| place.is_file_store())
+                        .map(|place| items.named(place)),
+                ),
+                Err(err) => {
+                    tracing::warn!(id, error = %err, "the store that holds the secret was not read");
+                    break;
+                }
+            }
+        }
+        out.resize(ids.len(), None);
+        out
     }
 }
 
@@ -2825,6 +2858,96 @@ access: 1 entries
         refusal(store.list().unwrap_err(), "list the secrets");
         refusal(store.remove("claude").unwrap_err(), "remove the secret");
         assert!(!secrets.exists(), "the file store took nothing");
+    }
+
+    // A listing names the file store for each item it holds, and stops
+    // asking once a lookup fails, so a Secret Service that does not answer
+    // costs one wait and not one for each item.
+    #[cfg(all(target_os = "linux", feature = "secret-service"))]
+    #[test]
+    fn a_listing_asks_where_each_item_is_until_a_lookup_fails() {
+        use crate::file_items::testing::MemoryTpm;
+        use crate::file_items::{FileItems, HostKeys, TpmFailure};
+        use crate::host_items::HostItems;
+        use crate::secret_items::{Cause, Items, MemoryItems};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zeroize::Zeroizing;
+
+        /// Secret Service in memory, with a count of the calls it takes.
+        #[derive(Clone, Default)]
+        struct Counted(MemoryItems, Arc<AtomicUsize>);
+        impl Counted {
+            fn count(&self) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+            }
+            fn calls(&self) -> usize {
+                self.1.load(Ordering::SeqCst)
+            }
+        }
+        impl Items for Counted {
+            fn lookup(&self, a: &[(&str, &str)]) -> Result<Option<Zeroizing<Vec<u8>>>, Cause> {
+                self.count();
+                self.0.lookup(a)
+            }
+            fn store(&self, l: &str, a: &[(&str, &str)], v: &[u8]) -> Result<(), Cause> {
+                self.count();
+                self.0.store(l, a, v)
+            }
+            fn clear(&self, a: &[(&str, &str)]) -> Result<usize, Cause> {
+                self.count();
+                self.0.clear(a)
+            }
+            fn attribute_values(&self, a: &[(&str, &str)], k: &str) -> Result<Vec<String>, Cause> {
+                self.count();
+                self.0.attribute_values(a, k)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets");
+        let tpm = MemoryTpm::failing(TpmFailure::Absent("This host has no TPM device".into()));
+        let service = Counted::default();
+        let items = HostItems::over(
+            service.clone(),
+            Some(FileItems::new(
+                secrets.clone(),
+                HostKeys::new(&secrets, tpm),
+            )),
+        );
+        // One item in Secret Service, one in the file store.
+        host::SecretItems::new(items.clone())
+            .set(SERVICE, "claude", b"one")
+            .unwrap();
+        service
+            .0
+            .set_failure(Some(Cause::Unreachable("no session bus answered".into())));
+        host::SecretItems::new(items.clone())
+            .set(SERVICE, "linear", b"two")
+            .unwrap();
+        service.0.set_failure(None);
+
+        let named = host::item_file_stores(&items, &["claude", "linear", "absent"]);
+        assert_eq!(named.len(), 3);
+        assert_eq!(named[0], None);
+        assert!(
+            named[1]
+                .as_deref()
+                .is_some_and(|place| place.starts_with("the encrypted file store in ")),
+            "{named:?}"
+        );
+        assert_eq!(named[2], None);
+
+        // A Secret Service that fails is asked once.
+        service
+            .0
+            .set_failure(Some(Cause::NoAnswer(std::time::Duration::from_secs(60))));
+        let before = service.calls();
+        assert_eq!(
+            host::item_file_stores(&items, &["claude", "linear"]),
+            vec![None, None]
+        );
+        assert_eq!(service.calls() - before, 1);
     }
 
     // A Linux host without a usable Secret Service gets a refusal that
