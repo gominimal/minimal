@@ -1302,9 +1302,10 @@ confirm_force_stop() {
         *)
             say "warning: the running daemon has active sessions:"
             # Only the live boxes, the ones a yes covers: a box that is
-            # stopped or exited ends nothing. A listing that fails falls
-            # back to `min ls`, which a min of any release has.
-            if _live="$(listed_box_ids)"; then
+            # stopped or exited ends nothing. A listing that fails, or that
+            # names no session because only a build box runs (its id is
+            # null), falls back to `min ls`, which shows every row.
+            if _live="$(listed_box_ids)" && [ -n "$(printf '%s' "$_live" | tr -d '[:space:]')" ]; then
                 printf '%s\n' "$_live" | sed '/^$/d; s/^/  /' >&2
             else
                 "$bindir/min" ls >&2 </dev/null || true

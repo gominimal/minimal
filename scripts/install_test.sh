@@ -283,7 +283,11 @@ case "${1:-}" in
         fi
         # $HOME/boxlist.compact: a min whose JSON is on one line, a layout
         # the installer's parser does not know.
-        if [ -f "$HOME/boxlist.compact" ] && [ -f "$HOME/sessions.live" ]; then
+        # $HOME/boxlist.only_build_box: the only live box is a build box,
+        # whose id is null.
+        if [ -f "$HOME/boxlist.only_build_box" ]; then
+            printf '[\n  {\n    "id": null,\n    "state": "running"\n  }\n]\n'
+        elif [ -f "$HOME/boxlist.compact" ] && [ -f "$HOME/sessions.live" ]; then
             printf '[{"id":"session-alpha","state":"running"}]\n'
         elif [ -f "$HOME/sessions.live" ] && [ -s "$HOME/sessions.ids" ]; then
             # The ids in $HOME/sessions.ids, each a running box, with a
@@ -2467,6 +2471,20 @@ stop" "$(cat "$HL12/stop.calls")" \
         test -e "$HS8/stop.calls"
     check "stale" "$(cat "$HS8/bin/minimald")" \
         "nothing is installed when a host's boxes are not listed (BCLI-042)"
+
+    # The only live box is a build box, whose id is null: the graceful stop
+    # refuses, and the question cannot name it by id, so it shows the
+    # `min ls` rows rather than an empty list.
+    HS8B="$root/hs8b"; mkdir -p "$HS8B"
+    stage_host_stop_upgrade "$HS8B" hoststoponlybuild
+    : >"$HS8B/boxlist.only_build_box"
+    : >"$HS8B/ls_raw.gone"
+    run hoststoponlybuild "$HS8B"
+    check 1 "$rc" "an upgrade with only a build box running aborts without a terminal"
+    want_ok "the question shows the min ls rows when no session id is listed" \
+        grep -q '^session-alpha  running$' "$OUT"
+    check "stale" "$(cat "$HS8B/bin/minimald")" \
+        "nothing is installed when only a build box runs and no one confirms"
 
     # A failed `min host list` names no host to stop. The upgrade aborts
     # before it replaces an executable, says why, and stops nothing, with or
