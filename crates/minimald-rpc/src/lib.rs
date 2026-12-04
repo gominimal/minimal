@@ -650,12 +650,21 @@ pub struct BoxConfig {
     /// A daemon that predates the field ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sealed_deliveries: Vec<boxes::SealedDelivery>,
-    /// The Box Egress Proxy's root certificate, PEM-encoded, for the box to
-    /// trust. `None` until the proxy publishes the certificate
-    /// (<https://github.com/gominimal/minimal/issues/2437>), and the daemon
-    /// reads nothing from it yet.
+    /// The Box Egress Proxy's root certificate, PEM-encoded, as the client
+    /// read it from the proxy's published identity, for a box with a grant
+    /// the proxy serves. The daemon checks it against the published root,
+    /// and adds it to the stored spec's `infrastructure_cas` when the box
+    /// takes the proxy's interception. `None` for a box with no such grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_certificate: Option<String>,
+    /// The CAs of the client configuration (user and organization
+    /// `config.toml`), each in canonical PEM: the CAs the Box Host's own
+    /// trust store may take for the box's fetches. Outside the spec and its
+    /// projection. A project or a loadout never adds to it, since every box
+    /// on the host shares that store. Empty when the client configuration
+    /// names none. A daemon that predates the field ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_trusted_cas: Vec<String>,
     /// The client verb that asked for the box. The daemon stamps the
     /// record's Box Type from it. A client that predates the field sends
     /// none, and the box is a session.
@@ -2699,6 +2708,7 @@ impl CreateSessionRequest {
                 attrs: Default::default(),
                 sealed_deliveries: Vec::new(),
                 root_certificate: None,
+                host_trusted_cas: Vec::new(),
                 creating_verb: CreatingVerb::default(),
                 project_root: None,
                 host_ip_registration: None,

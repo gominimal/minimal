@@ -278,7 +278,9 @@ fn answer_failure(
 /// (`minimal::task::RunFlagMisplaced`), 3
 /// when the activation refused the box spec
 /// (`boxes::core::bep::ActivationRefused`) or found the project's
-/// `minimal.toml` invalid (`minimal::ProjectFileInvalid`) or a GitHub
+/// `minimal.toml` invalid (`minimal::ProjectFileInvalid`), a client
+/// `config.toml`'s `trusted_cas` invalid
+/// (`minimal::config::TrustedCasConfigInvalid`), or a GitHub
 /// grant undeliverable (`minimal::GrantNotDelivered`), 7 when the VM host could not
 /// be reached to register or resume an own-address box's row (provider/host
 /// unreachable, #1790), 8 when the host refused the registration for want
@@ -399,6 +401,12 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     }
     // An invalid project `minimal.toml` refuses the activation with exit 3.
     if e.downcast_ref::<minimal::ProjectFileInvalid>().is_some() {
+        return 3;
+    }
+    // So does a client `config.toml` whose `trusted_cas` is not valid.
+    if e.downcast_ref::<minimal::config::TrustedCasConfigInvalid>()
+        .is_some()
+    {
         return 3;
     }
     // `min box spec` of a project whose `minimal.toml` does not load
@@ -1894,6 +1902,20 @@ mod tests {
             error: mfile::Error::HarnessTable(None),
         };
         let e = anyhow::Error::new(invalid).context("activating the session");
+        assert_eq!(failure_exit_code(&e), 3);
+    }
+
+    /// Exit codes: a client `config.toml` whose `trusted_cas` is not valid
+    /// ends the run with exit 3, through any context over it.
+    #[test]
+    fn invalid_client_trusted_cas_exits_3() {
+        let invalid = minimal::config::TrustedCasConfigInvalid(
+            boxes::client::config::ConfigError::Validation {
+                path: "/etc/minimal/config.toml".into(),
+                source: boxes::client::config::ValidationError::TrustedCaSources { item: 1 },
+            },
+        );
+        let e = anyhow::Error::new(invalid).context("starting the box");
         assert_eq!(failure_exit_code(&e), 3);
     }
 

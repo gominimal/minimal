@@ -904,42 +904,97 @@ pub(crate) fn place_sealed_deliveries(
     }
 }
 
-/// Where a box with the proxy's root (BEP-011) finds its CA bundle: the
-/// box's own copy of the system roots with the root appended. The bundle a
+/// Where a box with added CAs (BEP-011) finds its CA bundle: the
+/// box's own copy of the system roots with the CAs appended. The bundle a
 /// package ships can be the package store's own file, so the launch writes
 /// a new file here and never writes into the one it replaces.
 pub(crate) const BOX_CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 
-/// The hashed certificate directory the root is linked in under its
+/// The hashed certificate directory each added CA is linked in under its
 /// subject hash (BEP-011), beside the system roots.
 pub(crate) const BOX_CA_DIR: &str = "/etc/ssl/certs";
 
-/// Where a box with the proxy's root (BEP-011) finds the root alone, for
-/// `NODE_EXTRA_CA_CERTS` and as the target of its hashed-directory link.
-pub(crate) const BOX_ROOT_CERTIFICATE: &str = "/etc/ssl/certs/minimal-box-egress-proxy-root.pem";
+/// Where a box with added CAs (BEP-011) finds all of them in one file, for
+/// `NODE_EXTRA_CA_CERTS`: its `trusted_cas` and its `infrastructure_cas`.
+pub(crate) const BOX_CAS: &str = "/etc/ssl/certs/minimal-box-cas.pem";
 
-/// The root certificate a host launch of the box adds to the box's trust
-/// store (BEP-011): the one its record holds, when the box declares a
-/// credentialed upstream and its steering is not `off`. `None` for every
-/// other box, so a box with no grant gets no root, whichever packages it
-/// shares with a box that has one.
-pub(crate) fn launch_root_certificate(record: &boxes::Record) -> Option<String> {
+/// The CAs a host launch of the box adds to the box's trust store
+/// (BEP-011), each PEM-encoded: the stored spec's `trusted_cas`, then its
+/// `infrastructure_cas`, which holds the proxy's root for a box the create
+/// gave one, then the record's `infrastructure_cas`, which holds it for a
+/// box with no spec and for a record that predates the spec's list. The
+/// record's list counts only while the box has a credentialed upstream
+/// whose steering is not `off`: an older record kept the proxy's root for
+/// every box, and checked that policy only at launch.
+pub(crate) fn launch_trust_cas(
+    record: &boxes::Record,
+    spec: Option<&mfile::spec::BoxSpec>,
+) -> Vec<String> {
     use boxes::core::bep::Steering;
-    let upstream = record.policy.credentialed_upstream.as_ref()?;
-    if upstream.bep.resolved_steering() == Steering::Off {
-        return None;
-    }
-    record.root_certificate.clone()
+    let anchored = record
+        .policy
+        .credentialed_upstream
+        .as_ref()
+        .is_some_and(|upstream| upstream.bep.resolved_steering() != Steering::Off);
+    let record_cas = if anchored {
+        record.infrastructure_cas.as_slice()
+    } else {
+        &[]
+    };
+    spec.into_iter()
+        .flat_map(|spec| {
+            spec.trusted_cas
+                .iter()
+                .chain(spec.infrastructure_cas.iter())
+        })
+        .flatten()
+        .map(|ca| ca.pem.clone())
+        .chain(record_cas.iter().cloned())
+        .collect()
 }
 
-/// The trust variables a launch sets for a box whose trust store has the
-/// root (BEP-011): `NODE_EXTRA_CA_CERTS` at the root, and, when the box has
-/// its own CA bundle, `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` at it. A box
-/// whose packages ship no bundle gets no bundle, so those two stay unset and
-/// a tool that reads them keeps its own public roots. Empty when the root is
-/// not injected.
-pub(crate) fn launch_trust_env(root_injected: bool, bundle: bool) -> Vec<(String, String)> {
-    if !root_injected {
+/// The CAs a launch of the box adds to the microVM's own trust store before
+/// it fetches anything for the box: the record's `host_trusted_cas`, which
+/// only the client configuration fills, and only for a box with no parent.
+/// A CA that a project or a loadout names stays in the box, since every box
+/// on the VM shares this store.
+pub(crate) fn launch_system_cas(record: &boxes::Record) -> Vec<String> {
+    if record.parent.is_some() {
+        return Vec::new();
+    }
+    record.host_trusted_cas.clone()
+}
+
+/// Adds `cas`, from [`launch_system_cas`], to the microVM's own trust store
+/// at `/`, and logs the outcome. A store that cannot take them leaves the
+/// fetches that need them to say so. Blocking: it writes files.
+pub(crate) fn add_system_cas(box_id: &str, cas: &[String]) {
+    if cas.is_empty() {
+        return;
+    }
+    match crate::trust_store::add_to_system_store(std::path::Path::new("/"), cas) {
+        Ok(installed) => tracing::debug!(
+            box_id,
+            links = ?installed.links,
+            bundle = installed.bundle,
+            "added the box's trusted CAs to the VM's trust store"
+        ),
+        Err(error) => tracing::warn!(
+            box_id,
+            %error,
+            "could not add the box's trusted CAs to the VM's trust store"
+        ),
+    }
+}
+
+/// The trust variables a launch sets for a box whose trust store has added
+/// CAs (BEP-011): `NODE_EXTRA_CA_CERTS` at [`BOX_CAS`], and, when the box
+/// has its own CA bundle, `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` at it. A
+/// box whose packages ship no bundle gets no bundle, so those two stay unset
+/// and a tool that reads them keeps its own public roots. Empty when no CA
+/// is added.
+pub(crate) fn launch_trust_env(any_ca: bool, bundle: bool) -> Vec<(String, String)> {
+    if !any_ca {
         return Vec::new();
     }
     let mut vars = Vec::new();
@@ -947,10 +1002,7 @@ pub(crate) fn launch_trust_env(root_injected: bool, bundle: bool) -> Vec<(String
         vars.push(("SSL_CERT_FILE".to_string(), BOX_CA_BUNDLE.to_string()));
         vars.push(("REQUESTS_CA_BUNDLE".to_string(), BOX_CA_BUNDLE.to_string()));
     }
-    vars.push((
-        "NODE_EXTRA_CA_CERTS".to_string(),
-        BOX_ROOT_CERTIFICATE.to_string(),
-    ));
+    vars.push(("NODE_EXTRA_CA_CERTS".to_string(), BOX_CAS.to_string()));
     vars
 }
 
@@ -959,10 +1011,10 @@ pub(crate) fn launch_trust_env(root_injected: bool, bundle: bool) -> Vec<(String
 /// sets one of them keeps its own value.
 pub(crate) fn layer_trust_env(
     vars: &mut std::collections::BTreeMap<String, String>,
-    root_injected: bool,
+    any_ca: bool,
     bundle: bool,
 ) {
-    for (name, value) in launch_trust_env(root_injected, bundle) {
+    for (name, value) in launch_trust_env(any_ca, bundle) {
         vars.entry(name).or_insert(value);
     }
 }
@@ -2765,7 +2817,8 @@ mod proxy_env_tests {
             host_row_bound: false,
             bound_ports: std::collections::BTreeSet::new(),
             sealed_deliveries: Vec::new(),
-            root_certificate: None,
+            infrastructure_cas: Vec::new(),
+            host_trusted_cas: Vec::new(),
             ends_with_run: false,
             box_type: None,
             parent: None,
