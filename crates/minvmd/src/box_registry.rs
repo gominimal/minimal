@@ -251,6 +251,14 @@ const KEPT_BOXES_FILE_VERSION: u32 = 1;
 /// restart with an attach to get there through a slow boot.
 pub const HELD_NAME_RECONFIRM_BOUND: Duration = RESUME_ATTACH_BOUND;
 
+/// How long a kept box ([`KEPT_BOXES_FILE`]) may go without a record on
+/// the guest before a reconcile forgets it: long enough for the in-VM
+/// create that a mint precedes to file the box's record, so a create in
+/// flight is never forgotten. A box whose create failed after its mint, an
+/// unused mint, and a box the guest reaped on its own are forgotten at the
+/// first reconcile after it (#3988, #3989).
+pub const KEPT_BOX_RECONCILE_GRACE: Duration = RESUME_ATTACH_BOUND;
+
 /// How long a `host_ip` registration name stands while no box is admitted
 /// under its id ([`BoxRegistry::register_host_ip_box`]). A held
 /// registration ends at its lease's close: a creator that dies between its
@@ -3582,6 +3590,10 @@ pub struct BoxRegistry {
     /// Persisted to [`KEPT_BOXES_FILE`], so a stopped VM's listing still
     /// has the box (NET-152). Shared by every clone.
     kept_boxes: Arc<Mutex<BTreeMap<boxes::BoxId, Option<String>>>>,
+    /// When each kept box was kept, or reloaded at this daemon's start: a
+    /// reconcile forgets a kept box the guest does not list only once
+    /// [`KEPT_BOX_RECONCILE_GRACE`] has passed since. Not persisted.
+    kept_since: Arc<Mutex<BTreeMap<boxes::BoxId, Instant>>>,
     /// The table's change pings: one `()` to every live subscriber whenever
     /// a row lands, goes, or is marked stopped. The host answerer
     /// ([`crate::net::answerer`]) subscribes — a daemon that does not hold
@@ -4134,6 +4146,7 @@ impl Clone for BoxRegistry {
             host_ip_ids: Arc::clone(&self.host_ip_ids),
             unconfirmed_holds: Arc::clone(&self.unconfirmed_holds),
             kept_boxes: Arc::clone(&self.kept_boxes),
+            kept_since: Arc::clone(&self.kept_since),
             table_pings: Arc::clone(&self.table_pings),
             withdrawal_reports: self.withdrawal_reports.clone(),
             withdrawal_reports_rx: Mutex::new(None),
@@ -4187,6 +4200,7 @@ impl BoxRegistry {
             host_ip_ids: Arc::new(Mutex::new(HostIpIds::default())),
             unconfirmed_holds: Arc::new(Mutex::new(BTreeMap::new())),
             kept_boxes: Arc::new(Mutex::new(BTreeMap::new())),
+            kept_since: Arc::new(Mutex::new(BTreeMap::new())),
             table_pings: Arc::new(Mutex::new(Vec::new())),
             withdrawal_reports: reports,
             withdrawal_reports_rx: Mutex::new(Some(reports_rx)),
@@ -4452,6 +4466,13 @@ impl BoxRegistry {
         // A kept box is no hold: nothing expires it. It stands until the
         // box's destroy retires it.
         *self.kept_box_set() = read_kept_boxes_file(&path.with_file_name(KEPT_BOXES_FILE));
+        {
+            let kept: Vec<boxes::BoxId> = self.kept_box_set().keys().copied().collect();
+            let mut since = self.kept_since_set();
+            for box_id in kept {
+                since.insert(box_id, now);
+            }
+        }
         {
             // BEP-043: a reloaded id is held for the collision check, and a
             // reloaded credentialed id is revoked at its box's destroy.
@@ -4808,8 +4829,62 @@ impl BoxRegistry {
             }
         };
         if added {
+            let now = self.now();
+            self.kept_since_set().insert(box_id, now);
             self.persist_kept_boxes();
         }
+    }
+
+    /// When each kept box was kept ([`Self::kept_since`]'s field), locked.
+    fn kept_since_set(&self) -> MutexGuard<'_, BTreeMap<boxes::BoxId, Instant>> {
+        self.kept_since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Forgets each kept box that `guest`, the guest's whole box list, does
+    /// not hold and that was kept at least [`KEPT_BOX_RECONCILE_GRACE`] ago:
+    /// a create that failed after its mint, an unused mint, or a box the
+    /// guest reaped on its own (#3988, #3989). A stopped box is still on the
+    /// guest's list, so it stays. Answers how many it forgot.
+    fn forget_kept_boxes_the_guest_lacks(
+        &self,
+        guest: &BTreeMap<boxes::SessionId, boxes::BoxState>,
+    ) -> usize {
+        let now = self.now();
+        let gone: Vec<boxes::BoxId> = {
+            let since = self.kept_since_set();
+            self.kept_box_set()
+                .keys()
+                .filter(|box_id| !guest.contains_key(box_id))
+                .filter(|box_id| {
+                    since.get(box_id).is_none_or(|kept| {
+                        now.saturating_duration_since(*kept) >= KEPT_BOX_RECONCILE_GRACE
+                    })
+                })
+                .copied()
+                .collect()
+        };
+        if gone.is_empty() {
+            return 0;
+        }
+        {
+            let mut kept = self.kept_box_set();
+            let mut since = self.kept_since_set();
+            for box_id in &gone {
+                kept.remove(box_id);
+                since.remove(box_id);
+            }
+        }
+        for box_id in &gone {
+            tracing::info!(
+                session = %box_id,
+                "forgot a kept box the guest does not list: its create failed, its id went \
+                 unused, or the guest removed it"
+            );
+        }
+        self.persist_kept_boxes();
+        gone.len()
     }
 
     /// Writes the kept boxes to [`KEPT_BOXES_FILE`] beside the persisted
@@ -7420,6 +7495,8 @@ impl BoxRegistry {
         // box kept.
         if let Some(owner) = owner {
             let kept = self.kept_box_set().insert(owner, Some(name.to_owned()));
+            let now = self.now();
+            self.kept_since_set().entry(owner).or_insert(now);
             if kept.flatten().as_deref() != Some(name) {
                 self.persist_kept_boxes();
             }
@@ -8301,6 +8378,7 @@ impl BoxRegistry {
         if end == minimald_rpc::HostIpBoxEnd::Destroyed
             && self.kept_box_set().remove(&session_id).is_some()
         {
+            self.kept_since_set().remove(&session_id);
             self.persist_kept_boxes();
         }
         // BEP-043: the destroy of a host_ip box with a credentialed lane
@@ -8377,6 +8455,9 @@ impl BoxRegistry {
         mark: HostIpAdmitMark,
         trigger: HostIpReconcileTrigger,
     ) -> HostIpReconcile {
+        // Independent of the resident set: a kept box the guest does not
+        // list goes, whatever else the reconcile finds (#3988, #3989).
+        self.forget_kept_boxes_the_guest_lacks(guest);
         let mut outcome = HostIpReconcile::default();
         // The boxes the guest destroyed, each with whether its rules
         // declared a credentialed upstream: their registration names go,
@@ -12164,6 +12245,48 @@ mod tests {
     /// NET-148, NET-152: a VM's persisted box records read without a daemon
     /// — each box's name and id — and a file of another version, or one that
     /// does not parse, reads as no boxes and is left exactly as it was.
+    /// #3988, #3989: a reconcile forgets a kept box the guest does not list,
+    /// once the grace for its create has passed: an unused mint, a create
+    /// that failed after it, or a box the guest removed. A mint whose create
+    /// is in flight, and a box the guest lists, stopped included, stay.
+    #[test]
+    fn a_reconcile_forgets_a_kept_box_the_guest_does_not_list() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let registry = persisted_registry(&dir);
+        let unused = boxes::SessionId::mint();
+        let stopped = boxes::SessionId::mint();
+        let reaped = boxes::SessionId::mint();
+        registry.keep_minted_box(unused);
+        registry.keep_minted_box(stopped);
+        registry.hold_box_name("reaped", Some(reaped));
+        let guest = BTreeMap::from([(stopped, boxes::BoxState::Stopped)]);
+        let reconcile = || {
+            registry.reconcile_host_ip_boxes(
+                &guest,
+                registry.host_ip_admit_mark(),
+                HostIpReconcileTrigger::BoxEvent,
+            )
+        };
+        let ids = || -> BTreeSet<boxes::BoxId> {
+            persisted_box_names(dir.path())
+                .into_iter()
+                .map(|listed| listed.id)
+                .collect()
+        };
+
+        // Inside the grace a create may still be filing the box's record.
+        reconcile();
+        assert_eq!(ids(), BTreeSet::from([unused, stopped, reaped]));
+
+        registry.advance_clock(KEPT_BOX_RECONCILE_GRACE);
+        reconcile();
+        assert_eq!(
+            ids(),
+            BTreeSet::from([stopped]),
+            "the unused mint and the box the guest removed are forgotten; the stopped box stays"
+        );
+    }
+
     /// #3988: a box the in-VM daemon minted an id for, with no row and no
     /// name hold, is kept with no name until its destroy, so a stopped VM's
     /// listing still holds it. A later hold names it, and its destroy ends it.
