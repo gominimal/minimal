@@ -962,17 +962,20 @@ async fn session_delta_rpc_falls_back_to_activation_delta_without_a_repo() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_session(&mut client).await;
+    let req = crate::test_harness::create_session_req("shell-test", "/uwu");
+    let session_id = create_box_from(&mut client, req, Default::default(), false).await;
 
-    // Seed a file before the host launches, so the baseline snapshot
-    // includes it and the in-session edit below reads as `M`. The
-    // empty `.git` marker makes VCS mode decline, not fail.
+    // Seed a file before the box is finalized, as the workspace upload
+    // does, so the baseline snapshot includes it and the in-session edit
+    // below reads as `M`. The empty `.git` marker makes VCS mode decline,
+    // not fail.
     let paths = session_paths(&server, session_id).await;
     let working = paths.working.as_utf8_path();
     tokio::fs::create_dir(working.join(".git")).await.unwrap();
     tokio::fs::write(working.join("seeded.txt"), b"v1")
         .await
         .unwrap();
+    finalize_session(&mut client, session_id).await;
 
     let mut channel = client.open_shell(session_id).await;
     await_echo(&mut channel).await;
@@ -1230,32 +1233,47 @@ async fn session_delta_rpc_reports_vcs_state_for_a_git_workspace() {
     );
 }
 
-/// A box that never launched has no baseline to read its tree against.
-/// When its tree is not a git repository either, the RPC answers
-/// `Unchecked` with the tree and that reason, never an error, and the
-/// client gates the removal on it.
+/// A box started detached and never attached has its baseline from
+/// finalize, so its tree reads against the files it was created with even
+/// though no host ever launched. Stopped and unchanged, it reads clean, and
+/// a plain `min box rm` removes it. A change made with no host, as `min box
+/// exec` makes one, reads as changed. Before the baseline moved to
+/// finalize, such a box whose tree is not a git repository answered
+/// `Unchecked`, and `min box rm` refused it without `--force`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn session_delta_rpc_names_why_a_never_launched_box_is_unchecked() {
+async fn session_delta_rpc_reads_a_never_attached_box_against_its_creation() {
     use minimald_rpc::{SessionDelta, SessionDeltaRequest, SessionDeltaResponse};
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    // Configured but never attached: no host was minted, and no baseline
-    // was recorded.
+    // Finalized but never attached: no host was minted.
     let session_id = create_session(&mut client).await;
-    let paths = session_paths(&server, session_id).await;
+    stop_box(&mut client, session_id).await;
 
-    let resp = client
-        .call::<SessionDelta>(&SessionDeltaRequest { id: session_id })
-        .await;
+    let delta = async |client: &mut TestClient| {
+        client
+            .call::<SessionDelta>(&SessionDeltaRequest { id: session_id })
+            .await
+    };
     assert_eq!(
-        resp,
-        SessionDeltaResponse::Unchecked {
-            path: paths.working.as_utf8_path().to_string(),
-            error: "it is not a git repository, and there is no readable record \
-                    of the files from when the box started"
-                .to_owned(),
-        }
+        delta(&mut client).await,
+        SessionDeltaResponse::ChangedSinceActivation { rows: vec![] },
+        "an unchanged never-attached box reads clean"
+    );
+
+    let paths = session_paths(&server, session_id).await;
+    tokio::fs::write(
+        paths.working.as_utf8_path().join("made-by-exec.txt"),
+        b"no host ran",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        delta(&mut client).await,
+        SessionDeltaResponse::ChangedSinceActivation {
+            rows: vec!["A made-by-exec.txt".to_owned()]
+        },
+        "a change made with no host reads as changed"
     );
 }
 
@@ -1284,12 +1302,16 @@ async fn session_delta_rpc_reads_a_stopped_box_against_its_first_launch() {
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    let session_id = create_until_stopped_session(&mut client).await;
+    let req = crate::test_harness::create_session_req("shell-test", "/uwu");
+    let session_id =
+        create_box_from(&mut client, until_stopped(req), Default::default(), false).await;
     let paths = session_paths(&server, session_id).await;
     let working = paths.working.as_utf8_path().as_std_path().to_path_buf();
+    // Seeded before finalize, as the workspace upload is.
     tokio::fs::write(working.join("seeded.txt"), b"v1")
         .await
         .unwrap();
+    finalize_session(&mut client, session_id).await;
 
     let mut channel = client.open_shell(session_id).await;
     await_echo(&mut channel).await;
