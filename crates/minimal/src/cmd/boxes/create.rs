@@ -2043,8 +2043,10 @@ pub(crate) fn session_loadout_mode_and_diagnostics(
 }
 
 /// The loadout mode of the box `min task run` creates for task `task` in
-/// the project at `project`: its `[tasks.<task>]` entry, or the bare task
-/// entry when the project declares none. A task takes no `--loadout`.
+/// the project at `project`: its task entry, a `[tasks.<task>]` entry or a
+/// `[boxes.<task>]` entry whose type's built-in root is `task` (BCLI-090),
+/// read through its type chain, or the bare task entry when the project
+/// declares none. A task takes no `--loadout`.
 ///
 /// # Errors
 ///
@@ -2059,7 +2061,7 @@ pub(crate) fn task_loadout_mode(
         Some(bytes) => mfile::entry::read_entries(bytes)
             .map_err(|error| ProjectFileInvalid { error })?
             .into_iter()
-            .find(|e| e.name == task && e.box_type.as_deref() == Some(boxes::TASK_BOX_TYPE)),
+            .find(|e| e.name == task && e.root == Some(boxes::TASK_BOX_TYPE)),
         None => None,
     };
     let entry = declared
@@ -2248,12 +2250,11 @@ impl std::error::Error for TaskNetworkUnapplied {}
 /// box does not apply, such as `quic443`. Without it the key is dropped in
 /// silence, and a `quic443 = "block"` runs as `auto`. The layers read are
 /// the ones the entry expands from (BOX-064): the entry's own table,
-/// `[defaults.<type>]` for the entry's type, and the
-/// `[box_types.<t>.defaults]` of each project type in its type chain. The
-/// refusal names the first layer, most specific first, that sets such a
-/// key. `[defaults]` is not read: it applies to every box, and a session
-/// box applies those keys. Such a key in `[defaults]` is still dropped for a
-/// task box without a refusal, and #3671 tracks it.
+/// `[defaults.<type>]` for the entry's type, `[defaults]`, which applies to
+/// every entry, and the `[box_types.<t>.defaults]` of each project type in
+/// its type chain. A key meant for sessions only belongs in
+/// `[defaults.session]`. The refusal names the first layer, most specific
+/// first, that sets such a key.
 ///
 /// This is interim (#3671): the refusal and [`TASK_NETWORK_KEYS`] go when
 /// `task_box_network`/`put_task_spec` carry `quic443`, `bep`, `ingress`
@@ -2294,6 +2295,7 @@ fn refuse_unapplied_task_network(
     if let Some(box_type) = &entry.box_type {
         candidates.push((format!("[defaults.{box_type}]"), &layers.defaults_type));
     }
+    candidates.push(("[defaults]".to_owned(), &layers.defaults));
     candidates.extend(
         type_defaults
             .iter()
@@ -2301,23 +2303,31 @@ fn refuse_unapplied_task_network(
             .filter(|(name, _)| mfile::box_types::builtin(name).is_none())
             .map(|(name, table)| (format!("[box_types.{name}.defaults]"), table)),
     );
-    let unapplied_in = |network: &toml::Table| {
-        network
-            .iter()
-            .find(|(key, _)| {
-                !TASK_NETWORK_KEYS.contains(&key.as_str())
-                    && !mfile::network::FLAT_EGRESS_KEYS
-                        .iter()
-                        .any(|(flat, _)| flat == key)
-            })
-            .map(|(key, value)| (key.clone(), value.clone()))
-    };
-    let Some((layer, (key, value))) = candidates.iter().find_map(|(layer, table)| {
-        network_in(table)
-            .as_ref()
-            .and_then(unapplied_in)
-            .map(|found| (layer.clone(), found))
-    }) else {
+    // gominimal/arch#188: `mode = "none"` clears the `ingress` that a less
+    // specific layer sets, so that `ingress` never reaches the box and is
+    // not refused.
+    let mut ingress_cleared = false;
+    let mut found = None;
+    for (layer, table) in &candidates {
+        let Some(network) = network_in(table) else {
+            continue;
+        };
+        let unapplied = network.iter().find(|(key, _)| {
+            !TASK_NETWORK_KEYS.contains(&key.as_str())
+                && !mfile::network::FLAT_EGRESS_KEYS
+                    .iter()
+                    .any(|(flat, _)| flat == key)
+                && !(ingress_cleared && key.as_str() == "ingress")
+        });
+        if let Some((key, value)) = unapplied {
+            found = Some((layer.clone(), (key.clone(), value.clone())));
+            break;
+        }
+        if network.get("mode").and_then(toml::Value::as_str) == Some("none") {
+            ingress_cleared = true;
+        }
+    }
+    let Some((layer, (key, value))) = found else {
         return Ok(());
     };
     let remedy = if key == "quic443" {

@@ -23335,6 +23335,51 @@ fn sealed_task_run_prints_nothing_about_loadouts() {
     );
 }
 
+// BCLI-090, BOX-171: an entry of a project Box Type that extends `task`
+// takes its `loadout_mode` from its own table and from its type's
+// defaults, read through the type chain, as a `[tasks.<name>]` entry does.
+// `min task run` and `min box start` share this selection (`run_entry`).
+// Without one, the entry keeps the `task` root's `sealed` default.
+#[test]
+fn task_type_entry_takes_its_loadout_mode() {
+    let (project, _config, global) = loadout_project(
+        "[box_types.ci]\nextends = \"task\"\n\n\
+         [box_types.ci-open]\nextends = \"task\"\n\n\
+         [box_types.ci-open.defaults]\nloadout_mode = 'open'\n\n\
+         [boxes.by-entry]\ntype = \"ci\"\necho = 'x'\nloadout_mode = 'open'\n\n\
+         [boxes.by-type]\ntype = \"ci-open\"\necho = 'x'\n\n\
+         [boxes.sealed]\ntype = \"ci\"\necho = 'x'\n",
+        "",
+        &[("default.toml", "packages = [\"zellij\"]\n")],
+    );
+    let root = utf8(&project);
+    let line = |task: &str| {
+        task::task_activation_inputs(
+            &global,
+            &root,
+            task,
+            false,
+            false,
+            boxes::core::policy::UserPolicy::default(),
+        )
+        .unwrap_or_else(|e| panic!("{task}: {e:#}"))
+        .loadouts_line()
+    };
+    for task in ["by-entry", "by-type"] {
+        assert_eq!(
+            line(task).as_deref(),
+            Some("Applying loadouts: default"),
+            "{task}: an open entry takes its default loadouts"
+        );
+        assert_eq!(
+            crate::task_loadout_mode(&root, task).expect("the mode reads"),
+            mfile::expand::LoadoutMode::Open,
+            "{task}"
+        );
+    }
+    assert_eq!(line("sealed"), None, "the task root's sealed default");
+}
+
 // BOX-175: a sealed box reads no loadout that `default_loadouts` names,
 // and not the `default` loadout either, so a broken or missing one does
 // not fail it. An open box reads them, and fails on the broken one.

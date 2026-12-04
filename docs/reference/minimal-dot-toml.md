@@ -346,7 +346,9 @@ type's `defaults`, its `network` among them. So `min session start` and
 `min task run` and `min box start` run an entry whose type extends `task`.
 A task's box takes the `packages` of its type's `defaults` and the
 `network` keys that a task box applies, as `min task run` in the CLI
-reference says. It takes its `timeout` from its own entry table, as
+reference says. Another `network` key in a layer the task expands from,
+`[defaults]` included, refuses its run with exit code 3, so put a key meant
+only for sessions in `[defaults.session]`. A task takes its `timeout` from its own entry table, as
 [`timeout`](#timeout) says.
 `min box start` refuses an entry of another built-in type, or of a type
 that extends one, with exit code 2. An entry whose type does not resolve,
