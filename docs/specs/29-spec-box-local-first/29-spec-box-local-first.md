@@ -659,6 +659,38 @@ After this ships, a developer on a stock install with no identity plane runs ses
   verify:   cargo nextest run -p minimal project_egress_reads_the_type_chain_defaults
   <!-- Before this, the create read only `[defaults]`, `[defaults.<type>]` and the entry for `network`, so a project Box Type's egress reached the spec and its projection (BOX-071) but not the box. A selected loadout sets no `network` key (BOX-167). -->
 
+- **BOX-239** WHEN an entry is expanded THE SYSTEM SHALL accept in `network.uses` a list of names of the Service Library's services, and merge `uses` like the other `network` keys. The `uses` of a more specific layer is the whole list, and `uses = []` drops the list.
+  tier:     T0
+  verify:   cargo nextest run -p minimal network_uses_merges_as_a_network_key
+  <!-- gominimal/arch#209, Named services: the library is `boxes::core::services`, and BEP-079's `--service` copies its stored-secret entries into rules. -->
+  - IF `network.uses` is not a list of names, or names a service that the library does not hold, THEN THE SYSTEM SHALL fail with exit 3, naming `network.uses`, the name and the library's services.
+    tier:   T0
+    verify: cargo nextest run -p mfile network_uses_names_library_services
+
+- **BOX-240** WHEN a box is created THE SYSTEM SHALL resolve the box's `network.uses` once, after every layer and every egress flag, by adding each host of each named service's host set to the box's `egress.allow_dns_hosts`, after the names already there, unless that list already holds the name in any letter case or with a trailing dot. A service's host set is its own hosts, the host of each authority of its stored secret, and, for a deep module's secret, the module's hosts.
+  tier:     T0
+  verify:   cargo nextest run -p minimal session_start_takes_the_hosts_of_the_services_it_uses task_box_network_resolves_the_services_it_uses session_effective_egress_resolves_the_entry_services
+  - WHERE the box's network mode is `host_ip` and the box has no `egress`, so that its egress admits every name, THE SYSTEM SHALL leave `egress.allow_dns_hosts` as it is.
+    tier:   T0
+    verify: cargo nextest run -p minimal resolve_services_adds_each_missing_host_once
+  - WHERE the box's network mode is `none`, or `--deny-all-egress` is on the creating command, THE SYSTEM SHALL leave `egress.allow_dns_hosts` without the hosts of any service.
+    tier:   T0
+    verify: cargo nextest run -p minimal resolve_services_adds_each_missing_host_once session_effective_egress_resolves_the_entry_services
+  - THE SYSTEM SHALL store the box's spec without `network.uses`, so that the projection (BOX-071) reads the resolved hosts from `egress.allow_dns_hosts`.
+    tier:   T0
+    verify: cargo nextest run -p minimal session_start_takes_the_hosts_of_the_services_it_uses
+
+- **BOX-241** WHEN a box-creating command carries `--allow-service <name>` THE SYSTEM SHALL add the host set of that service to the box's egress as `--allow-dns-hosts` adds each of its hosts, and derive no secret grant from it.
+  tier:     T0
+  verify:   cargo nextest run -p minimal allow_service_writes_out_the_host_set
+  - IF `--allow-service` names a service that the library does not hold, or comes with `--deny-all-egress`, THEN THE SYSTEM SHALL refuse the command as a usage error, exit 2, listing the library's services for an unknown name.
+    tier:   T0
+    verify: cargo nextest run -p minimal allow_service_writes_out_the_host_set
+
+- **BOX-242** WHEN `min box spec <entry>` renders an entry that `uses` a service THE SYSTEM SHALL render the hosts BOX-240 adds in `network.egress`, never `network.uses`, and name as the source of each added host the service and the table that set `uses`.
+  tier:     T0
+  verify:   cargo nextest run -p minimal box_spec_entry_shows_the_hosts_each_service_added
+
 - **BOX-179** WHEN an entry is expanded THE SYSTEM SHALL write into each table of the expanded spec's `lifecycle_hooks` a `declared_by` table naming who declared the hook: `{ kind = "loadout", name = "<loadout name>" }` for a hook that a selected loadout declares, and `{ kind = "project" }` with no host path for a hook that the project's `minimal.toml` declares in any of its layers (`[defaults]`, `[defaults.<type>]`, a project Box Type's defaults, or the entry), keeping one table for each declaration, so a hook that two declarers declare appears once for each.
   tier:     T0
   verify:   cargo nextest run -p mfile expanded_lifecycle_hooks_carry_declared_by

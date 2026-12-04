@@ -1159,6 +1159,11 @@ const NETWORK_KEYS: &[SectionKey] = &[
     ("ingress", ANY),
     ("mode", ANY),
     ("quic443", KeyShape::Str),
+    // gominimal/arch#209 (Named services): the Service Library names a box
+    // uses. `min` resolves them on the client and removes the key, so no
+    // stored spec carries it. `crate::network::canonicalize` checks each
+    // name against the library.
+    ("uses", KeyShape::StrList),
     ("vpn_network_names", KeyShape::StrList),
 ];
 
@@ -1627,11 +1632,14 @@ mod tests {
                 .unwrap();
             for (key, shape) in *keys {
                 // A stored spec never carries a flat egress key. The test
-                // below checks that a read refuses one.
+                // below checks that a read refuses one. Nor does it carry
+                // `uses`: min resolves it into `egress` before the create
+                // (gominimal/arch#209).
                 if *section == "network"
-                    && crate::network::FLAT_EGRESS_KEYS
-                        .iter()
-                        .any(|(flat, _)| flat == key)
+                    && (*key == "uses"
+                        || crate::network::FLAT_EGRESS_KEYS
+                            .iter()
+                            .any(|(flat, _)| flat == key))
                 {
                     continue;
                 }

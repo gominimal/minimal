@@ -489,6 +489,14 @@ fn session_delta_response_round_trips() {
     assert_eq!(round_trip(&unavailable), unavailable);
     let json = serde_json_lenient::to_string(&unavailable).unwrap();
     assert!(json.contains(r#""kind":"unavailable""#), "got: {json}");
+
+    let unchecked = SessionDeltaResponse::Unchecked {
+        path: "/state/boxes/x/tree/secret".to_string(),
+        error: "permission denied".to_string(),
+    };
+    assert_eq!(round_trip(&unchecked), unchecked);
+    let json = serde_json_lenient::to_string(&unchecked).unwrap();
+    assert!(json.contains(r#""kind":"unchecked""#), "got: {json}");
 }
 
 #[test]

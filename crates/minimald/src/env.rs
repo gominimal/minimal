@@ -1822,6 +1822,16 @@ impl BoxChannel {
             Ok(Some(v)) => v,
         };
 
+        // inbox#602: the task comes from the box's own minimal.toml, which
+        // anything in the box can edit, and no policy judged its patches. Only
+        // entries under `~/`, the session's home, are mounted.
+        if let Err(refusal) =
+            crate::task_patches::refuse_patches_outside_home(task_name, &task.patch)
+        {
+            let _ = writeln!(stream, "error: {refusal}");
+            return relay_refusal_exit(stream, relays, task_name, EXIT_CONFIG);
+        }
+
         // BCLI-010 (T62): the laptop refuses an argument that is not valid
         // UTF-8 before the task runs, so the in-box run does as well.
         if relays && request.invalid_arg {
@@ -6052,6 +6062,81 @@ exit $rc
                 .filter(|l| l.contains("port=3131"))
                 .all(|l| !l.contains("telemetry=\"opt-out\"")),
             "the plain request's lines carry no opt-out mark: {logged}"
+        );
+    }
+
+    /// An in-box `min task run` refuses a task whose patch entry is not under
+    /// `~/` before it reaches the session, with exit 3 for a helper that
+    /// relays it, and lets a `~/` entry and a task with no patches through to
+    /// the session, which is gone in this harness (inbox#602). An entry the
+    /// box adds to its own minimal.toml after the channel started is refused
+    /// the same way, since each run reads the file again.
+    #[tokio::test]
+    async fn in_box_run_refuses_a_patch_outside_home() {
+        let repo = tempdir().unwrap();
+        let fakepkgs = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../mctx/testdata/fakepkgs")
+            .canonicalize()
+            .unwrap();
+        let manifest = format!(
+            "[upstream]\ndir = {:?}\n\n\
+             [tasks.abs]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\
+             patch.dir.\"/etc\" = \"read-only\"\n\n\
+             [tasks.home]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\
+             patch.dir.\"~/.cache/tool\" = \"read-write\"\n\n\
+             [tasks.plain]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n",
+            fakepkgs.display().to_string()
+        );
+        std::fs::write(repo.path().join("minimal.toml"), &manifest).unwrap();
+        let (_state, _rootfs, _cwd, mut chan, _sender) = setup_channel_in(
+            crate::box_actor::WeakBoxHandle::dangling(),
+            "web",
+            repo.path(),
+        );
+        let refusal = "error: refused task 'abs': its `patch.dir` entry `/etc` is not under \
+                       `~/`, the session's home, and a task may patch in only paths there; a \
+                       loadout copies host files in at activation, not as a live mount";
+        for (line, want) in [
+            ("run%abs", vec![refusal.to_string()]),
+            (
+                "run%/workbench\x1eabs\x1e",
+                vec![refusal.to_string(), "exit:3".to_string()],
+            ),
+            ("run%home", vec!["error: session is gone".to_string()]),
+            ("run%plain", vec!["error: session is gone".to_string()]),
+        ] {
+            let (mut ours, theirs) = UnixStream::pair().unwrap();
+            #[expect(
+                clippy::large_futures,
+                reason = "the handle future carries the harness's whole channel; the test awaits \
+                          it to completion"
+            )]
+            chan.handle(line, &mut ours).await;
+            drop(ours);
+            assert_eq!(read_lines(&theirs), want, "{line}");
+        }
+
+        std::fs::write(
+            repo.path().join("minimal.toml"),
+            format!("{manifest}patch.file.\"/run/x.sock\" = \"read-only\"\n"),
+        )
+        .unwrap();
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        #[expect(
+            clippy::large_futures,
+            reason = "the handle future carries the harness's whole channel; the test awaits it \
+                      to completion"
+        )]
+        chan.handle("run%plain", &mut ours).await;
+        drop(ours);
+        let lines = read_lines(&theirs);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with(
+                "error: refused task 'plain': its `patch.file` entry `/run/x.sock` is not \
+                 under `~/`"
+            ),
+            "{lines:?}"
         );
     }
 
