@@ -1757,6 +1757,86 @@ impl std::fmt::Display for UnknownRootRefusal {
 
 impl std::error::Error for UnknownRootRefusal {}
 
+/// The refusal of a create whose spec names a type built on another
+/// built-in type than the creating verb's (BOX-001). The record takes the
+/// spec's type, so without this check a `session` create could file a
+/// box of the `task` root, or the reverse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerbRootRefusal {
+    /// The type the spec names.
+    pub(crate) box_type: String,
+    /// The built-in type the spec's type is built on.
+    pub(crate) root: &'static str,
+    /// The built-in type of the creating verb.
+    pub(crate) verb_type: &'static str,
+    /// The entry the spec names, when it names one.
+    pub(crate) entry: Option<String>,
+}
+
+impl VerbRootRefusal {
+    /// The exit code of the refusal: 3, a configuration error, as for the
+    /// other refusals of a spec at admission.
+    pub(crate) const EXIT_CODE: i32 = RootConstraintRefusal::EXIT_CODE;
+
+    /// The exit code of the refusal.
+    pub(crate) fn exit_code(&self) -> i32 {
+        Self::EXIT_CODE
+    }
+}
+
+impl std::fmt::Display for VerbRootRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            box_type,
+            root,
+            verb_type,
+            entry,
+        } = self;
+        let kind = if box_type == root {
+            format!("the built-in type `{root}`")
+        } else {
+            format!("the type `{box_type}`, which extends the built-in type `{root}`")
+        };
+        write!(
+            f,
+            "The box spec names {kind}, and this command creates `{verb_type}` boxes. \
+             No box was created."
+        )?;
+        let entry = entry.as_deref().unwrap_or("<entry>");
+        match *root {
+            boxes::SESSION_BOX_TYPE => write!(
+                f,
+                " Run `min session start {entry}` to start a box of that type."
+            ),
+            boxes::TASK_BOX_TYPE => {
+                write!(f, " Run `min task run {entry}` to run a box of that type.")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for VerbRootRefusal {}
+
+/// The refusal of a create whose spec's type is built on another built-in
+/// type than `verb_type`, the creating verb's (BOX-001, BOX-160). `None`
+/// when the roots match, when `verb_type` is not a built-in type, and when
+/// the spec names no built-in root, which [`root_constraint_refusal`]
+/// refuses.
+fn verb_root_refusal(spec: &serde_json_lenient::Value, verb_type: &str) -> Option<VerbRootRefusal> {
+    let verb_root = mfile::box_types::builtin(verb_type)?;
+    let (box_type, root) = spec_type_root(spec, verb_type).ok()?;
+    (root != verb_root).then(|| VerbRootRefusal {
+        box_type,
+        root,
+        verb_type: verb_root,
+        entry: spec
+            .get("entry")
+            .and_then(serde_json_lenient::Value::as_str)
+            .map(str::to_owned),
+    })
+}
+
 /// Why the admission check of BOX-160 refuses a create.
 #[derive(Debug)]
 enum AdmissionRootRefusal {
@@ -2021,11 +2101,14 @@ fn first_excluded(
 /// key and under each section that carries it. The check reads the spec
 /// and never changes it.
 ///
-/// A spec with no `box.type` is of `verb_type`, the type the creating
-/// verb files the box under. The daemon files the record under
-/// `verb_type` whatever `box.type` says, so the spec is also checked
-/// against the constraints of `verb_type`. A spec cannot pass as one type
-/// and be filed as another that excludes its values.
+/// A spec with no `box.type` is of `verb_type`: the creating verb's type
+/// for a create, and the record's type for a start from a stored spec
+/// ([`stored_spec_root_refusal`]). When `verb_type` is a built-in type
+/// whose root differs from the spec's, the spec is also checked against
+/// the constraints of `verb_type`, so a spec cannot pass as one type and
+/// run as another that excludes its values. A create files the record
+/// under the spec's type, and refuses a spec whose root is not the
+/// creating verb's ([`verb_root_refusal`]) after this check.
 ///
 /// # Errors
 ///
@@ -5111,6 +5194,27 @@ impl BoxManager {
             }
             Some(Ok(())) | None => {}
         }
+        // BOX-001: the record takes the spec's type, so a spec whose type is
+        // built on another built-in type than the creating verb's is
+        // refused, before the record exists.
+        if let Some(refusal) = spec
+            .as_ref()
+            .and_then(|spec| verb_root_refusal(spec, verb_type))
+        {
+            span.record("refusal", tracing::field::display(&refusal));
+            tracing::info!(
+                session_name,
+                box_type = %refusal.box_type,
+                root = refusal.root,
+                verb_type = refusal.verb_type,
+                exit_code = refusal.exit_code(),
+                "refused a create: the box spec's type is built on another built-in type than the creating verb's"
+            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                refusal,
+            ));
+        }
         // BOX-071: the daemon recomputes the projection digest from the
         // spec it received, and the record stores it beside the client's.
         // The daemon's key is its own: a client that sends it has it
@@ -7766,6 +7870,85 @@ mod create_stamp_tests {
             };
             assert!(!entry.is_of_type_noun(other), "{entry:?}");
         }
+    }
+
+    /// BOX-001: a create whose spec's type is built on another built-in
+    /// type than the creating verb's is refused with exit 3, and files no
+    /// record. A spec whose root is the verb's is accepted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_refuses_a_spec_rooted_at_another_verbs_type() {
+        let (_state, _cache, mngr) = manager().await;
+        let spec = |box_type: &str, root: Option<&str>| {
+            let mut spec = serde_json_lenient::json!({
+                "v": 0,
+                "entry": "check",
+                "box": {"type": box_type},
+                "install": {"packages": []},
+                "network": {"mode": "host_ip"},
+            });
+            if let Some(root) = root {
+                spec["type"] = serde_json_lenient::json!({"root": root});
+            }
+            spec
+        };
+        for (name, verb, box_type, root, message) in [
+            (
+                "task-as-session",
+                minimald_rpc::CreatingVerb::Session,
+                "task",
+                None,
+                "The box spec names the built-in type `task`, and this command creates \
+                 `session` boxes. No box was created. Run `min task run check` to run a box \
+                 of that type.",
+            ),
+            (
+                "ci-as-session",
+                minimald_rpc::CreatingVerb::Session,
+                "ci",
+                Some("task"),
+                "The box spec names the type `ci`, which extends the built-in type `task`, \
+                 and this command creates `session` boxes. No box was created. Run \
+                 `min task run check` to run a box of that type.",
+            ),
+            (
+                "netsess-as-task",
+                minimald_rpc::CreatingVerb::Task,
+                "netsess",
+                Some("session"),
+                "The box spec names the type `netsess`, which extends the built-in type \
+                 `session`, and this command creates `task` boxes. No box was created. Run \
+                 `min session start check` to start a box of that type.",
+            ),
+        ] {
+            let mut config = config(name, "/home/dev/proj");
+            config.creating_verb = verb;
+            let err = mngr
+                .create_box_with_spec(config, Some(spec(box_type, root)), None, None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{name}");
+            let refusal = err
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<VerbRootRefusal>())
+                .unwrap_or_else(|| panic!("{name}: a verb root refusal: {err}"));
+            assert_eq!(refusal.exit_code(), 3);
+            assert_eq!(refusal.to_string(), message, "{name}");
+            assert!(
+                mngr.get_record(BoxKeyPredicate::Name(name.to_string()))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{name}: a refused create files no record"
+            );
+        }
+
+        let mut config = config("ci-as-task", "/home/dev/proj");
+        config.creating_verb = minimald_rpc::CreatingVerb::Task;
+        let id = mngr
+            .create_box_with_spec(config, Some(spec("ci", Some("task"))), None, None)
+            .await
+            .expect("a spec rooted at the verb's type is accepted");
+        assert_eq!(record(&mngr, id).await.box_type.as_deref(), Some("ci"));
     }
 
     /// BOX-001: the record holds the project root the client resolved, not
