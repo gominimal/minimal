@@ -355,19 +355,19 @@ A session entry applies these keys:
 | `timeout` | How long the box runs before Minimal ends it. See [`timeout`](#timeout). It applies only with `lifetime = "until_complete"` |
 | `network` | The box's network mode and its egress and ingress rules. See [`[defaults]`](#defaults) |
 | `secrets` | Variables whose sealed values come from the credential broker or your secret store. See [`min secret`](./cli-min.md#secret-set-secret-list-and-secret-rm) |
+| `exec_enabled` | `false` stops `min box exec` from running a command in the box. It can also go under `[io]` |
 | `file_exports` | Paths in the project, such as `coverage/report.html`, that Minimal copies back from the box when an attach sees the box end. A path cannot leave the project |
 
 A session box always has a terminal, and its first process is its login
 shell. So a session ignores the action keys of a task, such as `exec` and
 `bash`, and the other keys that only a [task](./tasks.md) reads.
 
-A session entry also accepts these keys, but this release does not apply them
-to a session box: `exec_enabled`, `nesting`, `volumes`, `file_imports`,
-`github_imports`, `otel`, `on_oom`, `restart` and the `[machine]` table. So
-`exec_enabled = false` does not stop `min box exec` on a session box. A
-session start does not refuse such a key yet
-([#4036](https://github.com/gominimal/minimal/issues/4036)), and nothing warns
-about it ([#4035](https://github.com/gominimal/minimal/issues/4035)).
+This release does not apply `nesting`, `volumes`, `file_imports`,
+`github_imports`, `otel`, `on_oom`, `restart` or the `[machine]` table to a
+session box. A session start refuses an entry that sets one of them, flat or
+under its section, and exits with code 3. The error names the key and the
+table that set it. When `[defaults]` sets the key, the error says to move it
+to the tables of the boxes that apply it.
 `min box spec <name>` shows every value of the entry and the layer that set
 it.
 
