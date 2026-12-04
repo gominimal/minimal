@@ -494,6 +494,13 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   - WHEN `min task run <entry>`, `min box run <entry>` or `min box start <entry>` runs an entry whose project Box Type's defaults set `network` THE SYSTEM SHALL send the create request with that network, as BOX-233 states, and the stored spec SHALL carry it.
     tier:   T0
     verify: cargo nextest run -p minimal task_type_entry_run_takes_its_type_network
+  - WHEN `min task run <entry>`, `min box run <entry>` or `min box start <entry>` runs an entry whose project Box Type's defaults set `packages` THE SYSTEM SHALL send those packages with the box's entry, as BOX-064 unions them.
+    tier:   T0
+    verify: cargo nextest run -p minimal task_type_entry_run_takes_its_type_network
+  - IF `min task run`, `min box run` or `min box start` names an entry whose type's built-in root is `task`, and its own table, `[defaults.<type>]` or the defaults of a project Box Type in its type chain set a `network` key other than `mode`, `egress`, `vpn_network_names` and `uses`, THEN THE SYSTEM SHALL fail with exit 3, name the key and the first such table, most specific first, and create nothing.
+    tier:   T0
+    verify: cargo nextest run -p minimal task_type_entry_run_refuses_an_unapplied_type_network_key
+    <!-- unwanted; architecture.md line 1443 and gominimal/minimal#3671: a task box applies only those keys today, so another key the entry expands from is refused rather than dropped. `[defaults]` applies to every box and stays out of the refusal until #3671 -->
   - IF `min task run` or `min box run` names an entry of a `[box_types]` type, and a `[box_types]` type does not resolve, THEN THE SYSTEM SHALL fail with exit 3 and the first such error, as BCLI-089 states for a start, and create nothing.
     tier:   T0
     verify: cargo nextest run -p minimal task_type_entry_run_refuses_a_broken_box_type
@@ -501,6 +508,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     tier:   T0
     verify: cargo nextest run -p mfile boxes_task_entries_read_as_tasks
     verify: cargo nextest run -p minimal task_type_entry_run_refuses_a_broken_box_type
+    verify: cargo nextest run -p minimal task_type_entry_default_without_action_is_refused_as_a_task
     <!-- unwanted; `min init <entry> --type task` appends a `[boxes.<entry>]` entry with no action for the person to fill in, so the entry cannot fail the file's load -->
 
 - **BCLI-030** THE SYSTEM SHALL provide `min session list|start|attach|logs|stop|rm` and `min task run|list|logs|stop|rm` as aliases of the `min box` forms, filtered to the boxes whose type is that type or a type whose built-in root is that type (BOX-059), `min session attach` included (BCLI-032).

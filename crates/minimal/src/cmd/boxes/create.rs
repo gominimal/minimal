@@ -2244,13 +2244,16 @@ impl std::fmt::Display for TaskNetworkUnapplied {
 
 impl std::error::Error for TaskNetworkUnapplied {}
 
-/// Refuses a `network` key that a task's own layers declare and that a
-/// task box does not apply, such as `quic443`. Without it the key is
-/// dropped in silence, and a `quic443 = "block"` runs as `auto`. Only
-/// `[tasks.<name>]` and `[defaults.task]` are read here. A `[defaults]
-/// network` key that a task box does not apply (for example
-/// `quic443 = "block"`) is still dropped for a task box without a
-/// refusal, and #3671 tracks it.
+/// Refuses a `network` key that a task's layers declare and that a task
+/// box does not apply, such as `quic443`. Without it the key is dropped in
+/// silence, and a `quic443 = "block"` runs as `auto`. The layers read are
+/// the ones the entry expands from (BOX-064): the entry's own table,
+/// `[defaults.<type>]` for the entry's type, and the
+/// `[box_types.<t>.defaults]` of each project type in its type chain. The
+/// refusal names the first layer, most specific first, that sets such a
+/// key. `[defaults]` is not read: it applies to every box, and a session
+/// box applies those keys. Such a key in `[defaults]` is still dropped for a
+/// task box without a refusal, and #3671 tracks it.
 ///
 /// This is interim (#3671): the refusal and [`TASK_NETWORK_KEYS`] go when
 /// `task_box_network`/`put_task_spec` carry `quic443`, `bep`, `ingress`
@@ -2260,33 +2263,61 @@ fn refuse_unapplied_task_network(
     file: &toml::Table,
     entry: &mfile::entry::BoxEntry,
 ) -> anyhow::Result<()> {
-    let network_in = |table: Option<&toml::Table>| {
+    let network_in = |table: &toml::Table| {
         table
-            .and_then(|table| table.get("network"))
+            .get("network")
             .and_then(toml::Value::as_table)
             .cloned()
     };
-    // The merge replaces the `network` table whole, so the entry's own
-    // table, when present, is the only one the task box reads.
-    let defaults_task = file
+    let defaults = file
         .get("defaults")
         .and_then(toml::Value::as_table)
-        .and_then(|defaults| defaults.get(boxes::TASK_BOX_TYPE))
-        .and_then(toml::Value::as_table);
-    let (network, layer) = match network_in(Some(&entry.body)) {
-        Some(network) => (network, format!("[{}.{}]", entry.table.key(), entry.name)),
-        None => match network_in(defaults_task) {
-            Some(network) => (network, format!("[defaults.{}]", boxes::TASK_BOX_TYPE)),
-            None => return Ok(()),
-        },
+        .cloned()
+        .unwrap_or_default();
+    let project_types: std::collections::BTreeSet<String> = file
+        .get("box_types")
+        .and_then(toml::Value::as_table)
+        .map(|types| types.keys().cloned().collect())
+        .unwrap_or_default();
+    let layers = mfile::expand::Layers::default().with_file_defaults(
+        &defaults,
+        entry.box_type.as_deref(),
+        &project_types,
+    );
+    let (type_defaults, _) = entry_type_layers(file, entry);
+    // Most specific first. A built-in type's defaults are not in the file,
+    // so they name no layer here.
+    let mut candidates: Vec<(String, &toml::Table)> = vec![(
+        format!("[{}.{}]", entry.table.key(), entry.name),
+        &entry.body,
+    )];
+    if let Some(box_type) = &entry.box_type {
+        candidates.push((format!("[defaults.{box_type}]"), &layers.defaults_type));
+    }
+    candidates.extend(
+        type_defaults
+            .iter()
+            .rev()
+            .filter(|(name, _)| mfile::box_types::builtin(name).is_none())
+            .map(|(name, table)| (format!("[box_types.{name}.defaults]"), table)),
+    );
+    let unapplied_in = |network: &toml::Table| {
+        network
+            .iter()
+            .find(|(key, _)| {
+                !TASK_NETWORK_KEYS.contains(&key.as_str())
+                    && !mfile::network::FLAT_EGRESS_KEYS
+                        .iter()
+                        .any(|(flat, _)| flat == key)
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
     };
-    let unapplied = network.iter().find(|(key, _)| {
-        !TASK_NETWORK_KEYS.contains(&key.as_str())
-            && !mfile::network::FLAT_EGRESS_KEYS
-                .iter()
-                .any(|(flat, _)| flat == key)
-    });
-    let Some((key, value)) = unapplied else {
+    let Some((layer, (key, value))) = candidates.iter().find_map(|(layer, table)| {
+        network_in(table)
+            .as_ref()
+            .and_then(unapplied_in)
+            .map(|found| (layer.clone(), found))
+    }) else {
         return Ok(());
     };
     let remedy = if key == "quic443" {
@@ -2827,8 +2858,9 @@ fn wire_env_vars(
         .transpose()
 }
 
-/// Expands `entry` of the `minimal.toml` in `bytes` over `[defaults]` and
-/// `[defaults.<type>]` (BOX-048, BOX-064), with a legacy `[session]` table
+/// Expands `entry` of the `minimal.toml` in `bytes` over the defaults of
+/// each type in its type chain, `[defaults]` and `[defaults.<type>]`
+/// (BOX-048, BOX-064), with a legacy `[session]` table
 /// read as `[defaults.session]` (BOX-050), and takes the lists the daemon
 /// composes from the expanded spec.
 ///
@@ -2894,9 +2926,13 @@ pub(crate) fn box_entry(
     // loadout gate opens as the start's gate did. Its expansion comes
     // first, so a loadout that conflicts with the project refuses the
     // start before the box exists (BOX-183).
+    //
+    // The lists sent come from an expansion with the type chain's layers
+    // too, so a project Box Type's `defaults.packages` and hooks reach the
+    // box, a task's included (BOX-064, BCLI-090).
+    (layers.type_defaults, layers.type_constraints) = entry_type_layers(&doc, &entry);
     let mut whole = layers.clone();
     whole.loadouts = selected.layers()?;
-    (whole.type_defaults, whole.type_constraints) = entry_type_layers(&doc, &entry);
     whole.host_vars = host_vars(&whole);
     let (mut full, _) = crate::cmd::box_spec::expand_with_store_rules(global, &entry, &mut whole)?;
     // With hooks off (`--no-hooks`), the spec carries no hook.

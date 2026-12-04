@@ -792,7 +792,10 @@ impl From<BoxRunArgs> for RunEntry {
 /// project's `minimal.toml`, when there is one. The check reads nothing
 /// else, so it runs before the run creates anything.
 fn refuse_terminal_entry(file: Option<&mfile::File>, entry: &str) -> Result<(), anyhow::Error> {
-    let is_task = file.is_some_and(|file| file.task(entry).is_some());
+    // A `[boxes.<entry>]` task entry that does not read as a task is no
+    // session either: `declared_task` refuses it with exit 3 (BCLI-090).
+    let is_task = file
+        .is_some_and(|file| file.task(entry).is_some() || file.task_entry_refusal(entry).is_some());
     if is_task || entry != mfile::spec::DEFAULT_SESSION_ENTRY {
         return Ok(());
     }
@@ -3566,8 +3569,9 @@ mod tests {
     }
 
     /// A project whose `[boxes.check]` entry has the type `ci`, which
-    /// extends `task` and sets an egress default.
+    /// extends `task` and sets a package and an egress default.
     const CI_TASK_PROJECT: &str = "[box_types.ci]\nextends = \"task\"\n\n\
+        [box_types.ci.defaults]\npackages = [\"make\"]\n\n\
         [box_types.ci.defaults.network.egress]\nallow_dns_hosts = [\"t.example\"]\n\n\
         [boxes.check]\ntype = \"ci\"\nexec = \"make check\"\n";
 
@@ -3613,6 +3617,12 @@ mod tests {
             let expanded = crate::task_box_entry(&project, "check", true, None)
                 .expect("the entry expands")
                 .expect("the project declares the entry");
+            // BOX-064: the type's default packages reach the task box.
+            assert_eq!(
+                expanded.wire.packages.as_deref(),
+                Some(&["make".to_owned()][..]),
+                "{verb:?}: the type's packages are the box's"
+            );
             put_task_spec(
                 &mut request,
                 "check",
@@ -3660,6 +3670,105 @@ mod tests {
                 .expect("the entry expands")
                 .is_some()
         );
+    }
+
+    // BCLI-090: a `[boxes.default]` task entry with no action is refused as
+    // a task, exit 3, and never as the implicit session's terminal, exit 2.
+    #[test]
+    fn task_type_entry_default_without_action_is_refused_as_a_task() {
+        let (_dir, project) = project_with("[boxes.default]\ntype = \"task\"\n");
+        let file = mfile::File::from_dir_recursive(project.as_std_path()).expect("loads");
+        refuse_terminal_entry(Some(&file), "default").expect("not the implicit session");
+        let error = declared_task(&project, "default").expect_err("no action");
+        assert!(
+            error.downcast_ref::<TaskFileInvalid>().is_some(),
+            "{error:#}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "found a broken minimal.toml while resolving tasks: `[boxes.default]` in \
+             minimal.toml declares a task, and it sets no action. Set one of `exec`, \
+             `bash`, `cmdcmd` or `echo` in `[boxes.default]`."
+        );
+        // A project with no task named `default` keeps the terminal refusal.
+        let (_dir, project) = project_with("[tasks.build]\nexec = \"true\"\n");
+        let file = mfile::File::from_dir_recursive(project.as_std_path()).expect("loads");
+        let error = refuse_terminal_entry(Some(&file), "default").expect_err("a terminal");
+        assert!(
+            error.downcast_ref::<RunNeedsTerminal>().is_some(),
+            "{error:#}"
+        );
+    }
+
+    // BCLI-090, #3671: a network key that a task box does not apply, set in
+    // a layer that a task-rooted project type's entry expands from, refuses
+    // the run with exit 3 and names the layer. `[defaults.task]` is no layer
+    // of a `ci` entry, so it does not refuse one.
+    #[test]
+    fn task_type_entry_run_refuses_an_unapplied_type_network_key() {
+        let ci =
+            "[box_types.ci]\nextends = \"task\"\n\n[boxes.check]\ntype = \"ci\"\nexec = \"true\"\n";
+        for (layer, toml) in [
+            (
+                "[box_types.ci.defaults]",
+                format!("{ci}\n[box_types.ci.defaults.network]\nquic443 = \"block\"\n"),
+            ),
+            (
+                "[defaults.ci]",
+                format!("{ci}\n[defaults.ci.network]\nquic443 = \"block\"\n"),
+            ),
+            (
+                "[box_types.ci.defaults]",
+                "[box_types.base]\nextends = \"task\"\n\n\
+                 [box_types.base.defaults.network]\nquic443 = \"block\"\n\n\
+                 [box_types.ci]\nextends = \"base\"\n\n\
+                 [box_types.ci.defaults.network]\ningress = []\n\n\
+                 [boxes.check]\ntype = \"ci\"\nexec = \"true\"\n"
+                    .to_owned(),
+            ),
+        ] {
+            let (_dir, project) = project_with(&toml);
+            let refusal = box_network(&project, "check", None, &crate::EgressArgs::default())
+                .expect_err("an unapplied key refuses the run");
+            let unapplied = refusal
+                .downcast_ref::<crate::TaskNetworkUnapplied>()
+                .unwrap_or_else(|| panic!("{refusal:#}"));
+            assert_eq!(crate::TaskNetworkUnapplied::EXIT_CODE, 3);
+            let text = unapplied.to_string();
+            assert!(
+                text.starts_with(&format!("{layer} in minimal.toml sets network.")),
+                "{text}"
+            );
+        }
+        let (_dir, project) = project_with(&format!(
+            "{ci}\n[box_types.ci.defaults.network]\nquic443 = \"block\"\n"
+        ));
+        assert_eq!(
+            box_network(&project, "check", None, &crate::EgressArgs::default())
+                .expect_err("refused")
+                .to_string(),
+            "[box_types.ci.defaults] in minimal.toml sets network.quic443, which is not \
+             applied to a task box. Remove network.quic443 from [box_types.ci.defaults], \
+             and set it with `min task run --quic443 block check`."
+        );
+        // A deeper type's key is found under its own table.
+        let (_dir, project) = project_with(
+            "[box_types.base]\nextends = \"task\"\n\n\
+             [box_types.base.defaults.network]\nbep = { }\n\n\
+             [box_types.ci]\nextends = \"base\"\n\n\
+             [boxes.check]\ntype = \"ci\"\nexec = \"true\"\n",
+        );
+        assert_eq!(
+            box_network(&project, "check", None, &crate::EgressArgs::default())
+                .expect_err("refused")
+                .to_string(),
+            "[box_types.base.defaults] in minimal.toml sets network.bep, which is not \
+             applied to a task box. Remove network.bep from [box_types.base.defaults]."
+        );
+        let (_dir, project) =
+            project_with(&format!("{ci}\n[defaults.task.network]\nbep = {{ }}\n"));
+        box_network(&project, "check", None, &crate::EgressArgs::default())
+            .expect("[defaults.task] is no layer of a ci entry");
     }
 
     // BOX-059: with a broken `[box_types]`, a run of an entry of a project
