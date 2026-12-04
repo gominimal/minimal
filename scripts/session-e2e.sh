@@ -8582,7 +8582,7 @@ exit' python3 "$ROOT/scripts/e2e-attach-pty.py" - \
     echo "--- transcript ---"; printf '%s\n' "$miss_out"
     fail
   fi
-  if [[ "$miss_out" != *"min add --session zsh"* ]]; then
+  if [[ "$miss_out" != *"min add --box zsh"* ]]; then
     echo "::error::the fallback notice did not reach the terminal"
     echo "--- transcript ---"; printf '%s\n' "$miss_out"
     fail
@@ -24264,7 +24264,7 @@ proof_a_build_box_fetches_its_source() {
 #     host-side boot log. The attempt never reads the server's SSH banner
 #     either way.
 #
-#   * the build leg (NET-155): `min add --session` of a project-local
+#   * the build leg (NET-155): `min add --box` of a project-local
 #     package whose one web source is a literal address in TEST-NET-2. The
 #     box's rules admit no destination, so the fetch opens no connection.
 #     The build fails, its error names the destination and the box's rules,
@@ -24624,18 +24624,18 @@ attempt=vsock CID $ebr_cid port 2222 refusal=refused at the guest daemon's accep
   # this leg must not see could not appear. Wait it out, as the escape leg does.
   echo "waiting 61 s for the gate's per-source line window for $ebr_node to close"
   sleep 61
-  EBR_EXPECTED="'min add --session $ebr_pkg' fails inside the box, its error names $ebr_build_dst and the egress rules of box e2e-ebr, and the gate writes no line for $ebr_build_dst"
+  EBR_EXPECTED="'min add --box $ebr_pkg' fails inside the box, its error names $ebr_build_dst and the egress rules of box e2e-ebr, and the gate writes no line for $ebr_build_dst"
   ebr_prior="$(ebr_gate_lines "$ebr_node" egress-node-plane-unpinned "$ebr_build_dst" | wc -l)"
   # shellcheck disable=SC2016 # `$?` must reach the box's shell unexpanded.
   ebr_out="$(mnl box exec "$ebr_sid" -- \
-    bash -c "timeout 300 min add --session $ebr_pkg 2>&1; echo min-add-exit=\$?" \
+    bash -c "timeout 300 min add --box $ebr_pkg 2>&1; echo min-add-exit=\$?" \
     2>"$WORK/ebr-build.err")" || {
-    echo "::error::the in-box 'min add --session $ebr_pkg' could not run"
+    echo "::error::the in-box 'min add --box $ebr_pkg' could not run"
     cat "$WORK/ebr-build.err" 2>/dev/null || true
     ebr_fail
   }
   ebr_out="$(printf '%s\n' "$ebr_out" | tr -d '\r')"
-  echo "attempt: 'min add --session $ebr_pkg' inside the deny-all box (web source https://$ebr_build_dst/):"
+  echo "attempt: 'min add --box $ebr_pkg' inside the deny-all box (web source https://$ebr_build_dst/):"
   printf '%s\n' "$ebr_out" | tail -n 20 | sed 's/^/  /'
   ebr_rc="$(printf '%s\n' "$ebr_out" | sed -n 's/^min-add-exit=//p' | tail -n1)"
   if [ -z "$ebr_rc" ] || [ "$ebr_rc" = 0 ]; then
