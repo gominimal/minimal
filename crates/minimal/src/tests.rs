@@ -5302,7 +5302,7 @@ fn decide_workspace_upload_covers_empty_vcs_blueprint_and_headless() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(
         home.path().join(mfile::MFILE_NAME),
-        "[[session.lifecycle_hooks]]\n\
+        "[[defaults.session.lifecycle_hooks]]\n\
          on_activate = { type = \"inline\", value = \"echo hi\" }\n",
     )
     .unwrap();
@@ -5484,7 +5484,7 @@ fn refuse_dropped_hooks_before_create_refuses_the_home_skip() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(
         home.path().join(mfile::MFILE_NAME),
-        "[[session.lifecycle_hooks]]\n\
+        "[[defaults.session.lifecycle_hooks]]\n\
          on_activate = { type = \"inline\", value = \"echo hi\" }\n",
     )
     .unwrap();
@@ -5711,7 +5711,7 @@ fn project_lifecycle_hook_count_detects_declared_hooks() {
     let with_hook = tempfile::tempdir().unwrap();
     std::fs::write(
         with_hook.path().join(mfile::MFILE_NAME),
-        "[[session.lifecycle_hooks]]\n\
+        "[[defaults.session.lifecycle_hooks]]\n\
              on_activate = { type = \"inline\", value = \"echo hi\" }\n",
     )
     .unwrap();
@@ -18618,6 +18618,11 @@ fn seven_loadout_hints(file: &std::path::Path) -> Vec<String> {
 // way.
 #[test]
 fn loadout_0_7_vars_read_as_env_vars_with_hint() {
+    // The grace window's behaviour: past it the legacy spelling is refused
+    // at load, as mfile's legacy tests check, and nothing reads it here.
+    if mfile::legacy::past_grace(mfile::legacy::this_release()) {
+        return;
+    }
     let (project, config, global) = loadout_project(
         "[sessions.default]\nloadout_mode = \"open\"\n",
         "[loadouts]\ndefault_loadouts = ['ed']\n",
@@ -18786,6 +18791,11 @@ fn loadout_0_7_vars_read_as_env_vars_with_hint() {
 // fails to stage after a loadout was read with a hint.
 #[test]
 fn loadout_refusals_carry_earlier_0_7_hints() {
+    // The grace window's behaviour: past it the legacy spelling is refused
+    // at load, as mfile's legacy tests check, and nothing reads it here.
+    if mfile::legacy::past_grace(mfile::legacy::this_release()) {
+        return;
+    }
     let (project, config, global) = loadout_project(
         "[sessions.default]\nloadout_mode = \"open\"\n",
         "",
@@ -18863,6 +18873,11 @@ fn loadout_refusals_carry_earlier_0_7_hints() {
 /// start prints.
 #[tokio::test]
 async fn box_spec_loadout_0_7_vars_read_as_env_vars() {
+    // The grace window's behaviour: past it the legacy spelling is refused
+    // at load, as mfile's legacy tests check, and nothing reads it here.
+    if mfile::legacy::past_grace(mfile::legacy::this_release()) {
+        return;
+    }
     let (_project, global) = spec_project("[sessions.default]\nloadout_mode = \"open\"\n");
     let dir = global.config_dir.clone().unwrap().join("minimal/loadouts");
     std::fs::create_dir_all(&dir).unwrap();
@@ -19011,29 +19026,35 @@ echo = "ok"
     )
     .unwrap();
     let legacy_root = camino::Utf8Path::from_path(legacy.path()).expect("a UTF-8 path");
-    let entry = crate::session_box_entry(legacy_root, None, true)
-        .expect("the legacy table expands")
-        .expect("the implicit default entry");
-    assert_eq!(entry.name, "default");
-    let (legacy_vars, _) = start_from_entry(&mut daemon, "legacy", legacy.path(), entry).await;
-    assert_eq!(legacy_vars, ["EDITOR=vi"]);
-    let legacy_task = crate::task_box_entry(
-        legacy_root,
-        "check",
-        true,
-        &crate::SelectedLoadouts::default(),
-        None,
-    )
-    .expect("the legacy project's task entry expands")
-    .expect("the legacy project declares the task")
-    .wire;
-    let (legacy_task_vars, _) =
-        start_from_entry(&mut daemon, "legacy-check", legacy.path(), legacy_task).await;
-    assert_eq!(
-        legacy_task_vars,
-        Vec::<String>::new(),
-        "a legacy [session] table stays off the task"
-    );
+    // Past the grace window the legacy table is refused, and nothing
+    // expands from it.
+    if mfile::legacy::past_grace(mfile::legacy::this_release()) {
+        assert!(crate::session_box_entry(legacy_root, None, true).is_err());
+    } else {
+        let entry = crate::session_box_entry(legacy_root, None, true)
+            .expect("the legacy table expands")
+            .expect("the implicit default entry");
+        assert_eq!(entry.name, "default");
+        let (legacy_vars, _) = start_from_entry(&mut daemon, "legacy", legacy.path(), entry).await;
+        assert_eq!(legacy_vars, ["EDITOR=vi"]);
+        let legacy_task = crate::task_box_entry(
+            legacy_root,
+            "check",
+            true,
+            &crate::SelectedLoadouts::default(),
+            None,
+        )
+        .expect("the legacy project's task entry expands")
+        .expect("the legacy project declares the task")
+        .wire;
+        let (legacy_task_vars, _) =
+            start_from_entry(&mut daemon, "legacy-check", legacy.path(), legacy_task).await;
+        assert_eq!(
+            legacy_task_vars,
+            Vec::<String>::new(),
+            "a legacy [session] table stays off the task"
+        );
+    }
 
     // A project with two session entries and no `default` cannot pick one.
     // The start fails with the refusal, and sends no entry.
@@ -21404,8 +21425,8 @@ async fn box_spec_path_form_renders_bep_rows() {
     );
 
     let (_project, global) = spec_project(
-        "[session.network.bep]\nsteering = \"proxy_env\"\n\n\
-         [session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:full\"]\n",
+        "[defaults.session.network.bep]\nsteering = \"proxy_env\"\n\n\
+         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:full\"]\n",
     );
     // A `host_ip` box with no egress reaches every host. An `own_ip` box
     // with no egress is refused, as the start refuses it (BEP-008).
@@ -22549,7 +22570,7 @@ async fn box_spec_box_renders_stored_copy() {
     let project = tempfile::tempdir().unwrap();
     std::fs::write(
         project.path().join(mfile::MFILE_NAME),
-        "[session]\npackages = [\"git\"]\n",
+        "[defaults.session]\npackages = [\"git\"]\n",
     )
     .unwrap();
     let root = camino::Utf8Path::from_path(project.path()).unwrap();
@@ -22677,7 +22698,11 @@ async fn rename_box(
 #[tokio::test]
 async fn box_spec_box_shows_record_name_and_origin() {
     let project = tempfile::tempdir().unwrap();
-    std::fs::write(project.path().join(mfile::MFILE_NAME), "[session]\n").unwrap();
+    std::fs::write(
+        project.path().join(mfile::MFILE_NAME),
+        "[defaults.session]\n",
+    )
+    .unwrap();
     let root = camino::Utf8Path::from_path(project.path()).unwrap();
     let (_state, mut global, server) = show_network_daemon().await;
     let elsewhere = tempfile::tempdir().unwrap();
@@ -22723,7 +22748,11 @@ async fn box_spec_box_shows_record_name_and_origin() {
 #[tokio::test]
 async fn box_spec_box_labels_box_name_as_default_request() {
     let project = tempfile::tempdir().unwrap();
-    std::fs::write(project.path().join(mfile::MFILE_NAME), "[session]\n").unwrap();
+    std::fs::write(
+        project.path().join(mfile::MFILE_NAME),
+        "[defaults.session]\n",
+    )
+    .unwrap();
     let root = camino::Utf8Path::from_path(project.path()).unwrap();
     let (_state, mut global, server) = show_network_daemon().await;
     let elsewhere = tempfile::tempdir().unwrap();
