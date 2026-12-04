@@ -105,6 +105,11 @@ pub(super) async fn handle_git_receive(
             }
             Ok(Err(InitError::Failed(e))) => {
                 tracing::warn!(error = %e, "git init failed");
+                let _ = channel
+                    .extended_data(1, INIT_FAILED_NOTICE.as_bytes())
+                    .await;
+                let _ = channel.exit_status(1).await;
+                let _ = channel.eof().await;
                 let _ = channel.close().await;
                 return;
             }
@@ -130,6 +135,11 @@ pub(super) async fn handle_git_receive(
             }
         };
         let hooks_tmp = TempDir::new().unwrap();
+        if let Err(e) = write_checked_configs(hooks_tmp.path(), &repo).await {
+            tracing::warn!(error = %e, "git-receive-pack aborted: writing its hooks failed");
+            let _ = channel.close().await;
+            return;
+        }
         tokio::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -313,8 +323,39 @@ pub(super) const RECEIVE_PACK_ARGV: &str = "git -c receive.denyCurrentBranch=ign
 pub(super) const POST_RECEIVE: &str = r#"#!/bin/sh
                 GIT_DIR_ABS=$(pwd -P)
                 WORK_TREE=$(dirname "$GIT_DIR_ABS")
+                HOOKS=$(cd "$(dirname "$0")" && pwd -P)
                 unset GIT_DIR GIT_WORK_TREE GIT_QUARANTINE_PATH
-                g() { git --git-dir="$GIT_DIR_ABS" --work-tree="$WORK_TREE" "$@"; }
+                # The daemon derived the settings below from the repository's
+                # configuration files as it read them before the push, and
+                # left those bytes here as checked-<file>. Before each git
+                # command the files must still be those bytes (or still be
+                # absent), with the same layout: otherwise they may define a
+                # driver the settings do not cover, and the hook stops. Git
+                # opens them again after this check, so it narrows the window
+                # and cannot close it.
+                hash_of() { (cd / && git hash-object --no-filters --stdin) < "$1"; }
+                same() {
+                    if [ -e "$HOOKS/checked-$1" ]; then
+                        [ -f "$GIT_DIR_ABS/$1" ] && [ ! -L "$GIT_DIR_ABS/$1" ] &&
+                            [ "$(hash_of "$GIT_DIR_ABS/$1")" = "$(hash_of "$HOOKS/checked-$1")" ]
+                    else
+                        [ ! -e "$GIT_DIR_ABS/$1" ] && [ ! -L "$GIT_DIR_ABS/$1" ]
+                    fi
+                }
+                unchanged() {
+                    same config && same config.worktree &&
+                        [ ! -e "$GIT_DIR_ABS/commondir" ] && [ ! -L "$GIT_DIR_ABS/commondir" ] &&
+                        [ -d "$WORK_TREE/.git" ] && [ ! -L "$WORK_TREE/.git" ]
+                }
+                stop() {
+                    echo "remote repository configuration changed during the push; moved refs without checking out" >&2
+                    exit 0
+                }
+                g() {
+                    unchanged || stop
+                    git --git-dir="$GIT_DIR_ABS" --work-tree="$WORK_TREE" "$@"
+                }
+                unchanged || stop
                 # The settings receive-pack was started with (no system or user
                 # configuration, no program the repository names) are in the
                 # environment, so every g below inherits them. A diff never
@@ -383,7 +424,7 @@ pub(super) const POST_RECEIVE: &str = r#"#!/bin/sh
                     # the pushed delta itself and skip every checkout.
                     if ! g diff --quiet $nx --ignore-submodules=all "$old" ||
                         ! g diff --cached --quiet $nx --ignore-submodules=dirty "$old"; then
-                        echo "remote worktree has uncommitted changes; skipping checkout of $branch" >&2
+                        echo "remote worktree differs from the previous tip (with the repository's filters off); skipping checkout of $branch" >&2
                         continue
                     fi
                     g checkout -qf "$branch"
@@ -394,6 +435,17 @@ pub(super) const POST_RECEIVE: &str = r#"#!/bin/sh
                 if [ -n "$detached_moved" ]; then
                     echo "remote worktree HEAD is detached; moved refs without checking out (run git switch <branch> in the session)" >&2
                 fi"#;
+
+/// Leaves the configuration files the push's settings were derived from
+/// ([`BoxRepo::checked_configs`]) in the push's hooks directory, as
+/// `checked-<file>`, for [`POST_RECEIVE`] to compare the repository's
+/// against before each git command it runs.
+async fn write_checked_configs(hooks: &std::path::Path, repo: &BoxRepo) -> std::io::Result<()> {
+    for (rel, bytes) in repo.checked_configs() {
+        tokio::fs::write(hooks.join(format!("checked-{rel}")), bytes).await?;
+    }
+    Ok(())
+}
 
 /// The environment of a push's or fetch's git in the session's repository:
 /// see [`BoxRepo::env`].
@@ -408,13 +460,18 @@ fn pack_drop_env() -> BTreeSet<String> {
     REMOVED_ENV.iter().map(|name| (*name).to_owned()).collect()
 }
 
+/// The line a push leaves on stderr when the workspace's first repository
+/// could not be created; git's own message stays in the daemon's log.
+pub(super) const INIT_FAILED_NOTICE: &str = "session repository not created: git init failed\n";
+
 /// Why a push's workspace got no new repository.
 #[derive(Debug)]
 enum InitError {
     /// The host's git is not one the daemon uses.
     Refused(Refusal),
-    /// `git init` could not be started.
-    Failed(std::io::Error),
+    /// `git init` could not be started, or exited with an error: what went
+    /// wrong, with git's message, for the daemon's log.
+    Failed(String),
 }
 
 /// Creates an empty repository for the first push into a workspace with no
@@ -431,13 +488,29 @@ fn init_if_absent(
         _ => return Ok(()),
     }
     supported().map_err(InitError::Refused)?;
-    let mut init = std::process::Command::new("git");
+    init_with(working, std::process::Command::new("git"))
+}
+
+/// Runs `git` (`init` is added) in `working` with the daemon's settings,
+/// and checks that it succeeded.
+fn init_with(working: &std::path::Path, mut init: std::process::Command) -> Result<(), InitError> {
     init.arg("init").current_dir(working);
     for name in REMOVED_ENV {
         init.env_remove(name);
     }
     init.envs(crate::box_git::init_env());
-    init.output().map(drop).map_err(InitError::Failed)
+    let out = init
+        .output()
+        .map_err(|e| InitError::Failed(format!("git init could not run: {e}")))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(InitError::Failed(format!(
+            "git init exited with {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )))
+    }
 }
 
 /// Checks the session's repository on the blocking pool; `None` when the
@@ -476,7 +549,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        InitError, POST_RECEIVE, RECEIVE_PACK_ARGV, init_if_absent, pack_drop_env, pack_env,
+        InitError, POST_RECEIVE, RECEIVE_PACK_ARGV, init_if_absent, init_with, pack_drop_env,
+        pack_env,
     };
     use crate::box_git::test_fixture::{Hostile, RECEIVE_MARKERS, git_available, plain_git, run};
     use crate::box_git::{BoxRepo, Refusal};
@@ -498,6 +572,9 @@ mod tests {
         std::fs::write(&post_receive, hook).unwrap();
         std::fs::set_permissions(&post_receive, std::fs::Permissions::from_mode(0o755)).unwrap();
         let repo = BoxRepo::open(root).unwrap();
+        for (rel, bytes) in repo.checked_configs() {
+            std::fs::write(hooks.join(format!("checked-{rel}")), bytes).unwrap();
+        }
         let mut script = String::from("#!/bin/sh\n");
         for name in pack_drop_env() {
             script.push_str(&format!("unset {name}\n"));
@@ -573,6 +650,71 @@ mod tests {
         }
     }
 
+    /// A filter added to the repository's configuration after the daemon
+    /// derived its settings (so during the push), and selected for a file
+    /// the push changes, stops the hook before any git command: the ref
+    /// lands, the work tree stays, and no program runs. The control is the
+    /// same hook without the check: its checkout runs the new filter.
+    #[test]
+    fn a_configuration_changed_during_a_push_stops_the_checkout() {
+        if !git_available() {
+            eprintln!("skipping: no git binary in this environment");
+            return;
+        }
+        let guard = "unchanged || stop";
+        assert!(POST_RECEIVE.contains(guard));
+        let control = POST_RECEIVE.replace(guard, "true");
+        for (hook, guarded) in [(POST_RECEIVE, true), (control.as_str(), false)] {
+            let fixture = Hostile::new();
+            let wrapper = receive_pack(fixture.dir.path(), &fixture.root, hook);
+
+            let mark = fixture.dir.path().join("mark");
+            let config = fixture.root.join(".git/config");
+            let mut text = std::fs::read_to_string(&config).unwrap();
+            text.push_str(&format!(
+                "[filter \"late\"]\n\tclean = {m} filter-clean\n\tsmudge = {m} filter-smudge\n",
+                m = mark.display()
+            ));
+            std::fs::write(&config, text).unwrap();
+            let attributes = fixture.root.join(".git/info/attributes");
+            let mut text = std::fs::read_to_string(&attributes).unwrap();
+            text.push_str("a.txt filter=late\n");
+            std::fs::write(&attributes, text).unwrap();
+
+            std::fs::write(fixture.client.join("a.txt"), "v3\n").unwrap();
+            let mut commit = plain_git(&fixture.client);
+            commit.args(["commit", "-q", "-am", "three"]);
+            run(commit);
+            let mut push = plain_git(&fixture.client);
+            push.args(["push", "-q", "--receive-pack"])
+                .arg(&wrapper)
+                .arg(&fixture.root)
+                .arg("main");
+            run(push);
+            let rev = |cwd: &Path, rev: &str| {
+                let mut cmd = plain_git(cwd);
+                cmd.args(["rev-parse", rev]);
+                run(cmd)
+            };
+            assert_eq!(
+                rev(&fixture.root, "main"),
+                rev(&fixture.client, "HEAD"),
+                "the push landed (guarded: {guarded})"
+            );
+            let ran = fixture.ran();
+            if guarded {
+                assert_eq!(
+                    std::fs::read_to_string(fixture.root.join("a.txt")).unwrap(),
+                    "v1\n",
+                    "the work tree stayed"
+                );
+                assert_eq!(ran, Vec::<String>::new());
+            } else {
+                assert!(ran.iter().any(|m| m == "filter-smudge"), "{ran:?}");
+            }
+        }
+    }
+
     /// A push to the checked-out branch while the index stages a different
     /// submodule commit than the old tip records: the hook leaves the
     /// checkout alone, so the staged commit stays, and the push lands. The
@@ -632,6 +774,23 @@ mod tests {
                 "the checkout ran only in the control"
             );
         }
+    }
+
+    /// A `git init` that exits with an error is a failure, with git's
+    /// message for the log, not a repository: the push then says so rather
+    /// than going on to report a workspace with no repository. (The control,
+    /// a `git init` that succeeds, is the test below.)
+    #[test]
+    fn a_failed_git_init_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut failing = std::process::Command::new("/bin/sh");
+        failing.args(["-c", "echo 'fatal: cannot mkdir .git' >&2; exit 128"]);
+        let failed = init_with(dir.path(), failing);
+        assert!(
+            matches!(&failed, Err(InitError::Failed(why)) if why.contains("cannot mkdir")),
+            "{failed:?}"
+        );
+        assert!(!super::INIT_FAILED_NOTICE.contains("cannot mkdir"));
     }
 
     /// The first push into a workspace with no repository creates one only

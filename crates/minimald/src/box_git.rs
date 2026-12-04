@@ -30,6 +30,13 @@
 //!   or grow it in between. Git's listing of it is read up to
 //!   [`MAX_NAME_OUTPUT`], and the overrides it calls for must fit in a
 //!   child's environment ([`MAX_DRIVER_NAME`], [`MAX_OVERRIDE_BYTES`]);
+//! * are bracketed by [`BoxRepo::recheck`], which reads the layout and the
+//!   configuration files again right before and right after each command
+//!   and refuses it (or discards its answer) when they no longer match what
+//!   the overrides were derived from. The box can still change them between
+//!   the last check and git's own read: git opens them by path, and the box
+//!   owns them while it runs, so this narrows the window and cannot close
+//!   it;
 //! * are refused on a host whose git is older than [`MIN_GIT`], which
 //!   ignores `GIT_CONFIG_COUNT` and `GIT_CONFIG_GLOBAL` without an error and
 //!   so would apply the repository's settings again. The version is asked
@@ -234,10 +241,20 @@ pub(crate) enum Refusal {
     ManyNames(&'static str),
     #[error("the host's {0} is older than git {min}", min = min_git())]
     OldGit(String),
-    /// What went wrong is for the daemon's log ([`Self::detail`]): git's
-    /// message names the daemon's paths and may run to several lines.
-    #[error("the repository's configuration could not be read")]
-    Config(String),
+    /// The host's git could not be run, or did not say its version: what
+    /// went wrong is for the daemon's log ([`Self::detail`]).
+    #[error("the host's git could not be run")]
+    HostGit(String),
+    /// The part of the repository (`.git`, `config`, `config.worktree`,
+    /// `info`, `info/attributes`) that could not be read. What went wrong
+    /// is for the daemon's log ([`Self::detail`]): git's message names the
+    /// daemon's paths and may run to several lines.
+    #[error("the repository's {0} could not be read")]
+    Config(&'static str, String),
+    /// The configuration files or the layout changed after the daemon
+    /// derived its overrides from them ([`BoxRepo::recheck`]).
+    #[error("the repository's configuration changed while the daemon used it")]
+    Changed,
 }
 
 /// [`MIN_GIT`] as git writes a version.
@@ -280,33 +297,46 @@ impl Refusal {
             Self::ManyNames(part) => {
                 format!("shorten the long section names in .git/{part} in the session")
             }
-            Self::OldGit(_) => format!(
+            Self::OldGit(_) | Self::HostGit(_) => format!(
                 "ask the host's administrator to install git {} or later",
                 min_git()
             ),
-            Self::Config(_) => {
-                "check that git config --list reads .git/config in the session".to_owned()
+            Self::Config(".git", _) => "check that .git in the session can be read".to_owned(),
+            Self::Config(part, _) if part.starts_with("config") => {
+                format!("check that git config --list --file .git/{part} works in the session")
             }
+            Self::Config(part, _) => format!("check that .git/{part} in the session can be read"),
+            Self::Changed => "try again, with nothing in the session rewriting .git/config \
+                              or .git/config.worktree"
+                .to_owned(),
         }
     }
 
-    /// The daemon-side detail of a [`Refusal::Config`], for the log only.
+    /// The daemon-side detail of a [`Refusal::Config`] or
+    /// [`Refusal::HostGit`], for the log only.
     pub(crate) fn detail(&self) -> Option<&str> {
         match self {
-            Self::Config(detail) => Some(detail.as_str()),
+            Self::Config(_, detail) | Self::HostGit(detail) => Some(detail.as_str()),
             _ => None,
         }
     }
 }
 
-/// A box's repository, checked for the daemon's use: the workspace root and
-/// the driver and protocol settings its configuration needs overridden.
+/// A box's repository, checked for the daemon's use: the workspace root,
+/// the driver and protocol settings its configuration needs overridden, and
+/// the configuration files those were derived from.
 #[derive(Debug, Clone)]
 pub(crate) struct BoxRepo {
     root: PathBuf,
     git_dir: PathBuf,
     drivers: Vec<(String, String)>,
+    configs: Checked,
 }
+
+/// The configuration files of a repository whose layout passed the checks,
+/// each with the bytes the daemon read (`config`, then `config.worktree`;
+/// one that does not exist is left out).
+type Checked = Vec<(&'static str, Vec<u8>)>;
 
 impl BoxRepo {
     /// Checks the repository at `root/.git` and lists its configuration's
@@ -318,42 +348,10 @@ impl BoxRepo {
     pub(crate) fn open(root: &Path) -> Result<Self, Refusal> {
         git_supported()?;
         let git_dir = root.join(".git");
-        match std::fs::symlink_metadata(&git_dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Refusal::NoRepository);
-            }
-            Err(e) => return Err(Refusal::Config(e.to_string())),
-            Ok(meta) if !meta.file_type().is_dir() => return Err(Refusal::NotOwn(".git")),
-            Ok(_) => {}
-        }
-        if std::fs::symlink_metadata(git_dir.join("commondir")).is_ok() {
-            return Err(Refusal::CommonDir);
-        }
-        let mut files = Vec::new();
-        for (rel, dir) in [
-            ("config", false),
-            ("config.worktree", false),
-            ("info", true),
-            ("info/attributes", false),
-        ] {
-            let path = git_dir.join(rel);
-            match std::fs::symlink_metadata(&path) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Refusal::Config(e.to_string())),
-                Ok(meta) => {
-                    let kind = meta.file_type();
-                    if (dir && !kind.is_dir()) || (!dir && !kind.is_file()) {
-                        return Err(Refusal::NotOwn(rel));
-                    }
-                    if rel.starts_with("config") {
-                        files.push((rel, path));
-                    }
-                }
-            }
-        }
+        let configs = read_layout(&git_dir)?;
         let mut names = Vec::new();
-        for (rel, file) in &files {
-            let listed = config_names(&read_config(file, rel)?, rel)?;
+        for (rel, bytes) in &configs {
+            let listed = config_names(bytes, rel)?;
             if listed.iter().any(|name| is_include(name)) {
                 return Err(Refusal::Include(rel));
             }
@@ -363,7 +361,34 @@ impl BoxRepo {
             root: root.to_path_buf(),
             git_dir,
             drivers: driver_settings(&names)?,
+            configs,
         })
+    }
+
+    /// Checks that the repository is still as [`Self::open`] found it: the
+    /// same layout, and configuration files of the same bytes, so the
+    /// overrides still cover every driver and protocol they define. Run
+    /// right before and right after each command. Blocking; reads files only.
+    ///
+    /// This narrows, and cannot close, the window in which the box may
+    /// change the configuration: git opens it by path after the last check.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Changed`], or the refusal the layout now calls for.
+    pub(crate) fn recheck(&self) -> Result<(), Refusal> {
+        if read_layout(&self.git_dir)? == self.configs {
+            Ok(())
+        } else {
+            Err(Refusal::Changed)
+        }
+    }
+
+    /// The configuration files the overrides were derived from, with the
+    /// bytes the daemon read: what a push's hook compares the repository's
+    /// against before each git command it runs.
+    pub(crate) fn checked_configs(&self) -> &[(&'static str, Vec<u8>)] {
+        &self.configs
     }
 
     /// Every setting a command in this repository gets, in order: the hooks
@@ -398,6 +423,50 @@ impl BoxRepo {
             .current_dir(&self.root);
         cmd
     }
+}
+
+/// The layout checks of the repository at `git_dir` (a directory of its own
+/// with no `commondir`; `config`, `config.worktree`, `info` and
+/// `info/attributes` each of its kind and no symlink), then the bytes of
+/// its configuration files ([`read_config`]).
+fn read_layout(git_dir: &Path) -> Result<Checked, Refusal> {
+    match std::fs::symlink_metadata(git_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Refusal::NoRepository);
+        }
+        Err(e) => return Err(Refusal::Config(".git", e.to_string())),
+        Ok(meta) if !meta.file_type().is_dir() => return Err(Refusal::NotOwn(".git")),
+        Ok(_) => {}
+    }
+    if std::fs::symlink_metadata(git_dir.join("commondir")).is_ok() {
+        return Err(Refusal::CommonDir);
+    }
+    let mut files = Vec::new();
+    for (rel, dir) in [
+        ("config", false),
+        ("config.worktree", false),
+        ("info", true),
+        ("info/attributes", false),
+    ] {
+        let path = git_dir.join(rel);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Refusal::Config(rel, e.to_string())),
+            Ok(meta) => {
+                let kind = meta.file_type();
+                if (dir && !kind.is_dir()) || (!dir && !kind.is_file()) {
+                    return Err(Refusal::NotOwn(rel));
+                }
+                if rel.starts_with("config") {
+                    files.push((rel, path));
+                }
+            }
+        }
+    }
+    files
+        .into_iter()
+        .map(|(rel, path)| read_config(&path, rel).map(|bytes| (rel, bytes)))
+        .collect()
 }
 
 /// The environment for `git init` in a workspace with no repository yet:
@@ -451,12 +520,12 @@ fn git_version_check(mut git: Command) -> Result<(), Refusal> {
         .arg("--version")
         .current_dir("/")
         .output()
-        .map_err(|e| Refusal::Config(format!("git --version: {e}")))?;
+        .map_err(|e| Refusal::HostGit(format!("git --version: {e}")))?;
     let text = String::from_utf8_lossy(&out.stdout);
     match parse_git_version(&text) {
         Some(version) if version >= MIN_GIT => Ok(()),
         Some(_) => Err(Refusal::OldGit(text.trim().to_owned())),
-        None => Err(Refusal::Config(format!(
+        None => Err(Refusal::HostGit(format!(
             "git --version said {:?}",
             text.trim()
         ))),
@@ -491,12 +560,12 @@ fn read_config(path: &Path, rel: &'static str) -> Result<Vec<u8>, Refusal> {
             if e.raw_os_error() == Some(libc::ELOOP) {
                 Refusal::NotOwn(rel)
             } else {
-                Refusal::Config(format!("{}: {e}", path.display()))
+                Refusal::Config(rel, format!("{}: {e}", path.display()))
             }
         })?;
     let meta = file
         .metadata()
-        .map_err(|e| Refusal::Config(format!("{}: {e}", path.display())))?;
+        .map_err(|e| Refusal::Config(rel, format!("{}: {e}", path.display())))?;
     if !meta.is_file() {
         return Err(Refusal::NotOwn(rel));
     }
@@ -506,7 +575,7 @@ fn read_config(path: &Path, rel: &'static str) -> Result<Vec<u8>, Refusal> {
     let mut bytes = Vec::new();
     file.take(MAX_CONFIG_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| Refusal::Config(format!("{}: {e}", path.display())))?;
+        .map_err(|e| Refusal::Config(rel, format!("{}: {e}", path.display())))?;
     if bytes.len() as u64 > MAX_CONFIG_BYTES {
         return Err(Refusal::TooLarge(rel));
     }
@@ -542,7 +611,7 @@ fn config_names(config: &[u8], rel: &'static str) -> Result<Vec<String>, Refusal
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| Refusal::Config(e.to_string()))?;
+        .map_err(|e| Refusal::HostGit(format!("git config: {e}")))?;
     // Git may write before it has read all of its input: feed it from a
     // thread of its own while its output is read here.
     let mut stdin = child.stdin.take().expect("stdin is piped");
@@ -578,24 +647,30 @@ fn config_names(config: &[u8], rel: &'static str) -> Result<Vec<String>, Refusal
     if over {
         return Err(Refusal::ManyNames(rel));
     }
-    read.map_err(|e| Refusal::Config(format!("reading git config: {e}")))?;
-    let status = status.map_err(|e| Refusal::Config(e.to_string()))?;
+    read.map_err(|e| Refusal::Config(rel, format!("reading git config: {e}")))?;
+    let status = status.map_err(|e| Refusal::Config(rel, e.to_string()))?;
     if !status.success() {
         return Err(Refusal::Config(
+            rel,
             String::from_utf8_lossy(&errors).trim().to_owned(),
         ));
     }
     match fed {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(Refusal::Config(format!("writing to git config: {e}"))),
-        Err(_) => return Err(Refusal::Config("writing to git config panicked".to_owned())),
+        Ok(Err(e)) => return Err(Refusal::Config(rel, format!("writing to git config: {e}"))),
+        Err(_) => {
+            return Err(Refusal::Config(
+                rel,
+                "writing to git config panicked".to_owned(),
+            ));
+        }
     }
     names
         .split(|byte| *byte == 0)
         .filter(|name| !name.is_empty())
         .map(|name| {
             String::from_utf8(name.to_vec())
-                .map_err(|_| Refusal::Config("a setting's name is not UTF-8".to_owned()))
+                .map_err(|_| Refusal::Config(rel, "a setting's name is not UTF-8".to_owned()))
         })
         .collect()
 }
@@ -1540,6 +1615,59 @@ mod tests {
         assert_eq!(BoxRepo::open(dir.path()).unwrap_err(), Refusal::LongNames);
     }
 
+    /// A repository that changes after [`BoxRepo::open`] derived its
+    /// overrides is refused by [`BoxRepo::recheck`]: a filter added to its
+    /// configuration (which the overrides do not name), the same in
+    /// `config.worktree`, a configuration swapped for a symlink, and a
+    /// `commondir` that appears. The control: the unchanged repository, and
+    /// one put back byte for byte, pass.
+    #[test]
+    fn a_repository_changed_after_open_is_refused() {
+        if !git_available() {
+            eprintln!("skipping: no git binary in this environment");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut init = plain_git(dir.path());
+        init.args(["init", "-q"]);
+        run(init);
+        let git_dir = dir.path().join(".git");
+        let config = git_dir.join("config");
+        let original = std::fs::read(&config).unwrap();
+        let repo = BoxRepo::open(dir.path()).unwrap();
+        assert_eq!(repo.recheck(), Ok(()));
+        assert_eq!(
+            repo.checked_configs().to_vec(),
+            vec![("config", original.clone())]
+        );
+
+        let late = b"[filter \"late\"]\n\tsmudge = /bin/false\n";
+        let mut added = original.clone();
+        added.extend_from_slice(late);
+        std::fs::write(&config, &added).unwrap();
+        assert_eq!(repo.recheck(), Err(Refusal::Changed));
+        std::fs::write(&config, &original).unwrap();
+        assert_eq!(repo.recheck(), Ok(()), "put back byte for byte");
+
+        let worktree = git_dir.join("config.worktree");
+        std::fs::write(&worktree, late).unwrap();
+        assert_eq!(repo.recheck(), Err(Refusal::Changed));
+        std::fs::remove_file(&worktree).unwrap();
+        assert_eq!(repo.recheck(), Ok(()));
+
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, &original).unwrap();
+        std::fs::remove_file(&config).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &config).unwrap();
+        assert_eq!(repo.recheck(), Err(Refusal::NotOwn("config")));
+        std::fs::remove_file(&config).unwrap();
+        std::fs::write(&config, &original).unwrap();
+        assert_eq!(repo.recheck(), Ok(()));
+
+        std::fs::write(git_dir.join("commondir"), "../elsewhere\n").unwrap();
+        assert_eq!(repo.recheck(), Err(Refusal::CommonDir));
+    }
+
     /// The version check is asked again each time: an old git's refusal and
     /// a failed probe last only until git changes. (`git_supported` is this
     /// check of `git`, with nothing kept between calls.)
@@ -1555,10 +1683,11 @@ mod tests {
             Err(Refusal::OldGit("git version 2.31.0".to_owned()))
         );
         assert_eq!(git_version_check(says("git version 2.43.0")), Ok(()));
-        assert!(matches!(
-            git_version_check(Command::new("/nonexistent/git")),
-            Err(Refusal::Config(_))
-        ));
+        // A git that cannot be started is the host's to fix, not the
+        // repository's.
+        let missing = git_version_check(Command::new("/nonexistent/git")).unwrap_err();
+        assert!(matches!(missing, Refusal::HostGit(_)), "{missing:?}");
+        assert!(!missing.remedy().contains(".git/"), "{}", missing.remedy());
         assert_eq!(git_version_check(says("git version 2.32.0")), Ok(()));
     }
 
@@ -1599,7 +1728,11 @@ mod tests {
             Refusal::TooLarge("config"),
             Refusal::ManyNames("config.worktree"),
             Refusal::OldGit("git version 2.30.1".to_owned()),
-            Refusal::Config(detail.to_owned()),
+            Refusal::Config("config.worktree", detail.to_owned()),
+            Refusal::Config(".git", detail.to_owned()),
+            Refusal::Config("info", detail.to_owned()),
+            Refusal::HostGit("git --version: No such file or directory".to_owned()),
+            Refusal::Changed,
         ];
         for refusal in &refusals {
             let text = format!("{refusal}; {}", refusal.remedy());
@@ -1608,6 +1741,21 @@ mod tests {
             assert!(!refusal.remedy().is_empty(), "{refusal:?}");
         }
         assert_eq!(refusals[11].detail(), Some(detail));
+        // A configuration file git could not read is named, in the refusal
+        // and in its remedy.
+        assert_eq!(
+            refusals[11].to_string(),
+            "the repository's config.worktree could not be read"
+        );
+        assert!(
+            refusals[11]
+                .remedy()
+                .contains("--file .git/config.worktree"),
+            "{}",
+            refusals[11].remedy()
+        );
+        assert_eq!(refusals[14].to_string(), "the host's git could not be run");
+        assert!(refusals[14].detail().is_some());
         // The limits count both configuration files, so their remedies
         // name both.
         for refusal in [Refusal::TooManyDrivers, Refusal::LongNames] {
