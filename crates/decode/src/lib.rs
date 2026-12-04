@@ -180,7 +180,10 @@ impl Layer {
     /// files is read.
     ///
     /// The layer's Nickel files are then confined to the layer as
-    /// [`Layer::new`] confines them: each is checked before Nickel reads it
+    /// [`Layer::new`] confines them, with the layer directory as resolved
+    /// when that confinement is made, which must itself be beneath `root`:
+    /// a layer directory swapped for a link out of `root` after the first
+    /// check is refused there. Each file is checked before Nickel reads it
     /// and again after, but Nickel opens it by path, so a link swapped into
     /// the layer between a check and the read is caught only by the check
     /// after loading.
@@ -261,10 +264,16 @@ impl Layer {
             None => None,
         };
         let config_dir = config_dir.unwrap_or_else(|| layer_dir.to_path_buf());
-        if let Some(root) = within {
-            refuse_outside(root, &config_dir)?;
-        }
-        let loader = load::Loader::new_with_all_pkgs(config_dir, args.as_ref(), opts)?;
+        // Beneath a root the confinement itself is bounded by the root: the
+        // check above canonicalized `layer_dir` once, and a directory swapped
+        // for a link out of the root since then must not become the root the
+        // layer's files are confined to.
+        let loader = match within {
+            Some(root) => {
+                load::Loader::new_with_all_pkgs_within(root, &config_dir, args.as_ref(), opts)?
+            }
+            None => load::Loader::new_with_all_pkgs(config_dir, args.as_ref(), opts)?,
+        };
         Self::from_loader(loader, upstream)
     }
 
