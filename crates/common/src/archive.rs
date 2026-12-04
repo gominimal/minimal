@@ -279,8 +279,14 @@ pub fn extract_compressed_tar_with<R: Read>(
             // bounded by what the tar unpacks (no decompressed-size cap
             // needed). Panics are contained the same way as the lzma_rs arm.
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let decoder = lzma_rust2::XzReader::new(std::io::BufReader::new(reader), true);
-                extract_tar_impl(decoder, dest_dir, strip_prefix, sync)
+                let mut decoder = lzma_rust2::XzReader::new(std::io::BufReader::new(reader), true);
+                extract_tar_impl(&mut decoder, dest_dir, strip_prefix, sync)?;
+                // The tar reader stops at its end-of-archive blocks, before the
+                // xz stream ends. Read the rest so the decoder reaches and
+                // verifies the block check, the index and the footer: without
+                // this a stream with a corrupt tail extracts "successfully".
+                std::io::copy(&mut decoder, &mut std::io::sink())?;
+                Ok(())
             }))
             .unwrap_or_else(|_| {
                 Err(ArchiveError::CompressionError(
