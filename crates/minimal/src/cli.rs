@@ -349,11 +349,29 @@ pub enum Command {
         after_long_help = "Examples:\n  min box list\n  min box show <box>\n  min box exec <box> -- ls"
     )]
     Box(BoxArgs),
-    /// Host subcommands: the daemons on this machine that run boxes
-    #[command(visible_alias = "hosts")]
+    /// List, show and stop the hosts that run your boxes
+    ///
+    /// A host is one daemon on this computer that runs boxes. Each host
+    /// belongs to a provider. The first host of the local provider is
+    /// local0. The first host of the local-minvmd provider is local-minvmd0,
+    /// and that provider runs its daemon in a VM. A host of local-minvmd is
+    /// a VM host.
+    #[command(
+        visible_alias = "hosts",
+        after_long_help = "Examples:\n  min host list\n  min host show local-minvmd0\n  min host stop local-minvmd0"
+    )]
     Host(HostArgs),
-    /// Provider subcommands: the kinds of local host this machine runs
-    #[command(visible_alias = "providers")]
+    /// List the providers that run your boxes
+    ///
+    /// A provider is a kind of host. On Linux, the local provider runs the
+    /// daemon on this computer. The local-minvmd provider runs the daemon in
+    /// a VM. On macOS, local-minvmd is the only provider. Inside a box, min
+    /// also has the local-box provider. The --provider option picks the
+    /// provider for one command.
+    #[command(
+        visible_alias = "providers",
+        after_long_help = "Examples:\n  min provider list\n  min provider list --all"
+    )]
     Provider(ProviderArgs),
     /// List the Box Types this project can use
     ///
@@ -397,10 +415,27 @@ pub enum Command {
     /// Proxy stdio to a daemon UDS socket (used as an SSH ProxyCommand).
     #[command(hide = true)]
     Proxy(ProxyArgs),
-    /// Sign in to GitHub, and show the sign-in that boxes use
+    /// Sign in to GitHub for your boxes
+    ///
+    /// min auth login signs you in to GitHub through the Minimal GitHub App.
+    /// Your boxes then reach the repositories that you let the Minimal
+    /// GitHub App reach.
+    /// min keeps the sign-in in the host keychain, never in a file.
+    #[command(
+        after_long_help = "Examples:\n  min auth login\n  min auth login --device\n  min auth status"
+    )]
     Auth(AuthArgs),
-    /// Store, list and remove the secrets that boxes reference by name
-    #[command(visible_alias = "secrets")]
+    /// Store the secrets that boxes use by name
+    ///
+    /// min secret set keeps a secret in the host keychain under a name. The
+    /// secret's rule in config.toml names the hosts it goes to and the
+    /// header or field that carries it. The Box Egress Proxy adds the
+    /// secret to each request from a box to those hosts. The box never
+    /// gets the value.
+    #[command(
+        visible_alias = "secrets",
+        after_long_help = "Examples:\n  min secret set anthropic-api-key --service anthropic-api-key\n  min secret list\n  min secret rm anthropic-api-key"
+    )]
     Secret(SecretArgs),
     // NET-109: `min login` is the alias for `min auth login`, so it takes
     // the same arguments and runs the same sign-in. Hidden: `min auth` is
@@ -408,9 +443,12 @@ pub enum Command {
     // working for the people who type it.
     /// Sign in to GitHub (the same as min auth login)
     ///
-    /// Opens GitHub in your browser. With `--device`, or in a build with no
-    /// browser sign-in, prints a code to enter at github.com instead. The
-    /// token is kept in the host keychain and never written to a file.
+    /// min opens GitHub in your browser. With --device, or in a build
+    /// without browser sign-in, min prints a code to enter at github.com
+    /// instead. min keeps the token in the host keychain and never writes
+    /// it to a file. When the Minimal GitHub App has no installation, min
+    /// names the page where you choose the repositories your boxes can
+    /// reach.
     #[command(hide = true)]
     Login(AuthLoginArgs),
     // `init`, `add`, and `update` are deliberate exceptions to the
@@ -909,32 +947,40 @@ pub struct HostArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum HostCommand {
-    /// List the local hosts: each daemon on this machine that runs boxes,
-    /// with its provider and whether it is running
+    /// List the hosts on this computer, with their provider and state
+    ///
+    /// The state is running, stopped or not responding. Each named VM that
+    /// you start with --vm is a host of its own, such as dev.local-minvmd0.
     #[command(visible_alias = "ls")]
     List,
-    /// Show one local host: its provider, whether it is running, the socket
-    /// `min` connects to and the daemon version
+    /// Show a host's provider, state, socket and daemon version
+    ///
+    /// The socket is the one that min connects to for this host.
     Show(HostShowArgs),
-    /// Stop each running box on a local host, then its daemon, and its VM
-    /// on a VM host
+    /// Stop every running box on a host, then its daemon
+    ///
+    /// min stops each box as min box stop does. On a VM host, the VM stops
+    /// with the daemon. A host that is not running stays as it is, and min
+    /// exits 0.
     Stop(HostStopArgs),
 }
 
 // BCLI-048: `min host show <host>`.
 #[derive(Debug, Args)]
 pub struct HostShowArgs {
-    /// The host, as `min host list` prints it (`local0`, `local-minvmd0`)
+    /// The host, as min host list prints it, such as local0 or local-minvmd0
     pub host: String,
 }
 
 // BCLI-049: `min host stop <host> [--force]`.
 #[derive(Debug, Args)]
 pub struct HostStopArgs {
-    /// The host, as `min host list` prints it (`local0`, `local-minvmd0`)
+    /// The host, as min host list prints it, such as local0 or local-minvmd0
     pub host: String,
-    /// Force-stop each box, and stop the daemon without waiting for it to
-    /// shut down cleanly. On a VM host, the VM is stopped from this machine
+    /// Force-stop each box, and stop the daemon without a clean shutdown
+    ///
+    /// On a VM host, min also stops the VM from this computer. It does this
+    /// even when the daemon or a box does not answer.
     #[arg(long, short, default_value_t = false)]
     pub force: bool,
 }
@@ -947,8 +993,13 @@ pub struct ProviderArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ProviderCommand {
-    /// List the provider this command selects, with its hosts. `--all`
-    /// lists every local provider on this machine
+    /// List the provider that min uses, with its hosts
+    ///
+    /// On macOS, min always uses local-minvmd. On Linux, min uses
+    /// --provider, else MIN_PROVIDER, else the provider key in config.toml,
+    /// else the default for this computer. --all lists every provider on
+    /// this computer that has a host, and local-box when min runs inside a
+    /// box.
     #[command(visible_alias = "ls")]
     List(ProviderListArgs),
 }
@@ -956,8 +1007,9 @@ pub enum ProviderCommand {
 // BCLI-052: `min provider list [--all]`.
 #[derive(Debug, Args)]
 pub struct ProviderListArgs {
-    /// List every local provider on this machine, not only the one this
-    /// command selects
+    /// List every provider on this computer that has a host
+    ///
+    /// When min runs inside a box, the list has the local-box provider too.
     #[arg(long)]
     pub all: bool,
 }
@@ -2813,28 +2865,37 @@ pub struct AuthArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum AuthCommand {
-    /// Sign in to GitHub and keep the sign-in in the host keychain
+    /// Sign in to GitHub so your boxes can reach your repositories
     ///
-    /// Opens GitHub in your browser. With `--device`, or in a build with no
-    /// browser sign-in, prints a code to enter at github.com instead. The
-    /// token is kept in the host keychain and never written to a file.
+    /// min opens GitHub in your browser. With --device, or in a build
+    /// without browser sign-in, min prints a code to enter at github.com
+    /// instead. min keeps the token in the host keychain and never writes
+    /// it to a file. When the Minimal GitHub App has no installation, min
+    /// names the page where you choose the repositories your boxes can
+    /// reach.
     Login(AuthLoginArgs),
-    /// Show whether you are signed in to GitHub, and when the token expires
+    /// Show the GitHub account you are signed in as, and when its token
+    /// expires
     ///
-    /// Never prints the token.
+    /// min never prints the token. On Linux, it also names each key of the
+    /// Box Egress Proxy that Secret Service holds, which any program you run
+    /// can copy.
     Status,
     /// Sign out of GitHub and remove the sign-in from the host keychain
     ///
-    /// Boxes created before the sign-out lose GitHub access at their next
-    /// request, and their processes keep running. Also asks GitHub to revoke
-    /// the sign-in. A later `min auth login` gives those boxes no access
-    /// back.
+    /// min also asks GitHub to revoke the sign-in. Boxes created before the
+    /// sign-out lose GitHub access at their next request. Their processes
+    /// keep running. A later min auth login does not give those boxes
+    /// access again.
     Logout,
 }
 
 #[derive(Debug, Args)]
 pub struct AuthLoginArgs {
-    /// Sign in with a code entered at github.com, not in this browser
+    /// Sign in with a code that you enter at github.com
+    ///
+    /// Use it when this computer has no browser, or when you sign in from a
+    /// browser on another computer.
     #[arg(long)]
     pub device: bool,
 }
@@ -2849,16 +2910,29 @@ pub struct SecretArgs {
 pub enum SecretCommand {
     /// Store a secret in the host keychain under a name
     ///
-    /// Reads the value from the terminal, or from standard input when it is
-    /// not a terminal. Prints only the name. Only the Box Egress Proxy reads
-    /// the stored value without a prompt.
-    Set(SecretSetArgs),
-    /// List the stored secrets and the rules that use them
+    /// min reads the value from the terminal, or from standard input when it
+    /// is not a terminal. It prints only the name, never the value. With
+    /// --service, or with --authority and a header or field, min also writes
+    /// the secret's rule to config.toml.
     ///
-    /// Never prints a value.
+    /// On macOS, only the Box Egress Proxy reads the stored value without a
+    /// prompt. On Linux, the host keychain is Secret Service, where any
+    /// program you run can read the value.
+    Set(SecretSetArgs),
+    /// List the stored secrets and the rules that send them
+    ///
+    /// Each secret shows its store, the hosts its rule sends it to, the
+    /// header or field that carries it and the rule's consent action. It
+    /// also shows whether the Box Egress Proxy reads the secret without a
+    /// prompt. min never prints a value.
     #[command(alias = "ls")]
     List(SecretListArgs),
-    /// Remove a stored secret
+    /// Remove a stored secret and its rule
+    ///
+    /// When config.toml holds the secret's rule, min shows the rule and asks
+    /// before it removes the secret and the rule. --yes removes both
+    /// without asking. Without a terminal and without --yes, min refuses
+    /// and changes nothing.
     Rm(SecretRmArgs),
 }
 
@@ -2869,9 +2943,10 @@ pub enum SecretCommand {
 fn service_long_help() -> String {
     use boxes::core::services::{SERVICE_LIBRARY, ServiceSecret};
     let mut help = String::from(
-        "Write the secret's rule from a service of the built-in library. An unknown name \
-         lists the services. The services that hold a stored secret, each with the variable \
-         the provider's tools read it from:\n",
+        "Write the secret's rule from this service of the built-in library. The rule \
+         copies the service's hosts and the header that carries the secret. An unknown name \
+         lists the services. These services hold a stored secret, each with the variable \
+         that the provider's tools read it from:\n",
     );
     let width = SERVICE_LIBRARY
         .iter()
@@ -2942,9 +3017,14 @@ fn refuse_preset(name: &str) -> Result<String, String> {
 
 #[derive(Debug, Args)]
 pub struct SecretSetArgs {
-    /// The name that box specs use for the secret
+    /// The name to store the secret under, such as anthropic-api-key
+    ///
+    /// Use up to 128 ASCII letters, digits, dots, underscores and hyphens.
+    /// The name cannot start with a hyphen.
     pub id: String,
-    /// The store to keep the secret in (default: the host keychain)
+    /// Keep the secret in this store, keychain by default
+    ///
+    /// The one store, and the default, is keychain.
     #[arg(long)]
     pub store: Option<String>,
     // Neither of these fields carries a value into the store: each one is
@@ -2954,8 +3034,10 @@ pub struct SecretSetArgs {
     pub value: Option<String>,
     #[arg(long = "env", alias = "from-env", value_name = "VAR", hide = true)]
     pub env: Option<String>,
-    /// The host or host:port the secret is sent to; repeat for more than one.
-    /// Writes the secret's rule to your config.toml
+    /// Send the secret to this host or host:port
+    ///
+    /// Repeat it for more hosts. min writes the secret's rule to config.toml. Give --header or
+    /// --basic-auth with it.
     #[arg(
         long,
         value_name = "HOST[:PORT]",
@@ -2963,17 +3045,17 @@ pub struct SecretSetArgs {
         requires = "form"
     )]
     pub authority: Vec<String>,
-    /// The HTTP header that carries the secret
+    /// Send the secret in this HTTP header
     #[arg(long, value_name = "NAME", group = "form", requires = "authority")]
     pub header: Option<String>,
-    /// Text sent before the secret in the header, such as "Bearer "
+    /// Put this text before the secret in the header, such as "Bearer "
     #[arg(long, value_name = "TEXT", requires = "header")]
     pub prefix: Option<String>,
-    /// Send the secret as this basic authentication field: user or password
+    /// Send the secret as this HTTP basic authentication field: user or
+    /// password
     #[arg(long, value_name = "FIELD", group = "form", requires = "authority")]
     pub basic_auth: Option<String>,
-    /// Write the secret's rule from a service of the built-in library, such
-    /// as anthropic-api-key. An unknown name lists the services
+    /// Write the secret's rule from this service, such as anthropic-api-key
     #[arg(
         long,
         value_name = "NAME",
@@ -2994,13 +3076,18 @@ pub struct SecretSetArgs {
     )]
     pub preset: Option<String>,
     /// Replace a different rule for this secret without asking
+    ///
+    /// Without a terminal and without --yes, min refuses to replace the rule
+    /// and changes nothing.
     #[arg(long, short)]
     pub yes: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct SecretListArgs {
-    /// The store to list (default: the host keychain)
+    /// List this store, keychain by default
+    ///
+    /// The one store, and the default, is keychain.
     #[arg(long)]
     pub store: Option<String>,
 }
@@ -3009,10 +3096,12 @@ pub struct SecretListArgs {
 pub struct SecretRmArgs {
     /// The name of the secret to remove
     pub id: String,
-    /// The store that holds the secret (default: the host keychain)
+    /// Remove the secret from this store, keychain by default
+    ///
+    /// The one store, and the default, is keychain.
     #[arg(long)]
     pub store: Option<String>,
-    /// Remove the secret's rule in your config.toml too, without asking
+    /// Remove the secret's rule in config.toml too, without asking
     #[arg(long, short)]
     pub yes: bool,
 }
