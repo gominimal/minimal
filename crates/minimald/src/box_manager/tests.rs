@@ -2200,6 +2200,46 @@ async fn compose_refuses_an_upstream_repository_on_this_machine() {
     );
 }
 
+/// A `minimal.toml` the confined read refuses is not scaffolded over: a
+/// link to nothing and a link out of the workspace are each left as they
+/// are, no default file is written, and the compose fails with the refusal,
+/// naming the file and nothing of what a link leads to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compose_refuses_a_minimal_toml_the_read_refuses_and_scaffolds_nothing() {
+    let outside_dir = TempDir::new().unwrap();
+    let outside = outside_dir.path().join("outside.toml");
+    std::fs::write(&outside, "outside-secret = = 1\n").unwrap();
+    for target in [std::path::PathBuf::from("missing.toml"), outside.clone()] {
+        let (_state, _cache, mngr) = manager().await;
+        let id = mngr.create_session(sample_config(), None).await.unwrap();
+        let handle = session(&mngr, id).await;
+        let ws = handle.paths().await.unwrap().working;
+        let ws = ws.as_utf8_path().as_std_path().to_path_buf();
+        let link = ws.join(mfile::MFILE_NAME);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let Err(err) = handle.configure_loadout(WireContribution::default()).await else {
+            panic!("a refused minimal.toml ({target:?}) must fail the compose");
+        };
+
+        let msg = err.to_string();
+        assert!(msg.contains(mfile::MFILE_NAME), "{target:?}: {msg}");
+        assert!(!msg.contains("outside-secret"), "{target:?}: {msg}");
+        assert_eq!(
+            std::fs::read_link(&link).expect("the link is left as it was"),
+            target
+        );
+        assert!(
+            !ws.join(".minimal").exists() && !ws.join("missing.toml").exists(),
+            "{target:?}: nothing was scaffolded"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "outside-secret = = 1\n"
+    );
+}
+
 /// Every file and directory name under `dir`, recursively.
 fn walk_names(dir: &std::path::Path) -> Vec<String> {
     let mut out = Vec::new();
