@@ -572,7 +572,7 @@ fn a_store_whose_persistent_parent_is_gone_or_changed_is_refused() {
     let sealed = fs::read(&key_file).expect("read the key file");
     let refusal = |why: &str| {
         format!(
-            "{why}, so the TPM cannot unseal the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key. The store opens again once that storage key is back at its handle. If it does not come back, the items are lost: run `rm '{}'` and `rm -r '{}'`, then `min auth login`, and `min secret set <name>` for each secret",
+            "{why}, so the TPM cannot unseal the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key. The store opens again once that storage key is back at its handle. The TPM makes the same key again under the owner hierarchy from the template that made it, unless someone cleared the TPM since, so whoever made that key can put it back. If it does not come back, the items are lost: run `rm '{}'` and `rm -r '{}'`, then `min auth login`, and `min secret set <name>` for each secret",
             key_file.display(),
             key_file.display(),
             host.secrets().display()

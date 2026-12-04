@@ -458,7 +458,7 @@ impl<T: TpmSeal> HostKeys<T> {
             }
             Err(TpmFailure::Parent(why)) => {
                 return Err(Cause::Files(format!(
-                    "{why}, so the TPM cannot unseal the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key. The store opens again once that storage key is back at its handle. If it does not come back, the items are lost: run `rm {tpm}` and `rm -r {dir}`, then `min auth login`, and `min secret set <name>` for each secret",
+                    "{why}, so the TPM cannot unseal the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key. The store opens again once that storage key is back at its handle. The TPM makes the same key again under the owner hierarchy from the template that made it, unless someone cleared the TPM since, so whoever made that key can put it back. If it does not come back, the items are lost: run `rm {tpm}` and `rm -r {dir}`, then `min auth login`, and `min secret set <name>` for each secret",
                     path.display(),
                     tpm = quoted(&self.tpm_file),
                     dir = quoted(&self.dir),
@@ -2410,7 +2410,7 @@ mod tests {
         assert_eq!(
             text(moved.lookup(ONE)),
             format!(
-                "The TPM no longer holds the storage key at handle 0x81000001 that sealed this key, so the TPM cannot unseal the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key. The store opens again once that storage key is back at its handle. If it does not come back, the items are lost: run `rm '{}'` and `rm -r '{}'`, then `min auth login`, and `min secret set <name>` for each secret",
+                "The TPM no longer holds the storage key at handle 0x81000001 that sealed this key, so the TPM cannot unseal the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key. The store opens again once that storage key is back at its handle. The TPM makes the same key again under the owner hierarchy from the template that made it, unless someone cleared the TPM since, so whoever made that key can put it back. If it does not come back, the items are lost: run `rm '{}'` and `rm -r '{}'`, then `min auth login`, and `min secret set <name>` for each secret",
                 host.tpm_file().display(),
                 host.tpm_file().display(),
                 host.secrets().display()
