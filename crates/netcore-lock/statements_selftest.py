@@ -984,12 +984,15 @@ def kani_attempt(what, pairing, output, named, holds, lacks, binds=False, verbos
 STUB_CARGO = """#!/bin/sh
 if [ "$2" = "--version" ]; then echo "cargo-kani $STUB_KANI_VERSION"; exit 0; fi
 if [ -n "$STUB_SLEEP" ]; then sleep "$STUB_SLEEP" & echo $! > "$STUB_PID"; wait; fi
+if [ -n "$STUB_KILLED" ]; then kill -9 $$; fi
 printf 'Failed Checks: assertion failed: a == b\n\nVERIFICATION:- FAILED\n'
 """
 RUNNER = [
     ("a run writes the harness's output and puts the checkout's files back", "plain", "exit 0"),
     ("a run past --time is killed with every process it started, and the files are put back", "late",
      "stopped after 1 s"),
+    ("a run ended by a signal (an out-of-memory kill) is not counted as an exit, and fails the runner", "killed",
+     "killed by signal 9"),
     ("one checkout named twice, by two paths, is refused before anything runs", "twice", "are one working tree"),
     ("a run directory made with another Kani is not continued, and keeps its version", "version",
      "a run is made in a fresh directory"),
@@ -1051,7 +1054,8 @@ def runner_attempt(what, case, says, verbose):
             file.write(STUB_CARGO)
         os.chmod(os.path.join(tools, "cargo"), 0o755)
         variables = dict(os.environ, PATH=tools + os.pathsep + os.environ.get("PATH", ""), STUB_KANI_VERSION="9.9.9",
-                         STUB_PID=pid, **({"STUB_SLEEP": "60"} if case == "late" else {}))
+                         STUB_PID=pid, **({"STUB_SLEEP": "60"} if case == "late" else {}),
+                         **({"STUB_KILLED": "1"} if case == "killed" else {}))
         arguments = ["--cut-dir", cut, "--run-dir", run, "--checkout", checkout, "--time", "1" if case == "late" else "60"]
         if case == "twice":
             os.symlink(checkout, os.path.join(scratch, "again"))
@@ -1093,6 +1097,9 @@ def runner_attempt(what, case, says, verbose):
     elif case == "late":
         # the stub's child was started (else nothing was there to kill), and the runner wrote what it saw
         right = right and done.returncode == 1 and logged is not None and child_started
+    elif case == "killed":
+        # the output is kept, marked as a kill and not an exit, and the runner exits 1 for it
+        right = right and done.returncode == 1 and logged is not None and "# kani_controls.py: killed by signal 9" in logged
     elif case == "version":
         right = right and done.returncode != 0 and logged is None and kept == "cargo-kani 0.0.1\n"
     else:

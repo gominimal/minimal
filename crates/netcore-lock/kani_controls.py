@@ -19,7 +19,8 @@ controls.py --judge-kani, and KANI-VERSION.txt, what cargo kani says its version
 exists is never overwritten: a run is made in a fresh directory. A run directory is continued only by the same
 cut and the same cargo kani; another is refused. A checkout is named once (two paths to one tree are refused),
 and a control whose harnesses would share an output file is refused. A run that outlives --time is killed with
-every process it started.
+every process it started. The script exits 1 unless every run ended by an exit of its own: a run past --time, or
+one ended by a signal (an out-of-memory kill under --memory, say), is written down as such and fails it.
 
 This script judges nothing. controls.py --judge-kani RUN --cut-dir CUT reads the outputs into a run file, and
 controls.py --check binds it.
@@ -108,7 +109,10 @@ def one(checkout, tree, job, cut, run, command, seconds, memory):
                                    stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
         try:
             stdout, stderr = process.communicate(timeout=seconds)
-            ended = "exit %d" % process.returncode
+            # A negative status is a signal (an out-of-memory kill under --memory is SIGKILL): not an end of the
+            # run, so it is not written as an exit, and the script fails as for a run past --time.
+            ended = ("exit %d" % process.returncode if process.returncode >= 0
+                     else "killed by signal %d" % -process.returncode)
         except subprocess.TimeoutExpired:
             stop(process)
             stdout, stderr = process.communicate()
