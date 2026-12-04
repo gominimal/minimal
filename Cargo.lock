@@ -479,6 +479,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "tpm2-protocol",
  "tracing",
  "tracing-subscriber",
  "zbus",
@@ -883,6 +884,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "url",
 ]
 
@@ -4105,6 +4107,7 @@ dependencies = [
  "libc",
  "paths",
  "proptest",
+ "rcgen",
  "serde",
  "sha2 0.11.1",
  "shlex",
@@ -4113,6 +4116,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "version",
+ "x509-parser",
 ]
 
 [[package]]
@@ -4200,6 +4204,7 @@ dependencies = [
  "paths",
  "proptest",
  "ratatui",
+ "rcgen",
  "reqwest",
  "russh",
  "russh-sftp",
@@ -4229,6 +4234,7 @@ dependencies = [
  "async-compression",
  "async-tar",
  "boxes",
+ "common",
  "constcat",
  "indicatif",
  "libc",
@@ -4293,6 +4299,7 @@ dependencies = [
  "mlog",
  "nix 0.32.0",
  "op",
+ "openssl-probe",
  "opentelemetry",
  "opentelemetry_sdk",
  "orchestrator",
@@ -4317,6 +4324,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tokio-vsock",
+ "toml",
  "tracing",
  "tracing-appender",
  "tracing-opentelemetry",
@@ -4374,11 +4382,13 @@ dependencies = [
  "clap_complete",
  "client-config",
  "common",
+ "diagnostics",
  "fd-lock",
  "hickory-proto",
  "libc",
  "minimald-rpc",
  "mlog",
+ "netcore",
  "opentelemetry",
  "opentelemetry_sdk",
  "paths",
@@ -4591,6 +4601,10 @@ dependencies = [
  "widestring",
  "windows 0.61.3",
 ]
+
+[[package]]
+name = "netcore"
+version = "0.0.1"
 
 [[package]]
 name = "netlink-packet-core"
@@ -5184,6 +5198,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -8224,6 +8239,12 @@ name = "tower-service"
 version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
+
+[[package]]
+name = "tpm2-protocol"
+version = "1.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e2ae13a8d68194ea41090da811730b59f368871785a006f737c5bb6cce6bf5e"
 
 [[package]]
 name = "tracing"

@@ -215,7 +215,7 @@ bep-replace-keys *args: bep-build minimal-cli
     done
     sealed=""
     if boxes=$("{{min-bin}}" ls --json); then
-      sealed=$(printf '%s\n' "$boxes" | jq -r '.sessions[]? | select(.status == "active" or .status == "stopped" or .status == "exited") | "\(.name // .id) (\(.id))"')
+      sealed=$(printf '%s\n' "$boxes" | jq -r '.[]? | select(.id != null) | select(.state == "pending" or .state == "materializing" or .state == "running" or .state == "stopped" or .state == "exited") | "\(.name // .id) (\(.id))"')
     else
       echo "Could not list the boxes, so this did not check which boxes hold values sealed to the old keys. Run \`min ls\`, then re-create each box created before this run." >&2
     fi
@@ -572,6 +572,17 @@ miri:
 kani: (_need "cargo-kani" "cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup")
     ./scripts/kani.sh
 
+# The network kernel's default Kani set (about 12 minutes at four jobs). One
+# of its three heavy harnesses: `./scripts/kani.sh netcore-heavy <harness>`.
+kani-netcore: (_need "cargo-kani" "cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup")
+    ./scripts/kani.sh netcore
+
+# Verus proofs of the crates scripts/verus.sh lists, with their statement
+# locks, controls and the locks' self-test. Needs the pinned Verus on PATH:
+# .github/workflows/ci-verus.yml shows the install (one release archive).
+verus: (_need "verus" "see the install step in .github/workflows/ci-verus.yml")
+    ./scripts/verus.sh
+
 # Each `fuzz/` dir is its OWN workspace (so the nightly/sanitizer build can't
 # perturb the main one), which means no workspace-wide build ever compiles
 # them — they bitrot silently as the crates they target evolve. Plain `cargo
@@ -655,6 +666,14 @@ test-ignored: _nextest
 [linux]
 test-tpm: _nextest
     scripts/bep-tpm-integration.sh
+
+# CI: ci-linux-native, through scripts/bep-tpm-integration.sh (`just test-tpm`),
+# which runs the same proofs among its own.
+#
+# The encrypted file store's TPM proofs, each against a swtpm of its own (needs swtpm).
+[linux]
+test-tpm-seal: _nextest
+    scripts/bep-tpm-seal.sh
 
 # COST: the first run compiles the workspace under emulation and can take an
 # hour+; later runs are incremental. HOME=/tmp: the container has no HOME.

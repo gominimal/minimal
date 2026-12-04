@@ -107,8 +107,9 @@ pub(crate) struct Host<P: BoxProcess, G: BoxGuard> {
     /// the error says how the host noticed, the reap says what became of the
     /// shell — and the reap is the slower of the two. Set only by a pty
     /// failure, never by a deliberate kill, which is what keeps a destroy from
-    /// raising a shell-exit prompt.
-    pending_pty_err: Option<std::io::Error>,
+    /// raising a shell-exit prompt. Held with the operation that failed: only
+    /// a read's `EIO` makes the reap an ordinary end ([`pty_reap_log_level`]).
+    pending_pty_err: Option<(PtyOp, std::io::Error)>,
     /// Set when [`Host::step`] takes a `Message::Kill`. The step-error branch
     /// of [`Host::mainloop`] reads it to tell a requested end from a pty
     /// failure. A pty error stashed before the kill does not hide the kill.
@@ -440,6 +441,44 @@ pub(crate) fn placed_injection_command(
         );
     }
     Ok(command)
+}
+
+/// How long the reap after a master read's `EIO` runs before the host logs
+/// that it is still waiting. That `EIO` is logged at debug and the reap line
+/// after it says how the session ended, but a process that closes every slave
+/// fd and keeps running gives the same `EIO`, and its reap does not return.
+/// This line is then the stuck host's only record above debug.
+const REAP_AFTER_EIO_NOTICE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Runs `reap` on the calling thread and, from a watcher thread, calls
+/// `on_slow` once if `reap` has not returned after `notice`. Nothing else
+/// changes: `reap` runs to its end however long it takes. Returns after the
+/// watcher has ended, so `on_slow` has run by then or never will. If the
+/// watcher cannot be spawned, `reap` runs with no notice. `on_slow` runs in
+/// the caller's span and with its subscriber.
+fn reap_with_slow_notice<T>(
+    notice: std::time::Duration,
+    on_slow: impl FnOnce() + Send + 'static,
+    reap: impl FnOnce() -> T,
+) -> T {
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let span = tracing::Span::current();
+    let watcher = std::thread::Builder::new()
+        .name("reap-notice".into())
+        .spawn(move || {
+            if done_rx.recv_timeout(notice) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                tracing::dispatcher::with_default(&dispatch, || span.in_scope(on_slow));
+            }
+        });
+    let out = reap();
+    drop(done_tx);
+    if let Ok(watcher) = watcher
+        && watcher.join().is_err()
+    {
+        tracing::debug!("the reap notice's watcher panicked");
+    }
+    out
 }
 
 /// How long the daemon waits for an injected shim to join its classifier
@@ -865,42 +904,97 @@ pub(crate) fn place_sealed_deliveries(
     }
 }
 
-/// Where a box with the proxy's root (BEP-011) finds its CA bundle: the
-/// box's own copy of the system roots with the root appended. The bundle a
+/// Where a box with added CAs (BEP-011) finds its CA bundle: the
+/// box's own copy of the system roots with the CAs appended. The bundle a
 /// package ships can be the package store's own file, so the launch writes
 /// a new file here and never writes into the one it replaces.
 pub(crate) const BOX_CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
 
-/// The hashed certificate directory the root is linked in under its
+/// The hashed certificate directory each added CA is linked in under its
 /// subject hash (BEP-011), beside the system roots.
 pub(crate) const BOX_CA_DIR: &str = "/etc/ssl/certs";
 
-/// Where a box with the proxy's root (BEP-011) finds the root alone, for
-/// `NODE_EXTRA_CA_CERTS` and as the target of its hashed-directory link.
-pub(crate) const BOX_ROOT_CERTIFICATE: &str = "/etc/ssl/certs/minimal-box-egress-proxy-root.pem";
+/// Where a box with added CAs (BEP-011) finds all of them in one file, for
+/// `NODE_EXTRA_CA_CERTS`: its `trusted_cas` and its `infrastructure_cas`.
+pub(crate) const BOX_CAS: &str = "/etc/ssl/certs/minimal-box-cas.pem";
 
-/// The root certificate a host launch of the box adds to the box's trust
-/// store (BEP-011): the one its record holds, when the box declares a
-/// credentialed upstream and its steering is not `off`. `None` for every
-/// other box, so a box with no grant gets no root, whichever packages it
-/// shares with a box that has one.
-pub(crate) fn launch_root_certificate(record: &boxes::Record) -> Option<String> {
+/// The CAs a host launch of the box adds to the box's trust store
+/// (BEP-011), each PEM-encoded: the stored spec's `trusted_cas`, then its
+/// `infrastructure_cas`, which holds the proxy's root for a box the create
+/// gave one, then the record's `infrastructure_cas`, which holds it for a
+/// box with no spec and for a record that predates the spec's list. The
+/// record's list counts only while the box has a credentialed upstream
+/// whose steering is not `off`: an older record kept the proxy's root for
+/// every box, and checked that policy only at launch.
+pub(crate) fn launch_trust_cas(
+    record: &boxes::Record,
+    spec: Option<&mfile::spec::BoxSpec>,
+) -> Vec<String> {
     use boxes::core::bep::Steering;
-    let upstream = record.policy.credentialed_upstream.as_ref()?;
-    if upstream.bep.resolved_steering() == Steering::Off {
-        return None;
-    }
-    record.root_certificate.clone()
+    let anchored = record
+        .policy
+        .credentialed_upstream
+        .as_ref()
+        .is_some_and(|upstream| upstream.bep.resolved_steering() != Steering::Off);
+    let record_cas = if anchored {
+        record.infrastructure_cas.as_slice()
+    } else {
+        &[]
+    };
+    spec.into_iter()
+        .flat_map(|spec| {
+            spec.trusted_cas
+                .iter()
+                .chain(spec.infrastructure_cas.iter())
+        })
+        .flatten()
+        .map(|ca| ca.pem.clone())
+        .chain(record_cas.iter().cloned())
+        .collect()
 }
 
-/// The trust variables a launch sets for a box whose trust store has the
-/// root (BEP-011): `NODE_EXTRA_CA_CERTS` at the root, and, when the box has
-/// its own CA bundle, `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` at it. A box
-/// whose packages ship no bundle gets no bundle, so those two stay unset and
-/// a tool that reads them keeps its own public roots. Empty when the root is
-/// not injected.
-pub(crate) fn launch_trust_env(root_injected: bool, bundle: bool) -> Vec<(String, String)> {
-    if !root_injected {
+/// The CAs a launch of the box adds to the microVM's own trust store before
+/// it fetches anything for the box: the record's `host_trusted_cas`, which
+/// only the client configuration fills, and only for a box with no parent.
+/// A CA that a project or a loadout names stays in the box, since every box
+/// on the VM shares this store.
+pub(crate) fn launch_system_cas(record: &boxes::Record) -> Vec<String> {
+    if record.parent.is_some() {
+        return Vec::new();
+    }
+    record.host_trusted_cas.clone()
+}
+
+/// Adds `cas`, from [`launch_system_cas`], to the microVM's own trust store
+/// at `/`, and logs the outcome. A store that cannot take them leaves the
+/// fetches that need them to say so. Blocking: it writes files.
+pub(crate) fn add_system_cas(box_id: &str, cas: &[String]) {
+    if cas.is_empty() {
+        return;
+    }
+    match crate::trust_store::add_to_system_store(std::path::Path::new("/"), cas) {
+        Ok(installed) => tracing::debug!(
+            box_id,
+            links = ?installed.links,
+            bundle = installed.bundle,
+            "added the box's trusted CAs to the VM's trust store"
+        ),
+        Err(error) => tracing::warn!(
+            box_id,
+            %error,
+            "could not add the box's trusted CAs to the VM's trust store"
+        ),
+    }
+}
+
+/// The trust variables a launch sets for a box whose trust store has added
+/// CAs (BEP-011): `NODE_EXTRA_CA_CERTS` at [`BOX_CAS`], and, when the box
+/// has its own CA bundle, `SSL_CERT_FILE` and `REQUESTS_CA_BUNDLE` at it. A
+/// box whose packages ship no bundle gets no bundle, so those two stay unset
+/// and a tool that reads them keeps its own public roots. Empty when no CA
+/// is added.
+pub(crate) fn launch_trust_env(any_ca: bool, bundle: bool) -> Vec<(String, String)> {
+    if !any_ca {
         return Vec::new();
     }
     let mut vars = Vec::new();
@@ -908,10 +1002,7 @@ pub(crate) fn launch_trust_env(root_injected: bool, bundle: bool) -> Vec<(String
         vars.push(("SSL_CERT_FILE".to_string(), BOX_CA_BUNDLE.to_string()));
         vars.push(("REQUESTS_CA_BUNDLE".to_string(), BOX_CA_BUNDLE.to_string()));
     }
-    vars.push((
-        "NODE_EXTRA_CA_CERTS".to_string(),
-        BOX_ROOT_CERTIFICATE.to_string(),
-    ));
+    vars.push(("NODE_EXTRA_CA_CERTS".to_string(), BOX_CAS.to_string()));
     vars
 }
 
@@ -920,10 +1011,10 @@ pub(crate) fn launch_trust_env(root_injected: bool, bundle: bool) -> Vec<(String
 /// sets one of them keeps its own value.
 pub(crate) fn layer_trust_env(
     vars: &mut std::collections::BTreeMap<String, String>,
-    root_injected: bool,
+    any_ca: bool,
     bundle: bool,
 ) {
-    for (name, value) in launch_trust_env(root_injected, bundle) {
+    for (name, value) in launch_trust_env(any_ca, bundle) {
         vars.entry(name).or_insert(value);
     }
 }
@@ -1605,7 +1696,7 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                 // deliberate kill stays silent: `Message::Kill` also returns
                 // `Err` from `step`, but a destroy or a daemon shutdown either
                 // wants no farewell at all or has already sent its own teardown.
-                let mut pending = self.pending_pty_err.take();
+                let (pending_op, mut pending) = self.pending_pty_err.take().unzip();
                 // Read from the kill itself, not from `pending`: a kill can
                 // arrive after a pty error was stashed, and that end is still
                 // the daemon's, not the entrypoint's own return (BOX-038).
@@ -1622,7 +1713,33 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                     });
                 }
 
-                let code = self.process.wait();
+                // A master read's `EIO` is logged at debug, but a process
+                // that closed every slave fd and kept running gives
+                // the same `EIO`, and `wait` then blocks; say so at warn
+                // once it has blocked for `REAP_AFTER_EIO_NOTICE`.
+                let terminal_closed = pending_op
+                    .zip(pending.as_ref())
+                    .is_some_and(|(op, e)| pty_err_log_level(op, e) == tracing::Level::DEBUG);
+                let code = if terminal_closed {
+                    let session_id = self.session_id;
+                    let session = self.session_name.clone();
+                    let process = &mut self.process;
+                    reap_with_slow_notice(
+                        REAP_AFTER_EIO_NOTICE,
+                        move || {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                session = %session,
+                                waited_secs = REAP_AFTER_EIO_NOTICE.as_secs(),
+                                "session terminal closed but its process is not reaped yet; \
+                                 still waiting",
+                            );
+                        },
+                        || process.wait(),
+                    )
+                } else {
+                    self.process.wait()
+                };
                 let exit = self.process.exit_reason();
                 // The pty/step arm that got here already logged the errno; this
                 // records what reaping the process then yielded.
@@ -1636,6 +1753,12 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                 // A requested teardown is logged at info: its SIGKILL reaps
                 // with the same abnormal reason an OOM kill does, and a warn
                 // for every destroy would bury the deaths nobody asked for.
+                //
+                // So is the ordinary end of a session: a master read's `EIO`
+                // (still in `pending`, which only a non-`EIO` error left
+                // empty above) and an exit the process made on its own
+                // (`pty_reap_log_level`). Everything else stays a warning,
+                // a write's `EIO` included.
                 if requested {
                     tracing::info!(
                         session_id = %self.session_id,
@@ -1644,6 +1767,17 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
                         abnormal = exit.as_ref().is_some_and(ExitReason::is_abnormal),
                         exit_reason = exit.as_ref().map_or("", |r| r.reason.as_str()),
                         "session process reaped after requested teardown",
+                    );
+                } else if pty_reap_log_level(pending_op.zip(pending.as_ref()), exit.as_ref())
+                    == tracing::Level::INFO
+                {
+                    tracing::info!(
+                        session_id = %self.session_id,
+                        session = %self.session_name,
+                        ?code,
+                        abnormal = exit.as_ref().is_some_and(ExitReason::is_abnormal),
+                        exit_reason = exit.as_ref().map_or("", |r| r.reason.as_str()),
+                        "session process reaped after pty/step error",
                     );
                 } else {
                     tracing::warn!(
@@ -1806,18 +1940,32 @@ impl<P: BoxProcess, G: BoxGuard> Host<P, G> {
         // rendered message: this is the one line that says whether a session
         // died of the expected EIO-on-exit (5), of an `EINTR` (4) that the read
         // loop treated as fatal rather than retrying, or of something else
-        // entirely.
-        tracing::warn!(
-            session_id = %self.session_id,
-            session = %self.session_name,
-            op = op.as_str(),
-            errno = ?e.raw_os_error(),
-            kind = ?e.kind(),
-            error = %e,
-            attached = self.remote.is_some(),
-            "pty master error; tearing down host",
-        );
-        self.pending_pty_err = Some(e);
+        // entirely. The expected one is debug (`pty_err_log_level`): the reap
+        // line that follows says how the session ended.
+        if pty_err_log_level(op, &e) == tracing::Level::DEBUG {
+            tracing::debug!(
+                session_id = %self.session_id,
+                session = %self.session_name,
+                op = op.as_str(),
+                errno = ?e.raw_os_error(),
+                kind = ?e.kind(),
+                error = %e,
+                attached = self.remote.is_some(),
+                "pty master error; tearing down host",
+            );
+        } else {
+            tracing::warn!(
+                session_id = %self.session_id,
+                session = %self.session_name,
+                op = op.as_str(),
+                errno = ?e.raw_os_error(),
+                kind = ?e.kind(),
+                error = %e,
+                attached = self.remote.is_some(),
+                "pty master error; tearing down host",
+            );
+        }
+        self.pending_pty_err = Some((op, e));
     }
 
     /// Notifies the attached binding that the session is going away, so it
@@ -2669,7 +2817,8 @@ mod proxy_env_tests {
             host_row_bound: false,
             bound_ports: std::collections::BTreeSet::new(),
             sealed_deliveries: Vec::new(),
-            root_certificate: None,
+            infrastructure_cas: Vec::new(),
+            host_trusted_cas: Vec::new(),
             ends_with_run: false,
             box_type: None,
             parent: None,
@@ -2678,6 +2827,7 @@ mod proxy_env_tests {
             project_name: None,
             entry: None,
             name_origin: boxes::NameOrigin::Written,
+            created_before_0_8: false,
         }
     }
 

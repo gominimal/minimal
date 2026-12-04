@@ -1511,36 +1511,34 @@ fn unit_program_argument(text: &str) -> Option<&str> {
 /// socket owner-only and the operator's when it exists — *and* the copy
 /// answers the probe with this daemon's version; custody failed, naming
 /// the first check that did not hold; protocol mismatch when the copy
-/// answers anything else, or nothing at all.
+/// answers anything else, or nothing at all. The macOS log checks
+/// ([`answerer_log_checks`]) come after the protocol, the bytes and the
+/// job: they fail on every install older than the log, and must not hide
+/// a copy that speaks an older protocol behind a custody failure, which
+/// `min finalize-install` does not reinstall while that copy holds the
+/// port ([`AnswererStep::reinstall_offered`]).
 ///
 /// Pure over the facts, so every check is unit-tested on every platform
 /// the suite runs on; the detection is the reader that gathers them
 /// ([`read_answerer_step`]).
 pub(crate) fn answerer_step_over(facts: &AnswererFacts, daemon: u32) -> AnswererStep {
+    answerer_step_over_with_log(facts, daemon, answerer_log_checks(facts))
+}
+
+/// [`answerer_step_over`] with the failed log check, if any, read
+/// beforehand ([`answerer_log_checks`]), so its order against the protocol,
+/// the bytes and the job is unit-tested on every platform the suite runs on.
+fn answerer_step_over_with_log(
+    facts: &AnswererFacts,
+    daemon: u32,
+    log_check: Option<String>,
+) -> AnswererStep {
     // Nothing at any path: the service is not installed, and no custody
     // question arises.
     if facts.program.is_none() && facts.units.iter().all(Option::is_none) {
         return AnswererStep::Absent;
     }
     let mut checks = Vec::new();
-    // The log the unit names: an install from before the unit kept a log
-    // is re-surfaced, so the step re-runs and adds it.
-    #[cfg(target_os = "macos")]
-    if facts.units.iter().all(Option::is_some)
-        && let Some(check) = answerer_log_check(facts.unit_log.as_deref())
-    {
-        checks.push(check);
-    }
-    // The log's size cap: a missing cap unit, one root does not own, or
-    // one that runs other arguments leaves the log without a bound, so
-    // the step re-runs and writes it again.
-    #[cfg(target_os = "macos")]
-    if facts.units.iter().all(Option::is_some)
-        && let Some(check) =
-            answerer_log_cap_check(facts.log_cap, facts.log_cap_arguments.as_deref())
-    {
-        checks.push(check);
-    }
     let mut walked = Vec::new();
     for path in std::iter::once(ANSWERER_PROGRAM_PATH)
         .chain(ANSWERER_UNIT_PATHS.iter().copied())
@@ -1643,13 +1641,37 @@ pub(crate) fn answerer_step_over(facts: &AnswererFacts, daemon: u32) -> Answerer
                     AnswererStep::CopyDiffers
                 }
                 _ if facts.job == AnswererJob::NotRunning => AnswererStep::NotRunning,
-                _ => AnswererStep::Installed,
+                _ => match log_check {
+                    Some(check) => AnswererStep::CustodyFailed {
+                        failed_check: check,
+                    },
+                    None => AnswererStep::Installed,
+                },
             },
         },
         Some(check) => AnswererStep::CustodyFailed {
             failed_check: check.clone(),
         },
     }
+}
+
+/// The first of the macOS unit's log checks that fails: the log the unit
+/// names, then the log's size cap. An install from before the unit kept a
+/// log, or before the cap, fails them, and the step re-runs and writes
+/// both. [`answerer_step_over`] reads them only once the copy speaks this
+/// daemon's protocol, matches the shipped bytes and runs, so an older
+/// install that also speaks an older protocol reads as the protocol
+/// mismatch it is (gominimal/minimal#3925). `None` on Linux, whose service
+/// keeps its output in the journal.
+fn answerer_log_checks(facts: &AnswererFacts) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if facts.units.iter().all(Option::is_some) {
+        return answerer_log_check(facts.unit_log.as_deref())
+            .or_else(|| answerer_log_cap_check(facts.log_cap, facts.log_cap_arguments.as_deref()));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = facts;
+    None
 }
 
 /// The check on the log the macOS unit names (`unit_log`, its
@@ -1733,7 +1755,7 @@ fn xml_unescape(text: &str) -> String {
 
 /// The log paths whose directories the custody walk covers: the macOS log
 /// when the unit names it. A unit that names no log, or another one, fails
-/// [`answerer_log_check`] first, so its directories are not walked. Linux
+/// [`answerer_log_check`] instead, so its directories are not walked. Linux
 /// keeps the service's output in the journal and walks none.
 fn answerer_log_walk(unit_log: Option<&str>) -> Option<&'static str> {
     #[cfg(target_os = "macos")]
@@ -4119,15 +4141,19 @@ const MACOS_UNDO_WHAT: &str = "Remove what `min finalize-install` installed on t
 /// process on the host, not only the caller's VM, so the note covers one
 /// left behind too. Echoed inside single quotes, so it holds none.
 #[cfg(any(test, target_os = "macos"))]
-const MACOS_UNDO_VM_RUNNING_NOTE: &str = "note: the loopback IPs boxes use stay on lo0 while a \
-     VM is running; stop every VM (run min host stop <host> for each host that min host \
-     list shows as running, and end any minvmd process still running), then run min finalize-install --undo again";
+const MACOS_UNDO_VM_RUNNING_NOTE: &str = "note: a VM is running, so the loopback IPs boxes use \
+     stay on lo0. The other items come off without stopping a VM, and min finalize-install can \
+     install them again with the IPs in place. To remove the IPs as well, stop every VM (run min \
+     host stop <host> for each host that min host list shows as running, and end any minvmd \
+     process still running), then run min finalize-install --undo again";
 
 /// The lead-in sentence of the removal script on Linux.
 #[cfg(any(test, not(target_os = "macos")))]
 const LINUX_UNDO_WHAT: &str = "Remove what `min finalize-install` installed on this host: the \
      resolver setting for box names, Minimal's DNS service, the user-namespace profile, \
-     the classifier tree, and the kvm group membership the step added";
+     the classifier tree, and the kvm and TPM device group memberships the step added. From \
+     the next login after the TPM device group membership is gone, an encrypted file store \
+     whose key the TPM sealed does not open";
 
 /// The AppArmor profile directory the user-namespace profile installs under.
 #[cfg(any(test, not(target_os = "macos")))]
@@ -4144,6 +4170,12 @@ pub(crate) const CLASSIFIER_TREE_ROOT: &str = "/sys/fs/cgroup/minimald.slice";
 /// membership the step gave.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(crate) const KVM_GROUP_RECORD: &str = "/var/lib/minimal/finalize-install-kvm-group";
+
+/// The record the step leaves when it adds the operator to the group of
+/// the TPM device: the group and the user it added, on one line, so the
+/// removal takes back only the membership the step gave.
+#[cfg(any(test, not(target_os = "macos")))]
+pub(crate) const TPM_GROUP_RECORD: &str = "/var/lib/minimal/finalize-install-tpm-group";
 
 /// The record the step leaves when it installs the user-namespace
 /// profile, so the removal takes away only a profile the step put there;
@@ -4263,6 +4295,15 @@ fn linux_host_items_removal(root: &str) -> String {
          \x20   [ -z \"$kvm_user\" ] || gpasswd -d \"$kvm_user\" kvm 2>/dev/null || true\n\
          \x20 done < {root}{KVM_GROUP_RECORD}\n\
          \x20 rm -f {root}{KVM_GROUP_RECORD}\n\
+         fi\n\
+         \n\
+         # The TPM device group memberships the step added, one group and user per\n\
+         # line of its record.\n\
+         if [ -f {root}{TPM_GROUP_RECORD} ] ; then\n\
+         \x20 while read -r tpm_group tpm_user ; do\n\
+         \x20   [ -z \"$tpm_user\" ] || gpasswd -d \"$tpm_user\" \"$tpm_group\" 2>/dev/null || true\n\
+         \x20 done < {root}{TPM_GROUP_RECORD}\n\
+         \x20 rm -f {root}{TPM_GROUP_RECORD}\n\
          fi\n\
          \n\
          # The classifier tree: the step's own removal, by the step's record and while\n\
@@ -7264,6 +7305,11 @@ pub(crate) mod tests {
             "    [ -z \"$kvm_user\" ] || gpasswd -d \"$kvm_user\" kvm 2>/dev/null || true"
                 .to_string(),
             format!("  done < {KVM_GROUP_RECORD}"),
+            format!("if [ -f {TPM_GROUP_RECORD} ] ; then"),
+            "  while read -r tpm_group tpm_user ; do".to_string(),
+            "    [ -z \"$tpm_user\" ] || gpasswd -d \"$tpm_user\" \"$tpm_group\" 2>/dev/null || true"
+                .to_string(),
+            format!("  done < {TPM_GROUP_RECORD}"),
         ] {
             assert!(
                 linux.contains(&step),
@@ -7472,6 +7518,7 @@ pub(crate) mod tests {
             ANSWERER_UNIT_SERVICE_PATH,
             ZONE_LINK_UNIT_PATH,
             KVM_GROUP_RECORD,
+            TPM_GROUP_RECORD,
             CLASSIFIER_TREE_ROOT,
             "/run/minimal/answerer.sock",
         ] {
@@ -7593,6 +7640,21 @@ exit 0
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stderr}\n{script}");
         assert!(stderr.contains(MACOS_UNDO_VM_RUNNING_NOTE), "{stderr}");
+        // #3939: the note asks for the VMs to stop only to take the IPs
+        // off, and says the other items need no VM stopped.
+        let note = MACOS_UNDO_VM_RUNNING_NOTE;
+        assert!(
+            note.starts_with(
+                "note: a VM is running, so the loopback IPs boxes use stay on lo0. The other \
+                 items come off without stopping a VM"
+            ),
+            "{note}"
+        );
+        let stop = note.find("stop every VM").expect("the note names the stop");
+        assert!(
+            note[..stop].ends_with("To remove the IPs as well, "),
+            "the stop is only for removing the IPs: {note}"
+        );
         assert!(
             !calls.exists(),
             "no alias comes off lo0 while a VM runs: {}",
@@ -7740,6 +7802,8 @@ exit 0
         let record = rooted(root, KVM_GROUP_RECORD);
         // Two users ran the step: both memberships come away.
         std::fs::write(&record, "alice\nbob\n").unwrap();
+        let tpm_record = rooted(root, TPM_GROUP_RECORD);
+        std::fs::write(&tpm_record, "tss alice\n").unwrap();
         let script = linux_undo_command_under(root.to_str().unwrap(), "/run/minimal/answerer.sock");
         let output = run_confined(root, &stubs, &script);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -7754,6 +7818,11 @@ exit 0
             "every recorded membership comes away before the classifier runs: {calls}"
         );
         assert!(!record.exists(), "its record goes with it");
+        assert!(
+            calls.contains("gpasswd -d alice tss\n"),
+            "the recorded TPM device group membership comes away: {calls}"
+        );
+        assert!(!tpm_record.exists(), "its record goes with it");
         assert!(calls.contains("bash -s -- --uninstall"), "{calls}");
         assert!(
             stderr.contains("classifier tree") && stderr.contains("still held"),
@@ -11135,6 +11204,112 @@ resolvectl domain minzone0 '~min.internal'
             ..root_owned_answerer_facts(Some(daemon))
         };
         assert!(answerer_step_over(&unread, daemon).holds());
+    }
+
+    // gominimal/minimal#3925: a macOS service installed before its unit
+    // kept a log fails the log checks, and its copy speaks an older
+    // protocol, so it holds the port with no daemon's channel behind it.
+    // The protocol, the bytes and the job decide the step before the log
+    // checks do, so `min finalize-install` offers the reinstall instead of
+    // reporting a custody failure and waiting on a daemon.
+    #[test]
+    fn a_stale_copy_outranks_a_unit_from_before_the_log() {
+        let daemon = minvmd::net::answerer::CHANNEL_PROTOCOL_VERSION;
+        let no_log = answerer_log_check(None).expect("a unit with no log fails the check");
+        assert_eq!(
+            no_log,
+            "its unit keeps no log at /private/var/log/minimal/minzoned.log"
+        );
+        let no_cap = answerer_log_cap_check(None, None).expect("a missing cap fails the check");
+
+        for log_check in [no_log.clone(), no_cap] {
+            let behind = AnswererFacts {
+                installed_sha256: Some("a".repeat(64)),
+                shipped_sha256: Some("b".repeat(64)),
+                ..root_owned_answerer_facts(Some(daemon - 1))
+            };
+            let step = answerer_step_over_with_log(&behind, daemon, Some(log_check.clone()));
+            assert_eq!(
+                step,
+                AnswererStep::ProtocolMismatch {
+                    installed: Some(daemon - 1),
+                    daemon
+                },
+                "{log_check}"
+            );
+            assert!(verified(step).reinstall_offered(), "{log_check}");
+
+            // A copy that answers the version probe with nothing reads as a
+            // protocol mismatch too.
+            let silent = root_owned_answerer_facts(None);
+            let step = answerer_step_over_with_log(&silent, daemon, Some(log_check.clone()));
+            assert_eq!(
+                step,
+                AnswererStep::ProtocolMismatch {
+                    installed: None,
+                    daemon
+                },
+                "{log_check}"
+            );
+            assert!(verified(step).reinstall_offered(), "{log_check}");
+
+            let differs = AnswererFacts {
+                installed_sha256: Some("a".repeat(64)),
+                shipped_sha256: Some("b".repeat(64)),
+                ..root_owned_answerer_facts(Some(daemon))
+            };
+            let step = answerer_step_over_with_log(&differs, daemon, Some(log_check.clone()));
+            assert_eq!(step, AnswererStep::CopyDiffers, "{log_check}");
+            assert!(verified(step).reinstall_offered(), "{log_check}");
+
+            let exiting = AnswererFacts {
+                job: AnswererJob::NotRunning,
+                ..root_owned_answerer_facts(Some(daemon))
+            };
+            let step = answerer_step_over_with_log(&exiting, daemon, Some(log_check.clone()));
+            assert_eq!(step, AnswererStep::NotRunning, "{log_check}");
+            assert!(verified(step).reinstall_offered(), "{log_check}");
+        }
+
+        // A current copy that runs still fails the log check, which the
+        // step re-runs to add.
+        let current = answerer_step_over_with_log(
+            &root_owned_answerer_facts(Some(daemon)),
+            daemon,
+            Some(no_log.clone()),
+        );
+        assert_eq!(
+            current,
+            AnswererStep::CustodyFailed {
+                failed_check: no_log.clone()
+            }
+        );
+
+        // A current copy that fails both a log check and another custody
+        // check names the other check.
+        let mut misnamed = root_owned_answerer_facts(Some(daemon));
+        misnamed.unit_program = Some("/usr/local/bin/minzoned".to_string());
+        assert_eq!(
+            answerer_step_over_with_log(&misnamed, daemon, Some(no_log)),
+            AnswererStep::CustodyFailed {
+                failed_check: format!(
+                    "its unit names /usr/local/bin/minzoned, not the root-owned \
+                     {ANSWERER_PROGRAM_PATH}"
+                )
+            }
+        );
+
+        // A custody check outranks the protocol: a program another account
+        // owns is a custody failure whatever it answers.
+        let mut foreign = root_owned_answerer_facts(Some(daemon - 1));
+        foreign.program = Some(FileCustody {
+            owner: 501,
+            mode: 0o755,
+        });
+        assert!(matches!(
+            answerer_step_over_with_log(&foreign, daemon, None),
+            AnswererStep::CustodyFailed { .. }
+        ));
     }
 
     // D3472: a loaded job whose program keeps exiting holds the port with

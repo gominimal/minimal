@@ -17,7 +17,7 @@ use crate::store_rules::{
 };
 
 /// Root of the minimal client config.
-#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {
@@ -52,6 +52,15 @@ pub struct Config {
         skip_serializing_if = "std::collections::BTreeMap::is_empty"
     )]
     pub secret_store_rules: StoreRules,
+    /// `[credential-rules]` section: the approval of a credential for a
+    /// project (BEP-106). Only the organization configuration's table is
+    /// read from here. A user's is in the user policy file.
+    #[serde(
+        default,
+        rename = "credential-rules",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub credential_rules: Option<crate::credential_rules::CredentialRules>,
     /// `[telemetry]` section: the daily update check's switch
     /// (gominimal/inbox#589), `enabled` alone. The export keys of spec 25
     /// get a typed table when gominimal/arch#101 defines them; until then
@@ -68,6 +77,73 @@ pub struct Config {
         skip_serializing_if = "HostExposuresTable::is_empty"
     )]
     pub host_exposures: HostExposuresTable,
+    /// `trusted_cas`: the CAs every box this client creates trusts beside
+    /// the roots its packages install, whatever the box's `loadout_mode`.
+    /// A top-level list, so it goes before the first table in the file, or
+    /// is written as `[[trusted_cas]]` tables. Kept here as written:
+    /// [`read_trusted_cas`] alone reads and checks it, so a fault in it
+    /// fails only a create, with the exit code for invalid configuration,
+    /// and never a command that does not use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_cas: Option<toml::Value>,
+}
+
+/// One item of `trusted_cas`: exactly one of `keychain`, `file` or `pem`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct TrustedCaItem {
+    /// The name of a certificate in the host's native store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keychain: Option<String>,
+    /// A PEM file or one DER certificate. A relative path is relative to
+    /// the directory of the `config.toml` that names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// The certificates themselves, as PEM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pem: Option<String>,
+}
+
+impl TrustedCaItem {
+    /// How many of `keychain`, `file` and `pem` the item sets. A valid item
+    /// sets exactly one.
+    #[must_use]
+    pub fn sources(&self) -> usize {
+        [&self.keychain, &self.file, &self.pem]
+            .into_iter()
+            .filter(|s| s.is_some())
+            .count()
+    }
+
+    /// The item as a TOML table, as the expansion reads it.
+    #[must_use]
+    pub fn to_value(&self) -> toml::Value {
+        let mut table = toml::Table::new();
+        for (key, value) in [
+            ("keychain", &self.keychain),
+            ("file", &self.file),
+            ("pem", &self.pem),
+        ] {
+            if let Some(value) = value {
+                table.insert(key.to_owned(), toml::Value::String(value.clone()));
+            }
+        }
+        toml::Value::Table(table)
+    }
+}
+
+/// Why a parsed `config.toml` is not valid.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ValidationError {
+    /// A `[session-keys]` binding is unsafe or shadows another.
+    #[error(transparent)]
+    Keys(#[from] keys::KeyError),
+    /// An item of `trusted_cas` does not set exactly one source. Carries
+    /// the item's 1-based position.
+    #[error("item {item} of `trusted_cas` must set exactly one of `keychain`, `file` or `pem`")]
+    TrustedCaSources { item: usize },
 }
 
 /// The `[telemetry]` section.
@@ -212,7 +288,18 @@ pub enum ConfigError {
     Validation {
         path: PathBuf,
         #[source]
-        source: keys::KeyError,
+        source: ValidationError,
+    },
+    /// A rule in the user configuration sets `action`, which only the
+    /// organization configuration supports (BEP-094).
+    #[error("{}", user_action_text(.path, .item, *.action))]
+    UserAction {
+        /// The user configuration file.
+        path: PathBuf,
+        /// The item whose rule sets the key.
+        item: String,
+        /// The consent the rule sets.
+        action: StoreAction,
     },
 }
 
@@ -240,15 +327,57 @@ pub fn read_config_file(path: &Path) -> Result<Config, ConfigError> {
     Ok(cfg)
 }
 
-/// Parse the config at `path`, or return [`Config::default`] when
+/// What the refusal of `action` in a user rule tells the person. An `allow`
+/// asks nothing and no project-less `allow` rule exists, so its only remedy
+/// is to remove the key. An `ask` or a `deny` moves to the user policy file,
+/// where it applies when a box is created (BEP-094).
+fn user_action_text(path: &Path, item: &str, action: StoreAction) -> String {
+    let path = path.display();
+    match action {
+        StoreAction::Allow => format!(
+            "`{path}` sets `action = \"allow\"` in [secret-store-rules.{item}]. The user \
+             configuration does not support the key, and an allow asks nothing, so remove the \
+             key from `{path}`."
+        ),
+        StoreAction::Ask | StoreAction::Deny => format!(
+            "`{path}` sets `action` in [secret-store-rules.{item}]. The user configuration does \
+             not support the key. Set the consent for {item} in the user policy file first, as a \
+             [credential-rules] rule that names the item and no project, and then remove the \
+             key from `{path}`. A project-less `ask` or `deny` rule applies when a box is \
+             created, and so does an `ask` or `deny` in the organization configuration."
+        ),
+    }
+}
+
+/// Parse the user configuration at `path`, or return [`Config::default`] when
 /// the file doesn't exist. Any other read or parse failure
-/// propagates as [`ConfigError`].
+/// propagates as [`ConfigError`]. A rule that sets `action` is refused
+/// (BEP-094): a user's consent is a `[credential-rules]` rule in the user
+/// policy file, and only the organization configuration keeps `action`.
 ///
 /// # Errors
 ///
 /// See [`ConfigError`]. `NotFound` is folded into `Ok(default)`;
 /// permission or parse failures still surface.
 pub fn read_config_or_default(path: &Path) -> Result<Config, ConfigError> {
+    let config = read_config_lenient(path)?;
+    if let Some((item, action)) = config
+        .secret_store_rules
+        .iter()
+        .find_map(|(item, rule)| rule.action.map(|action| (item, action)))
+    {
+        return Err(ConfigError::UserAction {
+            path: path.to_path_buf(),
+            item: item.clone(),
+            action,
+        });
+    }
+    Ok(config)
+}
+
+/// [`read_config_or_default`] with no check of `action`, for the
+/// organization configuration.
+fn read_config_lenient(path: &Path) -> Result<Config, ConfigError> {
     match read_config_file(path) {
         Ok(cfg) => Ok(cfg),
         Err(ConfigError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
@@ -258,19 +387,68 @@ pub fn read_config_or_default(path: &Path) -> Result<Config, ConfigError> {
     }
 }
 
+/// Read only the `trusted_cas` of the client config at `path`. Every other
+/// section is left unread, so a fault in one of them cannot stop a create
+/// that the file names no CA for. A missing file names none.
+///
+/// # Errors
+///
+/// A file that exists but is not read or does not parse as TOML, or whose
+/// `trusted_cas` is not a list of items that each set exactly one of
+/// `keychain`, `file` or `pem`.
+pub fn read_trusted_cas(path: &Path) -> Result<Vec<TrustedCaItem>, ConfigError> {
+    #[derive(serde::Deserialize)]
+    struct TrustedCasOnly {
+        #[serde(default)]
+        trusted_cas: Vec<TrustedCaItem>,
+    }
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let read: TrustedCasOnly = toml::from_str(&contents).map_err(|source| ConfigError::Parse {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    check_trusted_cas(&read.trusted_cas).map_err(|source| ConfigError::Validation {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(read.trusted_cas)
+}
+
 /// The organization-level client configuration. An administrator writes it,
 /// and it applies to every user of this machine.
 pub const ORGANIZATION_CONFIG_PATH: &str = "/etc/minimal/config.toml";
 
-/// Read the client config at `path` and take its `[secret-store-rules]`
-/// out of it. A missing file is the default config with no rules.
+/// Read the user configuration at `path` and take its
+/// `[secret-store-rules]` out of it. A missing file is the default config
+/// with no rules.
 ///
 /// # Errors
 ///
 /// See [`ConfigError`]: a file that exists but is not read, does not parse
-/// or is not valid.
+/// or is not valid, or a rule that sets `action` (BEP-094).
 pub fn read_config_parts(path: &Path) -> Result<(Config, StoreRules), ConfigError> {
     let mut config = read_config_or_default(path)?;
+    let rules = std::mem::take(&mut config.secret_store_rules);
+    Ok((config, rules))
+}
+
+/// [`read_config_parts`] for the organization configuration, which keeps
+/// `action`.
+///
+/// # Errors
+///
+/// See [`ConfigError`].
+pub fn read_organization_config_parts(path: &Path) -> Result<(Config, StoreRules), ConfigError> {
+    let mut config = read_config_lenient(path)?;
     let rules = std::mem::take(&mut config.secret_store_rules);
     Ok((config, rules))
 }
@@ -301,7 +479,7 @@ pub struct ClientStoreRules {
 /// replaces the fields of an organization rule for the same item, but keeps
 /// the stricter of the two actions, as [`merge_store_rules`] says. A rule
 /// that the deny set refuses still sets that floor. An item that has only
-/// refused rules gets a `deny` rule with no upstream, so a store reference
+/// refused rules gets a `deny` rule with no authorities, so a store reference
 /// to it is denied.
 ///
 /// # Errors
@@ -315,7 +493,7 @@ pub fn read_client_store_rules(
     deny: StoreDenySet<'_>,
 ) -> Result<ClientStoreRules, ConfigError> {
     let (config, user_read) = read_config_parts(user)?;
-    let (org_read, organization_error) = match read_config_parts(organization) {
+    let (org_read, organization_error) = match read_organization_config_parts(organization) {
         Ok((_, rules)) => (rules, None),
         Err(e) => (StoreRules::new(), Some(e)),
     };
@@ -382,7 +560,7 @@ fn keep_read_actions(read: &StoreRules, mut merged: StoreRules) -> StoreRules {
 
 /// Add a `deny` rule to `merged` for each item that a file in `reads` has a
 /// rule for and `merged` has none. Such an item has only refused rules. Its
-/// `deny` rule registers no upstream and no header, so a store reference to
+/// `deny` rule registers no authority and no header, so a store reference to
 /// the item is denied, and is never redeemed with no rule to check.
 fn deny_refused_items(reads: &[&StoreRules], mut merged: StoreRules) -> StoreRules {
     for read in reads {
@@ -391,7 +569,7 @@ fn deny_refused_items(reads: &[&StoreRules], mut merged: StoreRules) -> StoreRul
                 .entry(item.clone())
                 .or_insert_with(|| StoreRuleConfig {
                     store: rule.store.clone(),
-                    upstream: Vec::new(),
+                    authorities: Vec::new(),
                     header: None,
                     prefix: None,
                     basic_auth: None,
@@ -403,16 +581,25 @@ fn deny_refused_items(reads: &[&StoreRules], mut merged: StoreRules) -> StoreRul
 }
 
 impl Config {
-    /// Validate every section, failing loudly. Currently validates
-    /// the session-key leader against the termios-special and
-    /// wrapping-ambiguous reject sets (the UX gate; the daemon re-runs
-    /// the same check as a silent backstop).
+    /// Validate every section, failing loudly. Validates the session-key
+    /// leader against the termios-special and wrapping-ambiguous reject
+    /// sets (the UX gate; the daemon re-runs the same check as a silent
+    /// backstop). `trusted_cas` is checked by [`read_trusted_cas`].
     ///
     /// # Errors
     ///
-    /// Returns [`keys::KeyError`] when a section is invalid.
-    pub fn validate(&self) -> Result<(), keys::KeyError> {
-        self.session_keys.to_session_keys().map(|_| ())
+    /// Returns [`ValidationError`] when a section is invalid.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        self.session_keys.to_session_keys()?;
+        Ok(())
+    }
+}
+
+/// Checks that each item of `items` sets exactly one source.
+fn check_trusted_cas(items: &[TrustedCaItem]) -> Result<(), ValidationError> {
+    match items.iter().position(|i| i.sources() != 1) {
+        Some(index) => Err(ValidationError::TrustedCaSources { item: index + 1 }),
+        None => Ok(()),
     }
 }
 
@@ -639,6 +826,149 @@ mod tests {
         ));
     }
 
+    // --- trusted_cas -----------------------------------------------------
+
+    /// The `trusted_cas` read leaves every other section unread: a file
+    /// whose `[session-keys]` fails validation still gives its CAs, and a
+    /// file with an item that sets two sources is refused.
+    #[test]
+    fn trusted_cas_read_ignores_other_sections() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "trusted_cas = [{ pem = \"x\" }]\n\n[session-keys]\nleader = \"ctrl-c\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            read_config_parts(&path),
+            Err(ConfigError::Validation { .. })
+        ));
+        let items = read_trusted_cas(&path).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].pem.as_deref(), Some("x"));
+
+        std::fs::write(&path, "trusted_cas = [{ pem = \"x\", file = \"y\" }]\n").unwrap();
+        assert!(matches!(
+            read_trusted_cas(&path),
+            Err(ConfigError::Validation {
+                source: ValidationError::TrustedCaSources { item: 1 },
+                ..
+            })
+        ));
+        assert_eq!(
+            read_trusted_cas(&dir.path().join("absent.toml")).unwrap(),
+            Vec::new()
+        );
+    }
+
+    /// `trusted_cas` reads as a top-level list or as `[[trusted_cas]]`
+    /// tables, each item with its one source, and writes back the same.
+    #[test]
+    fn trusted_cas_read_in_both_forms_and_round_trip() {
+        let dir = TempDir::new().unwrap();
+        let inline = write_file(
+            dir.path(),
+            "inline.toml",
+            indoc::indoc! {r#"
+                trusted_cas = [{ keychain = "Corp Root" }, { file = "ca.pem" }]
+
+                [loadouts]
+            "#},
+        );
+        let tables = write_file(
+            dir.path(),
+            "tables.toml",
+            indoc::indoc! {r#"
+                [[trusted_cas]]
+                keychain = "Corp Root"
+
+                [[trusted_cas]]
+                file = "ca.pem"
+            "#},
+        );
+        let a = read_trusted_cas(&inline).unwrap();
+        let b = read_trusted_cas(&tables).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0].keychain.as_deref(), Some("Corp Root"));
+        assert_eq!(a[1].file.as_deref(), Some("ca.pem"));
+        assert_eq!(
+            a[1].to_value(),
+            toml::Value::Table(toml::from_str("file = \"ca.pem\"").unwrap())
+        );
+        // The whole config keeps the key as written, and writes it back.
+        let whole = read_config_file(&inline).unwrap();
+        let written = toml::to_string(&whole).unwrap();
+        let back: Config = toml::from_str(&written).unwrap();
+        assert_eq!(back.trusted_cas, whole.trusted_cas);
+        // A config with none writes no key.
+        assert!(
+            !toml::to_string(&Config::default())
+                .unwrap()
+                .contains("trusted_cas")
+        );
+    }
+
+    /// An item with two sources, with none, or with a key that is not a
+    /// source is refused by the `trusted_cas` read. The whole config's read
+    /// takes the file, since only a create uses the list.
+    #[test]
+    fn trusted_cas_item_must_set_exactly_one_known_source() {
+        let dir = TempDir::new().unwrap();
+        for (name, body) in [
+            (
+                "two.toml",
+                "trusted_cas = [{ file = \"a\", pem = \"b\" }]\n",
+            ),
+            ("none.toml", "trusted_cas = [{ pem = \"b\" }, {}]\n"),
+        ] {
+            let path = write_file(dir.path(), name, body);
+            read_config_file(&path).expect("the whole config does not read trusted_cas");
+            let err = read_trusted_cas(&path).unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    ConfigError::Validation {
+                        source: ValidationError::TrustedCaSources { .. },
+                        ..
+                    }
+                ),
+                "{name}: {err:?}"
+            );
+        }
+        let path = write_file(
+            dir.path(),
+            "none2.toml",
+            "trusted_cas = [{ pem = \"b\" }, {}]\n",
+        );
+        assert!(
+            read_trusted_cas(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid config")
+        );
+        let err = check_trusted_cas(&[TrustedCaItem::default()]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "item 1 of `trusted_cas` must set exactly one of `keychain`, `file` or `pem`"
+        );
+        for (name, body) in [
+            ("unknown.toml", "trusted_cas = [{ path = \"a\" }]\n"),
+            ("number.toml", "trusted_cas = [{ file = 1 }]\n"),
+        ] {
+            let path = write_file(dir.path(), name, body);
+            read_config_file(&path).expect("the whole config does not read trusted_cas");
+            assert!(
+                matches!(
+                    read_trusted_cas(&path).unwrap_err(),
+                    ConfigError::Parse { .. }
+                ),
+                "{name}"
+            );
+        }
+    }
+
     // --- [session-keys] ------------------------------------------------
 
     /// A populated `[session-keys]` section round-trips through the
@@ -835,7 +1165,7 @@ mod tests {
     fn rule(action: Option<StoreAction>) -> StoreRuleConfig {
         StoreRuleConfig {
             store: None,
-            upstream: vec!["api.example.com".to_owned()],
+            authorities: vec!["api.example.com".to_owned()],
             header: Some("Authorization".to_owned()),
             prefix: None,
             basic_auth: None,
@@ -869,7 +1199,7 @@ mod tests {
         ]
         .into();
         let mut user_denied = rule(None);
-        user_denied.upstream = vec!["other.example.com".to_owned()];
+        user_denied.authorities = vec!["other.example.com".to_owned()];
         let user: StoreRules = [
             ("denied".to_owned(), user_denied),
             ("asked".to_owned(), rule(Some(StoreAction::Allow))),
@@ -879,7 +1209,7 @@ mod tests {
         .into();
         let merged = merge_store_rules(org, user);
         assert_eq!(merged["denied"].action, Some(StoreAction::Deny));
-        assert_eq!(merged["denied"].upstream, ["other.example.com"]);
+        assert_eq!(merged["denied"].authorities, ["other.example.com"]);
         assert_eq!(merged["asked"].action, Some(StoreAction::Ask));
         assert_eq!(merged["loose"].action, Some(StoreAction::Deny));
         assert_eq!(merged["org-only"].action, Some(StoreAction::Ask));
@@ -891,23 +1221,23 @@ mod tests {
     #[test]
     fn refused_org_rule_keeps_its_action_over_user_rule() {
         let mut refused = rule(Some(StoreAction::Deny));
-        refused.upstream = vec!["api.github.com".to_owned()];
+        refused.authorities = vec!["api.github.com".to_owned()];
         let org_read: StoreRules = [("item".to_owned(), refused)].into();
         let org = accepted(org_read.clone());
         assert_eq!(org, StoreRules::new());
         let user: StoreRules = [("item".to_owned(), rule(Some(StoreAction::Allow)))].into();
         let merged = keep_read_actions(&org_read, merge_store_rules(org, user));
         assert_eq!(merged["item"].action, Some(StoreAction::Deny));
-        assert_eq!(merged["item"].upstream, ["api.example.com"]);
+        assert_eq!(merged["item"].authorities, ["api.example.com"]);
     }
 
     /// An item whose only rules the deny set refuses gets a `deny` rule with
-    /// no upstream, so a store reference to it is denied. A refused user
+    /// no authorities, so a store reference to it is denied. A refused user
     /// `deny` rule also keeps its action over an organization rule.
     #[test]
     fn refused_only_item_is_denied() {
         let mut refused = rule(None);
-        refused.upstream = vec!["api.github.com".to_owned()];
+        refused.authorities = vec!["api.github.com".to_owned()];
         let mut refused_deny = refused.clone();
         refused_deny.action = Some(StoreAction::Deny);
         let org_read: StoreRules = [
@@ -928,11 +1258,11 @@ mod tests {
         let merged = deny_refused_items(&[&org_read, &user_read], merged);
         for item in ["org-refused", "user-refused"] {
             assert_eq!(merged[item].action, Some(StoreAction::Deny), "{item}");
-            assert_eq!(merged[item].upstream, Vec::<String>::new(), "{item}");
+            assert_eq!(merged[item].authorities, Vec::<String>::new(), "{item}");
             assert_eq!(merged[item].header, None, "{item}");
         }
         assert_eq!(merged["shared"].action, Some(StoreAction::Deny));
-        assert_eq!(merged["shared"].upstream, ["api.example.com"]);
+        assert_eq!(merged["shared"].authorities, ["api.example.com"]);
         let rule = &merged["org-refused"];
         assert_eq!(
             crate::store_rules::store_consent(rule, true),
@@ -950,22 +1280,22 @@ mod tests {
         let org = write_file(
             dir.path(),
             "org.toml",
-            "[secret-store-rules.item]\nupstream = [\"api.example.com\"]\n\
+            "[secret-store-rules.item]\nauthorities = [\"api.example.com\"]\n\
              header = \"x-key\"\naction = \"deny\"\n",
         );
         let user = write_file(
             dir.path(),
             "user.toml",
-            "[secret-store-rules.item]\nupstream = [\"api.example.com\"]\n\
-             header = \"x-key\"\naction = \"allow\"\n\
-             [secret-store-rules.leak]\nupstream = [\"api.github.com\"]\n\
+            "[secret-store-rules.item]\nauthorities = [\"api.example.com\"]\n\
+             header = \"x-key\"\n\
+             [secret-store-rules.leak]\nauthorities = [\"api.github.com\"]\n\
              header = \"x-key\"\n",
         );
         let read = read_client_store_rules(&user, &org, deny()).unwrap();
         assert!(read.organization_error.is_none());
         assert_eq!(read.rules["item"].action, Some(StoreAction::Deny));
         assert_eq!(read.rules["leak"].action, Some(StoreAction::Deny));
-        assert_eq!(read.rules["leak"].upstream, Vec::<String>::new());
+        assert_eq!(read.rules["leak"].authorities, Vec::<String>::new());
         assert_eq!(read.refused.len(), 1);
         assert_eq!(read.refused[0].file, user.display().to_string());
 
@@ -975,7 +1305,42 @@ mod tests {
             read.organization_error,
             Some(ConfigError::Parse { .. })
         ));
-        assert_eq!(read.rules["item"].action, Some(StoreAction::Allow));
+        assert_eq!(read.rules["item"].action, None);
         assert!(read_client_store_rules(&broken, &org, deny()).is_err());
+    }
+
+    #[test]
+    fn user_config_action_key_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let user = write_file(
+            dir.path(),
+            "config.toml",
+            "[secret-store-rules.item]\nauthorities = [\"api.example.com\"]\n\
+             header = \"x-key\"\naction = \"allow\"\n",
+        );
+        let text = read_config_or_default(&user).unwrap_err().to_string();
+        assert!(text.contains(&user.display().to_string()), "{text}");
+        assert!(text.contains("`action = \"allow\"`"), "{text}");
+        assert!(text.contains("does not support the key"), "{text}");
+        // An allow has one remedy, and it is not a rule that would be refused.
+        assert!(text.contains("remove the key"), "{text}");
+        assert!(!text.contains("[credential-rules]"), "{text}");
+        // An ask or a deny moves to the user policy file, and applies at creation.
+        let ask = write_file(
+            dir.path(),
+            "ask.toml",
+            "[secret-store-rules.item]\nauthorities = [\"api.example.com\"]\n\
+             header = \"x-key\"\naction = \"ask\"\n",
+        );
+        let text = read_config_or_default(&ask).unwrap_err().to_string();
+        assert!(text.contains("user policy file first"), "{text}");
+        assert!(text.contains("then remove the key"), "{text}");
+        assert!(text.contains("applies when a box is created"), "{text}");
+        // Every reader of the user configuration refuses it.
+        read_config_parts(&user).unwrap_err();
+        read_client_store_rules(&user, &dir.path().join("none.toml"), deny()).unwrap_err();
+        // The organization configuration keeps the key.
+        let (_, rules) = read_organization_config_parts(&user).unwrap();
+        assert_eq!(rules["item"].action, Some(StoreAction::Allow));
     }
 }

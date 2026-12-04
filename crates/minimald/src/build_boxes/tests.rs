@@ -26,7 +26,8 @@ fn record(mode: boxes::NetworkMode, egress: Option<boxes::EgressPolicy>) -> boxe
         bound_ports: std::collections::BTreeSet::new(),
         ends_with_run: false,
         sealed_deliveries: Vec::new(),
-        root_certificate: None,
+        infrastructure_cas: Vec::new(),
+        host_trusted_cas: Vec::new(),
         box_type: None,
         parent: None,
         project_root: None,
@@ -34,6 +35,7 @@ fn record(mode: boxes::NetworkMode, egress: Option<boxes::EgressPolicy>) -> boxe
         project_name: None,
         entry: None,
         name_origin: boxes::NameOrigin::Written,
+        created_before_0_8: false,
     }
 }
 
@@ -365,8 +367,7 @@ fn a_host_address_box_with_no_build_row_is_refused() {
         "the build needs the network, and box web has no addresses for its builds. An \
          earlier version of min created the box, or its addresses were not registered when \
          it started. On the host, run `min box attach web` to register them, then run the \
-         build again. If it is refused again, remove the box with `min box rm --force web`, \
-         start it again with the command that created it, then run the build again."
+         build again."
     );
 }
 

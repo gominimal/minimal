@@ -529,6 +529,7 @@ mod kani_proofs {
         let vetoed = s.sdk_disabled || s.do_not_track != Flag::Unset;
         for (_, d) in signals(s, s.decide()) {
             if !opted_in || vetoed {
+                kani::cover!(true);
                 assert_eq!(d.export, Export::Off);
             }
         }
@@ -555,11 +556,18 @@ mod kani_proofs {
         for (sig, d) in signals(s, s.decide()) {
             let any_prefixed = prefixed(sig.endpoint) || prefixed(s.endpoint);
             match d.refused.unwrap_or(d.export) {
-                Export::Signal(p) => assert_eq!(p == Pick::Prefixed, prefixed(sig.endpoint)),
-                Export::Base(p) => assert_eq!(p == Pick::Prefixed, prefixed(s.endpoint)),
+                Export::Signal(p) => {
+                    kani::cover!(true);
+                    assert_eq!(p == Pick::Prefixed, prefixed(sig.endpoint));
+                }
+                Export::Base(p) => {
+                    kani::cover!(true);
+                    assert_eq!(p == Pick::Prefixed, prefixed(s.endpoint));
+                }
                 Export::Off => {}
             }
             if let Export::Signal(Pick::Plain) | Export::Base(Pick::Plain) = d.export {
+                kani::cover!(true);
                 assert!(!any_prefixed);
             }
         }
@@ -578,9 +586,11 @@ mod kani_proofs {
         for (sig, d) in signals(s, d) {
             let plain_headers = sig.headers || matches!(s.headers, Source::Plain | Source::Both);
             if let Export::Signal(Pick::Prefixed) | Export::Base(Pick::Prefixed) = d.export {
+                kani::cover!(true);
                 assert!(!plain_headers || prefixed_headers);
             }
             if let Some(e) = d.refused {
+                kani::cover!(true);
                 assert_eq!(d.export, Export::Off);
                 assert!(matches!(
                     e,
@@ -616,6 +626,8 @@ mod kani_proofs {
             } else {
                 Export::Off
             };
+            kani::cover!(d.refused.is_some());
+            kani::cover!(matches!(d.export, Export::Base(Pick::Plain)));
             assert_eq!(d.refused.unwrap_or(d.export), want);
             assert!(d.refused.is_none() || d.export == Export::Off);
         }
@@ -628,6 +640,7 @@ mod kani_proofs {
         let s: Switches = kani::any();
         let on = !s.sdk_disabled && s.do_not_track == Flag::Unset && s.telemetry == Flag::True;
         for (sig, d) in signals(s, s.decide()) {
+            kani::cover!(d.spool);
             assert_eq!(d.spool, on && s.spool != Flag::False && !sig.off);
         }
     }

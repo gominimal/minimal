@@ -206,8 +206,10 @@ impl BoxTypeError {
 /// The issue that tracks the box types this release does not create.
 pub const UNSUPPORTED_TYPES_ISSUE: &str = "gominimal/inbox#678";
 
-impl fmt::Display for BoxTypeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl BoxTypeError {
+    /// The message with the names and keys as `minimal.toml` wrote them.
+    fn write_raw(&self, f: &mut String) -> fmt::Result {
+        use std::fmt::Write as _;
         match self {
             BoxTypeError::NotATable(None) => {
                 write!(f, "`[{BOX_TYPES_TABLE}]` in minimal.toml is not a table.")
@@ -366,6 +368,18 @@ impl fmt::Display for BoxTypeError {
     }
 }
 
+/// The message, with every control character and every invisible format
+/// character (a bidi override, a zero-width character) in a name or key that
+/// `minimal.toml` wrote printed as its escape ([`boxes::terminal::printable`]),
+/// so a hostile type name cannot move the cursor or reorder the refusal.
+impl fmt::Display for BoxTypeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut raw = String::new();
+        self.write_raw(&mut raw)?;
+        f.write_str(&boxes::terminal::printable(&raw))
+    }
+}
+
 impl std::error::Error for BoxTypeError {}
 
 impl BoxTypes {
@@ -480,6 +494,56 @@ impl BoxTypes {
             });
         }
         self.resolve(box_type)
+    }
+}
+
+/// The project's Box Types, for resolving one entry's built-in root
+/// (BOX-059). A `[box_types]` with a broken type is invalid configuration as
+/// a whole, as [`BoxTypes::from_file`] reads it: every entry of a type that
+/// is not built in then fails with the file's first [`BoxTypeError`], a
+/// valid type's entry included. An entry of a built-in type keeps its root.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntryRoots {
+    /// The project's types, or the first error of a broken `[box_types]`.
+    types: Result<BoxTypes, BoxTypeError>,
+}
+
+impl Default for EntryRoots {
+    fn default() -> Self {
+        Self {
+            types: Ok(BoxTypes::default()),
+        }
+    }
+}
+
+impl EntryRoots {
+    /// Reads the `[box_types]` of a parsed `minimal.toml`.
+    #[must_use]
+    pub fn from_file(doc: &toml::Table) -> Self {
+        Self {
+            types: BoxTypes::from_file(doc),
+        }
+    }
+
+    /// The built-in root of `entry`'s type.
+    ///
+    /// # Errors
+    ///
+    /// [`BoxTypeError::NoType`] for an entry with no type. For an entry of
+    /// a type that is not built in: the first error of a `[box_types]`
+    /// that does not resolve, else [`BoxTypeError::UnknownType`] for a type
+    /// that is not declared.
+    pub fn root(&self, entry: &BoxEntry) -> Result<&'static str, BoxTypeError> {
+        if let Some(root) = entry.box_type.as_deref().and_then(builtin) {
+            return Ok(root);
+        }
+        match &self.types {
+            Ok(types) => types.resolve_entry(entry).map(|resolved| resolved.root),
+            Err(error) if entry.box_type.is_some() => Err(error.clone()),
+            Err(_) => BoxTypes::default()
+                .resolve_entry(entry)
+                .map(|resolved| resolved.root),
+        }
     }
 }
 
@@ -729,6 +793,26 @@ fn read_type(name: &str, value: &toml::Value) -> Result<ProjectType, BoxTypeErro
 
 #[cfg(test)]
 mod tests {
+    /// A control character in a type name is printed escaped, so a hostile
+    /// name in minimal.toml cannot rewrite the refusal it is printed in.
+    #[test]
+    fn a_type_name_with_a_control_character_prints_escaped() {
+        let error = BoxTypeError::UnknownExtends {
+            name: "evil\u{1b}[2J".to_owned(),
+            extends: "nope".to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "`[box_types.evil\\u{1b}[2J]` extends `nope`, which is not a built-in type and not \
+             in `[box_types]`."
+        );
+        let bidi = BoxTypeError::UnknownExtends {
+            name: "ok\u{202e}gnp".to_owned(),
+            extends: "nope".to_owned(),
+        };
+        assert!(bidi.to_string().contains("ok\\u{202e}gnp"), "{bidi}");
+    }
+
     use proptest::prelude::*;
 
     use super::*;

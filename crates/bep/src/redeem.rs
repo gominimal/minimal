@@ -474,9 +474,10 @@ pub fn decide<B: PartialEq, H: PartialEq, I: PartialEq>(
         return Decision::Refuse(Check::OffPort);
     }
     // BEP-021: the authority is in the bound set and in the current set.
-    // BEP-064: the handle's own upstream bounds the bound set too, so a
+    // BEP-064: the handle's own authorities bound the bound set too, so a
     // bound set wider than the checked handle sends the value nowhere new.
-    if !redemption.bound_set.contains(authority) || !redemption.handle.upstream.contains(authority)
+    if !redemption.bound_set.contains(authority)
+        || !redemption.handle.authorities.contains(authority)
     {
         return Decision::Refuse(Check::OutsideBoundSet);
     }
@@ -564,10 +565,10 @@ mod tests {
             verified: true,
             bound: true,
             exp: u64::MAX,
-            upstream: vec![API],
+            authorities: vec![API],
             inject: None,
             rule: Some(Rule {
-                upstream: vec![API],
+                authorities: vec![API],
                 inject: None,
             }),
         }
@@ -642,12 +643,12 @@ mod tests {
         redemption: Redemption<u8, u8, u8>,
     ) -> Redemption<u8, u8, u8> {
         let mut handle = redemption.handle;
-        if !handle.upstream.contains(&authority) {
-            handle.upstream.push(authority);
+        if !handle.authorities.contains(&authority) {
+            handle.authorities.push(authority);
             if let Some(rule) = &mut handle.rule
-                && !rule.upstream.contains(&authority)
+                && !rule.authorities.contains(&authority)
             {
-                rule.upstream.push(authority);
+                rule.authorities.push(authority);
             }
         }
         Redemption {
@@ -750,14 +751,19 @@ mod tests {
                 prop::option::of(0u8..3),
             )),
         )
-            .prop_map(|((verified, bound), exp, upstream, inject, rule)| Handle {
-                verified,
-                bound,
-                exp,
-                upstream,
-                inject,
-                rule: rule.map(|(upstream, inject)| Rule { upstream, inject }),
-            })
+            .prop_map(
+                |((verified, bound), exp, authorities, inject, rule)| Handle {
+                    verified,
+                    bound,
+                    exp,
+                    authorities,
+                    inject,
+                    rule: rule.map(|(authorities, inject)| Rule {
+                        authorities,
+                        inject,
+                    }),
+                },
+            )
     }
 
     /// The checks of BEP-019 to BEP-024, BEP-031 and BEP-058, written out
@@ -815,7 +821,7 @@ mod tests {
             (Check::OffPort, credentialed && !r.current_set.contains(&a)),
             (
                 Check::OutsideBoundSet,
-                !r.bound_set.contains(&a) || !r.handle.upstream.contains(&a),
+                !r.bound_set.contains(&a) || !r.handle.authorities.contains(&a),
             ),
             (Check::OutsideCurrentSet, !r.current_set.contains(&a)),
             (Check::HostMismatch, !(host_pinned && target_pinned)),
@@ -828,7 +834,8 @@ mod tests {
             && h.bound
             && now < h.exp
             && h.rule.as_ref().is_some_and(|rule| {
-                h.upstream.iter().all(|a| rule.upstream.contains(a)) && h.inject == rule.inject
+                h.authorities.iter().all(|a| rule.authorities.contains(a))
+                    && h.inject == rule.inject
             })
     }
 
@@ -1219,7 +1226,7 @@ mod tests {
                 && handle.bound
                 && now < handle.exp
                 && handle.rule.as_ref().is_some_and(|rule| {
-                    handle.upstream.iter().all(|a| rule.upstream.contains(a))
+                    handle.authorities.iter().all(|a| rule.authorities.contains(a))
                         && handle.inject == rule.inject
                 });
             let decision = decide(&r);
@@ -1534,7 +1541,7 @@ mod tests {
                 node_id: "host".into(),
                 store: "keychain".into(),
                 id: "anthropic".into(),
-                upstream: vec!["api.anthropic.com".into()],
+                authorities: vec!["api.anthropic.com".into()],
                 inject: Some(bearer()),
                 iat: 1_000,
                 exp: 2_000,
@@ -1596,7 +1603,7 @@ mod tests {
         let rules = vec![StoreRule {
             store: "keychain".into(),
             id: "anthropic".into(),
-            upstream: vec!["api.anthropic.com:443".into()],
+            authorities: vec!["api.anthropic.com:443".into()],
             inject: bearer(),
         }];
         let read = read_opened(opened, keys, &rules, &GITHUB, 1_500);
@@ -1611,12 +1618,12 @@ mod tests {
             now: 1_500,
             revoked: Vec::new(),
             authority: api.clone(),
-            bound_set: read.handle.upstream.clone(),
+            bound_set: read.handle.authorities.clone(),
             current_set: read
                 .handle
                 .rule
                 .as_ref()
-                .map(|rule| rule.upstream.clone())
+                .map(|rule| rule.authorities.clone())
                 .unwrap_or_default(),
             request: RequestAuthority {
                 host: Some(api.clone()),
@@ -1778,11 +1785,11 @@ mod kani_proofs {
             verified: kani::any(),
             bound: kani::any(),
             exp: kani::any(),
-            upstream: any_set(),
+            authorities: any_set(),
             inject: inject(kani::any::<u8>() % 4),
             rule: if kani::any() {
                 Some(Rule {
-                    upstream: any_set(),
+                    authorities: any_set(),
                     inject: inject(kani::any::<u8>() % 4),
                 })
             } else {
@@ -1814,9 +1821,11 @@ mod kani_proofs {
         let r = any_redemption();
         let decision = decide(&r);
         if matches!(r.unsealed, Unsealed::Undecryptable) {
+            kani::cover!(true);
             assert_eq!(decision, Decision::Refuse(Check::Undecryptable));
         }
         if matches!(decision, Decision::Admit { .. }) {
+            kani::cover!(true);
             assert!(matches!(r.unsealed, Unsealed::Opened { .. }));
         }
     }
@@ -1829,6 +1838,7 @@ mod kani_proofs {
         let r = any_redemption();
         let decision = decide(&r);
         if matches!(r.unsealed, Unsealed::OtherBox) {
+            kani::cover!(true);
             let check = if matches!(r.attribution, Attribution::NoLiveBox) {
                 Check::NoLiveBox
             } else {
@@ -1842,8 +1852,14 @@ mod kani_proofs {
             };
             match r.attribution {
                 Attribution::NoLiveBox => panic!("admitted from no live box"),
-                Attribution::OwnIp(sender) => assert_eq!(sender, box_id),
-                Attribution::HostIpCohort => assert!(r.named_box_in_cohort),
+                Attribution::OwnIp(sender) => {
+                    kani::cover!(true);
+                    assert_eq!(sender, box_id);
+                }
+                Attribution::HostIpCohort => {
+                    kani::cover!(true);
+                    assert!(r.named_box_in_cohort);
+                }
             }
         }
     }
@@ -1856,11 +1872,13 @@ mod kani_proofs {
         let decision = decide(&r);
         match r.unsealed {
             Unsealed::Unbounded => {
+                kani::cover!(true);
                 assert_eq!(decision, Decision::Refuse(Check::UnboundedMember));
             }
             Unsealed::Opened { bounds, .. }
                 if bounds.mode.is_none() || bounds.breadth.is_none() =>
             {
+                kani::cover!(true);
                 assert_eq!(decision, Decision::Refuse(Check::UnboundedMember));
             }
             _ => {}
@@ -1875,16 +1893,19 @@ mod kani_proofs {
         let r = any_redemption();
         let decision = decide(&r);
         if matches!(decision, Decision::Admit { .. }) {
+            kani::cover!(true);
             assert!(r.bound_set.contains(&r.authority));
-            assert!(r.handle.upstream.contains(&r.authority));
+            assert!(r.handle.authorities.contains(&r.authority));
             assert!(r.current_set.contains(&r.authority));
         }
         if decision == Decision::Refuse(Check::OutsideBoundSet) {
+            kani::cover!(true);
             assert!(
-                !r.bound_set.contains(&r.authority) || !r.handle.upstream.contains(&r.authority)
+                !r.bound_set.contains(&r.authority) || !r.handle.authorities.contains(&r.authority)
             );
         }
         if decision == Decision::Refuse(Check::OutsideCurrentSet) {
+            kani::cover!(true);
             assert!(!r.current_set.contains(&r.authority));
         }
     }
@@ -1897,6 +1918,7 @@ mod kani_proofs {
         let r = any_redemption();
         let decision = decide(&r);
         if matches!(decision, Decision::Admit { .. }) {
+            kani::cover!(true);
             let Unsealed::Opened { box_id, expiry, .. } = r.unsealed else {
                 panic!("admitted a value that did not open");
             };
@@ -1905,12 +1927,16 @@ mod kani_proofs {
         }
         if decision == Decision::Refuse(Check::Expired) {
             match r.unsealed {
-                Unsealed::Expired => {}
-                Unsealed::Opened { expiry, .. } => assert!(r.now >= expiry),
+                Unsealed::Expired => kani::cover!(true),
+                Unsealed::Opened { expiry, .. } => {
+                    kani::cover!(true);
+                    assert!(r.now >= expiry);
+                }
                 _ => panic!("refused as expired with no expiry"),
             }
         }
         if decision == Decision::Refuse(Check::Revoked) {
+            kani::cover!(true);
             let Unsealed::Opened { box_id, .. } = r.unsealed else {
                 panic!("refused as revoked with no box id");
             };
@@ -1929,9 +1955,11 @@ mod kani_proofs {
         let credentialed = r.current_set.iter().any(|a| a.host == r.authority.host);
         let declared = r.current_set.contains(&r.authority);
         if matches!(decision, Decision::Admit { .. }) {
+            kani::cover!(true);
             assert!(declared);
         }
         if decision == Decision::Refuse(Check::OffPort) {
+            kani::cover!(true);
             assert!(credentialed && !declared);
         }
     }
@@ -1944,9 +1972,11 @@ mod kani_proofs {
         let r = any_redemption();
         let decision = decide(&r);
         if matches!(decision, Decision::Admit { .. }) {
+            kani::cover!(true);
             assert!(r.egress.contains(&r.authority));
         }
         if decision == Decision::Refuse(Check::OutsideDeclaredEgress) {
+            kani::cover!(true);
             assert!(!r.egress.contains(&r.authority));
         }
         let plain = Plain {
@@ -1955,11 +1985,18 @@ mod kani_proofs {
             egress: r.egress,
         };
         match decide_plain(&plain) {
-            Ok(()) => assert!(plain.egress.contains(&plain.authority)),
+            Ok(()) => {
+                kani::cover!(true);
+                assert!(plain.egress.contains(&plain.authority));
+            }
             Err(Check::OutsideDeclaredEgress) => {
+                kani::cover!(true);
                 assert!(!plain.egress.contains(&plain.authority));
             }
-            Err(check) => assert_eq!(check, Check::HostMismatch),
+            Err(check) => {
+                kani::cover!(true);
+                assert_eq!(check, Check::HostMismatch);
+            }
         }
     }
 
@@ -1973,6 +2010,7 @@ mod kani_proofs {
         let pinned = r.request.host == Some(r.authority)
             && (r.request.target.is_none() || r.request.target == Some(r.authority));
         if matches!(decide(&r), Decision::Admit { .. }) {
+            kani::cover!(true);
             assert!(pinned);
         }
         let plain = Plain {
@@ -1981,6 +2019,7 @@ mod kani_proofs {
             egress: r.egress,
         };
         if decide_plain(&plain).is_ok() {
+            kani::cover!(true);
             assert!(pinned);
         }
     }
@@ -1991,12 +2030,13 @@ mod kani_proofs {
             && h.bound
             && now < h.exp
             && h.rule.as_ref().is_some_and(|rule| {
-                h.upstream.iter().all(|a| rule.upstream.contains(a)) && h.inject == rule.inject
+                h.authorities.iter().all(|a| rule.authorities.contains(a))
+                    && h.inject == rule.inject
             })
     }
 
     /// BEP-064: an admission has a handle whose signature verifies, whose
-    /// expiry is after the clock, whose `upstream` is within the current
+    /// expiry is after the clock, whose `authorities` are within the current
     /// rule and whose `inject` equals the rule's. A handle that fails any of
     /// these is never admitted.
     #[kani::proof]
@@ -2006,9 +2046,11 @@ mod kani_proofs {
         let decision = decide(&r);
         let valid = handle_valid(&r.handle, r.now);
         if matches!(decision, Decision::Admit { .. }) {
+            kani::cover!(true);
             assert!(valid);
         }
         if decision == Decision::Refuse(Check::StoreHandleInvalid) {
+            kani::cover!(true);
             assert!(!valid);
         }
     }
@@ -2038,7 +2080,7 @@ mod kani_proofs {
                     && !r.revoked.contains(&box_id)
                     && handle_valid(&r.handle, r.now)
                     && r.bound_set.contains(&a)
-                    && r.handle.upstream.contains(&a)
+                    && r.handle.authorities.contains(&a)
                     && r.current_set.contains(&a)
                     && r.egress.contains(&a)
                     && r.request.host == Some(a)
@@ -2046,6 +2088,7 @@ mod kani_proofs {
             }
             _ => false,
         };
+        kani::cover!(all_pass);
         assert_eq!(matches!(decision, Decision::Admit { .. }), all_pass);
     }
 }

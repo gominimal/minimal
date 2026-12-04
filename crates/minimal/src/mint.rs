@@ -6,7 +6,7 @@
 //! handle in the store-handle wire format ([`bep::handle`]), signed under
 //! the client's key. The handle names the held sign-in item by the module
 //! and the item's instance identifier. It carries the module's authorities
-//! as its upstream set and no injection form, and it expires when the
+//! as its authorities and no injection form, and it expires when the
 //! proxy's root CA does. It carries no token. The proxy resolves the
 //! reference against the sign-in item at each request.
 //!
@@ -480,7 +480,7 @@ impl MintError {
             Self::BepRuleDiffers { id, files, fields } => write!(
                 f,
                 "min did not mint a store handle for {id}: the rule for {id} that bep serve reads \
-                 from {files} has a different {}. Give both rules the same {}.",
+                 from {files} has different values for {}. Give both rules the same {}.",
                 fields.join(" and "),
                 fields.join(" and ")
             ),
@@ -1004,7 +1004,8 @@ mod host_key {
 
 #[cfg(target_os = "linux")]
 mod host_key {
-    use bep::secret_items::{Items, SessionItems};
+    use bep::host_items::HostItems;
+    use bep::secret_items::Items;
     use zeroize::Zeroizing;
 
     use super::{CLIENT_KEY_ACCOUNT, CLIENT_KEY_LABEL, CLIENT_KEY_SERVICE, ClientKeyError};
@@ -1016,11 +1017,11 @@ mod host_key {
     ];
 
     pub(super) fn find() -> Result<Option<Zeroizing<Vec<u8>>>, ClientKeyError> {
-        find_in(&SessionItems::new())
+        find_in(&HostItems::new())
     }
 
     pub(super) fn store(secret: &str) -> Result<(), ClientKeyError> {
-        store_in(&SessionItems::new(), secret)
+        store_in(&HostItems::new(), secret)
     }
 
     /// The kept item's text. Every failure is [`ClientKeyError::Store`]: a
@@ -1360,7 +1361,7 @@ impl ControlClient {
     /// Asks the proxy to re-certify its root for the current store rules,
     /// after `min secret set` wrote one (BEP-013). The proxy replies after
     /// it re-issued the root and published it to the identity file, so a box
-    /// created after an `Ok` reads a root that permits the rule's upstream.
+    /// created after an `Ok` reads a root that permits the rule's authorities.
     ///
     /// # Errors
     ///
@@ -1486,8 +1487,8 @@ fn handle_id() -> Result<String, MintError> {
 }
 
 /// The authorities of `module`, each `host` or `host:port`, as a handle's
-/// `upstream` carries them.
-fn upstream(module: &Module) -> Vec<String> {
+/// `authorities` carries them.
+fn module_authorities(module: &Module) -> Vec<String> {
     module
         .hosts
         .iter()
@@ -1503,7 +1504,7 @@ fn upstream(module: &Module) -> Vec<String> {
 
 /// The claims of a sign-in reference for box `box_id` on Box Host `node`:
 /// the module as its store, the sign-in's `instance` as its identifier, the
-/// module's authorities as its upstream set, no injection form, and
+/// module's authorities as its own, no injection form, and
 /// `expiry` as its expiry.
 #[must_use]
 pub fn sign_in_claims(
@@ -1520,7 +1521,7 @@ pub fn sign_in_claims(
         node_id: node.to_owned(),
         store: module.id.to_owned(),
         id: instance.to_owned(),
-        upstream: upstream(module),
+        authorities: module_authorities(module),
         inject: None,
         iat: now,
         exp: expiry,
@@ -1693,7 +1694,7 @@ pub fn mint_and_register(
 
 /// The claims of a store handle for box `box_id` on Box Host `node`, under
 /// `rule`: its store and identifier, its registered authorities as the
-/// upstream set, its injection form, and `expiry` as the expiry.
+/// authorities, its injection form, and `expiry` as the expiry.
 #[must_use]
 pub fn store_claims(
     box_id: &str,
@@ -1708,7 +1709,7 @@ pub fn store_claims(
         node_id: node.to_owned(),
         store: rule.store.clone(),
         id: rule.id.clone(),
-        upstream: rule.upstream.clone(),
+        authorities: rule.authorities.clone(),
         inject: Some(rule.inject.clone()),
         iat: now,
         exp: expiry,
@@ -1797,7 +1798,7 @@ pub fn mint_store_handle(
         box_id = %box_id,
         store = %rule.store,
         id = %rule.id,
-        upstream = ?rule.upstream,
+        authorities = ?rule.authorities,
         jti,
         expiry,
         "minted a store handle"
@@ -1989,8 +1990,8 @@ fn differing_fields(held: &StoreRule, rule: &StoreRule) -> Vec<&'static str> {
     if held.store != rule.store {
         fields.push("store");
     }
-    if held.upstream != rule.upstream {
-        fields.push("upstream");
+    if held.authorities != rule.authorities {
+        fields.push("authorities");
     }
     match (&held.inject, &rule.inject) {
         (
@@ -2145,7 +2146,7 @@ pub(crate) mod tests {
         StoreRule {
             store: "keychain".into(),
             id: "npm-token".into(),
-            upstream: vec!["registry.npmjs.org".into()],
+            authorities: vec!["registry.npmjs.org".into()],
             inject: Inject::Header {
                 name: "Authorization".into(),
                 prefix: Some("Bearer ".into()),
@@ -2295,7 +2296,7 @@ pub(crate) mod tests {
                 node_id: sealing.public().kid(),
                 store: "keychain".into(),
                 id: "npm-token".into(),
-                upstream: vec!["registry.npmjs.org".into()],
+                authorities: vec!["registry.npmjs.org".into()],
                 inject: rule().inject.into(),
                 iat: NOW,
                 exp: ROOT_END,
@@ -2866,7 +2867,7 @@ pub(crate) mod tests {
     #[test]
     fn a_store_rule_under_config_dir_is_minted_only_when_bep_reads_it() {
         const NPM: &str = "[secret-store-rules.npm-token]\n\
-                           upstream = [\"registry.npmjs.org\"]\n\
+                           authorities = [\"registry.npmjs.org\"]\n\
                            header = \"Authorization\"\n\
                            prefix = \"Bearer \"\n";
         let dir = tempfile::tempdir().unwrap();
@@ -2915,7 +2916,7 @@ pub(crate) mod tests {
     /// files that `bep serve` reads, all below `dir`.
     fn bep_files(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
         const NPM: &str = "[secret-store-rules.npm-token]\n\
-                           upstream = [\"registry.npmjs.org\"]\n\
+                           authorities = [\"registry.npmjs.org\"]\n\
                            header = \"Authorization\"\n\
                            prefix = \"Bearer \"\n";
         let bep_config = dir.join("default/minimal/config.toml");
@@ -2936,7 +2937,7 @@ pub(crate) mod tests {
         std::fs::write(
             &bep_config,
             "[secret-store-rules.npm-token]\n\
-             upstream = [\"npm.example.com\"]\n\
+             authorities = [\"npm.example.com\"]\n\
              header = \"Authorization\"\n\
              prefix = \"Token \"\n",
         )
@@ -2946,8 +2947,8 @@ pub(crate) mod tests {
             err.to_string(),
             format!(
                 "min did not mint a store handle for npm-token: the rule for npm-token that bep \
-                 serve reads from {} has a different upstream and prefix. Give both rules the \
-                 same upstream and prefix.",
+                 serve reads from {} has different values for authorities and prefix. Give both \
+                 rules the same authorities and prefix.",
                 bep_config.display()
             )
         );
@@ -2961,7 +2962,17 @@ pub(crate) mod tests {
         std::fs::write(
             &bep_config,
             "[secret-store-rules.npm-token]\n\
-             upstream = [\"registry.npmjs.org\"]\n\
+             authorities = [\"registry.npmjs.org\"]\n\
+             header = \"Authorization\"\n\
+             prefix = \"Bearer \"\n",
+        )
+        .unwrap();
+        // Only the organization configuration keeps `action` (BEP-094).
+        std::fs::create_dir_all(organization.parent().unwrap()).unwrap();
+        std::fs::write(
+            &organization,
+            "[secret-store-rules.npm-token]\n\
+             authorities = [\"registry.npmjs.org\"]\n\
              header = \"Authorization\"\n\
              prefix = \"Bearer \"\n\
              action = \"deny\"\n",
@@ -2973,8 +2984,9 @@ pub(crate) mod tests {
             err.to_string(),
             format!(
                 "min did not mint a store handle for npm-token: the store rules that bep serve \
-                 reads from {} set action = \"deny\" for npm-token.",
-                bep_config.display()
+                 reads from {} and {} set action = \"deny\" for npm-token.",
+                bep_config.display(),
+                organization.display()
             )
         );
     }
@@ -3021,7 +3033,7 @@ pub(crate) mod tests {
         std::fs::write(
             &bep_config,
             "[secret-store-rules.npm-token]\n\
-             upstream = [\"github.com\"]\n\
+             authorities = [\"github.com\"]\n\
              header = \"Authorization\"\n",
         )
         .unwrap();

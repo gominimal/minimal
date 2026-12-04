@@ -46,11 +46,10 @@ pub async fn cmd_session_start(
 ///
 /// # Errors
 ///
-/// [`SessionEntryUndecided::TypeUnresolved`] when the typed entry's own
-/// type is unresolved, or from [`start_candidates`] when the pick depends
-/// on the implicit `default` or on the session count: an entry of a project
-/// Box Type can be a session. Else a [`StartEntryRefusal`] when no session
-/// entry can be picked.
+/// The [`type_unresolved_refusal`], exit 3, when the typed entry's own type
+/// does not resolve, or from [`start_candidates`] when the pick depends on
+/// the implicit `default` or on the session count. Else a
+/// [`StartEntryRefusal`] when no session entry can be picked.
 pub(crate) fn pick_session_start_entry(
     entries: &[mfile::entry::BoxEntry],
     typed: Option<&str>,
@@ -60,7 +59,7 @@ pub(crate) fn pick_session_start_entry(
             return if is_session_entry(entry) {
                 Ok(entry.clone())
             } else if type_unresolved(entry) {
-                Err(type_unresolved_refusal(entry).into())
+                Err(type_unresolved_refusal(entry))
             } else {
                 Err(StartEntryRefusal::NotSession {
                     entry: entry.name.clone(),
@@ -324,7 +323,9 @@ pub(crate) struct TypedBoxList<'a> {
     pub(crate) output: Option<BoxListOutputFormat>,
 }
 
-/// The records of `box_type` in `project_root`, every project when `None`.
+/// The records that the type noun `box_type` covers in `project_root`,
+/// every project when `None`: the boxes of that type and of the types built
+/// on it (BCLI-030; owner ruling 2026-12-03, gominimal/minimal#3997).
 /// A typed listing shows boxes of its type only, so the build boxes a
 /// record carries are left out: `min box list` shows them.
 fn typed_records(
@@ -334,7 +335,7 @@ fn typed_records(
 ) -> Vec<minimald_rpc::BoxListingEntry> {
     records
         .into_iter()
-        .filter(|entry| entry.box_type.as_deref() == Some(box_type))
+        .filter(|entry| entry.is_of_type_noun(box_type))
         .filter(|entry| project_root.is_none_or(|root| entry.project_root.as_ref() == Some(root)))
         .map(|mut entry| {
             entry.build_boxes.clear();
@@ -394,7 +395,7 @@ pub(crate) async fn typed_box_list_on_hosts(
     let mut out = out;
     match output {
         Some(BoxListOutputFormat::Json) => render_box_list_json(&mut out, &listed)?,
-        None if listed.is_empty() && parent.is_some() => {
+        _ if listed.is_empty() && parent.is_some() => {
             writeln!(
                 out,
                 "{}",
@@ -406,14 +407,20 @@ pub(crate) async fn typed_box_list_on_hosts(
                 )
             )?;
         }
-        None if listed.is_empty() => {
+        _ if listed.is_empty() => {
             writeln!(
                 out,
                 "{}",
                 empty_typed_list(box_type, project_root.is_some())
             )?;
         }
-        None => render_box_list(&mut out, &listed, project_root.is_some())?,
+        _ => render_box_list(
+            &mut out,
+            &listed,
+            project_root.is_some(),
+            BoxListView::of(output),
+            crate::cmd::home().as_deref(),
+        )?,
     }
     Ok(())
 }
@@ -575,6 +582,11 @@ mod tests {
     #[test]
     fn a_typed_listing_leaves_out_build_boxes() {
         let entry = |box_type: &str| minimald_rpc::BoxListingEntry {
+            type_root: None,
+            title: None,
+            last_activity: None,
+            network: None,
+            host_ip_enforcement: None,
             build_boxes: vec![minimald_rpc::RunningBuildBox {
                 package: "claude-code".to_string(),
                 egress: None,
@@ -600,6 +612,58 @@ mod tests {
         assert_eq!(typed.len(), 1);
         assert_eq!(typed[0].box_type.as_deref(), Some("session"));
         assert!(typed[0].build_boxes.is_empty());
+    }
+
+    /// BCLI-030 (owner ruling 2026-12-03, gominimal/minimal#3997): a type
+    /// noun lists the boxes of its own type and of the types built on it.
+    /// A record of the built-in type with no root, as an older daemon
+    /// sends it, is still listed. A box of another root, and a record with
+    /// no type, is not.
+    #[test]
+    fn typed_records_cover_types_built_on_the_noun() {
+        let entry = |box_type: Option<&str>, root: Option<&str>| minimald_rpc::BoxListingEntry {
+            type_root: root.map(str::to_string),
+            title: None,
+            last_activity: None,
+            network: None,
+            host_ip_enforcement: None,
+            build_boxes: Vec::new(),
+            box_id: boxes::SessionId::mint(),
+            name: None,
+            box_type: box_type.map(str::to_string),
+            parent: None,
+            project_root: None,
+            state: "running".to_string(),
+            reason: None,
+            exit_code: None,
+            signal: None,
+            pty_enabled: true,
+            lifetime: None,
+            project_name: None,
+            entry: None,
+            name_origin: boxes::NameOrigin::Written,
+        };
+        let records = vec![
+            entry(Some("netsess"), Some("session")),
+            entry(Some("session"), None),
+            entry(Some("session"), Some("session")),
+            entry(Some("ci"), Some("task")),
+            entry(Some("task"), None),
+            entry(Some("helper"), Some("agent")),
+            entry(Some("orphan"), None),
+            entry(None, None),
+        ];
+        let types = |noun: &str| -> Vec<Option<String>> {
+            super::typed_records(records.clone(), noun, None)
+                .into_iter()
+                .map(|e| e.box_type)
+                .collect()
+        };
+        let named = |names: &[&str]| -> Vec<Option<String>> {
+            names.iter().map(|n| Some((*n).to_string())).collect()
+        };
+        assert_eq!(types("session"), named(&["netsess", "session", "session"]));
+        assert_eq!(types("task"), named(&["ci", "task"]));
     }
 
     /// NET-144: the daemon's refusal reaches the person as its own text,

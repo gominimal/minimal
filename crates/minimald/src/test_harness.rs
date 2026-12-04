@@ -248,6 +248,13 @@ pub struct TestServer {
 }
 
 impl TestServer {
+    /// Records `port` as the port the hostname proxy serves on, as a daemon
+    /// that started its proxy does, so `ListSessions` reports it. A harness
+    /// server never starts the proxy itself.
+    pub async fn set_hostname_proxy_port(&self, port: u16) {
+        self.state.set_hostname_proxy_port(port).await;
+    }
+
     /// Spins up a fresh server backed by an empty tempdir. The tempdir
     /// lives as long as the [`TestServer`].
     pub async fn new() -> Self {
@@ -429,6 +436,17 @@ impl TestServer {
     /// project seeds it here, between `CreateSession` and `ConfigureLoadout`,
     /// exactly where a real client streams its files up.
     pub async fn seed_workspace_mfile(&self, session_id: boxes::SessionId, contents: &str) {
+        tokio::fs::write(
+            self.workspace_dir(session_id).await.join(mfile::MFILE_NAME),
+            contents,
+        )
+        .await
+        .expect("seeding the workspace mfile should succeed");
+    }
+
+    /// The daemon-side tree of the box `session_id`: the files a removal
+    /// deletes.
+    pub async fn workspace_dir(&self, session_id: boxes::SessionId) -> std::path::PathBuf {
         let mngr = self.state.sessions_manager().await;
         let paths = mngr
             .get_session(crate::box_manager::BoxKeyPredicate::Id(session_id))
@@ -438,12 +456,7 @@ impl TestServer {
             .paths()
             .await
             .expect("the session actor should be live");
-        tokio::fs::write(
-            paths.working.as_utf8_path().join(mfile::MFILE_NAME),
-            contents,
-        )
-        .await
-        .expect("seeding the workspace mfile should succeed");
+        paths.working.as_utf8_path().as_std_path().to_path_buf()
     }
 }
 

@@ -16,8 +16,9 @@ or that patches may originate only under `~/.config` — rather than requiring a
 choice on every activation. The allow list does not apply to values specified in your
 loadouts, only the ignore and deny lists do.
 
-The policy is enforced **only on the client**, inside `min`, never on the
-daemon (see [Sessions](../concepts/sessions.md)). It gates three domains:
+Only the client enforces the policy, never the daemon (see
+[Sessions](../concepts/sessions.md)). `min` reads it, and `mip run` reads its
+`[patches]` section for the task it runs. It gates three domains:
 
 - **Variables** — matched by variable **name**.
 - **Patches** — matched by the **source file paths** a patch enumerates on
@@ -53,8 +54,8 @@ A single TOML file, beside your client [`config.toml`](./loadouts.md#client-conf
 <config>/minimal/user_policy.toml
 ```
 
-`<config>` is the platform user config directory: `$XDG_CONFIG_HOME` on Linux
-(or `$HOME/.config` when unset); macOS also uses `$HOME/.config`. The global
+`<config>` is `$XDG_CONFIG_HOME` when it is an absolute path, else
+`$HOME/.config`. Linux and macOS use the same rule. The global
 [`--config-dir`](./cli-min.md#global-flags) flag overrides the base, and
 `min dirs` prints the resolved config directory.
 
@@ -197,7 +198,7 @@ match itself — the prompt does that for you when you choose a permanent rule,
 which is why a hand-written entry is best kept to a plain path.
 
 A project matching nothing in this section is **undecided**, not allowed: it
-reaches the prompt, and under `--no-prompt` it fails the activation with a
+reaches the prompt, and under `--no-input` it fails the activation with a
 snippet naming the project. Silence is never consent — a hook is arbitrary
 code from someone else.
 
@@ -230,7 +231,7 @@ on it:
   They are still subject to `deny` and `ignore`.
 - **Non-user-origin** items must match an `allow` pattern to pass cleanly. If
   none matches, the item is **undecided** and routes to an interactive prompt
-  (or aborts under `--no-prompt`; see below). In practice the non-user
+  (or aborts under `--no-input`, as described below). In practice the non-user
   contributor is the **project**: it can contribute both gated patches and
   gated variables. A package can only reach this step with a static-valued
   variable — its patches and host-inherited variables are dropped before the
@@ -264,7 +265,7 @@ warning and does not, on its own, fail the activation.
 
 ### Non-interactive activation
 
-Under [`--no-prompt`](./cli-min.md#global-flags), or when stdin/stderr is not a
+Under [`--no-input`](./cli-min.md#global-flags), or when stdin/stderr is not a
 TTY (CI, pipes, agents), `min` never prompts. If any item would have required a
 decision, the activation aborts before contacting the daemon and prints a
 ready-to-paste `user_policy.toml` snippet listing what to add. Add the rules
@@ -285,5 +286,8 @@ activation proceeds normally.
   [Composition, conflicts, and policy](./loadouts.md#composition-conflicts-and-policy).
 - **Diagnostics.** `min` support bundles include a **redacted**
   `config/user_policy.toml.redacted` copy of the file.
-- Only the `min` CLI consumes `user_policy.toml`; `mip`, `minimald`, and
-  `minvmd` do not.
+- `min` reads all of `user_policy.toml`. `mip run` reads only its
+  `[patches]` section. `minimald` and `minvmd` do not read the file, so a
+  task the daemon runs may patch in only paths under `~/`, the box's own
+  home, and is refused for any other entry (see
+  [tasks](./tasks.md#patches---map-in-filesdirectories-from-the-system)).

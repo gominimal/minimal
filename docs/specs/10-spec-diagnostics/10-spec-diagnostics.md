@@ -707,9 +707,11 @@ established for its disk/log/env/system helpers.
   `lsof` equivalent — so it runs as microVM pid-1 with no external binaries.
   External tools are host-side extras used when present: macOS 1 s `sample`
   per pid, and one `lsof -nP` over the set (accepting lsof's
-  exit-1-with-output convention). Recorded argv strings shall be scrubbed
-  token-wise: any `key=value` token whose key trips the R1.5 sensitive-key
-  policy has its value replaced by the redaction placeholder.
+  exit-1-with-output convention). A recorded argv shall follow R5.6: a
+  process read from `/proc/<pid>/cmdline`, whose element boundaries are
+  known, is masked element by element, and a process read from `ps`, whose
+  boundaries are lost, is recorded as its command name and
+  `<argv withheld: boundaries unknown>`.
 - **R5.3**: `diagnostics::power` shall capture sleep/wake history
   (macOS `pmset`; Linux `journalctl`), event-capped.
 - **R5.4**: The minimal marker list and the six `collect_step!` wiring lines
@@ -721,6 +723,64 @@ established for its disk/log/env/system helpers.
   disk/log/env/system helpers landed there with the host-bundle unit; this
   unit moves the remaining net/procs/power) — the crate rule holds at
   series end.
+- **R5.6**: Wherever a bundle records an argv whose element boundaries are
+  known — the `argv` of an exec event in `sessions/<box>/events.jsonl`
+  (R6.7), a `proc.txt` or `process-tree.txt` row read from
+  `/proc/<pid>/cmdline`, and the exec record of R5.9 — it shall keep,
+  element by element, only:
+  - element 0, the command name, after the free-text scrub (R5.8);
+  - a flag name: `--[a-z0-9][a-z0-9-]{0,31}` that the free-text scrub leaves
+    unchanged (so no token prefix), or `-X` with `X` one ASCII letter.
+    For `--name=value` the name and its `=` are kept and the value is
+    judged alone by R5.7; for `-Xrest` the `-X` is kept and `rest` is
+    masked whole. `-` and a digit open a number, not a flag: the element is
+    a value, kept only when R5.7 keeps it;
+  - `--`, after which every element is a value;
+  - a value R5.7 keeps.
+
+  Every other element, or the part of one named above, shall be replaced by
+  `<redacted:len=N>`, N the length R1.5's placeholder records. The rule is
+  default-deny: what is not provably one of these shapes is masked. A shell
+  script given as an element (the script of `sh -c`) is a value like any
+  other and is masked whole. The masked argv has as many elements as the
+  argv. Where the boundaries are lost (a `ps` row), the row shall carry the
+  command name and `<argv withheld: boundaries unknown>` in place of the
+  arguments.
+- **R5.7**: A value shall be kept only when it is an integer of one to three
+  ASCII digits with an optional leading `-`, or exactly one of `-`,
+  `true`, `false`, `yes`, `no`, `on`, `off`. Each kept shape is a
+  public set of at most 2,220 members (an integer is kept as written, leading
+  zeros included), so a kept value tells under 12 bits. A kept value is shown
+  as it is: a secret of one to three digits (a PIN after a flag) is not
+  masked. A placeholder gives its value's length, and for `-Xrest` the
+  letter `X`, so a value that opens with `-` and a letter shows that one
+  letter. Two kept positions are not small sets and are stated as residual
+  risk, each pinned by a test so a change to it is noticed: a secret typed as
+  a lowercase flag name, and a secret typed as the command itself.
+- **R5.8**: Free text — log tails, the telemetry spool, the kernel boot line,
+  the panic extract, and any string in a bundle that is not an argv element —
+  shall keep the list scrub (`scrub_secrets`): a header's value under a
+  credential name, URL userinfo, the known token prefixes, a `key=value`
+  under a sensitive key, and the value after a sensitive long flag. A command
+  line whose boundaries are lost and that is no process row (the kernel boot
+  line) keeps the fail-closed `key=value` rule.
+- **R5.9**: The daemon's own exec record — the `command` field of the daemon
+  log's `exec request` record and of the `exec` span in the telemetry spool
+  — shall be masked by R5.6 when a bundle is built, parsed back to its argv
+  by the request forms the daemon logs: the words of `min://argv`, the
+  `argv` of `min://exec` (its `mode` kept when it names a mode, its
+  `timeout_secs` judged by R5.7, any other member masking the payload
+  whole), and a framed `min://task/run`, whose task name is element 0 and
+  whose args follow it (its cwd judged by R5.7). A bare `min://task/run
+  <task>` keeps its task name as a command, unless the payload holds
+  whitespace: that is a command line with no boundaries, masked whole. An
+  exec id
+  (`min://exec/attach`, `/output`, `/wait`) is kept when it is
+  UUID-shaped. Any other form — a shell command, a package build, a check, a
+  payload that does not parse — shall have its payload masked whole, and a
+  command outside the `min://` scheme is masked whole. The on-disk log and
+  the telemetry export are not changed: they keep the list scrub they are
+  written with.
 
 **Proof Artifacts:**
 
@@ -731,6 +791,12 @@ established for its disk/log/env/system helpers.
    process family — covers R5.2, R5.4.
 3. **Test:** crate-level tests for markers matching (argv0 basename, not
    substring) and power event caps — covers R5.2, R5.3.
+4. **Test:** `mask_argv` tests in `diagnostics::redact`: one negative
+   control per kept shape (a secret shaped to pass it is masked), the two
+   residuals asserted, the length kept and masking idempotent; the process
+   rows mask a `/proc` argv and withhold a `ps` one; the exec record's
+   `command` field is masked in a log line and a spool line, and its forms
+   agree with the daemon's wire encoding — covers R5.2, R5.6-R5.9.
 
 ---
 
@@ -784,9 +850,10 @@ same `manifest.json` schema as the host bundle.
   flag), tail-capped `logs/`, metadata-only `state-listing.txt` (on
   `spawn_blocking`; caps honored), `sessions/` records with `redact_json`
   applied and read/parse failures recorded per-record, `proc.txt` (full argv
-  — scrubbed per the R5.2 argv rule — only for marker-matched processes,
+  — masked per the R5.6 argv rule — only for marker-matched processes,
   `comm` otherwise), raw `/proc/net` tables, and `disk.json` — finishing
-  with `manifest.json`.
+  with `manifest.json`. The `logs/` tails carry the exec record masked by
+  R5.9.
 - **R6.6**: The bundle shall also capture the guest-side incident
   trio via the Unit 5 mechanics (all pure `/proc`, R5.2 — the microVM rootfs
   has no `lsof`/`ss`/`ip`):
@@ -811,6 +878,16 @@ same `manifest.json` schema as the host bundle.
   payload bytes surfaces the extended data as the failure reason.
 - **R6.5**: Marker matching shall reuse `diagnostics::procs` (no duplicated
   `PROC_MARKERS`).
+- **R6.7**: The bundle shall carry each box's `sessions/<box>/events.jsonl`
+  beside its record, read without following a link and tail-capped at the
+  session-file cap. Each line shall be redacted by key as the record is
+  (R1.5); every JSON array of strings in it is an argv and shall be masked
+  by R5.6 (the `argv` of `exec_started` and `exec_exited`), and every
+  other string is free text scrubbed by R5.8. A line that does not decode as
+  JSON shall be replaced by a withheld marker. The manifest records the file
+  as scrubbed when the scrub changed a string. Nothing changes outside a
+  bundle: the events file and `min box events` keep the argv as BOX-152
+  requires.
 
 **Proof Artifacts:**
 
@@ -826,6 +903,9 @@ same `manifest.json` schema as the host bundle.
    `proc/<pid>.stack.txt` for the daemon's own family, `proc/sockets.txt`
    with fd→inode-resolved sockets, and `env.json` with a planted
    `MINIMALD_TOKEN`-style variable masked — covers R6.6.
+5. **Test:** a harness bundle fetch: an unknown-shaped secret given as a
+   value, as `-pSECRET` and after `--` reaches neither `events.jsonl` nor
+   the exec record in the log tail — covers R6.7, R5.9.
 
 ---
 
@@ -1168,8 +1248,15 @@ Unit 8's dual-format rework, sequenced after Unit 6.
   differently and honestly: collected logs are our own daemons' output,
   governed by the no-interpolated-values tracing standard; full argv is
   recorded only for marker-matched minimal-family processes — a concurrent
-  unrelated process's command line is never captured (`comm` only) — and is
-  scrubbed of sensitive `key=value` tokens (R5.2, R6.2). One free-text
+  unrelated process's command line is never captured (`comm` only). An argv
+  whose element boundaries are known is masked by default: only the command
+  name, flag names, `--` and a few small public value shapes are kept
+  (R5.6, R5.7), and the exec events and the daemon's exec record follow the
+  same rule (R6.7, R5.9). A list of secret shapes has no end — a secret with
+  no prefix and no sensitive name in front of it (`mysql -pSECRET`,
+  `deploy SECRET`) passes any list — so the list scrub is kept only for free
+  text (R5.8). The residual of the argv rule is stated and tested: a secret
+  typed as a lowercase flag name or as the command. One free-text
   surface is *not* ours to bound this way — the host's kernel panic report —
   and is admitted only as a single bounded extract: the
   `panic(cpu N caller …)` string alone, truncated and token-scrubbed. The
@@ -1218,12 +1305,16 @@ Unit 8's dual-format rework, sequenced after Unit 6.
 | 4 | R4.3, R4.4 | CLI (gate) | one `trace_id` greps across host CLI log and guest on-volume log for one attach |
 | 4 | R4.4 | Test | malformed `TRACEPARENT` value → fresh mint, no error; shared env-name constant both ends |
 | 5 | R5.1 | Test | MAC→OUI masking; interfaces/routes in bundle |
-| 5 | R5.2 | Test | argv0-basename matching; sensitive `key=value` argv tokens masked |
+| 5 | R5.2 | Test | argv0-basename matching; a `/proc` argv masked per R5.6, a `ps` row's arguments withheld |
+| 5 | R5.6, R5.7 | Test | `cargo test -p diagnostics mask_argv` — a negative control per kept shape, the two residuals, length kept, idempotent |
+| 5 | R5.8 | Test | `cargo test -p diagnostics scrub` — the list scrub of free text (log lines, spool lines, boot line) |
+| 5 | R5.9 | Test | the exec record's `command` masked in a log line and a spool line; `cargo test -p minimald mask_exec_command` — the forms agree with the wire encoding |
 | 5 | R5.2, R5.4 | CLI | `min bug` during `min attach` → per-pid sample/stack + lsof for family |
 | 6 | R6.1, R6.2, R6.4 | Test | harness fetch: `meta.json` + `manifest.json`; pre-stream error via extended data |
 | 6 | R6.2 | CLI | raw `ssh -s` subsystem fetch decompresses, rootless |
 | 6 | R6.3 | Test | oversized request/tail clamped |
 | 6 | R6.6 | Test | guest bundle carries routes, per-pid stacks, fd→socket join, allowlisted env (planted secret masked) |
+| 6 | R6.7, R5.9 | Test | harness fetch: a secret as a value, as `-pSECRET` and after `--` reaches neither `events.jsonl` nor the log tail's exec record |
 | 7 | R7.1-R7.3 | Test | full-stack nested-bundle test with redaction across layers |
 | 7 | R7.3 | Test | oversize/entry-bomb nested bundle → verification fails within caps, raw bytes + manifest error recorded |
 | 7 | R7.1, R7.5 | Test | stale socket → connect-stage failure + fallback artifacts |
