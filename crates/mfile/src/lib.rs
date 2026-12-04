@@ -5776,7 +5776,9 @@ mod tests {
             "[session.secret-store-rules.claude]\nauthorities = [\"api.anthropic.com\"]\n",
         ] {
             // The legacy `[session]` form reads only inside the grace window.
-            if body.starts_with("[session")
+            if body
+                .lines()
+                .any(|line| line.starts_with("[session]") || line.starts_with("[session."))
                 && crate::legacy::past_grace(crate::legacy::this_release())
             {
                 continue;

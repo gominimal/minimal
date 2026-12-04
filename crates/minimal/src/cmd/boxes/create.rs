@@ -9210,7 +9210,9 @@ mod tests {
             // A legacy `[session]` table is read only inside the grace
             // window. Past it the project file does not load.
             if mfile::legacy::past_grace(mfile::legacy::this_release())
-                && (body.starts_with("[session") || body.contains("\n[session"))
+                && body
+                    .lines()
+                    .any(|line| line.starts_with("[session]") || line.starts_with("[session."))
             {
                 continue;
             }
