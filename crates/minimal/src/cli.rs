@@ -369,9 +369,11 @@ pub enum Command {
     Login(AuthLoginArgs),
     // `init`, `add`, and `update` are deliberate exceptions to the
     // `<noun> <verb>` convention (documented in docs/reference/cli.md): they
-    // are passthroughs to the project-configuration commands of the same name
-    // in `mip`, and keeping the spelling identical across the two CLIs is
-    // worth more than the hierarchy. Do not move them under a noun.
+    // share their names with the project-configuration commands in `mip`,
+    // and keeping the command names identical across the two CLIs is worth
+    // more than the hierarchy. Do not move them under a noun. The flags can
+    // differ: the host `min add` names the session-packages flag `--box`,
+    // while `mip add` keeps `--session`.
     /// Automatically initialize minimal configuration based on your source tree
     Init(InitArgs),
     /// Add a new tool or dependency
@@ -2561,9 +2563,19 @@ pub struct AddArgs {
 #[derive(Debug, Args)]
 #[group(required = true, multiple = false)]
 pub struct AddKind {
-    /// Add to sessions using the project
-    #[arg(long)]
-    pub session: bool,
+    /// Add the packages to every new session box
+    ///
+    /// min add writes the packages to [defaults.session] in minimal.toml.
+    /// Each new session box has them. A box that already exists does not
+    /// get them, even when it starts again. To add them to a running box,
+    /// run min add inside that box.
+    // 0.8 keeps the old spelling `--session` as a hidden alias. Clap
+    // leaves a hidden alias out of the help, the usage line and its
+    // errors, and the alias satisfies the required kind group and its
+    // conflicts as --box does. `cmd_add` prints the rename hint when
+    // argv holds a typed `--session`. 0.9 removes the alias.
+    #[arg(long = "box", alias = "session")]
+    pub in_box: bool,
     /// Add as a runtime dependency
     #[arg(long)]
     pub runtime: bool,
