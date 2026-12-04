@@ -12,6 +12,11 @@ pub enum Error {
     HardlinkFailed(common::HardlinkError),
     #[error("Mapped files in rootfs are not supported: {}", .0.display())]
     MappedFile(PathBuf),
+    /// minimald runs as root, so its boxes must run as the box kernel ids,
+    /// and it lacks something that needs. The text names what is missing
+    /// and is the whole message the user sees.
+    #[error("{0}")]
+    BoxIdsRefused(String),
     /// Post-spawn network wiring ([`Network::attach`](crate::Network::attach))
     /// failed (e.g. an own-IP switch attach).
     #[error("{0}")]

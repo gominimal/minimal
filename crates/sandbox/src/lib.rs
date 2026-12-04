@@ -2670,13 +2670,13 @@ fn decide_box_ids(powers: DaemonPowers<'_>) -> Result<BoxIds, String> {
     let mapped = |map: Option<&str>, id: u32| map.is_some_and(|m| map_id_outward(m, id).is_some());
     if !mapped(powers.uid_map, config::BOX_KERNEL_UID) {
         missing.push(format!(
-            "uid {} is not mapped in the daemon's user namespace",
+            "uid {} mapped in minimald's user namespace",
             config::BOX_KERNEL_UID
         ));
     }
     if !mapped(powers.gid_map, config::BOX_KERNEL_GID) {
         missing.push(format!(
-            "gid {} is not mapped in the daemon's user namespace",
+            "gid {} mapped in minimald's user namespace",
             config::BOX_KERNEL_GID
         ));
     }
@@ -2684,18 +2684,17 @@ fn decide_box_ids(powers: DaemonPowers<'_>) -> Result<BoxIds, String> {
         .cap_eff
         .is_none_or(|caps| caps & CAP_SYS_ADMIN_BIT == 0)
     {
-        missing.push("CAP_SYS_ADMIN is not in the daemon's effective set".to_string());
+        missing.push("CAP_SYS_ADMIN in minimald's effective capabilities".to_string());
     }
     if !powers.mount_setattr {
-        missing.push("the kernel has no mount_setattr(2), which needs Linux 5.12".to_string());
+        missing.push("mount_setattr(2) in the kernel, which needs Linux 5.12".to_string());
     }
     if missing.is_empty() {
         return Ok(BoxIds::Kernel);
     }
     Err(format!(
-        "this daemon runs as the kernel's root, and a box must not run as kernel uid 0, so \
-         it runs as uid {} through idmapped mounts, which this daemon cannot do: {}. Run the \
-         daemon as an unprivileged user, or as root with what is missing",
+        "minimald runs as root, so a box runs as uid {}, which needs: {}. Start minimald as \
+         an unprivileged user, or give it what is missing.",
         config::BOX_KERNEL_UID,
         missing.join("; ")
     ))
@@ -2707,8 +2706,8 @@ fn decide_box_ids(powers: DaemonPowers<'_>) -> Result<BoxIds, String> {
 ///
 /// # Errors
 ///
-/// A root daemon that cannot run a box as the box kernel ids; the error
-/// says what is missing.
+/// [`Error::BoxIdsRefused`]: a root daemon that cannot run a box as the
+/// box kernel ids; the error says what is missing.
 #[cfg(target_os = "linux")]
 fn box_ids() -> Result<BoxIds, Error> {
     static DECIDED: std::sync::OnceLock<Result<BoxIds, String>> = std::sync::OnceLock::new();
@@ -2732,13 +2731,7 @@ fn box_ids() -> Result<BoxIds, Error> {
             kernel_root_file_owner: kernel_root_file_owner(),
         })
     });
-    decided.clone().map_err(|why| {
-        Error::IO(
-            "choosing the ids a box runs under",
-            PathBuf::from("/proc/self/uid_map"),
-            std::io::Error::other(why),
-        )
-    })
+    decided.clone().map_err(Error::BoxIdsRefused)
 }
 
 /// The owner, as this namespace reads it, of `/proc/version`, a file the
@@ -8531,11 +8524,39 @@ int main(void) {
         ] {
             let refusal = decide_box_ids(powers)
                 .expect_err("the kernel's root that cannot idmap is refused, not run as uid 0");
-            assert!(refusal.contains("kernel uid 0"), "{refusal}");
+            assert!(refusal.starts_with("minimald runs as root"), "{refusal}");
             for name in names {
                 assert!(refusal.contains(name), "{name} missing from: {refusal}");
             }
         }
+        // The whole text minimald passes up as the box-start error: the
+        // refusal alone, with no I/O wording or path around it.
+        let shown = |powers: DaemonPowers<'_>| {
+            Error::BoxIdsRefused(decide_box_ids(powers).expect_err("refused")).to_string()
+        };
+        assert_eq!(
+            shown(DaemonPowers {
+                cap_eff: Some(!CAP_SYS_ADMIN_BIT),
+                ..root
+            }),
+            "minimald runs as root, so a box runs as uid 66536, which needs: CAP_SYS_ADMIN in \
+             minimald's effective capabilities. Start minimald as an unprivileged user, or give \
+             it what is missing."
+        );
+        assert_eq!(
+            shown(DaemonPowers {
+                uid_map: Some(SHORT),
+                gid_map: Some(SHORT),
+                cap_eff: Some(0),
+                mount_setattr: false,
+                ..root
+            }),
+            "minimald runs as root, so a box runs as uid 66536, which needs: uid 66536 mapped in \
+             minimald's user namespace; gid 66536 mapped in minimald's user namespace; \
+             CAP_SYS_ADMIN in minimald's effective capabilities; mount_setattr(2) in the kernel, \
+             which needs Linux 5.12. Start minimald as an unprivileged user, or give it what is \
+             missing."
+        );
     }
 
     /// An id map's lines translate an id of this namespace into the parent's,

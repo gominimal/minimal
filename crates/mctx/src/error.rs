@@ -308,6 +308,7 @@ impl From<sandbox::Error> for Error {
                 p.display()
             )),
             sandbox::Error::Network(e) => Self::Other(anyhow::anyhow!(e.to_string())),
+            sandbox::Error::BoxIdsRefused(why) => Self::Other(anyhow::anyhow!(why)),
         }
     }
 }
