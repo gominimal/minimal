@@ -24,7 +24,7 @@ GitHub access and secrets need macOS, or Linux where `/dev/kvm` opens for your u
 curl --proto "=https" --tlsv1.2 -fsSL https://go.minimal.dev/stable | sh
 ```
 
-The installer puts `min` on your PATH and sets up shell completions. To remove Minimal, see [Uninstall](docs/guide/install.md#uninstall).
+The installer puts `min` on your PATH in new shells and sets up shell completions. To remove Minimal, see [Uninstall](docs/guide/install.md#uninstall).
 
 ## For coding agents
 
@@ -39,7 +39,7 @@ Stop and ask your user before pasting any credential into a box.
 
 ## Onboard a project
 
-You need a GitHub account and a Claude subscription token. Claude Code prints the token when you run `claude setup-token` on your computer. Paste the token when `min secret set` asks for the value. Run the commands from the root of your repository. After `min init` writes `minimal.toml`, set the two lines shown below before you run `min session start`.
+You need a GitHub account, [Claude Code](https://code.claude.com/docs/en/setup) on your computer and a Claude subscription token. Claude Code prints the token when you run `claude setup-token` on your computer. Paste the token when `min secret set` asks for the value. Run the commands from the root of your repository. The installer puts `min` on your PATH in new shells. When it prints that `min` is not on your PATH in this shell yet, start a new shell or run the `export PATH` command that it prints. After `min init` writes `minimal.toml`, set the two lines shown below before you run `min session start`.
 
 ### Start in five commands
 

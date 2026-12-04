@@ -13,13 +13,15 @@ host.
 
 ## Before you start
 
-You need three things:
+You need four things:
 
 - macOS on Apple Silicon, or Linux where `/dev/kvm` opens for your user. On
   Linux where `/dev/kvm` does not open, `min` still runs boxes. It refuses to
   create the box on this page, because that box uses GitHub access and a
   secret.
 - A GitHub account.
+- Claude Code on the host. Follow the
+  [Claude Code setup](https://code.claude.com/docs/en/setup) to install it.
 - A Claude subscription token, which this page calls the Claude token.
   Claude Code prints it when you run `claude setup-token` on the host.
 

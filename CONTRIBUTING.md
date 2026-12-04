@@ -88,8 +88,9 @@ run locally, through `just test-ignored`. No CI lane covers those tests. The
 gate also runs `just clippy-strict`, which applies a stricter lint set to the
 lines your branch changed. Run that recipe on its own to see only those
 findings.
-On macOS, `just test-cross` also covers the Linux-only crates, such as
-`minimald`, through `cross`. If your change touches the VM or daemon path,
+On macOS, `just ci` tests only the crates that build on macOS. Also run
+`just test-cross` there. It tests the Linux-only crates, such as `minimald`,
+through `cross`. If your change touches the VM or daemon path,
 also run `just e2e` (the session proof), `just test-vm` (the VM integration
 harnesses) or both.
 
