@@ -587,6 +587,8 @@ mod tests {
             box_type: Some(boxes::SESSION_BOX_TYPE.to_owned()),
             body,
             implicit: false,
+            root: Some(boxes::SESSION_BOX_TYPE),
+            type_error: None,
         };
         let layers = mfile::expand::Layers {
             trusted_ca_resolver: Some(r.shared()),
