@@ -21562,6 +21562,38 @@ async fn box_spec_renders_a_task_type_entry_as_its_run() {
     .expect_err("a task entry takes no --ingress");
     assert!(format!("{error:#}").contains("--ingress"), "{error:#}");
 
+    // BCLI-024: `--network none` clears the egress the type's defaults set,
+    // as `min task run --network none` does.
+    let ci_egress = "[box_types.ci]\nextends = \"task\"\n\n\
+                     [box_types.ci.defaults.network]\nmode = \"host_ip\"\n\
+                     egress = { allow_dns_hosts = [\"t.example\"] }\n\n\
+                     [boxes.check]\ntype = \"ci\"\necho = \"x\"\n";
+    let (_egress_project, egress_global) = spec_project(ci_egress);
+    let declared = box_spec_text(&egress_global, &["min", "box", "spec", "check"])
+        .await
+        .expect("the entry renders");
+    assert!(declared.contains("t.example"), "{declared}");
+    let cleared = box_spec_text(
+        &egress_global,
+        &["min", "box", "spec", "check", "--network", "none"],
+    )
+    .await
+    .expect("the entry renders with --network none");
+    let cleared_table: toml::Table = toml::from_str(&cleared).expect("the render is TOML");
+    assert_eq!(
+        cleared_table["network"]["mode"].as_str(),
+        Some("none"),
+        "{cleared}"
+    );
+    assert!(
+        !cleared_table["network"]
+            .as_table()
+            .unwrap()
+            .contains_key("egress"),
+        "--network none clears the type's egress: {cleared}"
+    );
+    assert!(!cleared.contains("t.example"), "{cleared}");
+
     let (_project, global) = spec_project(&format!(
         "{ci}\n[defaults.ci.network]\nquic443 = \"block\"\n"
     ));
