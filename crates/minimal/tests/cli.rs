@@ -2625,6 +2625,7 @@ async fn empty_egress_flag_value_is_a_validation_error() {
         StartOverrideArgs {
             network: Some(CliNetworkMode::HostNet),
             egress: minimal::EgressArgs {
+                allow_service: Vec::new(),
                 allow_subnets,
                 allow_dns_hosts,
                 allow_protocols,

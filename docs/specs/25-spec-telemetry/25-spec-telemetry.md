@@ -570,20 +570,26 @@ arm64, and its VM test checks that the start phase is exported at READY.
 - **TEL-034** WHILE telemetry is on THE SYSTEM SHALL send the guest daemon's
   finished spans and log records to `minvmd` over the VM's vsock port 7353,
   and `minvmd` SHALL stamp them with `minimal.forwarded_by` and
-  `minimal.vm`, append them to that VM's own spool under the host's spool
-  directory while the host spools (`MINIMAL_OTEL_SPOOL=0` on the host
-  writes nothing), and forward them to the host's endpoints under the host's
-  switches, so that `guest.ready` is a child of `vm.boot` in the
-  supervisor's trace and the guest does not use the network for telemetry
-  (design: [guest-vsock.md](guest-vsock.md)).
+  `minimal.vm` and with the host's own `OTEL_RESOURCE_ATTRIBUTES` (never on
+  the boot line, TEL-033; only bounded, printable pairs that do not look like
+  a credential, and never a key the guest's own resource sets), append them
+  to that VM's own spool under the host's spool directory while the host
+  spools (`MINIMAL_OTEL_SPOOL=0` on the host writes nothing), and forward
+  them to the host's endpoints under the host's switches, so that
+  `guest.ready` is a child of `vm.boot` in the supervisor's trace and the
+  guest does not use the network for telemetry (design: [guest-vsock.md](guest-vsock.md)).
   tier:     T0
-  verify:   cargo nextest run -p mlog -p minvmd -E 'test(a_forward_destination_queues_every_record_and_builds_no_exporter) | test(only_one_otlp_request_per_line_is_accepted) | test(a_forwarded_line_is_stamped_with_the_hosts_provenance) | test(a_guests_minimal_attributes_are_dropped_at_every_level)'
+  verify:   cargo nextest run -p mlog -p minvmd -E 'test(a_forward_destination_queues_every_record_and_builds_no_exporter) | test(only_one_otlp_request_per_line_is_accepted) | test(a_forwarded_line_is_stamped_with_the_hosts_provenance) | test(a_guests_minimal_attributes_are_dropped_at_every_level) | test(the_hosts_resource_attributes_are_stamped_on_forwarded_lines) | test(only_bounded_plain_attributes_without_credentials_are_carried) | test(resource_attributes_are_parsed_as_the_sdk_reads_them) | test(the_own_resource_keys_cover_the_resource)'
   test:     crates/mlog/src/otel.rs::a_forward_destination_queues_every_record_and_builds_no_exporter;
             crates/mlog/src/otel.rs::forwarded_lines_go_where_this_process_exports_with_its_headers;
             crates/minimald/src/telemetry_forward.rs::frames_are_length_prefixed_lines_without_the_newline;
             crates/minvmd/src/guest_telemetry.rs::frames_are_batched_per_signal_and_flushed_at_the_end;
             crates/minvmd/src/guest_telemetry.rs::only_one_otlp_request_per_line_is_accepted;
             crates/minvmd/src/guest_telemetry.rs::a_forwarded_line_is_stamped_with_the_hosts_provenance;
+            crates/minvmd/src/guest_telemetry.rs::the_hosts_resource_attributes_are_stamped_on_forwarded_lines;
+            crates/minvmd/src/guest_telemetry.rs::only_bounded_plain_attributes_without_credentials_are_carried;
+            crates/mlog/src/otel.rs::resource_attributes_are_parsed_as_the_sdk_reads_them;
+            crates/mlog/src/otel.rs::the_own_resource_keys_cover_the_resource;
             crates/minvmd/src/guest_telemetry.rs::a_batch_is_one_strict_json_request_serialized_from_the_parsed_lines;
             crates/minvmd/src/guest_telemetry.rs::a_reconnect_does_not_reset_the_byte_budget;
             crates/minvmd/src/guest_telemetry.rs::a_read_timeout_inside_a_frame_keeps_the_framing;

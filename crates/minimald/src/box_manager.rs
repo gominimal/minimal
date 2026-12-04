@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) mod composables;
 mod handle;
+mod upgrade;
 #[cfg(test)]
 use composables::{
     ProjectResolution, build_composables, resolve_project_ctx_and_graph, run_compose, run_composer,
@@ -330,6 +331,7 @@ fn build_record(
         project_name: None,
         entry: None,
         name_origin: boxes::NameOrigin::Written,
+        created_before_0_8: false,
     };
     record
         .validate_new_policy()
@@ -734,9 +736,10 @@ impl BoxManagerHandle {
 impl BoxManagerHandle {
     /// Every retained box record on this host, in any state, in box id
     /// order (BOX-158). With `project_root`, only the records whose
-    /// project root, as the create recorded it, is that one. A record that
-    /// predates the field has no project root and is never in a scoped
-    /// listing.
+    /// project root, as the create recorded it, is that one. The daemon
+    /// start gives a record that predates the field the project path it
+    /// carries as its project root, so such a box is in its project's
+    /// scoped listing too.
     pub async fn list_boxes(
         &self,
         project_root: Option<&paths::HostAbsPath>,
@@ -771,6 +774,34 @@ impl BoxManagerHandle {
         }
         .instrument(span)
         .await
+    }
+
+    /// The record id of each box in `listed`, in order. A listing reports
+    /// a record's `box_id` where it has one (a VM guest's differs from its
+    /// `id`), so each id resolves as a `box_id` first and as an `id` second,
+    /// as [`show_box`](Self::show_box) resolves it. An id no record names
+    /// stays as it is. The registry and the live attributes are keyed by the
+    /// record id (gominimal/minimal#3937).
+    pub async fn record_ids(
+        &self,
+        listed: &[SessionId],
+    ) -> Result<Vec<SessionId>, BoxManagerError> {
+        let (send, recv) = Responder::channel();
+        // Ignore send errors - the recv will also fail.
+        let _ = self.sender.send(ManagerMessage::Listing(send)).await;
+        let records = recv
+            .await
+            .expect("corresponding sessions manager is dead")?;
+        Ok(listed
+            .iter()
+            .map(|id| {
+                records
+                    .iter()
+                    .find(|(record, _)| record.box_id == Some(*id))
+                    .or_else(|| records.iter().find(|(record, _)| record.id == *id))
+                    .map_or(*id, |(record, _)| record.id)
+            })
+            .collect())
     }
 
     /// One box record with its state, the identity the box runs under and
@@ -828,6 +859,8 @@ impl BoxManagerHandle {
                 // the box's next attach or restart.
                 missing_build_row: record.network == boxes::NetworkMode::HostNet
                     && record.task_addresses.is_empty(),
+                // #3936: a box from before 0.8 has no stored spec.
+                created_before_0_8: record.created_before_0_8,
             }))
         }
         .instrument(span)
@@ -1435,6 +1468,10 @@ fn box_listing_entry(
         ),
     };
     minimald_rpc::BoxListingEntry {
+        title: None,
+        last_activity: None,
+        network: None,
+        host_ip_enforcement: None,
         box_id: record.box_id.unwrap_or(record.id),
         name: record.name.clone(),
         box_type: record.box_type.clone(),
@@ -2575,6 +2612,18 @@ impl BoxManager {
             tracing::info!(
                 stopped,
                 "restart: set running records with no process left to stopped"
+            );
+        }
+
+        // A box that Minimal 0.7 created has no project root, project name
+        // or entry. Fill them once from what its record carries, so the
+        // listing, the read and an attach see the same values. A failure
+        // leaves a field absent and never stops the start.
+        let completed = upgrade::complete_upgraded_records(&store).await;
+        if completed > 0 {
+            tracing::info!(
+                completed,
+                "upgrade: completed the records of boxes created before Minimal 0.8"
             );
         }
 

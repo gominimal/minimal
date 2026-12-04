@@ -46,11 +46,10 @@ pub async fn cmd_session_start(
 ///
 /// # Errors
 ///
-/// [`SessionEntryUndecided::TypeUnresolved`] when the typed entry's own
-/// type is unresolved, or from [`start_candidates`] when the pick depends
-/// on the implicit `default` or on the session count: an entry of a project
-/// Box Type can be a session. Else a [`StartEntryRefusal`] when no session
-/// entry can be picked.
+/// The [`type_unresolved_refusal`], exit 3, when the typed entry's own type
+/// does not resolve, or from [`start_candidates`] when the pick depends on
+/// the implicit `default` or on the session count. Else a
+/// [`StartEntryRefusal`] when no session entry can be picked.
 pub(crate) fn pick_session_start_entry(
     entries: &[mfile::entry::BoxEntry],
     typed: Option<&str>,
@@ -60,7 +59,7 @@ pub(crate) fn pick_session_start_entry(
             return if is_session_entry(entry) {
                 Ok(entry.clone())
             } else if type_unresolved(entry) {
-                Err(type_unresolved_refusal(entry).into())
+                Err(type_unresolved_refusal(entry))
             } else {
                 Err(StartEntryRefusal::NotSession {
                     entry: entry.name.clone(),
@@ -394,7 +393,7 @@ pub(crate) async fn typed_box_list_on_hosts(
     let mut out = out;
     match output {
         Some(BoxListOutputFormat::Json) => render_box_list_json(&mut out, &listed)?,
-        None if listed.is_empty() && parent.is_some() => {
+        _ if listed.is_empty() && parent.is_some() => {
             writeln!(
                 out,
                 "{}",
@@ -406,14 +405,20 @@ pub(crate) async fn typed_box_list_on_hosts(
                 )
             )?;
         }
-        None if listed.is_empty() => {
+        _ if listed.is_empty() => {
             writeln!(
                 out,
                 "{}",
                 empty_typed_list(box_type, project_root.is_some())
             )?;
         }
-        None => render_box_list(&mut out, &listed, project_root.is_some())?,
+        _ => render_box_list(
+            &mut out,
+            &listed,
+            project_root.is_some(),
+            BoxListView::of(output),
+            crate::cmd::home().as_deref(),
+        )?,
     }
     Ok(())
 }
@@ -575,6 +580,10 @@ mod tests {
     #[test]
     fn a_typed_listing_leaves_out_build_boxes() {
         let entry = |box_type: &str| minimald_rpc::BoxListingEntry {
+            title: None,
+            last_activity: None,
+            network: None,
+            host_ip_enforcement: None,
             build_boxes: vec![minimald_rpc::RunningBuildBox {
                 package: "claude-code".to_string(),
                 egress: None,

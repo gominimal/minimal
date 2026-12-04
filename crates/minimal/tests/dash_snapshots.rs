@@ -102,6 +102,7 @@ fn record(name: Option<&str>, network: NetworkMode) -> boxes::Record {
         project_name: None,
         entry: None,
         name_origin: boxes::NameOrigin::Written,
+        created_before_0_8: false,
     }
 }
 

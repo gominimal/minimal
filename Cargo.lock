@@ -892,6 +892,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "url",
 ]
 
@@ -4319,6 +4320,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tokio-vsock",
+ "toml",
  "tracing",
  "tracing-appender",
  "tracing-opentelemetry",
@@ -4376,6 +4378,7 @@ dependencies = [
  "clap_complete",
  "client-config",
  "common",
+ "diagnostics",
  "fd-lock",
  "hickory-proto",
  "libc",
@@ -5178,6 +5181,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
