@@ -99,6 +99,9 @@ pub enum CaProblem {
     /// A certificate is not a CA: it has no basic constraints with
     /// `cA = true`. Carries its subject.
     NotCa(String),
+    /// A CA certificate's key usage leaves out `keyCertSign`, so it cannot
+    /// sign the certificates it would vouch for. Carries its subject.
+    NoKeyCertSign(String),
     /// A certificate's validity ended. Carries its subject and the end.
     Expired { subject: String, not_after: String },
     /// A certificate's validity has not begun. Carries its subject and the
@@ -125,6 +128,12 @@ impl fmt::Display for CaProblem {
                 f,
                 "the certificate `{}` is not a CA certificate (its basic \
                  constraints do not say `CA:TRUE`)",
+                shown_text(subject)
+            ),
+            Self::NoKeyCertSign(subject) => write!(
+                f,
+                "the certificate `{}` cannot sign certificates (its key \
+                 usage does not include `keyCertSign`)",
                 shown_text(subject)
             ),
             Self::Expired { subject, not_after } => write!(
@@ -242,12 +251,14 @@ fn parse(der: &[u8]) -> Result<x509_parser::certificate::X509Certificate<'_>, Ca
 }
 
 /// Checks that `der` is a CA certificate within its validity at `now`,
-/// in seconds since the Unix epoch.
+/// in seconds since the Unix epoch, whose key usage, when it has one,
+/// includes `keyCertSign`.
 ///
 /// # Errors
 ///
 /// [`CaProblem::Unreadable`], [`CaProblem::NotCa`],
-/// [`CaProblem::Expired`] or [`CaProblem::NotYetValid`].
+/// [`CaProblem::NoKeyCertSign`], [`CaProblem::Expired`] or
+/// [`CaProblem::NotYetValid`].
 pub fn check_ca(der: &[u8], now: i64) -> Result<(), CaProblem> {
     let cert = parse(der)?;
     let subject = cert.subject().to_string();
@@ -257,6 +268,14 @@ pub fn check_ca(der: &[u8], now: i64) -> Result<(), CaProblem> {
         .is_some_and(|bc| bc.value.ca);
     if !is_ca {
         return Err(CaProblem::NotCa(subject));
+    }
+    // RFC 5280: with no key usage extension, the key may sign certificates.
+    let can_sign = cert
+        .key_usage()
+        .map_err(|e| CaProblem::Unreadable(e.to_string()))?
+        .is_none_or(|ku| ku.value.key_cert_sign());
+    if !can_sign {
+        return Err(CaProblem::NoKeyCertSign(subject));
     }
     let validity = cert.validity();
     if now < validity.not_before.timestamp() {
@@ -566,6 +585,26 @@ mod tests {
         let good = root("good");
         let bundle = format!("{}{}", good.pem, leaf.pem);
         assert!(canonical_cas(bundle.as_bytes(), NOW).is_err());
+    }
+
+    // A CA's key usage, when present, must include keyCertSign. With no key
+    // usage the key may sign anything.
+    #[test]
+    fn a_ca_whose_key_usage_omits_key_cert_sign_is_refused() {
+        use rcgen::KeyUsagePurpose;
+
+        let mut no_sign = params("nosign", true, (2020, 1, 1), (2040, 1, 1));
+        no_sign.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        assert_eq!(
+            check_ca(&self_signed(no_sign).der, NOW),
+            Err(CaProblem::NoKeyCertSign("CN=nosign".to_owned()))
+        );
+        let mut sign = params("sign", true, (2020, 1, 1), (2040, 1, 1));
+        sign.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        assert_eq!(check_ca(&self_signed(sign).der, NOW), Ok(()));
+        let absent = params("absent", true, (2020, 1, 1), (2040, 1, 1));
+        assert!(absent.key_usages.is_empty());
+        assert_eq!(check_ca(&self_signed(absent).der, NOW), Ok(()));
     }
 
     #[test]

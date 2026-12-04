@@ -455,6 +455,8 @@ that names it:
 - a file, a store item or a PEM text that holds anything but certificates,
   such as a private key;
 - a certificate that is not a CA's, or that has expired or is not yet valid;
+- a CA certificate whose key usage leaves out `keyCertSign`, so it cannot
+  sign certificates;
 - a `keychain` name that matches no certificate, or two different ones, and
   a native store that `min` cannot read.
 
