@@ -1803,9 +1803,7 @@ mod add_tests {
                 "the conflict leaves out --session:\n{err}"
             );
         }
-        let err = add_args(&["add", "ripgrep"])
-            .err()
-            .expect("min add needs one kind flag");
+        let err = add_args(&["add", "ripgrep"]).expect_err("min add needs one kind flag");
         assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
         let err = err.to_string();
         assert!(err.contains("--box"), "the error names --box:\n{err}");
@@ -1852,22 +1850,21 @@ mod add_tests {
     #[test]
     fn add_session_hint_follows_the_typed_flag() {
         let argv = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
-        let pkgs = |words: &[&str]| argv(words);
         assert!(typed_add_session_flag(
             &argv(&["min", "add", "--session", "ripgrep"]),
-            &pkgs(&["ripgrep"])
+            &argv(&["ripgrep"])
         ));
         assert!(!typed_add_session_flag(
             &argv(&["min", "add", "--box", "ripgrep"]),
-            &pkgs(&["ripgrep"])
+            &argv(&["ripgrep"])
         ));
         assert!(!typed_add_session_flag(
             &argv(&["min", "add", "--box", "ripgrep", "--session"]),
-            &pkgs(&["ripgrep", "--session"])
+            &argv(&["ripgrep", "--session"])
         ));
         assert!(!typed_add_session_flag(
             &argv(&["min", "add", "--box", "--", "--session"]),
-            &pkgs(&["--session"])
+            &argv(&["--session"])
         ));
     }
 }
