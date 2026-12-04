@@ -36,29 +36,7 @@ pub async fn cmd_box_list(global: &GlobalArgs, args: BoxListArgs) -> Result<(), 
     // BCLI-026: `--parent` names a box as every box verb does, so it
     // resolves over the same hosts before the listing reads them.
     let parent = resolve_list_parent(hosts.clone(), args.parent.as_deref(), "box list").await?;
-    let mut listed = Vec::new();
-    for host in hosts {
-        match list_host_boxes(&host, scope.clone()).await {
-            Ok(records) => listed.extend(records.into_iter().map(|record| ListedBox {
-                provider: host.provider.to_string(),
-                host: host.host.clone(),
-                record,
-            })),
-            Err(HostRead::Selected(err)) => {
-                tracing::info!(verb = "box list", outcome = "error", host = %host.host, "{err:#}");
-                return Err(err);
-            }
-            Err(HostRead::Unreachable(err)) => {
-                tracing::info!(
-                    verb = "box list",
-                    outcome = "host unreachable",
-                    host = %host.host,
-                    "{err:#}"
-                );
-                eprintln!("{}", unreachable_host_line(&host.host));
-            }
-        }
-    }
+    let listed = listed_boxes_on_hosts(hosts, scope, &mut std::io::stderr()).await?;
     let filter = BoxListFilter {
         box_type: args.box_type.as_deref(),
         parent,
@@ -82,6 +60,44 @@ pub async fn cmd_box_list(global: &GlobalArgs, args: BoxListArgs) -> Result<(), 
         )?,
     }
     Ok(())
+}
+
+/// The boxes `hosts` hold in `scope`, every project's when it is `None`,
+/// each with its provider and host. A stopped host gives its persisted
+/// boxes to a listing of every project (NET-152). A host other than the
+/// selected one that does not answer is left out, with a line on `err`
+/// saying so. A failure of the selected host fails the listing.
+pub(crate) async fn listed_boxes_on_hosts(
+    hosts: Vec<crate::cmd::list::LocalHost>,
+    scope: Option<paths::HostAbsPath>,
+    err: &mut impl std::io::Write,
+) -> Result<Vec<ListedBox>, anyhow::Error> {
+    let mut listed = Vec::new();
+    for host in hosts {
+        match list_host_boxes(&host, scope.clone()).await {
+            Ok(records) => listed.extend(records.into_iter().map(|record| ListedBox {
+                provider: host.provider.to_string(),
+                host: host.host.clone(),
+                record,
+            })),
+            Err(HostRead::Selected(error)) => {
+                tracing::info!(verb = "box list", outcome = "error", host = %host.host, "{error:#}");
+                return Err(error);
+            }
+            Err(HostRead::Unreachable(error)) => {
+                tracing::info!(
+                    verb = "box list",
+                    outcome = "host unreachable",
+                    host = %host.host,
+                    "{error:#}"
+                );
+                // The note is advisory, so a closed stderr does not fail
+                // the listing.
+                let _ = writeln!(err, "{}", unreachable_host_line(&host.host));
+            }
+        }
+    }
+    Ok(listed)
 }
 
 /// One row of a listing: a box record, or a running build box that the
@@ -265,7 +281,11 @@ async fn list_selected_host(
 }
 
 /// The records of a host this process did not start, probed ungated as
-/// `min ls` probes its other VMs. A host that is not running gives none.
+/// `min ls` probes its other VMs. A host that is not running gives the
+/// boxes its persisted records hold, each `stopped`, to a listing of every
+/// project (NET-152, Karl's ruling B on gominimal/minimal#3937). A listing
+/// scoped to one project gets none of them: the persisted records hold no
+/// project root to match.
 async fn list_other_host(
     sock: &std::path::Path,
     scope: Option<paths::HostAbsPath>,
@@ -277,7 +297,12 @@ async fn list_other_host(
     let read = tokio::time::timeout(client::PROBE_TIMEOUT, async {
         let mut client = match client::Client::probe(sock).await {
             Ok(client) => client,
-            Err(client::ProbeRefusal::NotRunning) => return Ok(Vec::new()),
+            Err(client::ProbeRefusal::NotRunning) => {
+                return Ok(match scope {
+                    None => stopped_host_boxes(sock),
+                    Some(_) => Vec::new(),
+                });
+            }
             Err(client::ProbeRefusal::Unreachable(e)) => return Err(e),
         };
         list_box_records(&mut client, scope).await
@@ -291,6 +316,45 @@ async fn list_other_host(
         )
     });
     read.and_then(|records| records)
+}
+
+/// The boxes a stopped host's persisted records hold (NET-152), read from
+/// the state dir beside its socket: one `stopped` entry per box, with its
+/// name and id and nothing a daemon would have reported. A native host
+/// keeps no such records, so it gives none.
+pub(crate) fn stopped_host_boxes(sock: &std::path::Path) -> Vec<minimald_rpc::BoxListingEntry> {
+    let held = sock
+        .parent()
+        .map(minvmd::box_registry::persisted_box_names)
+        .unwrap_or_default();
+    tracing::debug!(
+        sock = %sock.display(),
+        boxes = held.len(),
+        "read a stopped host's persisted box records"
+    );
+    held.into_iter()
+        .map(|held| minimald_rpc::BoxListingEntry {
+            box_id: held.id,
+            name: held.name,
+            box_type: None,
+            parent: None,
+            project_root: None,
+            project_name: None,
+            entry: None,
+            name_origin: boxes::NameOrigin::default(),
+            state: "stopped".to_string(),
+            reason: None,
+            exit_code: None,
+            signal: None,
+            pty_enabled: false,
+            lifetime: None,
+            build_boxes: Vec::new(),
+            network: None,
+            host_ip_enforcement: None,
+            title: None,
+            last_activity: None,
+        })
+        .collect()
 }
 
 /// The project root that a scoped listing sends for `dir`: the root a

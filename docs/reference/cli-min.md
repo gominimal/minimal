@@ -123,51 +123,32 @@ lists each one with its replacement.
 ### `ls`
 
 ```
-min ls [--raw] [--json]
+min ls [--json | -o json|wide]
 ```
 
-Lists sessions. `--raw` prints raw session IDs one per line for piping
-into scripts; `--json` prints the full session list as pretty-printed
-JSON. When the daemon reports a shared resource pool, the table is headed
-by a `RESOURCE POOL:` line (CPU cores, memory, and the number of sessions
-sharing them); `--raw` omits it.
+The shortcut for `min box list --all`. It prints this machine's host rows,
+then the boxes of every project in the [`box list`](#box-list) table, with
+the same columns. `-o wide` adds the same columns that it adds to
+`min box list`. `--json`, the same as `-o json`, writes the JSON array that
+`min box list --all -o json` writes, and no host rows.
 
-The table has the columns `SESSION ID`, `NAME`, `ADDRESS`, `STATUS`,
-`EGRESS`, `TITLE`, `LAST ACTIVITY` and `PROJECT PATH`. `ADDRESS` is the
-host loopback address where the box's ports answer. A box with an address of
-its own shows that address. A box at the shared fallback shows `127.0.0.1`.
-The column shows `-` when the daemon does not report an address. An older
-daemon does not report it.
+The host rows come first. When more than one VM runs, each row names its VM.
 
-`EGRESS` is the box's egress posture:
-
-| `EGRESS` | `egress_posture` in `--json` | Meaning |
-|---|---|---|
-| `deny-all (default)` | `deny_all_default` | The box does not declare egress, and the default denies every external address |
-| `allow-all (default)` | `allow_all_default` | The box does not declare egress, and the default allows every address: the operator opt-out, or a box without an address of its own |
-| `deny-all` | `deny_all` | The box declares egress that admits nothing |
-| `declared rules` | `declared_rules` | The box declares egress rules of its own. `min box show <box> --network` prints them |
-| `no network` | `no_network` | A `--network none` box. It has no network, so no egress posture applies |
-
-A host-address box on a host that cannot decide egress per box adds
-`; per-box enforcement none` to the posture. The column shows `-` when the
-daemon does not report a posture.
-
-With `--json`, each session entry has the address under `loopback_address`
-and the posture under `egress_posture`. The entry omits a key when the daemon
-does not report that value.
+| Row | Shows |
+|-----|-------|
+| `RESOURCE POOL:` | The CPU cores and memory that the daemon's boxes share |
+| `HOSTNAME PROXY:` | Where the HTTP proxy for `<box>.min.internal` names listens, or why it is not serving |
+| `DNS SERVICE:` | Where the DNS service for `*.min.internal` names listens, and which daemon answers them |
+| `BOX NAMES:` | How a `<box>.min.internal` name opens on this machine, and the setup step that is left, if one is |
+| `MIRROR PORTS:` | The ports that another program on this machine holds, so a `host_ip` box cannot open them |
 
 Another box at the same shared loopback address can hold a port this box
 declares, and this box does not forward it. The list prints one stderr line
 per such port after the table:
 `warning: <session>: port <p> is held by <box>; not forwarded`.
-With `--json` the entry lists those ports under `shared_port_collisions`,
-each with `port` and `held_by`, and the key is absent when there are none.
 
-`min ls` stays bare at the top level. It is a deliberate exception to the
-`min <noun> <verb>` convention, because it is the highest-traffic command in
-the CLI and scripts read its `--raw` output. It is not an alias of
-`min session list`.
+`min ls` stays bare at the top level, as a daily shortcut that runs a
+`min <noun> <verb>` command. It is not an alias of `min session list`.
 
 ### `session list` (alias: `min session ls`)
 
@@ -181,8 +162,8 @@ flags, except `--type`. The noun sets the type. `--all` lists the session
 boxes of every project. `--parent <BOX>` lists only the session boxes that
 are child boxes of that box. `-o json`, or
 `--output json`, writes the boxes as one JSON array, and `-o wide` adds the
-`PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns. It does not take `--raw` or `--json`. Use `min ls`
-for those.
+`PARENT`, `PROVIDER`, `HOST` and `LAST ACTIVITY` columns. `min ls` lists the
+boxes of every type and project.
 
 ### `dash`
 
@@ -570,6 +551,20 @@ With `-o wide`, the table also shows `PARENT`, the box that created this one,
 `PROVIDER` and `HOST`, where the box runs, and `LAST ACTIVITY`, when the box's
 terminal last wrote output, or else last read input, in local time. These
 columns come before `PROJECT`, which is always last. A value the box does not have shows `-`.
+
+`EGRESS` is the box's egress posture:
+
+| `EGRESS` | `egress_posture` in `-o json` | Meaning |
+|---|---|---|
+| `deny-all (default)` | `deny_all_default` | The box does not declare egress, and the default denies every external address |
+| `allow-all (default)` | `allow_all_default` | The box does not declare egress, and the default allows every address: the operator opt-out, or a box without an address of its own |
+| `deny-all` | `deny_all` | The box declares egress that admits nothing |
+| `declared rules` | `declared_rules` | The box declares egress rules of its own. `min box show <box> --network` prints them |
+| `no network` | `no_network` | A `--network none` box. It has no network, so no egress posture applies |
+
+A host-address box on a host that cannot decide egress per box adds
+`; per-box enforcement none` to the posture. The column shows `-` when the
+daemon does not report a posture.
 
 | Flag | Short | Description |
 |------|-------|-------------|
@@ -1202,6 +1197,19 @@ the summary and asks `Finish setup now? This runs one sudo command. [Y/n]`.
 The default is yes. It does not ask on a host that needs nothing. If you
 decline, or there is no terminal, it prints
 ``run `min finalize-install` when you're ready``.
+
+### `host show`
+
+```
+min host show [-o json] <HOST>
+```
+
+Shows one local host: its name, provider and state, the socket that `min`
+reaches its daemon on, and the daemon's version. `-o json` writes one JSON
+object with the same fields, and `hostname_proxy_port`, the port that the
+host's daemon serves its hostname proxy on for its boxes. A script that sends
+requests through the proxy reads the port there. It is `null` when the daemon
+is not running, does not answer, or reports no port.
 
 ### `host stop`
 
