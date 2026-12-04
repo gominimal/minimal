@@ -468,6 +468,10 @@ After this ships, a developer on a stock install with no identity plane runs ses
 - **BOX-160** IF the expanded spec the daemon receives at creation carries a value that the constraints of its type's built-in root (the projection's `type.root`, BOX-071) exclude THEN THE SYSTEM SHALL refuse the creation with exit 3 naming the type, its root and the key, whatever client sent the spec, whatever expander version it reports (BOX-074), and whether or not the client's check (BOX-061) ran, enforced by `minimald` at admission, on the host side of TB2 (inside the guest on `local-minvmd0`, on the developer's machine on `local0`).
   tier:     T0
   verify:   cargo nextest run -p minimald admission_refuses_spec_breaching_builtin_root_constraint_exit3
+  - IF an entry whose built-in root is `session` expands with `pty_enabled` or `io.pty_enabled` set to `false`, or an entry whose built-in root is `task` expands with either set to `true`, THEN THE SYSTEM SHALL refuse the expansion with exit 3, naming the key as the layer wrote it, the layer that set it and the root, in `min box spec` as in every start (gominimal/minimal#4044).
+    tier:   T0
+    verify: cargo nextest run -p mfile pty_enabled_against_built_in_root_exit3
+    verify: cargo nextest run -p minimal pty_enabled_against_built_in_root_refused_by_start_and_box_spec
 
 - **BOX-062** THE SYSTEM SHALL never let a type constraint add a package, a port, or an egress entry.
   tier:     T1

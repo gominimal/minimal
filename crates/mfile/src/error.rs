@@ -108,6 +108,17 @@ pub enum Error {
         box_type: String,
         admitted: Vec<String>,
     },
+    /// A layer sets `pty_enabled` to the value that the entry's built-in
+    /// root excludes (BOX-160, #4044): `false` for `session`, `true` for
+    /// `task`. Carries the key as the layer wrote it, the layer as the
+    /// message names it, the root, and whether the layer is a table of the
+    /// project's `minimal.toml`. Exits 3.
+    TerminalExcluded {
+        key: String,
+        layer: String,
+        root: &'static str,
+        in_project_file: bool,
+    },
     /// The entry's Box Type does not resolve, or the entry cannot use it.
     /// Exits 3.
     BoxType(Box<crate::box_types::BoxTypeError>),
@@ -340,6 +351,7 @@ impl Error {
             | Error::LoadoutSetsLoadoutMode { .. }
             | Error::NamedLoadoutOnSealedBox { .. }
             | Error::ConstraintViolated { .. }
+            | Error::TerminalExcluded { .. }
             | Error::BoxType(_)
             | Error::LoadoutVarConflict { .. }
             | Error::DerivedGrantConflictsWithClientEnv { .. }
@@ -382,6 +394,9 @@ impl Error {
                 in_project_file, ..
             }
             | Error::InvalidSpecKey {
+                in_project_file, ..
+            }
+            | Error::TerminalExcluded {
                 in_project_file, ..
             }
             | Error::InfrastructureCasSet {
@@ -633,6 +648,20 @@ impl fmt::Display for Error {
                     ),
                 }
             }
+            Error::TerminalExcluded {
+                key, layer, root, ..
+            } => {
+                let (value, has, fix) = if *root == "task" {
+                    ("true", "A task never has a terminal", "false")
+                } else {
+                    ("false", "A session always has a terminal", "true")
+                };
+                write!(
+                    f,
+                    "{layer} sets `{key}` to `{value}`, but the entry's built-in \
+                     type is `{root}`. {has}. Remove `{key}`, or set it to `{fix}`."
+                )
+            }
             // The type error's own message is the whole message.
             Error::BoxType(error) => write!(f, "{error}"),
             Error::ConstraintViolated {
@@ -843,6 +872,7 @@ impl std::error::Error for Error {
             Error::LoadoutSetsLoadoutMode { .. } => None,
             Error::NamedLoadoutOnSealedBox { .. } => None,
             Error::ConstraintViolated { .. } => None,
+            Error::TerminalExcluded { .. } => None,
             // `Display` prints the type error, so a chain printer prints it
             // once.
             Error::BoxType(_) => None,

@@ -842,8 +842,48 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
     expansion.report.implicit = entry.implicit;
     expansion.report.client_config_cas = client_config_cas;
     check_keys(entry, &expansion)?;
+    check_terminal(entry, &expansion)?;
     check_file_exports(entry, &expansion)?;
     Ok(expansion)
+}
+
+/// Refuses a `pty_enabled`, flat or under `[io]`, that the entry's built-in
+/// root excludes (BOX-160, #4044): `false` for a `session`-rooted entry,
+/// which always has a terminal, and `true` for a `task`-rooted one, which
+/// never has one. A value equal to the root's passes. The check runs in the
+/// expansion, so `min box spec` refuses what a start refuses.
+fn check_terminal(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
+    let (root, terminal) = match entry.root {
+        Some(root @ "session") => (root, true),
+        Some(root @ "task") => (root, false),
+        _ => return Ok(()),
+    };
+    let flat = expansion
+        .spec
+        .get("pty_enabled")
+        .map(|value| ("pty_enabled", "pty_enabled", value));
+    let nested = expansion
+        .spec
+        .get("io")
+        .and_then(|io| io.get("pty_enabled"))
+        .map(|value| ("io.pty_enabled", "io", value));
+    for (key, top, value) in flat.into_iter().chain(nested) {
+        if value.as_bool() != Some(!terminal) {
+            continue;
+        }
+        let origin = expansion
+            .report
+            .values
+            .get(top)
+            .and_then(ValueOrigin::first);
+        return Err(Error::TerminalExcluded {
+            key: key.to_owned(),
+            layer: layer_words(entry, origin),
+            root,
+            in_project_file: in_project_file(origin),
+        });
+    }
+    Ok(())
 }
 
 /// Why a service of the Service Library does not fit a box (BOX-241). One
@@ -3310,7 +3350,7 @@ mod tests {
                 ),
                 (
                     "session".to_owned(),
-                    table("packages = [\"u\"]\ntimeout = \"4s\"\npty_enabled = false"),
+                    table("packages = [\"u\"]\ntimeout = \"4s\"\nexec_enabled = false"),
                 ),
                 (
                     "rust-dev".to_owned(),
@@ -3335,7 +3375,7 @@ mod tests {
             all.spec["execution"],
             toml::Value::Table(table("hooks_on_resume = true"))
         );
-        assert_eq!(all.spec["pty_enabled"].as_bool(), Some(false));
+        assert_eq!(all.spec["exec_enabled"].as_bool(), Some(false));
         // The `[upstream]` layer is the registry pin: the spec's one
         // `upstream` table, as minimal.toml writes it.
         assert_eq!(
@@ -3717,7 +3757,8 @@ mod tests {
             packages.clone(),
             packages.clone(),
             proptest::option::of("[0-9]{1,2}h"),
-            proptest::option::of(any::<bool>()),
+            // A session always has a terminal (BOX-160).
+            proptest::option::of(Just(true)),
             proptest::option::of(1u8..16),
         )
             .prop_map(|(defaults, entry, timeout, pty, cpus)| {
@@ -3896,6 +3937,114 @@ mod tests {
             },
         );
         assert!(ok.is_ok(), "{ok:?}");
+    }
+
+    // BOX-160, #4044: `pty_enabled`, flat or under `[io]`, follows the
+    // entry's built-in root. A session-rooted entry that sets `false`, or a
+    // task-rooted one that sets `true`, is refused with exit 3, naming the
+    // key, the layer that set it and the root. The root's own value passes.
+    #[test]
+    fn pty_enabled_against_built_in_root_exit3() {
+        const TYPES: &str = "[box_types.dev]\nextends = \"session\"\n\
+                             [box_types.ci]\nextends = \"task\"\n";
+        let session = "A session always has a terminal. Remove";
+        let task = "A task never has a terminal. Remove";
+        for (setting, key) in [
+            ("pty_enabled = {v}", "pty_enabled"),
+            ("io = {{ pty_enabled = {v} }}", "io.pty_enabled"),
+        ] {
+            let set = |v: bool| {
+                setting
+                    .replace("{v}", &v.to_string())
+                    .replace("{{", "{")
+                    .replace("}}", "}")
+            };
+            // (file, entry, layer, root, refused value)
+            let cases = [
+                (
+                    format!("[sessions.dev]\n{}\n", set(false)),
+                    "dev",
+                    "`[sessions.dev]`",
+                    "session",
+                    false,
+                ),
+                (
+                    format!("[defaults.session]\n{}\n[sessions.dev]\n", set(false)),
+                    "dev",
+                    "`[defaults.session]`",
+                    "session",
+                    false,
+                ),
+                (
+                    format!("{TYPES}[boxes.web]\ntype = \"dev\"\n{}\n", set(false)),
+                    "web",
+                    "`[boxes.web]`",
+                    "session",
+                    false,
+                ),
+                (
+                    format!("[tasks.lint]\nexec = \"x\"\n{}\n", set(true)),
+                    "lint",
+                    "`[tasks.lint]`",
+                    "task",
+                    true,
+                ),
+                (
+                    format!("[defaults]\n{}\n[tasks.lint]\nexec = \"x\"\n", set(true)),
+                    "lint",
+                    "`[defaults]`",
+                    "task",
+                    true,
+                ),
+                (
+                    format!(
+                        "{TYPES}[boxes.check]\ntype = \"ci\"\nexec = \"x\"\n{}\n",
+                        set(true)
+                    ),
+                    "check",
+                    "`[boxes.check]`",
+                    "task",
+                    true,
+                ),
+            ];
+            for (file, name, layer, root, value) in cases {
+                let err = expand_in(&file, name, Layers::default()).expect_err(&file);
+                assert_eq!(err.exit_code(), Some(3), "{err}");
+                assert!(err.is_in_project_file(), "{err}");
+                let (has, fix) = if root == "task" {
+                    (task, "false")
+                } else {
+                    (session, "true")
+                };
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "{layer} in minimal.toml sets `{key}` to `{value}`, but the entry's \
+                         built-in type is `{root}`. {has} `{key}`, or set it to `{fix}`."
+                    ),
+                    "{file}"
+                );
+                // The root's own value is accepted.
+                let ok = file.replace(&set(value), &set(!value));
+                expand_in(&ok, name, Layers::default()).unwrap_or_else(|e| panic!("{ok}: {e}"));
+            }
+        }
+        // A type's defaults are named as their layer.
+        let err = expand_in(
+            "[sessions.dev]\n",
+            "dev",
+            Layers {
+                type_defaults: vec![("dev".to_owned(), table("pty_enabled = false"))],
+                ..Layers::default()
+            },
+        )
+        .expect_err("a session type's default cannot drop the terminal");
+        assert_eq!(
+            err.to_string(),
+            "the `defaults` table of `[box_types.dev]` sets `pty_enabled` to `false`, but the entry's \
+             built-in type is `session`. A session always has a terminal. Remove \
+             `pty_enabled`, or set it to `true`."
+        );
     }
 
     // #4038: a key of the architecture's `box.toml` that no box applies is

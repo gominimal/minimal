@@ -434,6 +434,17 @@ lists the keys a session applies. `packages`, `patches`, `env_vars`, and
 [`[defaults.session]`](#session). [`trusted_cas`](#trusted_cas) is described
 below.
 
+#### `pty_enabled` - Whether the box has a terminal {#pty_enabled}
+
+`pty_enabled` follows the entry's built-in type. A session always has a
+terminal, and a task never has one. An entry whose type is `session`, or a
+type that extends `session`, can set only `pty_enabled = true`. An entry
+whose type is `task`, or a type that extends `task`, can set only
+`pty_enabled = false`. The other value fails with exit code 3, whether the
+table writes the key flat or under `[io]`. The error names the key, the
+table that set it and the entry's built-in type. `min box spec <name>`
+refuses the entry with the same error.
+
 #### `timeout` - How long a box runs {#timeout}
 
 `timeout` sets how long a box can run. Set it in `[defaults]`,
