@@ -451,25 +451,10 @@ async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaRes
     // A commit reachable only from a detached HEAD is unpushed too, so HEAD
     // is counted beside the branches when the repository has one. A
     // repository with no commit yet has no HEAD to name.
-    let has_head = match run_git(&repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).await {
-        Ok(_) => true,
-        Err(VcsDecline::Unassessed(why)) => return Err(VcsDecline::Unassessed(why)),
-        Err(_) => false,
-    };
-    // `--ignore-submodules=all` below hides everything about a submodule,
-    // a staged removal of one included, so a repository with a gitlink in
-    // its index or in HEAD is not proven clean by it. Both listings are read
-    // as bytes: a path need not be UTF-8.
-    let mut gitlink = has_gitlink(&run_git_bytes(&repo, &["ls-files", "--stage", "-z"]).await?);
-    if !gitlink && has_head {
-        gitlink = has_gitlink(&run_git_bytes(&repo, &["ls-tree", "-r", "-z", "HEAD"]).await?);
-    }
-    if gitlink {
-        tracing::debug!("workspace repository has submodules; not assessed");
-        return Err(VcsDecline::Unassessed(
-            "its git repository has submodules, which are not checked".to_owned(),
-        ));
-    }
+    let has_head =
+        head_exists(run_git_output(&repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).await)?;
+    #[cfg(test)]
+    before_status_seam::reached(root);
     let status = run_git(
         &repo,
         &[
@@ -480,6 +465,22 @@ async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaRes
         ],
     )
     .await?;
+    // `--ignore-submodules=all` above hides everything about a submodule:
+    // a staged removal of one, and a gitlink staged by `git add` of an
+    // embedded repository. So a repository with a gitlink in its index or
+    // in HEAD is not proven clean by it. Both are read after the status, so
+    // a gitlink staged before the status ran is still in the index here.
+    // Both listings are read as bytes: a path need not be UTF-8.
+    let mut gitlink = has_gitlink(&run_git_bytes(&repo, &["ls-files", "--stage", "-z"]).await?);
+    if !gitlink && has_head {
+        gitlink = has_gitlink(&run_git_bytes(&repo, &["ls-tree", "-r", "-z", "HEAD"]).await?);
+    }
+    if gitlink {
+        tracing::debug!("workspace repository has submodules; not assessed");
+        return Err(VcsDecline::Unassessed(
+            "its git repository has submodules, which are not checked".to_owned(),
+        ));
+    }
     let mut rev_list = vec!["rev-list"];
     if has_head {
         rev_list.push("HEAD");
@@ -495,6 +496,62 @@ async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaRes
         uncommitted: parse_porcelain(&status),
         unpushed_commits,
     })
+}
+
+/// Whether HEAD names a commit, from `git rev-parse --verify --quiet HEAD`:
+/// exit 0 is yes, and exit 1 (an unborn HEAD, in a repository with no commit
+/// yet) is no. Any other outcome (another exit, a timeout, a git that could
+/// not run) leaves HEAD unknown, and with it the gitlinks HEAD records and
+/// the commits only HEAD reaches, so the repository is not assessed.
+fn head_exists(probe: Result<std::process::Output, VcsDecline>) -> Result<bool, VcsDecline> {
+    match probe {
+        Ok(out) if out.status.success() => Ok(true),
+        Ok(out) if out.status.code() == Some(1) => Ok(false),
+        Ok(out) => Err(VcsDecline::Unassessed(format!(
+            "git rev-parse HEAD failed ({})",
+            out.status
+        ))),
+        Err(VcsDecline::GitFailed(why) | VcsDecline::Unassessed(why)) => {
+            Err(VcsDecline::Unassessed(why))
+        }
+        Err(VcsDecline::NoRepository) => Err(VcsDecline::NoRepository),
+    }
+}
+
+/// The test seam between the HEAD probe and the status of an assessment: a
+/// test changes the repository there, as a box may while it runs. Keyed by
+/// the workspace root, so tests running beside each other never meet.
+#[cfg(test)]
+mod before_status_seam {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    type Action = Box<dyn FnOnce() + Send>;
+
+    static ACTIONS: Mutex<Option<HashMap<PathBuf, Action>>> = Mutex::new(None);
+
+    /// Runs `action` once, when the next assessment of `root` reaches the
+    /// seam.
+    pub(super) fn set(root: &Path, action: Action) {
+        ACTIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(HashMap::new)
+            .insert(root.to_path_buf(), action);
+    }
+
+    /// Runs the action a test set for `root`, if any.
+    pub(super) fn reached(root: &Path) {
+        let action = ACTIONS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .and_then(|actions| actions.remove(root));
+        if let Some(action) = action {
+            action();
+        }
+    }
 }
 
 /// Whether `git ls-files --stage -z` or `git ls-tree -r -z` output lists a
@@ -540,6 +597,26 @@ async fn run_git_bytes(
     repo: &Arc<crate::box_git::BoxRepo>,
     args: &[&str],
 ) -> Result<Vec<u8>, VcsDecline> {
+    let sub = args.first().copied().unwrap_or_default();
+    let out = run_git_output(repo, args).await?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(VcsDecline::GitFailed(
+            match stderr.lines().map(str::trim).find(|l| !l.is_empty()) {
+                Some(line) => format!("git {sub} failed: {line}"),
+                None => format!("git {sub} failed"),
+            },
+        ));
+    }
+    Ok(out.stdout)
+}
+
+/// One git command as [`run_git`] runs it, with its output whatever its
+/// exit status: the caller reads the status.
+async fn run_git_output(
+    repo: &Arc<crate::box_git::BoxRepo>,
+    args: &[&str],
+) -> Result<std::process::Output, VcsDecline> {
     /// Why one command gave no output.
     enum Failed {
         Changed(crate::box_git::Refusal),
@@ -555,40 +632,24 @@ async fn run_git_bytes(
         checked.recheck().map_err(Failed::Changed)?;
         Ok(out)
     });
-    let out = match tokio::time::timeout(WALK_TIMEOUT, task).await {
-        Err(_) => {
-            return Err(VcsDecline::GitFailed(format!(
-                "git {sub} took longer than {} seconds",
-                WALK_TIMEOUT.as_secs()
-            )));
-        }
-        Ok(Err(_)) => {
-            return Err(VcsDecline::GitFailed(format!(
-                "git {sub} stopped before it finished"
-            )));
-        }
+    match tokio::time::timeout(WALK_TIMEOUT, task).await {
+        Err(_) => Err(VcsDecline::GitFailed(format!(
+            "git {sub} took longer than {} seconds",
+            WALK_TIMEOUT.as_secs()
+        ))),
+        Ok(Err(_)) => Err(VcsDecline::GitFailed(format!(
+            "git {sub} stopped before it finished"
+        ))),
         Ok(Ok(Err(Failed::Changed(refusal)))) => {
             tracing::debug!(%refusal, "workspace repository changed during its assessment");
-            return Err(VcsDecline::Unassessed(refusal.to_string()));
+            Err(VcsDecline::Unassessed(refusal.to_string()))
         }
-        Ok(Ok(Err(Failed::Run(e)))) => {
-            return Err(VcsDecline::GitFailed(format!(
-                "git could not run: {}",
-                plain_io_error(&e)
-            )));
-        }
-        Ok(Ok(Ok(out))) => out,
-    };
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(VcsDecline::GitFailed(
-            match stderr.lines().map(str::trim).find(|l| !l.is_empty()) {
-                Some(line) => format!("git {sub} failed: {line}"),
-                None => format!("git {sub} failed"),
-            },
-        ));
+        Ok(Ok(Err(Failed::Run(e)))) => Err(VcsDecline::GitFailed(format!(
+            "git could not run: {}",
+            plain_io_error(&e)
+        ))),
+        Ok(Ok(Ok(out))) => Ok(out),
     }
-    Ok(out.stdout)
 }
 
 /// Renders `git status --porcelain=v1` output as the delta's `A/M/D <path>`
@@ -1185,6 +1246,93 @@ mod tests {
                 unpushed_commits: 2
             }),
         );
+    }
+
+    /// The HEAD probe reads only exit 1 as an unborn HEAD. Any other exit,
+    /// and a probe that timed out or could not run, leaves the repository
+    /// not assessed, rather than skipping the HEAD gitlink scan and the
+    /// commits only HEAD reaches. (An unborn HEAD read through the entry
+    /// point is `a_detached_head_commit_counts_as_unpushed`'s first case.)
+    #[test]
+    fn the_head_probe_reads_only_exit_1_as_unborn() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let exited = |code: i32| std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        assert_eq!(head_exists(Ok(exited(0))), Ok(true));
+        assert_eq!(head_exists(Ok(exited(1))), Ok(false));
+        assert!(matches!(
+            head_exists(Ok(exited(128))),
+            Err(VcsDecline::Unassessed(_))
+        ));
+        for why in [
+            "git rev-parse took longer than 5 seconds",
+            "git rev-parse stopped before it finished",
+            "git could not run: no such file or directory",
+        ] {
+            assert_eq!(
+                head_exists(Err(VcsDecline::GitFailed(why.to_owned()))),
+                Err(VcsDecline::Unassessed(why.to_owned()))
+            );
+        }
+    }
+
+    /// A gitlink staged while the assessment runs (`git add` of an embedded
+    /// repository in the box, after the HEAD probe and before the status) is
+    /// caught: the status hides it, and the gitlink listings are read after
+    /// the status. The control: status with `--ignore-submodules=all` does
+    /// not list the staged gitlink, and plain status does.
+    #[tokio::test]
+    async fn a_gitlink_staged_during_the_assessment_is_caught() {
+        use crate::box_git::test_fixture::{git_available, plain_git, run};
+
+        if !git_available() {
+            eprintln!("skipping: no git binary in this environment");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        let inner = root.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let mut cmd = plain_git(cwd);
+            cmd.args(args);
+            run(cmd)
+        };
+        git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "top.txt", "t1");
+        git(&root, &["add", "top.txt"]);
+        git(&root, &["commit", "-q", "-m", "top"]);
+        git(&inner, &["init", "-q", "-b", "main"]);
+        write(&inner, "x.txt", "x");
+        git(&inner, &["add", "x.txt"]);
+        git(&inner, &["commit", "-q", "-m", "inner"]);
+
+        let add_root = root.clone();
+        before_status_seam::set(
+            &root,
+            Box::new(move || {
+                let mut add = plain_git(&add_root);
+                add.args(["-c", "advice.addEmbeddedRepo=false", "add", "inner"]);
+                run(add);
+            }),
+        );
+        let declined = vcs_at_risk_or_why(&root).await;
+        assert!(
+            matches!(&declined, Err(VcsDecline::Unassessed(why)) if why.contains("submodules")),
+            "{declined:?}"
+        );
+
+        let hidden = git(
+            &root,
+            &["status", "--porcelain=v1", "--ignore-submodules=all"],
+        );
+        assert!(!hidden.contains("inner"), "{hidden:?}");
+        let plain = git(&root, &["status", "--porcelain=v1"]);
+        assert!(plain.contains("A  inner"), "{plain:?}");
     }
 
     /// A destroy of a running box whose repository the daemon did not
