@@ -448,6 +448,30 @@ pub(crate) fn type_unresolved_refusal(entry: &mfile::entry::BoxEntry) -> anyhow:
     .into()
 }
 
+/// Refuses a run of `entry` in the project at `project` whose type resolves
+/// to no built-in root (BOX-059), with [`type_unresolved_refusal`], exit 3,
+/// as a start refuses it. A broken `[box_types]` so refuses the run of an
+/// entry of every type that is not built in. A `[tasks.<name>]` entry's
+/// type is built in, so it is never refused here.
+///
+/// # Errors
+///
+/// That refusal, and an invalid `minimal.toml` (exit 3).
+pub(crate) fn refuse_unresolved_run_entry(
+    project: &camino::Utf8Path,
+    entry: &str,
+) -> anyhow::Result<()> {
+    let Some(bytes) = project_file_bytes(project)? else {
+        return Ok(());
+    };
+    let entries =
+        mfile::entry::read_entries(&bytes).map_err(|error| ProjectFileInvalid { error })?;
+    match entries.iter().find(|found| found.name == entry) {
+        Some(found) if type_unresolved(found) => Err(type_unresolved_refusal(found)),
+        _ => Ok(()),
+    }
+}
+
 /// The entries a refusal lists: the [`start_candidates`], else the
 /// project's own entries when a type is unresolved.
 pub(crate) fn listed_entries(entries: &[mfile::entry::BoxEntry]) -> Vec<mfile::entry::BoxEntry> {
@@ -574,17 +598,6 @@ pub enum StartEntryRefusal {
     /// (<https://github.com/gominimal/minimal/issues/3163> for `--ingress`,
     /// <https://github.com/gominimal/minimal/issues/3237> for `--loadout`).
     FlagUnsupported { entry: String, flag: &'static str },
-    /// A task entry declared as `[boxes.<name>]`, with `type = "task"` or a
-    /// project Box Type that extends `task`: the run path finds its task in
-    /// `[tasks]` only. This refusal is an interim.
-    /// <https://github.com/gominimal/minimal/issues/3213> tracks those
-    /// entries. Remove this refusal when `declared_task` reads the task
-    /// entries of `[boxes]`.
-    TaskNotInTasks {
-        entry: String,
-        /// The entry's type: `task`, or the project type that extends it.
-        box_type: String,
-    },
     /// `min box start` named an entry whose type's built-in root is
     /// `agent`, `service`, `build` or `container-build`. The refusal for an
     /// `agent` or `service` root is an interim.
@@ -612,7 +625,6 @@ impl StartEntryRefusal {
             Self::Several { .. }
             | Self::DefaultBlocked { .. }
             | Self::FlagUnsupported { .. }
-            | Self::TaskNotInTasks { .. }
             | Self::UnsupportedType { .. } => 2,
         }
     }
@@ -703,25 +715,6 @@ impl std::fmt::Display for StartEntryRefusal {
                 "Cannot start {entry} with {flag}. A box from a task entry does not \
                  take {flag}. Run min box start {entry} without {flag}.",
                 entry = printable(entry),
-            ),
-            // A `[tasks.<name>]` entry cannot name a project type, so the
-            // move to `[tasks]` is the remedy for a `task` entry only.
-            Self::TaskNotInTasks { entry, box_type } if box_type == boxes::TASK_BOX_TYPE => {
-                write!(
-                    f,
-                    "Cannot start {entry}. min box start runs only the tasks declared as \
-                     [tasks.<name>] in {file}, and {entry} is declared as [boxes.{entry}]. \
-                     Declare it as [tasks.{entry}] to start it.",
-                    entry = printable(entry),
-                )
-            }
-            Self::TaskNotInTasks { entry, box_type } => write!(
-                f,
-                "Cannot start {entry}. min box start runs only the tasks declared as \
-                 [tasks.<name>] in {file}, and {entry} is declared as [boxes.{entry}] \
-                 with the type \"{box_type}\", which extends task.",
-                entry = printable(entry),
-                box_type = printable(box_type),
             ),
             Self::UnsupportedType {
                 entry,
@@ -1124,20 +1117,9 @@ pub(crate) fn plan_start(
         // A task box never has a terminal (BOX-054), so the start detaches.
         // `--name` reaches the run path as the requested name (BCLI-069).
         // Without it the run sends the entry's `[box] name`, else no name
-        // (BCLI-079, BCLI-080).
+        // (BCLI-079, BCLI-080). The run path finds the task in `[tasks]`
+        // and in `[boxes]` alike, by its root (BCLI-090).
         //
-        // The run path finds its task in `[tasks]` only, so a `[boxes]`
-        // task entry is refused first. That refusal is the #3213 interim:
-        // remove it when `declared_task` reads the task entries of `[boxes]`.
-        Some(boxes::TASK_BOX_TYPE) if entry.table != mfile::entry::EntryTable::Tasks => {
-            Err(StartEntryRefusal::TaskNotInTasks {
-                box_type: entry
-                    .box_type
-                    .unwrap_or_else(|| boxes::TASK_BOX_TYPE.to_owned()),
-                entry: entry.name,
-            }
-            .into())
-        }
         // The run path takes `--network` and the egress flags, as `min box
         // run` does, but neither `--ingress` (#3163) nor `--loadout`
         // (#3237). The start refuses those two rather than drop them.
@@ -2061,8 +2043,10 @@ pub(crate) fn session_loadout_mode_and_diagnostics(
 }
 
 /// The loadout mode of the box `min task run` creates for task `task` in
-/// the project at `project`: its `[tasks.<task>]` entry, or the bare task
-/// entry when the project declares none. A task takes no `--loadout`.
+/// the project at `project`: its task entry, a `[tasks.<task>]` entry or a
+/// `[boxes.<task>]` entry whose type's built-in root is `task` (BCLI-090),
+/// read through its type chain, or the bare task entry when the project
+/// declares none. A task takes no `--loadout`.
 ///
 /// # Errors
 ///
@@ -2086,7 +2070,7 @@ fn task_loadout_mode_of(
         Some(bytes) => mfile::entry::read_entries(bytes)
             .map_err(|error| ProjectFileInvalid { error })?
             .into_iter()
-            .find(|e| e.name == task && e.box_type.as_deref() == Some(boxes::TASK_BOX_TYPE)),
+            .find(|e| e.name == task && e.root == Some(boxes::TASK_BOX_TYPE)),
         None => None,
     };
     let entry = declared
@@ -2134,16 +2118,18 @@ pub(crate) fn project_egress(
 }
 
 /// The [`ProjectEgress`] of task `task` in the project: as
-/// [`project_egress`] reads it for a session, with the layers `[defaults]`,
-/// `[defaults.task]` and the task's entry. The policy is `None` when there
-/// is no project file, the file declares no entry of type `task` named
-/// `task`, or no layer declares egress.
+/// [`project_egress`] reads it for a session, with the layers of the
+/// defaults of each type in the entry's type chain, `[defaults]`,
+/// `[defaults.<type>]` and the task's entry. The policy is `None` when there
+/// is no project file, the file declares no entry named `task` whose type's
+/// built-in root is `task` (BCLI-090), or no layer declares egress.
 pub(crate) fn task_project_egress(
     project: &camino::Utf8Path,
     task: &str,
+    network: Option<crate::CliNetworkMode>,
 ) -> anyhow::Result<ProjectEgress> {
     match project_file_bytes(project)? {
-        Some(bytes) => task_egress_from(&bytes, task),
+        Some(bytes) => task_egress_from(&bytes, task, network),
         None => Ok(ProjectEgress::default()),
     }
 }
@@ -2220,19 +2206,99 @@ fn project_egress_from(bytes: &[u8], entry: Option<&str>) -> anyhow::Result<Proj
 }
 
 /// [`task_project_egress`] over the bytes of a `minimal.toml`.
-fn task_egress_from(bytes: &[u8], task: &str) -> anyhow::Result<ProjectEgress> {
+fn task_egress_from(
+    bytes: &[u8],
+    task: &str,
+    network: Option<crate::CliNetworkMode>,
+) -> anyhow::Result<ProjectEgress> {
     let file: toml::Table = toml::from_slice(bytes).map_err(|e| ProjectFileInvalid {
         error: mfile::Error::Format(e),
     })?;
     let entries =
         mfile::entry::read_entries(bytes).map_err(|error| ProjectFileInvalid { error })?;
-    let Some(entry) = entries.into_iter().find(|entry| {
-        entry.name == task && entry.box_type.as_deref() == Some(boxes::TASK_BOX_TYPE)
-    }) else {
+    let Some(entry) = entries
+        .into_iter()
+        .find(|entry| entry.name == task && entry.root == Some(boxes::TASK_BOX_TYPE))
+    else {
         return Ok(ProjectEgress::default());
     };
-    refuse_unapplied_task_network(&file, &entry)?;
+    refuse_unapplied_task_network(&file, &entry, network)?;
+    refuse_task_type_env(&file, &entry)?;
     entry_egress(&file, entry)
+}
+
+/// The keys of a project Box Type's defaults that do not reach a task box:
+/// a task box takes its variables and patches from its own entry table only
+/// (#3266). `env_vars` and `patches` are their spec spellings, `patch` is
+/// the task spelling of `patches`, and `vars` and `vars_lenient` are the
+/// 0.7 spellings of `env_vars`.
+const TASK_TYPE_UNAPPLIED_KEYS: [&str; 5] =
+    ["env_vars", "patches", "patch", "vars", "vars_lenient"];
+
+/// Refuses an `env_vars` or `patches` that a layer of a task entry's
+/// project Box Type sets: `[box_types.<t>.defaults]` of each project type
+/// in the entry's type chain, or `[defaults.<type>]` of the entry's own
+/// project type (BCLI-090). A task box takes its variables and its patches
+/// from its own entry table only. The box host resolves the task's own
+/// `env_vars` from what the client resolved, and mounts the task's own
+/// patches (`minimald` `env.rs`, the in-box task run), so a type's values
+/// would never reach the task. Without this refusal they are dropped in
+/// silence. `[defaults]` and `[defaults.task]` stay the gap of #3266.
+///
+/// The message names the key, the table and the entry to set it in. The
+/// command ends with exit 3, as for [`refuse_unapplied_task_network`].
+fn refuse_task_type_env(file: &toml::Table, entry: &mfile::entry::BoxEntry) -> anyhow::Result<()> {
+    let project_type = entry
+        .box_type
+        .as_deref()
+        .filter(|box_type| mfile::box_types::builtin(box_type).is_none());
+    let Some(project_type) = project_type else {
+        return Ok(());
+    };
+    let defaults_type = file
+        .get("defaults")
+        .and_then(toml::Value::as_table)
+        .and_then(|defaults| defaults.get(project_type))
+        .and_then(toml::Value::as_table)
+        .cloned()
+        .unwrap_or_default();
+    let (type_defaults, _) = entry_type_layers(file, entry);
+    let mut layers: Vec<(String, &toml::Table)> =
+        vec![(format!("[defaults.{project_type}]"), &defaults_type)];
+    layers.extend(
+        type_defaults
+            .iter()
+            .rev()
+            .filter(|(name, _)| mfile::box_types::builtin(name).is_none())
+            .map(|(name, table)| (format!("[box_types.{name}.defaults]"), table)),
+    );
+    let found = layers.iter().find_map(|(layer, table)| {
+        TASK_TYPE_UNAPPLIED_KEYS
+            .iter()
+            .find(|key| table.contains_key(**key))
+            .map(|key| (layer.clone(), *key))
+    });
+    let Some((layer, key)) = found else {
+        return Ok(());
+    };
+    let entry_table = format!("[{}.{}]", entry.table.key(), entry.name);
+    // A type's `patches` rows do not have the shape of a task's `patch`
+    // table, so the remedy names the table rather than a move.
+    let remedy = if key == "patch" || key == "patches" {
+        format!(
+            "Remove {key} from {layer}. A task takes its patches only from the patch \
+             table of its own entry, {entry_table}."
+        )
+    } else {
+        format!("Remove {key} from {layer}, and set it in {entry_table}.")
+    };
+    Err(TaskNetworkUnapplied {
+        message: format!(
+            "{layer} in {file} sets {key}, which does not reach a task box. {remedy}",
+            file = mfile::MFILE_NAME,
+        ),
+    }
+    .into())
 }
 
 /// The `[network]` keys a task box takes from `minimal.toml`: the mode, the
@@ -2244,7 +2310,9 @@ fn task_egress_from(bytes: &[u8], task: &str) -> anyhow::Result<ProjectEgress> {
 const TASK_NETWORK_KEYS: [&str; 4] = ["mode", "egress", "vpn_network_names", "uses"];
 
 /// A `network` key that a task's own layers declare and that a task box
-/// does not apply, such as `quic443`, interim (#3671). The message names
+/// does not apply, such as `quic443`, interim (#3671), or an `env_vars` or
+/// `patches` that a task entry's project Box Type sets (#3266, BCLI-090).
+/// The message names
 /// the key, the table and the next step. `min task run` and `min box spec` both
 /// read the task's network through `task_project_egress`, so the text
 /// fits both commands. An invalid project `minimal.toml` refuses the same
@@ -2269,13 +2337,17 @@ impl std::fmt::Display for TaskNetworkUnapplied {
 
 impl std::error::Error for TaskNetworkUnapplied {}
 
-/// Refuses a `network` key that a task's own layers declare and that a
-/// task box does not apply, such as `quic443`. Without it the key is
-/// dropped in silence, and a `quic443 = "block"` runs as `auto`. Only
-/// `[tasks.<name>]` and `[defaults.task]` are read here. A `[defaults]
-/// network` key that a task box does not apply (for example
-/// `quic443 = "block"`) is still dropped for a task box without a
-/// refusal, and #3671 tracks it.
+/// Refuses a `network` key that a task's layers declare and that a task
+/// box does not apply, such as `quic443`. Without it the key is dropped in
+/// silence, and a `quic443 = "block"` runs as `auto`. The layers read are
+/// the ones the entry expands from (BOX-064): the entry's own table,
+/// `[defaults.<type>]` for the entry's type, `[defaults]`, which applies to
+/// every entry, and the `[box_types.<t>.defaults]` of each project type in
+/// its type chain. A key meant for sessions only belongs in
+/// `[defaults.session]`. The refusal names the first layer, most specific
+/// first, that sets such a key. An `ingress` that a more specific
+/// `mode = "none"`, or the run's `network` flag `none`, clears is not
+/// refused.
 ///
 /// This is interim (#3671): the refusal and [`TASK_NETWORK_KEYS`] go when
 /// `task_box_network`/`put_task_spec` carry `quic443`, `bep`, `ingress`
@@ -2284,34 +2356,79 @@ impl std::error::Error for TaskNetworkUnapplied {}
 fn refuse_unapplied_task_network(
     file: &toml::Table,
     entry: &mfile::entry::BoxEntry,
+    network: Option<crate::CliNetworkMode>,
 ) -> anyhow::Result<()> {
-    let network_in = |table: Option<&toml::Table>| {
+    let network_in = |table: &toml::Table| {
         table
-            .and_then(|table| table.get("network"))
+            .get("network")
             .and_then(toml::Value::as_table)
             .cloned()
     };
-    // The merge replaces the `network` table whole, so the entry's own
-    // table, when present, is the only one the task box reads.
-    let defaults_task = file
+    let defaults = file
         .get("defaults")
         .and_then(toml::Value::as_table)
-        .and_then(|defaults| defaults.get(boxes::TASK_BOX_TYPE))
-        .and_then(toml::Value::as_table);
-    let (network, layer) = match network_in(Some(&entry.body)) {
-        Some(network) => (network, format!("[{}.{}]", entry.table.key(), entry.name)),
-        None => match network_in(defaults_task) {
-            Some(network) => (network, format!("[defaults.{}]", boxes::TASK_BOX_TYPE)),
-            None => return Ok(()),
-        },
-    };
-    let unapplied = network.iter().find(|(key, _)| {
-        !TASK_NETWORK_KEYS.contains(&key.as_str())
-            && !mfile::network::FLAT_EGRESS_KEYS
-                .iter()
-                .any(|(flat, _)| flat == key)
-    });
-    let Some((key, value)) = unapplied else {
+        .cloned()
+        .unwrap_or_default();
+    let project_types: std::collections::BTreeSet<String> = file
+        .get("box_types")
+        .and_then(toml::Value::as_table)
+        .map(|types| types.keys().cloned().collect())
+        .unwrap_or_default();
+    let layers = mfile::expand::Layers::default().with_file_defaults(
+        &defaults,
+        entry.box_type.as_deref(),
+        &project_types,
+    );
+    let (type_defaults, _) = entry_type_layers(file, entry);
+    // Most specific first. A built-in type's defaults are not in the file,
+    // so they name no layer here.
+    let mut candidates: Vec<(String, &toml::Table)> = vec![(
+        format!("[{}.{}]", entry.table.key(), entry.name),
+        &entry.body,
+    )];
+    if let Some(box_type) = &entry.box_type {
+        candidates.push((format!("[defaults.{box_type}]"), &layers.defaults_type));
+    }
+    candidates.push(("[defaults]".to_owned(), &layers.defaults));
+    candidates.extend(
+        type_defaults
+            .iter()
+            .rev()
+            .filter(|(name, _)| mfile::box_types::builtin(name).is_none())
+            .map(|(name, table)| (format!("[box_types.{name}.defaults]"), table)),
+    );
+    // gominimal/arch#188: `mode = "none"` clears the `ingress` that a less
+    // specific layer sets, so that `ingress` never reaches the box and is
+    // not refused. `--network none`, the most specific layer, clears the
+    // `ingress` of every layer (BCLI-024).
+    let mut ingress_cleared = network == Some(crate::CliNetworkMode::NoNet);
+    let mut found = None;
+    for (layer, table) in &candidates {
+        let Some(network) = network_in(table) else {
+            continue;
+        };
+        let unapplied = network.iter().find(|(key, _)| {
+            !TASK_NETWORK_KEYS.contains(&key.as_str())
+                && !mfile::network::FLAT_EGRESS_KEYS
+                    .iter()
+                    .any(|(flat, _)| flat == key)
+                && !(ingress_cleared && key.as_str() == "ingress")
+        });
+        if let Some((key, value)) = unapplied {
+            found = Some((layer.clone(), (key.clone(), value.clone())));
+            break;
+        }
+        // A legacy spelling of the mode, such as `no-net`, clears too.
+        if network
+            .get("mode")
+            .and_then(toml::Value::as_str)
+            .and_then(mfile::network::canonical_mode)
+            == Some("none")
+        {
+            ingress_cleared = true;
+        }
+    }
+    let Some((layer, (key, value))) = found else {
         return Ok(());
     };
     let remedy = if key == "quic443" {
@@ -2780,8 +2897,10 @@ pub(crate) fn session_box_expansion_with_rules(
     box_entry(project, &bytes, picked, hooks_enabled, selected, global).map(Some)
 }
 
-/// The expanded `[tasks.<task>]` entry of the project at `project`, for the
-/// daemon to compose the task box from (BOX-068), with the expanded spec
+/// The expanded task entry `task` of the project at `project`: a
+/// `[tasks.<task>]` entry, or a `[boxes.<task>]` entry whose type's built-in
+/// root is `task` (BCLI-090). It is for the daemon to compose the task box
+/// from (BOX-068), with the expanded spec
 /// that the stored spec reads its `[[file_exports]]` and `[secrets]` from
 /// (BOX-203, BOX-071). With `global`, the client's `[secret-store-rules]`
 /// are read for a task with a store reference. `None` when the project
@@ -2806,9 +2925,10 @@ pub(crate) fn task_box_entry(
     };
     let entries =
         mfile::entry::read_entries(&bytes).map_err(|error| ProjectFileInvalid { error })?;
-    let Some(entry) = entries.into_iter().find(|entry| {
-        entry.name == task && entry.box_type.as_deref() == Some(boxes::TASK_BOX_TYPE)
-    }) else {
+    let Some(entry) = entries
+        .into_iter()
+        .find(|entry| entry.name == task && entry.root == Some(boxes::TASK_BOX_TYPE))
+    else {
         return Ok(None);
     };
     box_entry(project, &bytes, entry, hooks_enabled, selected, global).map(Some)
@@ -2878,17 +2998,20 @@ fn wire_env_vars(
         .transpose()
 }
 
-/// Expands `entry` of the `minimal.toml` in `bytes` over `[defaults]` and
-/// `[defaults.<type>]` (BOX-048, BOX-064), with a legacy `[session]` table
+/// Expands `entry` of the `minimal.toml` in `bytes` over the defaults of
+/// each type in its type chain, `[defaults]` and `[defaults.<type>]`
+/// (BOX-048, BOX-064), with a legacy `[session]` table
 /// read as `[defaults.session]` (BOX-050), and takes the lists the daemon
 /// composes from the expanded spec.
 ///
-/// A list the spec has no key for stays `None`. A task entry sends only
-/// `packages` and `lifecycle_hooks`. It sends no `env_vars` or
-/// `patches`. `min task run` reads only the `[tasks.<name>]` table, so those
-/// keys from `[defaults]` and `[defaults.task]` do not reach a task box.
-/// gominimal/minimal#3266 tracks that gap. With hooks off (`--no-hooks`), no
-/// `lifecycle_hooks` list is sent.
+/// A list the spec has no key for stays `None`. An entry whose type's
+/// built-in root is `task` sends only `packages` and `lifecycle_hooks`. It
+/// sends no `env_vars` or `patches`: the task takes them from its own entry
+/// table, which the box host reads (`mfile::File::task`). So those keys
+/// from `[defaults]` and `[defaults.task]` do not reach a task box, and
+/// gominimal/minimal#3266 tracks that gap. The run refuses them in a layer
+/// of a project Box Type that extends `task` (BCLI-090). With hooks off
+/// (`--no-hooks`), no `lifecycle_hooks` list is sent.
 ///
 /// The entry also expands with `selected` as its selected-loadouts layer,
 /// so a loadout that conflicts with the project fails here (BOX-183), and
@@ -2945,6 +3068,11 @@ pub(crate) fn box_entry(
     // loadout gate opens as the start's gate did. Its expansion comes
     // first, so a loadout that conflicts with the project refuses the
     // start before the box exists (BOX-183).
+    //
+    // The lists sent come from an expansion with the type chain's layers
+    // too, so a project Box Type's `defaults.packages` and hooks reach the
+    // box, a task's included (BOX-064, BCLI-090).
+    (layers.type_defaults, layers.type_constraints) = entry_type_layers(&doc, &entry);
     let mut whole = layers.clone();
     whole.loadouts = selected.layers()?;
     // The `file` and `keychain` items of `trusted_cas` read from this
@@ -2953,7 +3081,6 @@ pub(crate) fn box_entry(
     // read.
     crate::trusted_cas::set_layers(&mut whole, Some(project.as_std_path()), global)?;
     layers.trusted_ca_resolver = whole.trusted_ca_resolver.clone();
-    (whole.type_defaults, whole.type_constraints) = entry_type_layers(&doc, &entry);
     whole.host_vars = host_vars(&whole);
     let (mut full, _) = crate::cmd::box_spec::expand_with_store_rules(global, &entry, &mut whole)?;
     // With hooks off (`--no-hooks`), the spec carries no hook.
@@ -3020,10 +3147,13 @@ pub(crate) fn box_entry(
             .transpose()
             .map_err(format_error)?;
     }
-    // A task entry sends no `env_vars` or `patches`, so the `[defaults]`
-    // and `[defaults.task]` values for them do not reach the task box.
-    // gominimal/minimal#3266 tracks that gap.
-    if box_type != boxes::TASK_BOX_TYPE {
+    // A task-rooted entry sends no `env_vars` or `patches`: the box host
+    // applies the task's own, from its entry table, when the task runs, so
+    // sending the expansion's too would apply the entry's twice. The values
+    // of `[defaults]` and `[defaults.task]` do not reach the task box, which
+    // gominimal/minimal#3266 tracks. A project type's are refused at the run
+    // (`refuse_task_type_env`).
+    if entry.root != Some(boxes::TASK_BOX_TYPE) {
         wire.env_vars = wire_env_vars(spec).map_err(format_error)?;
         wire.patches = list(spec, "patches").map_err(format_error)?;
     }
@@ -6984,14 +7114,6 @@ mod tests {
                 entry: bad.clone(),
                 box_type: Some(boxes::TASK_BOX_TYPE.to_owned()),
             },
-            StartEntryRefusal::TaskNotInTasks {
-                entry: bad.clone(),
-                box_type: boxes::TASK_BOX_TYPE.to_owned(),
-            },
-            StartEntryRefusal::TaskNotInTasks {
-                entry: bad.clone(),
-                box_type: bad.clone(),
-            },
             StartEntryRefusal::UnsupportedType {
                 entry: bad.clone(),
                 box_type: "agent".to_owned(),
@@ -9564,7 +9686,7 @@ mod tests {
         )
         .expect("write minimal.toml");
         let root = camino::Utf8Path::from_path(project.path()).expect("utf-8 project dir");
-        let run = task_project_egress(root, "build").expect_err("min task run refuses");
+        let run = task_project_egress(root, "build", None).expect_err("min task run refuses");
         let global = GlobalArgs {
             repo_dir: Some(project.path().to_path_buf()),
             minimal_dir: Some(home.path().join("state")),
@@ -9609,7 +9731,7 @@ mod tests {
             std::fs::write(project.path().join(mfile::MFILE_NAME), toml)
                 .expect("write minimal.toml");
             let root = camino::Utf8Path::from_path(project.path()).expect("utf-8 project dir");
-            task_project_egress(root, "build")
+            task_project_egress(root, "build", None)
                 .unwrap_or_else(|err| panic!("{toml}: the task is not refused: {err:#}"));
         }
     }

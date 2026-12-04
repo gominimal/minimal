@@ -376,7 +376,23 @@ min task run [OPTIONS] <TASK> [ARGS]...
 ```
 
 Runs a task that the project's `minimal.toml` declares, in a box of its own.
-The command exits with the task's exit code. The task runs without a
+A task is a `[tasks.<name>]` entry, or a `[boxes.<name>]` entry whose type is
+`task` or a `[box_types]` type that extends `task`. The box takes the
+`packages` of the `defaults` of the entry's type and of each type it
+extends. Of their `network` keys, the box applies `mode`, `egress`,
+`vpn_network_names` and `uses`. Any other `network` key, such as `quic443`
+or `ingress`, in the entry, in `[defaults.<type>]`, in `[defaults]` or in
+the `defaults` of one of those types refuses the run with exit code 3, and
+the refusal names the table that sets it. This holds for a `[tasks.<name>]`
+entry too. An `ingress` that `--network none`, or a more specific
+`mode = "none"`, clears does not refuse the run. A task takes its
+`env_vars` and `patches` from its own entry table only. When the `defaults`
+of a `[box_types]` type it extends, or `[defaults.<type>]` of that type, set
+`env_vars` or `patches`, the run is refused with exit code 3, and the
+refusal names the table and the entry to set them in. Put a `network` key meant only for sessions in
+`[defaults.session]`. A `[box_types]` type that does not resolve refuses the run of an entry of any other
+`[box_types]` type with exit code 3. The command exits with the task's exit
+code. The task runs without a
 terminal. Its stdin, stdout and stderr are the command's. The box takes the
 name given with `--name`, else the task's `[box] name`. Without either, the
 host names the box `<project>-<TASK>`, and adds `-<n>` when a box already holds
@@ -450,10 +466,9 @@ with exit code 2 before the command creates a box. An entry whose type does
 not resolve, or that has no `type`, is an invalid `minimal.toml`: the command
 refuses it with exit code 3 and says why, before it creates a box. A
 `[box_types]` type that does not resolve also refuses the start of an entry
-of any other `[box_types]` type with exit code 3. A
-`[boxes.<name>]`
-entry of the `task` type, or of a type that extends `task`, is refused with
-exit code 2 too: the command runs only the tasks declared as `[tasks.<name>]`.
+of any other `[box_types]` type with exit code 3. A `[boxes.<name>]` entry
+of the `task` type, or of a type that extends `task`, starts as a
+`[tasks.<name>]` entry does.
 
 | Flag | Description |
 |------|-------------|
