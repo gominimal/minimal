@@ -5238,6 +5238,16 @@ mod tests {
     /// the same lines for the same file and content writes nothing.
     #[test]
     fn graph_load_and_refused_load_print_the_hints() {
+        // These hints are the grace window's. Past it the legacy table is
+        // refused, and nothing reads it to give a hint.
+        if crate::legacy::past_grace(crate::legacy::this_release()) {
+            let refused = File::from_toml_bytes(b"[session]\npackages = [\"git\"]\n");
+            assert!(
+                matches!(refused, Err(Error::LegacyTable { .. })),
+                "{refused:?}"
+            );
+            return;
+        }
         let dir = tempdir().unwrap();
         let path = dir.path().join(MFILE_NAME);
         std::fs::write(&path, "[session]\npackages = [\"git\"]\n").unwrap();
@@ -5583,11 +5593,17 @@ mod tests {
                 "`[tasks.lint]` in minimal.toml sets `timeout` to a decimal number",
             ),
             (
-                "[session]\ntimeout = \"9223372036854775808\"\n",
+                "[defaults.session]\ntimeout = \"9223372036854775808\"\n",
                 "`[defaults.session]` in minimal.toml sets `timeout` to a duration that is too long",
             ),
         ];
+        // The legacy `[session]` case reads only inside the grace window.
+        // Past it the table itself is refused, as the legacy tests show.
+        let past_grace = crate::legacy::past_grace(crate::legacy::this_release());
         for (file, start) in cases {
+            if past_grace && file.starts_with("[session]") {
+                continue;
+            }
             let dir = tempdir().unwrap();
             std::fs::write(dir.path().join(MFILE_NAME), file).unwrap();
             let err = File::from_dir(dir.path()).expect_err("a bad timeout is refused");
@@ -5653,7 +5669,7 @@ mod tests {
         let dir = tempdir().unwrap();
         std::fs::write(
             dir.path().join(MFILE_NAME),
-            "[session]\ntimeout = \"8h\"\n\n[tasks.lint]\nexec = [\"true\"]\ntimeout = 90\n",
+            "[defaults.session]\ntimeout = \"8h\"\n\n[tasks.lint]\nexec = [\"true\"]\ntimeout = 90\n",
         )
         .unwrap();
 
@@ -5759,6 +5775,14 @@ mod tests {
             "[secret-store-rules.claude]\nauthorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\n",
             "[session.secret-store-rules.claude]\nauthorities = [\"api.anthropic.com\"]\n",
         ] {
+            // The legacy `[session]` form reads only inside the grace window.
+            if body
+                .lines()
+                .any(|line| line.starts_with("[session]") || line.starts_with("[session."))
+                && crate::legacy::past_grace(crate::legacy::this_release())
+            {
+                continue;
+            }
             let dir = tempdir().unwrap();
             std::fs::write(dir.path().join(MFILE_NAME), body).unwrap();
             let capture = Diags::of(&File::from_dir(dir.path()).expect("the file still reads"));
@@ -5792,12 +5816,12 @@ mod tests {
         assert_eq!(count_unknown_warnings(&capture), 0, "{out}");
     }
 
-    /// BOX-028: `hooks_on_resume` under `[session]` or a `[tasks.*]` entry
-    /// is read into the spec, and no unknown-field warning names it.
+    /// BOX-028: `hooks_on_resume` under `[defaults.session]` or a `[tasks.*]`
+    /// entry is read into the spec, and no unknown-field warning names it.
     #[test]
     fn hooks_on_resume_entry_key_is_not_reported_unknown() {
         for body in [
-            "[session]\nhooks_on_resume = true\n",
+            "[defaults.session]\nhooks_on_resume = true\n",
             "[tasks.lint]\nbash = \"true\"\nhooks_on_resume = true\n",
         ] {
             let dir = tempdir().unwrap();
@@ -5810,12 +5834,15 @@ mod tests {
         let dir = tempdir().unwrap();
         std::fs::write(
             dir.path().join(MFILE_NAME),
-            "[session]\nhooks_on_resume = true\nbogus = 1\n",
+            "[defaults.session]\nhooks_on_resume = true\nbogus = 1\n",
         )
         .unwrap();
         let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
         let out = capture.contents();
-        assert!(out.contains("unknown fields in [session] section"), "{out}");
+        assert!(
+            out.contains("unknown fields in [defaults.session] section"),
+            "{out}"
+        );
         assert!(out.contains("bogus"), "{out}");
         assert!(!out.contains("hooks_on_resume"), "{out}");
     }
@@ -5883,6 +5910,16 @@ mod tests {
     /// content and the line.
     #[test]
     fn legacy_hints_are_returned_not_printed() {
+        // These hints are the grace window's. Past it the legacy table is
+        // refused, and nothing reads it to give a hint.
+        if crate::legacy::past_grace(crate::legacy::this_release()) {
+            let refused = File::from_toml_bytes(b"[session]\npackages = [\"git\"]\n");
+            assert!(
+                matches!(refused, Err(Error::LegacyTable { .. })),
+                "{refused:?}"
+            );
+            return;
+        }
         let dir = tempdir().unwrap();
         std::fs::write(
             dir.path().join(MFILE_NAME),
@@ -6286,10 +6323,16 @@ bash = \"true\"
             [upstream]
             branch = \"main\"
         "};
+        // Past the grace window a legacy key is refused before the link
+        // table is checked, so only the control case applies.
+        let past = crate::legacy::past_grace(crate::legacy::this_release());
         for (what, bytes, table, line) in [
             ("no legacy key", &control[..], "[upstream]", "line 3"),
             ("a legacy vars key", &legacy[..], "[upstream]", "line 4"),
         ] {
+            if past && what != "no legacy key" {
+                continue;
+            }
             let err = File::from_toml_bytes(bytes).unwrap_err();
             assert!(matches!(err, Error::LinkConfig { .. }), "{what}: {err:?}");
             let msg = err.to_string();
@@ -6307,6 +6350,9 @@ bash = \"true\"
             [[upstream.sideload]]
             branch = \"main\"
         "};
+        if past {
+            return;
+        }
         let err = File::from_toml_bytes(sideload).unwrap_err();
         assert!(matches!(err, Error::LinkConfig { .. }), "{err:?}");
         let msg = err.to_string();

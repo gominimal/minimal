@@ -1092,7 +1092,7 @@ mod tests {
         let project = tempfile::TempDir::new().unwrap();
         std::fs::write(
             project.path().join(mfile::MFILE_NAME),
-            "[session]\npackages = [\"cargo\"]\n",
+            "[defaults.session]\npackages = [\"cargo\"]\n",
         )
         .unwrap();
         let pkg_dir = project.path().join("packages").join("wired");
