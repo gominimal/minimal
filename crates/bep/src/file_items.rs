@@ -1142,9 +1142,14 @@ fn make_dir(dir: &Path) -> Result<(), Cause> {
 /// is. A directory of this user's that is there already is synced in its
 /// parent too: another process can have made it and stopped before its
 /// sync, or a sync can have failed. A directory of another user, such as
-/// `/home`, is not this program's to make, and the walk stops there.
+/// `/home`, is not this program's to make, and the walk stops there. Its
+/// own entry for this user's directory is still synced, and a parent of
+/// another user that this user cannot open is left as it is.
 pub(crate) fn make_dirs(dir: &Path) -> io::Result<()> {
-    let parent = dir.parent().unwrap_or(Path::new("/"));
+    // The root has no parent to hold its name.
+    let Some(parent) = dir.parent() else {
+        return Ok(());
+    };
     let made = match fs::metadata(dir) {
         Ok(meta) if meta.is_dir() && meta.uid() != euid() => return Ok(()),
         Ok(meta) if meta.is_dir() => {
@@ -1162,10 +1167,14 @@ pub(crate) fn make_dirs(dir: &Path) -> io::Result<()> {
             }
         }
     };
-    if made || fs::metadata(parent).is_ok_and(|meta| meta.uid() == euid()) {
-        sync_dir(parent)?;
+    match sync_dir(parent) {
+        Ok(()) => Ok(()),
+        Err(err) if !made && fs::metadata(parent).is_ok_and(|meta| meta.uid() != euid()) => {
+            tracing::debug!(dir = %parent.display(), error = %err, "a directory of another user was not synced");
+            Ok(())
+        }
+        Err(err) => Err(err),
     }
-    Ok(())
 }
 
 /// The bytes of a file of the store, or `None` when it is not there. The
@@ -1716,6 +1725,18 @@ mod tests {
         assert!(!items.forget_written(ONE, &second).unwrap());
     }
 
+    // The walk up stops at the root, which has no parent, and makes the
+    // directories that are not there.
+    #[test]
+    fn making_directories_stops_at_the_root() {
+        make_dirs(Path::new("/")).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let deep = root.path().join("a/b/c");
+        make_dirs(&deep).unwrap();
+        assert!(deep.is_dir());
+        make_dirs(&deep).unwrap();
+    }
+
     // An empty filter names no item, so it has no place.
     #[test]
     fn an_empty_filter_has_no_place() {
@@ -2252,6 +2273,38 @@ mod tests {
         let state = in_flight.lock().unwrap();
         assert!(state.closed);
         assert!(state.unsealed.is_none(), "a closed place was filled");
+    }
+
+    // A read that took the place before it closed, and waits for its lock
+    // while the owner closes it, keeps nothing once it gets the lock.
+    #[test]
+    fn a_read_that_waits_for_the_lock_while_the_place_closes_keeps_nothing() {
+        let host = Host::new();
+        let tpm = MemoryTpm::usable();
+        let kept = Kept::default();
+        let items = FileItems::new(
+            host.secrets(),
+            HostKeys::new(&host.secrets(), Keeping::new(tpm.clone(), Some(&kept))),
+        );
+        items.store("one", ONE, b"1").unwrap();
+        let unseals = || tpm.unseals.load(std::sync::atomic::Ordering::SeqCst);
+        let before = unseals();
+        let held = kept.lock().unwrap();
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| items.lookup(ONE));
+            // The read has taken the place and waits for its lock.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!read.is_finished(), "the read did not wait for the lock");
+            // What `close` does, under the lock the read waits for.
+            let mut held = held;
+            held.closed = true;
+            held.unsealed = None;
+            drop(held);
+            assert_eq!(read.join().unwrap().unwrap().unwrap().as_slice(), b"1");
+        });
+        let state = kept.lock().unwrap();
+        assert!(state.unsealed.is_none(), "a closed place was filled");
+        assert_eq!(unseals(), before + 1, "the read did not ask the TPM");
     }
 
     // A store made while the place was held keeps nothing once its owner
