@@ -2229,9 +2229,11 @@ fn task_egress_from(
 
 /// The keys of a project Box Type's defaults that do not reach a task box:
 /// a task box takes its variables and patches from its own entry table only
-/// (#3266), and `env_vars` and `patches` are their current spellings.
-/// `vars` and `vars_lenient` are the 0.7 spellings of `env_vars`.
-const TASK_TYPE_UNAPPLIED_KEYS: [&str; 4] = ["env_vars", "patches", "vars", "vars_lenient"];
+/// (#3266). `env_vars` and `patches` are their spec spellings, `patch` is
+/// the task spelling of `patches`, and `vars` and `vars_lenient` are the
+/// 0.7 spellings of `env_vars`.
+const TASK_TYPE_UNAPPLIED_KEYS: [&str; 5] =
+    ["env_vars", "patches", "patch", "vars", "vars_lenient"];
 
 /// Refuses an `env_vars` or `patches` that a layer of a task entry's
 /// project Box Type sets: `[box_types.<t>.defaults]` of each project type
@@ -2280,10 +2282,19 @@ fn refuse_task_type_env(file: &toml::Table, entry: &mfile::entry::BoxEntry) -> a
         return Ok(());
     };
     let entry_table = format!("[{}.{}]", entry.table.key(), entry.name);
+    // A type's `patches` rows do not have the shape of a task's `patch`
+    // table, so the remedy names the table rather than a move.
+    let remedy = if key == "patch" || key == "patches" {
+        format!(
+            "Remove {key} from {layer}. A task takes its patches only from the patch \
+             table of its own entry, {entry_table}."
+        )
+    } else {
+        format!("Remove {key} from {layer}, and set it in {entry_table}.")
+    };
     Err(TaskNetworkUnapplied {
         message: format!(
-            "{layer} in {file} sets {key}, which does not reach a task box. Remove {key} \
-             from {layer}, and set it in {entry_table}.",
+            "{layer} in {file} sets {key}, which does not reach a task box. {remedy}",
             file = mfile::MFILE_NAME,
         ),
     }
@@ -2407,7 +2418,13 @@ fn refuse_unapplied_task_network(
             found = Some((layer.clone(), (key.clone(), value.clone())));
             break;
         }
-        if network.get("mode").and_then(toml::Value::as_str) == Some("none") {
+        // A legacy spelling of the mode, such as `no-net`, clears too.
+        if network
+            .get("mode")
+            .and_then(toml::Value::as_str)
+            .and_then(mfile::network::canonical_mode)
+            == Some("none")
+        {
             ingress_cleared = true;
         }
     }

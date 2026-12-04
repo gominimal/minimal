@@ -349,8 +349,10 @@ A task's box takes the `packages` of its type's `defaults` and the
 `network` keys that a task box applies, as `min task run` in the CLI
 reference says. Another `network` key in a layer the task expands from,
 `[defaults]` included, refuses its run with exit code 3, so put a key meant
-only for sessions in `[defaults.session]`. A task takes its `timeout` from its own entry table, as
-[`timeout`](#timeout) says.
+only for sessions in `[defaults.session]`. An `ingress` does not refuse the
+run when a more specific table sets `mode = "none"`, or when the run uses
+`--network none`, because that mode clears it. A task takes its `timeout`
+from its own entry table, as [`timeout`](#timeout) says.
 `min box start` refuses an entry of another built-in type, or of a type
 that extends one, with exit code 2. An entry whose type does not resolve,
 or that has no `type`, is invalid configuration: a start refuses it with
