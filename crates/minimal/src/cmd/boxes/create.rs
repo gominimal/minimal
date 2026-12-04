@@ -2274,7 +2274,8 @@ impl std::error::Error for TaskNetworkUnapplied {}
 /// a section, when it has one. minimald reads none of them for a session
 /// box, so a session start refuses an entry that sets one, and no key is
 /// accepted in silence. `exec_enabled` is not here: the stored spec
-/// carries it to minimald's exec gate ([`take_expanded_sections`]).
+/// carries it to minimald's exec gate ([`take_expanded_sections`]). The
+/// task path drops the same keys with no refusal, and #4038 tracks it.
 pub(crate) const SESSION_UNAPPLIED_KEYS: &[(&str, Option<(&str, &str)>)] = &[
     ("nesting", None),
     ("volumes", Some(("box", "volumes"))),
@@ -4652,8 +4653,9 @@ pub(crate) fn take_expanded_sections(spec: &mut mfile::spec::BoxSpec, expanded: 
         }
     }
     // #4036: `io.exec_enabled`, which minimald's exec gate reads from the
-    // stored spec (BOX-153), flat or under `[io]`. Only a set value goes
-    // on: a spec that already carries one keeps it.
+    // stored spec (BOX-153), flat or under `[io]`. A set value replaces any
+    // the spec carries, since the expansion is the entry as written. An
+    // unset one leaves the spec as it is.
     let exec_enabled = expanded.get("exec_enabled").or_else(|| {
         expanded
             .get("io")
