@@ -566,11 +566,11 @@ pub fn enter_rootfs(device: &str) -> std::io::Result<()> {
 
     stage_self_exe();
 
-    // The guest's trust store takes each box's `trusted_cas` later, as plain
-    // file writes. The rootfs is read-only, so the store moves to the /run
-    // tmpfs now, before any build box binds it. Best-effort: a guest that
-    // cannot do this boots with the store it shipped, and a box's trusted
-    // CAs then reach only the box itself.
+    // The guest's trust store takes the client configuration's CAs later,
+    // as plain file writes. The rootfs is read-only, so the store moves to
+    // the /run tmpfs now, before any build box binds it. Best-effort: a
+    // guest that cannot do this boots with the store it shipped, and the
+    // CAs then reach only the boxes.
     match install_writable_trust_store() {
         Ok(copied) => tracing::info!(
             copied,
@@ -579,10 +579,11 @@ pub fn enter_rootfs(device: &str) -> std::io::Result<()> {
         ),
         Err(error) => tracing::warn!(
             %error,
-            "could not make the guest's CA directory writable; a box's trusted CAs \
-             reach only the box, never the guest's own fetches"
+            "could not make the guest's CA directory writable; the client \
+             configuration's CAs reach only the boxes, never the guest's own fetches"
         ),
     }
+    log_tls_ca_file();
 
     tracing::info!(device, "switched to upstream rootfs (pivot_root)");
     Ok(())
@@ -1488,6 +1489,32 @@ fn install_resolv_conf(nameserver: std::net::Ipv4Addr) -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Logs the CA file the guest's own TLS clients read. They find their roots
+/// through openssl-probe, which takes the first CA file it finds, and the
+/// trust store writer appends to [`crate::box_runtime::BOX_CA_BUNDLE`]. Any
+/// other file means a CA added to the guest's store never reaches its
+/// fetches, so that is a warning.
+fn log_tls_ca_file() {
+    let bundle = std::path::Path::new(crate::box_runtime::BOX_CA_BUNDLE);
+    match openssl_probe::probe().cert_file {
+        Some(file) if file == bundle => tracing::info!(
+            "the guest's TLS clients read their CA file {}",
+            file.display()
+        ),
+        Some(file) => tracing::warn!(
+            bundle = %bundle.display(),
+            "the guest's TLS clients read their CA file {}, not the bundle that \
+             added CAs are written to",
+            file.display()
+        ),
+        None => tracing::warn!(
+            bundle = %bundle.display(),
+            "the guest's TLS clients read their CA file none: this rootfs has no CA \
+             file they look for"
+        ),
+    }
 }
 
 /// Where the guest's CA directory lives after boot: a copy of the rootfs's

@@ -1805,6 +1805,27 @@ t0=$(now_ms)
 mnl ls >/dev/null 2>&1 || { echo "::error::warm 'min ls' failed"; fail; }
 t1=$(now_ms)
 echo "warm 'min ls': $((t1 - t0))ms"
+
+# On a VM lane the guest daemon logs, at boot, the CA file its own TLS
+# clients read. A CA added to the VM's own trust store reaches the guest's
+# fetches only if that file is the bundle the trust store writer appends to.
+if [ -n "$E2E_VM" ]; then
+  local boot_log esc probe_line
+  boot_log="${MINVMD_BOOT_LOG:-$XDG_STATE_HOME/minimal/providers/local-minvmd0/boot.log}"
+  esc=$'\033'
+  probe_line="$(sed "s/${esc}[[][0-9;]*m//g" "$boot_log" 2>/dev/null \
+    | grep -F "the guest's TLS clients read their CA file" | tail -n1)"
+  case "$probe_line" in
+    *"read their CA file /etc/ssl/certs/ca-certificates.crt"*)
+      echo "guest trust: the guest's TLS clients read /etc/ssl/certs/ca-certificates.crt" ;;
+    "")
+      echo "::error::the boot log has no line naming the CA file the guest's TLS clients read"
+      fail ;;
+    *)
+      echo "::error::the guest's TLS clients read another CA file than the bundle the trust store writes: $probe_line"
+      fail ;;
+  esac
+fi
 }
 
 # ---------------------------------------------------------------------------

@@ -194,6 +194,7 @@ tracing-opentelemetry = "0.34"
 nix = { version = "0.31", features = ["fs", "sched", "socket", "time", "user"] }
 nutype = { version = "0.8", features = ["serde"] }
 object = { version = "0.40", default-features = false, features = ["archive", "elf", "read_core", "std"] }
+openssl-probe = "0.2"
 oci-spec = "0.10"
 p256 = { version = "0.14", features = ["ecdh"] }
 path-absolutize = "4.0"

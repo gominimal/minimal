@@ -4299,6 +4299,7 @@ dependencies = [
  "mlog",
  "nix 0.31.3",
  "op",
+ "openssl-probe",
  "opentelemetry",
  "opentelemetry_sdk",
  "orchestrator",
