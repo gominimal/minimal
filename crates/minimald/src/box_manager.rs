@@ -923,6 +923,48 @@ impl BoxManagerHandle {
 }
 
 impl BoxManagerHandle {
+    /// The built-in root of `record`'s type, as a listing reports it
+    /// ([`listed_type_root`]), reading the box's stored spec for a project
+    /// type. A built-in type needs no read. A spec that cannot be read
+    /// gives `None`, and the detail goes to the log.
+    async fn stored_type_root(&self, record: &boxes::Record) -> Option<String> {
+        if let Some(root) = listed_type_root(record, None) {
+            return Some(root);
+        }
+        record.box_type.as_ref()?;
+        let (send, recv) = Responder::channel();
+        // A send error means the manager is gone: the recv fails as well,
+        // and the match below reports it.
+        if self
+            .sender
+            .send(ManagerMessage::EventsSource(record.id, send))
+            .await
+            .is_err()
+        {
+            tracing::debug!(session_id = %record.id, "the manager is gone");
+        }
+        let stored = match recv.await {
+            Ok(Ok(Some(object))) => object.load_spec(),
+            Ok(Ok(None)) => Ok(None),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                minimald_rpc::SHUTDOWN_REFUSAL,
+            )),
+        };
+        match stored {
+            Ok(stored) => listed_type_root(record, stored.as_deref()),
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %record.id,
+                    %error,
+                    "could not read the box's stored spec; its type's root is not reported"
+                );
+                None
+            }
+        }
+    }
+
     /// The spec box `id` was created with: the stored copy beside its
     /// record (BOX-068), for `GetBoxSpec` (BCLI-022). `id` resolves as
     /// [`Self::show_box`] resolves it. `None` for an id no retained record
@@ -1118,7 +1160,8 @@ impl BoxManagerHandle {
                     .ok_or_else(|| unknown_box(key))?;
             }
             // The reaped box has no terminal left to attach to.
-            let reaped = box_listing_entry(&record, false, None, listed_type_root(&record, None));
+            let type_root = self.stored_type_root(&record).await;
+            let reaped = box_listing_entry(&record, false, None, type_root);
             let (send, recv) = Responder::channel();
             // A send error means the manager is gone: the recv fails as well.
             let _ = self.sender.send(ManagerMessage::ReapEnded(key, send)).await;
@@ -1374,14 +1417,10 @@ impl BoxManagerHandle {
             let mut reply = minimald_rpc::PreviewPruneResponse::default();
             for record in matched {
                 let disk_bytes = self.box_disk_bytes(&record).await;
+                let type_root = self.stored_type_root(&record).await;
                 reply.matched.push(minimald_rpc::PrunePreviewEntry {
                     // As a prune reports a reaped box: no terminal is left.
-                    record: box_listing_entry(
-                        &record,
-                        false,
-                        None,
-                        listed_type_root(&record, None),
-                    ),
+                    record: box_listing_entry(&record, false, None, type_root),
                     disk_bytes,
                 });
             }
