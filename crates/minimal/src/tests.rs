@@ -15939,6 +15939,7 @@ fn hold_record(
         ends_with_run: false,
         sealed_deliveries: Vec::new(),
         infrastructure_cas: Vec::new(),
+        host_trusted_cas: Vec::new(),
         box_type: None,
         parent: None,
         project_root: None,
@@ -30438,9 +30439,9 @@ fn no_project_box_trusts_client_and_loadout_cas() {
     };
     let dir_path = camino::Utf8Path::from_path(dir.path()).expect("a UTF-8 path");
 
-    let cas = crate::no_project_trusted_cas(dir_path, None, &selected, Some(&global))
-        .expect("the CAs read")
-        .expect("the box trusts CAs");
+    let (cas, host) = crate::no_project_trusted_cas(dir_path, None, &selected, Some(&global))
+        .expect("the CAs read");
+    let cas = cas.expect("the box trusts CAs");
     let pems: Vec<&str> = cas.iter().map(|ca| ca.pem.as_str()).collect();
     assert_eq!(
         pems,
@@ -30449,11 +30450,13 @@ fn no_project_box_trusts_client_and_loadout_cas() {
             mfile::trusted_ca::canonical_pem(&client_ca.der),
         ]
     );
+    // Only the client configuration's CA goes to the host's own store.
+    assert_eq!(host, [mfile::trusted_ca::canonical_pem(&client_ca.der)]);
 
     // With neither, the box trusts none.
     assert_eq!(
         crate::no_project_trusted_cas(dir_path, None, &crate::SelectedLoadouts::default(), None)
             .expect("nothing to read"),
-        None
+        (None, Vec::new())
     );
 }

@@ -2528,6 +2528,7 @@ mod tests {
             ends_with_run: true,
             sealed_deliveries: Vec::new(),
             infrastructure_cas: Vec::new(),
+            host_trusted_cas: Vec::new(),
             // Set, so a field dropped on write shows up as a diff: `None` is
             // the serde default of all three.
             box_type: Some(crate::SESSION_BOX_TYPE.to_string()),

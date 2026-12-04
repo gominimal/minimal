@@ -216,6 +216,11 @@ pub struct ExpansionReport {
     /// Whether the expanded entry is the implicit default session entry,
     /// which the file does not declare (BOX-165).
     pub implicit: bool,
+    /// The canonical PEM of each certificate the client configuration's
+    /// `trusted_cas` names, in its order, whether or not an earlier layer
+    /// names it too. Only these may reach the trust store of the machine
+    /// around the box, which every box on that machine shares.
+    pub client_config_cas: Vec<String>,
 }
 
 /// The parts of a variable name that make it look like a secret's, upper
@@ -617,6 +622,11 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
     // item keeps the layer that named it.
     refuse_infrastructure_cas(entry, &ordered)?;
     let resolved = resolve_trusted_cas(entry, &ordered, layers, unix_now())?;
+    let client_config_cas = resolved
+        .last()
+        .and_then(Option::as_ref)
+        .and_then(trusted_ca_pems)
+        .unwrap_or_default();
     let ordered: Vec<(Origin, &toml::Table)> = ordered
         .iter()
         .zip(&resolved)
@@ -633,6 +643,7 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
     refuse_store_authorities(entry, &ordered, &expansion.spec)?;
     write_store_authorities(&mut expansion.spec, &layers.store_rules);
     expansion.report.implicit = entry.implicit;
+    expansion.report.client_config_cas = client_config_cas;
     check_keys(entry, &expansion)?;
     check_file_exports(entry, &expansion)?;
     Ok(expansion)
@@ -5706,6 +5717,13 @@ mod tests {
                 (Layer::Entry, "bundle.pem".to_owned()),
                 (Layer::ClientConfig, "Corp Root".to_owned()),
             ]
+        );
+        // The report keeps the client configuration's own list: `A` too,
+        // which the project named first, and no CA only a project or a
+        // loadout names.
+        assert_eq!(
+            e.report.client_config_cas,
+            [&d, &a].map(|m| canonical_pem(&m.der)).to_vec()
         );
         // Each item is a table with its `pem` alone.
         for item in e.spec[TRUSTED_CAS_KEY].as_array().unwrap() {

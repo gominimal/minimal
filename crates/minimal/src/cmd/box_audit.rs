@@ -713,6 +713,7 @@ mod tests {
             ends_with_run: false,
             sealed_deliveries: Vec::new(),
             infrastructure_cas: Vec::new(),
+            host_trusted_cas: Vec::new(),
             box_type: None,
             parent: parent.map(id),
             project_root: None,

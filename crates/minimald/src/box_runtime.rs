@@ -940,21 +940,15 @@ pub(crate) fn launch_trust_cas(
 }
 
 /// The CAs a launch of the box adds to the microVM's own trust store before
-/// it fetches anything for the box: the stored spec's `trusted_cas`, never
-/// its `infrastructure_cas`, and only for a box with no parent. A nested
-/// box's CAs stay in the box.
-pub(crate) fn launch_system_cas(
-    record: &boxes::Record,
-    spec: Option<&mfile::spec::BoxSpec>,
-) -> Vec<String> {
+/// it fetches anything for the box: the record's `host_trusted_cas`, which
+/// only the client configuration fills, and only for a box with no parent.
+/// A CA that a project or a loadout names stays in the box, since every box
+/// on the VM shares this store.
+pub(crate) fn launch_system_cas(record: &boxes::Record) -> Vec<String> {
     if record.parent.is_some() {
         return Vec::new();
     }
-    spec.and_then(|spec| spec.trusted_cas.as_ref())
-        .into_iter()
-        .flatten()
-        .map(|ca| ca.pem.clone())
-        .collect()
+    record.host_trusted_cas.clone()
 }
 
 /// Adds `cas`, from [`launch_system_cas`], to the microVM's own trust store
@@ -2810,6 +2804,7 @@ mod proxy_env_tests {
             bound_ports: std::collections::BTreeSet::new(),
             sealed_deliveries: Vec::new(),
             infrastructure_cas: Vec::new(),
+            host_trusted_cas: Vec::new(),
             ends_with_run: false,
             box_type: None,
             parent: None,

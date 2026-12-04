@@ -657,6 +657,14 @@ pub struct BoxConfig {
     /// takes the proxy's interception. `None` for a box with no such grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_certificate: Option<String>,
+    /// The CAs of the client configuration (user and organization
+    /// `config.toml`), each in canonical PEM: the CAs the Box Host's own
+    /// trust store may take for the box's fetches. Outside the spec and its
+    /// projection. A project or a loadout never adds to it, since every box
+    /// on the host shares that store. Empty when the client configuration
+    /// names none. A daemon that predates the field ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_trusted_cas: Vec<String>,
     /// The client verb that asked for the box. The daemon stamps the
     /// record's Box Type from it. A client that predates the field sends
     /// none, and the box is a session.
@@ -2700,6 +2708,7 @@ impl CreateSessionRequest {
                 attrs: Default::default(),
                 sealed_deliveries: Vec::new(),
                 root_certificate: None,
+                host_trusted_cas: Vec::new(),
                 creating_verb: CreatingVerb::default(),
                 project_root: None,
                 host_ip_registration: None,

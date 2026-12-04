@@ -7829,14 +7829,19 @@ fn launch_cas_come_from_the_stored_spec() {
     );
     record.infrastructure_cas.clear();
 
+    // Only the client configuration's CAs reach the VM's own store: never
+    // a CA that only the spec's `trusted_cas` names, which a project or a
+    // loadout can add, and never the anchor.
+    record.host_trusted_cas = vec![ca("client").pem];
+    record.infrastructure_cas = vec![ca("anchor").pem];
     assert!(
-        launch_system_cas(&record, Some(&anchored)).is_empty(),
+        launch_system_cas(&record).is_empty(),
         "a nested box adds nothing around itself"
     );
     record.parent = None;
-    assert_eq!(launch_system_cas(&record, Some(&anchored)), ["trusted"]);
-    assert!(launch_system_cas(&record, Some(&plain)).is_empty());
-    assert!(launch_system_cas(&record, None).is_empty());
+    assert_eq!(launch_system_cas(&record), ["client"]);
+    record.host_trusted_cas.clear();
+    assert!(launch_system_cas(&record).is_empty());
 }
 
 /// BEP-018: a blocking member's admit that runs after `injection_leaf`
@@ -8657,6 +8662,7 @@ fn stored_record(parent: boxes::SessionId) -> boxes::Record {
         bound_ports: std::collections::BTreeSet::new(),
         sealed_deliveries: Vec::new(),
         infrastructure_cas: Vec::new(),
+        host_trusted_cas: Vec::new(),
         ends_with_run: false,
         box_type: None,
         parent: Some(parent),

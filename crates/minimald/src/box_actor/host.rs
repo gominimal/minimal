@@ -1655,12 +1655,11 @@ impl BoxActor {
         Ok(spec)
     }
 
-    /// On a microVM, adds the box's `trusted_cas` to the VM's own trust
-    /// store, so the fetches the activation makes for the box (the default
-    /// blueprint's package repo, the compose's checkouts) trust them. Reads
-    /// the stored spec without holding it: the launch reads it again and
-    /// refuses a spec it cannot read. Anything that goes wrong here is
-    /// logged, and the activation goes on.
+    /// On a microVM, adds the CAs of the creating client's configuration to
+    /// the VM's own trust store, so the fetches the activation makes for
+    /// the box (the default blueprint's package repo, the compose's
+    /// checkouts) trust them. Anything that goes wrong here is logged, and
+    /// the activation goes on.
     pub(super) async fn add_trusted_cas_to_vm_store(&mut self) {
         if !crate::guest::is_microvm_daemon() {
             return;
@@ -1676,18 +1675,7 @@ impl BoxActor {
                 return;
             }
         };
-        let stored = match self.record.object().await {
-            Ok(object) => object.load_spec(),
-            Err(error) => Err(error),
-        };
-        let spec = match stored {
-            Ok(Some(bytes)) => match box_runtime::stored_spec(&bytes) {
-                Ok(spec) => spec,
-                Err(_) => return,
-            },
-            Ok(None) | Err(_) => return,
-        };
-        let cas = box_runtime::launch_system_cas(&record, Some(&spec));
+        let cas = box_runtime::launch_system_cas(&record);
         if cas.is_empty() {
             return;
         }
@@ -3080,6 +3068,7 @@ mod quic443_cohort_tests {
             bound_ports: std::collections::BTreeSet::new(),
             sealed_deliveries: Vec::new(),
             infrastructure_cas: Vec::new(),
+            host_trusted_cas: Vec::new(),
             ends_with_run: false,
             box_type: None,
             parent: None,

@@ -842,7 +842,8 @@ pub(crate) struct SandboxLauncher {
     pub(crate) state_dir: std::path::PathBuf,
     /// The CAs, each PEM-encoded, that this launch adds to the box's own
     /// trust store (BEP-011), as [`super::launch_trust_cas`] reads them from
-    /// the box's stored spec. Empty for a box that trusts no added CA.
+    /// the box's stored spec and record. Empty for a box that trusts no
+    /// added CA.
     pub(crate) trust_cas: Vec<String>,
     /// The CAs, each PEM-encoded, that a launch on a microVM adds to the
     /// VM's own trust store before it fetches anything for the box, as

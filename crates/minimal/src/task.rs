@@ -1718,6 +1718,11 @@ pub(crate) async fn run_entry(
         expanded.as_ref().map(|expanded| &expanded.spec),
         &args.other.vpn_network_names,
     )?;
+    // Only the client configuration's CAs go to the host's own trust
+    // store, which every box on the host shares.
+    if let Some(expanded) = &expanded {
+        request.config.host_trusted_cas = expanded.report.client_config_cas.clone();
+    }
     // BOX-220: the request carries the project name, so the daemon derives
     // a task box's name from `[project] name` as it does a session box's.
     request.config.project_name = crate::project_name_at(&upload_root)?;

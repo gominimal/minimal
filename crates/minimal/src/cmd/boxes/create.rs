@@ -4972,12 +4972,18 @@ pub(crate) fn stamp_session_spec_with(
         packages = spec.packages.len(),
         "built the session box's spec from its expanded entry"
     );
+    // Only the client configuration's CAs go to the host's own trust
+    // store, which every box on the host shares.
     match &expanded {
-        Some(expanded) => put_expanded_spec(request, &spec, &expanded.spec)?,
+        Some(expanded) => {
+            put_expanded_spec(request, &spec, &expanded.spec)?;
+            request.config.host_trusted_cas = expanded.report.client_config_cas.clone();
+        }
         None => {
             // A box with no minimal.toml still trusts the CAs of its
             // client configuration and of its selected loadouts.
-            spec.trusted_cas = no_project_trusted_cas(dir, entry, selected, global)?;
+            (spec.trusted_cas, request.config.host_trusted_cas) =
+                no_project_trusted_cas(dir, entry, selected, global)?;
             put_spec(request, &spec)?;
         }
     }
@@ -5005,7 +5011,8 @@ pub(crate) fn stamp_session_spec_with(
 /// them. Only the loadouts' `trusted_cas` and `infrastructure_cas` keys
 /// are read here: the daemon composes the rest of a loadout. Prints the
 /// warning for each intermediate whose issuer the list does not hold.
-/// `None` when the box trusts no CA.
+/// `None` when the box trusts no CA. Beside it, the client configuration's
+/// CAs alone, for the create's `host_trusted_cas`.
 ///
 /// # Errors
 ///
@@ -5016,7 +5023,7 @@ pub(crate) fn no_project_trusted_cas(
     entry: Option<&str>,
     selected: &SelectedLoadouts,
     global: Option<&GlobalArgs>,
-) -> anyhow::Result<Option<Vec<mfile::spec::SpecCa>>> {
+) -> anyhow::Result<(Option<Vec<mfile::spec::SpecCa>>, Vec<String>)> {
     const CA_KEYS: [&str; 2] = [
         mfile::expand::TRUSTED_CAS_KEY,
         mfile::expand::INFRASTRUCTURE_CAS_KEY,
@@ -5042,11 +5049,12 @@ pub(crate) fn no_project_trusted_cas(
         mfile::expand::expand(&entry, &layers).map_err(|error| ProjectFileInvalid { error })?;
     let pems = mfile::expand::trusted_ca_pems(&expansion.spec).unwrap_or_default();
     crate::trusted_cas::print_unanchored_warnings(&pems);
-    Ok((!pems.is_empty()).then(|| {
+    let cas = (!pems.is_empty()).then(|| {
         pems.into_iter()
             .map(|pem| mfile::spec::SpecCa { pem })
             .collect()
-    }))
+    });
+    Ok((cas, expansion.report.client_config_cas))
 }
 
 /// The project name of the project at `dir` (BOX-214): `[project] name`,

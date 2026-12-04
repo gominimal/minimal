@@ -464,11 +464,15 @@ The host writes the certificates into the box's trust store when it creates
 the box. They join the CA bundle and the hashed certificate directory,
 beside the roots the packages install, and the host sets
 `NODE_EXTRA_CA_CERTS` to a file that holds them, and `SSL_CERT_FILE` and
-`REQUESTS_CA_BUNDLE` to the CA bundle where the packages ship one. In a
-virtual machine, the host also adds them to the trust store of the machine
-around the box, so its own downloads for the box trust them too. A CA there
-stays until the machine stops. A box that a box creates adds its
-certificates to its own trust store only.
+`REQUESTS_CA_BUNDLE` to the CA bundle where the packages ship one.
+
+In a virtual machine, the host also adds the CAs of your `config.toml`, the
+user file and the organization file, to the trust store of the machine
+around the box, so its own downloads for the box trust them too. Every box
+on that machine then trusts them, and a CA there stays until the machine
+stops. A CA that only a `minimal.toml` or a loadout names stays in its box,
+because the machine's store is shared by every project on it. A box that a
+box creates adds its certificates to its own trust store only.
 
 A trusted CA is trusted for every name, so a box takes its word for any
 server it can reach. Name only CAs that you trust for that.
@@ -477,9 +481,9 @@ server it can reach. Name only CAs that you trust for that.
 No `minimal.toml`, loadout or configuration file can set it, and a file
 that sets it fails with exit code 3. The Box Egress Proxy's root
 certificate reaches a box through this list, and a box takes the list it
-was created with. A box created by a `minimald` older than this list has
-no such list, so it no longer gets the proxy's root when it starts. Create
-that box again for it to get the root.
+was created with. A box created by an older `minimald` keeps the proxy's
+root: the host reads it from the box's record. A box that never had the
+proxy's root does not get one.
 
 
 

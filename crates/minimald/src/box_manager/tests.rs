@@ -136,6 +136,7 @@ fn sample_config() -> minimald_rpc::BoxConfig {
         attrs: Default::default(),
         sealed_deliveries: Vec::new(),
         root_certificate: None,
+        host_trusted_cas: Vec::new(),
         creating_verb: minimald_rpc::CreatingVerb::Session,
         project_root: None,
         host_ip_registration: None,
@@ -2742,7 +2743,7 @@ async fn the_stored_spec_carries_the_interception_anchor() {
         [ROOT_FIXTURE]
     );
     assert!(
-        crate::box_runtime::launch_system_cas(&record, Some(&spec)).is_empty(),
+        crate::box_runtime::launch_system_cas(&record).is_empty(),
         "the anchor never joins the VM's own store"
     );
     let wire = serde_json_lenient::to_string(&record).unwrap();
@@ -2903,6 +2904,50 @@ async fn create_refuses_client_cas_the_daemon_does_not_take() {
         crate::box_runtime::launch_trust_cas(&record, Some(&spec)),
         [ROOT_FIXTURE]
     );
+    // A CA that only the spec names, which a project or a loadout can add,
+    // stays in the box: the VM's own store takes only the create's
+    // `host_trusted_cas`, the client configuration's CAs.
+    assert!(crate::box_runtime::launch_system_cas(&record).is_empty());
+    let hosted = minimald_rpc::BoxConfig {
+        host_trusted_cas: vec![ROOT_FIXTURE.to_owned()],
+        ..as_task(unnamed_config())
+    };
+    let id = mngr
+        .create_box_with_spec(hosted, Some(task_spec("hosted", None)), None, None)
+        .await
+        .expect("a valid host CA creates its box");
+    let record = mngr
+        .get_record(BoxKeyPredicate::Id(id))
+        .await
+        .unwrap()
+        .expect("the created box has a record");
+    assert_eq!(
+        crate::box_runtime::launch_system_cas(&record),
+        [ROOT_FIXTURE]
+    );
+
+    // A host CA that is not one CA certificate in canonical PEM is refused
+    // like a spec's.
+    let before = mngr.list_boxes(None).await.unwrap().len();
+    let bad = minimald_rpc::BoxConfig {
+        host_trusted_cas: vec![ROOT_FIXTURE.replace('\n', "\r\n")],
+        ..as_task(unnamed_config())
+    };
+    let err = mngr
+        .create_box_with_spec(bad, Some(task_spec("bad-host", None)), None, None)
+        .await
+        .expect_err("the create is refused");
+    assert_eq!(
+        crate::box_manager::admission_refusal(&err),
+        Some(3),
+        "{err}"
+    );
+    assert!(
+        err.to_string()
+            .contains("the CAs from the client configuration"),
+        "{err}"
+    );
+    assert_eq!(mngr.list_boxes(None).await.unwrap().len(), before);
 }
 
 /// BOX-012: a restart reaps the pending record and keeps the running one.

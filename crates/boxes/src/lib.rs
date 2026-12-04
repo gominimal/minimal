@@ -1568,6 +1568,13 @@ pub struct Record {
     )]
     pub infrastructure_cas: Vec<String>,
 
+    /// The CAs of the creating client's configuration, each in canonical
+    /// PEM, as the create carried them: the only CAs a launch of the box
+    /// adds to the Box Host's own trust store, on a host that has one of
+    /// its own. Empty for a box whose client configuration names none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_trusted_cas: Vec<String>,
+
     /// The Box Type this box was created as (BOX-001): the type the
     /// creating verb names: [`SESSION_BOX_TYPE`] for every box
     /// `min session activate` creates, and [`TASK_BOX_TYPE`] for every box
@@ -3058,6 +3065,7 @@ mod tests {
             ends_with_run: false,
             sealed_deliveries: Vec::new(),
             infrastructure_cas: Vec::new(),
+            host_trusted_cas: Vec::new(),
             box_type: None,
             parent: None,
             project_root: None,

@@ -321,6 +321,7 @@ fn build_record(
         // BEP-007: the grants' sealed values ride the record, so every host
         // launch of the box, after a daemon restart included, places them.
         sealed_deliveries: config.sealed_deliveries,
+        host_trusted_cas: config.host_trusted_cas,
         infrastructure_cas: Vec::new(),
         box_type: Some(box_type.to_string()),
         parent,
@@ -1813,6 +1814,9 @@ pub(crate) enum TrustedCaRefusal {
     /// The item at `index` (from 0) of the spec's `trusted_cas` is refused,
     /// for the reason `why`.
     Item { index: usize, why: String },
+    /// The item at `index` (from 0) of the create's `host_trusted_cas` is
+    /// refused, for the reason `why`.
+    HostItem { index: usize, why: String },
 }
 
 impl TrustedCaRefusal {
@@ -1836,12 +1840,23 @@ impl TrustedCaRefusal {
                 .and_then(serde_json_lenient::Value::as_str);
             let why = match pem {
                 None => "it is not a table with one `pem` string".to_owned(),
-                Some(pem) => match mfile::trusted_ca::check_canonical(pem, now) {
-                    Ok(_) => return None,
-                    Err(problem) => problem.to_string(),
-                },
+                Some(pem) => mfile::trusted_ca::check_canonical(pem, now)
+                    .err()?
+                    .to_string(),
             };
             Some(Self::Item { index, why })
+        })
+    }
+
+    /// The refusal of `cas`, a create's `host_trusted_cas`, at `now` (Unix
+    /// seconds), or `None` when each is one CA certificate in canonical
+    /// PEM, within its validity.
+    pub(crate) fn of_host(cas: &[String], now: i64) -> Option<Self> {
+        cas.iter().enumerate().find_map(|(index, pem)| {
+            let why = mfile::trusted_ca::check_canonical(pem, now)
+                .err()?
+                .to_string();
+            Some(Self::HostItem { index, why })
         })
     }
 }
@@ -1861,6 +1876,12 @@ impl std::fmt::Display for TrustedCaRefusal {
                 f,
                 "No box was created. Item {n} of the box spec's `trusted_cas` is not \
                  a CA the box can trust: {why}.",
+                n = index + 1,
+            ),
+            Self::HostItem { index, why } => write!(
+                f,
+                "No box was created. Item {n} of the CAs from the client configuration \
+                 is not a CA the host can trust: {why}.",
                 n = index + 1,
             ),
         }
@@ -5089,6 +5110,7 @@ impl BoxManager {
         if let Some(refusal) = spec
             .as_ref()
             .and_then(|spec| TrustedCaRefusal::of(spec, unix_now()))
+            .or_else(|| TrustedCaRefusal::of_host(&config.host_trusted_cas, unix_now()))
         {
             span.record("refusal", tracing::field::display(&refusal));
             tracing::info!(
@@ -7443,6 +7465,7 @@ mod host_ip_mint_name_tests {
             attrs: Default::default(),
             sealed_deliveries: Vec::new(),
             root_certificate: None,
+            host_trusted_cas: Vec::new(),
             creating_verb: minimald_rpc::CreatingVerb::Session,
             project_root: None,
             host_ip_registration: None,
@@ -7580,6 +7603,7 @@ mod create_stamp_tests {
             .collect(),
             sealed_deliveries: Vec::new(),
             root_certificate: None,
+            host_trusted_cas: Vec::new(),
             creating_verb: minimald_rpc::CreatingVerb::Session,
             project_root: None,
             host_ip_registration: None,
@@ -7826,6 +7850,7 @@ mod ended_box_tests {
             attrs: Default::default(),
             sealed_deliveries: Vec::new(),
             root_certificate: None,
+            host_trusted_cas: Vec::new(),
             creating_verb: minimald_rpc::CreatingVerb::Session,
             project_root: None,
             host_ip_registration: None,
