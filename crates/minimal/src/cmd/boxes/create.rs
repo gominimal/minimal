@@ -2057,7 +2057,16 @@ pub(crate) fn task_loadout_mode(
 ) -> anyhow::Result<mfile::expand::LoadoutMode> {
     let (bytes, diagnostics) = project_file_read(project).map_err(print_file_refusal)?;
     diagnostics.print();
-    let declared = match &bytes {
+    task_loadout_mode_of(bytes.as_deref(), task)
+}
+
+/// [`task_loadout_mode`] of the project file `bytes`, `None` when the
+/// project has none.
+fn task_loadout_mode_of(
+    bytes: Option<&[u8]>,
+    task: &str,
+) -> anyhow::Result<mfile::expand::LoadoutMode> {
+    let declared = match bytes {
         Some(bytes) => mfile::entry::read_entries(bytes)
             .map_err(|error| ProjectFileInvalid { error })?
             .into_iter()
@@ -2066,7 +2075,7 @@ pub(crate) fn task_loadout_mode(
     };
     let entry = declared
         .unwrap_or_else(|| bare_entry(task, mfile::entry::EntryTable::Tasks, boxes::TASK_BOX_TYPE));
-    loadouts::entry_loadout_gate(bytes.as_deref(), &entry, &[])
+    loadouts::entry_loadout_gate(bytes, &entry, &[])
         .map_err(|error| ProjectFileInvalid { error }.into())
 }
 
@@ -2716,16 +2725,19 @@ impl SelectedLoadouts {
 /// The layer of `loadout` at the selected-loadouts layer: the keys that
 /// BOX-167 applies, its `env_vars` without the names that `ignore`
 /// matches, the retired variable keys `vars` and `vars_lenient` as the
-/// file sets them, and the loadout's file.
+/// file sets them, and the loadout's file. Its `trusted_cas` applies too,
+/// and an `infrastructure_cas` key stays so the expansion refuses it.
 pub(crate) fn loadout_layer(
     loadout: &boxes::core::loadout::Loadout,
     ignore: Option<&boxes::core::policy::VarNameGlobs>,
 ) -> anyhow::Result<mfile::expand::LoadoutLayer> {
-    const APPLIED: [&str; 4] = [
+    const APPLIED: [&str; 6] = [
         "packages",
         "patches",
         mfile::expand::ENV_VARS_KEY,
         "lifecycle_hooks",
+        mfile::expand::TRUSTED_CAS_KEY,
+        mfile::expand::INFRASTRUCTURE_CAS_KEY,
     ];
     let name = loadout.name().as_ref().to_owned();
     let mut table =
@@ -2875,7 +2887,10 @@ pub(crate) fn session_box_expansion_with_rules(
 /// that the stored spec reads its `[[file_exports]]` and `[secrets]` from
 /// (BOX-203, BOX-071). With `global`, the client's `[secret-store-rules]`
 /// are read for a task with a store reference. `None` when the project
-/// declares no such entry.
+/// declares no such entry. `selected` is the task's gated loadouts, from
+/// [`task_selected_loadouts`], so an open task's loadout keys, its
+/// `trusted_cas` among them, reach the spec the run sends, as
+/// `min box spec` shows them.
 ///
 /// # Errors
 ///
@@ -2885,6 +2900,7 @@ pub(crate) fn task_box_entry(
     project: &camino::Utf8Path,
     task: &str,
     hooks_enabled: bool,
+    selected: &SelectedLoadouts,
     global: Option<&GlobalArgs>,
 ) -> anyhow::Result<Option<BoxEntryExpansion>> {
     let Some(bytes) = project_file_bytes(project)? else {
@@ -2898,20 +2914,42 @@ pub(crate) fn task_box_entry(
     else {
         return Ok(None);
     };
-    // Gap (BOX-183, issue #3302): `min task run` does not pass its gated
-    // loadouts here yet, so the loadout var conflict refusal does not run
-    // before it creates the task box. A task is sealed by default
-    // (BOX-169), but an open task takes its loadouts only on the
-    // contribution from `task_activation_inputs`.
-    box_entry(
-        project,
-        &bytes,
-        entry,
-        hooks_enabled,
-        &SelectedLoadouts::default(),
-        global,
-    )
-    .map(Some)
+    box_entry(project, &bytes, entry, hooks_enabled, selected, global).map(Some)
+}
+
+/// The gated loadouts of the box `min task run` creates for `task` in the
+/// project at `project`, as [`crate::task::task_activation_inputs`] selects
+/// them: the config's `default_loadouts` under an open task, none under a
+/// sealed one or with `--no-loadouts` (`no_loadouts`). `ignore` is the user
+/// policy's var `ignore` list. Prints nothing: the activation inputs print
+/// the file and configuration diagnostics, each once.
+///
+/// # Errors
+///
+/// As [`task_loadout_mode`], and fails on a client configuration or a
+/// selected loadout that does not read.
+pub(crate) fn task_selected_loadouts(
+    global: &GlobalArgs,
+    project: &camino::Utf8Path,
+    task: &str,
+    no_loadouts: bool,
+    ignore: boxes::core::policy::VarNameGlobs,
+) -> anyhow::Result<SelectedLoadouts> {
+    let (bytes, _diagnostics) = project_file_read(project).map_err(print_file_refusal)?;
+    let mode = task_loadout_mode_of(bytes.as_deref(), task)?;
+    let selection = loadouts::gate_selection(
+        loadouts::LoadoutSelection::from_flags(&[], no_loadouts),
+        mode,
+    );
+    if selection == loadouts::LoadoutSelection::None {
+        return Ok(SelectedLoadouts::default());
+    }
+    let (config, _lines) = crate::config::read_client_config_with_diagnostics(global)?;
+    let active = loadouts::resolve_active_loadouts(selection, &config, global)?;
+    Ok(SelectedLoadouts {
+        loadouts: active.loadouts,
+        ignore: Some(ignore),
+    })
 }
 
 /// Whether `name` is a secret grant's variable name: `[A-Z_][A-Z0-9_]*`.
@@ -3020,6 +3058,12 @@ pub(crate) fn box_entry(
     (layers.type_defaults, layers.type_constraints) = entry_type_layers(&doc, &entry);
     let mut whole = layers.clone();
     whole.loadouts = selected.layers()?;
+    // The `file` and `keychain` items of `trusted_cas` read from this
+    // host, and the client configuration's items join the whole spec
+    // whatever its loadout mode. Without `global`, no configuration is
+    // read.
+    crate::trusted_cas::set_layers(&mut whole, Some(project.as_std_path()), global)?;
+    layers.trusted_ca_resolver = whole.trusted_ca_resolver.clone();
     whole.host_vars = host_vars(&whole);
     let (mut full, _) = crate::cmd::box_spec::expand_with_store_rules(global, &entry, &mut whole)?;
     // With hooks off (`--no-hooks`), the spec carries no hook.
@@ -3375,7 +3419,9 @@ fn put_store_upstreams(policy: &mut boxes::BoxPolicy, accepted: &boxes::core::be
 /// in `[session.network.bep]` alone is still refused. The refusal ends the
 /// run with exit 3 (`main.rs`). Every host today is un-enrolled.
 /// `box_zone_resolver` is [`host_resolves_box_names`] for this host and
-/// box (BEP-017).
+/// box (BEP-017). `trusted_cas` says whether the box trusts CAs of its
+/// own, which a trust variable the spec sets also shadows.
+#[allow(clippy::too_many_arguments)]
 fn refuse_unhonourable_grants(
     network: boxes::NetworkMode,
     egress: Option<&boxes::EgressPolicy>,
@@ -3384,6 +3430,7 @@ fn refuse_unhonourable_grants(
     full_breadth_acknowledged: bool,
     box_zone_resolver: bool,
     spec_env: &[String],
+    trusted_cas: bool,
 ) -> Result<Vec<boxes::core::bep::BepWarning>, anyhow::Error> {
     use boxes::core::bep::{ActivationSpec, BepTables, HostFacts, check_activation};
     let hosts: Vec<&str> = bep::module::GITHUB
@@ -3416,7 +3463,7 @@ fn refuse_unhonourable_grants(
     );
     let mut plan = checked?;
     // BEP-011: a spec that sets a trust variable keeps its value, and says so.
-    plan.warn_spec_trust_env(spec_env.iter().map(String::as_str));
+    plan.warn_spec_trust_env(spec_env.iter().map(String::as_str), trusted_cas);
     for warning in &plan.warnings {
         eprintln!("warning: {warning}");
     }
@@ -4584,6 +4631,9 @@ pub(crate) fn put_expanded_spec(
 ) -> Result<(), anyhow::Error> {
     let mut spec = spec.clone();
     take_expanded_sections(&mut spec, expanded);
+    // An intermediate CA whose issuer the box does not trust is sent as
+    // the person listed it, with a warning.
+    crate::trusted_cas::print_unanchored_warnings(&crate::trusted_cas::spec_pems(expanded));
     put_spec(request, &spec)
 }
 
@@ -4593,8 +4643,17 @@ pub(crate) fn put_expanded_spec(
 const KEPT_EXPANDED_SECTIONS: [&str; 3] = ["secrets", "env_vars", "patches"];
 
 /// Puts each of [`KEPT_EXPANDED_SECTIONS`] of `expanded` on `spec`,
-/// whole, or takes it off when `expanded` has none.
+/// whole, or takes it off when `expanded` has none. The expanded
+/// `trusted_cas`, one canonical certificate to an item, goes on the spec's
+/// own list the same way. The client never sends `infrastructure_cas`:
+/// only the box's provider adds those.
 pub(crate) fn take_expanded_sections(spec: &mut mfile::spec::BoxSpec, expanded: &toml::Table) {
+    spec.trusted_cas = mfile::expand::trusted_ca_pems(expanded).map(|pems| {
+        pems.into_iter()
+            .map(|pem| mfile::spec::SpecCa { pem })
+            .collect()
+    });
+    spec.infrastructure_cas = None;
     for key in KEPT_EXPANDED_SECTIONS {
         match expanded.get(key) {
             Some(section) => {
@@ -5026,9 +5085,20 @@ pub(crate) fn stamp_session_spec_with(
         packages = spec.packages.len(),
         "built the session box's spec from its expanded entry"
     );
+    // Only the client configuration's CAs go to the host's own trust
+    // store, which every box on the host shares.
     match &expanded {
-        Some(expanded) => put_expanded_spec(request, &spec, &expanded.spec)?,
-        None => put_spec(request, &spec)?,
+        Some(expanded) => {
+            put_expanded_spec(request, &spec, &expanded.spec)?;
+            request.config.host_trusted_cas = expanded.report.client_config_cas.clone();
+        }
+        None => {
+            // A box with no minimal.toml still trusts the CAs of its
+            // client configuration and of its selected loadouts.
+            (spec.trusted_cas, request.config.host_trusted_cas) =
+                no_project_trusted_cas(dir, entry, selected, global)?;
+            put_spec(request, &spec)?;
+        }
     }
     // BOX-211: the daemon names a box from the request alone: `--name` or
     // the form's name, else the entry's own `[box] name`, else the name it
@@ -5045,6 +5115,59 @@ pub(crate) fn stamp_session_spec_with(
         "the request carries the box name, when one is written, and the project name"
     );
     Ok(())
+}
+
+/// The `trusted_cas` of a session box started in `dir`, which has no
+/// `minimal.toml`: those of the `selected` loadouts, which a session's
+/// type leaves open, and, with `global`, those of the client
+/// configuration, each read and checked as the expansion of any box reads
+/// them. Only the loadouts' `trusted_cas` and `infrastructure_cas` keys
+/// are read here: the daemon composes the rest of a loadout. Prints the
+/// warning for each intermediate whose issuer the list does not hold.
+/// `None` when the box trusts no CA. Beside it, the client configuration's
+/// CAs alone, for the create's `host_trusted_cas`.
+///
+/// # Errors
+///
+/// Fails with exit 3 on a CA that does not read or is refused, and on a
+/// client configuration that does not read.
+pub(crate) fn no_project_trusted_cas(
+    dir: &camino::Utf8Path,
+    entry: Option<&str>,
+    selected: &SelectedLoadouts,
+    global: Option<&GlobalArgs>,
+) -> anyhow::Result<(Option<Vec<mfile::spec::SpecCa>>, Vec<String>)> {
+    const CA_KEYS: [&str; 2] = [
+        mfile::expand::TRUSTED_CAS_KEY,
+        mfile::expand::INFRASTRUCTURE_CAS_KEY,
+    ];
+    let entry = bare_entry(
+        entry.unwrap_or(mfile::entry::DEFAULT_ENTRY_NAME),
+        mfile::entry::EntryTable::Sessions,
+        boxes::SESSION_BOX_TYPE,
+    );
+    let mut layers = mfile::expand::Layers::default();
+    layers.loadouts = selected
+        .layers()?
+        .into_iter()
+        .map(|mut loadout| {
+            loadout.table.retain(|key, _| CA_KEYS.contains(&key));
+            loadout
+        })
+        .collect();
+    crate::trusted_cas::set_layers(&mut layers, Some(dir.as_std_path()), global)?;
+    (layers.type_defaults, layers.type_constraints) =
+        entry_type_layers(&toml::Table::new(), &entry);
+    let expansion =
+        mfile::expand::expand(&entry, &layers).map_err(|error| ProjectFileInvalid { error })?;
+    let pems = mfile::expand::trusted_ca_pems(&expansion.spec).unwrap_or_default();
+    crate::trusted_cas::print_unanchored_warnings(&pems);
+    let cas = (!pems.is_empty()).then(|| {
+        pems.into_iter()
+            .map(|pem| mfile::spec::SpecCa { pem })
+            .collect()
+    });
+    Ok((cas, expansion.report.client_config_cas))
 }
 
 /// The project name of the project at `dir` (BOX-214): `[project] name`,
@@ -5549,6 +5672,16 @@ pub(crate) fn check_project(
         .any(boxes::core::bep::SecretGrant::is_narrower_than_full)
         && crate::config::full_breadth_acknowledged(global)?;
     let (network, box_zone_resolver) = creation_host(daemon_host_kind(global), args);
+    // BEP-011: whether the box trusts CAs of its own, from the project or
+    // the client configuration, read only when the spec sets a trust
+    // variable that could shadow them.
+    let sets_trust_variable = project_env
+        .iter()
+        .any(|name| boxes::core::bep::TRUST_ENV_VARIABLES.contains(&name.as_str()));
+    let trusted_cas = sets_trust_variable
+        && (!crate::config::client_trusted_cas(global)?.is_empty()
+            || session_box_expansion(project, entry, true, &SelectedLoadouts::default())?
+                .is_some_and(|expanded| !crate::trusted_cas::spec_pems(&expanded.spec).is_empty()));
     refuse_unhonourable_grants(
         network,
         policy.egress.as_ref(),
@@ -5557,6 +5690,7 @@ pub(crate) fn check_project(
         full_breadth_acknowledged,
         box_zone_resolver,
         &project_env,
+        trusted_cas,
     )?;
     // BEP-034/035/036: each store reference needs a rule that admits
     // it, inside the box's egress, before anything is created.
@@ -8071,6 +8205,7 @@ mod tests {
                 acknowledged,
                 false,
                 &spec_env,
+                false,
             )
             .expect_err("refused for the egress");
             let refused = err
@@ -8124,6 +8259,7 @@ mod tests {
                 false,
                 false,
                 &spec_env,
+                false,
             )
             .expect("accepted")
             .iter()
@@ -8163,6 +8299,7 @@ mod tests {
             false,
             false,
             &spec_env,
+            false,
         )
         .expect("accepted");
     }
@@ -9053,6 +9190,7 @@ mod tests {
             false,
             false,
             &[],
+            false,
         )
         .expect_err("refused");
         let refused = err
@@ -9171,6 +9309,7 @@ mod tests {
                     false,
                     resolver,
                     &spec_env,
+                    false,
                 );
                 // `min box spec` reads the same fact for this host.
                 let rules = boxes::core::bep::StoreRules::new();
@@ -9249,6 +9388,7 @@ mod tests {
                         false,
                         resolver,
                         &spec_env,
+                        false,
                     );
                     let rules = boxes::core::bep::StoreRules::new();
                     let mut out = Vec::new();
@@ -9366,6 +9506,7 @@ mod tests {
             false,
             resolver,
             &spec_env,
+            false,
         )
         .and_then(|_| {
             check_store_grants(

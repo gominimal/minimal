@@ -471,6 +471,7 @@ mod kani_proofs {
         for slot in 0..LIVE {
             withdrawn[slot] = kani::any::<bool>();
             if withdrawn[slot] {
+                kani::cover!(true);
                 if let Some(address) = live[slot] {
                     assert!(owned.release(address), "a live box's address was not held");
                 }
@@ -498,6 +499,7 @@ mod kani_proofs {
         // same run, but never to two live boxes at once.
         for slot in 0..LIVE {
             if withdrawn[slot] {
+                kani::cover!(true);
                 live[slot] = owned.lease();
                 assert!(live[slot].is_some(), "the live-box budget spent the pool");
                 if let Some(address) = live[slot] {

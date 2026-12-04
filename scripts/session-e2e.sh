@@ -880,8 +880,12 @@ export RUST_LOG="${RUST_LOG:-warn,minimald::exec=info}"
 # the RUST_LOG minvmd was started with — so the listen path's debug records
 # (plan, watcher start, sockets seen, verdicts, admissions) must ride this
 # default to reach the guest at all. Widened only when nothing was set by hand.
+# `minimald::guest=info` carries the line naming the CA file the guest's
+# TLS clients read, which the lifecycle proof checks.
+E2E_GUEST_INFO=""
 if [ -n "${E2E_VM:-}" ] && [ "$RUST_LOG" = "warn,minimald::exec=info" ]; then
-  export RUST_LOG="$RUST_LOG,minimald::net::listeners=debug,minimald::net::provider=debug,minimald::box_runtime=debug"
+  export RUST_LOG="$RUST_LOG,minimald::net::listeners=debug,minimald::net::provider=debug,minimald::box_runtime=debug,minimald::guest=info"
+  E2E_GUEST_INFO=1
 fi
 
 # Millisecond clock: GNU date on Linux; macOS `date` has no %N, use perl.
@@ -1810,6 +1814,31 @@ t0=$(now_ms)
 mnl ls >/dev/null 2>&1 || { echo "::error::warm 'min ls' failed"; fail; }
 t1=$(now_ms)
 echo "warm 'min ls': $((t1 - t0))ms"
+
+# On a VM lane the guest daemon logs, at boot, the CA file its own TLS
+# clients read. A CA added to the VM's own trust store reaches the guest's
+# fetches only if that file is the bundle the trust store writer appends to.
+if [ -n "$E2E_VM" ]; then
+  local boot_log esc probe_line
+  boot_log="${MINVMD_BOOT_LOG:-$XDG_STATE_HOME/minimal/providers/local-minvmd0/boot.log}"
+  esc=$'\033'
+  probe_line="$(sed "s/${esc}[[][0-9;]*m//g" "$boot_log" 2>/dev/null \
+    | grep -F "the guest's TLS clients read their CA file" | tail -n1)"
+  case "$probe_line" in
+    *"read their CA file /etc/ssl/certs/ca-certificates.crt"*)
+      echo "guest trust: the guest's TLS clients read /etc/ssl/certs/ca-certificates.crt" ;;
+    "")
+      if [ -n "$E2E_GUEST_INFO" ]; then
+        echo "::error::the boot log has no line naming the CA file the guest's TLS clients read"
+        fail
+      else
+        echo "guest trust: not checked, RUST_LOG was set by hand and may leave out minimald::guest=info"
+      fi ;;
+    *)
+      echo "::error::the guest's TLS clients read another CA file than the bundle the trust store writes: $probe_line"
+      fail ;;
+  esac
+fi
 }
 
 # ---------------------------------------------------------------------------
@@ -19776,12 +19805,17 @@ proof_bep_proxy_env_sets_node_use_env_proxy() {
 }
 
 # Trust-store proofs (BEP-011). A GitHub grant box gets the proxy's root in
-# its own CA bundle copy and in /etc/ssl/certs under its subject hash, and
-# the trust variables point at them. A box with no grant, from the same
-# packages, gets none of it. Both seeds add ca-certificates, so the grant
-# box's bundle holds the system roots beside the root.
+# its own CA bundle copy, in the file of all its added CAs, and in
+# /etc/ssl/certs as a file of its own linked under its subject hash, and the
+# trust variables point at them. The grant box adds no other CA, so the file
+# of all its added CAs holds the root alone. A box with no grant, from the
+# same packages, gets none of it. Both seeds add ca-certificates, so the
+# grant box's bundle holds the system roots beside the root.
 BEP_TRUST_BUNDLE=/etc/ssl/certs/ca-certificates.crt
-BEP_TRUST_ROOT=/etc/ssl/certs/minimal-box-egress-proxy-root.pem
+BEP_TRUST_ROOT=/etc/ssl/certs/minimal-box-cas.pem
+# The file of its own each added CA gets, which its subject-hash link names:
+# the first 16 hex digits of the certificate's SHA-256.
+BEP_TRUST_ONE_CA='minimal-box-ca-[0-9a-f]{16}\.pem'
 
 # Records case $1 as NOT RUN and returns 1 when this target cannot start a
 # GitHub grant box: the same gates as the sealed-value proof.
@@ -19889,8 +19923,8 @@ proof_bep_root_ca_present_in_box_trust_store() {
   fi
   # The hashed directory links the root under its subject hash.
   tp_hash="$(openssl x509 -noout -subject_hash -in "$WORK/$tp_case.root")"
-  if ! grep -Eq "^$tp_hash\.[0-9] ${BEP_TRUST_ROOT##*/}\$" "$WORK/$tp_case.links"; then
-    echo "::error::the grant box's /etc/ssl/certs has no link $tp_hash.N to ${BEP_TRUST_ROOT##*/}"
+  if ! grep -Eq "^$tp_hash\.[0-9] $BEP_TRUST_ONE_CA\$" "$WORK/$tp_case.links"; then
+    echo "::error::the grant box's /etc/ssl/certs has no link $tp_hash.N to a minimal-box-ca-*.pem file"
     echo "--- links ---"; cat "$WORK/$tp_case.links"
     fail
   fi
@@ -19917,8 +19951,8 @@ proof_bep_root_ca_absent_from_box_without_credentialed_upstream() {
     echo "::error::the box with no grant has a file at $BEP_TRUST_ROOT"
     fail
   fi
-  if grep -q " ${BEP_TRUST_ROOT##*/}\$" "$WORK/$ta_case.links"; then
-    echo "::error::the box with no grant links ${BEP_TRUST_ROOT##*/} in /etc/ssl/certs"
+  if grep -Eq " $BEP_TRUST_ONE_CA\$" "$WORK/$ta_case.links"; then
+    echo "::error::the box with no grant links a minimal-box-ca-*.pem file in /etc/ssl/certs"
     fail
   fi
   if [ -n "$ta_grant" ] && grep -qFf <(grep -v -- '-----' "$ta_grant") "$WORK/$ta_case.bundle"; then

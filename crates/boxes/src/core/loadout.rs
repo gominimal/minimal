@@ -126,6 +126,15 @@ pub struct LoadoutFile {
     /// loadout cannot set the mode that decides whether it applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     loadout_mode: Option<toml::Value>,
+    /// The `trusted_cas` items, as written: each a table with one of
+    /// `keychain`, `file` or `pem`. The expansion reads and checks them,
+    /// and applies them only to a box whose `loadout_mode` is `open`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trusted_cas: Vec<toml::Value>,
+    /// The raw `infrastructure_cas` key, kept so the expansion can refuse
+    /// it: only the box's provider adds those CAs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    infrastructure_cas: Option<toml::Value>,
     /// The `[vars]` table of a 0.7 loadout file, read as 0.7 read it. 0.8
     /// reads it as `env_vars`, with a hint, through
     /// [`Loadout::read_legacy_var_keys`]. 0.9 refuses it.
@@ -404,6 +413,26 @@ impl Loadout {
     #[must_use]
     pub fn sets_loadout_mode(&self) -> bool {
         self.file.loadout_mode.is_some()
+    }
+
+    /// The `trusted_cas` items, as the file writes them.
+    #[must_use]
+    pub fn trusted_cas(&self) -> &[toml::Value] {
+        &self.file.trusted_cas
+    }
+
+    /// Append a `trusted_cas` item, a table with one of `keychain`, `file`
+    /// or `pem`.
+    #[must_use]
+    pub fn with_trusted_ca(mut self, item: toml::Value) -> Self {
+        self.file.trusted_cas.push(item);
+        self
+    }
+
+    /// The file's `infrastructure_cas` value, which no loadout may set.
+    #[must_use]
+    pub fn infrastructure_cas(&self) -> Option<&toml::Value> {
+        self.file.infrastructure_cas.as_ref()
     }
 
     /// Packages this loadout requires.
@@ -708,6 +737,44 @@ mod tests {
                 toml::from_str(&format!("name = \"d\"\nloadout_mode = {value}\n")).unwrap();
             assert!(l.sets_loadout_mode(), "{value}");
         }
+    }
+
+    // A loadout's `trusted_cas` items are kept as written, and reach the
+    // table the expansion reads. `infrastructure_cas` is kept too, so the
+    // expansion refuses it rather than drop it.
+    #[test]
+    fn loader_keeps_trusted_cas_and_infrastructure_cas() {
+        let bare = toml::from_str::<Loadout>(r#"name = "d""#).unwrap();
+        assert!(bare.trusted_cas().is_empty());
+        assert!(bare.infrastructure_cas().is_none());
+        let table = toml::Table::try_from(&bare).unwrap();
+        assert!(!table.contains_key("trusted_cas"), "{table:?}");
+        assert!(!table.contains_key("infrastructure_cas"), "{table:?}");
+
+        let l: Loadout = toml::from_str(indoc::indoc! {r#"
+            name = "d"
+            trusted_cas = [{ keychain = "Corp Root" }, { file = "ca.pem" }]
+            infrastructure_cas = [{ pem = "x" }]
+        "#})
+        .unwrap();
+        assert_eq!(l.trusted_cas().len(), 2);
+        assert_eq!(
+            l.trusted_cas()[0]
+                .get("keychain")
+                .and_then(toml::Value::as_str),
+            Some("Corp Root")
+        );
+        assert!(l.infrastructure_cas().is_some());
+        let table = toml::Table::try_from(&l).unwrap();
+        assert_eq!(
+            table.get("trusted_cas"),
+            Some(&toml::Value::Array(l.trusted_cas().to_vec()))
+        );
+        assert!(table.contains_key("infrastructure_cas"));
+
+        let built = Loadout::new(LoadoutName::try_new("e").unwrap())
+            .with_trusted_ca(l.trusted_cas()[1].clone());
+        assert_eq!(built.trusted_cas(), &l.trusted_cas()[1..]);
     }
 
     /// `follow_symlinks` is optional: omitted → `None`, explicit

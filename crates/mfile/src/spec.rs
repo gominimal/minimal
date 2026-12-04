@@ -108,6 +108,14 @@ pub struct BoxSpec {
     /// ends. The daemon only keeps them, so a box that declares exports
     /// can resume from its stored spec.
     pub file_exports: Option<Vec<StoredExport>>,
+    /// The CAs the box trusts beside the roots its packages install, one
+    /// item for each certificate, in canonical PEM. Serialized as the
+    /// top-level `trusted_cas` list, and left out when `None`.
+    pub trusted_cas: Option<Vec<SpecCa>>,
+    /// The CAs the box's provider adds, in the same form. Only the provider
+    /// writes it, never a client. Serialized as the top-level
+    /// `infrastructure_cas` list, and left out when `None`.
+    pub infrastructure_cas: Option<Vec<SpecCa>>,
     /// The keys of a stored spec that the schema of a spec names, but that
     /// no field above types, such as `io.exec_enabled` or
     /// `network.dynamic_ingress`. Each value is kept as it was written,
@@ -115,6 +123,15 @@ pub struct BoxSpec {
     /// `nesting`, `secrets`, `env_vars` or `patches`, is kept whole. A newer client can store such a key, and
     /// the box still resumes from its stored spec.
     pub kept_keys: std::collections::BTreeMap<String, StoredExport>,
+}
+
+/// One item of a spec's `trusted_cas` or `infrastructure_cas`: one CA
+/// certificate in canonical PEM ([`crate::trusted_ca::canonical_pem`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecCa {
+    /// The certificate.
+    pub pem: String,
 }
 
 /// One `[[file_exports]]` item of a stored spec, kept as it was written:
@@ -357,6 +374,12 @@ impl BoxSpec {
         // BOX-203: the entry's exports, for the command that waits for the
         // box to copy them when it ends.
         let file_exports = extra.and_then(|(t, _)| crate::expand::stored_file_exports(t));
+        // Only an expanded entry has its `trusted_cas` read into `pem`
+        // items.
+        let trusted_cas = extra
+            .filter(|(_, ranking)| ranking.is_some())
+            .and_then(|(t, _)| crate::expand::trusted_ca_pems(t))
+            .map(|pems| pems.into_iter().map(|pem| SpecCa { pem }).collect());
         let mut seen = std::collections::BTreeSet::new();
         let packages = packages
             .iter()
@@ -384,6 +407,8 @@ impl BoxSpec {
             },
             lifecycle_hooks: None,
             file_exports,
+            trusted_cas,
+            infrastructure_cas: None,
             kept_keys: std::collections::BTreeMap::new(),
         }
     }
@@ -591,6 +616,12 @@ struct SpecDoc {
     /// Absent from a spec that declares no exports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file_exports: Option<Vec<StoredExport>>,
+    /// Absent from a spec that trusts no CA of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trusted_cas: Option<Vec<SpecCa>>,
+    /// Absent from a spec the provider added no CA to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    infrastructure_cas: Option<Vec<SpecCa>>,
     /// The `[nesting]` section, kept whole. Absent when the spec sets none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     nesting: Option<StoredExport>,
@@ -915,6 +946,8 @@ impl From<BoxSpec> for SpecDoc {
             network,
             lifecycle_hooks: spec.lifecycle_hooks,
             file_exports: spec.file_exports,
+            trusted_cas: spec.trusted_cas,
+            infrastructure_cas: spec.infrastructure_cas,
             nesting: kept.remove("nesting"),
             secrets: kept.remove("secrets"),
             env_vars: kept.remove("env_vars"),
@@ -971,6 +1004,8 @@ impl From<SpecDoc> for BoxSpec {
             },
             lifecycle_hooks: doc.lifecycle_hooks,
             file_exports: doc.file_exports,
+            trusted_cas: doc.trusted_cas,
+            infrastructure_cas: doc.infrastructure_cas,
             kept_keys: kept,
         }
     }
@@ -1491,6 +1526,44 @@ mod tests {
         assert!(refused.to_string().contains("file_imports"), "{refused}");
     }
 
+    // A stored spec keeps its `trusted_cas` and `infrastructure_cas`, each
+    // a list of `{ pem }` items, and a spec without them writes neither
+    // key, so its bytes are as before.
+    #[test]
+    fn stored_spec_with_cas_round_trips() {
+        let spec = BoxSpec::for_session(None, SpecFlags::default());
+        let table = toml::Table::try_from(&spec).unwrap();
+        assert!(!table.contains_key("trusted_cas"));
+        assert!(!table.contains_key("infrastructure_cas"));
+
+        let ca = |pem: &str| SpecCa {
+            pem: pem.to_owned(),
+        };
+        let with = BoxSpec {
+            trusted_cas: Some(vec![ca("one"), ca("two")]),
+            infrastructure_cas: Some(vec![ca("three")]),
+            ..spec
+        };
+        let written = toml::Table::try_from(&with).unwrap();
+        assert_eq!(
+            written["trusted_cas"][1]["pem"].as_str(),
+            Some("two"),
+            "{written:?}"
+        );
+        let read: BoxSpec = written.clone().try_into().unwrap();
+        assert_eq!(read, with);
+
+        // An item with another key is refused.
+        let mut bad = written;
+        bad.get_mut("trusted_cas")
+            .and_then(toml::Value::as_array_mut)
+            .and_then(|items| items.first_mut())
+            .and_then(toml::Value::as_table_mut)
+            .unwrap()
+            .insert("file".to_owned(), "ca.pem".into());
+        assert!(bad.try_into::<BoxSpec>().is_err());
+    }
+
     // #3257: a spec stored before `env_vars` and `patches` existed reads
     // back without them, and a spec that carries them keeps each whole
     // through a read and a write.
@@ -1697,6 +1770,8 @@ mod tests {
                 },
                 lifecycle_hooks: None,
                 file_exports: None,
+                trusted_cas: None,
+                infrastructure_cas: None,
                 kept_keys: std::collections::BTreeMap::new(),
             }
         );

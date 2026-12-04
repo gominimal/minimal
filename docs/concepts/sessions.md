@@ -280,7 +280,8 @@ command in its place.
 
 | Old spelling | Use |
 |--------------|---------|
-| `min session activate` | `min session start` |
+| `min session activate` | `min session start --detach`. `activate` did not attach, and `min session start` attaches unless you add `--detach` |
+| `min session activate --attach` | `min session start` |
 | `min session destroy <box>` | `min box rm --force <box>` |
 | `min session exec <box>` | `min box exec <box> -- <command>` |
 | `min session rename <box> <name>` | `min box rename <box> <name>` |

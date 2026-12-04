@@ -90,7 +90,9 @@ What changes in 0.8:
 - `min session activate`, `destroy`, `exec`, `rename`, `policy`, `hooks` and
   `run`, bare `min stop` and `min task run --path` are gone. Use
   `min session start`, the `min box` verbs, `min host stop <HOST>` and
-  `-C <DIR>`. When you type an old command, `min` names the one to use in
+  `-C <DIR>`. `min session start` attaches this terminal to the session, as
+  `activate --attach` did, so a script that ran `min session activate` runs
+  `min session start --detach`. When you type an old command, `min` names the one to use in
   its place. Run `min box --help` to see the verbs.
 - A box without a name that you chose takes `<project>` for the default entry,
   or `<project>-<entry>` for another entry. When a box already has that name,
