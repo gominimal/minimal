@@ -42,6 +42,11 @@ use zeroize::Zeroizing;
 /// The keychain service of every item `min secret` stores.
 pub const SERVICE: &str = "dev.minimal.secret";
 
+/// The Secret Service `service` attribute of every certificate that a
+/// `keychain` item of a box's `trusted_cas` names on Linux. It differs from
+/// [`SERVICE`], so a project file can never name a stored secret.
+pub const CERTIFICATE_SERVICE: &str = "dev.minimal.certificate";
+
 /// The name of the host's native store, as `--store` and a store reference
 /// write it.
 pub const NATIVE_STORE: &str = "keychain";
@@ -733,7 +738,7 @@ fn certificate_identity(certificate: &[u8]) -> Vec<u8> {
 /// The host's native store as [`CertificateStore`]: certificates whose
 /// label is the name, in the user's keychains and the System keychain, on
 /// macOS; on Linux, the unlocked Secret Service items whose `service` is
-/// [`SERVICE`] and whose `id` is the name, each holding a certificate as
+/// [`CERTIFICATE_SERVICE`] and whose `id` is the name, each holding a certificate as
 /// PEM. Other hosts refuse every lookup.
 impl CertificateStore for HostStore {
     fn place(&self) -> String {
@@ -1746,7 +1751,7 @@ impl ValueReader for UnansweredHostStore {
 
 #[cfg(all(target_os = "linux", feature = "secret-service"))]
 mod host {
-    use super::{ItemInfo, ReadError, SERVICE, StoreError, valid_id};
+    use super::{CERTIFICATE_SERVICE, ItemInfo, ReadError, SERVICE, StoreError, valid_id};
     use crate::secret_items::{Cause, Items, SessionItems, TIMEOUT};
     use std::path::Path;
     use std::time::Duration;
@@ -1756,7 +1761,7 @@ mod host {
     const STORE: &str = "Secret Service";
 
     /// The attribute that holds the identifier. The `service` attribute
-    /// holds [`SERVICE`].
+    /// holds [`SERVICE`], or [`CERTIFICATE_SERVICE`] for a certificate.
     const ID: &str = "id";
 
     /// An attribute that no item carries. A search for it is one call that
@@ -1846,13 +1851,13 @@ mod host {
             }
         }
 
-        /// The value of each unlocked item whose `id` is `name`: the
-        /// certificates a `keychain` item of a box's `trusted_cas` names,
-        /// each as PEM. Any text is a name here, spaces included, since
-        /// such an item is read and never written.
+        /// The value of each unlocked item under [`CERTIFICATE_SERVICE`]
+        /// whose `id` is `name`: the certificates a `keychain` item of a
+        /// box's `trusted_cas` names, each as PEM. Any text is a name here,
+        /// spaces included, since such an item is read and never written.
         pub(super) fn certificates(&self, name: &str) -> Result<Vec<Vec<u8>>, StoreError> {
             self.items
-                .lookup_all(&[("service", SERVICE), (ID, name)])
+                .lookup_all(&[("service", CERTIFICATE_SERVICE), (ID, name)])
                 .map(|values| values.into_iter().map(|value| value.to_vec()).collect())
                 .map_err(|cause| failure("find the certificate", cause))
         }
@@ -3125,7 +3130,7 @@ access: 1 entries
     }
 
     // On Linux a certificate is the PEM value of each unlocked Secret
-    // Service item whose `id` is the name, spaces and all. A locked item
+    // Service certificate item whose `id` is the name, spaces and all. A locked item
     // reads as locked, never as absent.
     #[cfg(all(target_os = "linux", feature = "secret-service"))]
     #[test]
@@ -3139,7 +3144,7 @@ access: 1 entries
         items
             .store(
                 "Corp Root",
-                &[("service", SERVICE), ("id", "Corp Root")],
+                &[("service", CERTIFICATE_SERVICE), ("id", "Corp Root")],
                 b"-----BEGIN CERTIFICATE-----\n",
             )
             .unwrap();
@@ -3151,7 +3156,11 @@ access: 1 entries
         items
             .store(
                 "Corp Root",
-                &[("service", SERVICE), ("id", "Corp Root"), ("copy", "2")],
+                &[
+                    ("service", CERTIFICATE_SERVICE),
+                    ("id", "Corp Root"),
+                    ("copy", "2"),
+                ],
                 b"other",
             )
             .unwrap();
@@ -3163,5 +3172,40 @@ access: 1 entries
             store.certificates("Corp Root"),
             Err(StoreError::KeyringLocked { .. })
         ));
+    }
+
+    // A `keychain` item never names a `min secret` item: a secret under the
+    // name, even one whose value is a certificate, is not found.
+    #[cfg(all(target_os = "linux", feature = "secret-service"))]
+    #[test]
+    fn linux_certificates_never_read_a_secret() {
+        use crate::secret_items::{Items as _, MemoryItems};
+
+        let pem = rcgen::generate_simple_self_signed(vec!["corp.example".to_owned()])
+            .unwrap()
+            .cert
+            .pem();
+        let items = MemoryItems::default();
+        let store = host::SecretItems::new(items.clone());
+        items
+            .store(
+                "Corp Root",
+                &[("service", SERVICE), ("id", "Corp Root")],
+                pem.as_bytes(),
+            )
+            .unwrap();
+        assert!(store.certificates("Corp Root").unwrap().is_empty());
+
+        items
+            .store(
+                "Corp Root",
+                &[("service", CERTIFICATE_SERVICE), ("id", "Corp Root")],
+                pem.as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(
+            store.certificates("Corp Root").unwrap(),
+            vec![pem.into_bytes()]
+        );
     }
 }

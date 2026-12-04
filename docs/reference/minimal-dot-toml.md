@@ -420,7 +420,10 @@ Each item names one source, as a string:
 - `keychain = "<name>"` is a certificate in your machine's native store. On
   macOS it is the certificate that Keychain Access shows under that name, in
   your keychains or in the System keychain. On Linux it is the Secret
-  Service item of that name, whose value is the certificate as PEM.
+  Service item whose `service` is `dev.minimal.certificate` and whose `id`
+  is the name. Its value is the certificate as PEM. `min secret` items are
+  never read here. To store one:
+  `secret-tool store --label="Corp Root" service dev.minimal.certificate id "Corp Root" < corp-ca.pem`.
 - `file = "<path>"` is a file of PEM certificates, or one DER certificate. A
   relative path starts at the directory of the file that names it, and `~`
   is your home directory. In `minimal.toml` the path, with its symbolic
