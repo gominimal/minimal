@@ -6757,9 +6757,6 @@ int main(void) {
     #[cfg(target_os = "linux")]
     #[test]
     fn none_plan_refuses_vsock_family() {
-        if crate::skip_in_minimal_box("none_plan_refuses_vsock_family") {
-            return;
-        }
         let plan = network::NetPlan::none();
         assert!(
             plan.blocks_outside_sockets(),
@@ -6981,6 +6978,12 @@ int main(void) {
         // then call `socket(2)` for real.  A control child runs unfiltered,
         // so a family the kernel itself cannot create (no AF_VSOCK driver,
         // say) is told apart from one the filter refused.
+        //
+        // Everything above runs the program in a simulator, so it runs in a
+        // box too. Only the live probes skip there: the box has no IPv6.
+        if crate::skip_in_minimal_box("none_plan_refuses_vsock_family") {
+            return;
+        }
         let unfiltered = probe_socket_families_in_child(None)
             .expect("running the unfiltered socket-family probe");
         let filtered = probe_socket_families_in_child(Some(socket_family_filter_for_none_box()))
@@ -7057,9 +7060,6 @@ int main(void) {
     #[cfg(target_os = "linux")]
     #[test]
     fn every_box_refuses_namespace_bypass_families() {
-        if crate::skip_in_minimal_box("every_box_refuses_namespace_bypass_families") {
-            return;
-        }
         let tap = network::TapSpec {
             address: std::net::Ipv4Addr::new(10, 0, 0, 2),
             netmask: std::net::Ipv4Addr::new(255, 255, 255, 0),
@@ -7245,6 +7245,13 @@ int main(void) {
         // filter is installed in a forked child and every probed family is
         // asked for for real, with the unfiltered control child from above as
         // the witness for what the kernel could do on its own.
+        //
+        // The per-plan loop above runs the programs in a simulator, so it
+        // runs in a box too. Only the live probes skip there: the box has no
+        // IPv6.
+        if crate::skip_in_minimal_box("every_box_refuses_namespace_bypass_families") {
+            return;
+        }
         let unfiltered = probe_socket_families_in_child(None)
             .expect("running the unfiltered socket-family probe");
         let confined =
