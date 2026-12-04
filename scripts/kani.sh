@@ -104,8 +104,93 @@
 # took the ulimit path, with no user manager reachable.
 set -eu
 
+# A harness whose assumptions no input meets passes having checked nothing.
+# Each shape harness ends with `kani::cover!(true)`, so Kani prints "a of b
+# cover properties satisfied" in its result. The check is per harness, so one
+# harness's missing summary cannot be made up for by another's extra one: a
+# harness the file marks `cover` must report exactly one summary with a = b
+# and b above 0, and a harness the file marks `-` must report none. The file
+# records whether a harness has covers, not how many, so b itself is not
+# compared. Kani names the harness on a "Checking harness <name>..." line; under
+# --jobs each line it prints starts "Thread <n>: " where a harness's output
+# starts, and its result follows as one block, so a summary belongs to the
+# harness its thread was last checking. A summary line of any other shape,
+# or one that no checked harness can own, fails the lane: a format change in
+# Kani must not read as a pass. It is defined before the lanes so that
+# `scripts/kani.sh covers <log> <want-file>` runs it alone, building and
+# proving nothing: scripts/kani-covers_test.sh holds each branch to its answer.
+covers() { # log, want-file (one "<cover|-> <name>" line per harness this run checks)
+    awk '
+        NR == FNR { want[$2] = $1; next }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            if (line ~ /^Thread [0-9]+:( |$)/) {
+                t = line
+                sub(/:.*$/, "", t)
+                sub(/^Thread [0-9]+: ?/, "", line)
+                if (line ~ /^Checking harness .*\.\.\.$/) {
+                    h = line
+                    sub(/^Checking harness /, "", h)
+                    sub(/\.\.\.$/, "", h)
+                    by[t] = h
+                }
+                cur = (t in by) ? by[t] : ""
+            } else if (line ~ /^Checking harness .*\.\.\.$/) {
+                cur = line
+                sub(/^Checking harness /, "", cur)
+                sub(/\.\.\.$/, "", cur)
+            }
+            if (index(line, "cover properties satisfied") == 0) next
+            if (line !~ /^ \*\* [0-9]+ of [0-9]+ cover properties satisfied( \(.*\))?$/) {
+                print "  a cover summary not of the form \" ** N of M cover properties satisfied\": " $0
+                bad++
+                next
+            }
+            n = line
+            sub(/^ \*\* /, "", n)
+            a = n
+            sub(/ .*$/, "", a)
+            b = n
+            sub(/^[0-9]+ of /, "", b)
+            sub(/ .*$/, "", b)
+            if (cur == "" || !(cur in want)) {
+                print "  a cover summary for no harness this run checks (" (cur == "" ? "none named" : cur) "): " $0
+                bad++
+                next
+            }
+            if (cur in seen) {
+                print "  " cur ": a second cover summary, " a " of " b " after " seen[cur]
+                bad++
+                next
+            }
+            seen[cur] = a " of " b
+            lines++
+            sat += a
+            all += b
+            if (want[cur] != "cover") {
+                print "  " cur ": the file marks it -, and Kani reports " a " of " b " cover properties satisfied"
+                bad++
+            } else if (a + 0 != b + 0 || b + 0 == 0) {
+                print "  " cur ": " a " of " b " cover properties satisfied; the file marks it cover, so all of them must be"
+                bad++
+            }
+        }
+        END {
+            for (h in want) if (want[h] == "cover" && !(h in seen)) {
+                print "  " h ": the file marks it cover, and Kani reported no cover summary for it"
+                bad++
+            }
+            print "  covers: " lines + 0 " harnesses reported " sat + 0 " of " all + 0 " cover properties satisfied"
+            exit bad > 0
+        }' "$2" "$1" >&2 || {
+        echo "FATAL: a netcore harness may be vacuous, or its cover summary was not read (above)" >&2
+        exit 1
+    }
+}
 # Which lane: the proved crates above (no argument), netcore's default
-# set, or one of netcore's heavy harnesses by name.
+# set, one of netcore's heavy harnesses by name, or the cover check alone on a
+# log and a want-file (it builds and proves nothing).
 NETCORE_HEAVY="dnsq::proofs::heavy::kani_too_short_refuses
 dnsq::proofs::heavy::kani_a_bad_header_refuses
 dnsq::proofs::heavy::kani_one_shortest_question_agrees"
@@ -120,8 +205,16 @@ case "$lane" in
             exit 2
         fi
         ;;
+    covers)
+        if [ "$#" -ne 3 ]; then
+            echo "usage: scripts/kani.sh covers <log> <want-file>" >&2
+            exit 2
+        fi
+        covers "$2" "$3"
+        exit 0
+        ;;
     *)
-        echo "usage: scripts/kani.sh [netcore | netcore-heavy <harness>]" >&2
+        echo "usage: scripts/kani.sh [netcore | netcore-heavy <harness> | covers <log> <want-file>]" >&2
         exit 2
         ;;
 esac
@@ -353,88 +446,6 @@ check_list() { # label, want-file, [cargo kani arguments]
         diff "$want" "$ws/kani-have.txt" | sed -n '1,40p' >&2 || true
         exit 1
     fi
-}
-# A harness whose assumptions no input meets passes having checked nothing.
-# Each shape harness ends with `kani::cover!(true)`, so Kani prints "a of b
-# cover properties satisfied" in its result. The check is per harness, so one
-# harness's missing summary cannot be made up for by another's extra one: a
-# harness the file marks `cover` must report exactly one summary with a = b
-# and b above 0, and a harness the file marks `-` must report none. The file
-# records whether a harness has covers, not how many, so b itself is not
-# compared. Kani names the harness on a "Checking harness <name>..." line; under
-# --jobs each line it prints starts "Thread <n>: " where a harness's output
-# starts, and its result follows as one block, so a summary belongs to the
-# harness its thread was last checking. A summary line of any other shape,
-# or one that no checked harness can own, fails the lane: a format change in
-# Kani must not read as a pass.
-covers() { # log, want-file (one "<cover|-> <name>" line per harness this run checks)
-    awk '
-        NR == FNR { want[$2] = $1; next }
-        {
-            line = $0
-            sub(/\r$/, "", line)
-            if (line ~ /^Thread [0-9]+:( |$)/) {
-                t = line
-                sub(/:.*$/, "", t)
-                sub(/^Thread [0-9]+: ?/, "", line)
-                if (line ~ /^Checking harness .*\.\.\.$/) {
-                    h = line
-                    sub(/^Checking harness /, "", h)
-                    sub(/\.\.\.$/, "", h)
-                    by[t] = h
-                }
-                cur = (t in by) ? by[t] : ""
-            } else if (line ~ /^Checking harness .*\.\.\.$/) {
-                cur = line
-                sub(/^Checking harness /, "", cur)
-                sub(/\.\.\.$/, "", cur)
-            }
-            if (index(line, "cover properties satisfied") == 0) next
-            if (line !~ /^ \*\* [0-9]+ of [0-9]+ cover properties satisfied( \(.*\))?$/) {
-                print "  a cover summary not of the form \" ** N of M cover properties satisfied\": " $0
-                bad++
-                next
-            }
-            n = line
-            sub(/^ \*\* /, "", n)
-            a = n
-            sub(/ .*$/, "", a)
-            b = n
-            sub(/^[0-9]+ of /, "", b)
-            sub(/ .*$/, "", b)
-            if (cur == "" || !(cur in want)) {
-                print "  a cover summary for no harness this run checks (" (cur == "" ? "none named" : cur) "): " $0
-                bad++
-                next
-            }
-            if (cur in seen) {
-                print "  " cur ": a second cover summary, " a " of " b " after " seen[cur]
-                bad++
-                next
-            }
-            seen[cur] = a " of " b
-            lines++
-            sat += a
-            all += b
-            if (want[cur] != "cover") {
-                print "  " cur ": the file marks it -, and Kani reports " a " of " b " cover properties satisfied"
-                bad++
-            } else if (a + 0 != b + 0 || b + 0 == 0) {
-                print "  " cur ": " a " of " b " cover properties satisfied; the file marks it cover, so all of them must be"
-                bad++
-            }
-        }
-        END {
-            for (h in want) if (want[h] == "cover" && !(h in seen)) {
-                print "  " h ": the file marks it cover, and Kani reported no cover summary for it"
-                bad++
-            }
-            print "  covers: " lines + 0 " harnesses reported " sat + 0 " of " all + 0 " cover properties satisfied"
-            exit bad > 0
-        }' "$2" "$1" >&2 || {
-        echo "FATAL: a netcore harness may be vacuous, or its cover summary was not read (above)" >&2
-        exit 1
-    }
 }
 case "$lane" in
     "")
