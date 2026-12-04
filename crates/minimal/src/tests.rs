@@ -30392,6 +30392,13 @@ async fn a_session_stores_exec_enabled_for_the_exec_gate() {
             Some(true),
         ),
         ("exec_enabled = false", "", Some(false)),
+        // One table sets both forms and they disagree: no layer is later,
+        // so the gate fails closed.
+        (
+            "",
+            "exec_enabled = true\n[sessions.dev.io]\nexec_enabled = false",
+            Some(false),
+        ),
     ] {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
