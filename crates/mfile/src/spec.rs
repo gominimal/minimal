@@ -380,6 +380,12 @@ impl BoxSpec {
             .filter(|(_, ranking)| ranking.is_some())
             .and_then(|(t, _)| crate::expand::trusted_ca_pems(t))
             .map(|pems| pems.into_iter().map(|pem| SpecCa { pem }).collect());
+        // #4036: `exec_enabled`, written flat or under `[io]`, for
+        // minimald's exec gate (BOX-153).
+        let mut kept_keys = std::collections::BTreeMap::new();
+        if let Some(value) = extra.and_then(|(t, ranking)| entry_exec_enabled(t, ranking)) {
+            kept_keys.insert("io.exec_enabled".to_owned(), StoredExport(value));
+        }
         let mut seen = std::collections::BTreeSet::new();
         let packages = packages
             .iter()
@@ -409,7 +415,7 @@ impl BoxSpec {
             file_exports,
             trusted_cas,
             infrastructure_cas: None,
-            kept_keys: std::collections::BTreeMap::new(),
+            kept_keys,
         }
     }
 
@@ -458,6 +464,29 @@ fn hooks_on_resume(extra: &toml::Table, ranking: Option<Ranking<'_>>) -> bool {
 fn entry_lifetime(extra: &toml::Table, ranking: Ranking<'_>) -> Option<Lifetime> {
     later_value(extra, Some(ranking), "lifetime", "box")
         .and_then(|value| value.clone().try_into().ok())
+}
+
+/// The entry's `exec_enabled`, written flat or under `[io]` (#4036). The
+/// form the later layer set wins, so an entry's `[io] exec_enabled = false`
+/// holds over a `[defaults] exec_enabled = true`. When the two forms
+/// disagree and no layer is later, as when one table sets both or a task
+/// (which has no ranking) does, the gate fails closed: `false`.
+fn entry_exec_enabled(table: &toml::Table, ranking: Option<Ranking<'_>>) -> Option<toml::Value> {
+    let flat = table.get("exec_enabled");
+    let nested = table
+        .get("io")
+        .and_then(toml::Value::as_table)
+        .and_then(|io| io.get("exec_enabled"));
+    if let (Some(f), Some(n)) = (flat, nested)
+        && f != n
+    {
+        let rank = |k: &str| ranking.and_then(|r| r.key(k));
+        let (f_at, n_at) = (rank("exec_enabled"), rank("io"));
+        if f_at.is_none() || n_at.is_none() || f_at == n_at {
+            return Some(false.into());
+        }
+    }
+    later_value(table, ranking, "exec_enabled", "io").cloned()
 }
 
 /// The value of the setting `key`, written flat or under `section` with
@@ -1917,6 +1946,64 @@ mod tests {
             .insert("retries".to_string(), true.into());
         let refused = toml::from_str::<BoxSpec>(&toml::to_string(&value).unwrap()).unwrap_err();
         assert!(refused.to_string().contains("retries"), "{refused}");
+    }
+
+    // #4036: a task box's spec carries `[tasks.x]`'s `exec_enabled`, flat
+    // or under `[io]`, as `io.exec_enabled`, for minimald's exec gate. A
+    // task that sets neither carries none. A task has no ranking, so when
+    // the two forms disagree the gate fails closed.
+    #[test]
+    fn task_spec_carries_exec_enabled_and_fails_closed_on_a_tie() {
+        let file: crate::File = toml::from_str(
+            r#"
+            [tasks.flat]
+            exec = ["true"]
+            exec_enabled = false
+
+            [tasks.nested]
+            exec = ["true"]
+            io = { exec_enabled = false }
+
+            [tasks.open]
+            exec = ["true"]
+            exec_enabled = true
+
+            [tasks.plain]
+            exec = ["true"]
+
+            [tasks.both]
+            exec = ["true"]
+            exec_enabled = true
+            io = { exec_enabled = false }
+            "#,
+        )
+        .unwrap();
+        for (task, stored) in [
+            ("flat", Some(false)),
+            ("nested", Some(false)),
+            ("open", Some(true)),
+            ("plain", None),
+            ("both", Some(false)),
+        ] {
+            let spec = BoxSpec::for_task(task, &file.tasks[task], SpecFlags::default()).unwrap();
+            assert_eq!(
+                spec.kept_keys
+                    .get("io.exec_enabled")
+                    .and_then(|kept| kept.0.as_bool()),
+                stored,
+                "{task}"
+            );
+            // The stored form is the `[io]` key minimald reads.
+            let value: toml::Value = toml::from_str(&toml::to_string(&spec).unwrap()).unwrap();
+            assert_eq!(
+                value
+                    .get("io")
+                    .and_then(|io| io.get("exec_enabled"))
+                    .and_then(toml::Value::as_bool),
+                stored,
+                "{task}"
+            );
+        }
     }
 
     // BOX-028: an entry that sets `hooks_on_resume = true` carries the key
