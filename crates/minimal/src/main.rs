@@ -256,6 +256,9 @@ fn answer_failure(
         return ExitCode::from(minimal::BoxTimedOut::EXIT_CODE);
     }
     let _ = writeln!(stderr, "error: {e:#}");
+    // CFW-004, CFW-007: a client file that was not saved before the command
+    // failed still gets its path, its cause and the lines to change.
+    minimal::client_file::flush_deferred_into(stderr);
     // BCLI-013: a wait that its `--timeout` ended gives the next step on
     // its own line, as the machine-mode object gives it in `hint`.
     if let Some(timed_out) = e.downcast_ref::<minimal::BoxTimedOut>()

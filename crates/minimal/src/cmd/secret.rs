@@ -529,15 +529,31 @@ fn same_fields(a: &StoreRuleConfig, b: &StoreRuleConfig) -> bool {
 
 /// The rule that applies to the native-store item `id`: the merge of the
 /// user and the organization configurations, as `bep serve` reads it.
-fn applicable_rule(target: &RuleTarget<'_>, id: &str) -> Option<StoreRuleConfig> {
+///
+/// # Errors
+///
+/// A configuration that is not read: the user file, or the organization file
+/// when it exists. `None` is a successful read that found no rule for `id`, so
+/// nothing is accepted on a guess about a file that was not read.
+fn applicable_rule(target: &RuleTarget<'_>, id: &str) -> anyhow::Result<Option<StoreRuleConfig>> {
     let module_hosts = crate::config::store_module_hosts();
     let read = boxes::client::config::read_client_store_rules(
         target.path,
         target.organization,
         crate::config::store_deny_set(&module_hosts),
     )
-    .ok()?;
-    rule_for(&read.rules, NATIVE_STORE, id).cloned()
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "min secret set stored nothing: it did not read the rules that apply to {id}: {e}"
+        )
+    })?;
+    if let Some(e) = &read.organization_error {
+        anyhow::bail!(
+            "min secret set stored nothing: it did not read the organization rules that apply \
+             to {id}: {e}"
+        );
+    }
+    Ok(rule_for(&read.rules, NATIVE_STORE, id).cloned())
 }
 
 /// `set` could not write `rule` for `args.id` to the client configuration:
@@ -559,7 +575,7 @@ fn store_without_rule(
 ) -> anyhow::Result<()> {
     let id = &args.id;
     let path = target.path.display().to_string();
-    let applicable = applicable_rule(target, id);
+    let applicable = applicable_rule(target, id)?;
     if applicable.as_ref().is_some_and(|a| same_fields(a, rule)) {
         let said = crate::client_file::Report::add(error, Vec::new()).render();
         writeln!(
@@ -601,9 +617,17 @@ fn store_without_rule(
                      value goes. Add the lines above to {path}, and run the command again."
                 );
             }
+            let (have, want) = (injection(existing), injection(rule));
+            let form = if have == want {
+                String::new()
+            } else {
+                format!(
+                    " It sends the value as {have}, and the rule you gave would send it as {want}."
+                )
+            };
             format!(
                 "min secret set did not write the rule for {id}. The rule that applies sends \
-                 the new value of {id} to its own authorities, {authorities}."
+                 the new value of {id} to its own authorities, {authorities}.{form}"
             )
         }
     };
@@ -638,6 +662,21 @@ fn plan_rule(
         )
     })?;
     let current = rules.remove(id);
+    // `set` stores an item of the native store. A rule for this name that
+    // belongs to another store would keep its `store`, so the rule would stay
+    // for the other store's item and the native item would have none.
+    if let Some(other) = current
+        .as_ref()
+        .and_then(|rule| rule.store.as_deref())
+        .filter(|store| *store != NATIVE_STORE)
+    {
+        bail!(
+            "min secret set stored nothing: {path} already has a rule for {id} in the store \
+             `{other}`, and `set` stores {id} in the host's own store, `{NATIVE_STORE}`. Remove \
+             or rename that rule, and run the command again.",
+            path = target.path.display()
+        );
+    }
     if let Some(current) = &current {
         rule.action = current.action;
         rule.store.clone_from(&current.store);
@@ -944,18 +983,35 @@ pub(crate) fn run_set_with_rule(
                         ". The rule for {id} in {path} was not put back: {restore:#}",
                         path = path.display()
                     ));
-                    match store.remove(id) {
-                        Ok(_) => message.push_str(&format!(
-                            ". min removed {id} from {place}, so nothing sends its old value to \
-                             the new rule's authorities. Run `min secret set {id}` again",
-                            place = store.place()
-                        )),
-                        Err(removal) => message.push_str(&format!(
-                            ". min failed to remove {id}: {removal}. {id} can still send its \
-                             old value to the authorities of the rule in {path}. Run \
-                             `min secret rm {id}`",
+                    // Only a rule that is still in force sends the old value
+                    // to the new authorities. When another edit has removed
+                    // it, the item is kept and the conflict reported. A file
+                    // that cannot be read is treated as still in force.
+                    let still_in_force = match crate::config::read_config_parts(path) {
+                        Ok((_, mut rules)) => rules.remove(id).as_ref() == written_rule.as_ref(),
+                        Err(_) => true,
+                    };
+                    if !still_in_force {
+                        message.push_str(&format!(
+                            ". The rule that replaced it is no longer in {path}, so min kept \
+                             {id}. Check [secret-store-rules.{id}] in {path}",
                             path = path.display()
-                        )),
+                        ));
+                    } else {
+                        match store.remove(id) {
+                            Ok(_) => message.push_str(&format!(
+                                ". min removed {id} from {place}, so nothing sends its old \
+                                 value to the new rule's authorities. Run `min secret set {id}` \
+                                 again",
+                                place = store.place()
+                            )),
+                            Err(removal) => message.push_str(&format!(
+                                ". min failed to remove {id}: {removal}. {id} can still send \
+                                 its old value to the authorities of the rule in {path}. Run \
+                                 `min secret rm {id}`",
+                                path = path.display()
+                            )),
+                        }
                     }
                 }
             }
@@ -1139,6 +1195,28 @@ fn injection(rule: &StoreRuleConfig) -> String {
 /// entry. A rule lies within it when every authority it registers is one of
 /// the entry's and its injection form is the entry's. `None` when no
 /// stored-secret service has the item's name.
+/// Whether two authorities are the same host and port as the proxy reads them:
+/// the host in any case and with no trailing dot, and port 443 where none is
+/// written. One that does not parse equals nothing.
+pub(crate) fn same_authority(a: &str, b: &str) -> bool {
+    let key = |authority: &str| {
+        bep::handle::parse_authority(authority)
+            .map(|parsed| (parsed.host.trim_end_matches('.').to_owned(), parsed.port))
+    };
+    matches!((key(a), key(b)), (Some(a), Some(b)) if a == b)
+}
+
+/// Whether `rule` injects the secret in the form of the service entry: the
+/// header by name in any case, as HTTP compares it, the same prefix (none and
+/// an empty one send the same header), and no basic authentication.
+pub(crate) fn same_injection(rule: &StoreRuleConfig, header: &str, prefix: Option<&str>) -> bool {
+    rule.header
+        .as_deref()
+        .is_some_and(|name| name.eq_ignore_ascii_case(header))
+        && rule.prefix.as_deref().unwrap_or("") == prefix.unwrap_or("")
+        && rule.basic_auth.is_none()
+}
+
 fn service_mark(id: &str, rule: Option<&StoreRuleConfig>) -> Option<String> {
     let entry = services::service(id)?;
     let ServiceSecret::Store {
@@ -1152,24 +1230,12 @@ fn service_mark(id: &str, rule: Option<&StoreRuleConfig>) -> Option<String> {
     let Some(rule) = rule else {
         return Some(format!("{id}, with no rule"));
     };
-    // An authority is compared as the proxy reads it: the host in any case
-    // and with no trailing dot, and port 443 where none is written.
-    let key = |authority: &str| {
-        bep::handle::parse_authority(authority)
-            .map(|parsed| (parsed.host.trim_end_matches('.').to_owned(), parsed.port))
-    };
     let within = !rule.authorities.is_empty()
-        && rule.authorities.iter().all(|a| {
-            key(a).is_some_and(|a| authorities.iter().any(|e| key(e).as_ref() == Some(&a)))
-        })
-        // A header name matches in any case, as HTTP compares it.
         && rule
-            .header
-            .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(header))
-        // No prefix and an empty one send the same header.
-        && rule.prefix.as_deref().unwrap_or("") == prefix.unwrap_or("")
-        && rule.basic_auth.is_none();
+            .authorities
+            .iter()
+            .all(|a| authorities.iter().any(|e| same_authority(a, e)))
+        && same_injection(rule, header, prefix);
     Some(if within {
         format!(
             "{id}, and its rule sends the secret only to the service's hosts, in the service's header"
@@ -4397,19 +4463,28 @@ attributes:
     struct FailingAfterEdit {
         edit: PathBuf,
         remove_works: bool,
+        /// Whether the other program leaves the replacement rule in the file.
+        /// When it does not, the rule that routed the old value is gone.
+        keeps_rule: bool,
     }
     impl SecretStore for FailingAfterEdit {
         fn name(&self) -> &'static str {
             NATIVE_STORE
         }
         fn set(&self, id: &str, value: &[u8], proxy: &Path) -> Result<(), StoreError> {
-            std::fs::write(&self.edit, "# edited by another program\n").map_err(|e| {
-                StoreError::Refused {
-                    store: NATIVE_STORE,
-                    action: "store the item",
-                    detail: e.to_string(),
-                }
-            })?;
+            let refuse = |e: std::io::Error| StoreError::Refused {
+                store: NATIVE_STORE,
+                action: "store the item",
+                detail: e.to_string(),
+            };
+            let edited = if self.keeps_rule {
+                let mut text = std::fs::read_to_string(&self.edit).map_err(refuse)?;
+                text.push_str("# edited by another program\n");
+                text
+            } else {
+                "# edited by another program\n".to_owned()
+            };
+            std::fs::write(&self.edit, edited).map_err(refuse)?;
             RefusingStore.set(id, value, proxy)
         }
         fn list(&self, _: &Path) -> Result<Vec<bep::store::ItemInfo>, StoreError> {
@@ -4425,11 +4500,16 @@ attributes:
     }
 
     fn failed_restore(remove_works: bool) -> (String, PathBuf) {
+        failed_restore_with(remove_works, true)
+    }
+
+    fn failed_restore_with(remove_works: bool, keeps_rule: bool) -> (String, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let store = FailingAfterEdit {
             edit: path.clone(),
             remove_works,
+            keeps_rule,
         };
         let ran = set_service(
             &store,
@@ -4459,6 +4539,127 @@ attributes:
             text.contains(&format!("Run `min secret set {SERVICE}` again")),
             "{text}"
         );
+    }
+
+    // BEP-098: only a replacement rule that is still in force makes the old
+    // value risky. When another edit has removed it, the item is kept.
+    #[test]
+    fn secret_set_failed_restore_with_replacement_rule_gone_keeps_item() {
+        // `remove_works = false` would fail a removal, so a kept item is the
+        // only way this message says so.
+        let (text, path) = failed_restore_with(false, false);
+        assert!(text.contains("is no longer in"), "{text}");
+        assert!(text.contains("min kept"), "{text}");
+        assert!(text.contains(&path.display().to_string()), "{text}");
+        assert!(!text.contains("min removed"), "{text}");
+        assert!(!text.contains("min failed to remove"), "{text}");
+    }
+
+    // A rule `set` could not write through a dangling link is created at the
+    // end of the chain, and a failed store takes it away again, leaving the
+    // links.
+    #[test]
+    fn secret_set_failure_rolls_back_a_rule_created_through_a_dangling_link() {
+        if nix::unistd::Uid::effective().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.toml");
+        let mid = dir.path().join("mid.toml");
+        let path = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&real, &mid).unwrap();
+        std::os::unix::fs::symlink(&mid, &path).unwrap();
+        let (_proxy_dir, proxy) = proxy();
+        let mut out = Vec::new();
+        let result = run_set_with_rule(
+            &RefusingStore,
+            &set_args(&[SERVICE, "--service", SERVICE]),
+            &proxy,
+            ValueSource::Stdin,
+            &mut no_terminal,
+            &mut &b"value\n"[..],
+            &mut out,
+            Some(RuleTarget {
+                path: &path,
+                confirm: &mut no_confirm,
+                notice: &mut std::io::sink(),
+                control: None,
+                organization: Path::new("/nonexistent/org.toml"),
+                ask: &mut no_ask,
+            }),
+        );
+        let text = format!("{:#}", result.expect_err("the store refuses"));
+        assert!(text.contains("is back as it was"), "{text}");
+        // The rule is gone from the end of the chain, and both links stay.
+        assert!(!real.exists(), "the file the chain names was removed again");
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::symlink_metadata(&mid)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    // BEP-079: a rule for this name that belongs to another store is not
+    // replaced by a native item's rule, and nothing is read or stored.
+    #[test]
+    fn secret_set_refuses_a_rule_that_belongs_to_another_store() {
+        if nix::unistd::Uid::effective().is_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[secret-store-rules.{SERVICE}]\nstore = \"vault\"\n\
+                 authorities = [\"api.anthropic.com\"]\nheader = \"Authorization\"\n\
+                 prefix = \"Bearer \"\n"
+            ),
+        )
+        .unwrap();
+        let store = MemorySecretStore::default();
+        let (result, out) = set_with_rule(
+            &store,
+            &[SERVICE, "--service", SERVICE],
+            &proxy().1,
+            ValueSource::Stdin,
+            &path,
+            &mut no_confirm,
+        );
+        let text = format!("{:#}", result.expect_err("refused"));
+        assert!(text.contains("already has a rule"), "{text}");
+        assert!(text.contains("`vault`"), "{text}");
+        assert!(out.is_empty());
+        assert!(store.value(SERVICE).is_none());
+    }
+
+    // BEP-093 to BEP-096: a configuration that cannot be read is not "no
+    // rule". Nothing is accepted on a guess.
+    #[test]
+    fn secret_set_refuses_when_the_effective_rules_cannot_be_read() {
+        if nix::unistd::Uid::effective().is_root() {
+            return;
+        }
+        let (dir, path, _) = read_only_config("");
+        let org = dir.path().join("org.toml");
+        std::fs::write(&org, "not toml [").unwrap();
+        for extra in [&["--yes"][..], &[][..]] {
+            let store = MemorySecretStore::default();
+            let ran = set_service(&store, extra, ValueSource::Stdin, &path, &org, true);
+            let text = format!("{:#}", ran.result.expect_err("refused"));
+            assert!(
+                text.contains("did not read the organization rules"),
+                "{text}"
+            );
+            assert!(store.value(SERVICE).is_none(), "{extra:?}");
+        }
     }
 
     #[test]
@@ -4519,5 +4720,39 @@ attributes:
         assert!(shown.is_none());
         assert!(notice.contains("Remove these lines"), "{notice}");
         assert!(store.value(SERVICE).is_none());
+    }
+
+    // The question names the injection form when it is the reason the rules
+    // differ, so the person knows what they are approving.
+    #[test]
+    fn secret_set_differing_rule_question_names_the_injection_forms() {
+        if nix::unistd::Uid::effective().is_root() {
+            return;
+        }
+        let (dir, path, _) = read_only_config("");
+        let org = dir.path().join("org.toml");
+        // The same authority, another header.
+        std::fs::write(
+            &org,
+            format!(
+                "[secret-store-rules.{SERVICE}]\nauthorities = [\"api.anthropic.com\"]\n\
+                 header = \"x-api-key\"\n"
+            ),
+        )
+        .unwrap();
+        let store = MemorySecretStore::default();
+        let ran = set_service(&store, &[], ValueSource::Terminal, &path, &org, false);
+        ran.result.expect_err("declined");
+        assert_eq!(ran.questions.len(), 1);
+        assert!(
+            ran.questions[0].contains("header x-api-key"),
+            "{:?}",
+            ran.questions
+        );
+        assert!(
+            ran.questions[0].contains("header Authorization"),
+            "{:?}",
+            ran.questions
+        );
     }
 }

@@ -21310,7 +21310,7 @@ async fn box_spec_renders_formats_secrets_as_refs() {
     .await
     .expect("the entry renders");
     assert!(
-        yaml.starts_with("entry: default\nloadouts:\n  - default\nprincipals:\n"),
+        yaml.starts_with("entry: default\nleft_out: []\nloadouts:\n  - default\nprincipals:\n"),
         "{yaml}"
     );
     assert!(yaml.contains("\nschema: min/v1/spec\nsources:\n"), "{yaml}");
@@ -29960,6 +29960,97 @@ async fn box_spec_shows_each_grant_asker_and_approval_state() {
             "{doc}"
         );
     }
+}
+
+// BCLI-088: what a loadout brought that the box left out is reported beside the
+// spec with its reason, and is not in the spec.
+#[tokio::test]
+async fn box_spec_names_what_a_loadout_left_out_and_why() {
+    // A project with no grant of its own, so `--deny-all-egress` refuses nothing.
+    let (_project, global) = spec_project("[sessions.default]\nnetwork = { mode = \"own_ip\" }\n");
+    let config = global.config_dir.clone().unwrap().join("minimal");
+    std::fs::create_dir_all(config.join("loadouts")).unwrap();
+    std::fs::write(
+        config.join("loadouts/dev.toml"),
+        "[network]\nuses = [\"claude-code\"]\n[network.egress]\n\
+         allow_dns_hosts = [\"tool.example\"]\nallow_subnets = [\"10.9.0.0/16\"]\n",
+    )
+    .unwrap();
+    let json = box_spec_text(
+        &global,
+        &[
+            "min",
+            "box",
+            "spec",
+            "default",
+            "--loadout",
+            "dev",
+            "--deny-all-egress",
+            "-o",
+            "json",
+        ],
+    )
+    .await
+    .expect("the entry renders");
+    let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
+    let left = doc["left_out"].as_array().expect("a list");
+    let find = |what: &str| {
+        left.iter()
+            .find(|l| l["what"] == what)
+            .unwrap_or_else(|| panic!("{what} not reported: {doc}"))
+    };
+    let service = find("the service claude-code");
+    assert_eq!(service["loadout"], "dev");
+    assert!(
+        service["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("--deny-all-egress")),
+        "{service}"
+    );
+    assert!(
+        find("its egress lists")["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("no network"))
+    );
+    // Nothing the loadout left out is in the spec.
+    assert!(!doc["spec"].to_string().contains("tool.example"), "{doc}");
+    // The TOML form says it in a comment.
+    let toml = box_spec_text(
+        &global,
+        &[
+            "min",
+            "box",
+            "spec",
+            "default",
+            "--loadout",
+            "dev",
+            "--deny-all-egress",
+        ],
+    )
+    .await
+    .expect("the entry renders");
+    assert!(
+        toml.contains("# Left out: the service claude-code of the loadout dev: "),
+        "{toml}"
+    );
+    // A box that takes everything reports nothing left out.
+    let json = box_spec_text(
+        &global,
+        &[
+            "min",
+            "box",
+            "spec",
+            "default",
+            "--loadout",
+            "dev",
+            "-o",
+            "json",
+        ],
+    )
+    .await
+    .expect("the entry renders");
+    let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
+    assert_eq!(doc["left_out"], serde_json_lenient::json!([]), "{doc}");
 }
 
 // BCLI-085: `-o json` names beside each value the principal that BOX-238

@@ -523,6 +523,9 @@ pub struct ServiceFacts {
     /// The box's lookups go through a resolver that steers a credentialed
     /// name to the proxy, which `dns` and `both` steering need.
     pub box_zone_resolver: bool,
+    /// The network of the box is `none` once the command line is applied, as
+    /// `--network none` makes it over a project's own mode.
+    pub network_none: bool,
 }
 
 impl Default for ServiceFacts {
@@ -532,6 +535,7 @@ impl Default for ServiceFacts {
             proxy_serves: true,
             native_store_usable: true,
             box_zone_resolver: true,
+            network_none: false,
         }
     }
 }
@@ -939,7 +943,7 @@ pub fn service_grant(
             grant.insert("store".to_owned(), boxes::core::bep::NATIVE_STORE.into());
             grant.insert("id".to_owned(), service.name.into());
         }
-        ServiceSecret::Module { module } if module == "github" => {
+        ServiceSecret::Module { module: "github" } => {
             grant.insert("source".to_owned(), "broker".into());
             grant.insert(
                 "scopes".to_owned(),
@@ -1004,13 +1008,22 @@ pub fn service_fits(
         }
     }
     let network = spec.get("network");
+    // The spec still holds a legacy spelling here, since `canonicalize` runs
+    // after the expansion: read the mode, and the egress keys, as it will.
     let mode = network
         .and_then(|network| network.get("mode"))
-        .and_then(toml::Value::as_str);
-    if mode == Some("none") || ctx.facts.deny_all_egress {
+        .and_then(toml::Value::as_str)
+        .and_then(crate::network::canonical_mode);
+    if mode == Some("none") || ctx.facts.network_none || ctx.facts.deny_all_egress {
         return Err(ServiceMisfit::NoNetwork);
     }
-    if mode == Some("host_ip") && network.is_some_and(|network| network.get("egress").is_some()) {
+    let has_egress = network.is_some_and(|network| {
+        network.get("egress").is_some()
+            || crate::network::FLAT_EGRESS_KEYS
+                .iter()
+                .any(|(flat, _)| network.get(*flat).is_some())
+    });
+    if mode == Some("host_ip") && has_egress {
         return Err(ServiceMisfit::NoNameRules);
     }
     if variable.is_some() {
@@ -1139,6 +1152,19 @@ fn derive_service_grants(expansion: &mut Expansion) -> Result<(), Error> {
         {
             secrets.insert(variable.to_owned(), toml::Value::Table(grant));
         }
+        // A `[secrets]` that only a service made has the origin of the `uses`
+        // that named it, so the report names who set it (BOX-238).
+        let uses_origin = expansion
+            .report
+            .network
+            .get("uses")
+            .cloned()
+            .unwrap_or_else(|| Origin::of(Layer::Entry));
+        expansion
+            .report
+            .values
+            .entry("secrets".to_owned())
+            .or_insert(ValueOrigin::Value(uses_origin));
         expansion.derived_grants.push(DerivedGrant {
             variable: variable.to_owned(),
             service: name,
@@ -1358,6 +1384,11 @@ fn take_loadout_services(
             {
                 secrets.insert(variable.to_owned(), toml::Value::Table(grant));
                 grant_variable_taken = Some(variable.to_owned());
+                expansion
+                    .report
+                    .values
+                    .entry("secrets".to_owned())
+                    .or_insert(ValueOrigin::Value(Origin::loadout(loadout)));
             }
             expansion.loadout_services.push(LoadoutService {
                 loadout: loadout.clone(),
@@ -6748,17 +6779,14 @@ mod tests {
     // ---- BEP-103, BOX-243: the grants that `network.uses` derives ----
 
     /// Expands the entry `name` of `file` with no other layers.
-    #[expect(
-        clippy::panic_in_result_fn,
-        clippy::unwrap_in_result,
-        reason = "a test helper: a file that does not read is a broken test"
-    )]
     fn expand_uses(file: &str, name: &str) -> Result<Expansion, Error> {
-        let entries = crate::entry::read_entries(file.as_bytes()).expect("entries read");
+        let Ok(entries) = crate::entry::read_entries(file.as_bytes()) else {
+            return Err(Error::NotFound);
+        };
         let entry = entries
             .iter()
             .find(|e| e.name == name)
-            .unwrap_or_else(|| panic!("entry {name} read"));
+            .ok_or(Error::NotFound)?;
         let layers = Layers::default().with_file_defaults(
             &toml::Table::new(),
             entry.box_type.as_deref(),
@@ -6908,18 +6936,18 @@ mod tests {
     }
 
     /// Expands the entry `dev` of `file` with `loadouts` selected.
-    #[expect(
-        clippy::panic_in_result_fn,
-        clippy::unwrap_in_result,
-        reason = "a test helper: a file that does not read is a broken test"
-    )]
     fn expand_with_loadouts(
         file: &str,
         loadouts: Vec<LoadoutLayer>,
         facts: ServiceFacts,
     ) -> Result<Expansion, Error> {
-        let entries = crate::entry::read_entries(file.as_bytes()).expect("entries read");
-        let entry = entries.iter().find(|e| e.name == "dev").expect("entry dev");
+        let Ok(entries) = crate::entry::read_entries(file.as_bytes()) else {
+            return Err(Error::NotFound);
+        };
+        let entry = entries
+            .iter()
+            .find(|e| e.name == "dev")
+            .ok_or(Error::NotFound)?;
         let mut layers = Layers::default().with_file_defaults(
             &toml::Table::new(),
             entry.box_type.as_deref(),
@@ -7330,6 +7358,64 @@ mod tests {
         assert_eq!(
             fits(&spec("none"), "anthropic-oauth-token", no_proxy),
             Err(ServiceMisfit::NoNetwork)
+        );
+    }
+
+    // BOX-241: the legacy spellings of a mode and of the egress keys, and a
+    // command-line `--network none`, are the same boxes as their current forms.
+    #[test]
+    fn service_fits_reads_legacy_spellings_and_the_network_flag() {
+        let claude = || loadout("claude", "[network]\nuses = [\"claude-code\"]\n");
+        let left = |file: &str, facts: ServiceFacts| {
+            expand_with_loadouts(file, vec![claude()], facts)
+                .unwrap()
+                .loadout_services[0]
+                .left_out
+                .clone()
+        };
+        // `no-net` is `none`.
+        let no_net = "[sessions.dev]\nloadout_mode = \"open\"\nnetwork = { mode = \"no-net\" }\n";
+        assert!(left(no_net, ServiceFacts::default()).is_some());
+        // A flat egress key is an egress section, so a host_ip box has no name rule.
+        let flat = "[sessions.dev]\nloadout_mode = \"open\"\n\
+                    network = { mode = \"host-net\", egress_allow_dns = [\"a.example\"] }\n";
+        let reason = left(flat, ServiceFacts::default()).expect("left out");
+        assert!(reason.contains("no name rule"), "{reason}");
+        // `--network none` over a project that declares `own_ip`.
+        let flagged = ServiceFacts {
+            network_none: true,
+            ..ServiceFacts::default()
+        };
+        assert!(left(OPEN_BOX, flagged).is_some());
+        assert!(left(OPEN_BOX, ServiceFacts::default()).is_none());
+    }
+
+    #[test]
+    fn generated_grants_have_an_origin_in_the_report() {
+        let root = std::path::Path::new("/work/app");
+        // A `[secrets]` that only the box's own `uses` made is the project's.
+        let e = expand_uses(
+            "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"github\"] }\n",
+            "dev",
+        )
+        .unwrap();
+        assert_eq!(
+            e.report.principals(root)["secrets"],
+            [Principal::Project(root.to_path_buf())]
+        );
+        // One that only a loadout's service made is the loadout's.
+        let e = expand_with_loadouts(
+            OPEN_BOX,
+            vec![loadout(
+                "tool",
+                "[network]\nuses = [\"anthropic-oauth-token\"]\n",
+            )],
+            ServiceFacts::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            e.report.principals(root)["secrets"],
+            [Principal::Loadout("tool".into())]
         );
     }
 }

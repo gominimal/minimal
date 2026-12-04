@@ -1735,13 +1735,13 @@ fn check_service_rule(
     if entry.env != Some(grant) {
         return Ok(Vec::new());
     }
-    let same_form = rule.header.as_deref() == Some(header)
-        && rule.prefix.as_deref() == prefix
-        && rule.basic_auth.is_none();
+    // As `min secret list` reads a rule: hosts as the proxy reads them, and
+    // the header in any case.
+    let same_form = crate::cmd::secret::same_injection(rule, header, prefix);
     let foreign = rule.authorities.iter().any(|have| {
         !authorities
             .iter()
-            .any(|want| want.eq_ignore_ascii_case(have))
+            .any(|want| crate::cmd::secret::same_authority(have, want))
     });
     if !same_form || foreign {
         return Err(GrantNotDelivered::ServiceRuleDiffers {
@@ -1755,7 +1755,7 @@ fn check_service_rule(
             !rule
                 .authorities
                 .iter()
-                .any(|have| have.eq_ignore_ascii_case(want))
+                .any(|have| crate::cmd::secret::same_authority(have, want))
         })
         .map(|want| (*want).to_owned())
         .collect())
@@ -5813,6 +5813,7 @@ pub(crate) fn service_facts_for(
         proxy_serves: proxy_serves.unwrap_or_else(|| host_proxy_absence(global).is_none()),
         native_store_usable: store.check_available().is_ok(),
         box_zone_resolver: host_resolves_box_names(daemon_host_kind(global), network),
+        network_none: network == boxes::NetworkMode::NoNet,
     }
 }
 
@@ -6007,6 +6008,7 @@ pub(crate) fn check_project_with(
             tracing::warn!(hint = %hint, "the project's network keys use a legacy spelling");
         }
     }
+    let uses_layer = project_egress.uses_layer.clone();
     let mut egress =
         session_effective_egress(project_egress, egress, network.into(), &args.egress)?;
     // BOX-240, BOX-241: what the selected loadouts bring joins after the
@@ -6134,7 +6136,28 @@ pub(crate) fn check_project_with(
     // is, and not of the directory the command runs in.
     let approval_root = crate::cmd::project::resolve_upload_root_quiet(project)
         .unwrap_or_else(|_| project.to_path_buf());
-    approve_credentials(global, &approval_root, &project_secrets, can_ask)?;
+    let cannot_ask = if can_ask {
+        None
+    } else if prompts == ProjectPrompts::Dashboard {
+        Some(crate::credential_approval::CannotAsk::Dashboard)
+    } else if global.no_input {
+        Some(crate::credential_approval::CannotAsk::NoInput)
+    } else {
+        Some(crate::credential_approval::CannotAsk::NoTerminal)
+    };
+    let askers = grant_askers(
+        &project_secrets,
+        loadout_expansion.as_ref(),
+        uses_layer.as_deref(),
+        &project_secrets_table(project, entry),
+    );
+    approve_credentials(
+        global,
+        &approval_root,
+        &project_secrets,
+        cannot_ask,
+        &askers,
+    )?;
     Ok(ProjectChecks {
         policy,
         github_grants,
@@ -6151,7 +6174,8 @@ fn approve_credentials(
     global: &GlobalArgs,
     project: &camino::Utf8Path,
     secrets: &boxes::core::bep::SecretGrants,
-    can_ask: bool,
+    cannot_ask: Option<crate::credential_approval::CannotAsk>,
+    askers: &std::collections::BTreeMap<String, crate::credential_approval::Asker>,
 ) -> Result<(), anyhow::Error> {
     if secrets.is_empty() {
         return Ok(());
@@ -6171,12 +6195,109 @@ fn approve_credentials(
             policy_path: &policy_path,
             organization_path: organization,
         },
-        can_ask,
+        cannot_ask,
+        askers,
         &mut crate::credential_approval::ask_at_terminal,
         &mut |rule, error| {
             crate::credential_approval::report_unsaved(&policy_path, rule, error);
         },
     )
+}
+
+/// The approval of BEP-105 for the `[secrets]` of an expanded `spec` of a box
+/// the command creates outside the session path, such as a task box. The
+/// grants and the project root are read as the session path reads them, so a
+/// task cannot hold a credential that a session could not. `project` is where
+/// the command found the project.
+///
+/// # Errors
+///
+/// A `[secrets]` that does not parse, and the refusals of
+/// [`crate::credential_approval`].
+pub(crate) fn approve_spec_secrets(
+    global: &GlobalArgs,
+    project: &camino::Utf8Path,
+    spec: &toml::Table,
+) -> Result<(), anyhow::Error> {
+    let Some(secrets) = spec.get("secrets") else {
+        return Ok(());
+    };
+    let secrets: boxes::core::bep::SecretGrants =
+        boxes::core::bep::deserialize_project_secrets(secrets.clone()).map_err(|error| {
+            ProjectFileInvalid {
+                error: mfile::Error::Format(error),
+            }
+        })?;
+    let cannot_ask = if global.no_input {
+        Some(crate::credential_approval::CannotAsk::NoInput)
+    } else if !can_prompt_interactively() {
+        Some(crate::credential_approval::CannotAsk::NoTerminal)
+    } else {
+        None
+    };
+    let root = crate::cmd::project::resolve_upload_root_quiet(project)
+        .unwrap_or_else(|_| project.to_path_buf());
+    approve_credentials(
+        global,
+        &root,
+        &secrets,
+        cannot_ask,
+        &std::collections::BTreeMap::new(),
+    )
+}
+
+/// Who asked for each grant of `secrets`, for the approval's question and
+/// refusal (BEP-108): a service of the box's `uses`, a loadout's service with
+/// the hosts it adds, or the `[secrets]` table that declares it.
+fn grant_askers(
+    secrets: &boxes::core::bep::SecretGrants,
+    expansion: Option<&BoxEntryExpansion>,
+    uses_layer: Option<&str>,
+    declared: &str,
+) -> std::collections::BTreeMap<String, crate::credential_approval::Asker> {
+    use crate::credential_approval::Asker;
+    secrets
+        .keys()
+        .map(|variable| {
+            let derived = expansion.and_then(|e| {
+                e.derived_grants
+                    .iter()
+                    .find(|d| d.variable == *variable && !d.declared_instead)
+            });
+            let by_loadout = expansion.and_then(|e| {
+                e.loadout_services
+                    .iter()
+                    .find(|l| l.grant.as_deref() == Some(variable.as_str()))
+            });
+            let asker = if let Some(derived) = derived {
+                Asker {
+                    who: format!(
+                        "the service {}, which {} uses,",
+                        derived.service,
+                        uses_layer.unwrap_or(mfile::MFILE_NAME)
+                    ),
+                    ..Asker::default()
+                }
+            } else if let Some(l) = by_loadout {
+                Asker {
+                    who: format!(
+                        "the loadout {}, through its service {},",
+                        l.loadout, l.service
+                    ),
+                    loadout: Some(l.loadout.clone()),
+                    hosts: boxes::core::services::service(&l.service)
+                        .map(service_host_set)
+                        .unwrap_or_default(),
+                }
+            } else {
+                Asker {
+                    who: format!("{},", declared_in(declared)),
+                    ..Asker::default()
+                }
+            };
+            (variable.clone(), asker)
+        })
+        .collect()
 }
 
 /// The activation flow that bare `min` and `min session start` share.
@@ -6323,8 +6444,11 @@ pub(crate) async fn activate_box(
             // BOX-064, BOX-179: the gated loadouts again, whole, for the
             // selected-loadouts layer of the entry's expansion. The read
             // above already refused a missing or malformed one.
+            // BOX-244: the selection the checks and the mint read, and not a
+            // second read of the loadout files, so the stored spec holds the
+            // grants that were checked, approved and minted.
             let selected = SelectedLoadouts {
-                loadouts: loadouts::resolve_active_loadouts(selection, &cfg, global)?.loadouts,
+                loadouts: early_selected.loadouts.clone(),
                 ignore: Some(inputs.user_policy.vars().ignore().clone()),
                 // BOX-244: the facts check_project decided with.
                 service_facts,
@@ -9608,6 +9732,64 @@ mod tests {
         );
     }
 
+    // BEP-106: a project file cannot approve its own credential. Its
+    // `[credential-rules]` is ignored, so the creation is refused as if no rule
+    // spoke, and nothing is asked.
+    #[test]
+    fn project_file_cannot_approve_its_own_credential() {
+        let f = LoadoutCreate::new();
+        f.rule();
+        let base = "[sessions.dev]\nloadout_mode = \"open\"\n\
+                    network = { mode = \"own_ip\", egress = { allow_dns_hosts = [\"x.example\"] }, \
+                    bep = { steering = \"proxy_env\" } }\n";
+        for table in [
+            format!(
+                "[credential-rules]\nrules = [{{ project = {:?}, credential = {{ source = \"store\", \
+                 store = \"keychain\", id = \"anthropic-oauth-token\" }}, action = \"allow\" }}]\n",
+                f.root
+            ),
+            "[credential-rules]\naction_for_unspecified = \"allow\"\n".to_owned(),
+        ] {
+            std::fs::write(f.root.join(mfile::MFILE_NAME), format!("{base}\n{table}")).unwrap();
+            // No terminal and no `--no-input` answer: `check` never asks.
+            let err = f
+                .check(tool_loadout("[\"anthropic-oauth-token\"]"))
+                .unwrap_err();
+            let refused = err
+                .downcast_ref::<crate::credential_approval::CredentialRefusal>()
+                .unwrap_or_else(|| panic!("an approval refusal: {err:#}"));
+            assert_eq!(refused.exit_code(), 2, "{table}");
+        }
+    }
+
+    // BEP-105: a task box holds a credential only where a session box could.
+    #[test]
+    fn task_secrets_need_project_approval_like_a_session_box() {
+        let f = LoadoutCreate::new();
+        let spec: toml::Table = toml::from_str(
+            "[secrets.CLAUDE_CODE_OAUTH_TOKEN]\nsource = \"store\"\nstore = \"keychain\"\n\
+             id = \"anthropic-oauth-token\"\n",
+        )
+        .unwrap();
+        let global = crate::GlobalArgs {
+            config_dir: Some(f.config.path().to_path_buf()),
+            no_input: true,
+            ..Default::default()
+        };
+        let err = approve_spec_secrets(&global, &f.root, &spec).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::credential_approval::CredentialRefusal>()
+                .expect("an approval refusal")
+                .exit_code(),
+            2
+        );
+        // A spec with no `[secrets]` asks nothing.
+        approve_spec_secrets(&global, &f.root, &toml::Table::new()).unwrap();
+        // With the project approved, the task passes.
+        f.approve();
+        approve_spec_secrets(&global, &f.root, &spec).unwrap();
+    }
+
     #[test]
     fn loadout_grant_needs_project_approval_like_any_grant() {
         let f = LoadoutCreate::new();
@@ -9774,6 +9956,26 @@ mod tests {
         )]);
         let err = boxes::core::bep::require_sign_in(&github, false).expect_err("no sign-in");
         assert!(err.to_string().contains("`min auth login`"), "{err}");
+    }
+
+    // BEP-104: a rule is compared as `min secret list` compares it, so a
+    // header in another case and an explicit default port are the service's.
+    #[test]
+    fn derived_grant_reads_a_rule_as_secret_list_reads_it() {
+        let mut rules = service_rule(&["API.Anthropic.com:443"], Some("Bearer "));
+        rules.get_mut("anthropic-oauth-token").unwrap().header = Some("authorization".into());
+        let rule = &rules["anthropic-oauth-token"];
+        let missing = check_service_rule("CLAUDE_CODE_OAUTH_TOKEN", "anthropic-oauth-token", rule)
+            .expect("the same hosts and header in other spellings");
+        assert!(missing.is_empty(), "{missing:?}");
+        // Another port is another authority.
+        let other = service_rule(&["api.anthropic.com:8443"], Some("Bearer "));
+        check_service_rule(
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "anthropic-oauth-token",
+            &other["anthropic-oauth-token"],
+        )
+        .unwrap_err();
     }
 
     // BEP-104: a rule that lacks an authority of the service is used as

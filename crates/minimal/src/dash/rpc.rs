@@ -2087,6 +2087,55 @@ mod tests {
         assert_eq!(request.config.project_path.as_str(), sub.as_str());
     }
 
+    /// BEP-108: the dashboard cannot ask the approval question, so a create
+    /// whose credential no rule approves is refused with words that are true
+    /// there: it names `min dash`, and a next step that exists, and not a
+    /// missing terminal or `--no-input`.
+    #[test]
+    fn dashboard_refusal_for_an_unapproved_credential_names_the_dashboard() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(mfile::MFILE_NAME),
+            "[sessions.dev.network]\nmode = \"own_ip\"\n\
+             [sessions.dev.network.egress]\nallow_dns_hosts = [\"registry.npmjs.org\"]\n\
+             [sessions.dev.network.bep]\nsteering = \"proxy_env\"\n\
+             [sessions.dev.secrets.NPM_TOKEN]\nsource = \"store\"\n\
+             store = \"keychain\"\nid = \"npm-token\"\n",
+        )
+        .unwrap();
+        let config = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(config.path().join("minimal")).unwrap();
+        std::fs::write(
+            config.path().join("minimal/config.toml"),
+            "[secret-store-rules.npm-token]\nauthorities = [\"registry.npmjs.org\"]\n\
+             header = \"Authorization\"\nprefix = \"Bearer \"\n",
+        )
+        .unwrap();
+        let global = crate::GlobalArgs {
+            config_dir: Some(config.path().to_path_buf()),
+            ..Default::default()
+        };
+        let root = camino::Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).unwrap();
+        let mut args = crate::cli::ActivateArgs::unflagged();
+        let err = crate::check_project(
+            &global,
+            &mut args,
+            &root,
+            Some("dev"),
+            None,
+            (Vec::new(), None),
+            crate::ProjectPrompts::Dashboard,
+            &crate::EveryItemStore,
+            &crate::SelectedLoadouts::default(),
+        )
+        .expect_err("no rule approves the credential");
+        let text = format!("{err}");
+        assert!(text.contains("min dash cannot ask this question"), "{text}");
+        assert!(text.contains("min box start <entry>"), "{text}");
+        assert!(!text.contains("--no-input"), "{text}");
+        assert!(!text.contains("no terminal"), "{text}");
+    }
+
     /// A box created from `min dash` with the entry `dev` stores the spec,
     /// and the projection digest, that `min box start dev` stores for the
     /// same project, and the contribution carries the same expansion. The

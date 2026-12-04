@@ -292,18 +292,14 @@ pub enum ConfigError {
     },
     /// A rule in the user configuration sets `action`, which only the
     /// organization configuration supports (BEP-094).
-    #[error(
-        "`{path}` sets `action` in [secret-store-rules.{item}]. The user configuration does not \
-         support the key. Set the consent for {item} in the user policy file first, as a \
-         [credential-rules] rule that names the item and no project, and then remove the key \
-         from `{path}`. The consent of {item} then comes from the user policy file and from the \
-         organization configuration, and a consent of `ask` or `deny` in either applies."
-    )]
+    #[error("{}", user_action_text(.path, .item, *.action))]
     UserAction {
         /// The user configuration file.
         path: PathBuf,
         /// The item whose rule sets the key.
         item: String,
+        /// The consent the rule sets.
+        action: StoreAction,
     },
 }
 
@@ -331,6 +327,28 @@ pub fn read_config_file(path: &Path) -> Result<Config, ConfigError> {
     Ok(cfg)
 }
 
+/// What the refusal of `action` in a user rule tells the person. An `allow`
+/// asks nothing and no project-less `allow` rule exists, so its only remedy
+/// is to remove the key. An `ask` or a `deny` moves to the user policy file,
+/// where it applies when a box is created (BEP-094).
+fn user_action_text(path: &Path, item: &str, action: StoreAction) -> String {
+    let path = path.display();
+    match action {
+        StoreAction::Allow => format!(
+            "`{path}` sets `action = \"allow\"` in [secret-store-rules.{item}]. The user \
+             configuration does not support the key, and an allow asks nothing, so remove the \
+             key from `{path}`."
+        ),
+        StoreAction::Ask | StoreAction::Deny => format!(
+            "`{path}` sets `action` in [secret-store-rules.{item}]. The user configuration does \
+             not support the key. Set the consent for {item} in the user policy file first, as a \
+             [credential-rules] rule that names the item and no project, and then remove the \
+             key from `{path}`. A project-less `ask` or `deny` rule applies when a box is \
+             created, and so does an `ask` or `deny` in the organization configuration."
+        ),
+    }
+}
+
 /// Parse the user configuration at `path`, or return [`Config::default`] when
 /// the file doesn't exist. Any other read or parse failure
 /// propagates as [`ConfigError`]. A rule that sets `action` is refused
@@ -343,14 +361,15 @@ pub fn read_config_file(path: &Path) -> Result<Config, ConfigError> {
 /// permission or parse failures still surface.
 pub fn read_config_or_default(path: &Path) -> Result<Config, ConfigError> {
     let config = read_config_lenient(path)?;
-    if let Some((item, _)) = config
+    if let Some((item, action)) = config
         .secret_store_rules
         .iter()
-        .find(|(_, rule)| rule.action.is_some())
+        .find_map(|(item, rule)| rule.action.map(|action| (item, action)))
     {
         return Err(ConfigError::UserAction {
             path: path.to_path_buf(),
             item: item.clone(),
+            action,
         });
     }
     Ok(config)
@@ -1301,11 +1320,22 @@ mod tests {
         );
         let text = read_config_or_default(&user).unwrap_err().to_string();
         assert!(text.contains(&user.display().to_string()), "{text}");
-        assert!(text.contains("`action`"), "{text}");
+        assert!(text.contains("`action = \"allow\"`"), "{text}");
         assert!(text.contains("does not support the key"), "{text}");
+        // An allow has one remedy, and it is not a rule that would be refused.
+        assert!(text.contains("remove the key"), "{text}");
+        assert!(!text.contains("[credential-rules]"), "{text}");
+        // An ask or a deny moves to the user policy file, and applies at creation.
+        let ask = write_file(
+            dir.path(),
+            "ask.toml",
+            "[secret-store-rules.item]\nauthorities = [\"api.example.com\"]\n\
+             header = \"x-key\"\naction = \"ask\"\n",
+        );
+        let text = read_config_or_default(&ask).unwrap_err().to_string();
         assert!(text.contains("user policy file first"), "{text}");
         assert!(text.contains("then remove the key"), "{text}");
-        assert!(text.contains("`ask` or `deny` in either applies"), "{text}");
+        assert!(text.contains("applies when a box is created"), "{text}");
         // Every reader of the user configuration refuses it.
         read_config_parts(&user).unwrap_err();
         read_client_store_rules(&user, &dir.path().join("none.toml"), deny()).unwrap_err();

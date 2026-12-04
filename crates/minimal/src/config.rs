@@ -294,12 +294,10 @@ fn write_target_outside_within(
     organization: &Path,
     passes: usize,
 ) -> Result<PathBuf, anyhow::Error> {
-    let file = match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-        }
-        _ => path.to_path_buf(),
-    };
+    // The file the shared writer replaces (CFW-010): the end of any chain of
+    // links, a file that does not exist yet included. The snapshot, and so the
+    // rollback, name that file and never the link.
+    let file = crate::client_file::target_of(path);
     // A relative path is made absolute first, so a leading `..` past a
     // missing directory is applied to the working directory and not lost.
     let absolute = std::path::absolute(&file).map_err(|error| {

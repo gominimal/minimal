@@ -946,6 +946,18 @@ pub(crate) fn expand_with_store_rules(
     Ok((expansion, Some(rules)))
 }
 
+/// Something a selected loadout brought that the box left out, with the
+/// reason (BCLI-088).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct LeftOut {
+    /// The loadout that brought it.
+    loadout: String,
+    /// What was left out: a service, or the loadout's egress lists.
+    what: String,
+    /// Why the box left it out.
+    reason: String,
+}
+
 /// An entry's expanded spec, the source of each value, and the proxy rows
 /// of an entry with a credentialed upstream.
 struct EntrySpec {
@@ -958,6 +970,9 @@ struct EntrySpec {
     /// A value from `[upstream]`, a built-in type's defaults or a flag has
     /// none.
     principals: std::collections::BTreeMap<String, Vec<mfile::expand::Principal>>,
+    /// What a selected loadout brought that the box left out, and why
+    /// (BOX-241, BCLI-088). The spec holds none of it.
+    left_out: Vec<LeftOut>,
     proxy_rows: Vec<String>,
     /// The names of the loadouts `min box start` selects for the entry, in
     /// the order it applies them, for a task entry too. Empty for a sealed
@@ -1003,6 +1018,13 @@ fn entry_spec(
                 } else {
                     writeln!(text, "# Loadouts: {}.", loadouts.join(", "))?;
                 }
+            }
+            for left in &rendered.left_out {
+                writeln!(
+                    text,
+                    "# Left out: {} of the loadout {}: {}.",
+                    left.what, left.loadout, left.reason
+                )?;
             }
             write_toml(&rendered.spec, &rendered.sources, &mut text)?;
             if !rendered.proxy_rows.is_empty() {
@@ -1064,6 +1086,12 @@ fn entry_spec(
                         (key.clone(), list)
                     })
                     .collect();
+            // BCLI-088: what a loadout brought that the box left out, and why.
+            doc.insert(
+                "left_out".to_owned(),
+                serde_json_lenient::to_value(&rendered.left_out)
+                    .context("Cannot encode what the box left out")?,
+            );
             doc.insert(
                 "principals".to_owned(),
                 serde_json_lenient::to_value(&principals)
@@ -1275,6 +1303,7 @@ fn expand_entry(
     // gate did, and with this process's value of each `inherit` name
     // (BOX-183, BOX-184).
     layers.loadouts = loadout_layers;
+    layers.service_facts = selected.service_facts;
     (layers.type_defaults, layers.type_constraints) = crate::entry_type_layers(&doc, entry);
     layers.host_vars = mfile::expand::inherited_var_names(entry, &layers)
         .into_iter()
@@ -1481,6 +1510,39 @@ fn expand_entry(
             project_egress.uses_layer,
         )
     };
+    // BCLI-088: what a loadout brought and the box left out, with the reason.
+    let mut left_out: Vec<LeftOut> = loadout_services
+        .iter()
+        .filter_map(|service| {
+            service.left_out.as_ref().map(|reason| LeftOut {
+                loadout: service.loadout.clone(),
+                what: format!("the service {}", service.service),
+                reason: reason.clone(),
+            })
+        })
+        .collect();
+    let no_network = overrides.egress.deny_all_egress || mode == boxes::NetworkMode::NoNet;
+    for listed in &loadout_network {
+        let (hosts, subnets) = (
+            !listed.allow_dns_hosts.is_empty(),
+            !listed.allow_subnets.is_empty(),
+        );
+        if no_network && (hosts || subnets) {
+            left_out.push(LeftOut {
+                loadout: listed.loadout.clone(),
+                what: "its egress lists".to_owned(),
+                reason: "the box has no network, or the command carries --deny-all-egress"
+                    .to_owned(),
+            });
+        } else if mode == boxes::NetworkMode::HostNet && hosts {
+            left_out.push(LeftOut {
+                loadout: listed.loadout.clone(),
+                what: "its egress hostnames".to_owned(),
+                reason: "a host_ip box can declare no name rule, so only the subnets join"
+                    .to_owned(),
+            });
+        }
+    }
     let mut network = spec
         .get("network")
         .and_then(toml::Value::as_table)
@@ -1680,6 +1742,7 @@ fn expand_entry(
             spec,
             sources,
             principals,
+            left_out,
             proxy_rows: Vec::new(),
             loadouts,
             secret_name_warnings,
@@ -1731,6 +1794,7 @@ fn expand_entry(
         spec,
         sources,
         principals,
+        left_out,
         proxy_rows: rows_text,
         loadouts,
         secret_name_warnings,

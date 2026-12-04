@@ -1761,6 +1761,13 @@ pub(crate) async fn run_entry(
     // Interim until #3679: with no root certificate, the daemon refuses a
     // brokered task secret also where a proxy serves boxes.
     refuse_unserved_broker_secrets(request.spec.as_ref(), || crate::host_proxy_absence(global))?;
+    // BEP-105, BEP-108: a task box holds a `[secrets]` credential only in a
+    // project the user approved for it, as a session box does. The checks that
+    // the box can hold the credential at all come first, so nobody is asked to
+    // approve one that is then refused.
+    if let Some(expanded) = &expanded {
+        crate::approve_spec_secrets(global, &upload_root, &expanded.spec)?;
+    }
 
     // Loadouts and user policy, resolved before the daemon connection so a
     // broken loadout fails loudly client-side, and through the same shared

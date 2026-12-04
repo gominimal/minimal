@@ -88,19 +88,36 @@ impl std::error::Error for WriteError {}
 /// path it names.
 #[must_use]
 pub fn target_of(path: &Path) -> PathBuf {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path)
-            .or_else(|_| {
-                let link = std::fs::read_link(path)?;
-                Ok::<_, std::io::Error>(match path.parent() {
-                    Some(dir) => dir.join(link),
-                    None => link,
-                })
-            })
-            .unwrap_or_else(|_| path.to_path_buf()),
-        _ => path.to_path_buf(),
+    // A link that resolves all the way gives the file it ends at.
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+        && let Ok(real) = std::fs::canonicalize(path)
+    {
+        return real;
     }
+    // A link to a file that does not exist yet: follow every hop, up to a
+    // bound, so the write creates the file the last link names. A path that
+    // is no link, or a chain that runs out of bound, is returned as it
+    // stands; [`replace`] refuses the second, and never replaces a link.
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_LINK_HOPS {
+        let is_link =
+            std::fs::symlink_metadata(&current).is_ok_and(|meta| meta.file_type().is_symlink());
+        if !is_link {
+            return current;
+        }
+        let Ok(link) = std::fs::read_link(&current) else {
+            return current;
+        };
+        current = match current.parent() {
+            Some(dir) => dir.join(link),
+            None => link,
+        };
+    }
+    current
 }
+
+/// How many links [`target_of`] follows before it stops.
+const MAX_LINK_HOPS: usize = 40;
 
 /// The folder a file at `path` is created in. A bare file name lives in the
 /// current directory.
@@ -217,6 +234,15 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<(), WriteError> {
         cause,
     };
     let target = target_of(path);
+    // CFW-010: a write goes to the file at the end of a link and keeps the
+    // link. A chain too long to follow ends on a link, and replacing it would
+    // drop the link, so it is refused.
+    if std::fs::symlink_metadata(&target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(failed(format!(
+            "it is a chain of more than {MAX_LINK_HOPS} links, and min cannot tell which file \
+             it names"
+        )));
+    }
     let folder = folder_of(&target);
     std::fs::create_dir_all(folder)
         .map_err(|e| failed(format!("create the folder `{}`: {e}", folder.display())))?;
@@ -390,12 +416,22 @@ pub fn defer(report: &Report) {
 /// Print every deferred report on standard error, once the attach has ended
 /// by exit or detach (CFW-012). Returns how many were printed.
 pub fn flush_deferred() -> usize {
+    flush_deferred_into(&mut std::io::stderr())
+}
+
+/// [`flush_deferred`], writing to `out`. A command that fails before its
+/// attach ends in the failure printer, which prints what was deferred beside
+/// the error, so a saved answer that did not save still shows its lines.
+pub fn flush_deferred_into(out: &mut dyn std::io::Write) -> usize {
     let held = DEFERRED
         .lock()
         .map(|mut held| std::mem::take(&mut *held))
         .unwrap_or_default();
     for text in &held {
-        eprintln!("{text}");
+        // A stream that cannot be written has nowhere else for the rest to go.
+        if writeln!(out, "{text}").is_err() {
+            break;
+        }
     }
     held.len()
 }
@@ -433,6 +469,14 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    /// The deferred reports and the failed-write flag are one queue for the
+    /// process, so the tests that use them take turns.
+    fn queue_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     fn read_only(path: &Path) {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444)).unwrap();
@@ -641,6 +685,7 @@ mod tests {
 
     #[test]
     fn failed_client_file_write_prints_path_cause_and_lines() {
+        let _queue = queue_lock();
         let report = Report::remove(
             WriteError::Failed {
                 path: PathBuf::from("/c/config.toml"),
@@ -674,6 +719,7 @@ mod tests {
 
     #[test]
     fn attach_prints_client_file_lines_after_shell_exits() {
+        let _queue = queue_lock();
         // Drain anything another test deferred, then defer one report.
         flush_deferred();
         let report = Report::add(
@@ -694,6 +740,7 @@ mod tests {
 
     #[test]
     fn failed_client_file_write_exits_nonzero() {
+        let _queue = queue_lock();
         flush_deferred();
         defer(&Report::add(
             WriteError::Failed {
@@ -705,5 +752,68 @@ mod tests {
         assert!(finish_after_attach(Ok(())).is_err());
         // The flag is spent: the next command starts clean.
         finish_after_attach(Ok(())).unwrap();
+    }
+
+    #[test]
+    fn deferred_lines_print_beside_a_failure() {
+        let _queue = queue_lock();
+        flush_deferred();
+        defer(&Report::add(
+            WriteError::Failed {
+                path: "/tmp/user_policy.toml".into(),
+                cause: "disk full".into(),
+            },
+            vec!["[credential-rules]".into()],
+        ));
+        let mut out = Vec::new();
+        assert_eq!(flush_deferred_into(&mut out), 1);
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("/tmp/user_policy.toml"), "{text}");
+        assert!(text.contains("[credential-rules]"), "{text}");
+        assert!(!has_deferred());
+        // The failed-write flag is read and cleared by the attach path only.
+        drop(finish_after_attach(Ok(())));
+    }
+
+    #[test]
+    fn target_of_follows_every_hop_to_a_file_that_does_not_exist_yet() {
+        let dir = TempDir::new().unwrap();
+        let real = dir.path().join("real.toml");
+        let mid = dir.path().join("mid.toml");
+        let first = dir.path().join("first.toml");
+        std::os::unix::fs::symlink(&real, &mid).unwrap();
+        std::os::unix::fs::symlink(&mid, &first).unwrap();
+        assert_eq!(target_of(&first), real);
+        // A write through the chain creates the last file and keeps the links.
+        replace(&first, b"x\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "x\n");
+        assert!(
+            std::fs::symlink_metadata(&first)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::symlink_metadata(&mid)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // A chain too long to follow is refused, and no link is replaced.
+        let mut previous = dir.path().join("loop0.toml");
+        let start = previous.clone();
+        for i in 1..=(MAX_LINK_HOPS + 2) {
+            let next = dir.path().join(format!("loop{i}.toml"));
+            std::os::unix::fs::symlink(&next, &previous).unwrap();
+            previous = next;
+        }
+        let err = replace(&start, b"x").expect_err("too many links");
+        assert!(matches!(err, WriteError::Failed { .. }), "{err}");
+        assert!(
+            std::fs::symlink_metadata(&start)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 }
