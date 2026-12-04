@@ -1009,7 +1009,7 @@ Setting secrets
   - WHEN the encrypted file store makes its key THE SYSTEM SHALL seal the key with the host's TPM 2.0 and keep only the sealed key on disk where the user can use the TPM, and otherwise keep the key in a file that only the user can read.
     tier:   T0
     verify: cargo nextest run -p bep the_backend_follows_the_held_key_and_then_the_tpm
-    <!-- event-driven; the sealed key is a sealed data object of the owner hierarchy, fixed to that TPM and exempt from dictionary-attack lockout, as a TPM key of BEP-088 is; the key is shorter than the largest sealed data object; `just test-tpm-seal` proves the seal against `swtpm` (`the_tpm_seals_the_store_key_and_opens_it_after_a_restart`, `a_copy_of_the_store_does_not_open_on_another_tpm`); a TPM-sealed key makes a copy of the home directory useless on another machine, and does not stop a program running as the user, which can ask the TPM too; a key in a file protects only an item file that leaves the host without the key file; a TPM whose device the user cannot open counts as no TPM, and so does a TPM whose owner hierarchy has an authorization, which the system has no way to take, as BEP-088 records for the proxy's keys; `a_tpm_with_an_owner_password_is_one_minimal_cannot_use` proves that case against `swtpm`; only a new store takes that path, and a store whose key the TPM sealed never falls back -->
+    <!-- event-driven; the sealed key is a sealed data object of the owner hierarchy, fixed to that TPM and exempt from dictionary-attack lockout, as a TPM key of BEP-088 is; the key is shorter than the largest sealed data object; `just test-tpm-seal` proves the seal against `swtpm` (`the_tpm_seals_the_store_key_and_opens_it_after_a_restart`, `a_copy_of_the_store_does_not_open_on_another_tpm`); a TPM-sealed key makes a copy of the home directory useless on another machine, and does not stop a program running as the user, which can ask the TPM too; a key in a file protects only an item file that leaves the host without the key file; the parent of the sealed object is the TPM's persistent storage key at handle `0x81000001` where the TPM keeps a usable one there, and otherwise the storage key derived under the owner hierarchy; the sealed key records which parent sealed it and the persistent key's name, and is unsealed under that parent alone, so a persistent key that is gone or replaced is an error and never a reason to make a key in a file; a key sealed before the parent was recorded is one under the derived key; `a_persistent_storage_key_seals_the_store_key_with_an_owner_password`, `a_store_whose_persistent_parent_is_gone_or_changed_is_refused` and `a_key_sealed_before_its_parent_was_recorded_still_opens` prove these against `swtpm`; a TPM whose device the user cannot open counts as no TPM, and so does a TPM with no usable persistent storage key whose owner hierarchy has an authorization, which the system has no way to take, as BEP-088 records for the proxy's keys; `a_tpm_with_an_owner_password_is_one_minimal_cannot_use` proves that case against `swtpm`; only a new store takes that path, and a store whose key the TPM sealed never falls back; `min finalize-install --tpm` adds the user to the group of the TPM device, and `min finalize-install` without the flag does not, because that group lets every program of the user send the TPM any command, clearing it among them where its hierarchies have no password -->
   - WHILE the encrypted file store holds a key THE SYSTEM SHALL use that key where it is held, and never make another key.
     tier:   T0
     verify: cargo nextest run -p bep a_tpm_sealed_key_is_kept_when_the_tpm_does_not_open_it
@@ -1482,6 +1482,35 @@ sessions keep each item in an encrypted file, under one key (BEP-091).
 The host's TPM seals that key where the user can use the TPM. Elsewhere the key
 is in a file that only the user reads. The commands and the log say which of
 the two it is.
+
+This departs from the architecture of record for this one case. The
+architecture names Secret Service as the native store on Linux. It keeps the
+GitHub sign-in in a host keychain item and in no file. The owner chose on
+2026-12-03 to keep the automatic fallback. Secret Service stays first wherever
+a session can use it. Items go to the encrypted file store only in a session
+with no Secret Service, and the GitHub sign-in is one of them. No question comes
+before the store makes a key in a file. A question stops a script or an SSH
+command that has nobody to answer it. On such a host, only the answer that
+lets the command work is useful. The command's output and the log say where
+the key is instead.
+
+A TPM can keep a persistent storage key at handle `0x81000001`, as one that
+`systemd` or an administrator set up does. Where that key is usable, the TPM
+seals the store's key under it. Because that key works without the owner
+authorization, a TPM whose owner hierarchy has a password still seals the
+key. Otherwise the store derives its own storage key under the owner
+hierarchy, as the proxy does for its keys. The sealed key records its parent,
+and each unseal uses it. When the parent is gone, the unseal fails and the
+sealed key stays.
+
+The user can use the TPM only as a member of the group of its device. We
+made that membership a step of `min finalize-install --tpm`, and left it out
+of `min finalize-install`. The group lets every program of the user send the
+TPM any command. A TPM can have no owner or lockout password. On such a TPM,
+that includes clearing it, which destroys other keys sealed to it. A
+disk-unlock binding is one such key. The membership gains a home directory
+that does not decrypt on another machine. For a person who ran the command
+for box names or KVM, that gain does not outweigh the cost.
 
 Each case protects something different, and the documents say so. A key that
 the TPM seals makes a copy of the home directory useless on another machine. It
