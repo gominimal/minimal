@@ -526,8 +526,9 @@ depends on its type's built-in root:
 - A type whose root is `session` starts with `min session start <entry>` or
   `min box start <entry>`.
 - A type whose root is `task` runs with `min task run <entry>` or
-  `min box start <entry>`. Its entries take `env_vars` and `patches` from the
-  entry, not from the type's `defaults`.
+  `min box start <entry>`. Set its `env_vars` and `patches` on the entry. A
+  type whose `defaults`, or whose `[defaults.<type>]`, sets either key fails
+  to run with exit code 3, and the error names the key and the table.
 
 `min type list` lists the types the project can use, and `min type show
 <name>` shows one type's chain, defaults and constraints. `min box spec

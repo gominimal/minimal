@@ -86,8 +86,9 @@ its chain:
 | `session` | `min session start <entry>` or `min box start <entry>` |
 | `task` | `min task run <entry>` or `min box start <entry>` |
 
-An entry of a type whose root is `task` takes `env_vars` and `patches` from
-the entry, not from the type's `defaults`.
+An entry of a type whose root is `task` sets its `env_vars` and `patches`
+itself. If the type's `defaults` set either key, `min task run` refuses the
+entry with exit code 3 and names the key and the table.
 
 The [`[box_types.<name>]` reference](../reference/minimal-dot-toml.md#box-types)
 lists every key and rule.
