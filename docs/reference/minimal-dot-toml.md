@@ -133,10 +133,12 @@ RUST_LOG = "info"
 [defaults.session.env_vars]
 RUST_LOG = "debug"   # sessions get debug, and every other entry gets info
 
-[tasks.test]
-exec = "cargo test"
-env_vars.RUST_BACKTRACE = "1"   # this task gets RUST_LOG too
+[sessions.web.env_vars]
+RUST_BACKTRACE = "1"   # this session gets RUST_LOG = "debug" too
 ```
+
+A task takes its `env_vars` from its own entry table, as
+[tasks](./tasks.md) says.
 
 `env_vars` is the key that sets variables, in `minimal.toml` and in a
 loadout file. Release 0.8 reads the 0.7 keys `vars` and `vars_lenient` as
@@ -184,8 +186,7 @@ with no `egress` already reaches every name, so `uses` adds nothing to it. A
 service. A name that is not a service fails with exit code 3, and the error
 lists the services. The box's spec never holds `uses`. `min box spec` shows
 each host a service added and names the service. `uses` adds the service's
-hosts only. It does not deliver the service's secret yet, so a `[secrets]`
-entry still declares it (gominimal/inbox#1328).
+hosts only. Declare the service's secret in `[secrets]`.
 
 ```toml
 [sessions.agent.network]
@@ -388,8 +389,6 @@ tables is a shorter way to write `[boxes.<name>]` with its `type` set:
 |---|---|
 | `[sessions.<name>]` | `[boxes.<name>]` with `type = "session"` |
 | `[tasks.<name>]` | `[boxes.<name>]` with `type = "task"` |
-| `[agents.<name>]` | `[boxes.<name>]` with `type = "agent"` |
-| `[services.<name>]` | `[boxes.<name>]` with `type = "service"` |
 
 This release starts a box only from an entry whose type is `session` or
 `task`, or a `[box_types]` type that extends one of them. An entry of a
@@ -419,8 +418,7 @@ in the same way as a `[tasks.<name>]` entry. It sets one action key, such as
 does not read as a task, fails with exit code 3.
 A `[tasks.<name>]` entry always has the type `task`, so an entry of a type
 that extends `task` is declared as `[boxes.<name>]`.
-`min session start` starts only session entries. It refuses an entry from
-`[agents.<name>]` or `[services.<name>]` with exit code 4.
+`min session start` starts only session entries.
 
 An entry name is 1 to 63 lowercase letters, digits, or hyphens, and does not
 start or end with a hyphen. Each name is used once in the file, whichever
