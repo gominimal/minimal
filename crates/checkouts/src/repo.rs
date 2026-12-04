@@ -276,7 +276,13 @@ impl Repo {
     /// Runs a git command in the bare repository directory, behind
     /// [`GIT_SEC_ARGS`].
     fn run_git_bare(&self, args: Vec<&str>) -> Result<Output, Error> {
-        trace!("Running bare git command: git {:?}", &args.join(" "));
+        // The subcommand and a count, not the arguments: a remote's URL can
+        // carry a credential, and a log line gets only the list scrub.
+        trace!(
+            "Running bare git command: git {} ({} arguments)",
+            args.first().copied().unwrap_or_default(),
+            args.len()
+        );
 
         let output = Command::new("git")
             .args(GIT_SEC_ARGS)
@@ -307,7 +313,11 @@ impl Repo {
         checkout: P,
         args: Vec<&str>,
     ) -> Result<Output, Error> {
-        trace!("Running worktree git command: git {}", args.join(" "));
+        trace!(
+            "Running worktree git command: git {} ({} arguments)",
+            args.first().copied().unwrap_or_default(),
+            args.len()
+        );
 
         let output = Command::new("git")
             .args(GIT_SEC_ARGS)

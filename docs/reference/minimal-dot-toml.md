@@ -137,10 +137,10 @@ exec = "cargo test"
 env_vars.RUST_BACKTRACE = "1"   # this task gets RUST_LOG too
 ```
 
-`env_vars` is the only key that sets variables, in `minimal.toml` and in a
-loadout file. A table that sets `vars` or `vars_lenient` fails with exit
-code 3, and the error names the file, the table and the key. Move the
-variables to `env_vars`. A name in `env_vars` holds only ASCII letters,
+`env_vars` is the key that sets variables, in `minimal.toml` and in a
+loadout file. Release 0.8 reads the 0.7 keys `vars` and `vars_lenient` as
+`env_vars`, with a hint. See [Legacy tables](#legacy). A name in
+`env_vars` holds only ASCII letters,
 digits and `_`, and does not start with a digit. Any other name fails with
 exit code 3 in the same way.
 
@@ -168,6 +168,28 @@ mode = "none"
 [sessions.web.network]
 mode = "host_ip"   # without this mode, the egress below fails with exit code 3
 egress = { allow_dns_hosts = ["registry.npmjs.org"] }
+```
+
+`network.uses` names services of the Service Library, such as
+`uses = ["github", "claude-code"]`. The table under `min secret set` in the
+[`min` reference](cli-min.md) lists the services and their hosts. `uses`
+merges like the other `network` keys: a place that sets it replaces the list
+it inherits, and `uses = []` drops that list. After every place and every
+start flag apply, `min` adds each host of each service in the list to
+`egress.allow_dns_hosts`, unless the list already holds it. A `host_ip` box
+with no `egress` already reaches every name, so `uses` adds nothing to it. A
+`host_ip` box with an `egress` gets the hosts as if you listed them.
+`--deny-all-egress` and `--network none` leave out the hosts of every
+service. A name that is not a service fails with exit code 3, and the error
+lists the services. The box's spec never holds `uses`. `min box spec` shows
+each host a service added and names the service. `uses` adds the service's
+hosts only. It does not deliver the service's secret yet, so a `[secrets]`
+entry still declares it (gominimal/inbox#1328).
+
+```toml
+[sessions.agent.network]
+mode = "own_ip"
+uses = ["claude-code", "github"]
 ```
 
 ```toml
@@ -317,10 +339,22 @@ tables is a shorter way to write `[boxes.<name>]` with its `type` set:
 | `[services.<name>]` | `[boxes.<name>]` with `type = "service"` |
 
 This release starts a box only from an entry whose type is `session` or
-`task`. `min box start` refuses any other entry with exit code 2. This
-includes an entry of a project type that extends `session` or `task`.
+`task`, or a `[box_types]` type that extends one of them. An entry of a
+`[box_types]` type starts as the type it extends, and its box takes the
+type's `defaults`, its `network` among them. So `min session start` and
+`min box start` start an entry whose type extends `session`.
+`min box start` refuses an entry of another built-in type, or of a type
+that extends one, with exit code 2. An entry whose type does not resolve,
+or that has no `type`, is invalid configuration: a start refuses it with
+exit code 3. A `[box_types]` type that does not resolve also refuses the
+start of an entry of any other `[box_types]` type with exit code 3. An
+entry of type `session` or `task` still starts when the start names it. A
+start that names no entry and has to count the entries refuses on the broken
+one.
 `min box start` also refuses a `[boxes.<name>]` entry with `type = "task"`
-with exit code 2. Declare that task in `[tasks.<name>]` instead.
+with exit code 2. Declare that task in `[tasks.<name>]` instead. A
+`[boxes.<name>]` entry of a type that extends `task` is refused the same
+way, and cannot be declared in `[tasks.<name>]`, so it cannot start yet.
 `min session start` starts only session entries. It refuses an entry from
 `[agents.<name>]` or `[services.<name>]` with exit code 4.
 
@@ -495,7 +529,7 @@ Minimal holds is older than `minimum_version`.
 
 ### Legacy tables {#legacy}
 
-Release 0.8 reads three older spellings, each as its new place. Each
+Release 0.8 reads these older spellings, each as its new place. Each
 time Minimal reads one, it prints a hint that names the change to make.
 Release 0.9.0 and later refuse each of them with exit code 3 and the same
 hint.
@@ -505,6 +539,20 @@ hint.
 | `[session]` | [`[defaults.session]`](#session) |
 | `state_key` and `profile` under `[defaults]` | the same keys under [`[defaults.task]`](#defaults) |
 | `[params]` | [`[args]`](#args) |
+| `vars`, a table of variables, in any table that sets variables | `env_vars` in the same table |
+| `vars_lenient`, a list of `{ name, value }` entries, in any table that sets variables | each entry as `<name> = <value>` in `env_vars` of the same table |
+
+The hint for `vars` or `vars_lenient` names the table, such as
+`[sessions.dev]`. A loadout file reads its `vars` and `vars_lenient` the
+same way, and its hint names the loadout file. See
+[Loadouts](./loadouts.md#retired-var-keys).
+
+A name that `env_vars` and `vars` in one table both set must have one
+value. Two different values fail with exit code 3, and the error names the
+table and the variable. A `vars_lenient` name that is not POSIX-shaped,
+such as `A-B`, fails as the same name in `env_vars` fails. Rename the
+variable to a POSIX-shaped name, such as `A_B`. Then update each script
+and file that reads the old name.
 
 `profile` is deprecated. A task's own `args` key is not a legacy spelling,
 and it keeps its meaning.

@@ -1065,7 +1065,7 @@ EOF
     want_err "darwin: the remedy keeps the lo0 aliases while a VM is running" \
         grep -q "^ifconfig " "$remedy_calls"
     case "$_vm_err" in
-        *"the loopback IPs boxes use stay on lo0 while a VM is running"*) _vm_said=1 ;;
+        *"a VM is running, so the loopback IPs boxes use stay on lo0"*) _vm_said=1 ;;
         *) _vm_said=0 ;;
     esac
     check 1 "$_vm_said" "darwin: the remedy says the aliases stay while a VM is running"
@@ -2701,7 +2701,7 @@ case_uninstall() {
     run u5_plain "$HU5" --uninstall
     want_ok "plain uninstall leaves the build cache (R8.2)" test -f "$stray"
     run u5_reinstall "$HU5"
-    run u5_purge "$HU5" --uninstall --purge
+    run u5_purge "$HU5" --uninstall --purge --yes
     check 0 "$rc" "uninstall --purge exits 0"
     want_err "purge removes the cache tree (R8.2)" test -e "$HU5/xdg-cache/minimal"
     want_err "purge removes the data tree (R8.2)" test -e "$HU5/xdg-data/minimal"
@@ -2726,7 +2726,7 @@ case_uninstall() {
     want_ok "darwin: dry-run names the platform cache tree" \
         grep -qF "would purge $HU5D/Library/Caches/minimal" "$OUT"
     want_ok "darwin: dry-run keeps the platform cache tree" test -f "$mac_stray"
-    run u5d_purge "$HU5D" --uninstall --purge
+    run u5d_purge "$HU5D" --uninstall --purge --yes
     check 0 "$rc" "darwin: uninstall --purge exits 0"
     want_err "darwin: purge removes ~/Library/Caches/minimal (R8.2)" \
         test -e "$HU5D/Library/Caches/minimal"
@@ -2748,7 +2748,7 @@ case_uninstall() {
     _u5r_cwd="$(pwd)"
     cd "$HU5R" || exit 1
     CACHE_HOME=rel-cache
-    run u5r_purge "$HU5R" --uninstall --purge
+    run u5r_purge "$HU5R" --uninstall --purge --yes
     CACHE_HOME=
     cd "$_u5r_cwd" || exit 1
     check 0 "$rc" "relative XDG_CACHE_HOME: uninstall --purge exits 0"
@@ -2984,6 +2984,110 @@ case_uninstall() {
     want_err "an unreachable daemon is not asked about" grep -q "Continue?" "$OUT"
     want_err "no version probe fires without a server line" \
         grep -q "stopping a daemon still running" "$OUT"
+
+    # #3912 / R8.2 — --purge deletes every box with the state tree, so it
+    # lists the trees and asks on the terminal. Without a terminal it refuses
+    # unless --yes answers. A refusal or a "no" removes nothing.
+    HP1="$root/hp1"; mkdir -p "$HP1"
+    run p1_install "$HP1"
+    check 0 "$rc" "purge: seed install exits 0"
+    mkdir -p "$HP1/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HP1/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run p1_notty "$HP1" --uninstall --purge
+    check 1 "$rc" "purge: no terminal and no --yes is refused (R8.2)"
+    want_ok "purge: the refusal names --yes (R8.2)" \
+        grep -qxF "there is no terminal to confirm on; run again with --yes to delete them." "$OUT"
+    want_ok "purge: the refusal says nothing was removed (R8.2)" grep -q "aborted: nothing was removed" "$OUT"
+    want_ok "purge: it says it deletes every box (R8.2)" \
+        grep -qxF -- "--purge deletes every box and its files, and these directories:" "$OUT"
+    want_ok "purge: it lists the state tree (R8.2)" grep -qxF "      ~/xdg-state/minimal" "$OUT"
+    want_ok "purge: a refusal keeps min (R8.2)" test -e "$HP1/bin/min"
+    want_ok "purge: a refusal keeps the box state (R8.2)" \
+        test -f "$HP1/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+
+    printf 'n\n' >"$root/tty-purge-n"
+    TTY_FILE="$root/tty-purge-n"
+    run p1_no "$HP1" --uninstall --purge
+    TTY_FILE=
+    check 1 "$rc" "purge: answering no aborts (R8.2)"
+    want_ok "purge: it asks (R8.2)" grep -qF "Delete every box and these directories? [y/N]" "$OUT"
+    want_ok "purge: a no keeps the box state (R8.2)" \
+        test -f "$HP1/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    want_ok "purge: a no keeps min (R8.2)" test -e "$HP1/bin/min"
+
+    printf 'y\n' >"$root/tty-purge-y"
+    TTY_FILE="$root/tty-purge-y"
+    run p1_yes "$HP1" --uninstall --purge
+    TTY_FILE=
+    check 0 "$rc" "purge: answering yes purges (R8.2)"
+    want_err "purge: the state tree is gone (R8.2)" test -e "$HP1/xdg-state/minimal"
+    want_ok "purge: each removed tree is printed (R8.2)" grep -qxF "  purged ~/xdg-state/minimal" "$OUT"
+    _p1_listed="$(sed -n 's/^      \(~.*\)$/\1/p' "$OUT" | sort)"
+    _p1_purged="$(sed -n 's/^  purged //p' "$OUT" | sort)"
+    check "$_p1_listed" "$_p1_purged" "purge: it deletes exactly the trees it listed (R8.2)"
+
+    HP2="$root/hp2"; mkdir -p "$HP2"
+    run p2_install "$HP2"
+    run p2_yes "$HP2" --uninstall --purge --yes
+    check 0 "$rc" "purge: --yes purges without a terminal (R8.2)"
+    want_err "purge: --yes asks nothing (R8.2)" grep -q "Delete every box" "$OUT"
+    want_ok "purge: --yes still lists the trees (R8.2)" grep -qxF "      ~/xdg-state/minimal" "$OUT"
+    want_err "purge: --yes removes the state tree (R8.2)" test -e "$HP2/xdg-state/minimal"
+
+    # A purge root with a line break in it would read back as two paths, and
+    # the first here is outside the minimal-owned tree. --purge refuses
+    # before it asks or stops anything, and removes nothing.
+    HP2N="$root/hp2n"; mkdir -p "$HP2N"
+    run p2n_install "$HP2N"
+    check 0 "$rc" "purge: seed install for the line-break case exits 0"
+    mkdir -p "$HP2N/keep" "$HP2N/cache/minimal"
+    printf 'not ours\n' >"$HP2N/keep/file"
+    CACHE_HOME="$(printf '%s/keep\n%s/cache' "$HP2N" "$HP2N")"
+    run p2n_yes "$HP2N" --uninstall --purge --yes
+    CACHE_HOME=
+    check 1 "$rc" "purge: a root with a line break is refused (R8.2)"
+    want_ok "purge: the refusal names the directory (R8.2)" \
+        grep -qxF "uninstall: the path of the Minimal cache directory has a line break in it, so --purge cannot list it safely." "$OUT"
+    want_ok "purge: the refusal names the variables (R8.2)" \
+        grep -qxF "Set XDG_CACHE_HOME and HOME to paths without a line break, then run the uninstall again." "$OUT"
+    want_ok "purge: the line-break refusal says nothing was removed (R8.2)" \
+        grep -q "aborted: nothing was removed" "$OUT"
+    want_ok "purge: the line-break refusal keeps the other directory (R8.2)" test -f "$HP2N/keep/file"
+    want_ok "purge: the line-break refusal keeps min (R8.2)" test -e "$HP2N/bin/min"
+    want_ok "purge: the line-break refusal keeps the state tree (R8.2)" test -d "$HP2N/xdg-state/minimal"
+
+    # A dry run asks nothing and removes nothing.
+    HP3="$root/hp3"; mkdir -p "$HP3"
+    run p3_install "$HP3"
+    run p3_dry "$HP3" --uninstall --purge --dry-run
+    check 0 "$rc" "purge: a dry run exits 0 without --yes (R8.3)"
+    want_err "purge: a dry run asks nothing (R8.3)" grep -q "Delete every box" "$OUT"
+    want_ok "purge: a dry run keeps the state tree (R8.3)" test -d "$HP3/xdg-state/minimal"
+
+    # A plain uninstall that has to end live sessions says the boxes are
+    # kept before it asks. A --purge run does not say it.
+    HP4="$root/hp4"; mkdir -p "$HP4"
+    run p4_install "$HP4"
+    write_min_stub "$HP4/bin/min"
+    : >"$HP4/sessions.live"
+    printf 'y\n' >"$root/tty-p4"
+    TTY_FILE="$root/tty-p4"
+    run p4_plain "$HP4" --uninstall
+    TTY_FILE=
+    check 0 "$rc" "plain uninstall over live sessions exits 0 when confirmed"
+    want_ok "the stop question says the boxes are kept (R8.2)" \
+        grep -qxF "The uninstall keeps your boxes and their files. Only --purge deletes them." "$OUT"
+    want_ok "the stop question still asks (R5.5)" grep -q "Continue?" "$OUT"
+
+    HP5="$root/hp5"; mkdir -p "$HP5"
+    run p5_install "$HP5"
+    write_min_stub "$HP5/bin/min"
+    : >"$HP5/sessions.live"
+    printf 'y\ny\n' >"$root/tty-p5"
+    TTY_FILE="$root/tty-p5"
+    run p5_purge "$HP5" --uninstall --purge --yes
+    TTY_FILE=
+    want_err "a purge never says the boxes are kept (R8.2)" grep -q "keeps your boxes" "$OUT"
 }
 
 case_gvproxy_rename_migration() {
@@ -4956,10 +5060,210 @@ case_refuses_0_7_over_0_8_state() {
     check "install: refused to install Minimal 0.7.3 over the box state in ~/xdg-state/minimal." \
         "$(grep '^install: refused' "$OUT")" "rd13: the refusal says what was refused (R2.6)"
     check "$h_before" "$(hash_file "$HRL/bin/min")" "rd13: the refusal replaces nothing (R2.6)"
-    # A hash-named install whose `min` reports 0.7 is 0.7 state.
-    printf '0.7.3\n' >"$HRL/minver.client"
-    run rd13_seven "$HRL" --version 0.7.3
+    # A hash-named install whose `min` reports 0.7 is 0.7 state. It is
+    # seeded on its own: a hash install of a 0.7 build leaves no state
+    # version marker, and the one above left a 0.8 marker (#3911).
+    HRM="$root/rd13s"; mkdir -p "$HRM"
+    printf '0.7.3\n' >"$HRM/minver.client"
+    run rd13s_seed "$HRM" --version 9b763dd5
+    check 0 "$rc" "rd13: a hash-named 0.7 install exits 0"
+    want_err "rd13: a hash-named 0.7 install leaves no marker (R2.6)" \
+        test -e "$HRM/xdg-state/minimal/state-version"
+    write_min_stub "$HRM/bin/min"
+    run rd13_seven "$HRM" --version 0.7.3
     check 0 "$rc" "rd13: 0.7.3 over a hash-named 0.7 install installs (R2.6)"
+}
+
+case_refuses_0_7_after_uninstall() {
+    # #3911: --uninstall removes install.toml and min, and with the VM
+    # provider the box index is inside the VM's data volume. The marker an
+    # install of 0.8 or later leaves in the box state directory is not in
+    # the install record, so it outlives the uninstall and the R2.6 guard
+    # still refuses 0.7 over that state.
+    seed_0_8_versions
+    HUA="$root/ru1"; mkdir -p "$HUA"
+    run ru1_seed "$HUA" --version 0.8.0
+    check 0 "$rc" "ru1: a 0.8.0 install exits 0"
+    check 0.8.0 "$(cat "$HUA/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru1: the install leaves the state's version marker (R2.6)"
+    want_err "ru1: the marker is not in the install record (R2.6)" \
+        grep -q 'state-version' "$HUA/xdg-state/minimal/installed"
+    # Box state as the VM provider keeps it: no index on the host.
+    mkdir -p "$HUA/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUA/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru1_uninstall "$HUA" --uninstall
+    check 0 "$rc" "ru1: the uninstall exits 0"
+    want_err "ru1: the uninstall removed min" test -e "$HUA/bin/min"
+    want_err "ru1: the uninstall removed install.toml" test -e "$HUA/xdg-state/minimal/install.toml"
+    want_ok "ru1: the uninstall keeps the marker beside box state (R2.6)" \
+        test -f "$HUA/xdg-state/minimal/state-version"
+    reset_dl
+    run ru1 "$HUA" --version 0.7.3
+    check 1 "$rc" "ru1: 0.7.3 after an uninstall of 0.8.0 is refused (R2.6)"
+    check 0 "$(downloads)" "ru1: the refusal downloads nothing (R2.6)"
+    want_err "ru1: the refusal installs nothing (R2.6)" test -e "$HUA/bin/min"
+    check "install: refused to install Minimal 0.7.3 over the box state in ~/xdg-state/minimal." \
+        "$(grep '^install: refused' "$OUT")" "ru1: the refusal says what was refused (R2.6)"
+    want_ok "ru1: the box state is untouched (R2.6)" \
+        test -f "$HUA/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    # Installing 0.8 again is not refused, and the marker stays.
+    run ru1_again "$HUA" --version 0.8.0
+    check 0 "$rc" "ru1: 0.8.0 over its own state installs (R2.6)"
+
+    # A nightly installed by its commit hash: the marker takes the version
+    # the installed min reports.
+    HUB="$root/ru2"; mkdir -p "$HUB"
+    printf '0.8.0-dev.748.gf0ccb306\n' >"$HUB/minver.client"
+    run ru2_seed "$HUB" --version 9b763dd5
+    check 0 "$rc" "ru2: a hash-named 0.8 install exits 0"
+    check 0.8.0 "$(cat "$HUB/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru2: the marker names the version min reports (R2.6)"
+    mkdir -p "$HUB/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUB/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru2_uninstall "$HUB" --uninstall
+    check 0 "$rc" "ru2: the uninstall exits 0"
+    reset_dl
+    run ru2 "$HUB" --version 0.7.3
+    check 1 "$rc" "ru2: 0.7.3 after an uninstall of a hash-named 0.8 is refused (R2.6)"
+    check 0 "$(downloads)" "ru2: the refusal downloads nothing (R2.6)"
+
+    # A 0.8 install from before the marker has none. The uninstall reads the
+    # version from install.toml, or from the `min` on disk for a hash key,
+    # and writes the marker before it removes them.
+    HUD="$root/ru4"; mkdir -p "$HUD"
+    run ru4_seed "$HUD" --version 0.8.0
+    check 0 "$rc" "ru4: a 0.8.0 install exits 0"
+    rm -f "$HUD/xdg-state/minimal/state-version"
+    mkdir -p "$HUD/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUD/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru4_uninstall "$HUD" --uninstall
+    check 0 "$rc" "ru4: the uninstall of a marker-less 0.8.0 exits 0"
+    check 0.8.0 "$(cat "$HUD/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru4: the uninstall writes the marker from install.toml (R2.6)"
+    reset_dl
+    run ru4 "$HUD" --version 0.7.3
+    check 1 "$rc" "ru4: 0.7.3 after that uninstall is refused (R2.6)"
+    check 0 "$(downloads)" "ru4: the refusal downloads nothing (R2.6)"
+
+    HUE="$root/ru5"; mkdir -p "$HUE"
+    printf '0.8.0-dev.748.gf0ccb306\n' >"$HUE/minver.client"
+    run ru5_seed "$HUE" --version 9b763dd5
+    check 0 "$rc" "ru5: a hash-named 0.8 install exits 0"
+    rm -f "$HUE/xdg-state/minimal/state-version"
+    mkdir -p "$HUE/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUE/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru5_uninstall "$HUE" --uninstall
+    check 0 "$rc" "ru5: the uninstall of a marker-less hash-named 0.8 exits 0"
+    check 0.8.0 "$(cat "$HUE/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru5: the uninstall writes the marker from the min on disk (R2.6)"
+    reset_dl
+    run ru5 "$HUE" --version 0.7.3
+    check 1 "$rc" "ru5: 0.7.3 after that uninstall is refused (R2.6)"
+
+    # A relative XDG_STATE_HOME puts install.toml outside the box state. The
+    # uninstall reads the key where the installer wrote it, so a marker-less
+    # install whose `min` is already gone still gets its marker.
+    HUG="$root/ru7"; mkdir -p "$HUG/cwd"
+    _ru_cwd="$(pwd)"
+    cd "$HUG/cwd"
+    STATE_HOME=rel-state run ru7_seed "$HUG" --version 0.8.0
+    check 0 "$rc" "ru7: a 0.8.0 install with a relative XDG_STATE_HOME exits 0"
+    want_ok "ru7: install.toml is outside the box state" test -f "$HUG/cwd/rel-state/minimal/install.toml"
+    rm -f "$HUG/.local/state/minimal/state-version" "$HUG/bin/min"
+    mkdir -p "$HUG/.local/state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUG/.local/state/minimal/providers/local-minvmd0/data-vol.raw"
+    STATE_HOME=rel-state run ru7_uninstall "$HUG" --uninstall
+    check 0 "$rc" "ru7: the uninstall exits 0"
+    check 0.8.0 "$(cat "$HUG/.local/state/minimal/state-version" 2>/dev/null)" \
+        "ru7: the marker comes from install.toml outside the box state (R2.6)"
+    cd "$_ru_cwd"
+
+    # An upgrade that stopped after it replaced `min` can leave install.toml
+    # naming 0.7. The uninstall asks `min` then too.
+    HUH="$root/ru8"; mkdir -p "$HUH"
+    printf '0.8.0\n' >"$HUH/minver.client"
+    run ru8_seed "$HUH" --version 0.8.0
+    check 0 "$rc" "ru8: a 0.8.0 install exits 0"
+    rm -f "$HUH/xdg-state/minimal/state-version"
+    sed 's/^key = .*/key = "0.7.3"/' "$HUH/xdg-state/minimal/install.toml" >"$HUH/install.toml.tmp"
+    mv "$HUH/install.toml.tmp" "$HUH/xdg-state/minimal/install.toml"
+    mkdir -p "$HUH/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUH/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    run ru8_uninstall "$HUH" --uninstall --force
+    check 0 "$rc" "ru8: the uninstall exits 0"
+    check 0.8.0 "$(cat "$HUH/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru8: a 0.7 key with a 0.8 min still gets the marker (R2.6)"
+    reset_dl
+    run ru8 "$HUH" --version 0.7.3
+    check 1 "$rc" "ru8: 0.7.3 after that uninstall is refused (R2.6)"
+
+    # 0.7 state that carries a 0.8 marker: an uninstall kept it, and an
+    # installer from before the marker check then put 0.7 on it. The upgrade
+    # to 0.8 saves a copy of that state, without the marker, so the restore
+    # that the 0.7 refusal prints is not refused again.
+    HUI="$root/ru9"; mkdir -p "$HUI"
+    stage_0_7_upgrade "$HUI" ru9
+    printf '0.8.0\n' >"$HUI/xdg-state/minimal/state-version"
+    run ru9_up "$HUI" --version 0.8.0
+    check 0 "$rc" "ru9: the upgrade to 0.8.0 exits 0"
+    want_ok "ru9: the upgrade saved a copy (R5.7)" test -d "$HUI/xdg-state/minimal.0.7.3"
+    want_err "ru9: the saved 0.7 copy has no 0.8 marker (R2.6, R5.7)" \
+        test -e "$HUI/xdg-state/minimal.0.7.3/state-version"
+    run ru9_back "$HUI" --version 0.7.3
+    check 1 "$rc" "ru9: 0.7.3 over the 0.8 state is refused (R2.6)"
+    _ru_restore="$(awk '/^      mv .*&&/ {sub(/^      /, ""); l=$0} END {print l}' "$OUT")"
+    want_ok "ru9: the printed restore runs (R2.6)" sh -c "$_ru_restore"
+    run ru9_restored "$HUI" --version 0.7.3
+    check 0 "$rc" "ru9: 0.7.3 installs over the restored copy (R2.6)"
+
+    # A marker that cannot be written ends the uninstall before anything is
+    # stopped or removed, so install.toml and min still say 0.8. The write
+    # target is a directory here, which no write can replace.
+    HUJ="$root/ru10"; mkdir -p "$HUJ"
+    run ru10_seed "$HUJ" --version 0.8.0
+    check 0 "$rc" "ru10: a 0.8.0 install exits 0"
+    rm -f "$HUJ/xdg-state/minimal/state-version"
+    mkdir -p "$HUJ/xdg-state/minimal/state-version.tmp" "$HUJ/xdg-state/minimal/providers/local-minvmd0"
+    printf 'volume\n' >"$HUJ/xdg-state/minimal/providers/local-minvmd0/data-vol.raw"
+    rm -f "$HUJ/stop.calls"
+    run ru10_uninstall "$HUJ" --uninstall
+    check 1 "$rc" "ru10: an unwritable marker ends the uninstall (R2.6)"
+    want_ok "ru10: it names the file it could not write (R2.6)" \
+        grep -qxF "uninstall: could not write ~/xdg-state/minimal/state-version." "$OUT"
+    want_ok "ru10: it says what to do (R2.6)" \
+        grep -qxF "Free some space or fix the permissions of ~/xdg-state/minimal, then run the uninstall again." "$OUT"
+    want_ok "ru10: min stays (R2.6)" test -e "$HUJ/bin/min"
+    want_ok "ru10: install.toml stays (R2.6)" test -f "$HUJ/xdg-state/minimal/install.toml"
+    want_err "ru10: no daemon stop ran (R2.6)" test -e "$HUJ/stop.calls"
+    rmdir "$HUJ/xdg-state/minimal/state-version.tmp"
+    run ru10_retry "$HUJ" --uninstall
+    check 0 "$rc" "ru10: the uninstall runs once the marker can be written (R2.6)"
+    check 0.8.0 "$(cat "$HUJ/xdg-state/minimal/state-version" 2>/dev/null)" \
+        "ru10: the retry writes the marker (R2.6)"
+
+    # A dry run writes nothing.
+    HUF="$root/ru6"; mkdir -p "$HUF"
+    run ru6_seed "$HUF" --version 0.8.0
+    rm -f "$HUF/xdg-state/minimal/state-version"
+    run ru6_dry "$HUF" --uninstall --dry-run
+    check 0 "$rc" "ru6: the dry run exits 0"
+    want_err "ru6: a dry run writes no marker (R2.6)" test -e "$HUF/xdg-state/minimal/state-version"
+
+    # With no box state beside it the marker guards nothing: the uninstall
+    # removes it, the emptied state directory is pruned, and 0.7.3 installs.
+    HUC="$root/ru3"; mkdir -p "$HUC"
+    run ru3_seed "$HUC" --version 0.8.0
+    check 0 "$rc" "ru3: a 0.8.0 install exits 0"
+    run ru3_uninstall "$HUC" --uninstall
+    check 0 "$rc" "ru3: the uninstall exits 0"
+    want_err "ru3: a marker alone is removed with the state dir (R2.6, R8.1)" \
+        test -d "$HUC/xdg-state/minimal"
+    run ru3 "$HUC" --version 0.7.3
+    check 0 "$rc" "ru3: 0.7.3 over no box state installs (R2.6)"
+
+    # A 0.7 install writes no marker.
+    want_err "ru3: a 0.7.3 install leaves no marker (R2.6)" \
+        test -e "$HUC/xdg-state/minimal/state-version"
 }
 
 case_shim_links_removed() {
@@ -5081,6 +5385,7 @@ case_for() {
         state_archive_on_upgrade_from_0_7)  case_state_archive_on_upgrade_from_0_7 ;;
         state_archive_refuses_short_space)  case_state_archive_refuses_short_space ;;
         refuses_0_7_over_0_8_state)         case_refuses_0_7_over_0_8_state ;;
+        refuses_0_7_after_uninstall)        case_refuses_0_7_after_uninstall ;;
         shim_links_removed)                 case_shim_links_removed ;;
         *)
             echo "install_test: unknown case '$1' (known cases listed in the dispatch)" >&2
@@ -5103,6 +5408,7 @@ case "${1:-}" in
             linux_amd64_manifest_ships_vm_stack linux_arm64_manifest_ships_vm_stack \
             bep_installs_beside_minvmd state_archive_on_upgrade_from_0_7 \
             state_archive_refuses_short_space refuses_0_7_over_0_8_state \
+            refuses_0_7_after_uninstall \
             shim_links_removed; do
             case_for "$_c"
         done

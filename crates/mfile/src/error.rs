@@ -119,6 +119,18 @@ pub enum Error {
         /// Whether `file` is the project's `minimal.toml`.
         in_project_file: bool,
     },
+    /// One layer sets one variable in two of its variable tables, one of
+    /// them a 0.7 key that this release reads as `env_vars`, with two
+    /// different values (BOX-206). Carries the variable, the layer's table
+    /// (`None` for the top level of a loadout file), the file, and the two
+    /// keys. Exits 3.
+    VarSetTwice {
+        name: String,
+        table: Option<String>,
+        file: String,
+        first: &'static str,
+        second: &'static str,
+    },
     /// An `env_vars` table sets a variable whose name is not POSIX-shaped
     /// (BOX-207). Carries the name, the table (`None` for the top level of
     /// a loadout file) and the file. Exits 3.
@@ -133,6 +145,13 @@ pub enum Error {
     /// names the project root itself (BOX-189). Carries the path and the
     /// layer that set it, as the message names it. Exits 3.
     ExportOutsideProject {
+        path: String,
+        layer: String,
+    },
+    /// A `[[file_exports]]` path has a component named `.git`, in any
+    /// letter case (BOX-234). Carries the path and the layer that set it,
+    /// as the message names it. Exits 3.
+    ExportIntoGitDir {
         path: String,
         layer: String,
     },
@@ -237,8 +256,10 @@ impl Error {
             | Error::BoxType(_)
             | Error::LoadoutVarConflict { .. }
             | Error::RetiredVarKey { .. }
+            | Error::VarSetTwice { .. }
             | Error::InvalidVarName { .. }
             | Error::ExportOutsideProject { .. }
+            | Error::ExportIntoGitDir { .. }
             | Error::InvalidProjectName { .. } => Some(3),
             _ => None,
         }
@@ -256,6 +277,8 @@ impl Error {
             Error::LoadoutSetsLoadoutMode { .. }
             | Error::NamedLoadoutOnSealedBox { .. }
             | Error::LoadoutVarConflict { .. } => false,
+            Error::VarSetTwice { table, .. } => table.is_some(),
+            Error::LegacyTable { legacy, .. } => legacy.is_in_project_file(),
             Error::RetiredVarKey {
                 in_project_file, ..
             }
@@ -405,9 +428,10 @@ impl fmt::Display for Error {
                 ),
             },
             Error::LegacyTable { path, legacy } => {
-                match path {
-                    Some(path) => write!(f, "{}: ", path.display())?,
-                    None => write!(f, "minimal.toml: ")?,
+                match (path, legacy.other_file()) {
+                    (Some(path), _) => write!(f, "{}: ", path.display())?,
+                    (None, Some(file)) => write!(f, "{}: ", sentence_start(file))?,
+                    (None, None) => write!(f, "minimal.toml: ")?,
                 }
                 write!(
                     f,
@@ -527,6 +551,32 @@ impl fmt::Display for Error {
                      read. Move its variables to an `[env_vars]` table in that file."
                 ),
             },
+            Error::VarSetTwice {
+                name,
+                table,
+                file,
+                first,
+                second,
+            } => {
+                match table {
+                    Some(table) => write!(f, "{table} in {file} sets ")?,
+                    None => write!(f, "{} sets ", sentence_start(file))?,
+                }
+                if first == second {
+                    // One `vars_lenient` list names the variable twice.
+                    write!(
+                        f,
+                        "the variable `{name}` twice in `{second}`, with two different \
+                         values. Keep one of them."
+                    )
+                } else {
+                    write!(
+                        f,
+                        "the variable `{name}` in `{first}` and in `{second}`, \
+                         with two different values. Remove `{name}` from `{second}`."
+                    )
+                }
+            }
             Error::InvalidVarName {
                 name, table, file, ..
             } => {
@@ -550,6 +600,12 @@ impl fmt::Display for Error {
                 "{layer} exports `{path}`, which points outside the folder \
                  that holds minimal.toml or names that folder itself. Give \
                  the path of a file or folder inside that folder."
+            ),
+            Error::ExportIntoGitDir { path, layer } => write!(
+                f,
+                "{layer} exports `{path}`, which is inside a .git folder. \
+                 An export never writes into a .git folder. Give the path of \
+                 a file or folder outside every .git folder."
             ),
             Error::InvalidProjectName { value } => write!(
                 f,
@@ -589,8 +645,10 @@ impl std::error::Error for Error {
             Error::BoxType(_) => None,
             Error::LoadoutVarConflict { .. } => None,
             Error::RetiredVarKey { .. } => None,
+            Error::VarSetTwice { .. } => None,
             Error::InvalidVarName { .. } => None,
             Error::ExportOutsideProject { .. } => None,
+            Error::ExportIntoGitDir { .. } => None,
             Error::InvalidProjectName { .. } => None,
         }
     }

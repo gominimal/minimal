@@ -1466,6 +1466,7 @@ mod tests {
             project_name: None,
             entry: None,
             name_origin: boxes::NameOrigin::Written,
+            created_before_0_8: false,
         };
         let ssh_sock = dir.path().join("ssh.sock");
         resume_box_row(&ssh_sock, Some(&record))
@@ -1546,6 +1547,7 @@ mod tests {
             project_name: None,
             entry: None,
             name_origin: boxes::NameOrigin::Written,
+            created_before_0_8: false,
         };
         let error = resume_box_row(&dir.path().join("ssh.sock"), Some(&record))
             .await
@@ -2421,6 +2423,7 @@ mod tests {
             project_name: None,
             entry: None,
             name_origin: boxes::NameOrigin::Written,
+            created_before_0_8: false,
         };
         assert!(
             !holds_name(&record),
@@ -2563,6 +2566,7 @@ mod tests {
             project_name: None,
             entry: None,
             name_origin: boxes::NameOrigin::Written,
+            created_before_0_8: false,
         };
         assert!(holds_name(&record), "a host_ip box holds its name");
 

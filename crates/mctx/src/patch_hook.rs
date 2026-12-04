@@ -10,8 +10,8 @@
 //! `/run/minenv_sock` channel (the in-sandbox `min run <task>` helper).
 //!
 //! What the gate decides is the context's [`TaskPatchPolicy`]. The default,
-//! [`TaskPatchPolicy::Ungated`], mounts the entries as declared, which is the
-//! daemon's behaviour (its task patches are inbox#602).
+//! [`TaskPatchPolicy::Ungated`], mounts the entries as declared. The daemon
+//! sets a gate of its own (inbox#602).
 //! [`TaskPatchPolicy::Gated`] hands them to a [`TaskPatchGate`]. The policy
 //! itself, the user's `[patches]` in `user_policy.toml`, lives in `mip`: its
 //! types belong to the session plane, which this crate does not reach.

@@ -107,8 +107,9 @@ VISUAL = "hx"
 ```
 
 A name holds only ASCII letters, digits and `_`, and does not start with a
-digit. A loadout that sets a `[vars]` or `[[vars_lenient]]` table fails the start
-with exit 3. Move its variables to `[env_vars]`.
+digit. A loadout from 0.7 sets a `[vars]` table instead. Release 0.8 reads it
+as `[env_vars]` and prints a hint that names the file. Release 0.9.0 and later
+refuse it with exit 3. Rename `[vars]` to `[env_vars]`.
 
 Environment variables are the main lever for interactive setup: your prompt
 and a one-time banner travel through `[env_vars]`. bash, zsh and `sh` read

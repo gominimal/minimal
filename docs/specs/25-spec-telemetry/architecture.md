@@ -106,7 +106,7 @@ of the `min` that started it until it stops.
 | `RUST_LOG` | Console and file logs only. It never gates export. |
 | `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_{TRACES,LOGS}_HEADERS` | Read by the OTLP exporter itself on host processes once telemetry is on. Sent only to an endpoint chosen under a plain `OTEL_` name. An endpoint chosen under a `MINIMAL_` name never receives them: it gets `MINIMAL_OTEL_EXPORTER_OTLP_HEADERS` instead. With plain headers set and no `MINIMAL_` ones, that signal is not exported (decision S3). |
 | `MINIMAL_OTEL_EXPORTER_OTLP_HEADERS` | The headers for an endpoint chosen under a `MINIMAL_` name, in the same `k=v,k=v` syntax. One variable for both signals. Ignored for an endpoint chosen under a plain `OTEL_` name. |
-| `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_BSP_*`, `OTEL_BLRP_*` and the other standard variables of the SDK | Applied by the SDK on host processes once telemetry is on. |
+| `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_BSP_*`, `OTEL_BLRP_*` and the other standard variables of the SDK | Applied by the SDK on host processes once telemetry is on. `minvmd` also stamps the `OTEL_RESOURCE_ATTRIBUTES` pairs on the guest records it forwards, under the bounds in [guest-vsock.md](guest-vsock.md) (TEL-034). |
 | `TRACEPARENT` | Inbound parent (see above). |
 | `CI` | Not a switch. |
 
@@ -116,7 +116,7 @@ of the `min` that started it until it stops.
 |---|---|---|
 | A daemon `min` starts (`minimald`, `minvmd`) | The whole environment of that `min`, plus the CLI's `TRACEPARENT` for `minvmd` | |
 | `minvmd`'s own child processes | The environment, with `TRACEPARENT` set to the current span when exporting | |
-| The guest daemon (kernel command line) | Only while telemetry is enabled on the host: `MINIMAL_TELEMETRY`, `MINIMAL_OTEL_FORWARD=vsock:7353`, `MINIMAL_OTEL_FILTER` when set, `MINIMAL_OTEL_TRACES_EXPORTER=none` or `MINIMAL_OTEL_LOGS_EXPORTER=none` when the host has that signal off, `MINIMAL_OTEL_SPOOL=0` when the host spool is off, and a well-formed `TRACEPARENT` | Any endpoint, headers, resource attributes, `BAGGAGE`, `TRACESTATE`, `OTEL_BSP_*`, `MINIMAL_OTEL_SPOOL_DIR`, and any value with whitespace |
+| The guest daemon (kernel command line) | Only while telemetry is enabled on the host: `MINIMAL_TELEMETRY`, `MINIMAL_OTEL_FORWARD=vsock:7353`, `MINIMAL_OTEL_FILTER` when set, `MINIMAL_OTEL_TRACES_EXPORTER=none` or `MINIMAL_OTEL_LOGS_EXPORTER=none` when the host has that signal off, `MINIMAL_OTEL_SPOOL=0` when the host spool is off, and a well-formed `TRACEPARENT` | Any endpoint, headers, resource attributes (the host stamps its own on the guest's records as they come back, TEL-034), `BAGGAGE`, `TRACESTATE`, `OTEL_BSP_*`, `MINIMAL_OTEL_SPOOL_DIR`, and any value with whitespace |
 | A box (`min session exec`, `run`, `task run`) | `TRACEPARENT` of the exec span, only when that span is recorded. TEL-047 asks for it to appear wherever a box's injected environment is reported (nothing does yet) | Every other variable of the host telemetry environment. Variables a Box Spec's `[otel]` block declares are the box's own and are outside spec 25 |
 | An interactive attach shell | Nothing | |
 

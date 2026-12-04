@@ -36,7 +36,8 @@
 # stops the running daemon first — asking on the terminal when that daemon
 # has active sessions, exactly as an upgrade does — and accepts --force
 # (remove modified files too), --force-stop (stop live sessions without
-# asking), --purge (also delete the minimal data/state/cache trees), and
+# asking), --purge (also delete the minimal data/state/cache trees, which
+# hold every box: it asks first), --yes (answer that question yes), and
 # --dry-run.
 #
 # After the files are placed, the installer wires up shell integration:
@@ -245,8 +246,12 @@ export MINIMAL_UNDER_INSTALLER
 # takes its own flags; install mode's sole positional is the target, left in `$@`
 # for target resolution below. The two modes are mutually exclusive.
 MODE=install
+# The box state's version marker (R2.6): a file in the box state directory
+# that an install of 0.8 or later writes and --uninstall keeps.
+state_marker=state-version
 uninstall_force=0
 uninstall_purge=0
+uninstall_yes=0
 dry_run=0
 # Install mode's escape hatch for the active-sessions prompt, settable by
 # flag or environment because `curl … | sh` makes argv awkward. Deliberately NOT
@@ -273,9 +278,10 @@ if [ "${1-}" = "--uninstall" ]; then
         case "$1" in
             --force)      uninstall_force=1 ;;
             --purge)      uninstall_purge=1 ;;
+            -y|--yes)     uninstall_yes=1 ;;
             --force-stop) force_stop=1 ;;
             -n|--dry-run) dry_run=1 ;;
-            *)            die "unknown uninstall option '$1' (allowed: --force, --force-stop, --purge, --dry-run)" ;;
+            *)            die "unknown uninstall option '$1' (allowed: --force, --force-stop, --purge, --yes, --dry-run)" ;;
         esac
         shift
     done
@@ -552,7 +558,7 @@ maybe_remove_finalize_install() {
         # with it, unless a VM is running: its boxes use them. pgrep -q and
         # bare names keep the line free of unquoted paths. /etc/resolver and
         # /Library/PrivilegedHelperTools go only when empty (rmdir).
-        _ns_undo="sudo launchctl bootout system/dev.gominimal.zone; sudo launchctl bootout system/dev.minimal.local-range; sudo launchctl bootout system/dev.gominimal.zone.logcap; sudo rm -f$_ns_rm; sudo rm -rf$_ns_rm_r; if pgrep -qx minvmd; then echo 'note: the loopback IPs boxes use stay on lo0 while a VM is running. Stop every VM, then run this line again.' >&2; else i=1; while [ \$i -le 254 ]; do sudo ifconfig lo0 -alias 127.0.64.\$i 2>/dev/null; i=\$((i + 1)); done; fi; sudo rmdir $(shq "${_ns_chan%/*}") $(shq "$_fi_root/Library/Application Support/minimal") $(shq "$_fi_root/etc/resolver") $(shq "$_fi_root/Library/PrivilegedHelperTools") 2>/dev/null || true"
+        _ns_undo="sudo launchctl bootout system/dev.gominimal.zone; sudo launchctl bootout system/dev.minimal.local-range; sudo launchctl bootout system/dev.gominimal.zone.logcap; sudo rm -f$_ns_rm; sudo rm -rf$_ns_rm_r; if pgrep -qx minvmd; then echo 'note: a VM is running, so the loopback IPs boxes use stay on lo0. The other items come off without stopping a VM. To remove the IPs as well, stop every VM, then run this line again.' >&2; else i=1; while [ \$i -le 254 ]; do sudo ifconfig lo0 -alias 127.0.64.\$i 2>/dev/null; i=\$((i + 1)); done; fi; sudo rmdir $(shq "${_ns_chan%/*}") $(shq "$_fi_root/Library/Application Support/minimal") $(shq "$_fi_root/etc/resolver") $(shq "$_fi_root/Library/PrivilegedHelperTools") 2>/dev/null || true"
     else
         _ns_undo="sudo systemctl disable --now minzoned.socket minzoned.service; sudo rm -f$_ns_rm; sudo systemctl daemon-reload; sudo systemctl reset-failed minzoned.socket minzoned.service; [ ! -e $(shq "$_fi_root/sys/class/net/minzone0") ] || { sudo resolvectl revert minzone0; sudo ip link del minzone0; }; sudo rmdir $(shq "${_ns_chan%/*}") $(shq "$_lib_dir") 2>/dev/null || true"
     fi
@@ -709,6 +715,106 @@ maybe_remove_finalize_install() {
 
 # --- Uninstall (walk the install record and undo it) -----------------------
 
+# purge_trees — the minimal-owned data, state and cache trees that exist,
+# one per line: each where the installer resolves it and where the runtime
+# writes it, and only an absolute .../minimal path (R8.2). The --purge walk
+# in do_uninstall removes these. A path with a line break in it would read
+# back as two paths, and the second can be outside the minimal-owned tree,
+# so it fails the list (non-zero) and says which directory it is.
+purge_trees() {
+    for _pt in data state cache; do
+        _pt_inst="$(resolve_prefix "$_pt")"
+        _pt_run="$(runtime_dir "$_pt")"
+        [ "$_pt_run" != "$_pt_inst" ] || _pt_run=
+        for _pt_d in "$_pt_inst" "$_pt_run"; do
+            case "$_pt_d" in
+                *"
+"*)
+                    _pt_var="XDG_$(printf '%s' "$_pt" | tr '[:lower:]' '[:upper:]')_HOME"
+                    say "uninstall: the path of the Minimal $_pt directory has a line break in it, so --purge cannot list it safely."
+                    say "Set $_pt_var and HOME to paths without a line break, then run the uninstall again."
+                    return 1
+                    ;;
+            esac
+            case "$_pt_d" in
+                /*/minimal) ;;
+                *) continue ;;
+            esac
+            [ -d "$_pt_d" ] && printf '%s\n' "$_pt_d"
+        done
+    done
+    return 0
+}
+
+# confirm_purge <trees> — --purge deletes every box and its files with the
+# state tree, so it says which trees go and asks on the terminal (R8.2).
+# <trees> is the list do_uninstall deletes, one per line, so what it shows
+# and what goes cannot drift. --yes answers yes. With no terminal and no
+# --yes it refuses, and the caller aborts before anything is removed.
+# Returns non-zero when the purge must not run. Nothing to delete asks
+# nothing.
+confirm_purge() {
+    _cp_trees="$1"
+    [ -n "$_cp_trees" ] || return 0
+    say ""
+    say "--purge deletes every box and its files, and these directories:"
+    printf '%s\n' "$_cp_trees" | while IFS= read -r _cp_d; do
+        say "      $(tilde "$_cp_d")"
+    done
+    [ "$uninstall_yes" -eq 0 ] || return 0
+    _tty="${MINIMAL_OVERRIDE_TTY:-/dev/tty}"
+    if ! (exec <"$_tty") 2>/dev/null; then
+        say "there is no terminal to confirm on; run again with --yes to delete them."
+        return 1
+    fi
+    printf 'Delete every box and these directories? [y/N] ' >&2
+    _ans=
+    read -r _ans <"$_tty" || _ans=
+    case "$_ans" in
+        [Yy]*) return 0 ;;
+        *)     return 1 ;;
+    esac
+}
+
+# --- Versions on the 0.8 line ---------------------------------------------
+
+# Defined before uninstall mode, which reads them too (state_version_of).
+# ver_mm <version> — "<major> <minor>" for a version that starts X.Y (a
+# leading `v` allowed, anything after the minor ignored); fails otherwise.
+ver_mm() {
+    _vm="${1#v}"
+    _vm_maj="${_vm%%.*}"
+    [ "$_vm_maj" != "$_vm" ] || return 1
+    _vm_min="${_vm#*.}"
+    _vm_min="${_vm_min%%[!0-9]*}"
+    case "$_vm_maj" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "$_vm_min" ] || return 1
+    printf '%s %s\n' "$_vm_maj" "$_vm_min"
+}
+# ver_before_0_8 / ver_from_0_8 <version> — which side of the 0.8 line a
+# version is on. A version neither can place is on neither side.
+ver_before_0_8() {
+    _vb="$(ver_mm "$1")" || return 1
+    [ "${_vb% *}" -eq 0 ] && [ "${_vb#* }" -lt 8 ]
+}
+ver_from_0_8() {
+    _vf="$(ver_mm "$1")" || return 1
+    [ "${_vf% *}" -gt 0 ] || [ "${_vf#* }" -ge 8 ]
+}
+
+# client_version — the X.Y.Z that a `min version` on stdin reports, or empty.
+client_version() {
+    sed -n 's/^Client: minimal v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' \
+        | head -n 1
+}
+
+# installed_key <dir> — the `key` the installer wrote into <dir>/install.toml:
+# the version it installed.
+installed_key() {
+    [ -f "$1/install.toml" ] || return 0
+    sed -n 's/^key = "\(.*\)"$/\1/p' "$1/install.toml" | head -n 1
+}
+
 # A path with `.`, `..` and repeated slashes folded away, by text alone: no
 # component has to exist, so a dangling link's target folds too. A `..` above
 # `/` stays at `/`. Absolute paths only.
@@ -799,6 +905,52 @@ do_uninstall() {
     fi
     say ""
     [ "$dry_run" -eq 1 ] && say "uninstall: dry run — nothing will be removed"
+
+    # --purge deletes every box, so it asks first, before anything stops or
+    # moves (R8.2). A refusal here leaves the install as it was.
+    # The trees --purge deletes, taken once: the question shows this list and
+    # the purge below deletes exactly it.
+    purge_list=
+    if [ "$uninstall_purge" -eq 1 ]; then
+        purge_list="$(purge_trees)" || die "aborted: nothing was removed"
+    fi
+    if [ "$uninstall_purge" -eq 1 ] && [ "$dry_run" -eq 0 ]; then
+        confirm_purge "$purge_list" || die "aborted: nothing was removed"
+    fi
+
+    # A 0.8 install from before the state version marker (R2.6) has none.
+    # install.toml and `min` are still on disk here, so the state's version
+    # is read from them, as state_from_0_8 does, and the marker is written
+    # before the walk removes them. A key that does not name 0.8 or later
+    # asks `min`. The key is read where the installer wrote install.toml ($state_dir),
+    # and the marker goes into the box state the runtime writes ($_um_dir).
+    # The two differ when XDG_STATE_HOME is relative.
+    _um_dir="$(runtime_dir state)"
+    if [ "$dry_run" -eq 0 ] && [ -d "$_um_dir" ] && [ ! -f "$_um_dir/$state_marker" ]; then
+        _um_ver="$(installed_key "$state_dir")"
+        # Only a key from 0.8 on settles it. A key that names 0.7 can be left
+        # by an upgrade that stopped after it replaced `min`, so `min` is
+        # asked then too, as it is for a commit hash.
+        if [ -z "$_um_ver" ] || ! ver_from_0_8 "$_um_ver"; then
+            _um_ver=
+            if [ -x "$bindir/min" ]; then
+                _um_ver="$("$bindir/min" version </dev/null 2>/dev/null | client_version)" || _um_ver=
+            fi
+        fi
+        if [ -n "$_um_ver" ] && ver_from_0_8 "$_um_ver"; then
+            # A marker that cannot be written ends the uninstall here, before
+            # anything is stopped or removed: without it, install.toml and
+            # `min` are the only signs of 0.8 state, and the walk removes both.
+            ( printf '%s\n' "$_um_ver" >"$_um_dir/$state_marker.tmp" \
+                && mv -f "$_um_dir/$state_marker.tmp" "$_um_dir/$state_marker" ) 2>/dev/null || {
+                rm -f "$_um_dir/$state_marker.tmp" 2>/dev/null || true
+                say "uninstall: could not write $(tilde "$_um_dir/$state_marker")."
+                say "That file keeps a later 0.7 install from starting on the box state that 0.8 wrote."
+                say "Free some space or fix the permissions of $(tilde "$_um_dir"), then run the uninstall again."
+                die "aborted: nothing was stopped or removed"
+            }
+        fi
+    fi
 
     # The walk below deletes `min` itself, so the daemon it runs must be
     # stopped first, while the `min` that matches it is still on disk — a
@@ -944,30 +1096,32 @@ do_uninstall() {
     fi
 
     # --purge additionally deletes the minimal-owned trees wholesale (build
-    # cache included); they live at fixed .../minimal paths the tool owns. It
-    # never removes files outside those roots. Each tree is purged both where
-    # the installer resolves it and where the runtime writes it (runtime_dir):
-    # on macOS the runtime's cache is ~/Library/Caches/minimal, not the
-    # installer's XDG path. Only an absolute .../minimal path is purged, so a
-    # relative XDG value never resolves against the current directory.
-    if [ "$uninstall_purge" -eq 1 ]; then
-        for p in data state cache; do
-            _pg_inst="$(resolve_prefix "$p")"
-            _pg_run="$(runtime_dir "$p")"
-            [ "$_pg_run" != "$_pg_inst" ] || _pg_run=
-            for d in "$_pg_inst" "$_pg_run"; do
-                case "$d" in
-                    /*/minimal) ;;
-                    *) continue ;;
-                esac
-                [ -d "$d" ] || continue
-                if [ "$dry_run" -eq 1 ]; then
-                    say "  would purge $d"
-                else
-                    rm -rf "$d"
-                fi
-            done
-        done
+    # cache included): exactly $purge_list, the list the question showed
+    # (purge_trees says which trees and why). It never removes files outside
+    # those roots.
+    if [ "$uninstall_purge" -eq 1 ] && [ -n "$purge_list" ]; then
+        # One path per line, read literally: no field splitting or globbing.
+        while IFS= read -r d; do
+            [ -n "$d" ] && [ -d "$d" ] || continue
+            if [ "$dry_run" -eq 1 ]; then
+                say "  would purge $d"
+            else
+                rm -rf "$d"
+                say "  purged $(tilde "$d")"
+            fi
+        done <<PURGE_LIST
+$purge_list
+PURGE_LIST
+    fi
+
+    # The box state's version marker (R2.6) stays while the state holds
+    # anything else: it is what refuses a 0.7 install over that state after
+    # this uninstall. Alone in the directory it guards nothing, and it goes,
+    # so the prune below can remove the emptied directory.
+    _um_dir="$(runtime_dir state)"
+    if [ "$dry_run" -eq 0 ] && [ -f "$_um_dir/$state_marker" ] \
+        && [ "$(ls -A "$_um_dir" 2>/dev/null)" = "$state_marker" ]; then
+        rm -f "$_um_dir/$state_marker"
     fi
 
     # Prune now-empty minimal-owned dirs with rmdir only (never rm -rf):
@@ -1158,6 +1312,11 @@ confirm_force_stop() {
         fi
         return 1
     fi
+    # In a plain uninstall the boxes stop and stay: say so, because the
+    # question reads like a deletion (R8.2).
+    if [ "$MODE" = uninstall ] && [ "$uninstall_purge" -eq 0 ]; then
+        say "The uninstall keeps your boxes and their files. Only --purge deletes them."
+    fi
     printf 'Stopping the daemon ends %s. Continue? [y/N] ' "$_ends" >&2
     _ans=
     read -r _ans <"$_tty" || _ans=
@@ -1318,45 +1477,10 @@ if [ -L "$box_state" ]; then
     [ -z "$_bsd" ] || box_state_dir="$_bsd"
 fi
 
-# ver_mm <version> — "<major> <minor>" for a version that starts X.Y (a
-# leading `v` allowed, anything after the minor ignored); fails otherwise.
-ver_mm() {
-    _vm="${1#v}"
-    _vm_maj="${_vm%%.*}"
-    [ "$_vm_maj" != "$_vm" ] || return 1
-    _vm_min="${_vm#*.}"
-    _vm_min="${_vm_min%%[!0-9]*}"
-    case "$_vm_maj" in ''|*[!0-9]*) return 1 ;; esac
-    [ -n "$_vm_min" ] || return 1
-    printf '%s %s\n' "$_vm_maj" "$_vm_min"
-}
-# ver_before_0_8 / ver_from_0_8 <version> — which side of the 0.8 line a
-# version is on. A version neither can place is on neither side.
-ver_before_0_8() {
-    _vb="$(ver_mm "$1")" || return 1
-    [ "${_vb% *}" -eq 0 ] && [ "${_vb#* }" -lt 8 ]
-}
-ver_from_0_8() {
-    _vf="$(ver_mm "$1")" || return 1
-    [ "${_vf% *}" -gt 0 ] || [ "${_vf#* }" -ge 8 ]
-}
-
-# client_version — the X.Y.Z that a `min version` on stdin reports, or empty.
-client_version() {
-    sed -n 's/^Client: minimal v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' \
-        | head -n 1
-}
-
-# installed_key <dir> — the `key` the installer wrote into <dir>/install.toml:
-# the version it installed.
-installed_key() {
-    [ -f "$1/install.toml" ] || return 0
-    sed -n 's/^key = "\(.*\)"$/\1/p' "$1/install.toml" | head -n 1
-}
-
-# Whether the state on disk is 0.8 state: an install.toml in the box state
-# directory names a version from 0.8 on, or the box index carries a
-# format_version above 0. The key is read from $box_state, not $state_dir:
+# Whether the state on disk is 0.8 state: the marker $state_marker in the
+# box state directory names a version from 0.8 on, an install.toml there
+# does, or the box index carries a format_version above 0. Only the marker
+# survives --uninstall. The key is read from $box_state, not $state_dir:
 # the two differ when XDG_STATE_HOME is relative, and the refusal's `mv`
 # moves $box_state. A key left in $state_dir would repeat the refusal.
 #
@@ -1365,6 +1489,11 @@ installed_key() {
 # so it is asked, once per run. The box index alone cannot answer for the VM
 # provider: there it is inside the VM's data volume, not under $box_state.
 state_from_0_8() {
+    # The marker an install of 0.8 or later leaves, which an uninstall keeps.
+    _sv="$(sed -n 1p "$box_state/$state_marker" 2>/dev/null)" || _sv=
+    if [ -n "$_sv" ] && ver_from_0_8 "$_sv"; then
+        return 0
+    fi
     _sk="$(installed_key "$box_state")"
     if [ -n "$_sk" ] && ver_from_0_8 "$_sk"; then
         return 0
@@ -1540,6 +1669,10 @@ archive_box_state() {
             fi
         fi
     fi
+    # The copy is 0.7 state. A 0.8 marker in it (R2.6), which an uninstall
+    # kept before an older installer put 0.7 on this state, would refuse the
+    # restore that the 0.7 refusal prints. The copy does not keep it.
+    rm -f "$archive_dest/$state_marker"
     row "box state" saved "$(tilde "$archive_dest")"
     return 0
 }
@@ -2162,6 +2295,29 @@ printf 'channel = "%s"\nmethod = "installer"\nkey = "%s"\nbin = '"'"'%s'"'"'\n' 
 mv -f "$state_dir/install.toml.tmp" "$state_dir/install.toml"
 record_generated install-metadata "$state_dir/install.toml"
 mv -f "$records" "$prev_record"
+
+# --- The box state's version marker (R2.6) ----------------------------------
+
+# $box_state/state-version names the release that last installed over this
+# state, when that release is 0.8 or later. It is not in the install record,
+# so --uninstall keeps it, and the R2.6 guard still refuses a 0.7 install
+# over this state after an uninstall: by then install.toml and min are gone,
+# and on the VM provider the box index is inside the VM's data volume. The
+# version is the one this run placed, else $VERSION when it is X.Y, else what
+# the min just installed reports (an install by commit hash). Best-effort: a
+# state dir that cannot be written fails nothing.
+_sm_ver="$placed_version"
+if [ -z "$_sm_ver" ] && ver_mm "$VERSION" >/dev/null; then
+    _sm_ver="$VERSION"
+fi
+if [ -z "$_sm_ver" ] && [ -x "$bindir/min" ]; then
+    _sm_ver="$("$bindir/min" version </dev/null 2>/dev/null | client_version)" || _sm_ver=
+fi
+if [ -n "$_sm_ver" ] && ver_from_0_8 "$_sm_ver"; then
+    ( mkdir -p "$box_state" \
+        && printf '%s\n' "$_sm_ver" >"$box_state/$state_marker.tmp" \
+        && mv -f "$box_state/$state_marker.tmp" "$box_state/$state_marker" ) 2>/dev/null || true
+fi
 
 # --- Hook the current shell's rc file --------------------------------------
 

@@ -5,7 +5,7 @@ owner: norrietaylor
 epic: gominimal/inbox#625
 arch: https://github.com/gominimal/arch/blob/5c1201517ba07347344fb9725efb06ee39d5c03e/specs/authn-authz/gatehouse-spec.md
 arch_sha: "5c1201517ba07347344fb9725efb06ee39d5c03e"
-updated: 2026-11-26
+updated: 2026-12-01
 ---
 
 # BEP — Local Box Egress Proxy — sealed GitHub credentials and host-store secrets without Gatehouse
@@ -706,9 +706,35 @@ Store references
   tier:     T0
   verify:   cargo nextest run -p bep crlf_in_value_or_prefix_refuses_injection
 
-- **BEP-035** WHERE the client has no TTY, IF a store reference matches a rule with `action = "ask"` THEN THE SYSTEM SHALL deny the reference.
+- **BEP-035** WHERE the client has no TTY, IF a store reference matches an item whose consent (BEP-097) is `ask` THEN THE SYSTEM SHALL deny the reference.
   tier:     T0
   verify:   cargo nextest run -p boxes ask_rule_without_tty_denies
+
+- **BEP-094** THE SYSTEM SHALL read a store item's consent, `allow`, `ask` or `deny`, from the user policy file as well as from the `action` of a `[secret-store-rules]` rule.
+  tier:     T0
+  verify:   cargo nextest run -p boxes store_consent_is_read_from_user_policy_file
+  <!-- ubiquitous; decided 2026-12-01: a user's consent is policy and the rule is registration. The name of the policy table is an open question below -->
+  - WHERE the format of the user policy file defines a consent table, IF the user configuration sets `action` in a `[secret-store-rules]` rule THEN THE SYSTEM SHALL refuse every command that reads the client configuration. The message SHALL name the key and the file, say the user configuration does not support the key, and tell the person to set the consent in the user policy file first and then remove the key. The message SHALL also say that the consent of the item then comes from the user policy file and from the organization configuration. It SHALL say that a box uses the item without a prompt only when neither asks for consent or denies it, and that a consent of `ask` or `deny` in either applies.
+    tier:   T0
+    verify: cargo nextest run -p client-config user_config_action_key_is_refused_once_policy_table_exists
+    <!-- unwanted; printed text. Nightly builds carry the key, so the refusal waits until a policy table can hold the consent. The organization configuration keeps `action`, so the refusal covers the user configuration only. The message names no command and no table, because the table is an open question below. Every command that reads the client configuration fails, which includes create, `min box spec` and the secret commands -->
+
+- **BEP-097** THE SYSTEM SHALL apply to a store item the strictest consent that the organization's `action`, the user's `action` or the consent in the user policy file gives, with `deny` stricter than `ask`, and `ask` stricter than `allow`.
+  tier:     T0
+  verify:   cargo nextest run -p boxes strictest_store_consent_wins_across_org_user_and_policy_file
+  <!-- ubiquitous; decided 2026-12-01. Today `merge_store_rules` and `keep_read_actions` keep the stricter action of the organization and user files. Moving the user's consent must not drop the organization's -->
+  - IF the organization configuration sets `deny` or `ask` for a store item THEN THE SYSTEM SHALL apply that consent although the user configuration sets a looser one.
+    tier:   T0
+    verify: cargo nextest run -p client-config read_client_store_rules_keeps_the_organization_deny
+    <!-- unwanted; this test exists today and keeps the organization's consent -->
+  - IF the organization configuration sets `deny` or `ask` for a store item THEN THE SYSTEM SHALL apply that consent although the user policy file sets a looser one.
+    tier:   T0
+    verify: cargo nextest run -p boxes policy_file_consent_cannot_loosen_organization_deny
+    <!-- unwanted; the same rule for the user policy file, with its own test. A policy-file `allow` over an organization `deny` is the case to check -->
+  - WHERE no organization `action`, user `action` or policy-file consent sets a consent for a store item THE SYSTEM SHALL treat a reference to the item as `allow`.
+    tier:   T0
+    verify: cargo nextest run -p boxes store_item_without_consent_is_allowed
+    <!-- state-driven; this keeps today's behaviour, where a rule with no `action` asks for nothing (`store_consent` in `crates/client-config`). `min secret list` shows `none` for such an item (BEP-052) -->
 
 - **BEP-036** IF a box spec declares a store reference whose registered upstream is not admitted by the box's egress THEN THE SYSTEM SHALL refuse expansion with exit 3 naming the missing host.
   tier:     T1
@@ -901,7 +927,7 @@ Setting secrets
     verify: cargo nextest run -p minimal secret_set_refuses_when_proxy_binary_absent
     <!-- unwanted; the keychain resolves a trusted application from a path that has to exist -->
 
-- **BEP-052** WHEN `min secret list [--store <s>]` is run THE SYSTEM SHALL output, for each stored identifier: its store; the authorities and the injection form the matching `[secret-store-rules]` rule registers for it; the consent rule or `none`; and whether the item's access control carries the entry `set` created for the proxy's process identity; and output no value.
+- **BEP-052** WHEN `min secret list [--store <s>]` is run THE SYSTEM SHALL output, for each stored identifier: its store; the authorities and the injection form the matching `[secret-store-rules]` rule registers for it; its consent that applies (BEP-097), or `none`; and whether the item's access control carries the entry `set` created for the proxy's process identity; and output no value.
   tier:     T0
   verify:   cargo nextest run -p minimal secret_list_shows_metadata_without_values
   <!-- in Secret Service the proxy's process identity is the user, so every item admits it, and the listing says that every program of the user reads the item -->
@@ -909,6 +935,30 @@ Setting secrets
 - **BEP-053** WHEN `min secret rm <id> [--store <s>]` completes THE SYSTEM SHALL have removed the item from that store.
   tier:     T0
   verify:   cargo nextest run -p minimal secret_rm_removes_item
+  <!-- gominimal/arch#209 (638b24f): a rule that outlived its item would hand its registration to the next `set` of that identifier, so the rule `set` wrote goes with the item -->
+  - WHERE the user-level client configuration holds the `[secret-store-rules]` rule for `<id>` in the host store, WHEN `min secret rm <id>` completes THE SYSTEM SHALL have removed that rule with the item, and SHALL keep every other rule.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_rm_removes_its_rule_with_the_item
+  - IF `min secret rm` finds a rule to remove, `--yes` is absent and the terminal gives no confirmation, THEN THE SYSTEM SHALL refuse the command and change neither the item nor the rule.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_rm_removes_its_rule_with_the_item
+    <!-- Owner ruling, Karl, 2026-12-01 (not an arch#209 ruling): arch#209 asks for confirmation only before `set` replaces a rule. Karl ruled that `rm` asks before it removes a rule too, or takes `--yes`, and refuses off a terminal without `--yes`. -->
+  - IF another program changes the rule for `<id>` in the user-level client configuration after the confirmation and before `min secret rm` removes it THEN THE SYSTEM SHALL refuse the command and change neither the item nor the rule.
+    tier:   T0
+    verify: cargo nextest run -p minimal remove_store_rule_keeps_a_rule_changed_after_confirmation
+  - IF `min secret rm` removed a rule, the store refuses to remove the item and no program changed the user-level client configuration after the removal THEN THE SYSTEM SHALL put the rule back as it was.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_rm_puts_the_rule_back_when_the_item_stays
+  - IF `min secret rm` removed a rule, the store refuses to remove the item and another program changed the user-level client configuration after the removal THEN THE SYSTEM SHALL keep that file as it is, and say that the rule was not put back and that the user can add its table again when the file lacks it.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_rm_keeps_a_later_edit_when_the_item_stays
+  - IF `min secret rm` removed a rule and the store holds no item for `<id>` THEN THE SYSTEM SHALL keep the rule removed and say that it removed the rule and that the store held no such item.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_rm_removes_an_orphaned_rule
+    <!-- Owner ruling, Karl, 2026-12-01 (not an arch#209 ruling): a rule whose item is already gone goes after the same confirmation. Putting it back would leave a rule that no command removes. -->
+  - IF `min secret rm` removed a rule and the store cannot tell whether it removed the item THEN THE SYSTEM SHALL keep the rule removed and say that the item's state is unknown.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_rm_unsettled_keeps_the_rule_removed
 
 - **BEP-091** WHERE the host is Linux THE SYSTEM SHALL keep each item of the host's native store in the user's Secret Service, under its identifier, for `min secret set`, `min secret list` and `min secret rm` and for the proxy's read of a store reference.
   tier:     T0
@@ -945,20 +995,32 @@ Setting secrets
   tier:     T0
   verify:   cargo nextest run -p bep replaced_secret_is_injected_on_next_request
 
-- **BEP-079** WHEN `min secret set <id>` is run with `--authority <authority>` and an injection form, `--header <name>` with an optional `--prefix <text>` or `--basic-auth <field>`, or with `--preset <name>` THE SYSTEM SHALL write the `[secret-store-rules]` rule for `<id>` with those fields and no consent `action` to the user-level client configuration, replacing any rule for `<id>` there.
+- **BEP-079** WHEN `min secret set <id>` is run with `--authority <authority>` and an injection form, `--header <name>` with an optional `--prefix <text>` or `--basic-auth <field>`, or with `--service <name>` THE SYSTEM SHALL write the `[secret-store-rules]` rule for `<id>` with those fields to the user-level client configuration, and SHALL give a rule it writes where none was there no consent `action`.
   tier:     T0
   verify:   cargo nextest run -p minimal secret_set_writes_user_level_store_rule
-  <!-- the rule is client-owned (BEP-037), so the verb writes the one file the operator owns; consent stays a hand-set field -->
+  <!-- the rule is client-owned (BEP-037), so the verb writes the one file the operator owns; consent stays a hand-set field, in the organization configuration's rule or in the user policy file (BEP-094, BEP-097) -->
   - THE SYSTEM SHALL write store rules from `min secret set` to the user-level client configuration alone, and to no project `minimal.toml` and no organization configuration.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_writes_no_project_or_org_config
-  - THE SYSTEM SHALL resolve `--preset anthropic` to `api.anthropic.com` with header `Authorization` and prefix `Bearer `, `--preset anthropic-api-key` to `api.anthropic.com` with header `x-api-key` and no prefix, `--preset linear` to `mcp.linear.app` with header `Authorization` and prefix `Bearer `, `--preset sentry` to `mcp.sentry.dev` with header `Authorization` and prefix `Sentry-Bearer `, and `--preset cloudflare` to `mcp.cloudflare.com` with header `Authorization` and prefix `Bearer `.
+  - THE SYSTEM SHALL resolve `--service <name>` to a copy of the authorities and injection form of the Service Library's entry: `anthropic-api-key` to `api.anthropic.com` with header `x-api-key` and no prefix, `anthropic-oauth-token` to `api.anthropic.com` with header `Authorization` and prefix `Bearer `, `cloudflare-api-token` to `api.cloudflare.com` with header `Authorization` and prefix `Bearer `, `linear-api-key` to `api.linear.app` with header `Authorization` and no prefix, and `sentry-auth-token` to `sentry.io`, `us.sentry.io` and `de.sentry.io` with header `Authorization` and prefix `Bearer `.
     tier:   T0
-    verify: cargo nextest run -p minimal secret_set_presets_resolve_to_their_rules
-    <!-- fixed-token upstreams only; an upstream whose client signs in through OAuth with expiring tokens needs a module (Non-goals); `anthropic` fits a box that sets `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_AUTH_TOKEN`, and `anthropic-api-key` fits one that sets `ANTHROPIC_API_KEY`, which Claude Code sends in `x-api-key` (docs/spikes/2026-10-20-sealed-handle-bearer-clients.md) -->
-  - IF `--preset` does not name a built-in preset THEN THE SYSTEM SHALL refuse the command before reading the value and print the preset names it knows.
+    verify: cargo nextest run -p minimal secret_set_services_resolve_to_their_rules
+    <!-- Owner ruling, Karl, 2026-12-01 (not an arch#209 ruling): each stored-secret entry is named for its provider and the form of its credential, and gives the API hosts that the clients of its environment variable call. The variables are `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLOUDFLARE_API_TOKEN`, `LINEAR_API_KEY` and `SENTRY_AUTH_TOKEN`, and `GH_TOKEN` for the `github` entry. The entries for the MCP hosts `mcp.cloudflare.com`, `mcp.linear.app` and `mcp.sentry.dev` are not in 0.8, and the `Sentry-Bearer` scheme is gone. arch#209 started the library from the five presets of the 0.8 development line and the GitHub module, whose entry has the module's host set and the sign-in as its secret. -->
+    <!-- Owner ruling, Karl, 2026-12-03: the roster drops `anthropic-auth-token`. `ANTHROPIC_AUTH_TOKEN` is mostly used with `ANTHROPIC_BASE_URL` pointing at a gateway, so a library entry sending it to `api.anthropic.com` serves few users; such a user writes a rule for the gateway's host with `--authority`. Agreed with Norrie. -->
+    <!-- Owner ruling, Karl, 2026-12-02: the roster adds `anthropic-oauth-token`, the OAuth token of a Claude subscription, under the variable `CLAUDE_CODE_OAUTH_TOKEN`, sent to `api.anthropic.com` as `Authorization: Bearer`. The 0.8 development line's `anthropic` preset gave that form, and the retired `--preset anthropic` names this service. `anthropic-api-key` and `anthropic-oauth-token` share the authority `api.anthropic.com`, so each marks the other as an alternate form of one provider (gominimal/arch#209), and `service_library_matches_the_reviewed_list` pins the roster. Each secret-holding entry carries its variable as `env` in the library (Karl, 2026-12-02: "env now", ahead of `uses`), and `service_library_env_names_are_valid_unique_and_not_runtime` checks arch#209's rules on it: a name a `[secrets]` entry may have, unique in the library, and no runtime variable (`PATH`, `LD_*`, the proxy and trust variables, `GIT_*`). -->
+    <!-- Provider documentation: Anthropic sends `Authorization: Bearer` or `x-api-key` to `api.anthropic.com` (platform.claude.com/docs/en/api/overview), and Claude Code sends `ANTHROPIC_AUTH_TOKEN` as a bearer token and `ANTHROPIC_API_KEY` in `x-api-key` (code.claude.com/docs/en/env-vars). Cloudflare takes `Authorization: Bearer <API_TOKEN>` at `api.cloudflare.com` (developers.cloudflare.com/fundamentals/api/how-to/make-api-calls). Linear takes a personal API key as `Authorization: <API_KEY>` at `api.linear.app` (linear.app/developers/graphql). Sentry takes `Authorization: Bearer <TOKEN>` (docs.sentry.io/api/auth), at `sentry.io` and the region domains `us.sentry.io` and `de.sentry.io` (docs.sentry.io/organization/data-storage-location). -->
+    <!-- Owner ruling, Karl, 2026-12-03: the roster adds two entries that give hosts only and hold no secret. `claude-code` is `api.anthropic.com` and `platform.claude.com`, which a `/login` inside a box and Remote Control need: the token exchange and refresh go to `platform.claude.com/v1/oauth/token`, and inference, account information and Remote Control go to `api.anthropic.com`. `claude-ai-connectors` is `mcp-proxy.anthropic.com`, kept apart and opt-in because the connectors reach the user's Drive, Slack and Notion data. Out of the library: `claude.ai`, which a box never contacted because the sign-in pages open on the host, and `storage.googleapis.com`. A box that gets its token from `claude setup-token` needs only `anthropic-oauth-token`. Telemetry and the updater need no host: the package's wrapper sets `DISABLE_AUTOUPDATER=1`, and a refused telemetry call does no harm. Evidence: two probes of a box on 0.8.0-dev.778 with a real token, run on the macOS host (gominimal/inbox#1328). A `/login` in a box leaves its credentials unsealed in `~/.claude/.credentials.json`; sealing them is gominimal/arch#214. -->
+    <!-- Owner ruling, Karl, 2026-12-03 (#3972): the `github` entry adds `release-assets.githubusercontent.com` as a host with no credential, because a release download on github.com redirects there with a pre-signed URL that needs no token. The GitHub module's host set, to which the proxy sends the token, does not change. `service_library_module_entries_name_a_module` checks that a module's entry lists none of the module's own hosts. -->
+    <!-- fixed-token upstreams only; an upstream whose client signs in through OAuth with expiring tokens needs a module (Non-goals) -->
+  - IF `--service` does not name an entry of the Service Library, or names an entry whose secret is a deep module's sign-in or an entry without a secret, THEN THE SYSTEM SHALL refuse the command before reading the value. The refusal of an unknown name prints the names the library holds. The refusal of a sign-in names `min auth login`. The refusal of an entry without a secret names `network.uses` and `--allow-service`.
     tier:   T0
-    verify: cargo nextest run -p minimal secret_set_unknown_preset_lists_known_ones
+    verify: cargo nextest run -p minimal secret_set_service_refusals_and_retired_preset
+  - IF `min secret set` is run with `--preset` THEN THE SYSTEM SHALL refuse it as a usage error, exit 2, that names `--service`.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_set_service_refusals_and_retired_preset
+  - WHEN `min secret list` lists an item whose identifier is the name of a stored-secret service THE SYSTEM SHALL name the service and say whether the item's rule sends the value only to the entry's authorities, in the entry's injection form, with header names compared in any case.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_list_marks_service_items
   - IF the configuration reader refuses the rule that `min secret set` writes (BEP-034) THEN THE SYSTEM SHALL refuse the command, naming what the rule names, before reading the value and before writing the item or the rule.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_refuses_deny_set_rule_before_reading_value
@@ -971,12 +1033,70 @@ Setting secrets
   - WHERE the command carries `--yes` THE SYSTEM SHALL replace a rule whose fields differ without asking.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_yes_replaces_rule_without_asking
-  - IF storing the item or writing the rule fails THEN THE SYSTEM SHALL restore the other to its state before the command and report which step failed.
+  - WHEN `min secret set <id>` replaces a rule for `<id>`, on confirmation or with `--yes`, THE SYSTEM SHALL keep that rule's `store`.
     tier:   T0
-    verify: cargo nextest run -p minimal secret_set_partial_failure_restores_both
+    verify: cargo nextest run -p minimal secret_set_yes_replaces_rule_without_asking_keeps_store
+  - IF `min secret set <id>` is run with a rule flag and `<id>` holds `*`, `?`, `[`, `{` or `\` THEN THE SYSTEM SHALL refuse the command before it reads the value, so that the rule's `id_glob` names that item and no other.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_set_refuses_a_pattern_character_in_a_rule_id
+  - IF storing the item fails THEN THE SYSTEM SHALL restore the rule to its state before the command and report that storing the item failed.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_set_item_failure_restores_rule
+  - IF storing the item fails, and the secret store can still hold the new value for `<id>`, THEN THE SYSTEM SHALL try to remove the item for `<id>` after it restores the rule, so that the new value never stays under the restored rule.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_set_failed_store_that_left_new_value_removes_item
+    <!-- unwanted; raised in review on 2026-12-02. The store adds the new item before it deletes its staging copy. When only the staging delete fails, the live item already holds the new value and the command reports an error. The restored old rule would send that value to the old authorities. A report of the removal follows BEP-098 -->
+    <!-- the rule is never left for an item that is not stored. A failure to write the rule is not restored the same way: BEP-093 stores the item, and the file follows spec 33 -->
   - WHEN `min secret set <id>` is run with no rule flag THE SYSTEM SHALL store the value and leave any rule for `<id>` unchanged.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_without_rule_flags_leaves_rule_unchanged
+
+- **BEP-093** IF `min secret set <id>` cannot write the rule to the user-level client configuration, and no rule applies to `<id>`, THEN THE SYSTEM SHALL ask the person whether to store the item anyway, and store it only on a yes.
+  tier:     T0
+  verify:   cargo nextest run -p minimal secret_set_asks_before_storing_when_rule_file_cannot_be_written
+  <!-- unwanted; decided 2026-12-02. CFW-004 prints the lines to add before the question. A yes stores the item, and the command exits as CFW-003 and CFW-008 say. The question keeps the item and its rule from parting without the person's consent. With no rule, no value goes anywhere, so `--yes` can answer it -->
+  - IF the person answers no THEN THE SYSTEM SHALL fail the command and leave the item and any existing value for `<id>` as they were. The message SHALL say that `min` stored nothing and tell the person to add the lines and run the command again.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_set_declined_store_leaves_item_and_value_unchanged
+  - IF BEP-093 applies, and the command has no terminal or runs with `--no-input`, and the person did not pass `--yes`, THEN THE SYSTEM SHALL fail without asking, leave the item and any existing value for `<id>` as they were, and name `--yes` as the way to store the item anyway.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_set_without_terminal_needs_yes_to_store_without_rule
+    <!-- unwanted; the AGENTS.md rule for a prompt without a terminal, which also covers `--no-input`. It matches the failure for a changed rule that BEP-079 already has -->
+  - WHERE the person passes `--yes` and BEP-093 applies THE SYSTEM SHALL store the item without asking.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_set_yes_stores_item_without_asking_when_rule_file_cannot_be_written
+
+- **BEP-095** WHEN BEP-093 asks the person THE SYSTEM SHALL say in the question that the rule is not written, and that no box uses the item until the person adds the rule.
+  tier:     T0
+  verify:   cargo nextest run -p minimal secret_set_question_says_item_is_unused_without_rule
+  <!-- event-driven; printed text. The rule that applies is the merge of the user and organization configurations, so an organization rule for `<id>` counts. The person learns that a stored item has no effect yet. CFW-004 gives the rule to add. When storing the item fails after a yes, the command reports the failure. No rule was written on this path, so none is put back -->
+  - WHEN `min secret set <id>` cannot write the rule, and the rule that applies to `<id>` has the same fields, THE SYSTEM SHALL store the item without asking and tell the person on standard error that the existing rule already has those fields.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_set_says_existing_rule_already_has_the_fields
+    <!-- event-driven; printed text. The new value goes to the same authorities as the old one, so nothing is exposed and the person has nothing to add -->
+
+- **BEP-096** IF `min secret set <id>` cannot write the rule to the user-level client configuration, and the rule that applies to `<id>` has different fields, THEN THE SYSTEM SHALL ask the person on a terminal whether to store the item anyway, say in the question that the existing rule sends the new value to its own authorities, name them, and store the item only on a yes.
+  tier:     T0
+  verify:   cargo nextest run -p minimal secret_set_question_names_old_authorities_for_differing_rule
+  <!-- unwanted; printed text. The proxy sends an item's value to the authorities of its rule. A yes stores the new value under the old rule, so it goes to the old authorities, which the person asked to replace. The question says so, so that the person decides knowing it. `--yes` does not answer this question, because it would send a new secret to an old host without the person seeing the authorities. I chose that, and the author can change it -->
+  - IF the person answers no THEN THE SYSTEM SHALL fail the command and leave the item and any existing value for `<id>` as they were. The message SHALL say that `min` stored nothing and tell the person to add the lines and run the command again.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_set_declined_differing_rule_store_leaves_item_and_value_unchanged
+  - IF BEP-096 applies and the command has no terminal or runs with `--no-input` THEN THE SYSTEM SHALL fail without asking and leave the item and any existing value for `<id>` as they were, even when the person passed `--yes`. The message SHALL say that `--yes` does not answer this question and tell the person to add the lines to the file and run the command again.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_set_differing_rule_without_terminal_fails_even_with_yes
+
+- **BEP-098** IF `min secret set <id>` fails to store the item, and putting back the rule that it replaced also fails, THEN THE SYSTEM SHALL try to remove the item for `<id>` from the secret store.
+  tier:     T0
+  verify:   cargo nextest run -p minimal secret_set_failed_store_and_failed_restore_removes_item
+  <!-- unwanted; raised in review on 2026-12-02, the author chose removal. The new rule is in force and the item still holds its old value, so `min` would send the old value to the new rule's authorities. With no item, nothing is sent. The cost is that the old value is gone -->
+  - IF BEP-098 applies and the removal succeeds THEN THE SYSTEM SHALL tell the person on standard error that the command failed, that it removed the item, which file holds the rule that was not put back, and to run `min secret set <id>` again.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_set_restore_failure_message_names_file_and_next_step
+  - IF BEP-098 applies and the removal fails THEN THE SYSTEM SHALL tell the person on standard error that `min` failed to remove the item and that the item can still send its old value to the authorities of the rule in that file. The message SHALL name the file and tell the person to run `min secret rm <id>`.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_set_removal_failure_message_names_rm_command
+    <!-- unwanted; the remaining risk when both steps fail. The message states only what `min` knows, and the command exits non-zero -->
 
 ## Non-goals
 
@@ -1225,11 +1345,17 @@ then stores a key and says where the proxy sends it. The alternative was a
 rule the operator edits by hand. We set it aside because a missing or mistyped
 rule leaves a stored key that no box can use. The verb writes only the
 user-level configuration. The organization configuration is not the
-operator's, and the proxy ignores a project rule (BEP-037). Presets cover only
-services that take a fixed token. A service that signs in through OAuth needs a
-renewal that no stored value can give. Anthropic has two presets because Claude
-Code sends an API key and a token in different headers. With one preset, one
-of the two travels in a header the proxy never fills.
+operator's, and the proxy ignores a project rule (BEP-037). `--service` copies
+an entry of the Service Library, which replaced the presets of the 0.8
+development line. A stored-secret entry covers only a service that takes a
+fixed token. A service that signs in through OAuth needs a renewal that no
+stored value can give. An entry's name gives its provider and the form of
+its credential, because the form decides the header. Anthropic has two entries
+because Claude Code sends an API key and a token in different headers. With one
+entry, one of the two travels in a header the proxy never fills. The entries
+give the API hosts that a client of the credential's environment variable
+calls. The presets gave MCP hosts, which a client of that variable never
+calls, so Karl ruled them out of 0.8.
 
 **Prior art.** The `docs/spec-credential-lane` branch's policy gate, resolver
 seam, `min session credentials` review surface and the "tasks stop mapping
@@ -1296,6 +1422,12 @@ not hold. Without that check, the box starts and its first request fails.
 upstream module declaring a host set. GitHub and the host's native store are
 the only module and store this document binds. A second store needs only a
 resolver behind the same seam.
+
+**A user's consent moves to the user policy file. The organization keeps `action`.** Decided on 2026-12-01 and revised after review. A store rule has two kinds of data. Registration says where the value goes and how `min` injects it. Consent says whether a box can use the item. Consent is policy. Policy goes in the user policy file, which the Cedar policy replaces (spec 32). Registration is a lookup that the proxy reads, so it stays in the configuration. The review found that an administrator denies an item through the organization configuration today, and a user file cannot loosen it. One option kept `action` in the organization configuration. Another added an organization policy file. The third kept `action` in both files for now. The author chose to keep `action` in the organization configuration, and BEP-097 keeps the strictest consent. The author did not name the policy table. That stays an open question. gominimal/arch#209 proposes a table keyed by project, and the consent of a store item has no project. An item with no consent anywhere stays allowed, as a rule with no `action` is today. I chose that default to keep the current behaviour, and the author can change it. The options for the user configuration's `action` were to refuse it now or once the policy table exists. The author chose once the table exists. Nightly builds carry the key. Refusing it now means no file can hold `ask` or `deny`.
+
+**`min secret set` asks before it stores an item without its rule.** Decided on 2026-12-02. The first ruling, on 2026-12-01, was to store what `min` can and print what to add by hand. A review found two problems. The item can have no rule. It can also have an old rule with different authorities, and that rule sends the new value to the old host. The open architecture change gominimal/arch#209 also says that `min` writes the item and its rule together or not at all. The author ruled that the command asks the person whether to store the item anyway. The question states the effect (BEP-095, BEP-096). Without a terminal, the command fails and names `--yes`, as it does for a changed rule today. For a differing rule, `--yes` does not answer the question. Otherwise a script that rotates a key to a new host sends the new value to the old host and sees a success. I chose that, as the architecture says `--yes` never answers a question about where a credential goes, and the author can change it. The cost is a question on a read-only configuration, and a script passes `--yes`. When storing the item fails, the command still puts the rule back. If that also fails, BEP-098 removes the item, so nothing remains that can send the old value to the new authorities. For that case, one option removed the item. Another reported and left it as it is. The third stored the value before writing the rule. The author chose to remove the item.
+
+**Generality:** both changes apply to any store and any provider. They concern the file that holds a setting and how `min` writes a file. They do not depend on the keychain or Secret Service.
 
 ## Security considerations
 
@@ -1384,3 +1516,4 @@ AT7 and AT25 (architecture threat model).
 - [NEEDS CLARIFICATION (MEDIUM): When does local repository narrowing land? The path is recorded, the §6.4 scoped-token endpoint against the local App under the embedded client secret (Gatehouse §14.4 item 7), and until it does the member is `full` breadth and the T28 residual is the signed-in account's manifest-capped reach for the reference's life.]
 - [NEEDS CLARIFICATION (MEDIUM): Does every intended client accept the sealed handle as its bearer unmodified? Claude Code with an OAuth token and MCP clients send `Authorization: Bearer <value>`, which BEP-032 substitutes, but a client that validates token shape before sending, or sends the credential in a header the rule does not name, needs the harness adapter ([gominimal/inbox#345](https://github.com/gominimal/inbox/issues/345)); unmeasured, a plan spike.]
 - [NEEDS CLARIFICATION (MEDIUM): How long is the root valid ([gominimal/arch#85](https://github.com/gominimal/arch/issues/85))? Its remaining validity at mint is the expiry of every sign-in reference and store handle (BEP-005, BEP-063), so it is the ceiling on a box's credentialed life and on the T28 window of a stolen reference, and the point at which a running box has to be re-created.]
+- [NEEDS CLARIFICATION (HIGH): what table in the user policy file holds the consent of a store item (BEP-094)? gominimal/arch#209 proposes a table keyed by project root, and a store's consent has no project. The shape must map to one Cedar rule when the policy moves to Cedar.]

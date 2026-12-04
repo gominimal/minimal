@@ -57,8 +57,13 @@ async fn run() -> ExitCode {
 
     // Parse before installing the subscriber, so the shell completion handler can
     // be configured to log to stderr instead of stdout.
-    let cli = minimal::Cli::try_parse()
-        .unwrap_or_else(|err| minimal::with_retired_command_hint(err).exit());
+    let cli = minimal::Cli::try_parse().unwrap_or_else(|err| {
+        let args: Vec<String> = std::env::args_os()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        minimal::with_retired_command_hint(err, &args).exit()
+    });
     minimal::theme::install();
 
     // Publish `--vm` before any path resolution, so the socket, the state dir,
@@ -748,7 +753,7 @@ fn machine_output_mode(cli: &minimal::Cli) -> bool {
         // `min/v1/error` object (BCLI-001).
         Some(minimal::Command::Box(minimal::BoxArgs {
             command: minimal::BoxCommand::List(args),
-        })) => args.output.is_some(),
+        })) => args.output == Some(minimal::BoxListOutputFormat::Json),
         // BCLI-016: a `min box events -o jsonl` failure is one
         // `min/v1/error` object too.
         Some(minimal::Command::Box(minimal::BoxArgs {
@@ -1466,11 +1471,18 @@ mod tests {
                 2,
             ),
             (StartEntryRefusal::DefaultBlocked { box_type: None }, 2),
-            (StartEntryRefusal::TaskNotInTasks { entry: entry() }, 2),
+            (
+                StartEntryRefusal::TaskNotInTasks {
+                    entry: entry(),
+                    box_type: "task".to_owned(),
+                },
+                2,
+            ),
             (
                 StartEntryRefusal::UnsupportedType {
                     entry: entry(),
-                    box_type: Some("agent".to_owned()),
+                    box_type: "agent".to_owned(),
+                    root: "agent",
                 },
                 2,
             ),
@@ -2088,6 +2100,16 @@ mod tests {
             (
                 "a misnamed variable in a loadout file",
                 Box::new(move || var_name(None, "the loadout file /tmp/l.toml")),
+            ),
+            (
+                "a variable set twice in a loadout file (#3971)",
+                Box::new(|| mfile::Error::VarSetTwice {
+                    name: "EDITOR".to_owned(),
+                    table: None,
+                    file: "the loadout file /tmp/l.toml".to_owned(),
+                    first: "env_vars",
+                    second: "vars",
+                }),
             ),
             (
                 "a retired key in a built-in box type",
