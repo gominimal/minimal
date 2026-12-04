@@ -30102,6 +30102,11 @@ fn exit_code_table_refusal_codes() {
             TaskNetworkUnapplied::EXIT_CODE,
             CONFIG,
         ),
+        (
+            "session key unapplied",
+            SessionKeyUnapplied::EXIT_CODE,
+            CONFIG,
+        ),
         ("spec file invalid", SpecFileInvalid::EXIT_CODE, CONFIG),
         ("box types invalid", BoxTypesInvalid::EXIT_CODE, CONFIG),
         (
@@ -30364,4 +30369,145 @@ fn no_project_box_trusts_client_and_loadout_cas() {
             .expect("nothing to read"),
         (None, Vec::new())
     );
+}
+
+/// The refusal a session start gives for the project file `toml`, through
+/// the same expansion and check the start runs (#4036). `None` when the
+/// start goes on.
+fn session_key_refusal(toml: &str, entry: Option<&str>) -> Option<String> {
+    let project = tempfile::tempdir().expect("a project dir");
+    std::fs::write(project.path().join(mfile::MFILE_NAME), toml).unwrap();
+    let root = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 project path");
+    let expanded =
+        crate::session_box_expansion(root, entry, true, &crate::SelectedLoadouts::default())
+            .expect("the entry expands")
+            .expect("the project has a minimal.toml");
+    crate::refuse_unapplied_session_keys(&expanded.spec, &expanded.report, &expanded.entry)
+        .err()
+        .map(|refusal| refusal.message)
+}
+
+// #4036: each key a session box does not apply refuses the start, flat or
+// under its section, and the refusal names the key, the table that set it
+// and the next step.
+#[test]
+fn a_session_refuses_each_key_it_does_not_apply() {
+    for (body, written) in [
+        ("nesting = { allowed = true }", "nesting"),
+        ("volumes = [\"cache\"]", "volumes"),
+        ("[sessions.dev.box]\nvolumes = [\"cache\"]", "box.volumes"),
+        (
+            "file_imports = [{ src = \"a\", dst = \"/a\" }]",
+            "file_imports",
+        ),
+        ("github_imports = [\"gominimal/minimal\"]", "github_imports"),
+        ("otel = { enabled = true }", "otel"),
+        ("on_oom = \"restart\"", "on_oom"),
+        (
+            "[sessions.dev.execution]\non_oom = \"restart\"",
+            "execution.on_oom",
+        ),
+        ("restart = \"always\"", "restart"),
+        (
+            "[sessions.dev.execution]\nrestart = \"always\"",
+            "execution.restart",
+        ),
+        ("machine = { cpus = 4 }", "machine"),
+    ] {
+        let toml = format!("[sessions.dev]\npackages = [\"bash\"]\n{body}\n");
+        let message = session_key_refusal(&toml, Some("dev"))
+            .unwrap_or_else(|| panic!("{written}: the start goes on"));
+        assert_eq!(
+            message,
+            format!(
+                "[sessions.dev] in minimal.toml sets {written}, which this release does not \
+                 apply to a session box. The session did not start. Remove {written} from \
+                 [sessions.dev]."
+            ),
+            "{written}"
+        );
+    }
+}
+
+// #4036: a key the shared `[defaults]` layer sets refuses too, and the
+// remedy moves it, since a task may apply it.
+#[test]
+fn a_session_refuses_a_defaults_key_and_says_to_move_it() {
+    let message = session_key_refusal(
+        "[defaults]\nrestart = \"always\"\n[sessions.dev]\npackages = [\"bash\"]\n",
+        Some("dev"),
+    )
+    .expect("the start is refused");
+    assert_eq!(
+        message,
+        "[defaults] in minimal.toml sets restart, which this release does not apply to a \
+         session box. The session did not start. Move restart from [defaults] to the entries \
+         or [defaults.<type>] tables of the boxes that apply it."
+    );
+}
+
+// #4036: an entry with none of the keys starts, and so does one that sets
+// `exec_enabled`, which the session box applies.
+#[test]
+fn a_session_starts_without_an_unapplied_key() {
+    for body in [
+        "",
+        "exec_enabled = true",
+        "exec_enabled = false",
+        "[sessions.dev.io]\nexec_enabled = false",
+    ] {
+        let toml = format!("[sessions.dev]\npackages = [\"bash\"]\n{body}\n");
+        assert_eq!(session_key_refusal(&toml, Some("dev")), None, "{body:?}");
+    }
+}
+
+// #4036: a session entry's `exec_enabled`, flat or under `[io]`, reaches
+// the stored spec the start sends as `io.exec_enabled`, the key minimald's
+// exec gate reads (`stored_spec_disables_exec`, BOX-153). So
+// `exec_enabled = false` stops `min box exec` on the session box. An entry
+// that does not set it sends none, and exec stays allowed.
+#[tokio::test]
+async fn a_session_stores_exec_enabled_for_the_exec_gate() {
+    for (body, stored) in [
+        ("exec_enabled = false", Some(false)),
+        ("[sessions.dev.io]\nexec_enabled = false", Some(false)),
+        ("exec_enabled = true", Some(true)),
+        ("", None),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join(mfile::MFILE_NAME),
+            format!("[sessions.dev]\npackages = [\"bash\"]\n{body}\n"),
+        )
+        .unwrap();
+        let root = camino::Utf8Path::from_path(project.path()).unwrap();
+        let (mut request, spec) = planned_entry_spec(StartVerb::Session, "dev", root);
+        let expanded = crate::session_box_expansion(
+            root,
+            Some("dev"),
+            true,
+            &crate::SelectedLoadouts::default(),
+        )
+        .expect("the entry expands")
+        .expect("the project has a minimal.toml");
+        crate::put_expanded_spec(&mut request, &spec, &expanded.spec).expect("the spec goes on");
+        let sent = request.spec.expect("a spec");
+        assert_eq!(
+            sent.get("io")
+                .and_then(|io| io.get("exec_enabled"))
+                .and_then(serde_json_lenient::Value::as_bool),
+            stored,
+            "{body:?}: {sent}"
+        );
+        // The stored spec reads back, as the daemon and `min box spec` read it.
+        let read: mfile::spec::BoxSpec =
+            serde_json_lenient::from_value(sent).expect("the stored spec reads");
+        assert_eq!(
+            read.kept_keys
+                .get("io.exec_enabled")
+                .and_then(|kept| kept.0.as_bool()),
+            stored,
+            "{body:?}"
+        );
+    }
 }

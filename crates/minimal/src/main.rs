@@ -419,6 +419,10 @@ fn failure_exit_code(e: &anyhow::Error) -> u8 {
     if e.downcast_ref::<minimal::TaskNetworkUnapplied>().is_some() {
         return minimal::TaskNetworkUnapplied::EXIT_CODE;
     }
+    // #4036: a session entry sets a key that a session box does not apply.
+    if e.downcast_ref::<minimal::SessionKeyUnapplied>().is_some() {
+        return minimal::SessionKeyUnapplied::EXIT_CODE;
+    }
     // BCLI-019, BCLI-020: `min type` of a project whose box types do not
     // load exits 3, and `min type show` of a name that is no type exits 4.
     if e.downcast_ref::<minimal::BoxTypesInvalid>().is_some() {
@@ -1958,6 +1962,17 @@ mod tests {
             failure_exit_code(&e),
             minimal::TaskNetworkUnapplied::EXIT_CODE
         );
+        assert_eq!(failure_exit_code(&e), 3);
+    }
+
+    /// #4036: a session entry that sets a key a session box does not apply
+    /// refuses the start with exit 3, through the context the start adds.
+    #[test]
+    fn session_key_a_session_does_not_apply_exits_3() {
+        let e = anyhow::Error::new(minimal::SessionKeyUnapplied {
+            message: "[sessions.dev] in minimal.toml sets nesting.".to_owned(),
+        })
+        .context("checking the project");
         assert_eq!(failure_exit_code(&e), 3);
     }
 

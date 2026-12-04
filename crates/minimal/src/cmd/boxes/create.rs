@@ -2269,6 +2269,101 @@ impl std::fmt::Display for TaskNetworkUnapplied {
 
 impl std::error::Error for TaskNetworkUnapplied {}
 
+/// The keys a session entry accepts but that this release does not apply to
+/// a session box (#4036), each with the table and key that spell it under
+/// a section, when it has one. minimald reads none of them for a session
+/// box, so a session start refuses an entry that sets one, and no key is
+/// accepted in silence. `exec_enabled` is not here: the stored spec
+/// carries it to minimald's exec gate ([`take_expanded_sections`]).
+pub(crate) const SESSION_UNAPPLIED_KEYS: &[(&str, Option<(&str, &str)>)] = &[
+    ("nesting", None),
+    ("volumes", Some(("box", "volumes"))),
+    ("file_imports", None),
+    ("github_imports", None),
+    ("otel", None),
+    ("on_oom", Some(("execution", "on_oom"))),
+    ("restart", Some(("execution", "restart"))),
+    ("machine", None),
+];
+
+/// A session entry sets a key that a session box does not apply (#4036).
+/// The start refuses it with exit 3, the code of an invalid project file,
+/// before anything is created.
+#[derive(Debug)]
+pub struct SessionKeyUnapplied {
+    /// The refusal, with the key, the table and the next step.
+    pub message: String,
+}
+
+impl SessionKeyUnapplied {
+    /// The architecture's exit code for an invalid project file.
+    pub const EXIT_CODE: u8 = 3;
+}
+
+impl std::fmt::Display for SessionKeyUnapplied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SessionKeyUnapplied {}
+
+/// Refuses the first key of [`SESSION_UNAPPLIED_KEYS`] that the session
+/// entry's expanded spec sets, flat or under its section, naming the key
+/// and the table that set it (#4036).
+///
+/// # Errors
+///
+/// [`SessionKeyUnapplied`] for such a key.
+pub(crate) fn refuse_unapplied_session_keys(
+    spec: &toml::Table,
+    report: &mfile::expand::ExpansionReport,
+    entry: &mfile::entry::BoxEntry,
+) -> Result<(), SessionKeyUnapplied> {
+    let layer = |top: &str| {
+        report
+            .values
+            .get(top)
+            .and_then(mfile::expand::ValueOrigin::first)
+            .and_then(|origin| network_layer_words(origin, entry))
+            .unwrap_or_else(|| "a layer of the entry".to_owned())
+    };
+    for (key, nested) in SESSION_UNAPPLIED_KEYS {
+        let nested_value = nested.and_then(|(section, inner)| {
+            spec.get(section)
+                .and_then(toml::Value::as_table)
+                .and_then(|table| table.get(inner))
+                .map(|_| (format!("{section}.{inner}"), section))
+        });
+        let (written, top) = match spec.get(*key) {
+            Some(_) => ((*key).to_owned(), *key),
+            None => match nested_value {
+                Some(found) => found,
+                None => continue,
+            },
+        };
+        let layer = layer(top);
+        // `[defaults]` also feeds tasks, which may apply the key, so the
+        // remedy there moves the key rather than deleting it.
+        let remedy = if layer == "[defaults]" {
+            format!(
+                "Move {written} from [defaults] to the entries or [defaults.<type>] \
+                 tables of the boxes that apply it."
+            )
+        } else {
+            format!("Remove {written} from {layer}.")
+        };
+        return Err(SessionKeyUnapplied {
+            message: format!(
+                "{layer} in {file} sets {written}, which this release does not apply to a \
+                 session box. The session did not start. {remedy}",
+                file = mfile::MFILE_NAME,
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Refuses a `network` key that a task's own layers declare and that a
 /// task box does not apply, such as `quic443`. Without it the key is
 /// dropped in silence, and a `quic443 = "block"` runs as `auto`. Only
@@ -2657,6 +2752,8 @@ pub(crate) fn loadout_layer(
 /// expanded spec.
 #[derive(Debug, Clone)]
 pub(crate) struct BoxEntryExpansion {
+    /// The entry the expansion read, as `minimal.toml` declares it.
+    pub(crate) entry: mfile::entry::BoxEntry,
     /// The project's lists, for the daemon (BOX-068). A loadout's items
     /// reach the daemon on the contribution, with their loadout, so these
     /// carry only the project's.
@@ -3041,6 +3138,7 @@ pub(crate) fn box_entry(
         .collect();
     let secrets_table = secrets_table(&full.report, &entry, bytes);
     Ok(BoxEntryExpansion {
+        entry,
         wire,
         spec: full.spec,
         report: full.report,
@@ -4533,7 +4631,8 @@ const KEPT_EXPANDED_SECTIONS: [&str; 3] = ["secrets", "env_vars", "patches"];
 /// whole, or takes it off when `expanded` has none. The expanded
 /// `trusted_cas`, one canonical certificate to an item, goes on the spec's
 /// own list the same way. The client never sends `infrastructure_cas`:
-/// only the box's provider adds those.
+/// only the box's provider adds those. A set `exec_enabled`, flat or under
+/// `[io]`, goes on as `io.exec_enabled`, for minimald's exec gate (#4036).
 pub(crate) fn take_expanded_sections(spec: &mut mfile::spec::BoxSpec, expanded: &toml::Table) {
     spec.trusted_cas = mfile::expand::trusted_ca_pems(expanded).map(|pems| {
         pems.into_iter()
@@ -4551,6 +4650,21 @@ pub(crate) fn take_expanded_sections(spec: &mut mfile::spec::BoxSpec, expanded: 
                 spec.kept_keys.remove(key);
             }
         }
+    }
+    // #4036: `io.exec_enabled`, which minimald's exec gate reads from the
+    // stored spec (BOX-153), flat or under `[io]`. Only a set value goes
+    // on: a spec that already carries one keeps it.
+    let exec_enabled = expanded.get("exec_enabled").or_else(|| {
+        expanded
+            .get("io")
+            .and_then(toml::Value::as_table)
+            .and_then(|io| io.get("exec_enabled"))
+    });
+    if let Some(value) = exec_enabled {
+        spec.kept_keys.insert(
+            "io.exec_enabled".to_owned(),
+            mfile::spec::StoredExport(value.clone()),
+        );
     }
     // Counts only: `env_vars` carries loadout variable values.
     let count = |key: &str| match expanded.get(key) {
@@ -5506,6 +5620,13 @@ pub(crate) fn check_project(
     store: &dyn bep::store::SecretStore,
 ) -> Result<ProjectChecks, anyhow::Error> {
     let (port_mappings, egress) = flag_overrides;
+    // #4036: a key a session box does not apply refuses the start, before
+    // anything else reads the entry.
+    if let Some(expanded) =
+        session_box_expansion(project, entry, true, &SelectedLoadouts::default())?
+    {
+        refuse_unapplied_session_keys(&expanded.spec, &expanded.report, &expanded.entry)?;
+    }
     let (project_bep, project_secrets, project_env, project_quic443) =
         project_bep_and_grants(project, entry)?;
     // NET-060: the project's egress, with each field a flag names
