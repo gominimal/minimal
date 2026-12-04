@@ -10,10 +10,12 @@
 //! user's Secret Service, and Minimal's encrypted file store
 //! ([`file_items`](crate::file_items)) on a host that has none.
 //!
-//! No call unlocks a keyring or shows a prompt. A search returns the paths
-//! of locked and unlocked items apart, a secret is read from an unlocked
-//! item only, and a write asks whether the collection is locked first. A
-//! locked item or collection is [`Cause::Locked`].
+//! No call unlocks a keyring or asks for a prompt. A search returns the
+//! paths of locked and unlocked items apart, a secret is read from an
+//! unlocked item only, and a write asks whether the collection is locked
+//! first. A locked item or collection is [`Cause::Locked`]. A collection
+//! that locks between that question and the write can still show its
+//! prompt.
 //!
 //! A value is bytes: Secret Service keeps what it is given, of any length
 //! and in any encoding.
@@ -54,8 +56,9 @@ pub enum Cause {
     /// Minimal's encrypted file store failed: a file of it is damaged or
     /// belongs to another user, or the TPM did not unseal its key.
     Files(String),
-    /// Secret Service did not answer in this time. No prompt is ever
-    /// waiting, so the provider is stuck. A [`store`](Items::store) or a
+    /// Secret Service did not answer in this time. No call asks for a
+    /// prompt, so the provider is stuck, unless a collection locked
+    /// between a write's question and the write and its prompt waits. A [`store`](Items::store) or a
     /// [`clear`](Items::clear) that ends this way sends nothing more, but
     /// Secret Service can still act on a request it was already sent: the
     /// item is in an unknown state.

@@ -81,8 +81,9 @@ pub struct KeptStoreKey(());
 impl Drop for KeptStoreKey {
     fn drop(&mut self) {
         if let Some(kept) = KEPT.lock().unwrap_or_else(PoisonError::into_inner).take() {
-            // Zeroes the key, whoever else still holds the place.
-            kept.lock().unwrap_or_else(PoisonError::into_inner).take();
+            // Zeroes the key, and keeps nothing more, whoever else still
+            // holds the place.
+            crate::file_items::close(&kept);
         }
     }
 }
@@ -275,8 +276,24 @@ impl<P: Items, K: KeySource> HostItems<P, K> {
     /// marker that is not written is logged, and the call that found the
     /// item goes on.
     fn mark(&self) {
+        // Once for each process: a marker that is there can have been
+        // written by a process that stopped before its directory's sync.
+        static SYNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let Some(marker) = &self.marker else { return };
         if marker.symlink_metadata().is_ok() {
+            if !SYNCED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let dir = marker.parent().unwrap_or_else(|| Path::new("."));
+                let synced = crate::file_items::make_dirs(dir)
+                    .and_then(|()| crate::file_items::sync_dir(dir));
+                if let Err(err) = synced {
+                    SYNCED.store(false, std::sync::atomic::Ordering::Relaxed);
+                    tracing::warn!(
+                        marker = %marker.display(),
+                        error = %err,
+                        "the file that records Secret Service was not synced to disk"
+                    );
+                }
+            }
             return;
         }
         if let Err(err) = write_marker(marker) {

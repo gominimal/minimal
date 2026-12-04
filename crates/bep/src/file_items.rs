@@ -190,8 +190,33 @@ pub trait TpmSeal {
 /// The secret that a TPM unsealed, kept with the blob it came from.
 pub type Unsealed = (Vec<u8>, Zeroizing<Vec<u8>>);
 
+/// What a [`Keeping`] keeps, and whether its owner closed it.
+#[derive(Default)]
+pub struct KeptKey {
+    unsealed: Option<Unsealed>,
+    closed: bool,
+}
+
+impl std::fmt::Debug for KeptKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the key.
+        f.debug_struct("KeptKey")
+            .field("kept", &self.unsealed.is_some())
+            .field("closed", &self.closed)
+            .finish()
+    }
+}
+
 /// Where a [`Keeping`] keeps what the TPM unsealed.
-pub type Kept = Arc<Mutex<Option<Unsealed>>>;
+pub type Kept = Arc<Mutex<KeptKey>>;
+
+/// Zeroes the key in `kept`, and keeps nothing there again. A call that
+/// holds the place already, and waits for its lock, finds it closed.
+pub fn close(kept: &Kept) {
+    let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+    kept.closed = true;
+    kept.unsealed = None;
+}
 
 /// A TPM whose last unsealed secret can stay in memory, for a program
 /// that runs long and reads the store at each request: the proxy.
@@ -203,13 +228,14 @@ pub type Kept = Arc<Mutex<Option<Unsealed>>>;
 /// removed is a store with no key at the next read. The secret is zeroed
 /// when the place drops. With no place, every call goes to the TPM.
 ///
-/// A `Keeping` holds the place weakly. Once its owner drops it, every call
-/// goes to the TPM again and nothing is kept, so no secret outlives the
-/// owner in a `Keeping` made before.
+/// A `Keeping` holds the place weakly, and its owner closes it with
+/// [`close`] before it drops it. After that every call goes to the TPM
+/// again and nothing is kept, also for a call that held the place when it
+/// closed, so no secret outlives the owner in a `Keeping` made before.
 #[derive(Debug, Clone)]
 pub struct Keeping<T> {
     tpm: T,
-    kept: Option<Weak<Mutex<Option<Unsealed>>>>,
+    kept: Option<Weak<Mutex<KeptKey>>>,
 }
 
 impl<T> Keeping<T> {
@@ -234,13 +260,17 @@ impl<T: TpmSeal> TpmSeal for Keeping<T> {
         // The lock is held across the unseal, so two requests that start
         // together send the TPM one command.
         let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((sealed, secret)) = kept.as_ref()
+        if kept.closed {
+            drop(kept);
+            return self.tpm.unseal(blob);
+        }
+        if let Some((sealed, secret)) = kept.unsealed.as_ref()
             && sealed == blob
         {
             return Ok(secret.clone());
         }
         let secret = self.tpm.unseal(blob)?;
-        *kept = Some((blob.to_vec(), secret.clone()));
+        kept.unsealed = Some((blob.to_vec(), secret.clone()));
         Ok(secret)
     }
 }
@@ -974,7 +1004,8 @@ impl<K: KeySource> Items for FileItems<K> {
     }
 
     fn place(&self, attributes: &[(&str, &str)]) -> Result<Option<Place>, Cause> {
-        if self.first(attributes)?.is_none() {
+        // The contract of `Items::place`: an empty filter names no item.
+        if attributes.is_empty() || self.first(attributes)?.is_none() {
             return Ok(None);
         }
         Ok(self.keys.held()?.map(Backend::place))
@@ -1107,21 +1138,34 @@ fn make_dir(dir: &Path) -> Result<(), Cause> {
 }
 
 /// Makes `dir` and each directory above it that is not there, and syncs
-/// the parent of each one, so their names are on disk before a file in
-/// them is.
+/// the parent of each, so their names are on disk before a file in them
+/// is. A directory of this user's that is there already is synced in its
+/// parent too: another process can have made it and stopped before its
+/// sync, or a sync can have failed. A directory of another user, such as
+/// `/home`, is not this program's to make, and the walk stops there.
 pub(crate) fn make_dirs(dir: &Path) -> io::Result<()> {
-    if fs::metadata(dir).is_ok_and(|meta| meta.is_dir()) {
-        return Ok(());
-    }
     let parent = dir.parent().unwrap_or(Path::new("/"));
-    make_dirs(parent)?;
-    match fs::create_dir(dir) {
-        Ok(()) => {}
-        // Another process made it, and can have stopped before its sync.
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(err) => return Err(err),
+    let made = match fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() && meta.uid() != euid() => return Ok(()),
+        Ok(meta) if meta.is_dir() => {
+            make_dirs(parent)?;
+            false
+        }
+        _ => {
+            make_dirs(parent)?;
+            match fs::create_dir(dir) {
+                Ok(()) => true,
+                // Another process made it, and can have stopped before its
+                // sync.
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
+                Err(err) => return Err(err),
+            }
+        }
+    };
+    if made || fs::metadata(parent).is_ok_and(|meta| meta.uid() == euid()) {
+        sync_dir(parent)?;
     }
-    sync_dir(parent)
+    Ok(())
 }
 
 /// The bytes of a file of the store, or `None` when it is not there. The
@@ -1672,6 +1716,15 @@ mod tests {
         assert!(!items.forget_written(ONE, &second).unwrap());
     }
 
+    // An empty filter names no item, so it has no place.
+    #[test]
+    fn an_empty_filter_has_no_place() {
+        let (_root, items) = store();
+        items.store("one", ONE, b"1").unwrap();
+        assert_eq!(items.place(&[]).unwrap(), None);
+        assert_eq!(items.place(ONE).unwrap(), Some(Place::FileStoreTpm));
+    }
+
     // A key line is hex digits alone. A sign that `from_str_radix` would
     // take is not one.
     #[test]
@@ -2175,6 +2228,30 @@ mod tests {
         fs::remove_file(host.tpm_file()).unwrap();
         assert!(text(keeping().lookup(ONE)).contains("the key that decrypts them is gone"));
         assert_eq!(unseals(), 7);
+    }
+
+    // A call that held the place when its owner closed it, and waited for
+    // the lock, keeps nothing: the place stays empty.
+    #[test]
+    fn a_keeping_tpm_keeps_nothing_after_its_place_is_closed() {
+        let host = Host::new();
+        let tpm = MemoryTpm::usable();
+        let kept = Kept::default();
+        let items = FileItems::new(
+            host.secrets(),
+            HostKeys::new(&host.secrets(), Keeping::new(tpm.clone(), Some(&kept))),
+        );
+        items.store("one", ONE, b"1").unwrap();
+        assert!(kept.lock().unwrap().unsealed.is_some());
+        // `in_flight` stands for a call that upgraded the place before it
+        // closed.
+        let in_flight = Arc::clone(&kept);
+        close(&kept);
+        drop(kept);
+        assert_eq!(items.lookup(ONE).unwrap().unwrap().as_slice(), b"1");
+        let state = in_flight.lock().unwrap();
+        assert!(state.closed);
+        assert!(state.unsealed.is_none(), "a closed place was filled");
     }
 
     // A store made while the place was held keeps nothing once its owner
