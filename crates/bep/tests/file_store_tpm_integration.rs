@@ -382,6 +382,9 @@ const WRITER: &str = "BEP_FILE_STORE_WRITER";
 /// The test that the writers run, by name.
 const RACE: &str = "processes_that_write_at_once_make_one_key";
 
+/// The TCTI of a TPM device that no host has.
+const NO_TPM: &str = "device:/nonexistent/tpmrm0";
+
 /// The account of a writer that writes until it is killed.
 const KILLED: &str = "killed";
 
@@ -442,7 +445,7 @@ fn processes_that_write_at_once_make_one_key() {
                 let tcti = if writer % 2 == 0 {
                     tpm.tcti()
                 } else {
-                    "device:/nonexistent/tpmrm0".to_owned()
+                    NO_TPM.to_owned()
                 };
                 let spec = format!("{}\n{tcti}\n{}\n{writer}", secrets.display(), go.display());
                 Command::new(std::env::current_exe().expect("this test binary"))
@@ -546,10 +549,13 @@ fn a_writer_killed_at_any_moment_leaves_a_store_that_reads() {
         let secrets = dir.join("secrets");
         let go = dir.join("go");
         fs::write(&go, b"").expect("write the go file");
-        let tcti = if kill % 4 < 2 {
+        // The two kills of one store use the same TPM, or the same lack of
+        // one, so the key that one of them made opens for the other.
+        let with_tpm = kill % 4 < 2;
+        let tcti = if with_tpm {
             tpm.tcti()
         } else {
-            "device:/nonexistent/tpmrm0".to_owned()
+            NO_TPM.to_owned()
         };
         let mut writer = Command::new(std::env::current_exe().expect("this test binary"))
             .args([
@@ -578,7 +584,14 @@ fn a_writer_killed_at_any_moment_leaves_a_store_that_reads() {
         // in the TPM. An `swtpm` over TCP has none, so it restarts.
         tpm = tpm.restart();
 
-        let store = FileItems::new(secrets.clone(), HostKeys::new(&secrets, tpm.tpm()));
+        // The check reads the store as the writer did: with the TPM, now on
+        // the port of the restarted `swtpm`, or with none.
+        let reader = if with_tpm {
+            tpm.tpm()
+        } else {
+            HostTpm::at(NO_TPM)
+        };
+        let store = FileItems::new(secrets.clone(), HostKeys::new(&secrets, reader));
         let attributes = [("service", "dev.minimal.test"), ("account", KILLED)];
         match store.lookup(&attributes) {
             Ok(None) => {}
