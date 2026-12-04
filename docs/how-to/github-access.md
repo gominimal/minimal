@@ -63,8 +63,11 @@ network = { mode = "own_ip", uses = ["github"] }
 `uses = ["github"]` does two things for the box:
 
 - It adds the GitHub hosts to the box's
-  [egress](../guide/glossary.md#egress). They include `github.com`,
-  `api.github.com`, `uploads.github.com` and `codeload.github.com`.
+  [egress](../guide/glossary.md#egress): `github.com`, `api.github.com`,
+  `uploads.github.com`, `codeload.github.com` and
+  `release-assets.githubusercontent.com`, where a release download from
+  github.com redirects. The proxy does not send your sign-in to that last
+  host.
 - It gives the box a [grant](../guide/glossary.md#grant) for your GitHub
   sign-in, in the variable `GH_TOKEN`.
 

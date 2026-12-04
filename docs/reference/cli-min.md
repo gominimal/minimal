@@ -355,13 +355,14 @@ An invalid `minimal.toml` ends the command with exit code 3.
 
 #### Egress flags
 
-Together the four `--allow-*`/`--deny-*` rule flags form the box's `egress`
-declaration. Naming one of them stores it on the box, and
+Together the `--allow-*` and `--deny-subnets` rule flags form the box's
+`egress` declaration. Naming one of them stores it on the box, and
 `min box show <box> --network` shows what the box ended up with. The flags apply to the
 `network.egress` keys that `minimal.toml` declares for the box: a list flag
 adds its values to the file's list, and `--allow-protocols` replaces it.
 `--deny-all-egress` can only narrow, so it cannot combine with
-`--allow-subnets` or `--allow-dns-hosts`.
+`--allow-subnets`, `--allow-dns-hosts` or `--allow-service`.
+`--allow-service` adds each host of the service to the `allow_dns_hosts` list.
 
 An unset `--allow-subnets` or `--allow-dns-hosts` inside a declaration
 grants nothing, whatever the box's network mode. This changes
@@ -937,7 +938,8 @@ use another project, give `--repo-dir <DIR>` (short `-C`).
 
 `min box spec <ENTRY>` shows the spec that `min box start <ENTRY>` sends to
 the host, before any box exists. A comment or a `sources` field names the
-layer that set each value. A secret shows only as its reference, never as its
+layer that set each value. A host that a service of `network.uses` added
+names the service and the table that lists it in `uses`. A secret shows only as its reference, never as its
 value. When the entry declares a broker secret, the Box Egress Proxy rows
 follow.
 
@@ -958,7 +960,7 @@ the loadout file for a variable from a loadout. Put a secret value in a
 | Flag | Short | Description |
 |------|-------|-------------|
 | `--output <toml\|json\|yaml>` | `-o` | The format of the spec. The default is `toml` |
-| `--network`, `--ingress`, `--allow-subnets`, `--allow-dns-hosts`, `--allow-protocols`, `--deny-subnets`, `--deny-all-egress` | | Overrides of the entry's `[network]` keys, as on [`session start`](#session-start) |
+| `--network`, `--ingress`, `--allow-subnets`, `--allow-dns-hosts`, `--allow-service`, `--allow-protocols`, `--deny-subnets`, `--deny-all-egress` | | Overrides of the entry's `[network]` keys, as on [`session start`](#session-start) |
 | `--loadout <NAME>` | | Apply the named loadout, as on [`session start`](#session-start). Repeatable |
 | `--no-loadouts` | | Apply no loadouts, and not the config file's `default_loadouts` either. Cannot be combined with `--loadout` |
 | `--no-hooks` | | Show the spec with no lifecycle hook, from the loadouts or from `minimal.toml`, as a box started with `--no-hooks` stores it |
@@ -1416,10 +1418,12 @@ the box can read. The proxy does not hold them. The
 `anthropic-oauth-token` service stores the token of a Claude subscription,
 and the proxy sends it to `api.anthropic.com` for the box.
 
-`min secret set` refuses an unknown name and lists the services. Both refusals come before the
-command reads the value. `--service` replaces `--preset`, which is now a usage error that names
+`min secret set` refuses an unknown name and lists the services. Each of
+these refusals comes before the command reads the value. `--service` replaces `--preset`, which is now a usage error that names
 `--service`. For the old `anthropic` preset it names `--service anthropic-oauth-token`, the
-token of a Claude subscription, which writes the same rule. For `github` it names `min auth login`. For any other preset it lists the
+token of a Claude subscription, which writes the same rule. For `github` it names `min auth login`.
+For `claude-code` or `claude-ai-connectors` it names `network.uses` and
+`--allow-service`. For any other preset it lists the
 services that hold a stored secret. The old `cloudflare`, `linear`
 and `sentry` presets sent the value to an MCP host. Each service sends it to the provider's API
 host.

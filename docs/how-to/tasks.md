@@ -98,8 +98,8 @@ next section explains.
 `network.uses` changes a task that declares `egress`. The `egress` table
 lists the hosts that the task may reach, and `uses` adds the hosts of each
 [service](../guide/glossary.md#service) that it names. A task with no
-`egress` shares the network of its host and already reaches every host, so
-`uses` adds nothing to it.
+`mode` and no `egress` shares the network of its host and already reaches
+every host, so `uses` adds nothing to it.
 
 Name the service beside the `egress` table:
 

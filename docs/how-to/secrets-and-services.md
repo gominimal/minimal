@@ -87,6 +87,15 @@ secret in.
 `min secret set` refuses `--service github`, because the secret of that
 service is your GitHub sign-in. Run `min auth login` for it.
 
+`claude-code` and `claude-ai-connectors` hold no secret, so
+`min secret set` refuses them too. They give hosts only. Name
+`claude-ai-connectors` only for a box that must reach the connectors of
+your claude.ai account, such as Google Drive, Slack or Notion.
+
+To let one box reach the hosts of a service without changing
+`minimal.toml`, start it with `--allow-service <NAME>`. The flag adds the
+hosts and no secret.
+
 ## Use a secret for a host outside the library
 
 To use a secret for a host that no service lists, do three things. The

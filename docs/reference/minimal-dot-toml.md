@@ -147,28 +147,6 @@ exit code 3 in the same way.
 The `network` table also merges by key, not as one value.
 [`network`](#network) gives its rules.
 
-`network.uses` names services of the Service Library, such as
-`uses = ["github", "claude-code"]`. The table under `min secret set` in the
-[`min` reference](cli-min.md) lists the services and their hosts. `uses`
-merges like the other `network` keys: a place that sets it replaces the list
-it inherits, and `uses = []` drops that list. After every place and every
-start flag apply, `min` adds each host of each service in the list to
-`egress.allow_dns_hosts`, unless the list already holds it. A `host_ip` box
-with no `egress` already reaches every name, so `uses` adds nothing to it. A
-`host_ip` box with an `egress` gets the hosts as if you listed them.
-`--deny-all-egress` and `--network none` leave out the hosts of every
-service. A name that is not a service fails with exit code 3, and the error
-lists the services. The box's spec never holds `uses`. `min box spec` shows
-each host a service added and names the service. `uses` adds the service's
-hosts only. It does not deliver the service's secret yet, so a `[secrets]`
-entry still declares it (gominimal/inbox#1328).
-
-```toml
-[sessions.agent.network]
-mode = "own_ip"
-uses = ["claude-code", "github"]
-```
-
 ```toml
 [defaults.task]
 state_key = "<state key>"  # optional
@@ -459,7 +437,17 @@ the hosts as if you listed them.
 `--deny-all-egress` and `--network none` leave out the hosts of every
 service. A name that is not a service fails with exit code 3, and the error
 lists the services. The [Box Spec](../guide/glossary.md#box-spec) never holds `uses`.
-`min box spec` shows each host a service added and names the service.
+`min box spec` shows each host a service added. It names the service and
+the table that lists it in `uses`.
+
+A task entry takes `uses` as a session entry does. The start flag
+`--allow-service <NAME>` adds the hosts of one service to a single box,
+as `--allow-dns-hosts` would with each host written out. It adds no secret.
+
+`claude-ai-connectors` gives the host through which Claude Code reaches the
+connectors of your claude.ai account, such as Google Drive, Slack or Notion.
+A box that names it can reach that data, so name it only for a box that
+needs it.
 
 For a service that holds a secret, `min` also derives the
 [grant](../guide/glossary.md#grant). The box then uses that secret under the
