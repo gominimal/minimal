@@ -7776,7 +7776,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(mfile::MFILE_NAME),
-            "[session]\npackages = [\"git\"]\n\n[tasks.lint]\nexec = [\"true\"]\npackages = [\"rust\"]\n",
+            "[defaults.session]\npackages = [\"git\"]\n\n[tasks.lint]\nexec = [\"true\"]\npackages = [\"rust\"]\n",
         )
         .unwrap();
         let root = camino::Utf8Path::from_path(dir.path()).expect("temp path is UTF-8");
@@ -8182,8 +8182,8 @@ mod tests {
         let project = tempfile::tempdir().expect("project dir");
         std::fs::write(
             project.path().join(mfile::MFILE_NAME),
-            "[session.network.bep]\nsteering = \"proxy_env\"\n\n\
-             [session.secrets.GH_TOKEN]\nsource = \"broker\"\n\
+            "[defaults.session.network.bep]\nsteering = \"proxy_env\"\n\n\
+             [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\n\
              scopes = [\"github:user-token\"]\n",
         )
         .expect("write minimal.toml");
@@ -8795,8 +8795,8 @@ mod tests {
         let project = tempfile::tempdir().expect("project dir");
         std::fs::write(
             project.path().join(mfile::MFILE_NAME),
-            "[session.network.bep]\nsteering = \"proxy_env\"\n\
-             [session.secrets.GH_TOKEN]\nsource = \"broker\"\n\
+            "[defaults.session.network.bep]\nsteering = \"proxy_env\"\n\
+             [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\n\
              scopes = [\"github:repo:read\"]\n",
         )
         .expect("write minimal.toml");
@@ -8841,9 +8841,9 @@ mod tests {
             std::fs::write(
                 project.path().join(mfile::MFILE_NAME),
                 format!(
-                    "[session]\n{vars}\
-                     [session.network.bep]\nsteering = \"proxy_env\"\n\
-                     [session.secrets.GH_TOKEN]\nsource = \"broker\"\n\
+                    "[defaults.session]\n{vars}\
+                     [defaults.session.network.bep]\nsteering = \"proxy_env\"\n\
+                     [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\n\
                      scopes = [\"github:user-token\"]\n"
                 ),
             )
@@ -8894,7 +8894,7 @@ mod tests {
         let project = tempfile::tempdir().expect("project dir");
         std::fs::write(
             project.path().join(mfile::MFILE_NAME),
-            "[session.network.bep]\nsteering = \"proxy_env\"\n",
+            "[defaults.session.network.bep]\nsteering = \"proxy_env\"\n",
         )
         .expect("write minimal.toml");
         let path = camino::Utf8Path::from_path(project.path()).expect("utf-8 path");
@@ -9207,6 +9207,15 @@ mod tests {
                 "[defaults.session.secrets]",
             ),
         ] {
+            // A legacy `[session]` table is read only inside the grace
+            // window. Past it the project file does not load.
+            if mfile::legacy::past_grace(mfile::legacy::this_release())
+                && body
+                    .lines()
+                    .any(|line| line.starts_with("[session]") || line.starts_with("[session."))
+            {
+                continue;
+            }
             let dir = tempfile::tempdir().expect("project dir");
             std::fs::write(dir.path().join("minimal.toml"), &body).expect("minimal.toml");
             let path = camino::Utf8Path::from_path(dir.path()).expect("utf-8 path");
@@ -10492,8 +10501,8 @@ mod tests {
             std::fs::write(
                 project.path().join(mfile::MFILE_NAME),
                 format!(
-                    "[session.network.bep]\n{declared}\
-                     [session.secrets.GH_TOKEN]\nsource = \"broker\"\n\
+                    "[defaults.session.network.bep]\n{declared}\
+                     [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\n\
                      scopes = [\"github:user-token\"]\n"
                 ),
             )
@@ -10755,8 +10764,8 @@ mod tests {
     #[tokio::test]
     async fn box_spec_preview_refuses_like_start() {
         let home = tempfile::tempdir().expect("home dir");
-        let grant = "[session.network.bep]\nsteering = \"proxy_env\"\n\
-                     [session.secrets.GH_TOKEN]\nsource = \"broker\"\n\
+        let grant = "[defaults.session.network.bep]\nsteering = \"proxy_env\"\n\
+                     [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\n\
                      scopes = [\"github:user-token\"]\n";
         // An egress that names other hosts only, on the default network,
         // and no egress on an `own_ip` box.
@@ -11304,7 +11313,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(mfile::MFILE_NAME),
-            "[session]\npackages = [\"git\"]\n\n\
+            "[defaults.session]\npackages = [\"git\"]\n\n\
              [defaults.network.egress]\n\
              allow_subnets = [\"10.0.0.1/8\"]\n\
              allow_protocols = [\"tcp\", \"udp\"]\n\
@@ -11553,7 +11562,7 @@ mod tests {
 
         // No egress keys, and no project file, declare nothing.
         assert_eq!(
-            project_egress_from(b"[session]\npackages = [\"git\"]\n", None).unwrap(),
+            project_egress_from(b"[defaults.session]\npackages = [\"git\"]\n", None).unwrap(),
             ProjectEgress::default()
         );
         assert_eq!(

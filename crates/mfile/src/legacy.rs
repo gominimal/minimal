@@ -833,9 +833,24 @@ mod tests {
             assert_eq!(hints.len(), 1);
             assert_eq!(file.session.expect("reads").packages, ["git"]);
         }
-        let file = File::from_toml_bytes(b"[session]\npackages = [\"git\"]\n")
-            .expect("this release reads [session]");
-        assert_eq!(file.session.expect("reads").packages, ["git"]);
+        // This release reads `[session]` inside the grace window, and
+        // refuses it past it.
+        let loaded = File::from_toml_bytes(b"[session]\npackages = [\"git\"]\n");
+        if past_grace(this_release()) {
+            assert!(
+                matches!(
+                    loaded,
+                    Err(Error::LegacyTable {
+                        legacy: LegacyTable::Session,
+                        ..
+                    })
+                ),
+                "{loaded:?}"
+            );
+        } else {
+            let file = loaded.expect("this release reads [session]");
+            assert_eq!(file.session.expect("reads").packages, ["git"]);
+        }
 
         // Where a file carries both spellings, lists union and the new
         // spelling's other values win.
@@ -1235,26 +1250,35 @@ mod tests {
             Some("debug")
         );
 
-        // The entry reads with its variable, from the raw bytes too.
-        let entries = read_entries(SEVEN_PROJECT.as_bytes()).expect("entries read");
-        let dev = entries.iter().find(|e| e.name == "dev").expect("dev");
-        assert_eq!(dev.body["env_vars"]["HOST"].as_str(), Some("dev"));
-        assert!(!dev.body.contains_key("vars"));
+        // The entry reads with its variable, from the raw bytes too, inside
+        // the grace window. Past it, the raw read and the load refuse.
+        let past = past_grace(this_release());
+        if past {
+            assert!(read_entries(SEVEN_PROJECT.as_bytes()).is_err());
+            assert!(File::from_toml_bytes(SEVEN_PROJECT.as_bytes()).is_err());
+        } else {
+            let entries = read_entries(SEVEN_PROJECT.as_bytes()).expect("entries read");
+            let dev = entries.iter().find(|e| e.name == "dev").expect("dev");
+            assert_eq!(dev.body["env_vars"]["HOST"].as_str(), Some("dev"));
+            assert!(!dev.body.contains_key("vars"));
+        }
         let (spec, _) = expand_canonical(SEVEN_PROJECT, "dev");
         assert_eq!(spec["env_vars"]["HOST"].as_str(), Some("dev"));
         assert_eq!(spec["env_vars"]["EDITOR"].as_str(), Some("hx"));
         assert_eq!(spec["env_vars"]["LANG"].as_str(), Some("C"));
 
         // A loaded file keeps one line for each, and its session the vars.
-        let file = File::from_toml_bytes(SEVEN_PROJECT.as_bytes()).expect("loads");
-        assert!(
-            file.diagnostics()
-                .contains(&project_hint("vars", "`[sessions.dev]`"))
-        );
-        let session = file.session.expect("a session");
-        let names: Vec<&str> = session.vars.keys().map(AsRef::as_ref).collect();
-        assert_eq!(names, ["EDITOR", "PAGER"]);
-        assert_eq!(file.tasks["lint"].vars.len(), 1);
+        if !past {
+            let file = File::from_toml_bytes(SEVEN_PROJECT.as_bytes()).expect("loads");
+            assert!(
+                file.diagnostics()
+                    .contains(&project_hint("vars", "`[sessions.dev]`"))
+            );
+            let session = file.session.expect("a session");
+            let names: Vec<&str> = session.vars.keys().map(AsRef::as_ref).collect();
+            assert_eq!(names, ["EDITOR", "PAGER"]);
+            assert_eq!(file.tasks["lint"].vars.len(), 1);
+        }
 
         // A project Box Type named `vars` keeps its `[defaults.vars]` table:
         // it is that type's defaults, not the legacy key of `[defaults]`.
@@ -1273,14 +1297,16 @@ mod tests {
         assert!(d["defaults"].get("env_vars").is_none(), "{d:?}");
         assert_eq!(d["defaults"]["vars"]["packages"][0].as_str(), Some("git"));
         assert_eq!(d["defaults"]["vars"]["env_vars"]["B"].as_str(), Some("2"));
-        let file = File::from_toml_bytes(typed.as_bytes()).expect("loads");
-        assert_eq!(
-            file.diagnostics()
-                .iter()
-                .filter(|l| l.starts_with("hint:"))
-                .collect::<Vec<_>>(),
-            [&project_hint("vars", "`[defaults.vars]`")]
-        );
+        if !past {
+            let file = File::from_toml_bytes(typed.as_bytes()).expect("loads");
+            assert_eq!(
+                file.diagnostics()
+                    .iter()
+                    .filter(|l| l.starts_with("hint:"))
+                    .collect::<Vec<_>>(),
+                [&project_hint("vars", "`[defaults.vars]`")]
+            );
+        }
         // Without the type, `[defaults.vars]` is the legacy key.
         let mut d = doc("[defaults.vars]\nB = \"2\"\n");
         assert_eq!(
