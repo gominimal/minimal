@@ -880,7 +880,12 @@ argument as a box address: an id, the start of an id, or a name, as
 use another project, give `--repo-dir <DIR>` (short `-C`).
 
 `min box spec <ENTRY>` shows the spec that `min box start <ENTRY>` sends to
-the host, before any box exists. A comment or a `sources` field names the
+the host, before any box exists. Minimal renders it from the project's
+`minimal.toml` each time and does not save the render. A box keeps the spec
+that its creation stored, and `min box spec <BOX>` shows it. To change the spec of the
+next box, edit the entry, its [`[box_types]`](./minimal-dot-toml.md#box-types)
+type or `[defaults]`. [Entry tables](./minimal-dot-toml.md#entries) and
+[`[sessions.<name>]`](./minimal-dot-toml.md#sessions) describe the keys. A comment or a `sources` field names the
 layer that set each value. A secret shows only as its reference, never as its
 value. When the entry declares a broker secret, the Box Egress Proxy rows
 follow.

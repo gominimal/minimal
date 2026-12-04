@@ -23713,6 +23713,17 @@ fn type_list_shows_builtin_and_project_types_with_source() {
     expected.push(vec!["base", "project", "session", "session"]);
     expected.push(vec!["rust-dev", "project", "base", "session"]);
     assert_eq!(rows[1..], expected[..], "{text}");
+    // #4022: a project with its own types gets no hint on how to define one.
+    let typed = cmd::types::type_rows(
+        &mfile::box_types::BoxTypes::from_file(
+            &std::fs::read_to_string(project.path().join(mfile::MFILE_NAME))
+                .unwrap()
+                .parse::<toml::Table>()
+                .unwrap(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(cmd::types::no_project_types_hint(&typed), None);
 
     // Outside a project, the list holds the built-in types only.
     let empty = tempfile::tempdir().unwrap();
@@ -23730,6 +23741,15 @@ fn type_list_shows_builtin_and_project_types_with_source() {
         "{text}"
     );
     assert!(!text.contains("project"), "{text}");
+    // #4022: with no project type, stderr says how to define one.
+    let builtin_only = cmd::types::type_rows(&mfile::box_types::BoxTypes::default());
+    assert_eq!(
+        cmd::types::no_project_types_hint(&builtin_only),
+        Some(
+            "No project box type is defined here. A [box_types.<name>] table in \
+             minimal.toml defines one, with extends naming the type it builds on."
+        )
+    );
 
     // `--repo-dir` names the project root: a directory under a project, with
     // no `minimal.toml` of its own, does not read the parent's types.
@@ -23751,6 +23771,7 @@ fn type_list_shows_builtin_and_project_types_with_source() {
         &deep,
         &TypeListArgs::default(),
         &mut out,
+        &mut Vec::new(),
     )
     .expect("the list renders from a subdirectory");
     let text = String::from_utf8(out).unwrap();
@@ -23811,6 +23832,61 @@ fn type_show(
     };
     cmd::types::cmd_type_show(globals, &args, &mut out)?;
     Ok(String::from_utf8(out).unwrap())
+}
+
+/// #4022: `min type list` with no project type prints the hint on stderr,
+/// after a stdout that holds the table alone. With `-o`, stdout is the
+/// format alone and stderr stays empty, so a script's parse never meets
+/// the hint. A project with its own type gets no hint.
+#[test]
+fn type_list_hint_is_stderr_only_and_not_with_an_output_format() {
+    let hint = "No project box type is defined here. A [box_types.<name>] table in \
+                minimal.toml defines one, with extends naming the type it builds on.\n";
+    let run = |dir: &std::path::Path, output| {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        cmd::types::cmd_type_list_in(
+            &type_globals(dir),
+            dir,
+            &TypeListArgs { output },
+            &mut out,
+            &mut err,
+        )
+        .expect("the list renders");
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    };
+
+    let empty = tempfile::tempdir().unwrap();
+    let (out, err) = run(empty.path(), None);
+    assert_eq!(err, hint);
+    assert!(
+        !out.contains("box_types"),
+        "the hint stays off stdout: {out}"
+    );
+    assert!(out.lines().any(|l| l.starts_with("session ")), "{out}");
+
+    for format in [
+        TypeOutputFormat::Json,
+        TypeOutputFormat::Yaml,
+        TypeOutputFormat::Toml,
+    ] {
+        let (out, err) = run(empty.path(), Some(format));
+        assert_eq!(err, "", "{format:?}");
+        assert!(!out.contains("box_types"), "{format:?}: {out}");
+    }
+    let (out, _) = run(empty.path(), Some(TypeOutputFormat::Json));
+    serde_json_lenient::from_str::<serde_json_lenient::Value>(&out).expect("stdout is JSON alone");
+
+    let typed = tempfile::tempdir().unwrap();
+    std::fs::write(
+        typed.path().join(mfile::MFILE_NAME),
+        "[box_types.ci]\nextends = \"task\"\n",
+    )
+    .unwrap();
+    let (_, err) = run(typed.path(), None);
+    assert_eq!(err, "", "a project type gets no hint");
 }
 
 /// `min type list` of `globals`'s project, in `output`.
