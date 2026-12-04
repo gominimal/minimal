@@ -816,6 +816,8 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
         .zip(&resolved)
         .map(|((origin, table), own)| (origin.clone(), own.as_ref().unwrap_or(*table)))
         .collect();
+    refuse_unapplied_keys(entry, &ordered)?;
+    check_terminal(entry, &ordered)?;
     let mut expansion = fold(&ordered);
     merge_vars(entry, &ordered, &layers.host_vars, &mut expansion)?;
     secret_name_warnings(entry, loadouts, &mut expansion);
@@ -842,7 +844,6 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
     expansion.report.implicit = entry.implicit;
     expansion.report.client_config_cas = client_config_cas;
     check_keys(entry, &expansion)?;
-    check_terminal(entry, &expansion)?;
     check_file_exports(entry, &expansion)?;
     Ok(expansion)
 }
@@ -852,36 +853,106 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
 /// which always has a terminal, and `true` for a `task`-rooted one, which
 /// never has one. A value equal to the root's passes. The check runs in the
 /// expansion, so `min box spec` refuses what a start refuses.
-fn check_terminal(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
+///
+/// It reads `ordered`, the layers before the fold, so a value that a later
+/// layer's `io` table drops by replacing the table is still checked. For
+/// each spelling, the last layer that sets it decides: a later layer that
+/// sets the root's own value overrides an earlier one.
+fn check_terminal(entry: &BoxEntry, ordered: &[(Origin, &toml::Table)]) -> Result<(), Error> {
     let (root, terminal) = match entry.root {
         Some(root @ "session") => (root, true),
         Some(root @ "task") => (root, false),
         _ => return Ok(()),
     };
-    let flat = expansion
-        .spec
-        .get("pty_enabled")
-        .map(|value| ("pty_enabled", "pty_enabled", value));
-    let nested = expansion
-        .spec
-        .get("io")
-        .and_then(|io| io.get("pty_enabled"))
-        .map(|value| ("io.pty_enabled", "io", value));
-    for (key, top, value) in flat.into_iter().chain(nested) {
+    for (key, section) in [("pty_enabled", None), ("io.pty_enabled", Some("io"))] {
+        let last = ordered.iter().rev().find_map(|(origin, table)| {
+            let table = match section {
+                Some(section) => table.get(section)?.as_table()?,
+                None => *table,
+            };
+            table.get("pty_enabled").map(|value| (origin, value))
+        });
+        let Some((origin, value)) = last else {
+            continue;
+        };
         if value.as_bool() != Some(!terminal) {
             continue;
         }
-        let origin = expansion
-            .report
-            .values
-            .get(top)
-            .and_then(ValueOrigin::first);
         return Err(Error::TerminalExcluded {
             key: key.to_owned(),
-            layer: layer_words(entry, origin),
+            layer: layer_words(entry, Some(origin)),
             root,
-            in_project_file: in_project_file(origin),
+            in_project_file: in_project_file(Some(origin)),
         });
+    }
+    Ok(())
+}
+
+/// The keys of the architecture's `box.toml` that no box applies (#4038),
+/// top-level and under their section. [`check_keys`] refuses them in the
+/// expanded spec, and [`refuse_unapplied_keys`] in each layer before the
+/// fold.
+const UNAPPLIED_KEYS: &[&str] = &[
+    "box.type",
+    "box.volumes",
+    "execution.exec",
+    "execution.on_oom",
+    "execution.restart",
+    "file_imports",
+    "github_imports",
+    "github_token_mode",
+    "install",
+    "io.stderr_mimetype",
+    "io.stdin_mimetype",
+    "io.stdout_mimetype",
+    "loadouts",
+    "machine",
+    "name",
+    "nesting",
+    "on_oom",
+    "otel",
+    "params",
+    "profile",
+    "restart",
+    "volumes",
+];
+
+/// Refuses a key of [`UNAPPLIED_KEYS`], or an `upstream` from any layer but
+/// the top-level `[upstream]` table, in any layer of `ordered`, before the
+/// fold, naming the layer that set it. The fold replaces a table whole with
+/// a more specific layer's, so `[defaults.execution] restart` under an
+/// entry's own `[execution]` table never reaches the expanded spec, and
+/// [`check_keys`] alone would not see it (#4038).
+fn refuse_unapplied_keys(
+    entry: &BoxEntry,
+    ordered: &[(Origin, &toml::Table)],
+) -> Result<(), Error> {
+    for (origin, table) in ordered {
+        let mut keys: Vec<String> = Vec::new();
+        for (key, value) in table.iter() {
+            keys.push(key.clone());
+            if let Some(inner) = value.as_table() {
+                keys.extend(inner.keys().map(|sub| format!("{key}.{sub}")));
+            }
+        }
+        keys.sort();
+        let refused = keys.into_iter().find(|key| {
+            UNAPPLIED_KEYS.contains(&key.as_str())
+                || (key == "upstream" && origin.layer != Layer::Upstream)
+        });
+        if let Some(key) = refused {
+            let problem = if key == "upstream" {
+                SpecKeyProblem::Unknown
+            } else {
+                unknown_key(&key)
+            };
+            return Err(Error::InvalidSpecKey {
+                key,
+                layer: layer_words(entry, Some(origin)),
+                problem,
+                in_project_file: in_project_file(Some(origin)),
+            });
+        }
     }
     Ok(())
 }
@@ -4029,6 +4100,51 @@ mod tests {
                 expand_in(&ok, name, Layers::default()).unwrap_or_else(|e| panic!("{ok}: {e}"));
             }
         }
+        // A more specific layer's `io` table replaces the lower one whole,
+        // so the lower `io.pty_enabled` is not in the expanded spec. It is
+        // refused in the layer that set it all the same.
+        for (file, name, layer, root, value) in [
+            (
+                "[defaults.io]\npty_enabled = false\n[sessions.dev.io]\nexec_enabled = true\n",
+                "dev",
+                "`[defaults]`",
+                "session",
+                false,
+            ),
+            (
+                "[defaults.task.io]\npty_enabled = true\n\
+                 [tasks.lint]\nexec = \"x\"\nio = { exec_enabled = true }\n",
+                "lint",
+                "`[defaults.task]`",
+                "task",
+                true,
+            ),
+        ] {
+            let err = expand_in(file, name, Layers::default()).expect_err(file);
+            assert!(matches!(err, Error::TerminalExcluded { .. }), "{err:?}");
+            let (has, fix) = if root == "task" {
+                (task, "false")
+            } else {
+                (session, "true")
+            };
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{layer} in minimal.toml sets `io.pty_enabled` to `{value}`, but the \
+                     entry's built-in type is `{root}`. {has} `io.pty_enabled`, or set it \
+                     to `{fix}`."
+                ),
+                "{file}"
+            );
+        }
+        // A later layer that sets the root's own value overrides.
+        expand_in(
+            "[defaults.io]\npty_enabled = false\n[sessions.dev.io]\npty_enabled = true\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect("the entry's own value overrides");
+
         // A type's defaults are named as their layer.
         let err = expand_in(
             "[sessions.dev]\n",
@@ -4160,7 +4276,56 @@ mod tests {
                 );
             }
         }
-        // `upstream` is the top-level `[upstream]` table's alone.
+        // A more specific layer's table replaces a lower layer's whole, so
+        // the refused key never reaches the expanded spec. It is refused in
+        // the layer that set it all the same.
+        for (file, name, layer, key) in [
+            (
+                "[defaults.execution]\nrestart = \"always\"\n\
+                 [sessions.dev.execution]\ntimeout = \"1h\"\n",
+                "dev",
+                "[defaults]",
+                "execution.restart",
+            ),
+            (
+                "[defaults.session.box]\nloadout_mode = \"open\"\ntype = \"session\"\n\
+                 [sessions.dev.box]\nname = \"web\"\n",
+                "dev",
+                "[defaults.session]",
+                "box.type",
+            ),
+            (
+                "[defaults.task.io]\nstdin_mimetype = \"text/plain\"\n\
+                 [tasks.lint]\nexec = \"x\"\nio = { exec_enabled = true }\n",
+                "lint",
+                "[defaults.task]",
+                "io.stdin_mimetype",
+            ),
+        ] {
+            let err = expand_in(file, name, Layers::default()).expect_err(file);
+            assert_eq!(err.exit_code(), Some(3), "{err}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "`{layer}` in minimal.toml sets `{key}`, which is not a box \
+                     setting. Remove the key or correct its name."
+                ),
+                "{file}"
+            );
+        }
+        // A supported key that a more specific table replaces still does.
+        let e = expand_in(
+            "[defaults.execution]\ntimeout = \"2h\"\n\
+             [sessions.dev.execution]\nhooks_on_resume = true\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect("a replaced supported key expands");
+        assert_eq!(
+            e.spec["execution"],
+            toml::Value::Table(table("hooks_on_resume = true"))
+        );
+        // `upstream` is the top-level `[upstream]` table's alone.        // `upstream` is the top-level `[upstream]` table's alone.
         let err = expand_in(
             "[defaults]\nupstream = { commit = \"abc\" }\n[sessions.dev]\n",
             "dev",
