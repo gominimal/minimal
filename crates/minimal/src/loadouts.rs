@@ -1122,7 +1122,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(mfile::MFILE_NAME),
-            "[[session.lifecycle_hooks]]\n\
+            "[[defaults.session.lifecycle_hooks]]\n\
              on_activate = { type = \"inline\", value = \"\" }\n",
         )
         .unwrap();

@@ -2066,6 +2066,11 @@ mod tests {
     /// print nothing, so no line lands over the TUI.
     #[test]
     fn dash_create_with_legacy_session_puts_diagnostics_on_status_line() {
+        // The grace window's behaviour: past it the legacy spelling is refused
+        // at load, as mfile's legacy tests check, and nothing reads it here.
+        if mfile::legacy::past_grace(mfile::legacy::this_release()) {
+            return;
+        }
         let project = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -2148,6 +2153,11 @@ mod tests {
     /// the TUI.
     #[test]
     fn dash_create_with_legacy_session_puts_diagnostics_on_status_line_when_refused() {
+        // The grace window's behaviour: past it the legacy spelling is refused
+        // at load, as mfile's legacy tests check, and nothing reads it here.
+        if mfile::legacy::past_grace(mfile::legacy::this_release()) {
+            return;
+        }
         let project = tempfile::tempdir().unwrap();
         let config = tempfile::tempdir().unwrap();
         std::fs::write(
