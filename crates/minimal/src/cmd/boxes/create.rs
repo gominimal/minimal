@@ -6130,7 +6130,11 @@ pub(crate) fn check_project_with(
     // BEP-105, BEP-108: the credentials the box would hold are approved for
     // this project, after every check that the user holds each one, so
     // nobody is asked to approve a credential that is then refused.
-    approve_credentials(global, project, &project_secrets, can_ask)?;
+    // The approval is of the project root, which is where the `minimal.toml`
+    // is, and not of the directory the command runs in.
+    let approval_root = crate::cmd::project::resolve_upload_root_quiet(project)
+        .unwrap_or_else(|_| project.to_path_buf());
+    approve_credentials(global, &approval_root, &project_secrets, can_ask)?;
     Ok(ProjectChecks {
         policy,
         github_grants,
@@ -9524,6 +9528,15 @@ mod tests {
             &self,
             loadout: boxes::core::loadout::Loadout,
         ) -> Result<ProjectChecks, anyhow::Error> {
+            self.check_from(&self.root, loadout)
+        }
+
+        /// [`Self::check`] run from `dir`, a directory of the project.
+        fn check_from(
+            &self,
+            dir: &camino::Utf8Path,
+            loadout: boxes::core::loadout::Loadout,
+        ) -> Result<ProjectChecks, anyhow::Error> {
             let global = crate::GlobalArgs {
                 config_dir: Some(self.config.path().to_path_buf()),
                 no_input: true,
@@ -9533,7 +9546,7 @@ mod tests {
             check_project_with(
                 &global,
                 &mut args,
-                &self.root,
+                dir,
                 Some("dev"),
                 None,
                 (Vec::new(), None),
@@ -9559,6 +9572,40 @@ mod tests {
         let hosts = checks.policy.egress.unwrap().allow_dns_hosts.unwrap();
         assert!(hosts.contains(&"api.anthropic.com".to_owned()), "{hosts:?}");
         assert_eq!(checks.store_grants.len(), 1);
+    }
+
+    // BEP-105: the approval is of the project root. A creation run from a
+    // directory below it is the same project, so the same rule applies.
+    #[test]
+    fn approval_is_keyed_to_the_project_root_not_the_run_directory() {
+        let f = LoadoutCreate::new();
+        f.rule();
+        f.approve();
+        let sub = f.root.join("crates").join("inner");
+        std::fs::create_dir_all(&sub).unwrap();
+        let checks = f
+            .check_from(&sub, tool_loadout("[\"anthropic-oauth-token\"]"))
+            .expect("the rule for the root covers a run from below it");
+        assert_eq!(checks.store_grants.len(), 1);
+        // A rule that names the subdirectory is not the project's rule.
+        std::fs::write(
+            f.config.path().join("minimal/user_policy.toml"),
+            format!(
+                "[credential-rules]\nrules = [{{ project = {:?}, credential = {{ source = \
+                 \"store\", store = \"keychain\", id = \"anthropic-oauth-token\" }}, \
+                 action = \"allow\" }}]\n",
+                sub
+            ),
+        )
+        .unwrap();
+        let err = f
+            .check_from(&sub, tool_loadout("[\"anthropic-oauth-token\"]"))
+            .unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::credential_approval::CredentialRefusal>()
+                .is_some(),
+            "{err:#}"
+        );
     }
 
     #[test]
