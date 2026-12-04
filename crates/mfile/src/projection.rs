@@ -168,6 +168,14 @@ fn is_github_grant(grant: &toml::Table) -> bool {
         })
 }
 
+/// The token mode that fills a `github:*` grant with no `mode`: the
+/// spec's `github_token_mode`, else the built-in default of `root`.
+fn token_mode<'a>(spec: &'a toml::Table, root: &str) -> Option<&'a str> {
+    spec.get("github_token_mode")
+        .and_then(toml::Value::as_str)
+        .or_else(|| builtin_token_mode(root))
+}
+
 /// Fills the values that an omitted key means, so the digest binds the
 /// effective values (BOX-071): each `github:*` grant of `[secrets]` with
 /// no `mode` takes the token mode of the type, whose built-in root is
@@ -175,12 +183,12 @@ fn is_github_grant(grant: &toml::Table) -> bool {
 /// take [`DEFAULT_QUIC443`] and [`DEFAULT_STEERING`]. A value the spec
 /// sets is kept. Filling a filled spec changes nothing.
 pub fn fill_effective(spec: &mut toml::Table, root: &str) {
-    if let Some(mode) = builtin_token_mode(root)
+    if let Some(mode) = token_mode(spec, root).map(str::to_owned)
         && let Some(secrets) = spec.get_mut("secrets").and_then(toml::Value::as_table_mut)
     {
         for grant in secrets.iter_mut().filter_map(|(_, v)| v.as_table_mut()) {
             if is_github_grant(grant) && !grant.contains_key("mode") {
-                grant.insert("mode".to_owned(), toml::Value::String(mode.to_owned()));
+                grant.insert("mode".to_owned(), toml::Value::String(mode.clone()));
             }
         }
     }

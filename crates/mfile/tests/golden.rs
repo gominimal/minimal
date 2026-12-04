@@ -7,8 +7,8 @@
 //! pinned in `tests/golden/vectors.json`. The six built-in types render
 //! their definitions equal to theirs.
 //!
-//! The design's example sets keys that no box applies yet, which this
-//! release refuses (BOX-076, #4038). Each entry that sets one is refused
+//! The design's example sets keys that this release does not support yet
+//! (`mfile::expand::NOT_SUPPORTED_YET`, #4038). Each entry that sets one is refused
 //! naming it, and its vector is the expansion of the entry without
 //! [`REFUSED_KEYS`].
 //!

@@ -1074,6 +1074,7 @@ impl From<SpecDoc> for BoxSpec {
 enum KeyShape {
     Str,
     Bool,
+    Int,
     StrOrInt,
     StrList,
     /// A string that is one of the listed values.
@@ -1096,6 +1097,7 @@ impl KeyShape {
         match self {
             KeyShape::Str | KeyShape::Word(_) => "a string",
             KeyShape::Bool => "true or false",
+            KeyShape::Int => "a whole number",
             KeyShape::StrOrInt => "a string or a whole number",
             KeyShape::StrList => "a list of strings",
             KeyShape::Keys(_) => "a table",
@@ -1111,7 +1113,7 @@ impl KeyShape {
         let fits = match (self, value) {
             (KeyShape::Str | KeyShape::Word(_) | KeyShape::StrOrInt, V::String(_))
             | (KeyShape::Bool, V::Boolean(_))
-            | (KeyShape::StrOrInt, V::Integer(_))
+            | (KeyShape::Int | KeyShape::StrOrInt, V::Integer(_))
             | (KeyShape::Keys(_), V::Table(_))
             | (KeyShape::Owned(_), _) => true,
             (KeyShape::StrList, V::Array(items)) => {
@@ -1139,25 +1141,39 @@ const fn value_words(value: &toml::Value) -> &'static str {
     }
 }
 
-/// `[box]`: the box's name, lifetime and loadout mode. The entry's own
-/// `type` names its Box Type, so `[box]` has no `type` (#4038).
+/// `[box]`: the box's name, lifetime, loadout mode and volumes. The
+/// entry's own `type` names its Box Type, so `[box]` has no `type`
+/// (#4038).
 const BOX_KEYS: &[SectionKey] = &[
     ("lifetime", KeyShape::Word(Lifetime::ACCEPTED)),
     ("loadout_mode", KeyShape::Str),
     ("name", KeyShape::Str),
+    ("volumes", KeyShape::StrList),
 ];
 
-/// `[io]`: the terminal and `exec` into the box.
+/// `[io]`: the terminal, the standard streams and `exec` into the box.
 const IO_KEYS: &[SectionKey] = &[
     ("exec_enabled", KeyShape::Bool),
     ("pty_enabled", KeyShape::Bool),
+    ("stderr_mimetype", KeyShape::Str),
+    ("stdin_mimetype", KeyShape::Str),
+    ("stdout_mimetype", KeyShape::Str),
 ];
 
-/// `[execution]`: whether a resume runs the hooks again, and how long the
-/// box runs.
+/// `[execution]`: how the box's run ends. `on_oom` is as the resources
+/// spec (BRES) defines it, a string. The entry's own `exec` names what a
+/// task runs, so `[execution]` has no `exec` (#4038).
 const EXECUTION_KEYS: &[SectionKey] = &[
     ("hooks_on_resume", KeyShape::Bool),
+    ("on_oom", KeyShape::Str),
+    ("restart", KeyShape::Str),
     ("timeout", KeyShape::StrOrInt),
+];
+
+/// `[install]`: what the box gets installed.
+const INSTALL_KEYS: &[SectionKey] = &[
+    ("packages", KeyShape::StrList),
+    ("raw_packages", KeyShape::StrList),
 ];
 
 /// `[network.egress]`: the nested egress keys that the networking and
@@ -1203,21 +1219,32 @@ const NETWORK_KEYS: &[SectionKey] = &[
     ("vpn_network_names", KeyShape::StrList),
 ];
 
+/// `[nesting]`: whether the box can create boxes, and which ones.
+const NESTING_KEYS: &[SectionKey] = &[
+    ("allowed", KeyShape::Bool),
+    ("dynamic_providers", KeyShape::Str),
+    ("max_depth", KeyShape::Int),
+    ("providers", KeyShape::StrList),
+    ("types", KeyShape::StrList),
+];
+
 /// The Box Spec sections whose keys this schema names, by top-level key.
 ///
 /// The other sections are tables whose keys belong to the part of the
-/// product that reads them. `[env_vars]` and `[args]` carry the project's
-/// own names. `[secrets]` is read by its own component.
+/// product that reads them. `[machine]` and `on_oom` belong to the
+/// resources spec (BRES). `[params]`, `[env_vars]` and `[args]` carry the
+/// project's own names. `[secrets]` and `[otel]` are read by their own
+/// components.
 ///
-/// A section or key of the architecture's `box.toml` that no box applies
-/// yet is not here, so a spec that sets it is refused (#4038): `[install]`,
-/// `[nesting]`, `[machine]`, `[otel]`, `box.type`, `box.volumes`,
-/// `execution.exec`, `execution.on_oom`, `execution.restart` and the
-/// `io.*_mimetype` keys.
+/// The keys of [`crate::expand::NOT_SUPPORTED_YET`] are named here as the
+/// architecture's `box.toml` defines them, and the expansion refuses each
+/// one until it ships (#4038).
 const SECTIONS: &[SectionKey] = &[
     ("box", KeyShape::Keys(BOX_KEYS)),
     ("execution", KeyShape::Keys(EXECUTION_KEYS)),
+    ("install", KeyShape::Keys(INSTALL_KEYS)),
     ("io", KeyShape::Keys(IO_KEYS)),
+    ("nesting", KeyShape::Keys(NESTING_KEYS)),
     ("network", KeyShape::Keys(NETWORK_KEYS)),
 ];
 
@@ -1634,7 +1661,7 @@ mod tests {
         match shape {
             KeyShape::Str => "corp".into(),
             KeyShape::Bool => false.into(),
-            KeyShape::StrOrInt => 3.into(),
+            KeyShape::Int | KeyShape::StrOrInt => 3.into(),
             KeyShape::StrList => vec![toml::Value::from("corp")].into(),
             KeyShape::Word(words) => words[0].into(),
             KeyShape::Keys(keys) | KeyShape::Owned(keys) => toml::Value::Table(
@@ -2758,9 +2785,9 @@ mod tests {
         );
     }
 
-    // BOX-085: no box reads an entry's `[params]`, so the expansion refuses
-    // it in every layer (#4038). A task's parameters are its `args`, and the
-    // project's are the top-level `[args]`.
+    // BOX-085: an entry's `[params]` is a key of the architecture's
+    // `box.toml` that no box reads yet, so the expansion refuses it as not
+    // supported yet in every layer, whatever its shape (#4038).
     #[test]
     fn entry_params_refused_exit3() {
         for (file, layer) in [
@@ -2779,8 +2806,8 @@ mod tests {
             assert_eq!(
                 err.to_string(),
                 format!(
-                    "`{layer}` in minimal.toml sets `params`, which is not a box \
-                     setting. Remove the key or correct its name."
+                    "`{layer}` in minimal.toml sets `params`, which this release \
+                     does not support yet. Remove `params` to start the box."
                 )
             );
         }

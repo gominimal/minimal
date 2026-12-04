@@ -264,6 +264,10 @@ pub enum SpecKeyProblem {
     /// or a committed `minimal.toml` set it (#4038). Carries the sentences
     /// that name what to do instead.
     Removed { hint: &'static str },
+    /// The architecture's `box.toml` specifies the key, and this release
+    /// does not implement it yet
+    /// ([`crate::expand::NOT_SUPPORTED_YET`], #4038).
+    NotSupportedYet,
     /// The key is inside an `[upstream]` table, and is not one of the
     /// registry pin's keys.
     UnknownUpstream,
@@ -519,6 +523,11 @@ impl fmt::Display for Error {
                     f,
                     "{layer} sets `{key}`, which is not a box setting. \
                      Remove the key or correct its name."
+                ),
+                SpecKeyProblem::NotSupportedYet => write!(
+                    f,
+                    "{layer} sets `{key}`, which this release does not support yet. \
+                     Remove `{key}` to start the box."
                 ),
                 SpecKeyProblem::Removed { hint } => {
                     write!(

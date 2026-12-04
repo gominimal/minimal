@@ -888,38 +888,50 @@ fn check_terminal(entry: &BoxEntry, ordered: &[(Origin, &toml::Table)]) -> Resul
     Ok(())
 }
 
-/// The keys of the architecture's `box.toml` that no box applies (#4038),
-/// top-level and under their section. [`check_keys`] refuses them in the
-/// expanded spec, and [`refuse_unapplied_keys`] in each layer before the
-/// fold.
-const UNAPPLIED_KEYS: &[&str] = &[
+/// The keys that another key replaces or duplicates, top-level and under
+/// their section (#4038). They are not box settings: [`check_keys`]
+/// refuses them in the expanded spec, and [`refuse_unapplied_keys`] in
+/// each layer before the fold, with [`unknown_key`]'s hint where one
+/// exists.
+const REPLACED_KEYS: &[&str] = &[
     "box.type",
-    "box.volumes",
     "execution.exec",
+    "install.packages",
+    "loadouts",
+    "name",
+    "profile",
+];
+
+/// The keys that the architecture's `box.toml` specifies and this release
+/// does not implement yet, top-level or under their section. Each stays a
+/// key of the schema ([`SPEC_KEYS`], [`crate::spec`]'s sections), so the
+/// projection and a stored spec are unchanged, and any layer that sets one
+/// is refused with exit 3 as not supported yet ([`refuse_unapplied_keys`],
+/// #4038). Until a key ships and leaves this list, the user documentation
+/// must not describe it as usable.
+pub const NOT_SUPPORTED_YET: &[&str] = &[
+    "box.volumes",
     "execution.on_oom",
     "execution.restart",
     "file_imports",
     "github_imports",
     "github_token_mode",
-    "install",
+    "install.raw_packages",
     "io.stderr_mimetype",
     "io.stdin_mimetype",
     "io.stdout_mimetype",
-    "loadouts",
     "machine",
-    "name",
     "nesting",
     "on_oom",
     "otel",
     "params",
-    "profile",
     "restart",
     "volumes",
 ];
 
-/// Refuses a key of [`UNAPPLIED_KEYS`], or an `upstream` from any layer but
-/// the top-level `[upstream]` table, in any layer of `ordered`, before the
-/// fold, naming the layer that set it. The fold replaces a table whole with
+/// Refuses a key of [`NOT_SUPPORTED_YET`] or [`REPLACED_KEYS`], or an
+/// `upstream` from any layer but the top-level `[upstream]` table, in any
+/// layer of `ordered`, before the fold, naming the layer that set it. The fold replaces a table whole with
 /// a more specific layer's, so `[defaults.execution] restart` under an
 /// entry's own `[execution]` table never reaches the expanded spec, and
 /// [`check_keys`] alone would not see it (#4038).
@@ -936,16 +948,19 @@ fn refuse_unapplied_keys(
             }
         }
         keys.sort();
-        let refused = keys.into_iter().find(|key| {
-            UNAPPLIED_KEYS.contains(&key.as_str())
-                || (key == "upstream" && origin.layer != Layer::Upstream)
-        });
-        if let Some(key) = refused {
-            let problem = if key == "upstream" {
+        let refused = keys.into_iter().find_map(|key| {
+            let problem = if NOT_SUPPORTED_YET.contains(&key.as_str()) {
+                SpecKeyProblem::NotSupportedYet
+            } else if REPLACED_KEYS.contains(&key.as_str()) {
+                unknown_key(&key)
+            } else if key == "upstream" && origin.layer != Layer::Upstream {
                 SpecKeyProblem::Unknown
             } else {
-                unknown_key(&key)
+                return None;
             };
+            Some((key, problem))
+        });
+        if let Some((key, problem)) = refused {
             return Err(Error::InvalidSpecKey {
                 key,
                 layer: layer_words(entry, Some(origin)),
@@ -2812,10 +2827,12 @@ pub(crate) const fn value_words(value: &toml::Value) -> &'static str {
 /// BOX-049, the top-level sections of a Box Spec, and the keys a type's
 /// defaults set.
 ///
-/// A key of the architecture's `box.toml` that no box applies yet is not
-/// here, so a layer that sets it is refused (BOX-076, #4038). `upstream`
-/// is here for the top-level `[upstream]` table alone: [`check_keys`]
-/// refuses it from any other layer.
+/// The keys of [`NOT_SUPPORTED_YET`] are here, as the architecture's
+/// `box.toml` defines them, and [`refuse_unapplied_keys`] refuses each one
+/// in every layer. A key that only duplicates or replaces another, such as
+/// a flat `name`, is not here (#4038). `upstream` is here for the
+/// top-level `[upstream]` table alone: [`check_keys`] refuses it from any
+/// other layer.
 ///
 /// This table is an interim. The interim table goes when
 /// <https://github.com/gominimal/minimal/issues/3096> lands: BOX-076
@@ -2837,24 +2854,35 @@ const SPEC_KEYS: &[(&str, Shape)] = &[
     ("exec_enabled", Shape::Bool),
     ("execution", Shape::Table),
     ("file_exports", Shape::List),
+    ("file_imports", Shape::List),
+    ("github_imports", Shape::List),
+    ("github_token_mode", Shape::Str),
     ("hooks_on_resume", Shape::Bool),
     ("inherit_cwd", Shape::Bool),
+    ("install", Shape::Table),
     ("interactive", Shape::Bool),
     ("io", Shape::Table),
     ("lifecycle_hooks", Shape::List),
     ("lifetime", Shape::Str),
     ("loadout_mode", Shape::Str),
+    ("machine", Shape::Table),
+    ("nesting", Shape::Table),
     ("network", Shape::Table),
+    ("on_oom", Shape::Str),
+    ("otel", Shape::Table),
     ("packages", Shape::StrList),
+    ("params", Shape::Table),
     ("patch", Shape::Table),
     ("patches", Shape::TableOrList),
     ("pty_enabled", Shape::Bool),
+    ("restart", Shape::Str),
     ("secrets", Shape::Table),
     ("state_key", Shape::Str),
     ("timeout", Shape::Duration),
     ("trusted_cas", Shape::List),
     ("type", Shape::Str),
     ("upstream", Shape::Table),
+    ("volumes", Shape::StrList),
 ];
 
 /// Whether `key` is a box setting an expanded spec can carry, so a
@@ -2937,8 +2965,14 @@ fn unknown_key(key: &str) -> SpecKeyProblem {
             "The box's name is `name` in the `[box]` table. Remove `name`, \
              and write `box = { name = \"<name>\" }` in the same table."
         }
-        "volumes" | "box.volumes" | "file_imports" | "github_imports" | "nesting"
-        | "github_token_mode" => "This release has no replacement for it. Remove the key.",
+        "install.packages" => {
+            "An entry's packages are its `packages` key. Move the list to \
+             `packages` in the same table."
+        }
+        "box.type" => {
+            "An entry's Box Type is its `type` key. Move the value to `type` \
+             in the same table."
+        }
         _ => return SpecKeyProblem::Unknown,
     };
     SpecKeyProblem::Removed { hint }
@@ -4163,85 +4197,125 @@ mod tests {
         );
     }
 
-    // #4038: a key of the architecture's `box.toml` that no box applies is
-    // not a box setting, flat or under its section, in every layer and for
-    // every root. A key that a release or a committed `minimal.toml` used
-    // carries a hint that names what to do instead.
+    // #4038: a key that the architecture's `box.toml` specifies and this
+    // release does not implement yet is refused as not supported yet, flat
+    // or under its section, in every layer and for every root. A key that
+    // another key replaces is not a box setting, with a hint where one
+    // exists. A more specific layer's table that replaces a lower one whole
+    // does not hide a refused key: it is refused in the layer that set it.
     #[test]
     fn unimplemented_keys_exit3_not_a_box_setting() {
-        const NO_REPLACEMENT: &str = "This release has no replacement for it. Remove the key.";
+        let not_yet = |key: &str| {
+            format!("which this release does not support yet. Remove `{key}` to start the box.")
+        };
+        let replaced = |hint: &str| format!("which is not a box setting. {hint}");
         let generic = "Remove the key or correct its name.";
-        let cases: [(&str, &str, &str); 22] = [
-            ("volumes = [\"dev\"]", "volumes", NO_REPLACEMENT),
+        let cases: Vec<(&str, &str, String)> = vec![
+            ("volumes = [\"dev\"]", "volumes", not_yet("volumes")),
             (
                 "box = { volumes = [\"dev\"] }",
                 "box.volumes",
-                NO_REPLACEMENT,
+                not_yet("box.volumes"),
             ),
             (
                 "file_imports = [{ path = \"a\" }]",
                 "file_imports",
-                NO_REPLACEMENT,
+                not_yet("file_imports"),
             ),
             (
                 "github_imports = [{ repo = \"r\" }]",
                 "github_imports",
-                NO_REPLACEMENT,
+                not_yet("github_imports"),
             ),
-            ("nesting = { allowed = true }", "nesting", NO_REPLACEMENT),
+            (
+                "nesting = { allowed = true }",
+                "nesting",
+                not_yet("nesting"),
+            ),
             (
                 "github_token_mode = \"user\"",
                 "github_token_mode",
-                NO_REPLACEMENT,
+                not_yet("github_token_mode"),
+            ),
+            ("otel = { enabled = true }", "otel", not_yet("otel")),
+            ("machine = { cpus = 2 }", "machine", not_yet("machine")),
+            ("on_oom = \"kill\"", "on_oom", not_yet("on_oom")),
+            (
+                "execution = { on_oom = \"kill\" }",
+                "execution.on_oom",
+                not_yet("execution.on_oom"),
+            ),
+            ("restart = \"never\"", "restart", not_yet("restart")),
+            (
+                "execution = { restart = \"never\" }",
+                "execution.restart",
+                not_yet("execution.restart"),
             ),
             (
-                "profile = \"dev\"",
-                "profile",
-                "Profiles were removed. Remove `profile`, and list the packages \
-                 the box needs in `packages` of the same table.",
+                "params = { mode = { default = \"x\" } }",
+                "params",
+                not_yet("params"),
             ),
             (
-                "name = \"web\"",
-                "name",
-                "The box's name is `name` in the `[box]` table. Remove `name`, \
-                 and write `box = { name = \"<name>\" }` in the same table.",
+                "install = { raw_packages = [\"a\"] }",
+                "install.raw_packages",
+                not_yet("install.raw_packages"),
             ),
-            ("loadouts = [\"ed\"]", "loadouts", generic),
-            ("box = { type = \"session\" }", "box.type", generic),
-            ("execution = { exec = \"x\" }", "execution.exec", generic),
-            ("install = { packages = [\"git\"] }", "install", generic),
             (
                 "io = { stdin_mimetype = \"text/plain\" }",
                 "io.stdin_mimetype",
-                generic,
+                not_yet("io.stdin_mimetype"),
             ),
             (
                 "io = { stdout_mimetype = \"text/plain\" }",
                 "io.stdout_mimetype",
-                generic,
+                not_yet("io.stdout_mimetype"),
             ),
             (
                 "io = { stderr_mimetype = \"text/plain\" }",
                 "io.stderr_mimetype",
-                generic,
+                not_yet("io.stderr_mimetype"),
             ),
-            ("on_oom = \"kill\"", "on_oom", generic),
             (
-                "execution = { on_oom = \"kill\" }",
-                "execution.on_oom",
-                generic,
+                "profile = \"dev\"",
+                "profile",
+                replaced(
+                    "Profiles were removed. Remove `profile`, and list the packages \
+                     the box needs in `packages` of the same table.",
+                ),
             ),
-            ("restart = \"never\"", "restart", generic),
             (
-                "execution = { restart = \"never\" }",
-                "execution.restart",
-                generic,
+                "name = \"web\"",
+                "name",
+                replaced(
+                    "The box's name is `name` in the `[box]` table. Remove `name`, \
+                     and write `box = { name = \"<name>\" }` in the same table.",
+                ),
             ),
-            ("otel = { enabled = true }", "otel", generic),
-            ("machine = { cpus = 2 }", "machine", generic),
-            ("params = { mode = { default = \"x\" } }", "params", generic),
+            (
+                "install = { packages = [\"git\"] }",
+                "install.packages",
+                replaced(
+                    "An entry's packages are its `packages` key. Move the list to \
+                     `packages` in the same table.",
+                ),
+            ),
+            (
+                "box = { type = \"session\" }",
+                "box.type",
+                replaced(
+                    "An entry's Box Type is its `type` key. Move the value to `type` \
+                     in the same table.",
+                ),
+            ),
+            ("loadouts = [\"ed\"]", "loadouts", replaced(generic)),
+            (
+                "execution = { exec = \"x\" }",
+                "execution.exec",
+                replaced(generic),
+            ),
         ];
-        for (setting, key, hint) in cases {
+        for (setting, key, tail) in &cases {
             for (file, name, layer) in [
                 (
                     format!("[sessions.dev]\n{setting}\n"),
@@ -4268,31 +4342,27 @@ mod tests {
                 assert_eq!(err.exit_code(), Some(3), "{err}");
                 assert_eq!(
                     err.to_string(),
-                    format!(
-                        "`{layer}` in minimal.toml sets `{key}`, which is not a box \
-                         setting. {hint}"
-                    ),
+                    format!("`{layer}` in minimal.toml sets `{key}`, {tail}"),
                     "{file}"
                 );
             }
         }
-        // A more specific layer's table replaces a lower layer's whole, so
-        // the refused key never reaches the expanded spec. It is refused in
-        // the layer that set it all the same.
-        for (file, name, layer, key) in [
+        for (file, name, layer, key, tail) in [
             (
                 "[defaults.execution]\nrestart = \"always\"\n\
                  [sessions.dev.execution]\ntimeout = \"1h\"\n",
                 "dev",
                 "[defaults]",
                 "execution.restart",
+                not_yet("execution.restart"),
             ),
             (
-                "[defaults.session.box]\nloadout_mode = \"open\"\ntype = \"session\"\n\
+                "[defaults.session.box]\nloadout_mode = \"open\"\nvolumes = [\"dev\"]\n\
                  [sessions.dev.box]\nname = \"web\"\n",
                 "dev",
                 "[defaults.session]",
-                "box.type",
+                "box.volumes",
+                not_yet("box.volumes"),
             ),
             (
                 "[defaults.task.io]\nstdin_mimetype = \"text/plain\"\n\
@@ -4300,16 +4370,22 @@ mod tests {
                 "lint",
                 "[defaults.task]",
                 "io.stdin_mimetype",
+                not_yet("io.stdin_mimetype"),
+            ),
+            (
+                "[defaults.execution]\nexec = \"x\"\n\
+                 [tasks.lint]\nexec = \"x\"\nexecution = { timeout = 5 }\n",
+                "lint",
+                "[defaults]",
+                "execution.exec",
+                replaced(generic),
             ),
         ] {
             let err = expand_in(file, name, Layers::default()).expect_err(file);
             assert_eq!(err.exit_code(), Some(3), "{err}");
             assert_eq!(
                 err.to_string(),
-                format!(
-                    "`{layer}` in minimal.toml sets `{key}`, which is not a box \
-                     setting. Remove the key or correct its name."
-                ),
+                format!("`{layer}` in minimal.toml sets `{key}`, {tail}"),
                 "{file}"
             );
         }
@@ -4325,7 +4401,7 @@ mod tests {
             e.spec["execution"],
             toml::Value::Table(table("hooks_on_resume = true"))
         );
-        // `upstream` is the top-level `[upstream]` table's alone.        // `upstream` is the top-level `[upstream]` table's alone.
+        // `upstream` is the top-level `[upstream]` table's alone.
         let err = expand_in(
             "[defaults]\nupstream = { commit = \"abc\" }\n[sessions.dev]\n",
             "dev",
