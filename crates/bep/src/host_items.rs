@@ -454,14 +454,15 @@ impl<P: Items, K: KeySource> Items for HostItems<P, K> {
             }
             Err(cause) if absent(&cause) => {
                 let files = self.files_after(Call::Write, cause.clone())?;
-                files.store(label, attributes, secret)?;
+                let written = files.write(label, attributes, secret)?;
                 // A desktop session can take a newer value into Secret
                 // Service, write the marker and remove the file store's
                 // copy while this write is under way. The marker comes
                 // before that removal, so a marker that is there now means
-                // this copy can be older, and it goes.
+                // this copy can be older, and it goes. A file that another
+                // write published since is not this copy, and it stays.
                 if let Some(marker) = self.marked() {
-                    files.forget(attributes)?;
+                    files.forget_written(attributes, &written)?;
                     return Err(elsewhere(&cause, marker));
                 }
                 Ok(())

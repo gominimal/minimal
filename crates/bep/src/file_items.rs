@@ -611,8 +611,18 @@ impl<K: KeySource> FileItems<K> {
         // A directory that is private and that this user cannot write in
         // passes the checks above, and a write would fail after the
         // person gave the secret.
+        // A directory that is not there yet is made in the nearest
+        // directory above it that is there.
         if check_dir(&self.dir)? {
             writable_dir(&self.dir)?;
+        } else {
+            let above = self
+                .dir
+                .ancestors()
+                .skip(1)
+                .find(|dir| dir.is_dir())
+                .unwrap_or(Path::new("/"));
+            writable_dir(above)?;
         }
         Ok(backend)
     }
@@ -791,6 +801,82 @@ impl<K: KeySource> FileItems<K> {
             .next())
     }
 
+    /// As [`Items::store`], and gives the bytes of the file it wrote. Each
+    /// write has a new random nonce, so the bytes tell this write's file
+    /// from any other, for [`forget_written`](FileItems::forget_written).
+    ///
+    /// # Errors
+    ///
+    /// As [`Items::store`].
+    pub fn write(
+        &self,
+        label: &str,
+        attributes: &[(&str, &str)],
+        secret: &[u8],
+    ) -> Result<Vec<u8>, Cause> {
+        let header = serde_json::to_vec(&Header {
+            label: label.to_owned(),
+            attributes: sorted(attributes),
+        })
+        .map_err(|err| Cause::Files(format!("the item did not encode: {err}")))?;
+        // The size first: a file past the limit is never read again, so a
+        // value that would make one must not replace the item held now.
+        let size = MAGIC.len() + NONCE_LEN + header.len() + 1 + secret.len() + TAG_LEN;
+        if size as u64 > FILE_MAX {
+            return Err(Cause::Files(format!(
+                "the value is too long for the encrypted file store: its file would hold {size} bytes, and the most is {FILE_MAX}"
+            )));
+        }
+        // The key next, so a write that has no key makes no directory.
+        let (key, _) = self.key_for_write()?;
+        make_dir(&self.dir)?;
+        let path = self.dir.join(file_name(attributes));
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(header.len() + 1 + secret.len()));
+        plaintext.extend_from_slice(&header);
+        plaintext.push(b'\n');
+        plaintext.extend_from_slice(secret);
+        let file = encrypt(&key, &plaintext)?;
+        let temporary = write_temporary(&self.dir, &file)?;
+        // Under the lock, so a removal by `forget_written` sees this file
+        // whole or not at all.
+        let locked = Locked::take(&beside(&self.dir, LOCK_FILE))?;
+        if let Err(err) = fs::rename(&temporary, &path) {
+            discard(&temporary);
+            return Err(io_cause("write", &path, &err));
+        }
+        drop(locked);
+        // The rename is in the directory, so the directory is synced too.
+        // Without it a power loss can bring the old item back.
+        self.settle("the item is written")?;
+        Ok(file)
+    }
+
+    /// Removes the item with these attributes and no others when its file
+    /// still holds `written`, the bytes that [`write`](FileItems::write)
+    /// gave. A file that another write published since then is left as it
+    /// is. `true` when the file was removed.
+    ///
+    /// # Errors
+    ///
+    /// As [`forget`](FileItems::forget).
+    pub fn forget_written(
+        &self,
+        attributes: &[(&str, &str)],
+        written: &[u8],
+    ) -> Result<bool, Cause> {
+        if !check_dir(&self.dir)? {
+            return Ok(false);
+        }
+        let path = self.dir.join(file_name(attributes));
+        let _locked = Locked::take(&beside(&self.dir, LOCK_FILE))?;
+        if read_private(&path)?.as_deref() != Some(written) {
+            return Ok(false);
+        }
+        remove(&path)?;
+        self.settle("the item is removed")?;
+        Ok(true)
+    }
+
     /// Removes the item with these attributes and no others, when the
     /// store holds one. It reads no file and needs no key, so a file that
     /// does not decrypt, and a TPM that is gone, do not stop it.
@@ -837,36 +923,7 @@ impl<K: KeySource> Items for FileItems<K> {
     /// under one fixed set of attributes. So a write reads no other file,
     /// and no other file's damage stops it.
     fn store(&self, label: &str, attributes: &[(&str, &str)], secret: &[u8]) -> Result<(), Cause> {
-        let header = serde_json::to_vec(&Header {
-            label: label.to_owned(),
-            attributes: sorted(attributes),
-        })
-        .map_err(|err| Cause::Files(format!("the item did not encode: {err}")))?;
-        // The size first: a file past the limit is never read again, so a
-        // value that would make one must not replace the item held now.
-        let size = MAGIC.len() + NONCE_LEN + header.len() + 1 + secret.len() + TAG_LEN;
-        if size as u64 > FILE_MAX {
-            return Err(Cause::Files(format!(
-                "the value is too long for the encrypted file store: its file would hold {size} bytes, and the most is {FILE_MAX}"
-            )));
-        }
-        // The key next, so a write that has no key makes no directory.
-        let (key, _) = self.key_for_write()?;
-        make_dir(&self.dir)?;
-        let path = self.dir.join(file_name(attributes));
-        let mut plaintext = Zeroizing::new(Vec::with_capacity(header.len() + 1 + secret.len()));
-        plaintext.extend_from_slice(&header);
-        plaintext.push(b'\n');
-        plaintext.extend_from_slice(secret);
-        let file = encrypt(&key, &plaintext)?;
-        let temporary = write_temporary(&self.dir, &file)?;
-        if let Err(err) = fs::rename(&temporary, &path) {
-            discard(&temporary);
-            return Err(io_cause("write", &path, &err));
-        }
-        // The rename is in the directory, so the directory is synced too.
-        // Without it a power loss can bring the old item back.
-        self.settle("the item is written")
+        self.write(label, attributes, secret).map(|_| ())
     }
 
     /// As [`ready`](FileItems::ready), so it makes the key when the store
@@ -1575,6 +1632,44 @@ mod tests {
             )
         );
         items.ready().expect("the directory takes a write again");
+    }
+
+    // A store directory that is not there yet is checked in the directory
+    // it would be made in.
+    #[test]
+    fn a_parent_this_user_cannot_write_in_is_refused_before_a_first_write() {
+        if euid() == 0 {
+            return;
+        }
+        let (root, items) = store();
+        let parent = root.path().join("minimal");
+        fs::create_dir(&parent).unwrap();
+        set_mode(&parent, 0o500);
+        let refusal = text(items.ready());
+        set_mode(&parent, 0o700);
+        assert_eq!(
+            refusal,
+            format!(
+                "this user cannot write in {dir}, so the encrypted file store cannot take an item there: Permission denied (os error 13). Run `chmod 700 '{dir}'`, then run the command again",
+                dir = parent.display()
+            )
+        );
+        items.ready().expect("the parent takes the directory again");
+    }
+
+    // A removal of what a write wrote leaves a file that another write
+    // published since, and removes the write's own file.
+    #[test]
+    fn a_removal_of_a_written_file_leaves_a_later_write() {
+        let (_root, items) = store();
+        let first = items.write("one", ONE, b"first").unwrap();
+        let second = items.write("one", ONE, b"second").unwrap();
+        assert_ne!(first, second, "two writes of one item made the same file");
+        assert!(!items.forget_written(ONE, &first).unwrap());
+        assert_eq!(items.lookup(ONE).unwrap().unwrap().as_slice(), b"second");
+        assert!(items.forget_written(ONE, &second).unwrap());
+        assert_eq!(items.lookup(ONE).unwrap(), None);
+        assert!(!items.forget_written(ONE, &second).unwrap());
     }
 
     // A key line is hex digits alone. A sign that `from_str_radix` would
