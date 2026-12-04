@@ -20,8 +20,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 
 use nix::sys::socket::{
-    AddressFamily, SockFlag, SockType, accept4, connect as nix_connect, getpeername, getsockopt,
-    socket, sockopt,
+    AddressFamily, SockFlag, SockType, connect as nix_connect, getsockopt, socket, sockopt,
 };
 use tokio::io::unix::AsyncFd;
 pub use tokio_vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockAddr, VsockStream};
@@ -102,30 +101,56 @@ impl VsockListener {
     ///
     /// # Errors
     ///
-    /// The accept failed, the peer's address could not be read, or the
-    /// stream could not be registered with the runtime.
+    /// The accept failed with anything but `EINTR` or `EAGAIN`, which it
+    /// retries, or the stream could not be registered with the runtime.
     pub async fn accept(&self) -> io::Result<(VsockStream, VsockAddr)> {
-        loop {
-            let mut guard = self.inner.readable().await?;
-            let accepted = guard.try_io(|listener| {
-                accept4(
-                    listener.as_raw_fd(),
-                    SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
-                )
-                .map_err(io::Error::from)
-            });
-            match accepted {
-                Ok(Ok(raw)) => {
-                    // SAFETY: `accept4` returned a new descriptor nothing else owns.
-                    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-                    let peer = getpeername::<VsockAddr>(fd.as_raw_fd())?;
-                    return Ok((stream_of(fd)?, peer));
-                }
-                Ok(Err(error)) => return Err(error),
-                Err(_would_block) => {}
-            }
+        let (fd, peer) = accept_with(&self.inner, accept4_vsock).await?;
+        Ok((stream_of(fd)?, peer))
+    }
+}
+
+/// Waits for `listener` to turn readable and accepts with `accept`,
+/// retrying an accept that was interrupted (`EINTR`) or found nothing
+/// (`EAGAIN`), as tokio-vsock's own accept loop does. Any other error is the
+/// caller's.
+async fn accept_with(
+    listener: &AsyncFd<OwnedFd>,
+    mut accept: impl FnMut(BorrowedFd<'_>) -> io::Result<(OwnedFd, VsockAddr)>,
+) -> io::Result<(OwnedFd, VsockAddr)> {
+    loop {
+        let mut guard = listener.readable().await?;
+        match guard.try_io(|listener| accept(listener.get_ref().as_fd())) {
+            Ok(Ok(accepted)) => return Ok(accepted),
+            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {}
+            Ok(Err(error)) => return Err(error),
+            Err(_would_block) => {}
         }
     }
+}
+
+/// One `accept4(2)` on a vsock listener: the new stream close-on-exec and
+/// non-blocking, and its peer's address from the same call, so no second
+/// call can fail on a peer that has gone since.
+fn accept4_vsock(listener: BorrowedFd<'_>) -> io::Result<(OwnedFd, VsockAddr)> {
+    // SAFETY: `sockaddr_vm` is plain integers, for which all zeroes is valid.
+    let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
+    // SAFETY: `accept4(2)` writes at most `len` bytes of the peer's address
+    // into `addr`, which outlives the call.
+    let raw = unsafe {
+        libc::accept4(
+            listener.as_raw_fd(),
+            (&raw mut addr).cast(),
+            &raw mut len,
+            libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+        )
+    };
+    if raw == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `accept4` returned a new descriptor nothing else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    Ok((fd, VsockAddr::new(addr.svm_cid, addr.svm_port)))
 }
 
 impl AsRawFd for VsockListener {
@@ -235,5 +260,54 @@ mod tests {
             cloexec(accepted.as_raw_fd()),
             "an accepted stream must be close-on-exec"
         );
+    }
+
+    /// An accept interrupted by a signal (`EINTR`) is retried, not handed to
+    /// the server's accept loop, which would stop on it. A Unix socket stands
+    /// in for the vsock listener, so the loop runs on any host.
+    #[tokio::test]
+    async fn an_interrupted_accept_is_retried() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("listener.sock");
+        let std_listener =
+            std::os::unix::net::UnixListener::bind(&path).expect("binding the listener");
+        std_listener
+            .set_nonblocking(true)
+            .expect("making the listener non-blocking");
+        // SAFETY: the `AsyncFd` owns the listener's descriptor for the test.
+        let listener = unsafe { AsyncFd::register(OwnedFd::from(std_listener)) }
+            .expect("registering the listener");
+        let _client = std::os::unix::net::UnixStream::connect(&path).expect("connecting");
+
+        let mut calls = 0;
+        let (accepted, peer) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            accept_with(&listener, |fd| {
+                calls += 1;
+                if calls == 1 {
+                    return Err(io::Error::from_raw_os_error(libc::EINTR));
+                }
+                // SAFETY: `accept4` on the test's own listener; no address.
+                let raw = unsafe {
+                    libc::accept4(
+                        fd.as_raw_fd(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        libc::SOCK_CLOEXEC,
+                    )
+                };
+                if raw == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                // SAFETY: a new descriptor nothing else owns.
+                Ok((unsafe { OwnedFd::from_raw_fd(raw) }, VsockAddr::new(7, 9)))
+            }),
+        )
+        .await
+        .expect("the accept settles within the bound")
+        .expect("an interrupted accept is retried, not returned");
+        assert_eq!(calls, 2, "one interrupted call, then the accept");
+        assert_eq!((peer.cid(), peer.port()), (7, 9));
+        assert!(cloexec(accepted.as_raw_fd()));
     }
 }
