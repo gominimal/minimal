@@ -502,6 +502,11 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     verify: cargo nextest run -p minimal task_type_entry_run_refuses_an_unapplied_type_network_key
     verify: cargo nextest run -p minimal task_box_network_refuses_a_network_key_a_task_does_not_apply
     <!-- unwanted; architecture.md line 1443 and gominimal/minimal#3671: a task box applies only those keys today, so another key the entry expands from is refused rather than dropped. `[defaults]` is a layer of every entry (architecture.md line 1408), and a key meant for sessions only belongs in `[defaults.session]` (line 1409) -->
+    - IF that key is `ingress`, and a more specific table sets `mode = "none"` or the command runs with `--network none`, THEN THE SYSTEM SHALL not fail for it, since that mode clears the `ingress` of every earlier layer.
+      tier:   T0
+      verify: cargo nextest run -p minimal box_spec_keeps_earlier_network_egress_until_mode_none
+      verify: cargo nextest run -p minimal network_none_flag_drops_file_egress_and_ingress_on_task_run
+      <!-- unwanted; architecture.md lines 1464 and 1466 (gominimal/arch#188, BCLI-024): `mode = "none"` in a more specific layer, and `--network none` as the last layer, clear the `ingress` that earlier layers set, so it never reaches the box -->
   - IF `min task run` or `min box run` names an entry of a `[box_types]` type, and a `[box_types]` type does not resolve, THEN THE SYSTEM SHALL fail with exit 3 and the first such error, as BCLI-089 states for a start, and create nothing.
     tier:   T0
     verify: cargo nextest run -p minimal task_type_entry_run_refuses_a_broken_box_type
