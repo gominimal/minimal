@@ -485,14 +485,14 @@ A Box Type is a kind of box. Every entry of the type gets its settings. The buil
 ```toml
 [box_types.ci]
 extends = "task"
-description = "A locked-down CI run"
+description = "A CI run without personal loadouts"
 
 [box_types.ci.defaults]
 packages = ["rustc", "cargo"]
-network = { mode = "own_ip" }
+loadout_mode = "sealed"
 
 [box_types.ci.constraints]
-network = { mode = ["none", "own_ip"] }
+loadout_mode = "sealed"
 
 [boxes.check]
 type = "ci"
@@ -511,12 +511,20 @@ load with exit code 3:
 
 Each project type reaches a built-in type through its chain of `extends`:
 its built-in root. A type fails to load with exit code 3, and the error names
-it, in four cases. It has no `extends`, its chain has a cycle, its chain names
-a type that does not exist, or it takes a built-in name.
+it, in these cases:
+
+- It has no `extends`.
+- Its chain has a cycle, or names a type that does not exist.
+- It takes a built-in name.
+- A key has the wrong shape.
+- Its constraint widens what the type it extends constrains.
 
 A constraint only narrows. It sets nothing, so it never adds a package or an
-egress rule. An entry whose value falls outside its type's constraint fails
-with exit code 3. The error names the key and the values the type admits. A type cannot widen what the type it extends constrains.
+egress rule. This release checks only a `loadout_mode` constraint against an
+entry. An entry whose `loadout_mode` falls outside it fails with exit code 3.
+The error names the key and the values the type admits. An entry that
+breaks a constraint on any other key is not refused yet
+([#3295](https://github.com/gominimal/minimal/issues/3295)).
 `[defaults.<type>]` applies to every entry of a type too, as `[defaults.session]`
 does for sessions.
 

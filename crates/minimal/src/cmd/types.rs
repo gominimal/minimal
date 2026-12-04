@@ -675,10 +675,11 @@ pub fn cmd_type_list(
     args: &TypeListArgs,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    cmd_type_list_in(global, &current_dir()?, args, out)
+    cmd_type_list_in(global, &current_dir()?, args, out, &mut std::io::stderr())
 }
 
-/// `min type list`, run in the absolute directory `cwd`.
+/// `min type list`, run in the absolute directory `cwd`, with its hint
+/// written to `err`.
 ///
 /// # Errors
 /// As [`cmd_type_list`].
@@ -687,6 +688,7 @@ pub fn cmd_type_list_in(
     cwd: &Path,
     args: &TypeListArgs,
     out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> anyhow::Result<()> {
     let (dir, search_ancestors) = project_dir(global, cwd);
     let types = load_types(&dir, search_ancestors, "list the box types")?;
@@ -702,7 +704,7 @@ pub fn cmd_type_list_in(
     if args.output.is_none()
         && let Some(hint) = no_project_types_hint(&rows)
     {
-        eprintln!("{hint}");
+        writeln!(err, "{hint}").context("failed to write to stderr")?;
     }
     Ok(())
 }

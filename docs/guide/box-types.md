@@ -5,34 +5,40 @@ description: Define your own kind of box in minimal.toml with [box_types], and s
 # Box types
 
 A Box Type is a kind of box. It gives every entry of the type its settings, and
-it sets limits that no entry of the type can lift. Minimal comes with built-in
-types, such as `session` and `task`. You define your own in `minimal.toml`, under
+it can hold limits for its entries. Minimal comes with built-in types, such as
+`session` and `task`. You define your own in `minimal.toml`, under
 `[box_types.<name>]`.
 
 ## Define a type
 
-Say every CI run of a Rust project needs the Rust toolchain, and must never get
-a host-address network. Define a type `ci` that builds on `task`:
+Say every CI run of a Rust project needs the Rust toolchain, and must never
+get your personal [loadouts](../reference/loadouts.md). Define a type `ci` that builds on
+`task`:
 
 ```toml
 [box_types.ci]
 extends = "task"
-description = "A locked-down CI run"
+description = "A CI run without personal loadouts"
 
 [box_types.ci.defaults]
 packages = ["rustc", "cargo"]
-network = { mode = "own_ip" }
+loadout_mode = "sealed"
 
 [box_types.ci.constraints]
-network = { mode = ["none", "own_ip"] }
+loadout_mode = "sealed"
 ```
 
 - `extends` names the type `ci` builds on. Every type reaches a built-in type
   through its `extends`: that built-in type decides how its boxes start.
 - `defaults` is what every entry of the type gets, unless the entry sets the
   same key.
-- `constraints` is what an entry of the type cannot change. Here an entry can
-  set `network.mode` to `none` or `own_ip`, and nothing else.
+- `constraints` is what an entry of the type cannot change. Here no entry can
+  set `loadout_mode` to `open`.
+
+This release checks only a `loadout_mode` constraint against an entry. A type
+can constrain other keys, and `min type show` lists those constraints, but an
+entry that breaks one is not refused yet
+([#3295](https://github.com/gominimal/minimal/issues/3295)).
 
 Check the type:
 
@@ -70,9 +76,9 @@ Minimal does not save that render. A box keeps the spec that its creation stored
 in its record, and `min box spec <box>` shows it. So an edit to `minimal.toml`
 changes the next box, not one that already exists.
 
-An entry that sets `network = { mode = "host_ip" }` falls outside the `ci`
-constraint, so `min task run check` refuses it with exit code 3 and names the
-values the type admits.
+An entry that sets `loadout_mode = "open"` falls outside the `ci` constraint,
+so `min task run check` refuses it with exit code 3 and names the value the
+type admits.
 
 ## What can start
 
