@@ -85,15 +85,20 @@ locked_commit = "9d36aa3d0fec09658fe3bbc676beeae49a89c53d"
 [stack]
 use = "rust"
 
-[sessions.default]
+[defaults.task]
+state_key = "dev"
+
+[defaults.session] # min session attach
 packages = ["base", "vim", "git"]
 ```
 
 `[upstream]` pins the [Minimal Registry](./glossary.md#minimal-registry) to
-one commit. `[sessions.default]` is the session
-[entry](./glossary.md#entry) that `min session start` creates a box from.
+one commit. `min init` writes no session [entry](./glossary.md#entry), so
+`min session start` creates a box from the implicit `default` entry.
+`[defaults.session]` applies to every session entry, the implicit one
+included.
 
-Set these two lines under `[sessions.default]` in `minimal.toml`:
+Set these two lines under `[defaults.session]` in `minimal.toml`:
 
 ```toml
 packages = ["base", "git", "gh", "claude"]
@@ -101,7 +106,7 @@ network = { mode = "own_ip", uses = ["github", "claude-code", "anthropic-oauth-t
 ```
 
 Replace the `packages` line that `min init` wrote, and add the `network`
-line below it. Do not add a second `[sessions.default]` table, because TOML
+line below it. Do not add a second `[defaults.session]` table, because TOML
 does not allow a table to be defined twice.
 
 `packages` lists the tools in the box. The `claude` package is Claude Code
