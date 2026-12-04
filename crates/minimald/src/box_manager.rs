@@ -2471,12 +2471,16 @@ fn proxy_root_certificate(certificate: Option<&str>, published: &PublishedRoot) 
 
 /// The exit code of a create that the admission check of BOX-160 refused:
 /// the error carries a [`RootConstraintRefusal`] or an
-/// [`UnknownRootRefusal`]. A [`ProjectNameRefusal`] (BOX-216) and a
+/// [`UnknownRootRefusal`]. A [`VerbRootRefusal`], a spec whose type is
+/// built on another built-in type than the creating verb's (BOX-001),
+/// gives its exit code too. So do a [`ProjectNameRefusal`] (BOX-216) and a
 /// requested name that breaks a naming rule (BOX-007) give their exit
 /// code too. `None` for any other error.
 pub(crate) fn admission_refusal(error: &std::io::Error) -> Option<u8> {
     let inner = error.get_ref()?;
     let code = if let Some(refusal) = inner.downcast_ref::<RootConstraintRefusal>() {
+        refusal.exit_code()
+    } else if let Some(refusal) = inner.downcast_ref::<VerbRootRefusal>() {
         refusal.exit_code()
     } else if inner.is::<ProjectNameRefusal>() {
         ProjectNameRefusal::EXIT_CODE
@@ -7933,6 +7937,8 @@ mod create_stamp_tests {
                 .unwrap_or_else(|| panic!("{name}: a verb root refusal: {err}"));
             assert_eq!(refusal.exit_code(), 3);
             assert_eq!(refusal.to_string(), message, "{name}");
+            // The reply to the client carries the exit code (rpc.rs).
+            assert_eq!(admission_refusal(&err), Some(3), "{name}");
             assert!(
                 mngr.get_record(BoxKeyPredicate::Name(name.to_string()))
                     .await
