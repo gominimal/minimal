@@ -1886,7 +1886,11 @@ fn exec_box_program(
     // SAFETY: `mark_fds_cloexec_from` is async-signal-safe, and the
     // descriptors it marks are this child's own copies.
     if let Err(e) = unsafe { mark_fds_cloexec_from(FIRST_UNHANDED_FD) } {
-        exit_child("closing inherited descriptors", &e, closure_report);
+        exit_child(
+            "marking inherited descriptors close-on-exec",
+            &e,
+            closure_report,
+        );
     }
     // `command_from_closure` replaces the program with this closure; exec
     // into the real program so the spawn runs what the caller asked for, now
@@ -1916,21 +1920,24 @@ pub const FIRST_UNHANDED_FD: libc::c_int = 3;
 /// descriptors — the closure's report file, and the pipe the spawn reports a
 /// failed exec on — and the exec itself closes them all. `close_range(2)`
 /// with `CLOSE_RANGE_CLOEXEC` does it in one call on Linux 5.11 and later.
-/// When it fails for any reason, the fallback walks the descriptor table up to
-/// the process's open-file limit with `fcntl`: an older kernel answers
-/// `ENOSYS` or `EINVAL`, and a seccomp filter the daemon runs under (an
-/// older container runtime's default profile, say) can answer `EPERM` or any
-/// other error. The walk does the same job, so no answer from `close_range`
-/// stops a box from starting.
+/// When it fails for any reason (an older kernel answers `ENOSYS` or
+/// `EINVAL`, and a seccomp filter the daemon runs under, such as an older
+/// container runtime's default profile, can answer `EPERM` or any other
+/// error), the fallback reads `/proc/self/fd` and marks each descriptor it
+/// lists, one `fcntl` pair per open descriptor. Where `/proc/self/fd`
+/// cannot be read either, it tries every descriptor number up to the most the
+/// process could have opened. Each fallback does the same job, so no answer
+/// from `close_range` stops a box from starting.
 ///
 /// # Errors
 ///
-/// The open-file limit could not be read for the fallback.
+/// A descriptor that is open could not be marked.
 ///
 /// # Safety
 ///
-/// Only async-signal-safe syscalls (`close_range`, `getrlimit`, `fcntl`)
-/// are made and nothing is allocated, so this is safe to call from a
+/// Only async-signal-safe syscalls (`close_range`, `open`, `getdents64`,
+/// `close`, `getrlimit`, `fcntl`) are made and nothing is allocated, so
+/// this is safe to call from a
 /// pre-exec closure. It is `unsafe` because it changes descriptors the
 /// calling process may share with code that expects them to survive an exec.
 #[cfg(target_os = "linux")]
@@ -1953,17 +1960,151 @@ pub unsafe fn mark_fds_cloexec_from(first: libc::c_int) -> std::io::Result<()> {
         return Ok(());
     }
     // SAFETY: as this function's own contract.
-    unsafe { mark_fds_cloexec_by_walk(first) }
+    match unsafe { mark_fds_cloexec_listed(first) } {
+        Some(marked) => marked,
+        // SAFETY: as this function's own contract.
+        None => unsafe { mark_fds_cloexec_by_number(first) },
+    }
 }
 
-/// [`mark_fds_cloexec_from`] where `close_range(2)` with `CLOSE_RANGE_CLOEXEC`
-/// fails: one `fcntl` pair per descriptor number, up to the open-file limit.
+/// Marks `fd` close-on-exec if it is open and not marked yet. A closed
+/// descriptor is not an error; failing to mark an open one is.
 ///
 /// # Safety
 ///
 /// As [`mark_fds_cloexec_from`].
 #[cfg(target_os = "linux")]
-unsafe fn mark_fds_cloexec_by_walk(first: libc::c_int) -> std::io::Result<()> {
+unsafe fn mark_fd_cloexec(fd: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: `fcntl(2)` on a descriptor number; a closed one is `EBADF`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 || flags & libc::FD_CLOEXEC != 0 {
+        return Ok(());
+    }
+    // SAFETY: as above, on a descriptor the call just found open.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// [`mark_fds_cloexec_from`] where `close_range(2)` fails: marks each
+/// descriptor from `first` up that `/proc/self/fd` lists, so the cost is one
+/// `fcntl` pair per open descriptor, whatever the open-file limit. `None`
+/// when the directory cannot be opened (no `/proc`, or a `/proc` of another
+/// pid namespace), for the caller to fall back on.
+///
+/// # Safety
+///
+/// As [`mark_fds_cloexec_from`].
+#[cfg(target_os = "linux")]
+unsafe fn mark_fds_cloexec_listed(first: libc::c_int) -> Option<std::io::Result<()>> {
+    // SAFETY: `open(2)` on a constant path.
+    let dir = unsafe {
+        libc::open(
+            c"/proc/self/fd".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if dir < 0 {
+        return None;
+    }
+    // SAFETY: `dir` is the descriptor just opened, read and closed here only.
+    let marked = unsafe { mark_listed_in(dir, first) };
+    // SAFETY: as above.
+    unsafe { libc::close(dir) };
+    Some(marked)
+}
+
+/// The listing loop of [`mark_fds_cloexec_listed`]: `getdents64(2)` into a
+/// buffer on the stack, each name parsed as a descriptor number.
+///
+/// # Safety
+///
+/// As [`mark_fds_cloexec_from`]; `dir` is an open directory descriptor.
+#[cfg(target_os = "linux")]
+unsafe fn mark_listed_in(dir: libc::c_int, first: libc::c_int) -> std::io::Result<()> {
+    /// Where a `linux_dirent64`'s record length and name sit:
+    /// `d_ino` (8 bytes), `d_off` (8), `d_reclen` (2), `d_type` (1), `d_name`.
+    const RECLEN_AT: usize = 16;
+    const NAME_AT: usize = 19;
+    // Eight-byte aligned, as the kernel lays the records out.
+    let mut buf = [0u64; 512];
+    loop {
+        // SAFETY: `getdents64(2)` writes at most the buffer's length into the
+        // buffer, which outlives the call.
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_getdents64,
+                dir,
+                buf.as_mut_ptr(),
+                std::mem::size_of_val(&buf),
+            )
+        };
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let Ok(n) = usize::try_from(n) else {
+            return Err(std::io::Error::from_raw_os_error(libc::EIO));
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        // SAFETY: the kernel filled the first `n` bytes, all within `buf`.
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+        let mut at = 0;
+        while let Some(record) = bytes.get(at..) {
+            let (Some(&lo), Some(&hi)) = (record.get(RECLEN_AT), record.get(RECLEN_AT + 1)) else {
+                break;
+            };
+            let reclen = usize::from(u16::from_ne_bytes([lo, hi]));
+            if reclen == 0 {
+                break;
+            }
+            if let Some(fd) = record
+                .get(NAME_AT..reclen)
+                .and_then(descriptor_number)
+                .filter(|&fd| fd >= first && fd != dir)
+            {
+                // SAFETY: as this function's own contract.
+                unsafe { mark_fd_cloexec(fd) }?;
+            }
+            at += reclen;
+        }
+    }
+}
+
+/// The descriptor a `/proc/self/fd` entry names: its NUL-terminated name as
+/// a decimal number, or `None` for `.`, `..` and anything else.
+#[cfg(target_os = "linux")]
+fn descriptor_number(name: &[u8]) -> Option<libc::c_int> {
+    let digits = name.split(|&b| b == 0).next()?;
+    if digits.is_empty() {
+        return None;
+    }
+    let mut fd: libc::c_int = 0;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        fd = fd
+            .checked_mul(10)?
+            .checked_add(libc::c_int::from(b - b'0'))?;
+    }
+    Some(fd)
+}
+
+/// [`mark_fds_cloexec_from`] where neither `close_range(2)` nor
+/// `/proc/self/fd` serves: one `fcntl` pair per descriptor number. A
+/// descriptor can be open above the current hard limit, which a process may
+/// lower after opening it, but not above the most any hard limit could have
+/// been, so the walk ends at the higher of the hard limit and the kernel's
+/// default `fs.nr_open`.
+///
+/// # Safety
+///
+/// As [`mark_fds_cloexec_from`].
+#[cfg(target_os = "linux")]
+unsafe fn mark_fds_cloexec_by_number(first: libc::c_int) -> std::io::Result<()> {
     /// The kernel's default `fs.nr_open`: the most a hard limit can be
     /// raised to unless that sysctl was raised too.
     const NR_OPEN_DEFAULT: libc::rlim_t = 1 << 20;
@@ -1971,22 +2112,14 @@ unsafe fn mark_fds_cloexec_by_walk(first: libc::c_int) -> std::io::Result<()> {
         rlim_cur: 0,
         rlim_max: 0,
     };
-    // SAFETY: `getrlimit(2)` writes one `rlimit` that outlives the call.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // A descriptor is numbered below the soft limit it was opened under, and
-    // a limit lowered since never rises past the hard one, so the walk ends
-    // at the hard limit, or at the default `fs.nr_open` if that is lower.
+    // SAFETY: `getrlimit(2)` writes one `rlimit` that outlives the call; on
+    // failure the zeroed limit leaves the default bound.
+    unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
     let end =
-        libc::c_int::try_from(limit.rlim_max.min(NR_OPEN_DEFAULT)).unwrap_or(libc::c_int::MAX);
+        libc::c_int::try_from(limit.rlim_max.max(NR_OPEN_DEFAULT)).unwrap_or(libc::c_int::MAX);
     for fd in first..end {
-        // SAFETY: `fcntl(2)` on a descriptor number; a closed one is `EBADF`.
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
-            // SAFETY: as above, on a descriptor the call just found open.
-            unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
-        }
+        // SAFETY: as this function's own contract.
+        unsafe { mark_fd_cloexec(fd) }?;
     }
     Ok(())
 }
@@ -9615,15 +9748,74 @@ mod inherited_fd_tests {
             "the control child must hold fd {number}"
         );
         assert_eq!(held_by_child(Some(mark_fds_cloexec_from)), [0, 1, 2]);
-        // The fallback for a kernel without CLOSE_RANGE_CLOEXEC, run directly.
-        assert_eq!(held_by_child(Some(mark_fds_cloexec_by_walk)), [0, 1, 2]);
+        // The fallbacks for a kernel without CLOSE_RANGE_CLOEXEC, run directly.
+        assert_eq!(held_by_child(Some(listed)), [0, 1, 2]);
+        assert_eq!(held_by_child(Some(mark_fds_cloexec_by_number)), [0, 1, 2]);
         drop(held);
+    }
+
+    /// [`mark_fds_cloexec_listed`] as the other marks' signature, failing
+    /// where `/proc/self/fd` cannot be read rather than passing vacuously.
+    unsafe fn listed(first: libc::c_int) -> std::io::Result<()> {
+        // SAFETY: as `mark_fds_cloexec_listed`'s own contract.
+        unsafe { mark_fds_cloexec_listed(first) }
+            .unwrap_or_else(|| Err(std::io::Error::from_raw_os_error(libc::ENOENT)))
+    }
+
+    /// Lowers this process's open-file limit, both soft and hard, below the
+    /// descriptor [`inheritable_fd`] holds; for a forked child only.
+    fn lower_open_file_limit() -> std::io::Result<()> {
+        let limit = libc::rlimit {
+            rlim_cur: 32,
+            rlim_max: 32,
+        };
+        // SAFETY: `setrlimit(2)` reads one `rlimit` that outlives the call.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// A process can lower its open-file limit below a descriptor it holds,
+    /// and the descriptor stays open: each fallback still finds and marks it.
+    #[test]
+    fn a_descriptor_above_a_lowered_open_file_limit_is_marked() {
+        let held = inheritable_fd();
+        let number = held.as_raw_fd();
+        // The control: with the limit lowered and nothing marked, the child
+        // still holds the descriptor above the limit.
+        assert!(
+            held_by_child_after(lower_open_file_limit).contains(&number),
+            "the control child must hold fd {number} above its lowered limit"
+        );
+        let marks: [unsafe fn(libc::c_int) -> std::io::Result<()>; 2] =
+            [listed, mark_fds_cloexec_by_number];
+        for mark in marks {
+            let held_after = held_by_child_after(move || {
+                lower_open_file_limit()?;
+                // SAFETY: both marks are async-signal-safe.
+                unsafe { mark(FIRST_UNHANDED_FD) }
+            });
+            assert_eq!(held_after, [0, 1, 2]);
+        }
+        drop(held);
+    }
+
+    #[test]
+    fn a_proc_fd_entry_names_a_descriptor_by_its_digits_only() {
+        assert_eq!(descriptor_number(b"64\0\0\0"), Some(64));
+        assert_eq!(descriptor_number(b"0\0"), Some(0));
+        assert_eq!(descriptor_number(b".\0"), None);
+        assert_eq!(descriptor_number(b"..\0"), None);
+        assert_eq!(descriptor_number(b"\0"), None);
+        assert_eq!(descriptor_number(b"99999999999\0"), None);
     }
 
     /// A seccomp filter that refuses `close_range(2)` with `EPERM`, as an
     /// older container runtime's default profile does: the mark falls back to
     /// the walk, so the box still starts and still holds only its standard
-    /// streams.
+    /// streams, even with its open-file limit lowered below a descriptor it
+    /// holds.
     #[test]
     fn close_range_refused_by_seccomp_falls_back_to_the_walk() {
         const OFFSET_NR: u32 = 0;
@@ -9689,6 +9881,7 @@ mod inherited_fd_tests {
             if rc != -1 || probe.raw_os_error() != Some(libc::EPERM) {
                 return Err(std::io::Error::from_raw_os_error(libc::ENOTRECOVERABLE));
             }
+            lower_open_file_limit()?;
             // SAFETY: `mark_fds_cloexec_from` is async-signal-safe.
             unsafe { mark_fds_cloexec_from(FIRST_UNHANDED_FD) }
         });
