@@ -190,6 +190,15 @@ pub enum KeyError {
         /// Why Secret Service did not generate it.
         secret_service: String,
     },
+    /// On Linux, the host has no Secret Service, and Minimal's encrypted
+    /// file store did not read or write the proxy's key.
+    #[error("the encrypted file store failed for the proxy's {role} key: {detail}")]
+    FileStore {
+        /// The role of the key.
+        role: Role,
+        /// What the file store said.
+        detail: String,
+    },
 }
 
 /// A key store that the proxy cannot read, so a key the proxy looks for can
@@ -622,6 +631,14 @@ pub enum StartError {
     /// On Linux, neither the TPM nor Secret Service generated a key
     /// (BEP-088).
     NoStore(Role),
+    /// On Linux, the host has no Secret Service, and Minimal's encrypted
+    /// file store did not read or write a key.
+    FileStore {
+        /// The role of the key.
+        role: Role,
+        /// What the file store said.
+        detail: String,
+    },
     /// No key store the proxy can read holds these keys, and a store that
     /// can hold them did not answer. The keys can be there (BEP-089).
     Kept {
@@ -685,6 +702,14 @@ impl StartError {
                     "neither the TPM nor Secret Service made a proxy key"
                 );
                 Self::NoStore(role)
+            }
+            KeyError::FileStore { role, detail } => {
+                tracing::error!(
+                    role = %role,
+                    detail = %detail,
+                    "the encrypted file store failed for a proxy key"
+                );
+                Self::FileStore { role, detail }
             }
             err => Self::Store(err),
         }
@@ -782,6 +807,10 @@ impl fmt::Display for StartError {
             // diagnostics line.
             Self::NoStore(_) => f.write_str(
                 "The proxy did not start: this host has no usable TPM and no unlocked Secret Service keyring, so the proxy has nowhere to keep its keys.",
+            ),
+            Self::FileStore { role, detail } => write!(
+                f,
+                "The proxy did not start. The encrypted file store holds the proxy's keys on this host, and it failed for the {role} key: {detail}."
             ),
             Self::Kept {
                 refused,
@@ -902,7 +931,8 @@ pub fn load_with<S: KeyStore>(
                     | KeyError::Unreachable { .. }
                     | KeyError::TpmKept { .. }
                     | KeyError::TpmLost { .. }
-                    | KeyError::NoStore { .. }),
+                    | KeyError::NoStore { .. }
+                    | KeyError::FileStore { .. }),
                 ) => {
                     return Err(StartError::from_store(err));
                 }
@@ -923,7 +953,8 @@ pub fn load_with<S: KeyStore>(
                 | KeyError::Unreachable { .. }
                 | KeyError::TpmKept { .. }
                 | KeyError::TpmLost { .. }
-                | KeyError::NoStore { .. }),
+                | KeyError::NoStore { .. }
+                | KeyError::FileStore { .. }),
             ) => {
                 return Err(StartError::from_store(err));
             }

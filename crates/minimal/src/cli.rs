@@ -310,7 +310,9 @@ pub enum Command {
     ///
     /// Opens GitHub in your browser. With `--device`, or in a build with no
     /// browser sign-in, prints a code to enter at github.com instead. The
-    /// token is kept in the host keychain and never written to a file.
+    /// token is kept in the host keychain. On a Linux host with no Secret
+    /// Service keyring, it is kept in an encrypted file in your home
+    /// directory.
     Login(AuthLoginArgs),
     // `init`, `add`, and `update` are deliberate exceptions to the
     // `<noun> <verb>` convention (documented in docs/reference/cli.md): they
@@ -2482,6 +2484,9 @@ pub struct FinalizeInstallArgs {
         conflicts_with = "undo"
     )]
     pub ct_mark_mask: Option<u32>,
+    /// On Linux, also add you to the group of the TPM device, so the TPM seals the key of an encrypted file store that Minimal makes after your next login. A store whose key is in a file already keeps it there. The group lets every program you run send the TPM any command, which on a TPM whose owner and lockout hierarchies have no password includes clearing it
+    #[arg(long, conflicts_with = "undo")]
+    pub tpm: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2598,7 +2603,9 @@ pub enum AuthCommand {
     ///
     /// Opens GitHub in your browser. With `--device`, or in a build with no
     /// browser sign-in, prints a code to enter at github.com instead. The
-    /// token is kept in the host keychain and never written to a file.
+    /// token is kept in the host keychain. On a Linux host with no Secret
+    /// Service keyring, it is kept in an encrypted file in your home
+    /// directory.
     Login(AuthLoginArgs),
     /// Show whether you are signed in to GitHub, and when the token expires
     ///

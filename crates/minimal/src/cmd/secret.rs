@@ -773,6 +773,16 @@ pub(crate) fn run_set_with_rule(
     if let (Some(control), Some((_, rule, _, notice))) = (control, &mut write) {
         recertify(control, &args.id, &rule.authorities, &mut **notice)?;
     }
+    // The value went to the encrypted file store only when this session
+    // has no Secret Service keyring that takes it, and the command says so.
+    if let (Some(target), Some(place)) = (target, store.item_file_store(&args.id)) {
+        writeln!(
+            target.notice,
+            "This session has no Secret Service keyring to hold {}, so it is in {place}.{}",
+            args.id,
+            crate::cmd::finalize_install::tpm_access_sentence()
+        )?;
+    }
     Ok(())
 }
 
@@ -859,7 +869,9 @@ pub(crate) fn run_list(
         writeln!(out, "No secrets in {}.", store.place())?;
         return Ok(());
     }
-    for (n, item) in items.iter().enumerate() {
+    let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+    let file_stores = store.item_file_stores(&ids);
+    for (n, (item, file_store)) in items.iter().zip(file_stores).enumerate() {
         if n > 0 {
             writeln!(out)?;
         }
@@ -885,6 +897,11 @@ pub(crate) fn run_list(
         };
         writeln!(out, "{}", item.id)?;
         writeln!(out, "  store:                 {}", store.name())?;
+        // An item in the encrypted file store names that store and how
+        // its key is held. An item in the host's own store adds no line.
+        if let Some(place) = file_store {
+            writeln!(out, "  kept in:               {place}")?;
+        }
         writeln!(out, "  authorities:           {authorities}")?;
         writeln!(out, "  injection:             {injection}")?;
         writeln!(out, "  consent:               {consent}")?;
@@ -1034,6 +1051,8 @@ pub(crate) fn run_rm_with_rule(
         None => None,
         Some(target) => remove_rule_for_rm(store, args, target)?,
     };
+    // Read before the removal: afterwards no store holds the item.
+    let place = store.item_file_store(id).unwrap_or_else(|| store.place());
     let removed = store.remove(id);
     // Review finding 4759543025: when the store cannot say whether the item
     // went, the rule stays removed. A rule with no item would hand its
@@ -1100,7 +1119,7 @@ pub(crate) fn run_rm_with_rule(
         });
     }
     tracing::info!(store = store.name(), %id, "secret removed");
-    writeln!(out, "Removed {id} from {}.", store.place())?;
+    writeln!(out, "Removed {id} from {place}.")?;
     if let Some((path, _)) = &snapshot {
         writeln!(out, "Removed the rule for {id} from {}.", path.display())?;
     }
@@ -1654,6 +1673,100 @@ mod tests {
         let mut out = Vec::new();
         run_list(&store, &StoreRules::new(), Err(&missing), &mut out).unwrap();
         assert_eq!(out, b"No secrets in Secret Service.\n");
+    }
+
+    /// A Linux host with no Secret Service: each item is in the encrypted
+    /// file store, and names it.
+    #[derive(Default)]
+    struct TwoPlaceStore(UserWideStore);
+    impl SecretStore for TwoPlaceStore {
+        fn name(&self) -> &'static str {
+            NATIVE_STORE
+        }
+        fn set(&self, id: &str, value: &[u8], proxy: &Path) -> Result<(), StoreError> {
+            self.0.set(id, value, proxy)
+        }
+        fn list(&self, proxy: &Path) -> Result<Vec<bep::store::ItemInfo>, StoreError> {
+            self.0.list(proxy)
+        }
+        fn remove(&self, id: &str) -> Result<bool, StoreError> {
+            self.0.remove(id)
+        }
+        fn place(&self) -> String {
+            "the encrypted file store in /home/u/.local/share/minimal/secrets".to_owned()
+        }
+        fn item_file_store(&self, id: &str) -> Option<String> {
+            self.0.0.value(id).map(|_| {
+                "the encrypted file store in /home/u/.local/share/minimal/secrets, whose key is in a file that lets any program running as this user read every item".to_owned()
+            })
+        }
+        fn binds_program(&self) -> bool {
+            false
+        }
+    }
+
+    // `set`, `list` and `rm` name the store that holds the item, and
+    // never a store that it is not in. `set` says so on the notice stream,
+    // after the identifier.
+    #[test]
+    fn secret_set_list_and_rm_name_the_file_store_that_holds_the_item() {
+        let store = TwoPlaceStore::default();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut out, mut notice) = (Vec::new(), Vec::new());
+        run_set_with_rule(
+            &store,
+            &set_args(&["claude"]),
+            Path::new(""),
+            ValueSource::Stdin,
+            &mut no_terminal,
+            &mut &b"sk-ant-secret\n"[..],
+            &mut out,
+            Some(RuleTarget {
+                path: &dir.path().join("config.toml"),
+                confirm: &mut no_confirm,
+                notice: &mut notice,
+                control: None,
+            }),
+        )
+        .unwrap();
+        assert_eq!(out, b"claude\n");
+        assert_eq!(
+            String::from_utf8(notice).unwrap(),
+            "This session has no Secret Service keyring to hold claude, so it is in the encrypted file store in /home/u/.local/share/minimal/secrets, whose key is in a file that lets any program running as this user read every item.\n"
+        );
+        let proxy = anyhow::anyhow!("no proxy");
+
+        let mut out = Vec::new();
+        run_list(&store, &StoreRules::new(), Err(&proxy), &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "claude
+  store:                 keychain
+  kept in:               the encrypted file store in /home/u/.local/share/minimal/secrets, whose key is in a file that lets any program running as this user read every item
+  authorities:           none (no [secret-store-rules] rule)
+  injection:             none
+  consent:               none
+  proxy reads it freely: yes, as every program you run can
+"
+        );
+
+        let args = SecretRmArgs {
+            id: "claude".into(),
+            store: None,
+            yes: false,
+        };
+        let mut out = Vec::new();
+        run_rm(&store, &args, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Removed claude from the encrypted file store in /home/u/.local/share/minimal/secrets, whose key is in a file that lets any program running as this user read every item.\n"
+        );
+        let mut out = Vec::new();
+        run_list(&store, &StoreRules::new(), Err(&proxy), &mut out).unwrap();
+        assert_eq!(
+            out,
+            b"No secrets in the encrypted file store in /home/u/.local/share/minimal/secrets.\n"
+        );
     }
 
     #[test]
@@ -3254,7 +3367,9 @@ attributes:
     impl UnansweredStore {
         fn unsettled() -> StoreError {
             StoreError::ChangeUnsettled {
-                detail: "Secret Service did not answer in 60 s".into(),
+                detail: "Secret Service did not answer in 60 s. Secret Service can still make the \
+                         change, or it made a part of it"
+                    .into(),
             }
         }
     }

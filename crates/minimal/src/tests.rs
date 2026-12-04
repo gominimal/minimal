@@ -2272,7 +2272,8 @@ fn finalize_install_parses_its_flags() {
             script: false,
             json: false,
             undo: false,
-            ct_mark_mask: None
+            ct_mark_mask: None,
+            tpm: false
         }))
     ));
     let cli = Cli::try_parse_from(["min", "finalize-install", "--show", "--script"]).unwrap();
@@ -2283,7 +2284,8 @@ fn finalize_install_parses_its_flags() {
             script: true,
             json: false,
             undo: false,
-            ct_mark_mask: None
+            ct_mark_mask: None,
+            tpm: false
         }))
     ));
     let cli = Cli::try_parse_from(["min", "finalize-install", "--show", "--json"]).unwrap();
@@ -2294,7 +2296,8 @@ fn finalize_install_parses_its_flags() {
             script: false,
             json: true,
             undo: false,
-            ct_mark_mask: None
+            ct_mark_mask: None,
+            tpm: false
         }))
     ));
     let cli =
@@ -2306,7 +2309,8 @@ fn finalize_install_parses_its_flags() {
             script: true,
             json: false,
             undo: true,
-            ct_mark_mask: None
+            ct_mark_mask: None,
+            tpm: false
         }))
     ));
     // `--script` and `--json` need `--show`; `--json` describes an install,
@@ -2321,6 +2325,32 @@ fn finalize_install_parses_its_flags() {
     ] {
         assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
     }
+}
+
+/// `--tpm` asks for the TPM device item, which no run carries without it,
+/// and is refused with `--undo`, which takes back only what it added.
+#[test]
+fn finalize_install_parses_tpm() {
+    use clap::Parser as _;
+    let cli = Cli::try_parse_from(["min", "finalize-install", "--tpm"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Command::FinalizeInstall(FinalizeInstallArgs {
+            tpm: true,
+            undo: false,
+            ..
+        }))
+    ));
+    let cli = Cli::try_parse_from(["min", "finalize-install", "--show", "--tpm"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Command::FinalizeInstall(FinalizeInstallArgs {
+            tpm: true,
+            show: true,
+            ..
+        }))
+    ));
+    assert!(Cli::try_parse_from(["min", "finalize-install", "--undo", "--tpm"]).is_err());
 }
 
 /// `--ct-mark-mask` takes two contiguous bits in 0x-prefixed hex, the

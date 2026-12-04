@@ -73,10 +73,12 @@ The epic asks for one host store, the macOS Keychain. The Linux key custody of
 BEP-088 to BEP-090 comes from the architecture instead. Gatehouse §6.10 asks
 for hardware custody where the host offers it, and names TPM 2.0 for Linux.
 The owner chose the Secret Service fallback on 2026-11-12, after the experiment
-on [#2436](https://github.com/gominimal/minimal/issues/2436).
+on [#2436](https://github.com/gominimal/minimal/issues/2436). A session with
+no Secret Service keeps the same items in an encrypted file store (BEP-091).
 
 On a Linux host the native store for `min secret` and for store references is
-Secret Service (BEP-091). The architecture names Linux Secret Service among
+Secret Service, and the encrypted file store in a session that has no Secret
+Service (BEP-091). The architecture names Linux Secret Service among
 the host stores a store reference can name, and leaves the Linux default open.
 This document closes it for the native store alone. The other stores on that
 list stay follow-on work (Non-goals).
@@ -303,23 +305,31 @@ Steering and the interception CA
   tier:     T0
   verify:   cargo nextest run -p bep signing_ca_rotation_invisible_to_boxes
 
-- **BEP-088** WHEN the proxy generates a key on a Linux host THE SYSTEM SHALL generate it in the host's TPM 2.0 where the TPM creates and loads the key, and otherwise in Secret Service.
+- **BEP-088** WHEN the proxy generates a key on a Linux host THE SYSTEM SHALL generate it in the host's TPM 2.0 where the TPM creates and loads the key, otherwise in Secret Service where the session has one, and otherwise in the encrypted file store of BEP-091.
   tier:     T0
   verify:   cargo nextest run -p bep linux_key_store_is_the_tpm_where_usable_else_secret_service
-  <!-- Gatehouse §6.10 hardware-backed custody is a SHOULD "where the host offers it", and names TPM 2.0 for Linux; the fallback is the owner's decision of 2026-11-12, after the experiment on #2436; the store is chosen by trying it at generation, not by finding a device: a TPM that is present but refuses to create a key, because an owner authorization is set or it is in lockout, is not usable; the choice is made at generation only, never at a later start (BEP-089) -->
+  <!-- Gatehouse §6.10 hardware-backed custody is a SHOULD "where the host offers it", and names TPM 2.0 for Linux; the fallback is the owner's decision of 2026-11-12, after the experiment on #2436; the store is chosen by trying it at generation, not by finding a device: a TPM that is present but refuses to create a key, because an owner authorization is set or it is in lockout, is not usable; the choice is made at generation only, never at a later start (BEP-089); a session has no Secret Service when no session bus answers, when the bus has no Secret Service, and when Secret Service has no default collection to take a new item; a headless host with no TPM is such a session, and it starts -->
   - WHERE the proxy generates a key in a TPM THE SYSTEM SHALL make the key fixed to that TPM, exempt from dictionary-attack lockout, and usable only by the proxy's user, through an authorization value of at least 128 bits from the OS CSPRNG that the proxy reads from a file only its user can read.
     tier:   T0
     verify: cargo nextest run -p bep --run-ignored ignored-only a_tpm_key_is_fixed_exempt_from_lockout_and_needs_its_authorization
     <!-- `fixedTPM|fixedParent` and `noDA`; a host that loses power can put the TPM into dictionary-attack lockout, and in the experiment a key without `noDA` was unusable for the TPM's 1000-second recovery time; without its own authorization value, any member of the `tss` group can load and use the key; the test lives in a `crates/bep/tests/*_tpm_integration.rs` binary, ignored unless a TPM is named, and runs against `swtpm` in the Linux native lane and in a local VM; ECDH needs the TPM's own interface, because `tpm2-pkcs11` has no ECDH mechanism -->
-  - IF the TPM cannot generate the key and Secret Service is locked or cannot be reached THEN THE SYSTEM SHALL refuse to start and report that this host has no usable TPM and no unlocked Secret Service keyring.
+  - WHERE the TPM does not generate the key and the proxy's session has no Secret Service THE SYSTEM SHALL generate the key as a software key in the encrypted file store.
+    tier:   T0
+    verify: cargo nextest run -p bep a_host_with_no_tpm_and_no_secret_service_uses_the_encrypted_file_store
+    <!-- a headless host with no TPM is this case, because Secret Service needs an unlocked desktop session; `bep_on_a_host_with_no_tpm_and_no_secret_service_keeps_its_keys_in_the_file_store` starts the `bep` binary twice on such a host and checks that both starts publish the same keys; no setting chooses the file store -->
+  - IF the TPM cannot generate the key and Secret Service is locked THEN THE SYSTEM SHALL refuse to start, report that Secret Service is locked, and not generate the key in the encrypted file store.
     tier:   T0
     verify: cargo nextest run -p bep no_tpm_and_no_secret_service_refuses_start
-    <!-- unwanted; a headless host with no TPM is this case, because Secret Service needs an unlocked desktop session -->
+    <!-- unwanted; a locked keyring is there and can hold the keys, so the session is not one with no Secret Service; the same holds for a Secret Service that does not answer in time (BEP-089) -->
+  - IF the TPM cannot generate the key, the proxy's session has no Secret Service, and the encrypted file store does not take the key THEN THE SYSTEM SHALL refuse to start and report what the file store reported.
+    tier:   T0
+    verify: cargo nextest run -p bep a_file_store_that_does_not_take_a_key_refuses_start
+    <!-- unwanted; the file store refuses a directory or a file that another user owns or that group or others can reach, a TPM that is there and does not unseal its key, and item files with no key (BEP-091); this replaces the refusal of a host with no usable TPM and no unlocked Secret Service keyring -->
 
 - **BEP-089** WHILE the proxy holds a key in a key store THE SYSTEM SHALL load that key from the same store at each start, and never generate it in another store.
   tier:     T0
   verify:   cargo nextest run -p bep a_held_key_is_never_moved_to_another_store
-  <!-- a key generated in another store is a replacement (BEP-060), and replacement is an operator command; so a TPM that becomes usable later does not take over a Secret Service key, and a TPM that stops working does not cause a fallback; `bep --replace-key <role>` generates in whichever store BEP-088 chooses at that time -->
+  <!-- a key generated in another store is a replacement (BEP-060), and replacement is an operator command; so a TPM that becomes usable later does not take over a Secret Service key, and a TPM that stops working does not cause a fallback; `bep --replace-key <role>` generates in whichever store BEP-088 chooses at that time; the encrypted file store is a key store here, so a Secret Service that the session gains later does not take over a key in the file store -->
   - IF a proxy key is in Secret Service and the keyring that holds it is locked THEN THE SYSTEM SHALL refuse to start and report that the login keyring must be unlocked.
     tier:   T0
     verify: cargo nextest run -p bep a_locked_secret_service_refuses_start
@@ -328,6 +338,10 @@ Steering and the interception CA
     tier:   T0
     verify: cargo nextest run -p bep an_unreachable_secret_service_refuses_start
     <!-- unwanted; distinct from a locked keyring, because unlocking does not help when no session bus or keyring daemon runs, as in a plain SSH session; the keys still exist, so the remedy is where the proxy starts, never `bep --replace-key` -->
+  - IF the published identity names a key, the proxy's session has no Secret Service, and neither the TPM nor the encrypted file store holds that key THEN THE SYSTEM SHALL refuse to start, report that Secret Service cannot be reached, not generate the key, and not name `bep --replace-key`.
+    tier:   T0
+    verify: cargo nextest run -p bep a_published_key_in_no_store_in_reach_is_kept_for_the_keyring_out_of_reach
+    <!-- unwanted; a session bus that does not answer does not prove that the host has no keyring: the same user can have a desktop session whose keyring holds the keys, and reach the host over SSH; so the file store takes a proxy key only for a role that the published identity does not name; a host whose keyring holds keys that no identity file names starts as a new host in such a session, as BEP-060 records for a lost identity file; `bep_with_a_published_key_that_no_store_in_reach_holds_keeps_it` proves this with the `bep` binary -->
   - IF Secret Service does not answer a lookup of a proxy key in time THEN THE SYSTEM SHALL refuse to start, report that Secret Service did not answer, and not name `bep --replace-key`.
     tier:   T0
     verify: cargo nextest run -p bep a_secret_service_that_does_not_answer_refuses_start
@@ -353,14 +367,14 @@ Steering and the interception CA
     verify: cargo nextest run -p bep a_missing_role_key_refuses_start_and_names_replacement
     <!-- unwanted; an unlocked, reachable keyring with no entry for a role, or a TPM key directory with no file for it, while another role's key is held, is a lost key and never a first start, so the proxy never generates it at start (BEP-060); each role is looked up in every store, because BEP-088 can put the roles in different stores; only a host whose stores hold no key for any role, and whose published identity (BEP-072) names no role, is a first start; a host that lost every key and its identity file is indistinguishable from a new host and starts as one, which BEP-060 records; a first start stopped between two generations leaves this state too, and its way forward is the named command: `bep --replace-key <role>` generates the missing role's key alone and keeps the key already made, and no box holds a value sealed to either, because the proxy publishes its identity (BEP-072) only after every key exists -->
 
-- **BEP-090** WHILE the proxy holds a key in Secret Service THE SYSTEM SHALL report on `min auth status` that key's role and that it is a software key, which a program running as the operator's user can copy.
+- **BEP-090** WHILE the proxy holds a key in Secret Service or in the encrypted file store THE SYSTEM SHALL report on `min auth status` that key's role, the store that holds it, and that it is a software key, which a program running as the operator's user can copy.
   tier:     T0
   verify:   cargo nextest run -p minimal auth_status_reports_software_key_custody
-  <!-- the reduced custody is reported where it stays, never before a box shell; the store is per key, because BEP-089 lets one role be replaced into another store; the published material of BEP-072 carries which store holds each key, so the client reads it without opening the store -->
+  <!-- the reduced custody is reported where it stays, never before a box shell; the store is per key, because BEP-089 lets one role be replaced into another store; the published material of BEP-072 carries which store holds each key, so the client reads it without opening the store; for a key in the encrypted file store the report also says how that store's key is held, sealed by the TPM or in a file, and it never names Secret Service for a key that is not there -->
   - THE SYSTEM SHALL publish, beside the material of BEP-072, which store holds each of the proxy's keys.
     tier:   T0
     verify: cargo nextest run -p bep the_published_identity_names_each_key_store
-    <!-- ubiquitous; the client reads the store without opening it, as BEP-072 requires; macOS publishes the keychain for every key -->
+    <!-- ubiquitous; the client reads the store without opening it, as BEP-072 requires; macOS publishes the keychain for every key; a key in the encrypted file store publishes which of the two ways holds that store's key -->
 
 - **BEP-015** WHILE a box with steering `proxy_env` holds a sealed GitHub member THE SYSTEM SHALL complete `git clone`, `git push` and `gh api` against a private repository of the signed-in account with no tool configuration in the box beyond what the box carries at creation.
   tier:     T0
@@ -960,14 +974,66 @@ Setting secrets
     tier:   T0
     verify: cargo nextest run -p minimal secret_rm_unsettled_keeps_the_rule_removed
 
-- **BEP-091** WHERE the host is Linux THE SYSTEM SHALL keep each item of the host's native store in the user's Secret Service, under its identifier, for `min secret set`, `min secret list` and `min secret rm` and for the proxy's read of a store reference.
+- **BEP-091** WHERE the host is Linux THE SYSTEM SHALL keep each item of the host's native store in the user's Secret Service where the session has one, and otherwise in the encrypted file store, under its identifier, for `min secret set`, `min secret list` and `min secret rm` and for the proxy's read of a store reference.
   tier:     T0
   verify:   cargo nextest run -p bep linux_native_store_is_secret_service
-  <!-- the store that the GitHub sign-in uses on Linux; a store reference names it `keychain`, as on macOS, so one project file names the native store on both hosts; a listing reads identifiers only, never a value; the store keeps the bytes that `min secret set` hands it, of any length and in any encoding -->
-  - IF the process reaches no session bus, or the session bus has no Secret Service, THEN THE SYSTEM SHALL refuse `min secret set`, `min secret list` and `min secret rm`, before reading a value, and report which of the two it is and the next step for it.
+  <!-- the store that the GitHub sign-in uses on Linux; a store reference names it `keychain`, as on macOS, so one project file names the native store on both hosts; a listing reads identifiers only, never a value; the store keeps the bytes that `min secret set` hands it, in any encoding; Secret Service takes any length, and the encrypted file store refuses a value whose item file would pass 16 MiB before it replaces the item held (`a_value_too_long_to_read_back_does_not_replace_the_item`) -->
+  - WHERE the process reaches no session bus, or the session bus has no Secret Service, THE SYSTEM SHALL keep each item that it writes in the encrypted file store, with no setting to choose it.
     tier:   T0
-    verify: cargo nextest run -p bep linux_native_store_refusals_name_what_to_install
-    <!-- unwanted; a session with no bus can still have a provider installed, so the two get different next steps; a Linux-only test, which items held in memory drive -->
+    verify: cargo nextest run -p bep a_host_with_no_secret_service_and_no_tpm_needs_no_setting
+    <!-- the items are the GitHub sign-in, the secrets of `min secret set`, the client's handle-signing key and the proxy's software keys (BEP-088); this replaces the refusal of these commands in a session with no Secret Service; the store is Linux only, and macOS is unchanged; `a_secret_service_with_no_default_collection_sends_a_write_to_the_file_store` covers a write that finds a Secret Service with no default collection -->
+  - WHEN Secret Service takes an item or shows one that it holds THE SYSTEM SHALL record, in a file of the user's Minimal data directory, that Secret Service has held this user's items on this host.
+    tier:   T0
+    verify: cargo nextest run -p bep an_item_that_secret_service_shows_writes_the_marker
+    <!-- event-driven; the record is one empty file that only the user can reach, written to a temporary name and renamed; a failure to write it does not fail the call, and the next call writes it -->
+  - WHILE that record exists, IF the process reaches no session bus or the session bus has no Secret Service THEN THE SYSTEM SHALL refuse each write, removal and listing, and not use the encrypted file store for it. The message SHALL say that a Secret Service keyring has held this user's secrets and that this session cannot reach it. It SHALL tell the person to run the command from the desktop session, and give the command that removes the record for a host that no longer has that keyring.
+    tier:   T0
+    verify: cargo nextest run -p bep a_user_who_has_used_secret_service_gets_no_file_store_when_it_is_absent
+    <!-- unwanted; without the record, an SSH session on a desktop host would write a second sign-in to the file store, which the desktop session never reads; a read still returns an item that the file store itself holds, because a host can lose its keyring after the file store took items; a Secret Service with no default collection is there, so the record does not apply to it; `the_marker_decides_where_a_call_goes_when_secret_service_is_absent` is the decision table -->
+  - IF Secret Service is locked or fails a call THEN THE SYSTEM SHALL report that error and not write the item to the encrypted file store.
+    tier:   T0
+    verify: cargo nextest run -p bep a_secret_service_that_is_locked_or_fails_stays_an_error
+    <!-- unwanted; a Secret Service that does not answer in time fails the call too; such a Secret Service is there and can hold the item, so a copy in the file store would be a second item that a later read does not prefer -->
+  - WHEN the system reads or removes an item THE SYSTEM SHALL look in Secret Service and in the encrypted file store, use the item in Secret Service when both hold one, and remove it from both.
+    tier:   T0
+    verify: cargo nextest run -p bep an_item_is_found_in_the_store_that_holds_it_when_secret_service_comes_and_goes
+    <!-- event-driven; a session can lose its Secret Service, or gain one, after an item was stored; nothing moves between the stores; a removal reaches only the stores that the session reaches; a write that Secret Service takes removes the file store's copy of that item, and a copy that stays is an error (`an_older_copy_that_stays_in_the_file_store_is_an_error`); a write that would go to the file store while Secret Service holds the item is refused, because a read prefers Secret Service and would hide the new value (`a_write_that_secret_service_would_hide_is_refused`) -->
+  - THE SYSTEM SHALL keep each item of the encrypted file store in one file that only the user can reach, encrypted to the store's one key.
+    tier:   T0
+    verify: cargo nextest run -p bep a_value_round_trips_in_private_files
+    <!-- ubiquitous; a write renames a complete new file over the item, so a reader sees the old item or the new one; each file is encrypted with AES-256-GCM under the store's one random key of 256 bits, with a new random nonce at each write, and the label and the attributes are encrypted with the value, so an item file that leaves the host without the key gives up no label, attribute or value; a file name is a hash of the item's attributes with no key, so it confirms a guessed name; `an_item_file_tells_nothing_without_the_key` and `the_file_name_is_a_hash_of_the_sorted_attributes` cover those two -->
+  - IF group or others can reach the directory of the encrypted file store, an item file or the key file THEN THE SYSTEM SHALL refuse to use it and report which path it is and why.
+    tier:   T0
+    verify: cargo nextest run -p bep a_path_open_to_other_users_is_refused
+    <!-- unwanted; a path that another user owns and a symbolic link are refused the same way, and `a_file_or_directory_of_another_user_is_refused` and `a_symbolic_link_in_place_of_an_item_or_the_directory_is_refused` cover them; where a `chmod` command ends the refusal, the message gives it -->
+  - WHEN the encrypted file store makes its key THE SYSTEM SHALL seal the key with the host's TPM 2.0 and keep only the sealed key on disk where the user can use the TPM, and otherwise keep the key in a file that only the user can read.
+    tier:   T0
+    verify: cargo nextest run -p bep the_backend_follows_the_held_key_and_then_the_tpm
+    <!-- event-driven; the sealed key is a sealed data object of the owner hierarchy, fixed to that TPM and exempt from dictionary-attack lockout, as a TPM key of BEP-088 is; the key is shorter than the largest sealed data object; `just test-tpm-seal` proves the seal against `swtpm` (`the_tpm_seals_the_store_key_and_opens_it_after_a_restart`, `a_copy_of_the_store_does_not_open_on_another_tpm`); a TPM-sealed key makes a copy of the home directory useless on another machine, and does not stop a program running as the user, which can ask the TPM too; a key in a file protects only an item file that leaves the host without the key file; the parent of the sealed object is the TPM's persistent storage key at handle `0x81000001` where the TPM keeps a usable one there, and otherwise the storage key derived under the owner hierarchy; the sealed key records which parent sealed it and the persistent key's name, and is unsealed under that parent alone, so a persistent key that is gone or replaced is an error and never a reason to make a key in a file; a key sealed before the parent was recorded is one under the derived key; `a_persistent_storage_key_seals_the_store_key_with_an_owner_password`, `a_store_whose_persistent_parent_is_gone_or_changed_is_refused` and `a_key_sealed_before_its_parent_was_recorded_still_opens` prove these against `swtpm`; a TPM whose device the user cannot open counts as no TPM, and so does a TPM with no usable persistent storage key whose owner hierarchy has an authorization, which the system has no way to take, as BEP-088 records for the proxy's keys; `a_tpm_with_an_owner_password_is_one_minimal_cannot_use` proves that case against `swtpm`; only a new store takes that path, and a store whose key the TPM sealed never falls back; `min finalize-install --tpm` adds the user to the group of the TPM device, and `min finalize-install` without the flag does not, because that group lets every program of the user send the TPM any command, clearing it among them where its hierarchies have no password -->
+  - WHILE the encrypted file store holds a key THE SYSTEM SHALL use that key where it is held, and never make another key.
+    tier:   T0
+    verify: cargo nextest run -p bep a_tpm_sealed_key_is_kept_when_the_tpm_does_not_open_it
+    <!-- state-driven; a TPM that is there and does not unseal the key is an error, and the store never falls back to a key in a file; a host that gains a TPM later keeps its key in the file, and moving it under the TPM is follow-on work -->
+  - IF the encrypted file store has items and does not have their key THEN THE SYSTEM SHALL refuse the call without making a key, and report that nothing can read the items and how to remove them.
+    tier:   T0
+    verify: cargo nextest run -p bep items_with_no_key_are_refused_and_no_key_is_made
+    <!-- unwanted; a new key would hide that the items are lost -->
+  - IF an item file does not decrypt with the store's key THEN THE SYSTEM SHALL refuse each call that reads that file, and report which file it is.
+    tier:   T0
+    verify: cargo nextest run -p bep a_file_that_does_not_decrypt_is_named
+    <!-- unwanted; a search decrypts each file, so one damaged file stops every search until it is removed; a lookup of one item by all its attributes reads that item's file alone -->
+  - WHEN a process uses the key of the encrypted file store from a file THE SYSTEM SHALL write one warning to its log that says what can decrypt the items.
+    tier:   T0
+    verify: cargo nextest run -p bep bep_on_a_host_with_no_tpm_and_no_secret_service_keeps_its_keys_in_the_file_store
+    <!-- event-driven; a log record, never a line before a box shell -->
+  - WHEN `min auth login` or `min secret set` puts an item in the encrypted file store THE SYSTEM SHALL report, after the command's own output, why the item is not in Secret Service and where it is: the directory of the file store and how the store's key is held.
+    tier:   T0
+    verify: cargo nextest run -p minimal auth_login_names_the_file_store_that_took_the_sign_in
+    <!-- event-driven; the reason is that the session has no Secret Service keyring to hold the item; one line on standard error, and none when Secret Service took the item; `secret_set_list_and_rm_name_the_file_store_that_holds_the_item` covers `min secret set` -->
+  - WHILE an item is in the encrypted file store THE SYSTEM SHALL name that store, its directory and how its key is held on `min auth status`, `min secret list` and `min secret rm`, and never name Secret Service for that item.
+    tier:   T0
+    verify: cargo nextest run -p minimal secret_set_list_and_rm_name_the_file_store_that_holds_the_item
+    <!-- state-driven; an item in Secret Service adds no line, so a desktop host prints what it printed before; `auth_status_names_the_file_store_that_holds_the_sign_in` covers the sign-in -->
   - IF the keyring is locked THEN THE SYSTEM SHALL refuse `min secret set` and report that the keyring is locked.
     tier:   T0
     verify: cargo nextest run -p bep linux_native_store_refusals_name_what_to_install
@@ -1373,7 +1439,8 @@ key's ECDH and the ECDSA of the signing CA. The TPM refused to duplicate the key
 and the key survived a reset. Secret Service holds software keys and has no
 control per program. It works only in an unlocked desktop session. So the
 proxy uses the TPM where it can. On a desktop host with no usable TPM, it uses
-Secret Service (BEP-088).
+Secret Service (BEP-088). In a session with no Secret Service, it uses the
+encrypted file store that "Store items on Linux" describes.
 
 We did not choose a refusal to start without a TPM. The architecture asks for
 hardware custody only where the host offers it, and many developer machines
@@ -1408,14 +1475,95 @@ each replaced value needs a new sealed object. Secret Service stores, replaces
 and lists items by attribute. It already holds the GitHub sign-in on Linux, so
 a host where `min auth login` works can also store secrets.
 
+A session with no Secret Service, such as an SSH session on a headless host,
+had no store at all: `min auth login`, `min secret` and the proxy refused
+there. We considered a setting that lets the operator accept a key in a file,
+and a refusal without it. We chose no setting. The operator on such a host has
+one way forward, and a refusal only sends them to the setting. So those
+sessions keep each item in an encrypted file, under one key (BEP-091).
+The host's TPM seals that key where the user can use the TPM. Elsewhere the key
+is in a file that only the user reads. The commands and the log say which of
+the two it is.
+
+This departs from the architecture of record for this one case. The
+architecture names Secret Service as the native store on Linux. It keeps the
+GitHub sign-in in a host keychain item and in no file. The owner chose on
+2026-12-03 to keep the automatic fallback. Secret Service stays first wherever
+a session can use it. Items go to the encrypted file store only in a session
+with no Secret Service, and the GitHub sign-in is one of them. No question comes
+before the store makes a key in a file. A question stops a script or an SSH
+command that has nobody to answer it. On such a host, only the answer that
+lets the command work is useful. The command's output and the log say where
+the key is instead.
+
+A TPM can keep a persistent storage key at handle `0x81000001`, as one that
+`systemd` or an administrator set up does. Where that key is usable, the TPM
+seals the store's key under it. Because that key works without the owner
+authorization, a TPM whose owner hierarchy has a password still seals the
+key. Otherwise the store derives its own storage key under the owner
+hierarchy, as the proxy does for its keys. The sealed key records its parent,
+and each unseal uses it. When the parent is gone, the unseal fails and the
+sealed key stays.
+
+The user can use the TPM only as a member of the group of its device. We
+made that membership a step of `min finalize-install --tpm`, and left it out
+of `min finalize-install`. The group lets every program of the user send the
+TPM any command. A TPM can have no owner or lockout password. On such a TPM,
+that includes clearing it, which destroys other keys sealed to it. A
+disk-unlock binding is one such key. The membership gains a home directory
+that does not decrypt on another machine. For a person who ran the command
+for box names or KVM, that gain does not outweigh the cost.
+
+Each case protects something different, and the documents say so. A key that
+the TPM seals makes a copy of the home directory useless on another machine. It
+does not stop a program that runs as the user, because that program can ask
+the TPM too. A key in a file protects only an item file that leaves the host
+without the key file.
+
+We chose one file format for both cases: AES-256-GCM under one random key of
+256 bits. We considered a public-key format with a post-quantum hybrid
+key. Public-key encryption earns its cost only when a writer encrypts without
+holding the key that decrypts. Here every program that writes an item also
+reads items, so it holds the key. A symmetric key then protects the files as
+well, with one small dependency less to audit. AES-256 also stays strong
+against a quantum attacker, so the store does not need a post-quantum scheme.
+The label and the attributes are inside the encryption, so a file name is all
+that a file shows without the key. The cost is that a search needs the key.
+With a TPM, each command then asks the TPM to unseal the key. The proxy asks
+once and keeps the key in memory while it runs
+(`a_keeping_tpm_unseals_once_for_many_reads`). It still reads the sealed key
+file at each use. The TPM unseals a replaced file again. A removed file ends
+the use of the kept key.
+
+`min` and the proxy share the store, and both can make its key. The process
+that makes the key holds a lock on a file beside it, and looks for a key
+again once it holds the lock. So two processes that start together make one
+key (`first_writes_at_once_make_one_key`).
+
+A session bus that does not answer does not prove that the host has no
+keyring. The same user can have a desktop session, and reach the host over
+SSH. For the proxy's keys the published identity is the record that tells them
+apart. A key that the identity names, and that the file store does not hold,
+stops the start (BEP-089). The sign-in, the secrets and the client key have no such
+record of that kind. So the first item that Secret Service takes or shows
+leaves a record in the data directory of the user. While it exists, a session with
+no Secret Service refuses to write instead of using the file store, and names
+the desktop session. We considered asking `loginctl` whether the user has a
+graphical session. That answers for this moment only, and it needs a login
+manager. It also says nothing about a keyring that a headless host unlocks
+another way.
+The record states what happened on this host, and the person removes it with
+one command when the keyring is gone for good. In a session with no record
+the items go to the file store, and the command says so.
+
 We also considered a new store name, such as `secret-service`, for a store
 reference. We kept `keychain`, the name of the host's native store. A project
 file that one person uses on macOS and another on Linux then names the same
 store. The cost is the one that "Process identity on Linux is the user"
 records. Every program of the user reads an unlocked item, so BEP-051's
-control per program does not hold on Linux. A host with no Secret Service in
-its session has no native store, and creation refuses a box that references
-one (BEP-092). Creation also refuses a reference to an item that the store does
+control per program does not hold on Linux. A host whose native store cannot
+be used refuses the creation of a box that references it (BEP-092). Creation
+also refuses a reference to an item that the store does
 not hold. Without that check, the box starts and its first request fails.
 
 **Generality.** The requirements hold on any LocalVM host OS and for any
@@ -1498,7 +1646,7 @@ per-request Keychain access control.
   covered by: BEP-004, BEP-038, BEP-040, BEP-050, BEP-052
 
 - **Invariant:** THE SYSTEM SHALL grant unattended access to the signing key, the sealing key and store items to the proxy's process identity alone, which on a Linux host is the proxy's OS user.
-  enforced by: keychain access control bound to the proxy's code signature on macOS, a TPM key's authorization value in a file only the proxy's user reads on Linux, and process separation. On Linux, Secret Service holds keys and store items for the user's session.
+  enforced by: keychain access control bound to the proxy's code signature on macOS, a TPM key's authorization value in a file only the proxy's user reads on Linux, and process separation. On Linux, Secret Service holds keys and store items for the user's session, and the encrypted file store holds them in a session with no Secret Service, in files that only the user can reach.
   covered by: BEP-014, BEP-051, BEP-059, BEP-060, BEP-072, BEP-088, BEP-089, BEP-091
   <!-- On Linux the proxy's identity is its OS user. Today that is the operator's login user, and a key or a store item in Secret Service has no control per program. So on a Linux host this invariant holds only up to the operator's user (Design reasoning, "Process identity on Linux is the user"). -->
 
