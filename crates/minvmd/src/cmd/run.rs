@@ -698,7 +698,8 @@ fn post_switch_forwarder(
 /// Writes all of `bytes` as `write_all` does, retrying an interrupted
 /// write, and sets `written` once a write takes a byte. Not `write_all`:
 /// its error loses how much was written, and a write that took no byte bound
-/// nothing.
+/// nothing. Each write's outcome goes through the rule the gate's async
+/// writer shares ([`crate::net::count_switch_write`]).
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
 fn write_counting(
     out: &mut impl std::io::Write,
@@ -707,14 +708,7 @@ fn write_counting(
 ) -> std::io::Result<()> {
     let mut unsent = bytes;
     while !unsent.is_empty() {
-        let took = match out.write(unsent) {
-            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
-            Ok(took) => took,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        };
-        unsent = unsent.get(took..).unwrap_or_default();
-        *written = true;
+        crate::net::count_switch_write(out.write(unsent), &mut unsent, written)?;
     }
     Ok(())
 }
@@ -3221,9 +3215,14 @@ pub(crate) fn proxy_reclaim_publisher(
                 "the switch answered the expose with HTTP {status}: {:?}",
                 answer.trim()
             )),
-            Err(SwitchNoAnswer { error, .. }) => {
-                Err(format!("the expose went unanswered: {error}"))
-            }
+            Err(SwitchNoAnswer {
+                error,
+                written: true,
+            }) => Err(format!("the expose went unanswered: {error}")),
+            Err(SwitchNoAnswer {
+                error,
+                written: false,
+            }) => Err(format!("the expose was not sent: {error}")),
         };
         if noted && result.is_err() {
             ledger.forget_bind(listener, preferred, node);
@@ -4042,6 +4041,68 @@ mod tests {
             .expect("an interrupted write is retried");
         assert_eq!(out.got, b"POST /x");
         assert!(written);
+    }
+
+    /// A writer that takes at most `takes` bytes in all, then answers every
+    /// write with `then`: an error of that kind, or `None` for a write that
+    /// takes no byte.
+    struct Breaks {
+        takes: usize,
+        then: Option<std::io::ErrorKind>,
+        got: Vec<u8>,
+    }
+
+    impl std::io::Write for Breaks {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.takes == 0 {
+                return self.then.map_or(Ok(0), |kind| Err(kind.into()));
+            }
+            let took = bytes.len().min(self.takes);
+            self.takes -= took;
+            self.got
+                .extend_from_slice(bytes.get(..took).unwrap_or_default());
+            Ok(took)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A request counts as written from the first write that takes a byte:
+    /// a first write that fails, or takes no byte, leaves it unwritten, and a
+    /// write that fails part-way leaves it written.
+    #[test]
+    fn a_request_counts_as_written_only_once_a_write_takes_a_byte() {
+        for (then, kind) in [
+            (
+                Some(std::io::ErrorKind::BrokenPipe),
+                std::io::ErrorKind::BrokenPipe,
+            ),
+            (None, std::io::ErrorKind::WriteZero),
+        ] {
+            let mut out = Breaks {
+                takes: 0,
+                then,
+                got: Vec::new(),
+            };
+            let mut written = false;
+            let error = super::write_counting(&mut out, b"POST /x", &mut written)
+                .expect_err("the first write took no byte");
+            assert_eq!(error.kind(), kind);
+            assert!(!written, "a request no write took a byte of is not written");
+            assert!(out.got.is_empty());
+        }
+        let mut out = Breaks {
+            takes: 3,
+            then: Some(std::io::ErrorKind::BrokenPipe),
+            got: Vec::new(),
+        };
+        let mut written = false;
+        let error = super::write_counting(&mut out, b"POST /x", &mut written)
+            .expect_err("the write failed part-way");
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(written, "a write that fails part-way counts as written");
+        assert_eq!(out.got, b"POS");
     }
 
     // BEP-043: the daemon's start path sends a live box's revocation to the
@@ -6161,6 +6222,42 @@ mod tests {
         assert_eq!(binder.bind(kept, 8080), Ok(()));
         requests.recv().expect("the expose after the unsent one");
         assert_eq!(ledger.dials(kept, 8080), Some(node));
+    }
+
+    // NET-138: the reclaim publisher's error says whether its expose was
+    // sent. A connect that fails sent nothing; an expose the switch read and
+    // left unanswered went unanswered. Either way the note it made goes.
+    #[test]
+    fn a_reclaim_publish_says_whether_its_expose_was_sent() {
+        const NO_ANSWER: (u16, &str) = (0, "");
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let sock = dir.path().join("switch.sock");
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let _entered = runtime.enter();
+        let registry = crate::box_registry::BoxRegistry::new(switch::DEFAULT_SUBNET);
+        let node = std::net::Ipv4Addr::new(192, 168, 127, 2);
+        let ledger =
+            crate::net::egress_gate::TestMirrorLedger::attach(&registry.table(), sock.clone());
+        let listener = std::net::Ipv4Addr::LOCALHOST;
+
+        let mut unreachable =
+            super::proxy_reclaim_publisher(dir.path().join("nothing.sock"), node, registry.table());
+        let error = unreachable(18080, 28080).expect_err("no switch answers");
+        assert!(
+            error.starts_with("the expose was not sent: "),
+            "a connect that fails is not sent: {error}"
+        );
+        assert_eq!(ledger.dials(listener, 18080), None);
+
+        let requests = fake_switch(&sock, vec![NO_ANSWER]);
+        let mut publish = super::proxy_reclaim_publisher(sock.clone(), node, registry.table());
+        let error = publish(18080, 28080).expect_err("the switch left it unanswered");
+        requests.recv().expect("the expose");
+        assert!(
+            error.starts_with("the expose went unanswered: "),
+            "an expose the switch read went unanswered: {error}"
+        );
+        assert_eq!(ledger.dials(listener, 18080), None);
     }
 
     // NET-138: the upkeep opens the node's mirror only while the whole-range

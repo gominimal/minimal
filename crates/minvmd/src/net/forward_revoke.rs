@@ -624,19 +624,7 @@ async fn post_forwarder(
     let mut written = false;
     let answered = tokio::time::timeout(bound, async {
         let mut switch = UnixStream::connect(switch_sock).await?;
-        // Not write_all: its error loses how much was written, and a write
-        // that took no byte bound nothing.
-        let mut sent = 0;
-        while sent < request.len() {
-            let took = match switch.write(&request[sent..]).await {
-                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
-                Ok(took) => took,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
-            };
-            sent += took;
-            written = true;
-        }
+        write_counting(&mut switch, &request, &mut written).await?;
         read_answer(&mut switch).await
     })
     .await;
@@ -650,6 +638,45 @@ async fn post_forwarder(
             ),
             written,
         }),
+    }
+}
+
+/// Writes all of `bytes` to `out` as `write_all` does, and sets `written`
+/// once a write takes a byte. Not `write_all`: its error loses how much was
+/// written, and a write that took no byte bound nothing. Each write's
+/// outcome goes through [`count_write`], the rule the blocking writer in
+/// `cmd/run.rs` shares.
+async fn write_counting<W: tokio::io::AsyncWrite + Unpin>(
+    out: &mut W,
+    bytes: &[u8],
+    written: &mut bool,
+) -> io::Result<()> {
+    let mut unsent = bytes;
+    while !unsent.is_empty() {
+        count_write(out.write(unsent).await, &mut unsent, written)?;
+    }
+    Ok(())
+}
+
+/// Applies one write's `outcome` to a request being written: the bytes it
+/// took leave `unsent` and set `written`, an interrupted write takes
+/// nothing and is retried, and a write that takes no byte or fails ends the
+/// request with `written` as it was. So a request counts as written from the
+/// first write that takes a byte, and a write that fails part-way counts.
+pub(crate) fn count_write(
+    outcome: io::Result<usize>,
+    unsent: &mut &[u8],
+    written: &mut bool,
+) -> io::Result<()> {
+    match outcome {
+        Ok(0) => Err(io::Error::from(io::ErrorKind::WriteZero)),
+        Ok(took) => {
+            *unsent = unsent.get(took..).unwrap_or_default();
+            *written = true;
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -1226,6 +1253,121 @@ pub(crate) mod tests {
         }
         assert_eq!(seqs, [601, 501]);
         switch.abort();
+    }
+
+    /// A writer that takes at most `takes` bytes in all, then answers every
+    /// write with `then`: an error of that kind, or `None` for a write that
+    /// takes no byte. Its first write is interrupted when `hiccup` is set.
+    struct Breaks {
+        hiccup: bool,
+        takes: usize,
+        then: Option<io::ErrorKind>,
+        got: Vec<u8>,
+    }
+
+    impl tokio::io::AsyncWrite for Breaks {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if std::mem::take(&mut this.hiccup) {
+                return std::task::Poll::Ready(Err(io::ErrorKind::Interrupted.into()));
+            }
+            if this.takes == 0 {
+                return std::task::Poll::Ready(this.then.map_or(Ok(0), |kind| Err(kind.into())));
+            }
+            let took = bytes.len().min(this.takes);
+            this.takes -= took;
+            this.got
+                .extend_from_slice(bytes.get(..took).unwrap_or_default());
+            std::task::Poll::Ready(Ok(took))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The gate's writer counts a request as written from the first write
+    /// that takes a byte: a first write that fails, or takes no byte, leaves
+    /// it unwritten, a write that fails part-way leaves it written, and an
+    /// interrupted write is retried.
+    #[tokio::test]
+    async fn a_request_counts_as_written_only_once_a_write_takes_a_byte() {
+        let request = b"POST /x";
+        for (takes, then, hiccup, outcome, counted) in [
+            (
+                0,
+                Some(io::ErrorKind::BrokenPipe),
+                false,
+                Some(io::ErrorKind::BrokenPipe),
+                false,
+            ),
+            (0, None, false, Some(io::ErrorKind::WriteZero), false),
+            (
+                3,
+                Some(io::ErrorKind::BrokenPipe),
+                false,
+                Some(io::ErrorKind::BrokenPipe),
+                true,
+            ),
+            (usize::MAX, None, true, None, true),
+        ] {
+            let mut out = Breaks {
+                hiccup,
+                takes,
+                then,
+                got: Vec::new(),
+            };
+            let mut written = false;
+            let result = write_counting(&mut out, request, &mut written).await;
+            assert_eq!(
+                result.err().map(|error| error.kind()),
+                outcome,
+                "takes {takes}"
+            );
+            assert_eq!(written, counted, "takes {takes}");
+            let whole = request.get(..takes.min(request.len())).unwrap_or_default();
+            assert_eq!(out.got, whole, "takes {takes}");
+        }
+    }
+
+    /// Through the expose: a connect that fails is `Unsent`, and a request
+    /// the switch read and then closed on without an answer is `Unanswered`.
+    #[tokio::test]
+    async fn an_expose_says_whether_it_was_sent() {
+        let dir = tempfile::TempDir::new().expect("a tempdir");
+        let sock = dir.path().join("switch.sock");
+        let bound = Duration::from_secs(5);
+        let unsent = expose(&sock, "127.0.0.1:8080", "192.168.127.2:8080", "tcp", bound).await;
+        assert!(matches!(unsent, Err(ExposeError::Unsent(_))), "{unsent:?}");
+
+        let listener = tokio::net::UnixListener::bind(&sock).expect("binding the stand-in switch");
+        let switch = tokio::spawn(
+            async move {
+                let (mut conn, _) = listener.accept().await.expect("accepting the expose");
+                let mut chunk = [0u8; 64];
+                let n = conn.read(&mut chunk).await.expect("reading the expose");
+                assert!(n > 0, "a byte of the expose arrived");
+            }
+            .in_current_span(),
+        );
+        let unanswered = expose(&sock, "127.0.0.1:8080", "192.168.127.2:8080", "tcp", bound).await;
+        switch.await.expect("the stand-in switch");
+        assert!(
+            matches!(unanswered, Err(ExposeError::Unanswered(_))),
+            "{unanswered:?}"
+        );
     }
 
     /// The frames in `bytes`, each behind its little-endian length.
