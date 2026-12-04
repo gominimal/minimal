@@ -1121,8 +1121,12 @@ fn expand_entry(
         .box_type
         .clone()
         .unwrap_or_else(|| boxes::SESSION_BOX_TYPE.to_owned());
+    // The entry's built-in root picks the task path, never its type's name
+    // (BOX-059, BCLI-090): an entry of a project Box Type that extends
+    // `task` renders as `min task run` and `min box start` create it.
+    let task_rooted = entry.root == Some(boxes::TASK_BOX_TYPE);
     let overrides = &args.overrides;
-    if box_type == boxes::TASK_BOX_TYPE {
+    if task_rooted {
         // `min box start` refuses these two flags for a task entry, so the
         // spec refuses them the same way (`StartEntryRefusal::FlagUnsupported`).
         let unsupported = [
@@ -1303,11 +1307,16 @@ fn expand_entry(
     let network_label = sources.get("network").cloned();
     let network_source = |key: &str| network_origins.get(key).cloned().unwrap_or_default();
     let mut ingress_sources = vec![COMMAND_LINE.to_owned()];
-    let mut none_flag_cleared = false;
-    let (mode, mode_source, egress, ingress, service_hosts, uses_layer) = if box_type
-        == boxes::TASK_BOX_TYPE
-    {
-        let project_egress = super::box_verbs::task_project_egress(&root, &entry.name)?;
+    let none_flag_cleared: bool;
+    let (mode, mode_source, egress, ingress, service_hosts, uses_layer) = if task_rooted {
+        let mut project_egress =
+            super::box_verbs::task_project_egress(&root, &entry.name, overrides.network)?;
+        // BCLI-024: as `min task run` does, `--network none` clears the
+        // egress and the ingress the task's layers set.
+        none_flag_cleared = super::box_verbs::clear_file_network_on_none_flag(
+            &mut project_egress,
+            overrides.network,
+        );
         let flags = super::box_verbs::flag_egress(&overrides.egress)?;
         let mut egress = super::box_verbs::effective_egress(
             project_egress.policy,
@@ -1493,7 +1502,7 @@ fn expand_entry(
     // checked only for a credentialed grant, as before. Only a credentialed
     // grant prints rows.
     let credentialed = grants.values().any(SecretGrant::is_credentialed);
-    if box_type == boxes::TASK_BOX_TYPE && !credentialed {
+    if task_rooted && !credentialed {
         return Ok(EntrySpec {
             entry: entry.name.clone(),
             box_type,

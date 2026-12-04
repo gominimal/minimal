@@ -343,7 +343,16 @@ This release starts a box only from an entry whose type is `session` or
 `task`, or a `[box_types]` type that extends one of them. An entry of a
 `[box_types]` type starts as the type it extends, and its box takes the
 type's `defaults`, its `network` among them. So `min session start` and
-`min box start` start an entry whose type extends `session`.
+`min box start` start an entry whose type extends `session`, and
+`min task run` and `min box start` run an entry whose type extends `task`.
+A task's box takes the `packages` of its type's `defaults` and the
+`network` keys that a task box applies, as `min task run` in the CLI
+reference says. Another `network` key in a layer the task expands from,
+`[defaults]` included, refuses its run with exit code 3, so put a key meant
+only for sessions in `[defaults.session]`. An `ingress` does not refuse the
+run when a more specific table sets `mode = "none"`, or when the run uses
+`--network none`, because that mode clears it. A task takes its `timeout`
+from its own entry table, as [`timeout`](#timeout) says.
 `min box start` refuses an entry of another built-in type, or of a type
 that extends one, with exit code 2. An entry whose type does not resolve,
 or that has no `type`, is invalid configuration: a start refuses it with
@@ -352,10 +361,12 @@ start of an entry of any other `[box_types]` type with exit code 3. An
 entry of type `session` or `task` still starts when the start names it. A
 start that names no entry and has to count the entries refuses on the broken
 one.
-`min box start` also refuses a `[boxes.<name>]` entry with `type = "task"`
-with exit code 2. Declare that task in `[tasks.<name>]` instead. A
-`[boxes.<name>]` entry of a type that extends `task` is refused the same
-way, and cannot be declared in `[tasks.<name>]`, so it cannot start yet.
+A `[boxes.<name>]` entry whose type is `task`, or extends `task`, is a task
+in the same way as a `[tasks.<name>]` entry. It sets one action key, such as
+`exec` or `bash`. A run of such an entry that sets no action key, or that
+does not read as a task, fails with exit code 3.
+A `[tasks.<name>]` entry always has the type `task`, so an entry of a type
+that extends `task` is declared as `[boxes.<name>]`.
 `min session start` starts only session entries. It refuses an entry from
 `[agents.<name>]` or `[services.<name>]` with exit code 4.
 
@@ -374,9 +385,9 @@ below.
 
 `timeout` sets how long a box can run. Set it in `[defaults]`,
 `[defaults.session]`, the legacy `[session]` table or a session entry for a
-session. Set it in a task's own `[tasks.<name>]` table for a task. In this
-release, a task does not read `timeout` from `[defaults]` or
-`[defaults.task]` ([#3885](https://github.com/gominimal/minimal/issues/3885)):
+session. Set it in a task's own `[tasks.<name>]` or `[boxes.<name>]` table
+for a task. In this release, a task does not read `timeout` from
+`[defaults]`, `[defaults.task]` or its type's `defaults` ([#3885](https://github.com/gominimal/minimal/issues/3885)):
 
 ```toml
 [defaults.session]

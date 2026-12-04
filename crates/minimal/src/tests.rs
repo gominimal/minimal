@@ -471,6 +471,8 @@ fn every_create_session_asserts_the_daemon_build() {
             // A unit test's request, never sent: it checks the task box's
             // network and egress.
             "task.rs::task_box_network_flags_reach_the_create_request = asserts nothing",
+            // A unit test's request, never sent: it checks the stored spec.
+            "task.rs::task_type_entry_run_takes_its_type_network = asserts nothing",
             // A unit test's request, never sent: it reads the spec a
             // `min box start` stores, and only that spec reaches the daemon.
             "tests.rs::box_start_detach_then_wait_copies_declared_file_exports = asserts nothing",
@@ -4249,24 +4251,22 @@ fn project_type_entry_starts_by_its_root() {
         "{error:#}"
     );
 
-    // A `task`-rooted project type: `min box start` reaches the `[boxes]`
-    // task refusal (#3213), which names the type and no move to `[tasks]`.
-    // `min session start` finds no session entry by that name.
-    let ci = "[box_types.ci]\nextends = \"task\"\n\n[boxes.check]\ntype = \"ci\"\n";
-    let refusal = refused_start(StartVerb::Box, ci, "check");
-    assert_eq!(
-        refusal,
-        StartEntryRefusal::TaskNotInTasks {
-            entry: "check".into(),
-            box_type: "ci".into(),
-        }
+    // A `task`-rooted project type (BCLI-090): `min box start` plans the
+    // detached run of the entry, as for a `[tasks.<name>]` entry. `min
+    // session start` finds no session entry by that name.
+    let ci = "[box_types.ci]\nextends = \"task\"\n\n[boxes.check]\ntype = \"ci\"\necho = 'x'\n";
+    let plan = plan_start(
+        &typed_start(StartVerb::Box, Some("check")),
+        &start_entries(ci),
+        false,
     );
-    assert_eq!(refusal.exit_code(), 2);
-    assert_eq!(
-        refusal.to_string(),
-        "Cannot start check. min box start runs only the tasks declared as [tasks.<name>] \
-         in minimal.toml, and check is declared as [boxes.check] with the type \"ci\", \
-         which extends task."
+    assert!(
+        matches!(
+            plan,
+            Ok(StartPlan::Detached { ref entry, ref run })
+                if entry == "check" && run.entry == "check" && run.detach
+        ),
+        "{plan:?}"
     );
     let refusal = refused_start(StartVerb::Session, ci, "check");
     assert_eq!(refusal.exit_code(), 4);
@@ -5006,29 +5006,13 @@ fn box_start_without_entry_picks_default_else_sole() {
         Ok(StartPlan::Detached { ref entry, .. }) if entry == "default"
     ));
 
-    // A task entry declared under `[boxes]` is refused with exit 2, before
-    // anything is created: the run finds its task in `[tasks]` only.
+    // A task entry declared under `[boxes]` starts detached too (BCLI-090,
+    // #3213): the run finds its task in `[boxes]` as in `[tasks]`.
     let entries = start_entries("[boxes.build]\ntype = \"task\"\necho = 'x'\n");
-    let error = plan_start(&typed_start(verb, Some("build")), &entries, false)
-        .expect_err("a [boxes] task entry is refused");
-    let refusal = error
-        .downcast_ref::<StartEntryRefusal>()
-        .expect("a start refusal");
-    assert_eq!(
-        refusal,
-        &StartEntryRefusal::TaskNotInTasks {
-            entry: "build".into(),
-            box_type: "task".into(),
-        }
-    );
-    assert_eq!(refusal.exit_code(), 2);
-    assert_eq!(
-        refusal.to_string(),
-        "Cannot start build. min box start runs only the tasks declared as [tasks.<name>] \
-         in minimal.toml, and build is declared as [boxes.build]. Declare it as \
-         [tasks.build] to start it."
-    );
-    assert_eq!(refusal.to_string().lines().count(), 1, "one line");
+    assert!(matches!(
+        plan_start(&typed_start(verb, Some("build")), &entries, false),
+        Ok(StartPlan::Detached { ref entry, .. }) if entry == "build"
+    ));
 }
 
 // BCLI-072: several entries and none named `default`: exit 2, listing
@@ -21436,11 +21420,97 @@ async fn box_spec_keeps_earlier_network_egress_until_mode_none() {
         "{toml}"
     );
 
-    let egress = task_project_egress(root, "offline").expect("the task loads");
+    let egress = task_project_egress(root, "offline", None).expect("the task loads");
     assert_eq!(egress.mode, Some(boxes::NetworkMode::NoNet));
     assert_eq!(egress.mode_layer.as_deref(), Some("[tasks.offline]"));
     assert_eq!(egress.policy, None);
     assert_eq!(egress.ingress, None);
+}
+
+// BCLI-090, BCLI-021: `min box spec` renders an entry of a project Box Type
+// that extends `task` on the task path, by its built-in root: the network
+// it renders is the one `min task run` gives the box, the type's defaults
+// included. A network key that a task box does not apply refuses the spec
+// as it refuses the run, exit 3, and so does `--ingress`, exit 2.
+#[tokio::test]
+async fn box_spec_renders_a_task_type_entry_as_its_run() {
+    let ci = "[box_types.ci]\nextends = \"task\"\n\n\
+              [box_types.ci.defaults.network]\nmode = \"none\"\n\n\
+              [boxes.check]\ntype = \"ci\"\necho = \"x\"\n";
+    let (project, global) = spec_project(ci);
+    let root = camino::Utf8Path::from_path(project.path()).unwrap();
+    let toml = box_spec_text(&global, &["min", "box", "spec", "check"])
+        .await
+        .expect("the entry renders");
+    let parsed: toml::Table = toml::from_str(&toml).expect("the render is TOML");
+    let run = task_project_egress(root, "check", None).expect("the run's network");
+    assert_eq!(run.mode, Some(boxes::NetworkMode::NoNet));
+    assert_eq!(parsed["network"]["mode"].as_str(), Some("none"), "{toml}");
+    assert!(
+        !parsed["network"].as_table().unwrap().contains_key("egress"),
+        "{toml}"
+    );
+    assert!(
+        toml.contains("# network.mode: from type ci defaults\n"),
+        "{toml}"
+    );
+
+    let error = box_spec_text(
+        &global,
+        &["min", "box", "spec", "check", "--ingress", "8080:80"],
+    )
+    .await
+    .expect_err("a task entry takes no --ingress");
+    assert!(format!("{error:#}").contains("--ingress"), "{error:#}");
+
+    // BCLI-024: `--network none` clears the egress the type's defaults set,
+    // as `min task run --network none` does.
+    let ci_egress = "[box_types.ci]\nextends = \"task\"\n\n\
+                     [box_types.ci.defaults.network]\nmode = \"host_ip\"\n\
+                     egress = { allow_dns_hosts = [\"t.example\"] }\n\n\
+                     [boxes.check]\ntype = \"ci\"\necho = \"x\"\n";
+    let (_egress_project, egress_global) = spec_project(ci_egress);
+    let declared = box_spec_text(&egress_global, &["min", "box", "spec", "check"])
+        .await
+        .expect("the entry renders");
+    assert!(declared.contains("t.example"), "{declared}");
+    let cleared = box_spec_text(
+        &egress_global,
+        &["min", "box", "spec", "check", "--network", "none"],
+    )
+    .await
+    .expect("the entry renders with --network none");
+    let cleared_table: toml::Table = toml::from_str(&cleared).expect("the render is TOML");
+    assert_eq!(
+        cleared_table["network"]["mode"].as_str(),
+        Some("none"),
+        "{cleared}"
+    );
+    assert!(
+        !cleared_table["network"]
+            .as_table()
+            .unwrap()
+            .contains_key("egress"),
+        "--network none clears the type's egress: {cleared}"
+    );
+    assert!(!cleared.contains("t.example"), "{cleared}");
+
+    let (_project, global) = spec_project(&format!(
+        "{ci}\n[defaults.ci.network]\nquic443 = \"block\"\n"
+    ));
+    let error = box_spec_text(&global, &["min", "box", "spec", "check"])
+        .await
+        .expect_err("an unapplied key refuses the spec");
+    assert!(
+        error.downcast_ref::<TaskNetworkUnapplied>().is_some(),
+        "{error:#}"
+    );
+    assert!(
+        error
+            .to_string()
+            .starts_with("[defaults.ci] in minimal.toml sets network.quic443"),
+        "{error:#}"
+    );
 }
 
 // gominimal/arch#188, BOX-080: `mode = "none"` with an `egress` that the
@@ -21466,7 +21536,7 @@ async fn box_spec_keeps_earlier_network_egress_refuses_mode_none_with_egress() {
         "{error:#}"
     );
 
-    let error = task_project_egress(root, "offline").expect_err("the run is refused");
+    let error = task_project_egress(root, "offline", None).expect_err("the run is refused");
     let invalid = error
         .downcast_ref::<ProjectFileInvalid>()
         .expect("an invalid minimal.toml");
@@ -23250,6 +23320,85 @@ fn sealed_task_run_prints_nothing_about_loadouts() {
         inputs.loadouts_line().as_deref(),
         Some("Applying loadouts: default")
     );
+}
+
+// BOX-059, BCLI-090: `min task run default` of a `[boxes.default]` entry
+// whose type does not resolve is refused with the Box Type error, exit 3,
+// and never as the implicit session's terminal, exit 2. The run checks the
+// type before the terminal.
+#[test]
+fn task_run_of_an_unresolved_default_entry_refuses_its_type() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join(mfile::MFILE_NAME),
+        "[boxes.default]\ntype = \"nope\"\nexec = \"true\"\n",
+    )
+    .unwrap();
+    let root = camino::Utf8Path::from_path(project.path()).unwrap();
+    let error =
+        crate::refuse_unresolved_run_entry(root, "default").expect_err("the type does not resolve");
+    assert_eq!(
+        box_type_refusal(&error),
+        "Cannot start the box: the project's minimal.toml does not load: \
+         `[boxes.default]` has the type `nope`, which is not a built-in type and not in \
+         `[box_types]`."
+    );
+
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(manifest.join("src/task.rs")).unwrap();
+    let body = function_body(&text, "run_entry").expect("task.rs defines run_entry");
+    let unresolved = body
+        .find("refuse_unresolved_run_entry(")
+        .expect("the run checks the entry's type");
+    let terminal = body
+        .find("refuse_terminal_entry(Some(&file)")
+        .expect("the run checks the terminal");
+    assert!(unresolved < terminal, "the type is checked first");
+}
+
+// BCLI-090, BOX-171: an entry of a project Box Type that extends `task`
+// takes its `loadout_mode` from its own table and from its type's
+// defaults, read through the type chain, as a `[tasks.<name>]` entry does.
+// `min task run` and `min box start` share this selection (`run_entry`).
+// Without one, the entry keeps the `task` root's `sealed` default.
+#[test]
+fn task_type_entry_takes_its_loadout_mode() {
+    let (project, _config, global) = loadout_project(
+        "[box_types.ci]\nextends = \"task\"\n\n\
+         [box_types.ci-open]\nextends = \"task\"\n\n\
+         [box_types.ci-open.defaults]\nloadout_mode = 'open'\n\n\
+         [boxes.by-entry]\ntype = \"ci\"\necho = 'x'\nloadout_mode = 'open'\n\n\
+         [boxes.by-type]\ntype = \"ci-open\"\necho = 'x'\n\n\
+         [boxes.sealed]\ntype = \"ci\"\necho = 'x'\n",
+        "",
+        &[("default.toml", "packages = [\"zellij\"]\n")],
+    );
+    let root = utf8(&project);
+    let line = |task: &str| {
+        task::task_activation_inputs(
+            &global,
+            &root,
+            task,
+            false,
+            false,
+            boxes::core::policy::UserPolicy::default(),
+        )
+        .unwrap_or_else(|e| panic!("{task}: {e:#}"))
+        .loadouts_line()
+    };
+    for task in ["by-entry", "by-type"] {
+        assert_eq!(
+            line(task).as_deref(),
+            Some("Applying loadouts: default"),
+            "{task}: an open entry takes its default loadouts"
+        );
+        assert_eq!(
+            crate::task_loadout_mode(&root, task).expect("the mode reads"),
+            mfile::expand::LoadoutMode::Open,
+            "{task}"
+        );
+    }
+    assert_eq!(line("sealed"), None, "the task root's sealed default");
 }
 
 // BOX-175: a sealed box reads no loadout that `default_loadouts` names,
