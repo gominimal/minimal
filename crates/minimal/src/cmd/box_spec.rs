@@ -1279,13 +1279,20 @@ fn expand_entry(
                 .ignore()
                 .clone(),
         ),
-        service_facts: super::box_verbs::service_facts_for(
-            global,
-            overrides.egress.deny_all_egress,
-            &bep::store::HostStore,
-            early_mode,
-            None,
-        ),
+        service_facts: mfile::expand::ServiceFacts::default(),
+    };
+    // The store is probed only when a selected loadout names a stored secret.
+    let service_facts = super::box_verbs::service_facts_for(
+        global,
+        overrides.egress.deny_all_egress,
+        &bep::store::HostStore,
+        early_mode,
+        None,
+        super::box_verbs::selected_need_native_store(&selected),
+    );
+    let selected = crate::SelectedLoadouts {
+        service_facts,
+        ..selected
     };
     let loadout_layers = selected.layers()?;
     for layer in &loadout_layers {
@@ -1400,116 +1407,118 @@ fn expand_entry(
     let none_flag_cleared: bool;
     let (mode, mode_source, egress, ingress, service_hosts, loadout_items, uses_layer) =
         if task_rooted {
-        let mut project_egress =
-            super::box_verbs::task_project_egress(&root, &entry.name, overrides.network)?;
-        // BCLI-024: as `min task run` does, `--network none` clears the
-        // egress and the ingress the task's layers set.
-        none_flag_cleared = super::box_verbs::clear_file_network_on_none_flag(
-            &mut project_egress,
-            overrides.network,
-        );
-        let flags = super::box_verbs::flag_egress(&overrides.egress)?;
-        let mut egress = super::box_verbs::effective_egress(
-            project_egress.policy,
-            flags,
-            overrides.egress.deny_all_egress,
-        );
-        let (mode, source) = match (overrides.network, project_egress.mode) {
-            (Some(flag), _) => (flag.into(), vec![COMMAND_LINE.to_owned()]),
-            (None, Some(mode)) => (mode, network_source("mode")),
-            (None, None) => (
-                crate::cli::default_network_mode().into(),
-                vec![DEFAULT_SOURCE.to_owned()],
-            ),
+            let mut project_egress =
+                super::box_verbs::task_project_egress(&root, &entry.name, overrides.network)?;
+            // BCLI-024: as `min task run` does, `--network none` clears the
+            // egress and the ingress the task's layers set.
+            none_flag_cleared = super::box_verbs::clear_file_network_on_none_flag(
+                &mut project_egress,
+                overrides.network,
+            );
+            let flags = super::box_verbs::flag_egress(&overrides.egress)?;
+            let mut egress = super::box_verbs::effective_egress(
+                project_egress.policy,
+                flags,
+                overrides.egress.deny_all_egress,
+            );
+            let (mode, source) = match (overrides.network, project_egress.mode) {
+                (Some(flag), _) => (flag.into(), vec![COMMAND_LINE.to_owned()]),
+                (None, Some(mode)) => (mode, network_source("mode")),
+                (None, None) => (
+                    crate::cli::default_network_mode().into(),
+                    vec![DEFAULT_SOURCE.to_owned()],
+                ),
+            };
+            // gominimal/arch#209: as `min task run` resolves them.
+            super::box_verbs::resolve_services(
+                &project_egress.uses,
+                mode,
+                overrides.egress.deny_all_egress,
+                &mut egress,
+            );
+            (
+                mode,
+                source,
+                egress.policy,
+                None,
+                egress.service_hosts,
+                Vec::new(),
+                project_egress.uses_layer,
+            )
+        } else {
+            let mut activate = crate::ActivateArgs::unflagged();
+            activate.network = overrides.network;
+            activate.ingress.clone_from(&overrides.ingress);
+            activate.egress.clone_from(&overrides.egress);
+            let (port_mappings, flags) = super::box_verbs::flag_network_overrides(&activate)?;
+            let mut project_egress = super::box_verbs::project_egress(&root, Some(&entry.name))?;
+            // gominimal/arch#200: as the start does, `--network none` drops the
+            // entry's `network.egress` and `network.ingress`.
+            none_flag_cleared = super::box_verbs::clear_file_network_on_none_flag(
+                &mut project_egress,
+                overrides.network,
+            );
+            // #3238: as `min box start` sends them, the entry's `network.mode`
+            // applies when no `--network` replaces it, and each `--ingress` adds
+            // a mapping after the entry's `network.ingress`.
+            let file_ingress = project_egress.ingress.take();
+            let (mode, source) = match (overrides.network, project_egress.mode) {
+                (Some(flag), _) => (flag.into(), vec![COMMAND_LINE.to_owned()]),
+                (None, Some(mode)) => (mode, network_source("mode")),
+                (None, None) => (
+                    activate.network_mode().into(),
+                    vec![DEFAULT_SOURCE.to_owned()],
+                ),
+            };
+            let mut ingress_source = Vec::new();
+            if file_ingress.is_some() {
+                ingress_source.extend(network_source("ingress"));
+            }
+            if file_ingress.is_none() || !overrides.ingress.is_empty() {
+                ingress_source.push(COMMAND_LINE.to_owned());
+            }
+            let port_mappings = match file_ingress {
+                Some(file_mappings) => {
+                    super::box_verbs::union_ingress(file_mappings, port_mappings)
+                }
+                None => port_mappings,
+            };
+            let mut egress = super::box_verbs::effective_egress(
+                project_egress.policy,
+                flags,
+                activate.egress.deny_all_egress,
+            );
+            // gominimal/arch#209: as `min box start` resolves them.
+            super::box_verbs::resolve_services(
+                &project_egress.uses,
+                mode,
+                activate.egress.deny_all_egress,
+                &mut egress,
+            );
+            // BOX-240, BOX-241: what the selected loadouts bring, as the start
+            // joins it after the box's own `uses`.
+            super::box_verbs::resolve_loadout_network(
+                &loadout_network,
+                &loadout_services,
+                mode,
+                activate.egress.deny_all_egress,
+                &mut egress,
+            );
+            let service_hosts = std::mem::take(&mut egress.service_hosts);
+            let loadout_items = std::mem::take(&mut egress.loadout_items);
+            let policy =
+                super::box_verbs::network_override_policy(&activate, port_mappings, egress.policy);
+            ingress_sources = ingress_source;
+            (
+                mode,
+                source,
+                policy.egress,
+                policy.ingress,
+                service_hosts,
+                loadout_items,
+                project_egress.uses_layer,
+            )
         };
-        // gominimal/arch#209: as `min task run` resolves them.
-        super::box_verbs::resolve_services(
-            &project_egress.uses,
-            mode,
-            overrides.egress.deny_all_egress,
-            &mut egress,
-        );
-        (
-            mode,
-            source,
-            egress.policy,
-            None,
-            egress.service_hosts,
-            Vec::new(),
-            project_egress.uses_layer,
-        )
-    } else {
-        let mut activate = crate::ActivateArgs::unflagged();
-        activate.network = overrides.network;
-        activate.ingress.clone_from(&overrides.ingress);
-        activate.egress.clone_from(&overrides.egress);
-        let (port_mappings, flags) = super::box_verbs::flag_network_overrides(&activate)?;
-        let mut project_egress = super::box_verbs::project_egress(&root, Some(&entry.name))?;
-        // gominimal/arch#200: as the start does, `--network none` drops the
-        // entry's `network.egress` and `network.ingress`.
-        none_flag_cleared = super::box_verbs::clear_file_network_on_none_flag(
-            &mut project_egress,
-            overrides.network,
-        );
-        // #3238: as `min box start` sends them, the entry's `network.mode`
-        // applies when no `--network` replaces it, and each `--ingress` adds
-        // a mapping after the entry's `network.ingress`.
-        let file_ingress = project_egress.ingress.take();
-        let (mode, source) = match (overrides.network, project_egress.mode) {
-            (Some(flag), _) => (flag.into(), vec![COMMAND_LINE.to_owned()]),
-            (None, Some(mode)) => (mode, network_source("mode")),
-            (None, None) => (
-                activate.network_mode().into(),
-                vec![DEFAULT_SOURCE.to_owned()],
-            ),
-        };
-        let mut ingress_source = Vec::new();
-        if file_ingress.is_some() {
-            ingress_source.extend(network_source("ingress"));
-        }
-        if file_ingress.is_none() || !overrides.ingress.is_empty() {
-            ingress_source.push(COMMAND_LINE.to_owned());
-        }
-        let port_mappings = match file_ingress {
-            Some(file_mappings) => super::box_verbs::union_ingress(file_mappings, port_mappings),
-            None => port_mappings,
-        };
-        let mut egress = super::box_verbs::effective_egress(
-            project_egress.policy,
-            flags,
-            activate.egress.deny_all_egress,
-        );
-        // gominimal/arch#209: as `min box start` resolves them.
-        super::box_verbs::resolve_services(
-            &project_egress.uses,
-            mode,
-            activate.egress.deny_all_egress,
-            &mut egress,
-        );
-        // BOX-240, BOX-241: what the selected loadouts bring, as the start
-        // joins it after the box's own `uses`.
-        super::box_verbs::resolve_loadout_network(
-            &loadout_network,
-            &loadout_services,
-            mode,
-            activate.egress.deny_all_egress,
-            &mut egress,
-        );
-        let service_hosts = std::mem::take(&mut egress.service_hosts);
-        let loadout_items = std::mem::take(&mut egress.loadout_items);
-        let policy =
-            super::box_verbs::network_override_policy(&activate, port_mappings, egress.policy);
-        ingress_sources = ingress_source;
-        (
-            mode,
-            source,
-            policy.egress,
-            policy.ingress,
-            service_hosts,
-            loadout_items,
-            project_egress.uses_layer,
-        )
-    };
     // BCLI-088: what a loadout brought and the box left out, with the reason.
     let mut left_out: Vec<LeftOut> = loadout_services
         .iter()

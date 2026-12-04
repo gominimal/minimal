@@ -5793,28 +5793,54 @@ pub(crate) fn network_override_policy(
     }
 }
 
-/// The loadouts an activation resolves (BCLI-073): each `--loadout` in
-/// place of the client config's `default_loadouts`, or none under
-/// `--no-loadouts`. `min box spec <entry>` takes the same selection and
-/// folds each selected loadout into the spec it renders (BCLI-075).
 /// What decides whether a service that a loadout names fits the box
 /// (BOX-241), read from the command and the host. `proxy_serves` says whether
 /// a proxy serves the box, where `None` asks the host. `min box spec` reads
 /// the same facts, so it shows what the creation does.
+///
+/// The native secret store is probed only when `needs_store` says a selected
+/// loadout names a stored-secret service. A probe opens the store, which can
+/// print a warning about the file store, so a box that needs no store never
+/// pays for one.
 pub(crate) fn service_facts_for(
     global: &GlobalArgs,
     deny_all_egress: bool,
     store: &dyn bep::store::SecretStore,
     network: boxes::NetworkMode,
     proxy_serves: Option<bool>,
+    needs_store: bool,
 ) -> mfile::expand::ServiceFacts {
     mfile::expand::ServiceFacts {
         deny_all_egress,
         proxy_serves: proxy_serves.unwrap_or_else(|| host_proxy_absence(global).is_none()),
-        native_store_usable: store.check_available().is_ok(),
+        native_store_usable: !needs_store || store.check_available().is_ok(),
         box_zone_resolver: host_resolves_box_names(daemon_host_kind(global), network),
         network_none: network == boxes::NetworkMode::NoNet,
     }
+}
+
+/// Whether a selected loadout names a service whose secret is a stored value,
+/// which needs the host's native store (BOX-241).
+pub(crate) fn selected_need_native_store(selected: &SelectedLoadouts) -> bool {
+    selected.layers().is_ok_and(|layers| {
+        layers.iter().any(|layer| {
+            layer
+                .table
+                .get("network")
+                .and_then(|network| network.get("uses"))
+                .and_then(toml::Value::as_array)
+                .is_some_and(|names| {
+                    names.iter().filter_map(toml::Value::as_str).any(|name| {
+                        boxes::core::services::service(name).is_some_and(|service| {
+                            matches!(
+                                service.secret,
+                                boxes::core::services::ServiceSecret::Store { .. }
+                            )
+                        })
+                    })
+                })
+        })
+    })
 }
 
 /// The loadouts a start selects, gated by the entry's `loadout_mode`, for the
@@ -5840,6 +5866,10 @@ fn selected_loadouts_for(
     })
 }
 
+/// The loadouts an activation resolves (BCLI-073): each `--loadout` in
+/// place of the client config's `default_loadouts`, or none under
+/// `--no-loadouts`. `min box spec <entry>` takes the same selection and
+/// folds each selected loadout into the spec it renders (BCLI-075).
 pub(crate) fn start_loadout_selection(args: &ActivateArgs) -> loadouts::LoadoutSelection {
     loadouts::LoadoutSelection::from_flags(&args.loadout, args.no_loadouts)
 }
@@ -5989,6 +6019,7 @@ pub(crate) fn check_project_with(
         store,
         network.into(),
         proxy_serves,
+        selected_need_native_store(selected),
     );
     let selected = SelectedLoadouts {
         service_facts,
@@ -9479,6 +9510,86 @@ mod tests {
             jtis.push(read.jti.expect("the handle has a jti"));
         }
         assert_ne!(jtis[0], jtis[1], "each member is its own handle");
+    }
+
+    /// A native store that must not be opened: probing it reports it unusable,
+    /// which the test that uses it catches.
+    struct UnopenedStore;
+    impl UnopenedStore {
+        fn refused() -> bep::store::StoreError {
+            bep::store::StoreError::Refused {
+                store: bep::store::NATIVE_STORE,
+                action: "open the store",
+                detail: "the test's store is never opened".into(),
+            }
+        }
+    }
+    impl bep::store::SecretStore for UnopenedStore {
+        fn name(&self) -> &'static str {
+            bep::store::NATIVE_STORE
+        }
+        fn check_available(&self) -> Result<(), bep::store::StoreError> {
+            Err(Self::refused())
+        }
+        fn set(
+            &self,
+            _: &str,
+            _: &[u8],
+            _: &std::path::Path,
+        ) -> Result<(), bep::store::StoreError> {
+            Err(Self::refused())
+        }
+        fn list(
+            &self,
+            _: &std::path::Path,
+        ) -> Result<Vec<bep::store::ItemInfo>, bep::store::StoreError> {
+            Err(Self::refused())
+        }
+        fn remove(&self, _: &str) -> Result<bool, bep::store::StoreError> {
+            Err(Self::refused())
+        }
+    }
+
+    // BOX-241: the host's native store is opened only when a selected loadout
+    // names a stored-secret service. Opening it can print a warning about the
+    // file store, so a box that needs no store never pays for one.
+    #[test]
+    fn service_facts_probe_the_native_store_only_when_a_loadout_needs_it() {
+        let global = crate::GlobalArgs::default();
+        let facts = service_facts_for(
+            &global,
+            false,
+            &UnopenedStore,
+            boxes::NetworkMode::OwnIp,
+            Some(true),
+            false,
+        );
+        assert!(
+            facts.native_store_usable,
+            "the store was probed with no need"
+        );
+        // A loadout that does need it probes, and an unusable store shows.
+        let needed = service_facts_for(
+            &global,
+            false,
+            &UnopenedStore,
+            boxes::NetworkMode::OwnIp,
+            Some(true),
+            true,
+        );
+        assert!(!needed.native_store_usable);
+        // The selection says what needs it.
+        let stored = SelectedLoadouts {
+            loadouts: vec![tool_loadout("[\"anthropic-oauth-token\"]")],
+            ..Default::default()
+        };
+        let hosts_only = SelectedLoadouts {
+            loadouts: vec![tool_loadout("[\"claude-code\"]")],
+            ..Default::default()
+        };
+        assert!(selected_need_native_store(&stored));
+        assert!(!selected_need_native_store(&hosts_only));
+        assert!(!selected_need_native_store(&SelectedLoadouts::default()));
     }
 
     // ---- BOX-240, BOX-241, BEP-109: what a selected loadout brings ----
