@@ -60,6 +60,7 @@ pub(crate) const TPM_ID: &str = "tpm-group";
 /// What a command says after it names an encrypted file store whose key is
 /// in a file, on a host where the TPM device item is missing: the command
 /// that changes it, and what that command does and does not change.
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) const TPM_ACCESS_NOTE: &str = "`min finalize-install --tpm` adds you to the group \
      that can open this machine's TPM. From your next login, the TPM seals the key of each \
      encrypted file store that Minimal makes, unless its owner hierarchy has a password and it \
@@ -72,6 +73,7 @@ pub(crate) const TPM_ACCESS_NOTE: &str = "`min finalize-install --tpm` adds you 
 /// missing: the device is there, it does not open for this user, and the
 /// script has a step that opens it. No note when the device opens, when
 /// the host has none, and when no step opens it.
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) fn tpm_access_note_over(item: Option<&Item>) -> Option<&'static str> {
     item.filter(|item| item.id == TPM_ID && item.state == ItemState::Missing)
         .map(|_| TPM_ACCESS_NOTE)
@@ -717,6 +719,7 @@ fn other_items_for_this_host(
     ct_mark_mask: Option<u32>,
     tpm: bool,
 ) -> Vec<Item> {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut items = Vec::new();
     #[cfg(target_os = "linux")]
     {
