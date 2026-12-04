@@ -361,10 +361,9 @@ pub enum StoreError {
         detail: String,
     },
     /// A request to change an item did not end with an answer that settles
-    /// it. The change can be made, not made, or made in part.
-    #[error(
-        "{detail}. Secret Service can still make the change, or it made a part of it. Run the command again."
-    )]
+    /// it. The change can be made, not made, or made in part. `detail`
+    /// says which store and what it can still do.
+    #[error("{detail}. Run the command again.")]
     ChangeUnsettled {
         /// What happened to the request.
         detail: String,
@@ -1718,9 +1717,10 @@ mod host {
     /// was made.
     fn change_failure(action: &'static str, cause: Cause) -> StoreError {
         match cause {
-            Cause::NoAnswer(_) | Cause::Unsettled(_) => StoreError::ChangeUnsettled {
-                detail: cause.to_string(),
+            Cause::NoAnswer(_) => StoreError::ChangeUnsettled {
+                detail: format!("{cause}. {}", crate::secret_items::SERVICE_UNSETTLED),
             },
+            Cause::Unsettled(detail) => StoreError::ChangeUnsettled { detail },
             cause => failure(action, cause),
         }
     }
@@ -3040,7 +3040,7 @@ access: 1 entries
         );
         // So does a removal that stopped part of the way.
         items.set_failure(Some(Cause::Unsettled(
-            "Secret Service removed 1 of 2 matching items, and then: a matching item is locked"
+            "Secret Service removed 1 of 2 matching items, and then: a matching item is locked. Secret Service can still make the change, or it made a part of it"
                 .into(),
         )));
         let err = store.remove("claude").expect_err("in part");

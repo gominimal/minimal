@@ -3340,7 +3340,9 @@ attributes:
     impl UnansweredStore {
         fn unsettled() -> StoreError {
             StoreError::ChangeUnsettled {
-                detail: "Secret Service did not answer in 60 s".into(),
+                detail: "Secret Service did not answer in 60 s. Secret Service can still make the \
+                         change, or it made a part of it"
+                    .into(),
             }
         }
     }

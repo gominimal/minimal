@@ -253,23 +253,29 @@ fn host_delete() -> anyhow::Result<()> {
 #[cfg(target_os = "linux")]
 fn host_delete_in(items: &impl bep::secret_items::Items) -> anyhow::Result<()> {
     use bep::secret_items::Cause;
+    // Each item's removal is tried, also after the other's failed: the
+    // file store removes an item by its own name with no key, so the token
+    // can go while a search that needs the key cannot. The first failure
+    // is the one reported.
+    let mut failed = None;
     for service in [signin::META_SERVICE, signin::SERVICE] {
-        match items.clear(&[("service", service)]) {
-            Ok(_) => {}
+        let error = match items.clear(&[("service", service)]) {
+            Ok(_) => continue,
             // The delete was sent, and nothing says whether it was made.
-            Err(cause @ (Cause::NoAnswer(_) | Cause::Unsettled(_))) => bail!(
+            Err(cause @ (Cause::NoAnswer(_) | Cause::Unsettled(_))) => anyhow::anyhow!(
                 "min auth logout cannot tell whether the host keychain deleted the GitHub sign-in: {cause}. Run `min auth logout` again."
             ),
             Err(Cause::Elsewhere(detail)) => {
-                bail!("min auth logout did not delete the GitHub sign-in: {detail}.")
+                anyhow::anyhow!("min auth logout did not delete the GitHub sign-in: {detail}.")
             }
-            Err(cause) => bail!(
+            Err(cause) => anyhow::anyhow!(
                 "the host keychain refused to delete the GitHub sign-in: {}",
                 cause.with_next_step()
             ),
-        }
+        };
+        failed.get_or_insert(error);
     }
-    Ok(())
+    failed.map_or(Ok(()), Err)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -586,8 +592,11 @@ pub(crate) fn write_status(
     now: u64,
     out: &mut dyn Write,
 ) -> anyhow::Result<()> {
-    write_sign_in(keychain, now, out)?;
-    write_software_keys(identity, out)
+    // The proxy's key custody prints also when the sign-in's lines fail,
+    // and the sign-in's error is the one reported.
+    let signed_in = write_sign_in(keychain, now, out);
+    write_software_keys(identity, out)?;
+    signed_in
 }
 
 /// One line for each proxy key that a program running as the user can
@@ -1766,6 +1775,54 @@ mod tests {
                 .unwrap()
                 .map(|value| value.to_vec()),
             Some(b"value".to_vec())
+        );
+    }
+
+    // A failed removal of the sign-in's metadata does not stop the removal
+    // of its token, and the first failure is the one reported.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sign_out_removes_the_token_when_the_metadata_removal_fails() {
+        use bep::secret_items::{Cause, Items, MemoryItems};
+        use zeroize::Zeroizing;
+
+        /// Items whose removal of the metadata fails.
+        struct MetadataStays(MemoryItems);
+        impl Items for MetadataStays {
+            fn lookup(&self, a: &[(&str, &str)]) -> Result<Option<Zeroizing<Vec<u8>>>, Cause> {
+                self.0.lookup(a)
+            }
+            fn store(&self, l: &str, a: &[(&str, &str)], v: &[u8]) -> Result<(), Cause> {
+                self.0.store(l, a, v)
+            }
+            fn clear(&self, a: &[(&str, &str)]) -> Result<usize, Cause> {
+                if a.contains(&("service", META_SERVICE)) {
+                    return Err(Cause::Files("the key is not there".into()));
+                }
+                self.0.clear(a)
+            }
+            fn attribute_values(&self, a: &[(&str, &str)], k: &str) -> Result<Vec<String>, Cause> {
+                self.0.attribute_values(a, k)
+            }
+        }
+
+        let memory = MemoryItems::default();
+        for service in [SERVICE, META_SERVICE] {
+            memory
+                .store("sign-in", &[("service", service)], b"value")
+                .unwrap();
+        }
+        let err = host_delete_in(&MetadataStays(memory.clone())).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the host keychain refused to delete the GitHub sign-in: the key is not there"
+        );
+        assert!(memory.lookup(&[("service", SERVICE)]).unwrap().is_none());
+        assert!(
+            memory
+                .lookup(&[("service", META_SERVICE)])
+                .unwrap()
+                .is_some()
         );
     }
 

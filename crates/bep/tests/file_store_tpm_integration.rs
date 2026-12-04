@@ -874,7 +874,10 @@ fn a_writer_killed_at_any_moment_leaves_a_store_that_reads() {
         let store = FileItems::new(secrets.clone(), HostKeys::new(&secrets, reader));
         let attributes = [("service", "dev.minimal.test"), ("account", KILLED)];
         match store.lookup(&attributes) {
-            Ok(None) => {}
+            // Only the first kill of a store can leave no item. The second
+            // replaces the item that the write after the first one made.
+            Ok(None) if kill % 2 == 0 => {}
+            Ok(None) => panic!("kill {kill}: the item that the store held is gone"),
             // The write after the kill before, or a whole value of the
             // writer: one round's number in eight digits, again and again.
             Ok(Some(value)) if value.as_slice() == b"after" => {}

@@ -896,8 +896,12 @@ impl<K: KeySource> FileItems<K> {
         }
         let key = self.key_of_items()?;
         let path = self.dir.join(file_name(attributes));
+        // A filter with a repeated key names a file for one of its
+        // values, so the item there answers only when it matches the
+        // whole filter.
         if entries.contains(&path)
             && let Some(item) = Self::open(&key, &path)?
+            && item.matches(attributes)
         {
             return Ok(Some(item));
         }
@@ -1043,7 +1047,7 @@ impl<K: KeySource> FileItems<K> {
     fn settle(&self, done: &str) -> Result<(), Cause> {
         sync_dir(&self.dir).map_err(|err| {
             Cause::Unsettled(format!(
-                "{done}, and {} was not synced to disk: {err}",
+                "{done}, and {} was not synced to disk: {err}. The encrypted file store made the change, and a power loss can still undo it",
                 self.dir.display()
             ))
         })

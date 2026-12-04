@@ -553,7 +553,20 @@ impl HostTpm {
         if let Persistent::Key { usable: true, name } = read_persistent(&mut tpm)? {
             let mut session = Session::persistent(tpm);
             match session.create(auth, key)? {
-                Ok(created) => return Ok((session, Parent::Persistent(name), created)),
+                // The name is recorded for the key that sealed the object:
+                // another client can replace the key at the handle between
+                // the read and the seal, and then nothing is recorded.
+                Ok(created) => {
+                    return match read_persistent(&mut session.tpm)? {
+                        Persistent::Key { name: now, .. } if now == name => {
+                            Ok((session, Parent::Persistent(name), created))
+                        }
+                        _ => Err(failed(
+                            SEAL,
+                            "the persistent storage key changed while the key was sealed",
+                        )),
+                    };
+                }
                 Err(rc) if wrong_password(rc) => tracing::info!(
                     "the TPM's persistent storage key has a password, so Minimal derives its own"
                 ),

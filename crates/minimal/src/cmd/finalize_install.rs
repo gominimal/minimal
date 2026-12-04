@@ -2325,8 +2325,8 @@ pub(crate) mod linux {
                          storage key. A store that has its key in a file keeps it there. The \
                          group lets every program you run send the TPM any command. On a TPM \
                          whose owner and lockout hierarchies have no password, that includes \
-                         clearing the TPM and changing its passwords, which destroys other keys \
-                         sealed to it, such as a disk-unlock binding"
+                         clearing the TPM, which destroys other keys sealed to it, such as a \
+                         disk-unlock binding"
                     ),
                     format!(
                         "# TPM access: the group of {TPM_DEVICE} may open the TPM, which seals \
@@ -5315,8 +5315,8 @@ mod tests {
                  and the TPM keeps no persistent storage key. A store that has its key in a \
                  file keeps it there. The group lets every program you run send the TPM any \
                  command. On a TPM whose owner and lockout hierarchies have no password, that \
-                 includes clearing the TPM and changing its passwords, which destroys other \
-                 keys sealed to it, such as a disk-unlock binding"
+                 includes clearing the TPM, which destroys other keys sealed to it, such as a \
+                 disk-unlock binding"
             )
         );
         let script = missing.script.unwrap();

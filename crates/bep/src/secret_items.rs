@@ -280,6 +280,11 @@ pub trait Items {
     }
 }
 
+/// What a change that Secret Service did not settle can still do, as a
+/// sentence after its cause.
+pub const SERVICE_UNSETTLED: &str =
+    "Secret Service can still make the change, or it made a part of it";
+
 /// The user's Secret Service, on the session bus. Each call makes its own
 /// connection and ends within the timeout.
 #[derive(Debug, Clone)]
@@ -420,7 +425,7 @@ impl Items for SessionItems {
                         cause
                     } else {
                         Cause::Unsettled(format!(
-                            "Secret Service removed {removed} of {matching} matching items, and then: {cause}"
+                            "Secret Service removed {removed} of {matching} matching items, and then: {cause}. {SERVICE_UNSETTLED}"
                         ))
                     });
                 }
@@ -604,7 +609,7 @@ fn sort_sent(err: Error) -> Cause {
         // The deadline of the call says the same, with its time.
         cause @ Cause::NoAnswer(_) => cause,
         cause if lost => Cause::Unsettled(format!(
-            "the answer from Secret Service did not arrive: {cause}"
+            "the answer from Secret Service did not arrive: {cause}. {SERVICE_UNSETTLED}"
         )),
         cause => cause,
     }
