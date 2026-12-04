@@ -59,7 +59,11 @@ const RETIRED_COMMANDS: &[(&[&str], Retired, &str)] = &[
     (
         &["session"],
         Retired::Verb("activate"),
-        "`min session activate` was removed: start a session with `min session start`",
+        // 0.7's `activate` attached only with `--attach`, and `min session
+        // start` attaches unless `--detach` is given (BCLI-029).
+        "`min session activate` was removed: start a session without attaching with \
+         `min session start --detach`. For `min session activate --attach`, run \
+         `min session start`",
     ),
     (
         &["session"],

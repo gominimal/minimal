@@ -171,6 +171,48 @@ pub enum Error {
     InvalidProjectName {
         value: String,
     },
+    /// A layer sets `infrastructure_cas`, which only the box's provider
+    /// adds. Carries the layer, as the message names it. Exits 3.
+    InfrastructureCasSet {
+        layer: String,
+        /// Whether `layer` is a table of the project's `minimal.toml`.
+        in_project_file: bool,
+    },
+    /// A Box Type's defaults or the command line sets `trusted_cas`, which
+    /// only minimal.toml, a loadout and config.toml add to. Carries the
+    /// layer, as the message names it. Exits 3.
+    TrustedCasNotHere {
+        layer: String,
+        /// Whether `layer` is a table of the project's `minimal.toml`.
+        in_project_file: bool,
+    },
+    /// An item of a layer's `trusted_cas` is refused. Carries the layer, as
+    /// the message names it, the item's 1-based position in the layer's
+    /// list and the problem. Exits 3.
+    TrustedCaRefused {
+        layer: String,
+        item: usize,
+        problem: Box<TrustedCaProblem>,
+        /// Whether `layer` is a table of the project's `minimal.toml`.
+        in_project_file: bool,
+    },
+}
+
+/// What is wrong with one item of a layer's `trusted_cas`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustedCaProblem {
+    /// The item is not a table with exactly one of `keychain`, `file` or
+    /// `pem`, set to a string. Carries what it is instead.
+    Item(String),
+    /// The item's source cannot be read. Carries the source, as the message
+    /// names it, and why.
+    Unread { source: String, why: String },
+    /// The source holds something that is not a CA certificate within its
+    /// validity. Carries the source, as the message names it.
+    Invalid {
+        source: String,
+        problem: crate::trusted_ca::CaProblem,
+    },
 }
 
 /// What is wrong with a key of an expanded box spec.
@@ -272,7 +314,10 @@ impl Error {
             | Error::InvalidVarName { .. }
             | Error::ExportOutsideProject { .. }
             | Error::ExportIntoGitDir { .. }
-            | Error::InvalidProjectName { .. } => Some(3),
+            | Error::InvalidProjectName { .. }
+            | Error::InfrastructureCasSet { .. }
+            | Error::TrustedCasNotHere { .. }
+            | Error::TrustedCaRefused { .. } => Some(3),
             _ => None,
         }
     }
@@ -298,6 +343,15 @@ impl Error {
                 in_project_file, ..
             }
             | Error::InvalidSpecKey {
+                in_project_file, ..
+            }
+            | Error::InfrastructureCasSet {
+                in_project_file, ..
+            }
+            | Error::TrustedCasNotHere {
+                in_project_file, ..
+            }
+            | Error::TrustedCaRefused {
                 in_project_file, ..
             } => *in_project_file,
             _ => true,
@@ -641,6 +695,47 @@ impl fmt::Display for Error {
                  A DNS label holds 1 to 63 ASCII letters, digits and `-`, with \
                  no `-` at either end. Change [project] name to a DNS label."
             ),
+            Error::InfrastructureCasSet { layer, .. } => write!(
+                f,
+                "{layer} sets `infrastructure_cas`. `infrastructure_cas` is \
+                 added by the box's provider; no minimal.toml, loadout or \
+                 configuration may set it. Remove the key. To have the box \
+                 trust a CA, list it in `trusted_cas`."
+            ),
+            Error::TrustedCasNotHere { layer, .. } => write!(
+                f,
+                "{layer} sets `trusted_cas`. Only minimal.toml, a loadout and \
+                 config.toml add trusted CAs. Remove the key, and list the CA \
+                 in one of those."
+            ),
+            Error::TrustedCaRefused {
+                layer,
+                item,
+                problem,
+                ..
+            } => match &**problem {
+                TrustedCaProblem::Item(what) => write!(
+                    f,
+                    "Item {item} of `trusted_cas` in {layer} {}. Write the \
+                     item as one of `{{ keychain = \"<name>\" }}`, \
+                     `{{ file = \"<path>\" }}` or `{{ pem = \"<text>\" }}`.",
+                    crate::trusted_ca::shown_text(what)
+                ),
+                TrustedCaProblem::Unread { source, why } => write!(
+                    f,
+                    "{layer} trusts {source} in `trusted_cas`, which cannot be \
+                     read: {}. Fix the item or remove it.",
+                    // The reason can hold a path, which can hold any
+                    // character.
+                    crate::trusted_ca::shown_text(why)
+                ),
+                TrustedCaProblem::Invalid { source, problem } => write!(
+                    f,
+                    "{layer} trusts {source} in `trusted_cas`, but {problem}. \
+                     Each item must hold only CA certificates that are valid \
+                     now. Fix the item or remove it."
+                ),
+            },
         }
     }
 }
@@ -680,6 +775,9 @@ impl std::error::Error for Error {
             Error::ExportOutsideProject { .. } => None,
             Error::ExportIntoGitDir { .. } => None,
             Error::InvalidProjectName { .. } => None,
+            Error::InfrastructureCasSet { .. } => None,
+            Error::TrustedCasNotHere { .. } => None,
+            Error::TrustedCaRefused { .. } => None,
         }
     }
 }

@@ -1711,12 +1711,23 @@ pub(crate) async fn run_entry(
     // BOX-068: the task's expanded entry rides on the contribution, and the
     // daemon composes the project's part of the box from it. One span
     // covers the expansion and the compose call that sends it.
+    // An open task's loadouts are layers of the expansion, as `min box
+    // spec` shows them, so the spec sent carries their keys, their
+    // `trusted_cas` among them.
+    let selected = crate::task_selected_loadouts(
+        global,
+        &upload_root,
+        &args.entry,
+        args.other.no_loadouts,
+        amended_policy.vars().ignore().clone(),
+    )?;
     let entry_span = tracing::info_span!("box_entry", box_type = boxes::TASK_BOX_TYPE);
     let expanded = entry_span.in_scope(|| {
         crate::task_box_entry(
             &upload_root,
             &args.entry,
             request.config.hooks_enabled,
+            &selected,
             Some(global),
         )
     })?;
@@ -1727,6 +1738,11 @@ pub(crate) async fn run_entry(
         expanded.as_ref().map(|expanded| &expanded.spec),
         &args.other.vpn_network_names,
     )?;
+    // Only the client configuration's CAs go to the host's own trust
+    // store, which every box on the host shares.
+    if let Some(expanded) = &expanded {
+        request.config.host_trusted_cas = expanded.report.client_config_cas.clone();
+    }
     // BOX-220: the request carries the project name, so the daemon derives
     // a task box's name from `[project] name` as it does a session box's.
     request.config.project_name = crate::project_name_at(&upload_root)?;
@@ -3622,9 +3638,15 @@ mod tests {
             let declared = declared_task(&project, "check").expect("the entry is a task");
             let mut spec = task_box_spec("check", &declared, crate::spec_flags(&request), &[])
                 .expect("a task has a spec");
-            let expanded = crate::task_box_entry(&project, "check", true, None)
-                .expect("the entry expands")
-                .expect("the project declares the entry");
+            let expanded = crate::task_box_entry(
+                &project,
+                "check",
+                true,
+                &crate::SelectedLoadouts::default(),
+                None,
+            )
+            .expect("the entry expands")
+            .expect("the project declares the entry");
             // BOX-064: the type's default packages reach the task box.
             assert_eq!(
                 expanded.wire.packages.as_deref(),
@@ -3674,9 +3696,15 @@ mod tests {
         let (_dir, project) = project_with("[boxes.build]\ntype = \"task\"\nexec = \"make\"\n");
         declared_task(&project, "build").expect("a [boxes] task entry is a task");
         assert!(
-            crate::task_box_entry(&project, "build", true, None)
-                .expect("the entry expands")
-                .is_some()
+            crate::task_box_entry(
+                &project,
+                "build",
+                true,
+                &crate::SelectedLoadouts::default(),
+                None
+            )
+            .expect("the entry expands")
+            .is_some()
         );
     }
 

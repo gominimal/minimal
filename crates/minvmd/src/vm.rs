@@ -1018,6 +1018,7 @@ mod kani_proofs {
         let b: u8 = kani::any();
         assert_eq!(boot_byte(b), in_alphabet(b));
         if boot_byte(b) {
+            kani::cover!(true);
             assert!(!b.is_ascii_whitespace(), "whitespace passes");
             assert_ne!(b, 0, "NUL passes");
             assert_ne!(b, b'"', "a quote passes");
@@ -1048,13 +1049,17 @@ mod kani_proofs {
         let first_outside = value.iter().copied().find(|b| !in_alphabet(*b));
         match token_fault(value) {
             None => {
+                kani::cover!(true);
                 assert!(!value.is_empty(), "an empty value was accepted");
                 assert!(
                     first_outside.is_none(),
                     "a value outside the alphabet was accepted"
                 );
             }
-            Some(TokenFault::Empty) => assert!(value.is_empty(), "a value with bytes is empty"),
+            Some(TokenFault::Empty) => {
+                kani::cover!(true);
+                assert!(value.is_empty(), "a value with bytes is empty");
+            }
             Some(fault) => {
                 let b = first_outside.expect("a value inside the alphabet was refused");
                 let want = if b == b'"' {
@@ -1064,6 +1069,9 @@ mod kani_proofs {
                 } else {
                     TokenFault::Outside
                 };
+                kani::cover!(want == TokenFault::Quote);
+                kani::cover!(want == TokenFault::Whitespace);
+                kani::cover!(want == TokenFault::Outside);
                 assert_eq!(fault, want, "the reason is not the first offending byte's");
             }
         }
@@ -1101,13 +1109,17 @@ mod kani_proofs {
         let room = BOOT_LINE_BUDGET - base_len - GUEST_LOG_ENV.len() - 2;
         match within_budget(base_len, [GUEST_LOG_ENV.len() + 1 + n]) {
             Ok(total) => {
+                kani::cover!(true);
                 assert!(n <= room, "a filter past the room was forwarded");
                 assert!(
                     total + LIBKRUN_CMDLINE_RESERVE + 1 <= COMMAND_LINE_SIZE,
                     "a line within the budget leaves libkrun no room"
                 );
             }
-            Err(_) => assert!(n > room, "a filter within the room was skipped"),
+            Err(_) => {
+                kani::cover!(true);
+                assert!(n > room, "a filter within the room was skipped");
+            }
         }
         assert!(
             matches!(within_budget(base_len, [GUEST_LOG_ENV.len() + 2]), Ok(_)),
@@ -1134,10 +1146,12 @@ mod kani_proofs {
         assert_eq!(line_len(base_len, [token_len]), want);
         match within_budget(base_len, [token_len]) {
             Ok(total) => {
+                kani::cover!(true);
                 assert_eq!(total, want, "a forwarded line is not base, space, token");
                 assert!(total <= BOOT_LINE_BUDGET, "a line over the budget");
             }
             Err(total) => {
+                kani::cover!(true);
                 assert_eq!(total, want, "a refusal does not report the line's length");
                 assert!(
                     total > BOOT_LINE_BUDGET,
@@ -1175,6 +1189,7 @@ mod kani_proofs {
         );
         match within_budget(base_len, [first, second]) {
             Ok(total) => {
+                kani::cover!(true);
                 assert_eq!(total, want, "a forwarded line is not base then every token");
                 assert!(total <= BOOT_LINE_BUDGET, "a line over the budget");
                 assert!(
@@ -1184,6 +1199,7 @@ mod kani_proofs {
                 );
             }
             Err(total) => {
+                kani::cover!(true);
                 assert_eq!(total, want, "a refusal does not report the line's length");
                 assert!(
                     total > BOOT_LINE_BUDGET,

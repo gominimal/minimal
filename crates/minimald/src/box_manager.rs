@@ -321,10 +321,8 @@ fn build_record(
         // BEP-007: the grants' sealed values ride the record, so every host
         // launch of the box, after a daemon restart included, places them.
         sealed_deliveries: config.sealed_deliveries,
-        // BEP-011: the proxy's root rides the record beside them, so every
-        // host launch of the box, after a daemon restart included, adds it
-        // to the box's own trust store.
-        root_certificate: config.root_certificate,
+        host_trusted_cas: config.host_trusted_cas,
+        infrastructure_cas: Vec::new(),
         box_type: Some(box_type.to_string()),
         parent,
         attrs: config.attrs,
@@ -1962,6 +1960,134 @@ impl std::fmt::Display for ProjectionDigestRefusal {
 
 impl std::error::Error for ProjectionDigestRefusal {}
 
+/// The refusal of a create whose spec carries CAs the daemon does not take
+/// from a client: an `infrastructure_cas` list, which only this daemon
+/// adds, or a `trusted_cas` item that is not one CA certificate in
+/// canonical PEM, within its validity. The refusal comes before the record
+/// exists, so it leaves nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TrustedCaRefusal {
+    /// The spec carries `infrastructure_cas`.
+    InfrastructureCas,
+    /// The spec's `trusted_cas` is not a list.
+    NotAList,
+    /// The item at `index` (from 0) of the spec's `trusted_cas` is refused,
+    /// for the reason `why`.
+    Item { index: usize, why: String },
+    /// The item at `index` (from 0) of the create's `host_trusted_cas` is
+    /// refused, for the reason `why`.
+    HostItem { index: usize, why: String },
+}
+
+impl TrustedCaRefusal {
+    /// The exit code of the refusal: 3, a configuration error.
+    pub(crate) const EXIT_CODE: i32 = 3;
+
+    /// The refusal of `spec`, a create's spec, at `now` (Unix seconds), or
+    /// `None` when the daemon takes its CAs.
+    pub(crate) fn of(spec: &serde_json_lenient::Value, now: i64) -> Option<Self> {
+        if spec.get("infrastructure_cas").is_some() {
+            return Some(Self::InfrastructureCas);
+        }
+        let Some(items) = spec.get("trusted_cas")?.as_array() else {
+            return Some(Self::NotAList);
+        };
+        items.iter().enumerate().find_map(|(index, item)| {
+            let pem = item
+                .as_object()
+                .filter(|item| item.len() == 1)
+                .and_then(|item| item.get("pem"))
+                .and_then(serde_json_lenient::Value::as_str);
+            let why = match pem {
+                None => "it is not a table with one `pem` string".to_owned(),
+                Some(pem) => mfile::trusted_ca::check_canonical(pem, now)
+                    .err()?
+                    .to_string(),
+            };
+            Some(Self::Item { index, why })
+        })
+    }
+
+    /// The refusal of `cas`, a create's `host_trusted_cas`, at `now` (Unix
+    /// seconds), or `None` when each is one CA certificate in canonical
+    /// PEM, within its validity.
+    pub(crate) fn of_host(cas: &[String], now: i64) -> Option<Self> {
+        cas.iter().enumerate().find_map(|(index, pem)| {
+            let why = mfile::trusted_ca::check_canonical(pem, now)
+                .err()?
+                .to_string();
+            Some(Self::HostItem { index, why })
+        })
+    }
+}
+
+impl std::fmt::Display for TrustedCaRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InfrastructureCas => f.write_str(
+                "No box was created. The box spec carries `infrastructure_cas`. \
+                 Only the host that runs the box adds that list, and a box spec \
+                 that `min` sends never carries it.",
+            ),
+            Self::NotAList => {
+                f.write_str("No box was created. The box spec's `trusted_cas` is not a list.")
+            }
+            Self::Item { index, why } => write!(
+                f,
+                "No box was created. Item {n} of the box spec's `trusted_cas` is not \
+                 a CA the box can trust: {why}.",
+                n = index + 1,
+            ),
+            Self::HostItem { index, why } => write!(
+                f,
+                "No box was created. Item {n} of the CAs from the client configuration \
+                 is not a CA the host can trust: {why}.",
+                n = index + 1,
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TrustedCaRefusal {}
+
+/// The current time in Unix seconds, for the validity check of
+/// [`TrustedCaRefusal::of`].
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// The BEP interception anchor the box takes (BEP-011), in canonical PEM:
+/// the root certificate the create carries, when it passed the
+/// published-root check (`proxy_serves`), the box declares a credentialed
+/// upstream, and its steering is not `off`. `None` for every other box, so
+/// a box with no grant gets no anchor.
+fn interception_anchor(config: &minimald_rpc::BoxConfig, proxy_serves: bool) -> Option<String> {
+    use boxes::core::bep::Steering;
+    if !proxy_serves {
+        return None;
+    }
+    let upstream = config.policy.credentialed_upstream.as_ref()?;
+    if upstream.bep.resolved_steering() == Steering::Off {
+        return None;
+    }
+    let der = certificate_der(config.root_certificate.as_deref()?)?;
+    Some(mfile::trusted_ca::canonical_pem(&der))
+}
+
+/// Adds `anchor` to the `infrastructure_cas` of `spec`, the spec the
+/// daemon stores, as its one `{ pem }` item. A spec that is not an object
+/// is left as it is: [`spec_bytes`] refuses it.
+fn add_infrastructure_ca(spec: &mut serde_json_lenient::Value, anchor: String) {
+    if let Some(object) = spec.as_object_mut() {
+        object.insert(
+            "infrastructure_cas".to_owned(),
+            serde_json_lenient::json!([{ "pem": anchor }]),
+        );
+    }
+}
+
 impl ProjectionDigests {
     /// Whether the create must be refused (BOX-072): the client sent a
     /// digest, or a value that is not one, and it differs from the
@@ -2455,7 +2581,8 @@ fn certificate_der(pem: &str) -> Option<Vec<u8>> {
 /// Even then, only a GitHub grant passes, because a node-local proxy
 /// serves no other brokered secret.
 fn proxy_root_certificate(certificate: Option<&str>, published: &PublishedRoot) -> bool {
-    let Some(certificate) = certificate.filter(|c| crate::env::is_one_certificate(c)) else {
+    let Some(certificate) = certificate.filter(|c| crate::trust_store::is_one_certificate(c))
+    else {
         return false;
     };
     match published {
@@ -2473,9 +2600,9 @@ fn proxy_root_certificate(certificate: Option<&str>, published: &PublishedRoot) 
 /// the error carries a [`RootConstraintRefusal`] or an
 /// [`UnknownRootRefusal`]. A [`VerbRootRefusal`], a spec whose type is
 /// built on another built-in type than the creating verb's (BOX-001),
-/// gives its exit code too. So do a [`ProjectNameRefusal`] (BOX-216) and a
-/// requested name that breaks a naming rule (BOX-007) give their exit
-/// code too. `None` for any other error.
+/// gives its exit code too. So do a [`ProjectNameRefusal`] (BOX-216), a
+/// requested name that breaks a naming rule (BOX-007) and a
+/// [`TrustedCaRefusal`]. `None` for any other error.
 pub(crate) fn admission_refusal(error: &std::io::Error) -> Option<u8> {
     let inner = error.get_ref()?;
     let code = if let Some(refusal) = inner.downcast_ref::<RootConstraintRefusal>() {
@@ -2484,6 +2611,8 @@ pub(crate) fn admission_refusal(error: &std::io::Error) -> Option<u8> {
         refusal.exit_code()
     } else if inner.is::<ProjectNameRefusal>() {
         ProjectNameRefusal::EXIT_CODE
+    } else if inner.is::<TrustedCaRefusal>() {
+        TrustedCaRefusal::EXIT_CODE
     } else if let Some(refusal) = inner.downcast_ref::<boxes::box_name::NameRuleRefusal>() {
         refusal.exit_code()
     } else {
@@ -5148,6 +5277,29 @@ impl BoxManager {
                 refusal,
             ));
         }
+        // A client never sets `infrastructure_cas`, and every `trusted_cas`
+        // item must be one CA certificate in canonical PEM, within its
+        // validity, whatever the client checked. The refusal comes before
+        // the record exists, so it leaves nothing.
+        if let Some(refusal) = spec
+            .as_ref()
+            .and_then(|spec| TrustedCaRefusal::of(spec, unix_now()))
+            .or_else(|| TrustedCaRefusal::of_host(&config.host_trusted_cas, unix_now()))
+        {
+            span.record("refusal", tracing::field::display(&refusal));
+            tracing::info!(
+                session_name = config
+                    .name
+                    .as_deref()
+                    .unwrap_or(crate::rpc::ANONYMOUS_SESSION),
+                refusal = %refusal,
+                "refused a create: the box spec carries CAs the daemon does not take"
+            );
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                refusal,
+            ));
+        }
         // BOX-160: the daemon re-checks the spec against its root's
         // constraints at admission, whatever the client checked. The
         // refusal comes before the record exists, so it leaves nothing.
@@ -5271,6 +5423,29 @@ impl BoxManager {
         // the session verb. Admission above refused a spec with no built-in
         // root, so the spec's type always has one.
         let box_type = record_box_type(spec.as_ref(), verb_type);
+        // BEP-011: the proxy's interception anchor joins the stored spec's
+        // `infrastructure_cas`, after the digest check: the projection
+        // never holds it. Every launch of the box reads it from there.
+        // A create with no spec keeps the anchor on the record instead.
+        let mut spec = spec;
+        let mut record_cas = Vec::new();
+        match (spec.as_mut(), interception_anchor(&config, proxy_serves)) {
+            (Some(spec), Some(anchor)) => {
+                add_infrastructure_ca(spec, anchor);
+                tracing::debug!(
+                    session_name,
+                    "added the Box Egress Proxy's root to the stored spec's infrastructure_cas"
+                );
+            }
+            (None, Some(anchor)) => {
+                record_cas.push(anchor);
+                tracing::debug!(
+                    session_name,
+                    "kept the Box Egress Proxy's root on the record of a box with no spec"
+                );
+            }
+            (_, None) => {}
+        }
         let spec = match spec.as_ref().map(spec_bytes).transpose() {
             Ok(spec) => spec,
             Err(refusal) => {
@@ -5363,6 +5538,7 @@ impl BoxManager {
             &box_type,
             parent,
         )?;
+        record.infrastructure_cas = record_cas;
         naming.stamp(&mut record);
         tracing::Span::current().record("box_type", box_type.as_str());
         let project_root = record.project_root.clone();
@@ -7492,6 +7668,7 @@ mod host_ip_mint_name_tests {
             attrs: Default::default(),
             sealed_deliveries: Vec::new(),
             root_certificate: None,
+            host_trusted_cas: Vec::new(),
             creating_verb: minimald_rpc::CreatingVerb::Session,
             project_root: None,
             host_ip_registration: None,
@@ -7629,6 +7806,7 @@ mod create_stamp_tests {
             .collect(),
             sealed_deliveries: Vec::new(),
             root_certificate: None,
+            host_trusted_cas: Vec::new(),
             creating_verb: minimald_rpc::CreatingVerb::Session,
             project_root: None,
             host_ip_registration: None,
@@ -8038,6 +8216,7 @@ mod ended_box_tests {
             attrs: Default::default(),
             sealed_deliveries: Vec::new(),
             root_certificate: None,
+            host_trusted_cas: Vec::new(),
             creating_verb: minimald_rpc::CreatingVerb::Session,
             project_root: None,
             host_ip_registration: None,
