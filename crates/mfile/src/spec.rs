@@ -51,8 +51,16 @@ pub const DEFAULT_SESSION_ENTRY: &str = "default";
 pub struct BoxSpec {
     /// The spec shape's version, [`BOX_SPEC_VERSION`].
     pub v: u32,
-    /// The Box Type's name: `session` or `task`. Serialized as `box.type`.
+    /// The Box Type's name: `session`, `task`, or the project type of the
+    /// entry the box comes from, such as one that extends `session`
+    /// (BOX-001). Serialized as `box.type`.
     pub box_type: String,
+    /// The built-in type that [`Self::box_type`] is built on, when it is
+    /// a project type (BOX-059). Serialized as `type.root`, the
+    /// projection's `type.root` (BOX-071), which the daemon's admission
+    /// reads (BOX-160). `None` for a built-in type, which is its own root,
+    /// and the key is then left out. [`Self::root`] reads it.
+    pub type_root: Option<String>,
     /// The box's own name, when the spec sets one. Serialized as
     /// `box.name`, and left out when unset. [`Self::box_name`] reads it.
     pub name: Option<String>,
@@ -194,10 +202,10 @@ impl Entrypoint {
         ])
     }
 
-    /// The entrypoint a box of `box_type` from `entry` gets when its spec
-    /// names none: a spec stored before `execution.exec` existed.
-    fn implied(box_type: &str, entry: &str) -> Self {
-        if box_type == boxes::TASK_BOX_TYPE {
+    /// The entrypoint a box whose type's built-in root is `root`, from
+    /// `entry`, gets when its spec names none: a spec stored before `execution.exec` existed.
+    fn implied(root: &str, entry: &str) -> Self {
+        if root == boxes::TASK_BOX_TYPE {
             Self::for_task(entry)
         } else {
             Self::Shell
@@ -316,7 +324,7 @@ impl BoxSpec {
     ) -> Self {
         let ranking = Ranking { report, type_chain };
         let packages = layered_packages(expanded, ranking);
-        Self::build(
+        let mut spec = Self::build(
             boxes::SESSION_BOX_TYPE,
             entry,
             &packages,
@@ -324,7 +332,9 @@ impl BoxSpec {
             Entrypoint::Shell,
             Some((expanded, Some(ranking))),
             flags,
-        )
+        );
+        spec.take_entry_type(expanded);
+        spec
     }
 
     /// The spec of a task box, from the `[tasks.<name>]` entry and the
@@ -395,6 +405,7 @@ impl BoxSpec {
         Self {
             v: BOX_SPEC_VERSION,
             box_type: box_type.to_string(),
+            type_root: None,
             name: None,
             entry: entry.to_string(),
             packages,
@@ -417,6 +428,30 @@ impl BoxSpec {
             infrastructure_cas: None,
             kept_keys,
         }
+    }
+
+    /// The built-in type the box's type is built on (BOX-059): `type.root`
+    /// for a project type, else the box's own built-in type.
+    #[must_use]
+    pub fn root(&self) -> &str {
+        self.type_root.as_deref().unwrap_or(&self.box_type)
+    }
+
+    /// Names on the spec the Box Type of the entry the box comes from,
+    /// the expanded entry's `type`, built on the spec's built-in type
+    /// (BOX-001, BOX-059). A project type sets `box.type` to its own name
+    /// and `type.root` to the built-in. A built-in type, or an expansion
+    /// that names no type, leaves the spec as it is.
+    pub fn take_entry_type(&mut self, expanded: &toml::Table) {
+        let Some(entry_type) = expanded.get("type").and_then(toml::Value::as_str) else {
+            return;
+        };
+        if crate::box_types::builtin(entry_type).is_some() {
+            return;
+        }
+        let root = self.root().to_owned();
+        self.box_type = entry_type.to_owned();
+        self.type_root = Some(root);
     }
 
     /// The name a box created from this spec takes (BOX-163): the spec's
@@ -639,6 +674,11 @@ struct SpecDoc {
     execution: Option<DocExecution>,
     install: DocInstall,
     network: DocNetwork,
+    /// The `[type]` table: the built-in root of a project type (BOX-059,
+    /// BOX-071). Absent for a built-in type, and from a spec stored before
+    /// the key existed.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    type_table: Option<DocType>,
     /// Absent from a spec that carries no hook list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lifecycle_hooks: Option<Vec<SpecHook>>,
@@ -720,6 +760,14 @@ struct DocBox {
 }
 
 kept_fields!(DocBox, "box", [loadout_mode, volumes]);
+
+/// The `[type]` table of a stored spec: `root`, the built-in type a project
+/// type is built on.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DocType {
+    root: String,
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -973,6 +1021,7 @@ impl From<BoxSpec> for SpecDoc {
             execution: Some(execution),
             install,
             network,
+            type_table: spec.type_root.map(|root| DocType { root }),
             lifecycle_hooks: spec.lifecycle_hooks,
             file_exports: spec.file_exports,
             trusted_cas: spec.trusted_cas,
@@ -1011,12 +1060,18 @@ impl From<SpecDoc> for BoxSpec {
         let timeout = doc.execution.as_ref().and_then(|e| e.timeout);
         let entrypoint = match doc.execution {
             Some(execution) => execution.exec.map_or(Entrypoint::Shell, Entrypoint::Exec),
-            None => Entrypoint::implied(&doc.box_table.box_type, &doc.entry),
+            None => Entrypoint::implied(
+                doc.type_table
+                    .as_ref()
+                    .map_or(doc.box_table.box_type.as_str(), |t| t.root.as_str()),
+                &doc.entry,
+            ),
         };
         let lifetime = doc.box_table.lifetime;
         Self {
             v: doc.v,
             box_type: doc.box_table.box_type,
+            type_root: doc.type_table.map(|t| t.root),
             name: doc.box_table.name,
             entry: doc.entry,
             packages: doc.install.packages,
@@ -1783,6 +1838,7 @@ mod tests {
             BoxSpec {
                 v: BOX_SPEC_VERSION,
                 box_type: "session".to_string(),
+                type_root: None,
                 name: None,
                 entry: "default".to_string(),
                 packages: vec!["git".to_string(), "ripgrep".to_string()],
@@ -2800,5 +2856,64 @@ mod tests {
         let err = expand_in("[sessions.dev]\nparams = \"x\"\n", "dev").expect_err("not a table");
         assert_eq!(err.exit_code(), Some(3));
         assert!(err.to_string().contains("`params` takes a table"), "{err}");
+    }
+
+    // BOX-001, BOX-059: the spec of a session entry whose project Box Type
+    // extends `session` names that type in `box.type` and its built-in root
+    // in `type.root`, and reads back the same. The projection names the
+    // same type and root. An entry of the built-in type writes no `[type]`.
+    #[test]
+    fn spec_names_project_box_type_and_root() {
+        let file = "[box_types.netsess]\nextends = \"session\"\n\n\
+                    [boxes.net]\ntype = \"netsess\"\n\n[sessions.dev]\n";
+        let (net, chain) = expand_typed(file, "net");
+        let spec =
+            BoxSpec::for_session_entry("net", &net.spec, &net.report, &chain, SpecFlags::default());
+        assert_eq!(spec.box_type, "netsess");
+        assert_eq!(spec.type_root.as_deref(), Some(boxes::SESSION_BOX_TYPE));
+        assert_eq!(spec.root(), boxes::SESSION_BOX_TYPE);
+        assert_eq!(spec.entrypoint, Entrypoint::Shell);
+        let stored = toml::Table::try_from(&spec).unwrap();
+        assert_eq!(
+            stored["box"]["type"].as_str(),
+            Some("netsess"),
+            "{stored:?}"
+        );
+        assert_eq!(
+            stored["type"]["root"].as_str(),
+            Some("session"),
+            "{stored:?}"
+        );
+        let text = toml::to_string(&spec).unwrap();
+        assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), spec);
+        let facts = crate::projection::TypeFacts::of_spec(&stored, boxes::SESSION_BOX_TYPE)
+            .expect("the spec names its root");
+        assert_eq!(facts.name, "netsess");
+        assert_eq!(facts.root, "session");
+
+        let dev = expand_in(file, "dev").expect("dev expands");
+        let spec =
+            BoxSpec::for_session_entry("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
+        assert_eq!(spec.box_type, boxes::SESSION_BOX_TYPE);
+        assert_eq!(spec.type_root, None);
+        let stored = toml::Table::try_from(&spec).unwrap();
+        assert!(stored.get("type").is_none(), "{stored:?}");
+
+        // A task spec takes its entry's project type the same way, and a
+        // stored task spec with no `execution` implies the task's
+        // entrypoint from its root.
+        let file: crate::File = toml::from_str("[tasks.check]\nexec = [\"true\"]\n").unwrap();
+        let mut task =
+            BoxSpec::for_task("check", &file.tasks["check"], SpecFlags::default()).unwrap();
+        let mut expanded = toml::Table::new();
+        expanded.insert("type".to_owned(), toml::Value::String("ci".to_owned()));
+        task.take_entry_type(&expanded);
+        assert_eq!(task.box_type, "ci");
+        assert_eq!(task.root(), boxes::TASK_BOX_TYPE);
+        let mut stored = toml::Table::try_from(&task).unwrap();
+        stored.remove("execution");
+        let read: BoxSpec = stored.try_into().unwrap();
+        assert_eq!(read.entrypoint, Entrypoint::for_task("check"));
+        assert_eq!(read.type_root.as_deref(), Some(boxes::TASK_BOX_TYPE));
     }
 }

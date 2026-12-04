@@ -10706,6 +10706,7 @@ fn address_host(provider: &'static str, host: &str, selected: bool) -> LocalHost
 /// One box record for the box address tests.
 fn address_entry(id: &str, name: &str, state: &str) -> minimald_rpc::BoxListingEntry {
     minimald_rpc::BoxListingEntry {
+        type_root: None,
         title: None,
         last_activity: None,
         network: None,
@@ -15481,6 +15482,7 @@ impl EventLines for FakeLines {
 
 fn fake_listed(id: boxes::BoxId, parent: Option<boxes::BoxId>) -> minimald_rpc::BoxListingEntry {
     minimald_rpc::BoxListingEntry {
+        type_root: None,
         title: None,
         last_activity: None,
         network: None,
@@ -16355,6 +16357,7 @@ fn waited_entry(
     signal: Option<i32>,
 ) -> minimald_rpc::BoxListingEntry {
     minimald_rpc::BoxListingEntry {
+        type_root: None,
         reason: reason.map(str::to_owned),
         exit_code,
         signal,
@@ -17966,6 +17969,94 @@ async fn session_attach_is_box_attach_filtered_to_sessions() {
         .downcast_ref::<BoxAddressRefusal>()
         .unwrap_or_else(|| panic!("an address refusal: {err:#}"));
     assert_eq!(refusal.exit_code(), 4, "{refusal}");
+}
+
+/// BCLI-030, BOX-001 (owner ruling 2026-12-03, gominimal/minimal#3997): a
+/// box of a project type records that type. The type nouns cover the types
+/// built on them: `min session list` lists a `netsess` box beside a plain
+/// session, and `min session attach` finds it. `min task list` lists a `ci`
+/// box, and `min task stop`, `rm` and `logs` resolve it. Neither noun
+/// reaches a box of the other root.
+#[tokio::test]
+async fn type_nouns_cover_project_types_built_on_them() {
+    use minimald_rpc::CreatingVerb;
+    let (alpha, _state) = exec_attach_host("alpha.local-minvmd0").await;
+    let typed = |box_type: &str, pty: bool, root: &str| {
+        serde_json_lenient::json!({
+            "v": 1,
+            "io": {"pty_enabled": pty},
+            "box": {"type": box_type},
+            "type": {"root": root},
+        })
+    };
+    let net = alpha
+        .create_with(
+            "netbox",
+            typed("netsess", true, "session"),
+            CreatingVerb::Session,
+        )
+        .await;
+    let ci = alpha
+        .create_with("cibox", typed("ci", false, "task"), CreatingVerb::Task)
+        .await;
+    alpha.create("dev", None).await;
+    let hosts = [alpha.host.clone()];
+    assert_eq!(
+        shown_record(&alpha.host, net).await.box_type.as_deref(),
+        Some("netsess")
+    );
+    assert_eq!(
+        shown_record(&alpha.host, ci).await.box_type.as_deref(),
+        Some("ci")
+    );
+
+    let list = async |noun: &str| {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        typed_list_on_hosts(noun, hosts.to_vec(), None, &mut out, &mut err)
+            .await
+            .expect("the typed list");
+        String::from_utf8(out).unwrap()
+    };
+    let sessions = list(boxes::SESSION_BOX_TYPE).await;
+    assert!(sessions.contains("  netbox  "), "{sessions}");
+    assert!(sessions.contains("  netsess  "), "{sessions}");
+    assert!(sessions.contains("  dev  "), "{sessions}");
+    assert!(!sessions.contains("cibox"), "{sessions}");
+    let tasks = list(boxes::TASK_BOX_TYPE).await;
+    assert!(tasks.contains("  cibox  "), "{tasks}");
+    assert!(!tasks.contains("netbox"), "{tasks}");
+    assert!(!tasks.contains("  dev  "), "{tasks}");
+
+    let attached = attached_by(AttachVerb::SessionAttach, &hosts, Some("netbox"), None)
+        .await
+        .expect("min session attach finds a netsess box");
+    assert_eq!(attached.box_id, net);
+    let err = attach_on_hosts(
+        AttachVerb::SessionAttach,
+        hosts.to_vec(),
+        Some("cibox"),
+        None,
+        None,
+        true,
+        no_attach,
+    )
+    .await
+    .expect_err("a ci box is no session");
+    assert!(err.downcast_ref::<BoxAddressRefusal>().is_some(), "{err:#}");
+
+    // `min task stop`, `rm` and `logs` resolve through the same typed
+    // lookup.
+    let resolved = cmd::resolve_box_of_type(hosts.to_vec(), "cibox", "task", "task stop")
+        .await
+        .expect("the task noun finds a ci box");
+    assert_eq!(resolved.box_id, ci);
+    cmd::resolve_box_of_type(hosts.to_vec(), "netbox", "task", "task stop")
+        .await
+        .expect_err("the task noun does not find a netsess box");
+    let resolved = cmd::resolve_box_of_type(hosts.to_vec(), "netbox", "session", "session rm")
+        .await
+        .expect("the session noun finds a netsess box");
+    assert_eq!(resolved.box_id, net);
 }
 
 /// BCLI-032: `min session attach` of a session with no terminal gives the
@@ -25265,6 +25356,7 @@ async fn box_messages_name_the_box_and_the_next_step() {
     let beta_host = address_host(LOCAL_MINVMD_PROVIDER, "beta.local-minvmd0", false);
     let named = address_entry("0199f000-0000-7000-8000-000000000001", "web", "running");
     let unnamed = minimald_rpc::BoxListingEntry {
+        type_root: None,
         name: None,
         ..address_entry("0199f000-0000-7000-8000-000000000002", "", "running")
     };

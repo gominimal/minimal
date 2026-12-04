@@ -3606,6 +3606,7 @@ async fn show_returns_record_state_identity_and_live_execs() {
     assert_eq!(
         shown.record,
         minimald_rpc::BoxListingEntry {
+            type_root: Some(boxes::SESSION_BOX_TYPE.to_string()),
             title: None,
             last_activity: None,
             network: None,
@@ -6668,6 +6669,49 @@ async fn box_dir_and_tree(
 async fn write_box_file(state_dir: &std::path::Path, id: SessionId, name: &str, len: usize) {
     let (_, tree) = box_dir_and_tree(state_dir, id).await;
     std::fs::write(tree.join(name), vec![7u8; len]).unwrap();
+}
+
+/// BOX-001, BCLI-030: a prune preview and a reap report a box of a project
+/// type with the built-in root its stored spec names, as a listing does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prune_preview_and_reap_report_a_project_types_root() {
+    use boxes::core::record::{RecordState, StopEnding};
+
+    let (state, _cache, mngr) = manager().await;
+    let spec = serde_json_lenient::json!({
+        "v": 0,
+        "entry": "net",
+        "box": {"type": "netsess"},
+        "type": {"root": "session"},
+        "install": {"packages": []},
+        "network": {"mode": "host_ip"},
+    });
+    let id = mngr
+        .create_box_with_spec(rooted_config("netbox", "/p"), Some(spec), None, None)
+        .await
+        .unwrap();
+    set_record_state(
+        state.path(),
+        id,
+        RecordState::Stopped(StopEnding::AtDaemonStart),
+    )
+    .await;
+
+    let preview = mngr.preview_prune(None, None).await.unwrap();
+    let entry = preview
+        .matched
+        .iter()
+        .find(|entry| entry.record.box_id == id)
+        .expect("the stopped box is a prune candidate");
+    assert_eq!(entry.record.box_type.as_deref(), Some("netsess"));
+    assert_eq!(entry.record.type_root.as_deref(), Some("session"));
+
+    let reply = mngr
+        .reap_box(id, false)
+        .await
+        .expect("the stopped box is reaped");
+    assert_eq!(reply.reaped.box_type.as_deref(), Some("netsess"));
+    assert_eq!(reply.reaped.type_root.as_deref(), Some("session"));
 }
 
 /// BOX-021: a prune preview lists every stopped or exited box the
