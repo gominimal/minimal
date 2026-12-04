@@ -472,8 +472,7 @@ that exits with code 124 by itself gets no such line.
 
 ### `[box_types.<name>]` - Define your own box types {#box-types}
 
-A Box Type is a kind of box. Every entry of the type gets its settings. The built-in types are `session`, `task`, `agent`, `service`,
-`build` and `container-build`. A project defines its own types in
+A Box Type is a kind of box. Every entry of the type gets its settings. The built-in types are `session` and `task`. A project defines its own types in
 `[box_types.<name>]`. [Box types](../guide/box-types.md) walks through one.
 
 ```toml
@@ -498,7 +497,7 @@ load with exit code 3:
 
 | Key | What it does |
 |---|---|
-| `extends` | Names the type this type builds on, a built-in type or another project type. Required |
+| `extends` | Names the type this type builds on: `session`, `task`, or another type of the project. Required |
 | `defaults` | Settings that every entry of the type gets, as a layer below the entry. An entry's own key wins over a default |
 | `constraints` | The `loadout_mode` values that an entry of the type can have: one value, or a list of the values it admits |
 | `description` | Prose for people. No command reads it |
@@ -529,8 +528,6 @@ depends on its type's built-in root:
 - A type whose root is `task` runs with `min task run <entry>` or
   `min box start <entry>`. Its entries take `env_vars` and `patches` from the
   entry, not from the type's `defaults`.
-- `min box start` refuses an entry whose type's root is `agent`, `service`,
-  `build` or `container-build`.
 
 `min type list` lists the types the project can use, and `min type show
 <name>` shows one type's chain, defaults and constraints. `min box spec

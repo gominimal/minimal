@@ -85,7 +85,6 @@ its chain:
 |---|---|
 | `session` | `min session start <entry>` or `min box start <entry>` |
 | `task` | `min task run <entry>` or `min box start <entry>` |
-| `agent`, `service`, `build`, `container-build` | Nothing: `min box start` refuses the entry |
 
 An entry of a type whose root is `task` takes `env_vars` and `patches` from
 the entry, not from the type's `defaults`.
