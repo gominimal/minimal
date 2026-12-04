@@ -4533,8 +4533,7 @@ const KEPT_EXPANDED_SECTIONS: [&str; 3] = ["secrets", "env_vars", "patches"];
 /// whole, or takes it off when `expanded` has none. The expanded
 /// `trusted_cas`, one canonical certificate to an item, goes on the spec's
 /// own list the same way. The client never sends `infrastructure_cas`:
-/// only the box's provider adds those. A set `exec_enabled`, flat or under
-/// `[io]`, goes on as `io.exec_enabled`, for minimald's exec gate (#4036).
+/// only the box's provider adds those.
 pub(crate) fn take_expanded_sections(spec: &mut mfile::spec::BoxSpec, expanded: &toml::Table) {
     spec.trusted_cas = mfile::expand::trusted_ca_pems(expanded).map(|pems| {
         pems.into_iter()
@@ -4552,22 +4551,6 @@ pub(crate) fn take_expanded_sections(spec: &mut mfile::spec::BoxSpec, expanded: 
                 spec.kept_keys.remove(key);
             }
         }
-    }
-    // #4036: `io.exec_enabled`, which minimald's exec gate reads from the
-    // stored spec (BOX-153), flat or under `[io]`. A set value replaces any
-    // the spec carries, since the expansion is the entry as written. An
-    // unset one leaves the spec as it is.
-    let exec_enabled = expanded.get("exec_enabled").or_else(|| {
-        expanded
-            .get("io")
-            .and_then(toml::Value::as_table)
-            .and_then(|io| io.get("exec_enabled"))
-    });
-    if let Some(value) = exec_enabled {
-        spec.kept_keys.insert(
-            "io.exec_enabled".to_owned(),
-            mfile::spec::StoredExport(value.clone()),
-        );
     }
     // Counts only: `env_vars` carries loadout variable values.
     let count = |key: &str| match expanded.get(key) {

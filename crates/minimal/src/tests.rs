@@ -30370,19 +30370,33 @@ fn no_project_box_trusts_client_and_loadout_cas() {
 // the stored spec the start sends as `io.exec_enabled`, the key minimald's
 // exec gate reads (`stored_spec_disables_exec`, BOX-153). So
 // `exec_enabled = false` stops `min box exec` on the session box. An entry
-// that does not set it sends none, and exec stays allowed.
+// that does not set it sends none, and exec stays allowed. When one layer
+// sets it flat and a later one under `[io]`, the later layer's value wins,
+// so a `[defaults] exec_enabled = true` cannot reopen exec on an entry
+// that disables it.
 #[tokio::test]
 async fn a_session_stores_exec_enabled_for_the_exec_gate() {
-    for (body, stored) in [
-        ("exec_enabled = false", Some(false)),
-        ("[sessions.dev.io]\nexec_enabled = false", Some(false)),
-        ("exec_enabled = true", Some(true)),
-        ("", None),
+    for (defaults, body, stored) in [
+        ("", "exec_enabled = false", Some(false)),
+        ("", "[sessions.dev.io]\nexec_enabled = false", Some(false)),
+        ("", "exec_enabled = true", Some(true)),
+        ("", "", None),
+        (
+            "exec_enabled = true",
+            "[sessions.dev.io]\nexec_enabled = false",
+            Some(false),
+        ),
+        (
+            "[defaults.io]\nexec_enabled = false",
+            "exec_enabled = true",
+            Some(true),
+        ),
+        ("exec_enabled = false", "", Some(false)),
     ] {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(
             project.path().join(mfile::MFILE_NAME),
-            format!("[sessions.dev]\npackages = [\"bash\"]\n{body}\n"),
+            format!("[defaults]\n{defaults}\n[sessions.dev]\npackages = [\"bash\"]\n{body}\n"),
         )
         .unwrap();
         let root = camino::Utf8Path::from_path(project.path()).unwrap();
@@ -30402,7 +30416,7 @@ async fn a_session_stores_exec_enabled_for_the_exec_gate() {
                 .and_then(|io| io.get("exec_enabled"))
                 .and_then(serde_json_lenient::Value::as_bool),
             stored,
-            "{body:?}: {sent}"
+            "{defaults:?} / {body:?}: {sent}"
         );
         // The stored spec reads back, as the daemon and `min box spec` read it.
         let read: mfile::spec::BoxSpec =
@@ -30412,7 +30426,7 @@ async fn a_session_stores_exec_enabled_for_the_exec_gate() {
                 .get("io.exec_enabled")
                 .and_then(|kept| kept.0.as_bool()),
             stored,
-            "{body:?}"
+            "{defaults:?} / {body:?}"
         );
     }
 }

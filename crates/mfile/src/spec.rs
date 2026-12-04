@@ -380,6 +380,16 @@ impl BoxSpec {
             .filter(|(_, ranking)| ranking.is_some())
             .and_then(|(t, _)| crate::expand::trusted_ca_pems(t))
             .map(|pems| pems.into_iter().map(|pem| SpecCa { pem }).collect());
+        // #4036: `exec_enabled`, written flat or under `[io]`, for
+        // minimald's exec gate (BOX-153). The form the later layer set
+        // wins, so an entry's `[io] exec_enabled = false` holds over a
+        // `[defaults] exec_enabled = true`.
+        let mut kept_keys = std::collections::BTreeMap::new();
+        if let Some(value) =
+            extra.and_then(|(t, ranking)| later_value(t, ranking, "exec_enabled", "io"))
+        {
+            kept_keys.insert("io.exec_enabled".to_owned(), StoredExport(value.clone()));
+        }
         let mut seen = std::collections::BTreeSet::new();
         let packages = packages
             .iter()
@@ -409,7 +419,7 @@ impl BoxSpec {
             file_exports,
             trusted_cas,
             infrastructure_cas: None,
-            kept_keys: std::collections::BTreeMap::new(),
+            kept_keys,
         }
     }
 
