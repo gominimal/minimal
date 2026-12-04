@@ -2333,11 +2333,15 @@ pub(crate) mod linux {
                          the key\n\
                          # of Minimal's encrypted file store. The record names the group and \
                          who was\n\
-                         # added, one pair per line, so --undo takes back only those.\n\
-                         usermod -aG '{group}' '{operator}'\n\
-                         mkdir -p /var/lib/minimal\n\
-                         grep -qxF '{group} {operator}' {TPM_GROUP_RECORD} 2>/dev/null || \
-                         printf '%s\\n' '{group} {operator}' >> {TPM_GROUP_RECORD}\n"
+                         # added, one pair per line, so --undo takes back only those. A\n\
+                         # membership that is there already is not the step's, and is not\n\
+                         # recorded.\n\
+                         if ! id -nG '{operator}' | tr ' ' '\\n' | grep -qxF '{group}' ; then\n\
+                         \x20 usermod -aG '{group}' '{operator}'\n\
+                         \x20 mkdir -p /var/lib/minimal\n\
+                         \x20 grep -qxF '{group} {operator}' {TPM_GROUP_RECORD} 2>/dev/null || \
+                         printf '%s\\n' '{group} {operator}' >> {TPM_GROUP_RECORD}\n\
+                         fi\n"
                     ),
                 ))
             }
@@ -5318,13 +5322,16 @@ mod tests {
         let script = missing.script.unwrap();
         assert!(
             script.ends_with(
-                "usermod -aG 'tpmusers' 'alice'\n\
-                 mkdir -p /var/lib/minimal\n\
-                 grep -qxF 'tpmusers alice' /var/lib/minimal/finalize-install-tpm-group \
+                "if ! id -nG 'alice' | tr ' ' '\\n' | grep -qxF 'tpmusers' ; then\n\
+                 \x20 usermod -aG 'tpmusers' 'alice'\n\
+                 \x20 mkdir -p /var/lib/minimal\n\
+                 \x20 grep -qxF 'tpmusers alice' /var/lib/minimal/finalize-install-tpm-group \
                  2>/dev/null || printf '%s\\n' 'tpmusers alice' >> \
-                 /var/lib/minimal/finalize-install-tpm-group\n"
+                 /var/lib/minimal/finalize-install-tpm-group\n\
+                 fi\n"
             ),
-            "the step names the device's own group, and appends its record: {script}"
+            "the step names the device's own group, and records only a membership it adds: \
+             {script}"
         );
 
         let cause = |item: Option<Item>| {
