@@ -875,8 +875,12 @@ export RUST_LOG="${RUST_LOG:-warn,minimald::exec=info}"
 # the RUST_LOG minvmd was started with — so the listen path's debug records
 # (plan, watcher start, sockets seen, verdicts, admissions) must ride this
 # default to reach the guest at all. Widened only when nothing was set by hand.
+# `minimald::guest=info` carries the line naming the CA file the guest's
+# TLS clients read, which the lifecycle proof checks.
+E2E_GUEST_INFO=""
 if [ -n "${E2E_VM:-}" ] && [ "$RUST_LOG" = "warn,minimald::exec=info" ]; then
-  export RUST_LOG="$RUST_LOG,minimald::net::listeners=debug,minimald::net::provider=debug,minimald::box_runtime=debug"
+  export RUST_LOG="$RUST_LOG,minimald::net::listeners=debug,minimald::net::provider=debug,minimald::box_runtime=debug,minimald::guest=info"
+  E2E_GUEST_INFO=1
 fi
 
 # Millisecond clock: GNU date on Linux; macOS `date` has no %N, use perl.
@@ -1819,8 +1823,12 @@ if [ -n "$E2E_VM" ]; then
     *"read their CA file /etc/ssl/certs/ca-certificates.crt"*)
       echo "guest trust: the guest's TLS clients read /etc/ssl/certs/ca-certificates.crt" ;;
     "")
-      echo "::error::the boot log has no line naming the CA file the guest's TLS clients read"
-      fail ;;
+      if [ -n "$E2E_GUEST_INFO" ]; then
+        echo "::error::the boot log has no line naming the CA file the guest's TLS clients read"
+        fail
+      else
+        echo "guest trust: not checked, RUST_LOG was set by hand and may leave out minimald::guest=info"
+      fi ;;
     *)
       echo "::error::the guest's TLS clients read another CA file than the bundle the trust store writes: $probe_line"
       fail ;;
