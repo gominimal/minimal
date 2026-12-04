@@ -35,10 +35,6 @@ loadout_mode = "sealed"
 - `constraints` is what an entry of the type cannot change. Here no entry can
   set `loadout_mode` to `open`.
 
-This release checks only a `loadout_mode` constraint against an entry. A type
-can constrain other keys, and `min type show` lists those constraints, but an
-entry that breaks one is not refused yet
-([#3295](https://github.com/gominimal/minimal/issues/3295)).
 
 Check the type:
 
@@ -89,12 +85,10 @@ its chain:
 |---|---|
 | `session` | `min session start <entry>` or `min box start <entry>` |
 | `task` | `min task run <entry>` or `min box start <entry>` |
-| `agent`, `service` | Nothing yet: `min box start` refuses the entry ([#3197](https://github.com/gominimal/minimal/issues/3197)) |
-| `build`, `container-build` | Nothing yet: `min box start` refuses the entry |
+| `agent`, `service`, `build`, `container-build` | Nothing: `min box start` refuses the entry |
 
-A type whose root is `task` cannot set `env_vars` or `patches` in its
-`defaults` yet. Set them on the entry
-([#4031](https://github.com/gominimal/minimal/issues/4031)).
+An entry of a type whose root is `task` takes `env_vars` and `patches` from
+the entry, not from the type's `defaults`.
 
 The [`[box_types.<name>]` reference](../reference/minimal-dot-toml.md#box-types)
 lists every key and rule.

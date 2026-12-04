@@ -355,19 +355,13 @@ A session entry applies these keys:
 | `timeout` | How long the box runs before Minimal ends it. See [`timeout`](#timeout). It applies only with `lifetime = "until_complete"` |
 | `network` | The box's network mode and its egress and ingress rules. See [`[defaults]`](#defaults) |
 | `secrets` | Variables whose sealed values come from the credential broker or your secret store. See [`min secret`](./cli-min.md#secret-set-secret-list-and-secret-rm) |
+| `exec_enabled` | `false` stops `min box exec` from running a command in the box. It can also go under `[io]` |
 | `file_exports` | Paths in the project, such as `coverage/report.html`, that Minimal copies back from the box when an attach sees the box end. A path cannot leave the project |
 
 A session box always has a terminal, and its first process is its login
 shell. So a session ignores the action keys of a task, such as `exec` and
 `bash`, and the other keys that only a [task](./tasks.md) reads.
 
-A session entry also accepts these keys, but this release does not apply them
-to a session box: `exec_enabled`, `nesting`, `volumes`, `file_imports`,
-`github_imports`, `otel`, `on_oom`, `restart` and the `[machine]` table. So
-`exec_enabled = false` does not stop `min box exec` on a session box. A
-session start does not refuse such a key yet
-([#4036](https://github.com/gominimal/minimal/issues/4036)), and nothing warns
-about it ([#4035](https://github.com/gominimal/minimal/issues/4035)).
 `min box spec <name>` shows every value of the entry and the layer that set
 it.
 
@@ -506,7 +500,7 @@ load with exit code 3:
 |---|---|
 | `extends` | Names the type this type builds on, a built-in type or another project type. Required |
 | `defaults` | Settings that every entry of the type gets, as a layer below the entry. An entry's own key wins over a default |
-| `constraints` | Values that an entry of the type must keep. A list admits each of its items, a table constrains each of its own keys, and any other value admits only itself |
+| `constraints` | The `loadout_mode` values that an entry of the type can have: one value, or a list of the values it admits |
 | `description` | Prose for people. No command reads it |
 
 Each project type reaches a built-in type through its chain of `extends`:
@@ -519,12 +513,9 @@ it, in these cases:
 - A key has the wrong shape.
 - Its constraint widens what the type it extends constrains.
 
-A constraint only narrows. It sets nothing, so it never adds a package or an
-egress rule. This release checks only a `loadout_mode` constraint against an
-entry. An entry whose `loadout_mode` falls outside it fails with exit code 3.
-The error names the key and the values the type admits. An entry that
-breaks a constraint on any other key is not refused yet
-([#3295](https://github.com/gominimal/minimal/issues/3295)).
+A constraint only narrows, and it sets nothing. An entry whose `loadout_mode`
+falls outside its type's constraint fails with exit code 3. The error names
+the key and the values the type admits.
 `[defaults.<type>]` applies to every entry of a type too, as `[defaults.session]`
 does for sessions.
 
@@ -536,13 +527,10 @@ depends on its type's built-in root:
 - A type whose root is `session` starts with `min session start <entry>` or
   `min box start <entry>`.
 - A type whose root is `task` runs with `min task run <entry>` or
-  `min box start <entry>`. Its `defaults` cannot set `env_vars` or `patches`
-  yet: set them on the entry
-  ([#4031](https://github.com/gominimal/minimal/issues/4031)).
-- A type whose root is `agent` or `service` cannot start yet, and
-  `min box start` refuses its entries
-  ([#3197](https://github.com/gominimal/minimal/issues/3197)). Nor can a
-  type whose root is `build` or `container-build`.
+  `min box start <entry>`. Its entries take `env_vars` and `patches` from the
+  entry, not from the type's `defaults`.
+- `min box start` refuses an entry whose type's root is `agent`, `service`,
+  `build` or `container-build`.
 
 `min type list` lists the types the project can use, and `min type show
 <name>` shows one type's chain, defaults and constraints. `min box spec
