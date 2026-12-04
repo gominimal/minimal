@@ -164,8 +164,41 @@ impl HostCaResolver {
                 ));
             }
         }
-        std::fs::read(&real).map_err(|e| format!("{}: {e}", real.display()))
+        read_ca_file(&real).map_err(|e| format!("{}: {e}", real.display()))
     }
+}
+
+/// The most a CA file may hold: far more than any CA bundle.
+const MAX_CA_FILE: u64 = 16 * 1024 * 1024;
+
+/// Reads the CA file at `path`, which must be a regular file of at most
+/// [`MAX_CA_FILE`] bytes. A device is never opened, since opening one can
+/// act on it, and the open does not block, so a FIFO cannot stall `min`.
+fn read_ca_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let refused = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, why);
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(refused("not a regular file"));
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(refused("not a regular file"));
+    }
+    let too_large = || refused("larger than 16 MiB, more than any CA bundle holds");
+    if meta.len() > MAX_CA_FILE {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CA_FILE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CA_FILE {
+        return Err(too_large());
+    }
+    Ok(bytes)
 }
 
 /// Whether `layer` is a table of the project's `minimal.toml`.
@@ -394,6 +427,29 @@ mod tests {
     use super::test_certs::{intermediate, root};
     use super::*;
     use bep::store::MemoryCertificates;
+
+    /// A CA file that is a FIFO, or larger than any bundle, is refused
+    /// without blocking, and a small regular file is read.
+    #[test]
+    fn a_ca_file_that_is_not_a_small_regular_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        assert_eq!(
+            read_ca_file(&fifo).unwrap_err().to_string(),
+            "not a regular file"
+        );
+        let big = dir.path().join("big.pem");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_CA_FILE + 1)
+            .unwrap();
+        let err = read_ca_file(&big).unwrap_err().to_string();
+        assert!(err.contains("16 MiB"), "{err}");
+        let small = dir.path().join("ca.pem");
+        std::fs::write(&small, b"x").unwrap();
+        assert_eq!(read_ca_file(&small).unwrap(), b"x");
+    }
 
     fn now() -> i64 {
         std::time::SystemTime::now()
