@@ -497,10 +497,11 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   - WHEN `min task run <entry>`, `min box run <entry>` or `min box start <entry>` runs an entry whose project Box Type's defaults set `packages` THE SYSTEM SHALL send those packages with the box's entry, as BOX-064 unions them.
     tier:   T0
     verify: cargo nextest run -p minimal task_type_entry_run_takes_its_type_network
-  - IF `min task run`, `min box run` or `min box start` names an entry whose type's built-in root is `task`, and its own table, `[defaults.<type>]` or the defaults of a project Box Type in its type chain set a `network` key other than `mode`, `egress`, `vpn_network_names` and `uses`, THEN THE SYSTEM SHALL fail with exit 3, name the key and the first such table, most specific first, and create nothing.
+  - IF `min task run`, `min box run` or `min box start` names an entry whose type's built-in root is `task`, and its own table, `[defaults.<type>]`, `[defaults]` or the defaults of a project Box Type in its type chain set a `network` key other than `mode`, `egress`, `vpn_network_names` and `uses`, THEN THE SYSTEM SHALL fail with exit 3, name the key and the first such table, most specific first, and create nothing.
     tier:   T0
     verify: cargo nextest run -p minimal task_type_entry_run_refuses_an_unapplied_type_network_key
-    <!-- unwanted; architecture.md line 1443 and gominimal/minimal#3671: a task box applies only those keys today, so another key the entry expands from is refused rather than dropped. `[defaults]` applies to every box and stays out of the refusal until #3671 -->
+    verify: cargo nextest run -p minimal task_box_network_refuses_a_network_key_a_task_does_not_apply
+    <!-- unwanted; architecture.md line 1443 and gominimal/minimal#3671: a task box applies only those keys today, so another key the entry expands from is refused rather than dropped. `[defaults]` is a layer of every entry (architecture.md line 1408), and a key meant for sessions only belongs in `[defaults.session]` (line 1409) -->
   - IF `min task run` or `min box run` names an entry of a `[box_types]` type, and a `[box_types]` type does not resolve, THEN THE SYSTEM SHALL fail with exit 3 and the first such error, as BCLI-089 states for a start, and create nothing.
     tier:   T0
     verify: cargo nextest run -p minimal task_type_entry_run_refuses_a_broken_box_type

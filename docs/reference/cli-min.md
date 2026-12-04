@@ -403,9 +403,11 @@ A task is a `[tasks.<name>]` entry, or a `[boxes.<name>]` entry whose type is
 `packages` of the `defaults` of the entry's type and of each type it
 extends. Of their `network` keys, the box applies `mode`, `egress`,
 `vpn_network_names` and `uses`. Any other `network` key, such as `quic443`
-or `ingress`, in the entry, in `[defaults.<type>]` or in the `defaults` of
-one of those types refuses the run with exit code 3, and the refusal names
-the table that sets it. A `[box_types]` type that does not resolve refuses the run of an entry of any other
+or `ingress`, in the entry, in `[defaults.<type>]`, in `[defaults]` or in
+the `defaults` of one of those types refuses the run with exit code 3, and
+the refusal names the table that sets it. This holds for a `[tasks.<name>]`
+entry too. Put a `network` key meant only for sessions in
+`[defaults.session]`. A `[box_types]` type that does not resolve refuses the run of an entry of any other
 `[box_types]` type with exit code 3. The command exits with the task's exit
 code. The task runs without a
 terminal. Its stdin, stdout and stderr are the command's. The box takes the

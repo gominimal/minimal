@@ -3439,15 +3439,20 @@ mod tests {
     }
 
     /// BCLI-024, gominimal/arch#200: `min task run --network none` clears
-    /// the egress and the ingress that the task inherits, as a session
-    /// start does, and is not refused. An egress flag on a `none` box is
-    /// still refused (NET-065).
+    /// the egress that the task inherits, as a session start does, and is
+    /// not refused. A task box applies no file ingress: `ingress` in any of
+    /// its layers, `[defaults]` included, refuses the run (BCLI-090). An
+    /// egress flag on a `none` box is still refused (NET-065).
     #[test]
     fn network_none_flag_drops_file_egress_and_ingress_on_task_run() {
+        let (_dir, with_ingress) = project_with(
+            "[defaults.network]\ningress = [{ port = 8080 }]\n\n[tasks.build]\nexec = 'true'\n",
+        );
+        box_network(&with_ingress, "build", None, &crate::EgressArgs::default())
+            .expect_err("a task box applies no [defaults] ingress");
         let (_dir, project) = project_with(
             "[defaults.network]\nmode = \"own_ip\"\n\
-             egress = { allow_dns_hosts = [\"a.example\"] }\n\
-             ingress = [{ port = 8080 }]\n\n\
+             egress = { allow_dns_hosts = [\"a.example\"] }\n\n\
              [tasks.build]\nexec = 'true'\n",
         );
         let net = box_network(&project, "build", None, &crate::EgressArgs::default())
@@ -3970,11 +3975,9 @@ mod tests {
         );
 
         // The keys a task box applies, flat egress spellings included, run.
-        // The `lint` task runs with `[defaults.network] quic443 = "block"`
-        // dropped. That is the known gap of #3671, not a key correctly
-        // left out.
+        // A session-only key in `[defaults.session]` is no layer of a task.
         let (_dir, applied) = project_with(
-            "[defaults.network]\nquic443 = \"block\"\n\n\
+            "[defaults.session.network]\nquic443 = \"block\"\n\n\
              [tasks.build]\nexec = 'true'\n\n\
              [tasks.build.network]\nmode = \"own_ip\"\n\
              egress_allow_dns = [\"build.example\"]\n\n\
@@ -3983,7 +3986,28 @@ mod tests {
         box_network(&applied, "build", None, &crate::EgressArgs::default())
             .expect("mode and egress are applied");
         box_network(&applied, "lint", None, &crate::EgressArgs::default())
-            .expect("a [defaults] key does not refuse a task");
+            .expect("a [defaults.session] key does not refuse a task");
+
+        // `[defaults]` is a layer of every entry, a task's included, so its
+        // unapplied key refuses the run with exit 3 and names `[defaults]`.
+        let (_dir, defaults) = project_with(
+            "[defaults.network]\nquic443 = \"block\"\n\n[tasks.lint]\nexec = 'true'\n",
+        );
+        let refusal = box_network(&defaults, "lint", None, &crate::EgressArgs::default())
+            .expect_err("a [defaults] key refuses a task");
+        assert!(
+            refusal
+                .downcast_ref::<crate::TaskNetworkUnapplied>()
+                .is_some(),
+            "{refusal:#}"
+        );
+        assert_eq!(crate::TaskNetworkUnapplied::EXIT_CODE, 3);
+        assert_eq!(
+            refusal.to_string(),
+            "[defaults] in minimal.toml sets network.quic443, which is not applied to a \
+             task box. Remove network.quic443 from [defaults], and set it with \
+             `min task run --quic443 block lint`."
+        );
     }
 
     /// arch#166: a list egress flag adds to the file's list, the file's
