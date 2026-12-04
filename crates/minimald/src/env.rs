@@ -4675,7 +4675,7 @@ exit $rc
         };
         assert_eq!(code, 0, "help should exit 0, got: {stdout} {stderr}");
         assert!(
-            stdout.contains("Usage: min package patched-build <package name>"),
+            stdout.contains("Usage: min package patched-build <pkg>"),
             "help should print usage on stdout, got: {stdout}"
         );
         assert!(
@@ -4699,7 +4699,7 @@ exit $rc
             };
             assert_eq!(code, 1, "`{args}` should exit 1, got: {stdout} {stderr}");
             assert!(
-                stderr.contains("Usage: min package patched-build <package name>"),
+                stderr.contains("Usage: min package patched-build <pkg>"),
                 "`{args}` should print usage, got: {stderr}"
             );
             assert!(
@@ -4767,60 +4767,75 @@ exit $rc
         install_min_helpers(rootfs).unwrap();
 
         for (args, code, stream, usage) in [
-            ("--help", 0, "stdout", "Usage: min <subcommand>"),
-            ("-h", 0, "stdout", "Usage: min <subcommand>"),
-            ("help", 0, "stdout", "Usage: min <subcommand>"),
+            ("--help", 0, "stdout", "Usage: min <command> [args]"),
+            ("-h", 0, "stdout", "Usage: min <command> [args]"),
+            ("help", 0, "stdout", "Usage: min <command> [args]"),
             (
                 "package --help",
                 0,
                 "stdout",
-                "Usage: min package <subcommand>",
+                "Usage: min package <command> [args]",
             ),
-            ("package -h", 0, "stdout", "Usage: min package <subcommand>"),
+            (
+                "package -h",
+                0,
+                "stdout",
+                "Usage: min package <command> [args]",
+            ),
             (
                 "package help",
                 0,
                 "stdout",
-                "Usage: min package <subcommand>",
+                "Usage: min package <command> [args]",
             ),
-            ("pkg --help", 0, "stdout", "Usage: min package <subcommand>"),
+            (
+                "pkg --help",
+                0,
+                "stdout",
+                "Usage: min package <command> [args]",
+            ),
             (
                 "task --help",
                 0,
                 "stdout",
-                "Usage: min task run <task name>",
+                "Usage: min task <command> [args]",
             ),
-            ("net --help", 0, "stdout", "Usage: min net expose <port>"),
+            ("net --help", 0, "stdout", "Usage: min net <command> [args]"),
             (
                 "add --help",
                 0,
                 "stdout",
-                "Usage: min add [--box|--build|--runtime] <packages>",
+                "Usage: min add [--box|--build|--runtime] <pkg>...",
             ),
             (
                 "add -h",
                 0,
                 "stdout",
-                "Usage: min add [--box|--build|--runtime] <packages>",
+                "Usage: min add [--box|--build|--runtime] <pkg>...",
             ),
             (
                 "add --build --help",
                 0,
                 "stdout",
-                "Usage: min add [--box|--build|--runtime] <packages>",
+                "Usage: min add [--box|--build|--runtime] <pkg>...",
             ),
             (
                 "add jq --help",
                 0,
                 "stdout",
-                "Usage: min add [--box|--build|--runtime] <packages>",
+                "Usage: min add [--box|--build|--runtime] <pkg>...",
             ),
-            ("run --help", 0, "stdout", "Usage: min task run <task name>"),
+            (
+                "run --help",
+                0,
+                "stdout",
+                "Usage: min task run <task> [args]",
+            ),
             (
                 "task run --help",
                 0,
                 "stdout",
-                "Usage: min task run <task name>",
+                "Usage: min task run <task> [args]",
             ),
             (
                 "search --help",
@@ -4838,58 +4853,78 @@ exit $rc
                 "package build --help",
                 0,
                 "stdout",
-                "Usage: min package build <packages>",
+                "Usage: min package build [--rebuild] [--verbose] <pkg>...",
             ),
             (
                 "package build foo --help",
                 0,
                 "stdout",
-                "Usage: min package build <packages>",
+                "Usage: min package build [--rebuild] [--verbose] <pkg>...",
             ),
             (
                 "package patched-build --help",
                 0,
                 "stdout",
-                "Usage: min package patched-build <package name>",
+                "Usage: min package patched-build <pkg>",
             ),
-            ("check --help", 0, "stdout", "Usage: min check"),
-            ("check foo --help", 0, "stdout", "Usage: min check"),
+            (
+                "check --help",
+                0,
+                "stdout",
+                "Usage: min check [--fix] [--packages] [--stacks] [<name>...]",
+            ),
+            (
+                "check foo --help",
+                0,
+                "stdout",
+                "Usage: min check [--fix] [--packages] [--stacks] [<name>...]",
+            ),
             (
                 "materialize --help",
                 0,
                 "stdout",
-                "Usage: min materialize --output <path> [--arch <arch>] <output name>",
+                "Usage: min materialize -o <path> [--arch <arch>] <output>",
             ),
             (
                 "materialize --output x --help",
                 0,
                 "stdout",
-                "Usage: min materialize --output <path> [--arch <arch>] <output name>",
+                "Usage: min materialize -o <path> [--arch <arch>] <output>",
             ),
             (
                 "materialize --arch x86_64 --help",
                 0,
                 "stdout",
-                "Usage: min materialize --output <path> [--arch <arch>] <output name>",
+                "Usage: min materialize -o <path> [--arch <arch>] <output>",
             ),
             (
                 "net expose --help",
                 0,
                 "stdout",
-                "Usage: min net expose <port>",
+                "Usage: min net expose [--public] <port>",
             ),
-            ("package", 1, "stderr", "Usage: min package <subcommand>"),
-            ("task", 1, "stderr", "Usage: min task run <task name>"),
-            ("net", 1, "stderr", "Usage: min net expose <port>"),
-            ("bogus", 1, "stderr", "Usage: min <subcommand>"),
+            (
+                "package",
+                1,
+                "stderr",
+                "Usage: min package <command> [args]",
+            ),
+            ("task", 1, "stderr", "Usage: min task <command> [args]"),
+            ("net", 1, "stderr", "Usage: min net <command> [args]"),
+            ("bogus", 1, "stderr", "Usage: min <command> [args]"),
             (
                 "package bogus",
                 1,
                 "stderr",
-                "Usage: min package <subcommand>",
+                "Usage: min package <command> [args]",
             ),
-            ("task bogus", 1, "stderr", "Usage: min task run <task name>"),
-            ("net bogus", 1, "stderr", "Usage: min net expose <port>"),
+            (
+                "task bogus",
+                1,
+                "stderr",
+                "Usage: min task <command> [args]",
+            ),
+            ("net bogus", 1, "stderr", "Usage: min net <command> [args]"),
         ] {
             let Some((stdout, stderr, exit)) = run_min_command(rootfs, args) else {
                 return;
@@ -4914,6 +4949,63 @@ exit $rc
             assert!(
                 !stdout.contains("RPC-CALLED") && !stderr.contains("RPC-CALLED"),
                 "`{args}` must not reach the daemon, got: {stdout} {stderr}"
+            );
+        }
+    }
+
+    /// `min --help` opens with the usage line and groups the commands
+    /// under Packages, Project and Network. Each command's own help ends
+    /// with an example. None of them contacts the daemon.
+    #[test]
+    fn help_is_grouped_and_each_command_has_an_example() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path();
+        install_min_helpers(rootfs).unwrap();
+
+        let Some((stdout, stderr, code)) = run_min_command(rootfs, "--help") else {
+            return;
+        };
+        assert_eq!(code, 0, "{stdout} {stderr}");
+        assert_eq!(stdout.lines().next(), Some("Usage: min <command> [args]"));
+        for heading in ["Packages:", "Project:", "Network:"] {
+            assert!(
+                stdout.lines().any(|l| l == heading),
+                "no `{heading}` heading in: {stdout}"
+            );
+        }
+        assert!(
+            stdout.contains("min pkg, min run and min search are short forms."),
+            "got: {stdout}"
+        );
+
+        for args in [
+            "add --help",
+            "package --help",
+            "package search --help",
+            "package build --help",
+            "package patched-build --help",
+            "task --help",
+            "task run --help",
+            "check --help",
+            "materialize --help",
+            "net --help",
+            "net expose --help",
+        ] {
+            let Some((stdout, stderr, code)) = run_min_command(rootfs, args) else {
+                return;
+            };
+            assert_eq!(code, 0, "`{args}`: {stdout} {stderr}");
+            assert!(
+                stdout.starts_with("Usage: min "),
+                "`{args}` should open with its usage line, got: {stdout}"
+            );
+            assert!(
+                stdout.contains("\nExample:\n  min "),
+                "`{args}` should give an example, got: {stdout}"
+            );
+            assert!(
+                !stderr.contains("RPC-CALLED"),
+                "`{args}` must not reach the daemon, got: {stderr}"
             );
         }
     }
