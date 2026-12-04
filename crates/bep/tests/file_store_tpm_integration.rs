@@ -7,9 +7,21 @@
 //! * `the_tpm_seals_the_store_key_and_opens_it_after_a_restart` stores an
 //!   item, and reads it from a second store over the same files, before
 //!   and after the TPM restarts.
-//! * `a_tpm_with_an_owner_password_is_one_minimal_cannot_use` gives the
-//!   TPM an owner password, and checks that a new store keeps its key in a
-//!   file and that a store with a sealed key is refused.
+//! * `a_tpm_with_an_owner_password_is_one_minimal_cannot_use` gives a
+//!   TPM with no persistent storage key an owner password, and checks that
+//!   a new store keeps its key in a file and that a store with a sealed key
+//!   is refused.
+//! * `a_persistent_storage_key_seals_the_store_key_with_an_owner_password`
+//!   puts a storage key at the persistent handle, and checks that the key
+//!   is sealed under it, opens after a restart, and still opens and is
+//!   made once the owner hierarchy has a password.
+//! * `a_store_whose_persistent_parent_is_gone_or_changed_is_refused`
+//!   removes the persistent storage key and puts another there, checks
+//!   each refusal and that no key in a file is made, and that the store
+//!   opens again once the same key is back.
+//! * `a_key_sealed_before_its_parent_was_recorded_still_opens` rewrites a
+//!   sealed key in the earlier format, and reads it, also once a
+//!   persistent storage key is there.
 //! * `a_copy_of_the_store_does_not_open_on_another_tpm` reads the same
 //!   files against a second TPM, and checks that the read fails, that the
 //!   key file stays, and that no key in a file is made.
@@ -36,8 +48,30 @@ use bep::file_items::{FILE_KEY_FILE, FileItems, HostKeys, TPM_KEY_FILE, TpmFailu
 use bep::sealed_tpm::HostTpm;
 use bep::secret_items::{Cause, Items as _, Place};
 use tempfile::TempDir;
+use tpm2_protocol::TpmWriter;
+use tpm2_protocol::basic::{TpmHandle, TpmUint16};
+use tpm2_protocol::constant::TPM_MAX_COMMAND_SIZE;
+use tpm2_protocol::data::{
+    Tpm2bEccParameter, TpmAlgId, TpmEccCurve, TpmRc, TpmRcBase, TpmRh, TpmSt, TpmaObject,
+    TpmsAuthCommand, TpmsEccParms, TpmsEccPoint, TpmtPublic, TpmtSymDefObject, TpmuPublicId,
+    TpmuPublicParms, TpmuSymKeyBits, TpmuSymMode,
+};
+use tpm2_protocol::frame::{
+    TpmCreatePrimaryCommand, TpmCreatePrimaryResponse, TpmEvictControlCommand,
+    TpmEvictControlResponse, TpmFlushContextCommand, TpmFlushContextResponse, TpmFrame,
+    TpmResponse, TpmUnmarshalBody, tpm_marshal_command,
+};
 
 const ITEM: [(&str, &str); 2] = [("service", "dev.minimal.test"), ("account", "item")];
+
+/// The persistent handle of the owner hierarchy's storage key.
+const PERSISTENT: u32 = bep::sealed_tpm::PERSISTENT_STORAGE;
+
+/// The start of a sealed key in the format that records its parent, and
+/// the byte after it for each parent.
+const MAGIC: &[u8] = b"MINSEAL2";
+const DERIVED: u8 = 0;
+const PERSISTENT_PARENT: u8 = 1;
 
 /// An `swtpm` that only one test uses. Dropping it stops the `swtpm`.
 struct OwnTpm {
@@ -136,6 +170,117 @@ impl OwnTpm {
             header[6..10],
             [0, 0, 0, 0],
             "the TPM did not take the owner password"
+        );
+    }
+
+    /// Runs `command` on this TPM, with the empty password for its first
+    /// handle when `owner` is set, and gives the body of the response.
+    fn run<C: TpmFrame, R: TpmUnmarshalBody>(&self, command: &C, owner: bool) -> R {
+        use std::io::{Read as _, Write as _};
+
+        let sessions = if owner {
+            vec![TpmsAuthCommand {
+                session_handle: TpmHandle::new(TpmRh::Pw.value()),
+                ..TpmsAuthCommand::default()
+            }]
+        } else {
+            Vec::new()
+        };
+        let tag = if owner {
+            TpmSt::Sessions
+        } else {
+            TpmSt::NoSessions
+        };
+        let mut frame = vec![0u8; TPM_MAX_COMMAND_SIZE];
+        let mut writer = TpmWriter::new(&mut frame);
+        tpm_marshal_command(command, tag, &sessions, &mut writer).expect("encode the command");
+        let mut stream =
+            std::net::TcpStream::connect(("localhost", self.port)).expect("connect to swtpm");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(30))))
+            .expect("bound the wait for swtpm");
+        stream
+            .write_all(writer.as_bytes())
+            .expect("send the command");
+        let mut response = vec![0u8; 10];
+        stream.read_exact(&mut response).expect("read the response");
+        let size = u32::from_be_bytes(response[2..6].try_into().unwrap()) as usize;
+        response.resize(size, 0);
+        stream
+            .read_exact(&mut response[10..])
+            .expect("read the response");
+        let response = TpmResponse::cast(&response).expect("a response");
+        let rc = response.rc().expect("a response code");
+        assert_eq!(rc, TpmRc::Fmt0(TpmRcBase::Success), "the TPM refused");
+        response.unmarshal().expect("decode the response")
+    }
+
+    /// Makes a storage key under the owner hierarchy and keeps it at the
+    /// persistent handle, as `systemd` or an administrator does. A key
+    /// made from another `seed` is another key.
+    fn persist_storage_key(&self, seed: u8) {
+        let template = TpmtPublic {
+            object_type: TpmAlgId::Ecc,
+            name_alg: TpmAlgId::Sha256,
+            object_attributes: TpmaObject::FIXED_TPM
+                | TpmaObject::FIXED_PARENT
+                | TpmaObject::SENSITIVE_DATA_ORIGIN
+                | TpmaObject::USER_WITH_AUTH
+                | TpmaObject::NO_DA
+                | TpmaObject::RESTRICTED
+                | TpmaObject::DECRYPT,
+            parameters: TpmuPublicParms::Ecc(TpmsEccParms {
+                symmetric: TpmtSymDefObject {
+                    algorithm: TpmAlgId::Aes,
+                    key_bits: TpmuSymKeyBits::Aes(TpmUint16::new(128)),
+                    mode: TpmuSymMode::Aes(TpmAlgId::Cfb),
+                },
+                curve_id: TpmEccCurve::NistP256,
+                ..TpmsEccParms::default()
+            }),
+            unique: TpmuPublicId::Ecc(TpmsEccPoint {
+                x: Tpm2bEccParameter::try_from(&[seed; 32][..]).unwrap(),
+                y: Tpm2bEccParameter::try_from(&[seed; 32][..]).unwrap(),
+            }),
+            ..TpmtPublic::default()
+        };
+        let made: TpmCreatePrimaryResponse = self.run(
+            &TpmCreatePrimaryCommand {
+                handles: [TpmHandle::new(TpmRh::Owner.value())],
+                in_public: template.into(),
+                ..TpmCreatePrimaryCommand::default()
+            },
+            true,
+        );
+        let [transient] = made.handles;
+        let _: TpmEvictControlResponse = self.run(
+            &TpmEvictControlCommand {
+                handles: [TpmHandle::new(TpmRh::Owner.value()), transient],
+                persistent_handle: TpmHandle::new(PERSISTENT),
+            },
+            true,
+        );
+        let _: TpmFlushContextResponse = self.run(
+            &TpmFlushContextCommand {
+                handles: [],
+                flush_handle: transient,
+            },
+            false,
+        );
+    }
+
+    /// Removes the key at the persistent handle.
+    fn evict_storage_key(&self) {
+        let _: TpmEvictControlResponse = self.run(
+            &TpmEvictControlCommand {
+                handles: [
+                    TpmHandle::new(TpmRh::Owner.value()),
+                    TpmHandle::new(PERSISTENT),
+                ],
+                persistent_handle: TpmHandle::new(PERSISTENT),
+            },
+            true,
         );
     }
 
@@ -369,6 +514,138 @@ fn a_tpm_with_an_owner_password_is_one_minimal_cannot_use() {
         sealed
     );
     assert!(!sealed_before.key_file(FILE_KEY_FILE).exists());
+}
+
+// A TPM that keeps a usable storage key at the persistent handle seals
+// the key under it. Using that key needs no owner authorization, so the
+// store still opens, and a new one is still sealed, once the owner
+// hierarchy has a password.
+#[test]
+#[ignore = "needs swtpm on PATH: run `just test-tpm-seal`"]
+fn a_persistent_storage_key_seals_the_store_key_with_an_owner_password() {
+    let host = Host::new();
+    let tpm = OwnTpm::start(&host.tpm_state("tpm"));
+    tpm.persist_storage_key(1);
+    host.store(&tpm)
+        .store("an item", &ITEM, b"value")
+        .expect("store");
+    let sealed = fs::read(host.key_file(TPM_KEY_FILE)).expect("read the key file");
+    assert!(sealed.starts_with(MAGIC));
+    assert_eq!(sealed[MAGIC.len()], PERSISTENT_PARENT);
+    assert!(!host.key_file(FILE_KEY_FILE).exists());
+
+    // A persistent key stays across a restart, and so does the store.
+    let tpm = tpm.restart();
+    let read = |host: &Host, tpm: &OwnTpm| {
+        host.store(tpm)
+            .lookup(&ITEM)
+            .expect("lookup")
+            .expect("item")
+            .to_vec()
+    };
+    assert_eq!(read(&host, &tpm), b"value");
+
+    tpm.set_owner_password(b"an owner password");
+    assert_eq!(read(&host, &tpm), b"value");
+    let new = Host::new();
+    new.store(&tpm)
+        .store("an item", &ITEM, b"new")
+        .expect("store under the persistent key");
+    assert!(new.key_file(TPM_KEY_FILE).exists());
+    assert!(!new.key_file(FILE_KEY_FILE).exists());
+    assert_eq!(read(&new, &tpm), b"new");
+}
+
+// A store whose persistent parent is gone, or replaced by another key, is
+// refused, keeps its key, and makes no key in a file. It opens again once
+// the same key is back at the handle.
+#[test]
+#[ignore = "needs swtpm on PATH: run `just test-tpm-seal`"]
+fn a_store_whose_persistent_parent_is_gone_or_changed_is_refused() {
+    let host = Host::new();
+    let tpm = OwnTpm::start(&host.tpm_state("tpm"));
+    tpm.persist_storage_key(1);
+    host.store(&tpm)
+        .store("an item", &ITEM, b"value")
+        .expect("store");
+    let key_file = host.key_file(TPM_KEY_FILE);
+    let sealed = fs::read(&key_file).expect("read the key file");
+    let refusal = |why: &str| {
+        format!(
+            "{why}, so the TPM cannot unseal the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key. The store opens again once that storage key is back at its handle. If it does not come back, the items are lost: run `rm '{}'` and `rm -r '{}'`, then `min auth login`, and `min secret set <name>` for each secret",
+            key_file.display(),
+            key_file.display(),
+            host.secrets().display()
+        )
+    };
+    let refused = |host: &Host, tpm: &OwnTpm| match host.store(tpm).lookup(&ITEM) {
+        Err(Cause::Files(detail)) => detail,
+        other => panic!("the store opened, or failed another way: {other:?}"),
+    };
+
+    tpm.evict_storage_key();
+    assert_eq!(
+        refused(&host, &tpm),
+        refusal(
+            "The TPM no longer holds the storage key at handle 0x81000001 that sealed this key"
+        )
+    );
+    assert!(matches!(
+        host.store(&tpm).store("an item", &ITEM, b"other"),
+        Err(Cause::Files(_))
+    ));
+
+    tpm.persist_storage_key(2);
+    assert_eq!(
+        refused(&host, &tpm),
+        refusal(
+            "The TPM holds another storage key at handle 0x81000001 than the one that sealed this key"
+        )
+    );
+    assert_eq!(fs::read(&key_file).expect("read the key file"), sealed);
+    assert!(!host.key_file(FILE_KEY_FILE).exists());
+
+    // The same template under the same owner seed is the same key.
+    tpm.evict_storage_key();
+    tpm.persist_storage_key(1);
+    assert_eq!(
+        host.store(&tpm)
+            .lookup(&ITEM)
+            .expect("lookup")
+            .expect("item")
+            .as_slice(),
+        b"value"
+    );
+}
+
+// A key sealed before the blob recorded its parent is a key under the
+// derived storage key. It opens, also once the TPM keeps a persistent
+// storage key, which a new store would use.
+#[test]
+#[ignore = "needs swtpm on PATH: run `just test-tpm-seal`"]
+fn a_key_sealed_before_its_parent_was_recorded_still_opens() {
+    let host = Host::new();
+    let tpm = OwnTpm::start(&host.tpm_state("tpm"));
+    host.store(&tpm)
+        .store("an item", &ITEM, b"value")
+        .expect("store");
+    let key_file = host.key_file(TPM_KEY_FILE);
+    let sealed = fs::read(&key_file).expect("read the key file");
+    assert!(sealed.starts_with(MAGIC));
+    assert_eq!(sealed[MAGIC.len()], DERIVED);
+    // The earlier format is this one without its first nine bytes.
+    fs::write(&key_file, &sealed[MAGIC.len() + 1..]).expect("write the earlier format");
+
+    let read = || {
+        host.store(&tpm)
+            .lookup(&ITEM)
+            .expect("lookup")
+            .expect("item")
+            .to_vec()
+    };
+    assert_eq!(read(), b"value");
+    tpm.persist_storage_key(1);
+    assert_eq!(read(), b"value");
 }
 
 /// The variable that makes this test binary a writer for

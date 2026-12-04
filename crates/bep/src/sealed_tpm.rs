@@ -7,10 +7,19 @@
 //! system library and no `tpm2-tools` command is involved, so every build
 //! has this backend.
 //!
-//! The key is the data of a sealed data object under the owner hierarchy's
-//! ECC storage key, the parent that the proxy's own TPM keys have
-//! ([`tpm`](crate::tpm)). The object is `fixedTPM` and `fixedParent`, so
-//! only the TPM that made it loads it, and `noDA`. A sealed data object
+//! The key is the data of a sealed data object under a storage key of the
+//! owner hierarchy. The parent is the persistent storage key at
+//! [`PERSISTENT_STORAGE`] when the TPM keeps a usable one there, as a
+//! TPM that `systemd` or an administrator set up does. Otherwise it is the
+//! ECC storage key that Minimal derives with `TPM2_CreatePrimary`, the
+//! parent that the proxy's own TPM keys have ([`tpm`](crate::tpm)). Using
+//! a persistent key takes no owner authorization, so a TPM whose owner
+//! hierarchy has a password still seals and unseals under it. Deriving a
+//! key takes the owner's password, which Minimal does not have. The blob
+//! records which parent sealed the key, and the persistent key's name, so
+//! the key is unsealed under the same parent. The object is `fixedTPM`
+//! and `fixedParent`, so only the TPM that made it loads it, under that
+//! parent alone, and `noDA`. A sealed data object
 //! takes at most [`SEALED_MAX`] bytes, and the key is shorter. Like each
 //! proxy key, it
 //! has its own authorization value of 256 bits, so a member of the group
@@ -40,7 +49,8 @@ use tpm2_protocol::data::{
 use tpm2_protocol::frame::{
     TpmCreateCommand, TpmCreatePrimaryCommand, TpmCreatePrimaryResponse, TpmCreateResponse,
     TpmFlushContextCommand, TpmFlushContextResponse, TpmFrame, TpmLoadCommand, TpmLoadResponse,
-    TpmResponse, TpmUnmarshalBody, TpmUnsealCommand, TpmUnsealResponse, tpm_marshal_command,
+    TpmReadPublicCommand, TpmReadPublicResponse, TpmResponse, TpmUnmarshalBody, TpmUnsealCommand,
+    TpmUnsealResponse, tpm_marshal_command,
 };
 use tpm2_protocol::{TpmMarshal as _, TpmUnmarshal as _, TpmWriter};
 use zeroize::Zeroizing;
@@ -54,6 +64,23 @@ const AUTH_LEN: usize = 32;
 /// The length of the header of a TPM response: its tag, its size and its
 /// response code.
 const HEADER_LEN: usize = 10;
+
+/// The handle of the owner hierarchy's persistent storage key, where the
+/// TCG's provisioning guidance and `systemd` keep it.
+pub const PERSISTENT_STORAGE: u32 = 0x8100_0001;
+
+/// The start of a blob that records its parent. A blob without it is one
+/// that an earlier Minimal sealed under the derived storage key: it starts
+/// with a random authorization value, and its rest does not parse as this
+/// format.
+const BLOB_MAGIC: &[u8; 8] = b"MINSEAL2";
+
+/// The parent of a blob sealed under the derived storage key.
+const PARENT_DERIVED: u8 = 0;
+
+/// The parent of a blob sealed under the persistent storage key. The
+/// key's name follows, as a length of two bytes and the name.
+const PARENT_PERSISTENT: u8 = 1;
 
 /// The TPM of this host.
 #[derive(Debug, Clone)]
@@ -256,6 +283,103 @@ fn storage_template() -> TpmtPublic {
     }
 }
 
+/// Whether `public` is a storage key that the sealed data object can have
+/// as its parent, used with the empty password: a restricted decryption
+/// key of this TPM, with a symmetric AES scheme for its children, that
+/// takes a password and is exempt from dictionary-attack lockout, so a
+/// wrong password never counts toward a lockout.
+fn usable_storage(public: &TpmtPublic) -> bool {
+    let needed = TpmaObject::FIXED_TPM
+        | TpmaObject::FIXED_PARENT
+        | TpmaObject::USER_WITH_AUTH
+        | TpmaObject::NO_DA
+        | TpmaObject::RESTRICTED
+        | TpmaObject::DECRYPT;
+    let symmetric = match &public.parameters {
+        TpmuPublicParms::Ecc(parms) => parms.symmetric.algorithm,
+        TpmuPublicParms::Rsa(parms) => parms.symmetric.algorithm,
+        _ => return false,
+    };
+    public.object_attributes.contains(needed)
+        && !public.object_attributes.contains(TpmaObject::SIGN_ENCRYPT)
+        && symmetric == TpmAlgId::Aes
+}
+
+/// The storage key that seals, or sealed, a key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Parent {
+    /// The key that Minimal derives under the owner hierarchy.
+    Derived,
+    /// The persistent storage key, with its name when it sealed the key.
+    Persistent(Vec<u8>),
+}
+
+/// A sealed key as its file holds it.
+struct Blob<'a> {
+    parent: Parent,
+    auth: &'a [u8],
+    public: TpmtPublic,
+    private: Tpm2bPrivate,
+}
+
+impl<'a> Blob<'a> {
+    /// The blob in `bytes`, in the format that records its parent or in
+    /// the earlier one.
+    fn parse(bytes: &'a [u8]) -> Result<Self, TpmFailure> {
+        if let Some(blob) = bytes
+            .strip_prefix(BLOB_MAGIC.as_slice())
+            .and_then(Self::parse_recorded)
+        {
+            return Ok(blob);
+        }
+        Self::parse_object(Parent::Derived, bytes).ok_or_else(not_a_blob)
+    }
+
+    fn parse_recorded(bytes: &'a [u8]) -> Option<Self> {
+        let (&kind, rest) = bytes.split_first()?;
+        match kind {
+            PARENT_DERIVED => Self::parse_object(Parent::Derived, rest),
+            PARENT_PERSISTENT => {
+                let (name, rest) = take_sized(rest)?;
+                Self::parse_object(Parent::Persistent(name.to_vec()), rest)
+            }
+            _ => None,
+        }
+    }
+
+    /// The authorization value, the public part and the private part.
+    fn parse_object(parent: Parent, bytes: &'a [u8]) -> Option<Self> {
+        let (auth, rest) = bytes.split_at_checked(AUTH_LEN)?;
+        let (public, private) = take_sized(rest)?;
+        let (public, rest) = TpmtPublic::unmarshal(public).ok()?;
+        if !rest.is_empty() {
+            return None;
+        }
+        let private = Tpm2bPrivate::try_from(private).ok()?;
+        Some(Self {
+            parent,
+            auth,
+            public,
+            private,
+        })
+    }
+}
+
+/// A length of two bytes and that many bytes, and what follows them.
+fn take_sized(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, rest) = bytes.split_at_checked(2)?;
+    let len = usize::from(u16::from_be_bytes(len.try_into().ok()?));
+    rest.split_at_checked(len)
+}
+
+/// Appends `bytes` with its length of two bytes.
+fn put_sized(blob: &mut Vec<u8>, bytes: &[u8]) -> Result<(), TpmFailure> {
+    let len = u16::try_from(bytes.len()).ok().ok_or_else(not_a_blob)?;
+    blob.extend_from_slice(&len.to_be_bytes());
+    blob.extend_from_slice(bytes);
+    Ok(())
+}
+
 /// A sealed data object that cannot leave this TPM or its parent.
 fn sealed_template() -> TpmtPublic {
     TpmtPublic {
@@ -271,15 +395,51 @@ fn sealed_template() -> TpmtPublic {
     }
 }
 
-/// A TPM with its storage key loaded. The storage key is flushed when this
-/// drops, because a TPM with no resource manager keeps what a caller
-/// leaves.
+/// A TPM with its storage key loaded. A derived storage key is flushed
+/// when this drops, because a TPM with no resource manager keeps what a
+/// caller leaves. The persistent one stays.
 struct Session {
     tpm: Transport,
     storage: TpmHandle,
+    derived: bool,
+}
+
+/// What the TPM holds at [`PERSISTENT_STORAGE`].
+enum Persistent {
+    /// Nothing.
+    Absent,
+    /// A key with this name, and whether it is a usable storage key
+    /// ([`usable_storage`]).
+    Key { usable: bool, name: Vec<u8> },
+}
+
+/// Reads the public area of what the TPM holds at [`PERSISTENT_STORAGE`].
+fn read_persistent(tpm: &mut Transport) -> Result<Persistent, TpmFailure> {
+    let command = TpmReadPublicCommand {
+        handles: [TpmHandle::new(PERSISTENT_STORAGE)],
+    };
+    let action = "read its persistent storage key";
+    match tpm.answer::<_, TpmReadPublicResponse>(action, &command, None)? {
+        Ok(read) => Ok(Persistent::Key {
+            usable: usable_storage(&read.out_public.inner),
+            name: read.name.to_vec(),
+        }),
+        Err(rc) if rc.base() == TpmRcBase::Handle => Ok(Persistent::Absent),
+        Err(rc) => Err(failed(action, rc)),
+    }
 }
 
 impl Session {
+    /// A session under the persistent storage key.
+    fn persistent(tpm: Transport) -> Self {
+        Self {
+            tpm,
+            storage: TpmHandle::new(PERSISTENT_STORAGE),
+            derived: false,
+        }
+    }
+
+    /// A session under the storage key that Minimal derives.
     fn open(mut tpm: Transport) -> Result<Self, TpmFailure> {
         let command = TpmCreatePrimaryCommand {
             handles: [TpmHandle::new(TpmRh::Owner.value())],
@@ -298,7 +458,11 @@ impl Session {
             Err(rc) => return Err(failed(action, rc)),
         };
         let [storage] = made.handles;
-        Ok(Self { tpm, storage })
+        Ok(Self {
+            tpm,
+            storage,
+            derived: true,
+        })
     }
 
     fn flush(&mut self, handle: TpmHandle) {
@@ -337,7 +501,70 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.flush(self.storage);
+        if self.derived {
+            self.flush(self.storage);
+        }
+    }
+}
+
+/// Whether `rc` refuses the empty password of a key that has another one.
+/// The persistent key is `noDA`, so a TPM answers with
+/// `TPM_RC_BAD_AUTH`.
+fn wrong_password(rc: TpmRc) -> bool {
+    rc.base() == TpmRcBase::BadAuth
+}
+
+impl Session {
+    /// Creates the sealed data object of `key` under this session's
+    /// storage key, or gives the TPM's refusal.
+    fn create(
+        &mut self,
+        auth: &[u8],
+        key: &[u8],
+    ) -> Result<Result<TpmCreateResponse, TpmRc>, TpmFailure> {
+        let command = TpmCreateCommand {
+            handles: [self.storage],
+            in_sensitive: Tpm2bSensitiveCreate::from(TpmsSensitiveCreate {
+                user_auth: Tpm2bAuth::try_from(auth)
+                    .map_err(|err| failed("take the authorization", err))?,
+                data: Tpm2bSensitiveData::try_from(key)
+                    .map_err(|err| failed("take the key", err))?,
+            }),
+            in_public: sealed_template().into(),
+            outside_info: Tpm2bData::default(),
+            creation_pcr: TpmlPcrSelection::default(),
+        };
+        self.tpm.answer(SEAL, &command, Some(&[]))
+    }
+}
+
+const SEAL: &str = "seal the key";
+
+impl HostTpm {
+    /// Seals `key` under the persistent storage key when the TPM keeps a
+    /// usable one, and under the derived one otherwise. A persistent key
+    /// whose password is not empty is passed over.
+    fn create(
+        &self,
+        auth: &[u8],
+        key: &[u8],
+    ) -> Result<(Session, Parent, TpmCreateResponse), TpmFailure> {
+        let mut tpm = Transport::open(&self.tcti)?;
+        if let Persistent::Key { usable: true, name } = read_persistent(&mut tpm)? {
+            let mut session = Session::persistent(tpm);
+            match session.create(auth, key)? {
+                Ok(created) => return Ok((session, Parent::Persistent(name), created)),
+                Err(rc) if wrong_password(rc) => tracing::info!(
+                    "the TPM's persistent storage key has a password, so Minimal derives its own"
+                ),
+                Err(rc) => return Err(failed(SEAL, rc)),
+            }
+            drop(session);
+            tpm = Transport::open(&self.tcti)?;
+        }
+        let mut session = Session::open(tpm)?;
+        let created = session.create(auth, key)?.map_err(|rc| failed(SEAL, rc))?;
+        Ok((session, Parent::Derived, created))
     }
 }
 
@@ -353,20 +580,7 @@ impl TpmSeal for HostTpm {
         getrandom::fill(auth.as_mut())
             .map_err(|err| TpmFailure::Failed(format!("the random source failed: {err}")))?;
 
-        let mut session = Session::open(Transport::open(&self.tcti)?)?;
-        let command = TpmCreateCommand {
-            handles: [session.storage],
-            in_sensitive: Tpm2bSensitiveCreate::from(TpmsSensitiveCreate {
-                user_auth: Tpm2bAuth::try_from(auth.as_slice())
-                    .map_err(|err| failed("take the authorization", err))?,
-                data: Tpm2bSensitiveData::try_from(key)
-                    .map_err(|err| failed("take the key", err))?,
-            }),
-            in_public: sealed_template().into(),
-            outside_info: Tpm2bData::default(),
-            creation_pcr: TpmlPcrSelection::default(),
-        };
-        let created: TpmCreateResponse = session.tpm.run("seal the key", &command, Some(&[]))?;
+        let (mut session, parent, created) = self.create(auth.as_slice(), key)?;
         // The TPM is usable when it also loads and unseals what it made.
         let opened = session.unseal(
             auth.as_slice(),
@@ -386,31 +600,44 @@ impl TpmSeal for HostTpm {
             .inner
             .marshal(&mut writer)
             .map_err(|err| failed("encode the sealed key", err))?;
-        let public = writer.as_bytes();
-        let public_len = u16::try_from(public.len()).ok().ok_or_else(not_a_blob)?;
-        let mut blob = auth.to_vec();
-        blob.extend_from_slice(&public_len.to_be_bytes());
-        blob.extend_from_slice(public);
+        let mut blob = BLOB_MAGIC.to_vec();
+        match &parent {
+            Parent::Derived => blob.push(PARENT_DERIVED),
+            Parent::Persistent(name) => {
+                blob.push(PARENT_PERSISTENT);
+                put_sized(&mut blob, name)?;
+            }
+        }
+        blob.extend_from_slice(auth.as_slice());
+        put_sized(&mut blob, writer.as_bytes())?;
         blob.extend_from_slice(&created.out_private);
         Ok(blob)
     }
 
     fn unseal(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, TpmFailure> {
         // A host with no TPM says so, whatever the file holds.
-        let tpm = Transport::open(&self.tcti)?;
-        let (auth, rest) = blob.split_at_checked(AUTH_LEN).ok_or_else(not_a_blob)?;
-        let (len, rest) = rest.split_at_checked(2).ok_or_else(not_a_blob)?;
-        let len: [u8; 2] = len.try_into().ok().ok_or_else(not_a_blob)?;
-        let len = usize::from(u16::from_be_bytes(len));
-        let (public, private) = rest.split_at_checked(len).ok_or_else(not_a_blob)?;
-        let (public, rest) = TpmtPublic::unmarshal(public).ok().ok_or_else(not_a_blob)?;
-        if !rest.is_empty() {
-            return Err(not_a_blob());
-        }
-        let private = Tpm2bPrivate::try_from(private)
-            .ok()
-            .ok_or_else(not_a_blob)?;
-        Session::open(tpm)?.unseal(auth, public, private)
+        let mut tpm = Transport::open(&self.tcti)?;
+        let blob = Blob::parse(blob)?;
+        let mut session = match &blob.parent {
+            Parent::Derived => Session::open(tpm)?,
+            Parent::Persistent(sealed_by) => {
+                let handle = format!("{PERSISTENT_STORAGE:#010x}");
+                match read_persistent(&mut tpm)? {
+                    Persistent::Key { name, .. } if &name == sealed_by => Session::persistent(tpm),
+                    Persistent::Key { .. } => {
+                        return Err(TpmFailure::Parent(format!(
+                            "The TPM holds another storage key at handle {handle} than the one that sealed this key"
+                        )));
+                    }
+                    Persistent::Absent => {
+                        return Err(TpmFailure::Parent(format!(
+                            "The TPM no longer holds the storage key at handle {handle} that sealed this key"
+                        )));
+                    }
+                }
+            }
+        };
+        session.unseal(blob.auth, blob.public, blob.private)
     }
 }
 
@@ -438,6 +665,89 @@ mod tests {
             device_failure("/dev/tpmrm0", &busy),
             TpmFailure::Failed(_)
         ));
+    }
+
+    /// The parts of a blob after its parent, as every format has them.
+    fn object() -> Vec<u8> {
+        let mut public = [0u8; TPM_MAX_COMMAND_SIZE];
+        let mut writer = TpmWriter::new(&mut public);
+        sealed_template().marshal(&mut writer).unwrap();
+        let mut object = vec![7u8; AUTH_LEN];
+        put_sized(&mut object, writer.as_bytes()).unwrap();
+        object.extend_from_slice(&[0, 3, 1, 2, 3]);
+        object
+    }
+
+    // A blob that an earlier Minimal sealed has no parent recorded, and
+    // its parent is the derived storage key. A blob in this format names
+    // its parent, and the persistent key's name with it.
+    #[test]
+    fn a_blob_names_the_parent_that_sealed_it() {
+        let old = object();
+        let parsed = Blob::parse(&old).unwrap();
+        assert_eq!(parsed.parent, Parent::Derived);
+        assert_eq!(parsed.auth, [7u8; AUTH_LEN]);
+        assert_eq!(parsed.public, sealed_template());
+
+        let mut derived = BLOB_MAGIC.to_vec();
+        derived.push(PARENT_DERIVED);
+        derived.extend_from_slice(&old);
+        assert_eq!(Blob::parse(&derived).unwrap().parent, Parent::Derived);
+
+        let mut persistent = BLOB_MAGIC.to_vec();
+        persistent.push(PARENT_PERSISTENT);
+        put_sized(&mut persistent, b"a name").unwrap();
+        persistent.extend_from_slice(&old);
+        assert_eq!(
+            Blob::parse(&persistent).unwrap().parent,
+            Parent::Persistent(b"a name".to_vec())
+        );
+
+        // An unknown parent, a cut blob and bytes after the public part
+        // are not a blob.
+        let mut unknown = BLOB_MAGIC.to_vec();
+        unknown.push(9);
+        unknown.extend_from_slice(&old);
+        for bytes in [
+            &unknown[..],
+            &persistent[..persistent.len() - old.len() + 10],
+            &old[..AUTH_LEN + 1],
+            &[][..],
+        ] {
+            assert_eq!(Blob::parse(bytes).err(), Some(not_a_blob()));
+        }
+    }
+
+    // The persistent key is a parent only when it is a restricted
+    // decryption key of this TPM that takes the empty password with no
+    // lockout, and has an AES scheme for its children.
+    #[test]
+    fn only_a_storage_key_is_a_usable_parent() {
+        assert!(usable_storage(&storage_template()));
+        let without = |attribute: TpmaObject| {
+            let mut public = storage_template();
+            public.object_attributes &= !attribute;
+            public
+        };
+        for attribute in [
+            TpmaObject::FIXED_TPM,
+            TpmaObject::FIXED_PARENT,
+            TpmaObject::USER_WITH_AUTH,
+            TpmaObject::NO_DA,
+            TpmaObject::RESTRICTED,
+            TpmaObject::DECRYPT,
+        ] {
+            assert!(!usable_storage(&without(attribute)), "{attribute:?}");
+        }
+        let mut signing = storage_template();
+        signing.object_attributes |= TpmaObject::SIGN_ENCRYPT;
+        assert!(!usable_storage(&signing));
+        let mut no_scheme = storage_template();
+        if let TpmuPublicParms::Ecc(parms) = &mut no_scheme.parameters {
+            parms.symmetric.algorithm = TpmAlgId::Null;
+        }
+        assert!(!usable_storage(&no_scheme));
+        assert!(!usable_storage(&sealed_template()));
     }
 
     #[test]

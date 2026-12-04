@@ -171,6 +171,10 @@ pub enum TpmFailure {
     /// The TPM's owner hierarchy has a password, which Minimal does not
     /// have ([`OWNER_PASSWORD`]).
     OwnerPassword,
+    /// The TPM's persistent storage key that sealed the key is gone from
+    /// its handle, or another key is there. The text says why, as the
+    /// first words of a sentence for a person.
+    Parent(String),
     /// A TPM is there and did not do it.
     Failed(String),
 }
@@ -188,7 +192,16 @@ impl TpmFailure {
         match self {
             Self::Absent(why) | Self::Denied(why) => Some(why),
             Self::OwnerPassword => Some(OWNER_PASSWORD),
-            Self::Failed(_) => None,
+            Self::Parent(_) | Self::Failed(_) => None,
+        }
+    }
+
+    /// Why the TPM did not seal or unseal, as words for a person.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Absent(why) | Self::Denied(why) | Self::Parent(why) | Self::Failed(why) => why,
+            Self::OwnerPassword => OWNER_PASSWORD,
         }
     }
 }
@@ -433,7 +446,7 @@ impl<T: TpmSeal> HostKeys<T> {
             }
             Err(TpmFailure::Denied(why)) => {
                 return Err(Cause::Files(format!(
-                    "{why}, and a TPM seals the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key. The store opens again for a program whose user is in the group that owns the TPM device: run `min finalize-install`, then log out and back in, or restart the daemon from a new login",
+                    "{why}, and a TPM seals the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key. The store opens again for a program whose user is in the group that owns the TPM device: run `min finalize-install --tpm`, then log out and back in, or restart the daemon from a new login. The group lets every program you run send the TPM any command, which on a TPM whose owner and lockout hierarchies have no password includes clearing it",
                     path.display()
                 )));
             }
@@ -441,6 +454,14 @@ impl<T: TpmSeal> HostKeys<T> {
                 return Err(Cause::Files(format!(
                     "{OWNER_PASSWORD}, and a TPM seals the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key. The store opens again once the owner hierarchy of the TPM has no password",
                     path.display()
+                )));
+            }
+            Err(TpmFailure::Parent(why)) => {
+                return Err(Cause::Files(format!(
+                    "{why}, so the TPM cannot unseal the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key. The store opens again once that storage key is back at its handle. If it does not come back, the items are lost: run `rm {tpm}` and `rm -r {dir}`, then `min auth login`, and `min secret set <name>` for each secret",
+                    path.display(),
+                    tpm = quoted(&self.tpm_file),
+                    dir = quoted(&self.dir),
                 )));
             }
             Err(TpmFailure::Failed(why)) => {
@@ -502,20 +523,23 @@ impl<T: TpmSeal> HostKeys<T> {
         let key = new_key()?;
         let sealed = match self.tpm.seal(key.as_slice()) {
             Ok(blob) => Some(blob),
-            // A TPM that is there and fails can work at the next call, so
-            // the key does not go to a file in its place.
-            Err(TpmFailure::Failed(why)) => {
-                return Err(Cause::Files(format!(
-                    "the TPM did not seal a key for the encrypted file store: {why}"
-                )));
-            }
-            Err(failure) => {
-                tracing::info!(
-                    why = failure.unusable().unwrap_or_default(),
-                    "no TPM seals the key of the encrypted file store, so the key is in a file"
-                );
-                None
-            }
+            Err(failure) => match failure.unusable() {
+                Some(why) => {
+                    tracing::info!(
+                        why,
+                        "no TPM seals the key of the encrypted file store, so the key is in a file"
+                    );
+                    None
+                }
+                // A TPM that is there and fails can work at the next call,
+                // so the key does not go to a file in its place.
+                None => {
+                    return Err(Cause::Files(format!(
+                        "the TPM did not seal a key for the encrypted file store: {}",
+                        failure.reason()
+                    )));
+                }
+            },
         };
         let text;
         let (path, bytes) = match (decide(None, sealed.is_some()), &sealed) {
@@ -2363,7 +2387,7 @@ mod tests {
         assert_eq!(
             text(denied.lookup(ONE)),
             format!(
-                "This user cannot open the TPM device /dev/tpmrm0, which belongs to another user and group, and a TPM seals the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key. The store opens again for a program whose user is in the group that owns the TPM device: run `min finalize-install`, then log out and back in, or restart the daemon from a new login",
+                "This user cannot open the TPM device /dev/tpmrm0, which belongs to another user and group, and a TPM seals the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key. The store opens again for a program whose user is in the group that owns the TPM device: run `min finalize-install --tpm`, then log out and back in, or restart the daemon from a new login. The group lets every program you run send the TPM any command, which on a TPM whose owner and lockout hierarchies have no password includes clearing it",
                 host.tpm_file().display()
             )
         );
@@ -2373,6 +2397,19 @@ mod tests {
             format!(
                 "The owner hierarchy of this host's TPM has a password, which Minimal does not have, and a TPM seals the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key. The store opens again once the owner hierarchy of the TPM has no password",
                 host.tpm_file().display()
+            )
+        );
+        let moved = host.items(MemoryTpm::failing(TpmFailure::Parent(
+            "The TPM no longer holds the storage key at handle 0x81000001 that sealed this key"
+                .into(),
+        )));
+        assert_eq!(
+            text(moved.lookup(ONE)),
+            format!(
+                "The TPM no longer holds the storage key at handle 0x81000001 that sealed this key, so the TPM cannot unseal the key of the encrypted file store, in {}. Minimal keeps the file and makes no other key. The store opens again once that storage key is back at its handle. If it does not come back, the items are lost: run `rm '{}'` and `rm -r '{}'`, then `min auth login`, and `min secret set <name>` for each secret",
+                host.tpm_file().display(),
+                host.tpm_file().display(),
+                host.secrets().display()
             )
         );
         // A new store keeps its key in a file in both cases.
