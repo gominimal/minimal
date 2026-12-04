@@ -46,10 +46,8 @@ platform from [Install](./install.md).
   update each script and file that reads the old name.
   [Legacy tables](../reference/minimal-dot-toml.md#legacy) lists every older
   spelling that 0.8 still reads.
-- `min init` writes `state_key = "dev"` under `[defaults.task]`, where 0.7
-  wrote it under `[defaults]`. It writes the session's packages under
-  `[defaults.session]`, where 0.7 wrote them under `[session]`. It writes no
-  session entry, so `min session start` uses the implicit `default` entry.
+- `min init` writes the session entry as `[sessions.default]`, which holds the
+  session's packages, and writes no `[boxes]` or `[defaults]` table.
 
 Your boxes from 0.7 stay after the upgrade. They stay stopped until you use
 them. `min box list --all` lists them. `min box attach <box>` starts a box

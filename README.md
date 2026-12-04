@@ -51,7 +51,7 @@ min init
 min session start
 ```
 
-Set these two lines under `[defaults.session]` in `minimal.toml`. Replace the `packages` line that `min init` wrote. `[defaults.session]` applies to every session entry in the file:
+Set these two lines under `[sessions.default]` in `minimal.toml`:
 
 ```toml
 packages = ["base", "git", "gh", "claude"]
