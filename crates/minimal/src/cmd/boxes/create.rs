@@ -2269,13 +2269,14 @@ impl std::fmt::Display for TaskNetworkUnapplied {
 
 impl std::error::Error for TaskNetworkUnapplied {}
 
-/// The keys a session entry accepts but that this release does not apply to
-/// a session box (#4036), each with the table and key that spell it under
-/// a section, when it has one. minimald reads none of them for a session
-/// box, so a session start refuses an entry that sets one, and no key is
-/// accepted in silence. `exec_enabled` is not here: the stored spec
-/// carries it to minimald's exec gate ([`take_expanded_sections`]). The
-/// task path drops the same keys with no refusal, and #4038 tracks it.
+/// The keys that the `minimal.toml` schema names but that are not part of
+/// this release's session box (#4036), each with the table and key that
+/// spell it under a section, when it has one. No part of a session box
+/// applies them, so a session start refuses an entry that sets one, and no
+/// key is accepted in silence (spec 29 BOX-076). `exec_enabled` is not
+/// here: the stored spec carries it to minimald's exec gate
+/// ([`take_expanded_sections`]). The task path drops the same keys with
+/// no refusal, and #4038 tracks it.
 pub(crate) const SESSION_UNAPPLIED_KEYS: &[(&str, Option<(&str, &str)>)] = &[
     ("nesting", None),
     ("volumes", Some(("box", "volumes"))),
