@@ -967,6 +967,14 @@ const REPLACED_KEYS: &[&str] = &[
 /// is refused with exit 3 as not supported yet ([`refuse_unapplied_keys`],
 /// #4038). Until a key ships and leaves this list, the user documentation
 /// must not describe it as usable.
+///
+/// Each key's owner issue is the condition for taking it off this list:
+/// `volumes` docs/specs/27-spec-box-volumes; `nesting` gominimal/inbox#568;
+/// `file_imports` gominimal/arch#163 and gominimal/inbox#678;
+/// `github_imports` #4072; `github_token_mode` #4073; `otel`
+/// gominimal/inbox#515; `machine` and `on_oom` gominimal/inbox#698;
+/// `restart` gominimal/inbox#678; the `io.*_mimetype` keys #4074;
+/// `install.raw_packages` #4075; an entry's `params` gominimal/arch#100.
 pub const NOT_SUPPORTED_YET: &[&str] = &[
     "box.volumes",
     "execution.on_oom",
