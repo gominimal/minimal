@@ -100,12 +100,13 @@ pub trait Items {
     /// [`Cause::Locked`] when every matching item is locked.
     fn lookup(&self, attributes: &[(&str, &str)]) -> Result<Option<Zeroizing<Vec<u8>>>, Cause>;
 
-    /// The secret of every unlocked item under `attributes`, in the order
-    /// Secret Service lists them. Empty when no item matches.
+    /// The secret of every item under `attributes`, in the order Secret
+    /// Service lists them. Empty when no item matches.
     ///
     /// # Errors
     ///
-    /// [`Cause::Locked`] when items match and every one is locked.
+    /// [`Cause::Locked`] when any matching item is locked: a caller that
+    /// needs every match cannot tell what a locked one holds.
     fn lookup_all(&self, attributes: &[(&str, &str)]) -> Result<Vec<Zeroizing<Vec<u8>>>, Cause>;
 
     /// Stores `secret` under `attributes` in the default collection. An
@@ -247,9 +248,9 @@ impl Items for SessionItems {
         let attributes = owned(attributes);
         self.run(async |ss| {
             let found = ss.search_items(borrowed(&attributes)).await.map_err(sort)?;
-            if found.unlocked.is_empty() && !found.locked.is_empty() {
+            if !found.locked.is_empty() {
                 return Err(Cause::Locked(
-                    "Secret Service lists the item, and it is locked".into(),
+                    "Secret Service lists a matching item, and it is locked".into(),
                 ));
             }
             let mut secrets = Vec::with_capacity(found.unlocked.len());

@@ -1851,10 +1851,12 @@ mod host {
             }
         }
 
-        /// The value of each unlocked item under [`CERTIFICATE_SERVICE`]
-        /// whose `id` is `name`: the certificates a `keychain` item of a
-        /// box's `trusted_cas` names, each as PEM. Any text is a name here,
-        /// spaces included, since such an item is read and never written.
+        /// The value of each item under [`CERTIFICATE_SERVICE`] whose `id`
+        /// is `name`: the certificates a `keychain` item of a box's
+        /// `trusted_cas` names, each as PEM. A locked match fails the
+        /// lookup, so a name is never taken as one certificate while a
+        /// second one is out of sight. Any text is a name here, spaces
+        /// included, since such an item is read and never written.
         pub(super) fn certificates(&self, name: &str) -> Result<Vec<Vec<u8>>, StoreError> {
             self.items
                 .lookup_all(&[("service", CERTIFICATE_SERVICE), (ID, name)])
