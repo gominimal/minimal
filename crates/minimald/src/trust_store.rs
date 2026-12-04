@@ -265,7 +265,10 @@ fn copy_dereferenced_to_depth(from: &Path, to: &Path, depth: usize) -> std::io::
 /// Whether the packages in `layers`, the directories a box's rootfs is
 /// built from, ship a CA bundle at [`BOX_CA_BUNDLE`]. Read before the
 /// rootfs exists, because the box's variables are fixed when it is built.
-/// A link resolves inside the layer that holds it.
+/// A link resolves inside the layer that holds it. A bundle that the store
+/// write would not read, one that is not a regular file or is over 16 MiB,
+/// counts as none, so the bundle variables never name a bundle that holds
+/// no added CA.
 ///
 /// [`BOX_CA_BUNDLE`]: crate::box_runtime::BOX_CA_BUNDLE
 pub(crate) fn layers_ship_ca_bundle<'a>(layers: impl IntoIterator<Item = &'a Path>) -> bool {
@@ -274,7 +277,7 @@ pub(crate) fn layers_ship_ca_bundle<'a>(layers: impl IntoIterator<Item = &'a Pat
         resolve_in_rootfs(layer, bundle, false)
             .ok()
             .flatten()
-            .is_some_and(|path| path.is_file())
+            .is_some_and(|path| read_regular(&path).is_ok_and(|held| held.is_some()))
     })
 }
 
