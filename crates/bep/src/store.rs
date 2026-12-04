@@ -1779,9 +1779,10 @@ mod host {
 
     pub(super) fn item_file_store(id: &str) -> Option<String> {
         let items = HostItems::within(TIMEOUT);
-        // The command that asks has written or removed the item, and that
-        // stands. A failed read of where the item is leaves out the line
-        // that names the file store, and the log says why.
+        // The answer only adds a line that names the file store: after a
+        // write, before a removal, and in a listing. A failed read leaves
+        // that line out, the command goes on as it would for an item in
+        // Secret Service, and the log says why.
         let place = SecretItems::new(items.clone())
             .place(id)
             .inspect_err(|err| {

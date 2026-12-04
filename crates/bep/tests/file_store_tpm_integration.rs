@@ -385,6 +385,9 @@ const RACE: &str = "processes_that_write_at_once_make_one_key";
 /// The TCTI of a TPM device that no host has.
 const NO_TPM: &str = "device:/nonexistent/tpmrm0";
 
+/// The length of each value that a killed writer writes.
+const VALUE_LEN: usize = 4096;
+
 /// The account of a writer that writes until it is killed.
 const KILLED: &str = "killed";
 
@@ -405,7 +408,9 @@ fn write_as_a_process(spec: &str) {
     // Writes one item again and again, until the test kills it.
     if account == KILLED {
         for round in 0u64.. {
-            let value = round.to_string().repeat(4096);
+            // A fixed width, so a part of one round's value is never a
+            // whole value of another.
+            let value = format!("{round:08}").repeat(VALUE_LEN / 8);
             if let Err(cause) = store.store("an item", &attributes, value.as_bytes()) {
                 eprintln!("the writer failed: {cause}");
                 std::process::exit(1);
@@ -596,14 +601,11 @@ fn a_writer_killed_at_any_moment_leaves_a_store_that_reads() {
         match store.lookup(&attributes) {
             Ok(None) => {}
             // The write after the kill before, or a whole value of the
-            // writer: one round's number, 4096 times.
+            // writer: one round's number in eight digits, again and again.
             Ok(Some(value)) if value.as_slice() == b"after" => {}
             Ok(Some(value)) => {
-                let round = value.len() / 4096;
                 assert!(
-                    round > 0
-                        && value.len() % 4096 == 0
-                        && value.chunks(round).all(|chunk| value.starts_with(chunk)),
+                    value.len() == VALUE_LEN && value.chunks(8).all(|chunk| chunk == &value[..8]),
                     "kill {kill}: a part of a value, {} bytes",
                     value.len()
                 );

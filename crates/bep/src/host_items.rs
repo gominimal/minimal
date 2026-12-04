@@ -278,20 +278,23 @@ impl<P: Items, K: KeySource> HostItems<P, K> {
     fn mark(&self) {
         // Once for each process: a marker that is there can have been
         // written by a process that stopped before its directory's sync.
-        static SYNCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        // The lock is held across the sync, so a call that comes at the
+        // same time waits for it.
+        static SYNCED: Mutex<bool> = Mutex::new(false);
         let Some(marker) = &self.marker else { return };
         if marker.symlink_metadata().is_ok() {
-            if !SYNCED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let mut synced = SYNCED.lock().unwrap_or_else(PoisonError::into_inner);
+            if !*synced {
                 let dir = marker.parent().unwrap_or_else(|| Path::new("."));
-                let synced = crate::file_items::make_dirs(dir)
-                    .and_then(|()| crate::file_items::sync_dir(dir));
-                if let Err(err) = synced {
-                    SYNCED.store(false, std::sync::atomic::Ordering::Relaxed);
-                    tracing::warn!(
+                match crate::file_items::make_dirs(dir)
+                    .and_then(|()| crate::file_items::sync_dir(dir))
+                {
+                    Ok(()) => *synced = true,
+                    Err(err) => tracing::warn!(
                         marker = %marker.display(),
                         error = %err,
                         "the file that records Secret Service was not synced to disk"
-                    );
+                    ),
                 }
             }
             return;
@@ -471,18 +474,25 @@ impl<P: Items, K: KeySource> Items for HostItems<P, K> {
             }
             Err(cause) if absent(&cause) => {
                 let files = self.files_after(Call::Write, cause.clone())?;
-                let written = files.write(label, attributes, secret)?;
                 // A desktop session can take a newer value into Secret
                 // Service, write the marker and remove the file store's
-                // copy while this write is under way. The marker comes
-                // before that removal, so a marker that is there now means
-                // this copy can be older, and it goes. A file that another
-                // write published since is not this copy, and it stays.
+                // copy while this write is under way. A marker that is
+                // there just before the file goes in place refuses the
+                // write, and the item held stays as it was.
+                let published = files.publish(label, attributes, secret, || {
+                    self.marked()
+                        .map_or(Ok(()), |marker| Err(elsewhere(&cause, marker)))
+                })?;
+                // The marker comes before the desktop's removal, so a
+                // marker that is there now means this copy can be older,
+                // and it goes, also when the directory's sync failed. A
+                // file that another write published since is not this
+                // copy, and it stays.
                 if let Some(marker) = self.marked() {
-                    files.forget_written(attributes, &written)?;
+                    files.forget_written(attributes, &published.bytes)?;
                     return Err(elsewhere(&cause, marker));
                 }
-                Ok(())
+                published.settled
             }
             // Secret Service answers and has nowhere to put the item, so
             // it is not a keyring out of reach, and the marker says
@@ -498,7 +508,16 @@ impl<P: Items, K: KeySource> Items for HostItems<P, K> {
                 if self.service.lookup(attributes)?.is_some() {
                     return Err(cause);
                 }
-                files.store(label, attributes, secret)
+                let written = files.write(label, attributes, secret)?;
+                // Another session can store the item in Secret Service
+                // while this write is under way. A read would then never
+                // reach this copy, so it goes, and the write is refused as
+                // above.
+                if self.service.lookup(attributes)?.is_some() {
+                    files.forget_written(attributes, &written)?;
+                    return Err(cause);
+                }
+                Ok(())
             }
             Err(cause) => Err(cause),
         }
@@ -583,6 +602,7 @@ mod tests {
     use crate::secret_items::MemoryItems;
 
     const A: [(&str, &str); 1] = [("service", "a")];
+    const B_ITEM: [(&str, &str); 1] = [("service", "b-item")];
 
     struct Host {
         _dir: tempfile::TempDir,
@@ -822,24 +842,80 @@ mod tests {
     }
 
     // A write that goes to the file store while a desktop session writes
-    // the marker does not leave its copy, which can be older than the one
-    // in Secret Service.
+    // the marker is refused before it replaces the item held, and leaves
+    // no copy of its own, which can be older than the one in Secret
+    // Service.
     #[test]
     fn a_write_to_the_file_store_that_meets_a_new_marker_leaves_no_copy() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join(MARKER_FILE);
         let service = MemoryItems::default();
         service.set_failure(Some(unreachable()));
-        let files = FileItems::new(
-            dir.path().join("secrets"),
-            MarkingKeys(MemoryKeys::default(), marker.clone()),
-        );
+        let keys = MemoryKeys::default();
+        let secrets = dir.path().join("secrets");
+        FileItems::new(secrets.clone(), keys.clone())
+            .store("l", &B_ITEM, b"held")
+            .unwrap();
+        let files = FileItems::new(secrets, MarkingKeys(keys, marker.clone()));
         let items = HostItems::over(service, Some(files.clone())).marked_at(marker.clone());
         assert_eq!(
             items.store("l", &A, b"older"),
             Err(refusal(&unreachable(), &marker))
         );
         assert_eq!(files.lookup(&A).unwrap(), None);
+
+        // The item that the file store held is not replaced.
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(
+            items.store("l", &B_ITEM, b"new"),
+            Err(refusal(&unreachable(), &marker))
+        );
+        assert_eq!(files.lookup(&B_ITEM).unwrap().unwrap().as_slice(), b"held");
+    }
+
+    /// A key source that stores the item in Secret Service while a write
+    /// gets its key, as another session that writes at that moment does.
+    #[derive(Debug, Clone)]
+    struct StoringKeys(MemoryKeys, MemoryItems);
+
+    impl KeySource for StoringKeys {
+        fn held(&self) -> Result<Option<crate::file_items::Backend>, Cause> {
+            self.0.held()
+        }
+        fn open(
+            &self,
+        ) -> Result<Option<(crate::file_items::Key, crate::file_items::Backend)>, Cause> {
+            self.0.open()
+        }
+        fn open_or_create(
+            &self,
+        ) -> Result<(crate::file_items::Key, crate::file_items::Backend), Cause> {
+            self.1.store("l", &A, b"desktop").unwrap();
+            self.0.open_or_create()
+        }
+        fn files(&self) -> Vec<PathBuf> {
+            self.0.files()
+        }
+    }
+
+    // A write to the file store, past a Secret Service with no default
+    // collection, that another session's write to Secret Service overtakes
+    // leaves no copy that a read would never reach, and is refused.
+    #[test]
+    fn a_write_past_no_default_collection_that_secret_service_overtakes_leaves_no_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = MemoryItems::default();
+        let files = FileItems::new(
+            dir.path().join("secrets"),
+            StoringKeys(MemoryKeys::default(), held.clone()),
+        );
+        let items = HostItems::over(NoCollection(held), Some(files.clone()));
+        assert!(matches!(
+            items.store("l", &A, b"fallback"),
+            Err(Cause::NoCollection(_))
+        ));
+        assert_eq!(files.lookup(&A).unwrap(), None);
+        assert_eq!(items.lookup(&A).unwrap().unwrap().as_slice(), b"desktop");
     }
 
     // Two threads of one process that write the marker at once each use a

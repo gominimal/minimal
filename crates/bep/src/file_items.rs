@@ -576,6 +576,17 @@ impl<T: TpmSeal> KeySource for HostKeys<T> {
     }
 }
 
+/// A file that [`FileItems::publish`] put in place of the item.
+#[derive(Debug)]
+pub struct Published {
+    /// The file's bytes, for [`FileItems::forget_written`].
+    pub bytes: Vec<u8>,
+    /// The sync of the directory after the file was put in place.
+    /// [`Cause::Unsettled`] when it failed: the file is there, and a power
+    /// loss can still take it away.
+    pub settled: Result<(), Cause>,
+}
+
 /// The first line of an item's plaintext.
 #[derive(Serialize, Deserialize)]
 struct Header {
@@ -844,6 +855,28 @@ impl<K: KeySource> FileItems<K> {
         attributes: &[(&str, &str)],
         secret: &[u8],
     ) -> Result<Vec<u8>, Cause> {
+        let published = self.publish(label, attributes, secret, || Ok(()))?;
+        published.settled.map(|()| published.bytes)
+    }
+
+    /// As [`write`](FileItems::write), in two parts for a caller that
+    /// must act on a file it published. `before` runs under the store's
+    /// lock just before the file replaces the item held, and an error from
+    /// it leaves that item as it was. A file that is published comes back
+    /// with its bytes, also when the directory's sync then fails, which
+    /// [`Published::settled`] says.
+    ///
+    /// # Errors
+    ///
+    /// As [`Items::store`] before the file is published, and the error of
+    /// `before`.
+    pub fn publish(
+        &self,
+        label: &str,
+        attributes: &[(&str, &str)],
+        secret: &[u8],
+        before: impl FnOnce() -> Result<(), Cause>,
+    ) -> Result<Published, Cause> {
         let header = serde_json::to_vec(&Header {
             label: label.to_owned(),
             attributes: sorted(attributes),
@@ -869,7 +902,16 @@ impl<K: KeySource> FileItems<K> {
         let temporary = write_temporary(&self.dir, &file)?;
         // Under the lock, so a removal by `forget_written` sees this file
         // whole or not at all.
-        let locked = Locked::take(&beside(&self.dir, LOCK_FILE))?;
+        let locked = match Locked::take(&beside(&self.dir, LOCK_FILE)).and_then(|locked| {
+            before()?;
+            Ok(locked)
+        }) {
+            Ok(locked) => locked,
+            Err(cause) => {
+                discard(&temporary);
+                return Err(cause);
+            }
+        };
         if let Err(err) = fs::rename(&temporary, &path) {
             discard(&temporary);
             return Err(io_cause("write", &path, &err));
@@ -877,8 +919,10 @@ impl<K: KeySource> FileItems<K> {
         drop(locked);
         // The rename is in the directory, so the directory is synced too.
         // Without it a power loss can bring the old item back.
-        self.settle("the item is written")?;
-        Ok(file)
+        Ok(Published {
+            bytes: file,
+            settled: self.settle("the item is written"),
+        })
     }
 
     /// Removes the item with these attributes and no others when its file
@@ -962,31 +1006,49 @@ impl<K: KeySource> Items for FileItems<K> {
         self.ready().map(|_| ())
     }
 
+    /// Removes the item with these attributes alone first. That is one
+    /// file, removed with no key and no read, so a file that does not
+    /// decrypt, or a key that is gone, does not stop its removal. Every
+    /// item of Minimal is written under one fixed set of attributes, so it
+    /// is the item a caller asks to remove. The items that carry more
+    /// attributes are searched for after it, and a search that fails then
+    /// is logged and does not fail the removal that was made.
     fn clear(&self, attributes: &[(&str, &str)]) -> Result<usize, Cause> {
-        let matching = self.search(attributes)?;
-        if matching.is_empty() {
-            // An earlier call can have removed the items and failed the
-            // sync, so a directory that is there is synced here too.
-            if check_dir(&self.dir)? {
-                self.settle("the items are removed")?;
-            }
+        if !check_dir(&self.dir)? {
             return Ok(0);
         }
+        let own = self.dir.join(file_name(attributes));
+        let removed_own = match fs::remove_file(&own) {
+            Ok(()) => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => return Err(io_cause("remove", &own, &err)),
+        };
+        let matching = match self.search(attributes) {
+            Ok(matching) => matching,
+            Err(cause) if removed_own => {
+                tracing::warn!(error = %cause, "the encrypted file store removed the item, and did not search for others");
+                Vec::new()
+            }
+            Err(cause) => return Err(cause),
+        };
         for (removed, item) in matching.iter().enumerate() {
             if let Err(cause) = remove(&item.path) {
+                let removed = removed + usize::from(removed_own);
                 return Err(if removed == 0 {
                     cause
                 } else {
                     Cause::Unsettled(format!(
                         "the encrypted file store removed {removed} of {} matching items, and then: {cause}",
-                        matching.len()
+                        matching.len() + usize::from(removed_own)
                     ))
                 });
             }
         }
-        // Without the sync a power loss can bring a removed item back.
+        // Without the sync a power loss can bring a removed item back. An
+        // earlier call can have removed the items and failed the sync, so
+        // the directory is synced when nothing was removed too.
         self.settle("the items are removed")?;
-        Ok(matching.len())
+        Ok(matching.len() + usize::from(removed_own))
     }
 
     fn attribute_values(
@@ -1737,6 +1799,28 @@ mod tests {
         make_dirs(&deep).unwrap();
     }
 
+    // An item is removed though another file does not decrypt, and though
+    // the key is gone.
+    #[test]
+    fn a_removal_needs_no_key_and_no_other_file() {
+        let (_root, items) = store();
+        items.store("one", ONE, b"1").unwrap();
+        items.store("two", TWO, b"2").unwrap();
+        fs::write(items.dir().join(file_name(TWO)), b"damaged").unwrap();
+        set_mode(&items.dir().join(file_name(TWO)), 0o600);
+        assert_eq!(items.clear(ONE).unwrap(), 1);
+        assert!(!items.dir().join(file_name(ONE)).exists());
+        // A filter that names no item's own file still searches, and the
+        // damaged file fails it.
+        assert!(matches!(items.clear(SERVICE), Err(Cause::Files(_))));
+
+        let (_root, items) = store();
+        items.store("one", ONE, b"1").unwrap();
+        let no_key = FileItems::new(items.dir().to_path_buf(), MemoryKeys::default());
+        assert_eq!(no_key.clear(ONE).unwrap(), 1);
+        assert_eq!(no_key.clear(ONE).unwrap(), 0);
+    }
+
     // An empty filter names no item, so it has no place.
     #[test]
     fn an_empty_filter_has_no_place() {
@@ -1925,8 +2009,13 @@ mod tests {
         assert_eq!(text(keyless.lookup(ONE)), refusal);
         assert_eq!(text(keyless.lookup(TWO)), refusal);
         assert_eq!(text(keyless.store("two", TWO, b"2")), refusal);
-        assert_eq!(text(keyless.clear(ONE)), refusal);
+        // A removal of an item with no file of its own searches, and needs
+        // the key.
+        assert_eq!(text(keyless.clear(TWO)), refusal);
         assert_eq!(text(keyless.ready()), refusal);
+        assert_eq!(keyless.backend().unwrap(), None);
+        // The item's own file is removed with no key.
+        assert_eq!(keyless.clear(ONE).unwrap(), 1);
         assert_eq!(keyless.backend().unwrap(), None);
     }
 
@@ -2292,8 +2381,16 @@ mod tests {
         let held = kept.lock().unwrap();
         std::thread::scope(|scope| {
             let read = scope.spawn(|| items.lookup(ONE));
-            // The read has taken the place and waits for its lock.
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            // The stores hold the place weakly, so a second strong count is
+            // the read that took it, and it now waits for the lock.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while Arc::strong_count(&kept) < 2 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the read did not take the place"
+                );
+                std::thread::yield_now();
+            }
             assert!(!read.is_finished(), "the read did not wait for the lock");
             // What `close` does, under the lock the read waits for.
             let mut held = held;
