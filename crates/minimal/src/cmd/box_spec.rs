@@ -1260,10 +1260,16 @@ fn expand_entry(
     let network_label = sources.get("network").cloned();
     let network_source = |key: &str| network_origins.get(key).cloned().unwrap_or_default();
     let mut ingress_sources = vec![COMMAND_LINE.to_owned()];
-    let mut none_flag_cleared = false;
+    let none_flag_cleared: bool;
     let (mode, mode_source, egress, ingress, service_hosts, uses_layer) = if task_rooted {
-        let project_egress =
+        let mut project_egress =
             super::box_verbs::task_project_egress(&root, &entry.name, overrides.network)?;
+        // BCLI-024: as `min task run` does, `--network none` clears the
+        // egress and the ingress the task's layers set.
+        none_flag_cleared = super::box_verbs::clear_file_network_on_none_flag(
+            &mut project_egress,
+            overrides.network,
+        );
         let flags = super::box_verbs::flag_egress(&overrides.egress)?;
         let mut egress = super::box_verbs::effective_egress(
             project_egress.policy,
