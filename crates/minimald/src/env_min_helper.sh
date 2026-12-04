@@ -66,7 +66,7 @@ __min_usage() {
         top)
             echo "Usage: min <subcommand>"
             echo ""
-            echo "Add packages: min add [--session|--build|--runtime] <packages>"
+            echo "Add packages: min add [--box|--build|--runtime] <packages>"
             echo "Run a task: min task run <task name>"
             echo "Search for packages: min package search <query>"
             echo "Build packages: min package build <packages>"
@@ -78,7 +78,7 @@ __min_usage() {
         package)
             echo "Usage: min package <subcommand>"
             echo ""
-            echo "Add packages: min package add [--session|--build|--runtime] <packages>"
+            echo "Add packages: min package add [--box|--build|--runtime] <packages>"
             echo "Search for packages: min package search <query>"
             echo "Build packages: min package build <packages>"
             echo "Try building a package (with potentially-stale dependencies): min package patched-build <package name>"
@@ -93,7 +93,7 @@ __min_usage() {
             echo "Usage: min package patched-build <package name>"
             ;;
         add)
-            echo "Usage: min add [--session|--build|--runtime] <packages>"
+            echo "Usage: min add [--box|--build|--runtime] <packages>"
             ;;
         task)
             echo "Usage: min task run <task name>"
@@ -407,9 +407,9 @@ min_add() {
         return 0
     fi
 
-    # If no flag provided, or first arg isn't a flag, default to --session
+    # With no flag, `min add` is `min add --box`.
     if [[ -z "$flag" || "$flag" != --* ]]; then
-        flag="--session"
+        flag="--box"
     else
         shift
     fi
@@ -419,13 +419,19 @@ min_add() {
         return 1
     fi
 
+    # The daemon's request for --box is named `add-session`. `--session`
+    # is the 0.8 spelling of --box.
     local prefix
     case "$flag" in
-        --session)   prefix="add-session"   ;;
+        --box)       prefix="add-session"   ;;
+        --session)
+            echo "min add --session is now --box. min add --box $* does the same. 0.9 removes --session." >&2
+            prefix="add-session"
+            ;;
         --build)     prefix="add-build"     ;;
         --runtime)   prefix="add-runtime"   ;;
         *)
-            echo "error: unknown flag '$flag'. Expected --session, --build, or --runtime" >&2
+            echo "error: unknown flag '$flag'. Expected --box, --build or --runtime." >&2
             return 1
             ;;
     esac

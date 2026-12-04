@@ -4795,25 +4795,25 @@ exit $rc
                 "add --help",
                 0,
                 "stdout",
-                "Usage: min add [--session|--build|--runtime] <packages>",
+                "Usage: min add [--box|--build|--runtime] <packages>",
             ),
             (
                 "add -h",
                 0,
                 "stdout",
-                "Usage: min add [--session|--build|--runtime] <packages>",
+                "Usage: min add [--box|--build|--runtime] <packages>",
             ),
             (
                 "add --build --help",
                 0,
                 "stdout",
-                "Usage: min add [--session|--build|--runtime] <packages>",
+                "Usage: min add [--box|--build|--runtime] <packages>",
             ),
             (
                 "add jq --help",
                 0,
                 "stdout",
-                "Usage: min add [--session|--build|--runtime] <packages>",
+                "Usage: min add [--box|--build|--runtime] <packages>",
             ),
             ("run --help", 0, "stdout", "Usage: min task run <task name>"),
             (
@@ -4916,6 +4916,79 @@ exit $rc
                 "`{args}` must not reach the daemon, got: {stdout} {stderr}"
             );
         }
+    }
+
+    /// `min add --box`, a bare `min add` and `min package add --box` send
+    /// the `add-session` request, which records the packages in
+    /// `[defaults.session]`. None of them prints a hint.
+    #[test]
+    fn min_add_box_sends_add_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path();
+        install_min_helpers(rootfs).unwrap();
+
+        for args in [
+            &["add", "--box", "jq", "ripgrep"][..],
+            &["add", "jq", "ripgrep"][..],
+            &["package", "add", "--box", "jq", "ripgrep"][..],
+        ] {
+            let Some((stdout, stderr, code, request)) =
+                run_min_against(rootfs, rootfs, args, &[], "done:\n")
+            else {
+                return;
+            };
+            assert_eq!(code, 0, "{args:?}: {stdout} {stderr}");
+            assert_eq!(request, "add-session%jq ripgrep\n", "{args:?}");
+            assert!(stderr.is_empty(), "{args:?} printed: {stderr}");
+        }
+    }
+
+    /// `min add --session` is the 0.8 spelling of `--box`: it sends the
+    /// same request and prints one line on stderr that names the new
+    /// spelling with the packages filled in.
+    #[test]
+    fn min_add_session_still_works_and_prints_hint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path();
+        install_min_helpers(rootfs).unwrap();
+
+        let Some((stdout, stderr, code, request)) = run_min_against(
+            rootfs,
+            rootfs,
+            &["add", "--session", "jq", "ripgrep"],
+            &[],
+            "done:\n",
+        ) else {
+            return;
+        };
+        assert_eq!(code, 0, "{stdout} {stderr}");
+        assert_eq!(request, "add-session%jq ripgrep\n");
+        assert_eq!(
+            stderr,
+            "min add --session is now --box. min add --box jq ripgrep does the same. \
+             0.9 removes --session.\n"
+        );
+    }
+
+    /// An unknown `min add` flag names the three flags and makes no
+    /// request.
+    #[test]
+    fn min_add_unknown_flag_names_box_build_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rootfs = tmp.path();
+        install_min_helpers(rootfs).unwrap();
+
+        let Some((stdout, stderr, code, request)) =
+            run_min_against(rootfs, rootfs, &["add", "--bogus", "jq"], &[], "done:\n")
+        else {
+            return;
+        };
+        assert_eq!(code, 1, "{stdout} {stderr}");
+        assert_eq!(
+            stderr,
+            "error: unknown flag '--bogus'. Expected --box, --build or --runtime.\n"
+        );
+        assert!(request.is_empty(), "sent: {request}");
     }
 
     /// Runs the installed `min` helper as a script in `cwd`, with a `socat`
