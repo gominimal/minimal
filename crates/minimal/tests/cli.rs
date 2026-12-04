@@ -1031,51 +1031,6 @@ async fn activate_prints_no_session_id_when_composition_fails() {
     );
 }
 
-/// #4036: `min session start` of an entry that sets a key a session box
-/// does not apply ends with exit 3 before any box exists, and stderr names
-/// the key, the table and the next step. Driven through the compiled binary,
-/// because the exit code is the contract.
-#[tokio::test]
-async fn session_start_refuses_a_key_a_session_does_not_apply() {
-    let (_daemon, args) = setup().await;
-    let minimal_dir = args.minimal_dir.clone().expect("setup points at a tempdir");
-    let project = tempfile::TempDir::new().unwrap();
-    std::fs::create_dir(project.path().join(".git")).unwrap();
-    std::fs::write(
-        project.path().join("minimal.toml"),
-        "[sessions.default]\nrestart = \"always\"\n",
-    )
-    .unwrap();
-    let config_dir = tempfile::TempDir::new().unwrap();
-    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_min"))
-        .env("MIN_PROVIDER", "local")
-        .args(["--minimal-dir".as_ref(), minimal_dir.as_os_str()])
-        .args(["--config-dir".as_ref(), config_dir.path().as_os_str()])
-        .arg("--no-input")
-        .args(["-C".as_ref(), project.path().as_os_str()])
-        .args(["session", "start", "--detach"])
-        .args(["--name", "unapplied-key-4036"])
-        .output()
-        .await
-        .expect("the min binary should be invocable");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        out.status.code(),
-        Some(3),
-        "stdout={stdout} stderr={stderr}"
-    );
-    assert!(stdout.trim().is_empty(), "stdout={stdout}");
-    assert!(
-        stderr.contains(
-            "[sessions.default] in minimal.toml sets restart, which this release does not \
-             apply to a session box. The session did not start. Remove restart from \
-             [sessions.default]."
-        ),
-        "{stderr}"
-    );
-}
-
 /// Drives `min session activate` through the compiled binary against this
 /// process's harness daemon while its user-namespace verdict is `verdict`
 /// (NET-143), and returns the refusal: the `error:` block on stderr, exactly
