@@ -922,11 +922,25 @@ pub(crate) const BOX_CAS: &str = "/etc/ssl/certs/minimal-box-cas.pem";
 /// (BEP-011), each PEM-encoded: the stored spec's `trusted_cas`, then its
 /// `infrastructure_cas`, which holds the proxy's root for a box the create
 /// gave one, then the record's `infrastructure_cas`, which holds it for a
-/// box with no spec and for a record that predates the spec's list.
+/// box with no spec and for a record that predates the spec's list. The
+/// record's list counts only while the box has a credentialed upstream
+/// whose steering is not `off`: an older record kept the proxy's root for
+/// every box, and checked that policy only at launch.
 pub(crate) fn launch_trust_cas(
     record: &boxes::Record,
     spec: Option<&mfile::spec::BoxSpec>,
 ) -> Vec<String> {
+    use boxes::core::bep::Steering;
+    let anchored = record
+        .policy
+        .credentialed_upstream
+        .as_ref()
+        .is_some_and(|upstream| upstream.bep.resolved_steering() != Steering::Off);
+    let record_cas = if anchored {
+        record.infrastructure_cas.as_slice()
+    } else {
+        &[]
+    };
     spec.into_iter()
         .flat_map(|spec| {
             spec.trusted_cas
@@ -935,7 +949,7 @@ pub(crate) fn launch_trust_cas(
         })
         .flatten()
         .map(|ca| ca.pem.clone())
-        .chain(record.infrastructure_cas.iter().cloned())
+        .chain(record_cas.iter().cloned())
         .collect()
 }
 

@@ -7818,9 +7818,31 @@ fn launch_cas_come_from_the_stored_spec() {
         launch_trust_cas(&record, Some(&anchored)),
         ["trusted", "anchor"]
     );
-    // The anchor a record holds joins every launch: a box with no spec,
-    // and a record written while the anchor was `root_certificate`.
+    // The anchor a record holds joins the launch of a box with no spec,
+    // and of a record written while the anchor was `root_certificate`, only
+    // while the box has a credentialed upstream that steering does not
+    // turn off. An older record kept the root for every box.
+    use boxes::core::bep::{BepSettings, Steering};
+    let grant = |steering: Steering| boxes::BoxPolicy {
+        credentialed_upstream: Some(boxes::CredentialedUpstream {
+            bep: BepSettings {
+                steering: Some(steering),
+                ..BepSettings::default()
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
     record.infrastructure_cas = vec![ca("anchor").pem];
+    assert!(launch_trust_cas(&record, None).is_empty(), "no grant");
+    record.policy = grant(Steering::Off);
+    assert!(launch_trust_cas(&record, None).is_empty(), "steering off");
+    assert_eq!(
+        launch_trust_cas(&record, Some(&trusting)),
+        ["trusted"],
+        "steering off"
+    );
+    record.policy = grant(Steering::ProxyEnv);
     assert_eq!(launch_trust_cas(&record, None), ["anchor"]);
     assert_eq!(launch_trust_cas(&record, Some(&plain)), ["anchor"]);
     assert_eq!(
