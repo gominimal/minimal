@@ -458,8 +458,11 @@ fn certificate_der(pem: &str) -> Option<Vec<u8>> {
 
 /// The pieces of OpenSSL's hashed-directory lookup that [`install_trust_cas`]
 /// needs: the subject hash of a certificate, as `openssl x509 -subject_hash`
-/// prints it. `minimald` holds no X.509 or SHA-1 library, and a hashed
-/// directory needs only this one value, so the reading is local and small.
+/// prints it. The hash is SHA-1 over OpenSSL's canonical form of the
+/// subject (each string value lowercased, whitespace collapsed and
+/// re-encoded as UTF8String), which no X.509 crate in the tree computes, so
+/// the reading is local and small. A hash it gets wrong names a link that
+/// OpenSSL never opens; the bundle still holds the CA.
 mod openssl_hash {
     /// One DER element: its tag, its content, and the bytes after it.
     fn element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
@@ -770,11 +773,45 @@ VR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiAdxfdz9bZjCvywfPZdGrNy
 -----END CERTIFICATE-----\n";
     pub(crate) const ROOT_FIXTURE_MIXED_HASH: u32 = 0x1313_be68;
 
+    /// Subject `C=DE, O=Größe  Ünïcode GmbH, CN=Wurzel Ä`, UTF8String
+    /// values with non-ASCII letters and a doubled space.
+    const NON_ASCII: &str = "-----BEGIN CERTIFICATE-----
+MIIB6zCCAZGgAwIBAgIUZg7HuROZkUY/vrE1CxVQ6DdxgZgwCgYIKoZIzj0EAwIw
+QzELMAkGA1UEBhMCREUxIDAeBgNVBAoMF0dyw7bDn2UgIMOcbsOvY29kZSBHbWJI
+MRIwEAYDVQQDDAlXdXJ6ZWwgw4QwHhcNMjYxMjA0MDMyOTUxWhcNMzYxMjAxMDMy
+OTUxWjBDMQswCQYDVQQGEwJERTEgMB4GA1UECgwXR3LDtsOfZSAgw5xuw69jb2Rl
+IEdtYkgxEjAQBgNVBAMMCVd1cnplbCDDhDBZMBMGByqGSM49AgEGCCqGSM49AwEH
+A0IABC0CQDbJUQhE/9vfv+/9idiQr0I2hrJLulRdthoU+ylRmbHaDPZLToJvy7OQ
+5VArpVjXLEd+S9N11J1y/z/A1XujYzBhMB0GA1UdDgQWBBTeE95TUmmltqzbDkXm
+wYEvrMlqCDAfBgNVHSMEGDAWgBTeE95TUmmltqzbDkXmwYEvrMlqCDAPBgNVHRMB
+Af8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAKBggqhkjOPQQDAgNIADBFAiEAuced
+gPrVJhg7WL63lT+VtBaKxPcFDI2FEWw2qIVFLUUCICYJqbBXToFkJDsgpSjNTc+H
+F//p2mrVAok5gIfCau3V
+-----END CERTIFICATE-----\n";
+    /// Subject `O=Multi Corp, CN=Root+OU=Egress Team`, whose second RDN
+    /// holds two values.
+    const MULTI_VALUED: &str = "-----BEGIN CERTIFICATE-----
+MIIB1TCCAXugAwIBAgIUOE9ICdyeNqRJhlS7Eoaqa1X6MwYwCgYIKoZIzj0EAwIw
+ODETMBEGA1UECgwKTXVsdGkgQ29ycDEhMAsGA1UEAwwEUm9vdDASBgNVBAsMC0Vn
+cmVzcyBUZWFtMB4XDTI2MTIwNDAzMjk1MVoXDTM2MTIwMTAzMjk1MVowODETMBEG
+A1UECgwKTXVsdGkgQ29ycDEhMAsGA1UEAwwEUm9vdDASBgNVBAsMC0VncmVzcyBU
+ZWFtMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEns4gr7pWmAQWrdiW2BHwO7yT
+0u0uwjjRHoj4RXAqlE4yKHzuHQSjFQwGbREshVjR1uNmMPjNd01iui3FHA2a8KNj
+MGEwHQYDVR0OBBYEFOTFLChiMScgZaK60IB6HLtMH/QbMB8GA1UdIwQYMBaAFOTF
+LChiMScgZaK60IB6HLtMH/QbMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQD
+AgEGMAoGCCqGSM49BAMCA0gAMEUCIQDbhCWAar2xMywzx+i1dbLTyzlQ0SySCvQV
+5HjUOZy5EAIgEk25JgB7UFw5TwcBj/13nOqo3BIbR6PP+MyA5PfHGJk=
+-----END CERTIFICATE-----\n";
+
+    /// Each hash is what `openssl x509 -subject_hash` (OpenSSL 3.0)
+    /// prints for the certificate.
     #[test]
     fn subject_hash_matches_openssl() {
         for (pem, hash) in [
             (ROOT_FIXTURE, ROOT_FIXTURE_HASH),
             (ROOT_FIXTURE_MIXED, ROOT_FIXTURE_MIXED_HASH),
+            (NON_ASCII, 0x2e63_d26b),
+            (MULTI_VALUED, 0xe927_65e5),
         ] {
             let der = certificate_der(pem).expect("a PEM certificate");
             assert_eq!(openssl_hash::subject_hash(&der), Some(hash), "{pem}");
