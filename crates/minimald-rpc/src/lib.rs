@@ -4019,7 +4019,7 @@ pub enum SessionDeltaResponse {
         /// One row per file with uncommitted changes (untracked renders
         /// as `A`).
         uncommitted: Vec<String>,
-        /// Commits on any branch that no remote has.
+        /// Commits on any branch, or on a detached HEAD, that no remote has.
         unpushed_commits: u64,
     },
     /// No usable VCS state (no root `.git`, git missing or failing): the
@@ -4027,6 +4027,11 @@ pub enum SessionDeltaResponse {
     /// which may include work that was committed during the session. An
     /// empty vec means nothing changed since activation.
     ChangedSinceActivation { rows: Vec<String> },
+    /// The workspace exists, but reading it failed: `path` is what could not
+    /// be checked, and `error` says why in plain words, lower-case, for the
+    /// client to print after the path. A client that predates this variant
+    /// fails to decode it and treats the answer as [`Self::Unavailable`].
+    Unchecked { path: String, error: String },
     /// Neither VCS state nor a baseline delta could be computed — no such
     /// session, no running host, no baseline, or the bounded computation
     /// failed. The caller cannot claim anything about the workspace.

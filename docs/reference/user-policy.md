@@ -287,4 +287,7 @@ activation proceeds normally.
 - **Diagnostics.** `min` support bundles include a **redacted**
   `config/user_policy.toml.redacted` copy of the file.
 - `min` reads all of `user_policy.toml`. `mip run` reads only its
-  `[patches]` section. `minimald` and `minvmd` do not read the file.
+  `[patches]` section. `minimald` and `minvmd` do not read the file, so a
+  task the daemon runs may patch in only paths under `~/`, the box's own
+  home, and is refused for any other entry (see
+  [tasks](./tasks.md#patches---map-in-filesdirectories-from-the-system)).

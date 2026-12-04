@@ -285,7 +285,9 @@ min session start [OPTIONS] [ENTRY]
 
 Creates a box from a session entry in the project's `minimal.toml`, and
 attaches this terminal to it. `ENTRY` names a `[sessions.<name>]` entry, or a
-`[boxes.<name>]` entry with `type = "session"`.
+`[boxes.<name>]` entry whose `type` is `session` or a `[box_types]` type that
+extends `session`. The box of a `[box_types]` type takes that type's
+`defaults`, its `network` among them.
 
 | Argument or flag | Description |
 |------------------|-------------|
@@ -296,9 +298,10 @@ attaches this terminal to it. `ENTRY` names a `[sessions.<name>]` entry, or a
 | `--ingress <EXT:INT[/PROTO]>` | Override of the entry's `network.ingress`: each use adds one port mapping, `EXT:INT[/PROTO]` (PROTO = tcp or udp, default tcp). Requires `--network own_ip` |
 | `--allow-subnets <CIDR>` | Destination subnet the box may reach, in CIDR form (e.g. `10.0.0.0/8`). Repeatable. Adds to the `allow_subnets` that `minimal.toml` declares. Inside a declaration, an unset flag grants nothing once the daemon resolves the policy: write allow-all out as `0.0.0.0/0` and `::/0`. Boxes have no IPv6 path yet, so `::/0` is the forward-compatible spelling and grants nothing today. The opt-out below keeps the old allow-all meaning of an unset flag. An own-address (`--network own_ip`) or host-address (`--network host_ip`) box accepts the rule flags, and only an own-address box enforces them. A host that decides egress per box refuses to create a host-address box that carries them. Any other host runs that box with the rules unenforced. A `--network none` box rejects the whole egress declaration |
 | `--allow-dns-hosts <HOST>` | Destination DNS hostname the box may resolve and reach (e.g. `github.com`). Repeatable. Adds to the `allow_dns_hosts` that `minimal.toml` declares. Inside a declaration, an unset flag grants nothing once the daemon resolves the policy. The opt-out below keeps the old allow-all meaning of an unset flag |
+| `--allow-service <NAME>` | Allow outbound traffic to every host of this service of the built-in Service Library, for example `github` or `claude-code`: the same as `--allow-dns-hosts` with each of the service's hosts written out. Repeatable. An unknown name is a usage error that lists the services. It adds no secret, and conflicts with `--deny-all-egress`. `min box spec` shows each host it added |
 | `--allow-protocols <PROTO>` | Outbound transport protocol the box may use: `tcp`, `udp`, or `icmp`. Repeatable. Unset lets every protocol through: the flag filters the reach the two allow lists grant. Replaces the `allow_protocols` that `minimal.toml` declares |
 | `--deny-subnets <CIDR>` | Destination subnet the box may not reach, in CIDR form — subtracted from what the allow flags admit. Repeatable; unset means nothing is denied. Adds to the `deny_subnets` that `minimal.toml` declares, so it never drops a range the file denies. A declaration with only deny flags admits nothing: there is no allow list to subtract from. Add `--allow-subnets 0.0.0.0/0 --allow-subnets ::/0` to deny a range out of allow-all |
-| `--deny-all-egress` | Declare deny-all egress: the box reaches no external address. Drops every `allow_subnets` and `allow_dns_hosts` value that `minimal.toml` declares. The file's `allow_protocols` and `deny_subnets` stay. With no `allow_protocols` from the file or `--allow-protocols`, it writes the deny-all `egress` section, every allow list present and empty. Combines with `--deny-subnets` and `--allow-protocols`, which only narrow, and conflicts with `--allow-subnets` and `--allow-dns-hosts`. A box declared by flag reads in the record exactly like one whose `minimal.toml` carries the section. On a host-address box the host's classifier decides a declared deny-all per box. An own-address box gets deny-all by default when it does not declare egress by flag or in its `minimal.toml` (see below) |
+| `--deny-all-egress` | Declare deny-all egress: the box reaches no external address. Drops every `allow_subnets` and `allow_dns_hosts` value that `minimal.toml` declares. The file's `allow_protocols` and `deny_subnets` stay. With no `allow_protocols` from the file or `--allow-protocols`, it writes the deny-all `egress` section, every allow list present and empty. Combines with `--deny-subnets` and `--allow-protocols`, which only narrow, and conflicts with `--allow-subnets`, `--allow-dns-hosts` and `--allow-service`. A box declared by flag reads in the record exactly like one whose `minimal.toml` carries the section. On a host-address box the host's classifier decides a declared deny-all per box. An own-address box gets deny-all by default when it does not declare egress by flag or in its `minimal.toml` (see below) |
 | `--dynamic-ingress <allow\|ask\|deny>` | Override of the entry's `network.dynamic_ingress`. It sets the stance that decides the box's own requests to publish a port (`min net expose`, or a listen inside `--dynamic-range`). `allow` publishes them. `ask` asks the attached person about a `min net expose`. With nobody attached, `ask` refuses the request at once. `ask` never publishes a listen. `deny` refuses every one, the same as leaving the flag unset. Setting it declares ingress even with no `--ingress` mapping. Requires `--network own_ip`. On a VM-backed host the create registers the stance and range with the VM host daemon. That daemon admits each publish the box requests against that grant. It admits an `ask` publish only on a yes the host records. Every macOS host is VM-backed |
 | `--dynamic-range <LO-HI>` | Override of the port range in the entry's `network.ingress`: the inclusive host port range, such as `8000-8443`, inside which `--dynamic-ingress allow` publishes. A port outside it gets the out-of-range refusal. Requires `--dynamic-ingress`. Setting it declares ingress even with no `--ingress` mapping. The flag refuses a range that starts below 1024, a privileged port |
 | `--credentialed-upstream` | Declare a credentialed upstream for the box, so the box can reach the Box Egress Proxy. Without the flag, the box has one only when `minimal.toml` grants it a secret through the proxy |
@@ -340,10 +343,9 @@ The command refuses these starts before it creates a box:
 |---------|-----------|
 | `ENTRY` names no entry in `minimal.toml` | 4 |
 | `ENTRY` names an entry that is not a session entry | 4 |
-| `ENTRY` names a session entry other than `default`. The command cannot start one by name yet | 2 |
 | Without `ENTRY`: several session entries, and none of them is named `default` | 2 |
 | Without `ENTRY`: no session entry, and an entry of another type is named `default` | 2 |
-| An entry in `minimal.toml` has a type that is not built in, or a `[boxes.<name>]` entry has no `type`. The command refuses only when `ENTRY` names that entry, or when the start must count the entries to pick one | 2 |
+| An entry in `minimal.toml` has a type that does not resolve to a built-in type, or a `[boxes.<name>]` entry has no `type`. A type does not resolve when it is neither built in nor in `[box_types]`, or when its `extends` chain forms a cycle or names a type that does not exist. A `[box_types]` type that does not resolve also refuses the start of an entry of any other `[box_types]` type. The refusal names the entry or the type and says why. The command refuses only when `ENTRY` names that entry, or when the start must count the entries to pick one | 3 |
 | No terminal, and no `--detach` | 2 |
 | `--no-loadouts` and `--loadout` together | 2 |
 | A box on the host already has the name from `--name` or `[box] name`, in any state. Pass another `--name` to create the box | 2 |
@@ -529,6 +531,19 @@ box has a terminal, the command attaches this terminal to it. Any other box
 starts with no input, and the command prints the box's id and returns.
 Without `ENTRY`, the command starts the entry named `default`, whatever its
 type, else the project's only entry.
+
+The command starts an entry whose type is `session` or `task`, or a
+`[box_types]` type that extends one of them. An entry of a `[box_types]` type
+starts as the type it extends, and its box takes that type's `defaults`.
+An entry of another built-in type, or of a type that extends one, is refused
+with exit code 2 before the command creates a box. An entry whose type does
+not resolve, or that has no `type`, is an invalid `minimal.toml`: the command
+refuses it with exit code 3 and says why, before it creates a box. A
+`[box_types]` type that does not resolve also refuses the start of an entry
+of any other `[box_types]` type with exit code 3. A
+`[boxes.<name>]`
+entry of the `task` type, or of a type that extends `task`, is refused with
+exit code 2 too: the command runs only the tasks declared as `[tasks.<name>]`.
 
 | Flag | Description |
 |------|-------------|
@@ -795,6 +810,15 @@ min box rm [--force] <BOX>
 Removes a stopped or exited box: its record, its events and its files. The
 command refuses a running box. `--force` stops a running box at once and then
 removes it.
+
+Without `--force`, the command first checks the box's files for changes. In a
+git repository, a change is an uncommitted file or a commit that no remote
+has. Otherwise, it's a file that differs from when the box started. A box
+with no changes is removed. On a terminal, the command asks before it removes
+a box whose files changed or could not be checked. Off a terminal, or with
+`--no-input`, it refuses that box with exit code 2 and names `--force`. When
+the check fails, the message names the path it could not check and the
+failure.
 
 ### `box rename`
 
@@ -1367,9 +1391,32 @@ both send it to `api.anthropic.com`. A token for a gateway that
 for the gateway's host.
 
 The library also has `github`, whose secret is your GitHub sign-in, read from
-`GH_TOKEN`, and whose hosts are those of the GitHub module.
-`min secret set` refuses `--service github` and names `min auth login`. It
-refuses an unknown name and lists the services. Both refusals come before the
+`GH_TOKEN`, and whose hosts are those of the GitHub module. Its hosts also
+include `release-assets.githubusercontent.com`, where a release download from
+github.com redirects. The proxy does not send a secret to that host.
+`min secret set` refuses `--service github` and names `min auth login`.
+
+These services give hosts only. They do not hold a secret.
+
+| Service | Hosts |
+|---|---|
+| `claude-code` | `api.anthropic.com`, `platform.claude.com` |
+| `claude-ai-connectors` | `mcp-proxy.anthropic.com` |
+
+`claude-code` gives the hosts that Claude Code calls in a box after `/login`
+in that box, Remote Control included. `claude-ai-connectors` gives the host
+through which Claude Code reaches the connectors of your claude.ai account,
+such as Google Drive, Slack or Notion. Name it only for a box that must
+reach that data. `min secret set` refuses both, and names `network.uses` and
+`--allow-service`, which let a box reach their hosts.
+
+A `/login` inside a box writes its credentials to
+`~/.claude/.credentials.json` in the box, in plain text that any process in
+the box can read. The proxy does not hold them. The
+`anthropic-oauth-token` service stores the token of a Claude subscription,
+and the proxy sends it to `api.anthropic.com` for the box.
+
+`min secret set` refuses an unknown name and lists the services. Both refusals come before the
 command reads the value. `--service` replaces `--preset`, which is now a usage error that names
 `--service`. For the old `anthropic` preset it names `--service anthropic-oauth-token`, the
 token of a Claude subscription, which writes the same rule. For `github` it names `min auth login`. For any other preset it lists the

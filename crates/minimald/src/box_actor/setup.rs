@@ -165,6 +165,30 @@ impl fmt::Debug for WorkspaceBaseline {
     }
 }
 
+/// The baseline the box of `record` persisted at its first launch, bound to
+/// its tree at `root`. `None` when there is none, or it cannot be read.
+/// Unlike [`BoxActor::load_or_arm_baseline`] it never arms a fresh one, so
+/// a check of a box that is not running cannot call its changes clean.
+pub(super) async fn persisted_baseline(
+    record: &BoxRecordHandle,
+    root: &std::path::Path,
+) -> Option<Arc<DeltaSource>> {
+    let read = match record.load_delta_baseline().await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!(session_id = %record.id(), error = %e, "failed to read delta-baseline sidecar");
+            return None;
+        }
+    };
+    match workspace_delta::from_sidecar_bytes(&read?, root.to_path_buf()) {
+        Ok(delta) => delta,
+        Err(e) => {
+            tracing::warn!(session_id = %record.id(), error = %e, "unreadable delta-baseline sidecar");
+            None
+        }
+    }
+}
+
 impl BoxActor {
     /// Watches for the range verdict to land, for a box that finalized at
     /// the shared `127.0.0.1` fallback under a pending verdict while another
@@ -1154,7 +1178,8 @@ impl BoxActor {
     ///
     /// [`Config`]: mctx::Config
     pub(super) fn workspace_config(&self, wsp: &DaemonAbsPath) -> Result<mctx::Config, String> {
-        ConfigBuilder::new()
+        // A nested `run <task>` from a task's sandbox is gated (inbox#602).
+        crate::task_patches::config_builder()
             .with_repo_dir(wsp.as_utf8_path())
             .with_cache_dir(self.minimal_cache_dir.as_utf8_path())
             .with_state_dir(self.minimal_state_dir.as_utf8_path())

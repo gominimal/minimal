@@ -390,6 +390,7 @@ fn given_override_flags(args: &BoxSpecArgs, network: bool) -> Vec<&'static str> 
         (!egress.allow_subnets.is_empty(), "--allow-subnets"),
         (!egress.deny_subnets.is_empty(), "--deny-subnets"),
         (!egress.allow_dns_hosts.is_empty(), "--allow-dns-hosts"),
+        (!egress.allow_service.is_empty(), "--allow-service"),
         (!egress.allow_protocols.is_empty(), "--allow-protocols"),
         (egress.deny_all_egress, "--deny-all-egress"),
         (!overrides.loadout.is_empty(), "--loadout"),
@@ -527,6 +528,8 @@ fn session_defaults_rows(
         box_type: Some(boxes::SESSION_BOX_TYPE.to_owned()),
         body: toml::Table::new(),
         implicit: true,
+        root: Some(boxes::SESSION_BOX_TYPE),
+        type_error: None,
     };
     let expanded = crate::box_entry(
         project,
@@ -578,6 +581,8 @@ fn session_defaults_egress(project: &Path) -> anyhow::Result<crate::ProjectEgres
         box_type: Some(boxes::SESSION_BOX_TYPE.to_owned()),
         body: toml::Table::new(),
         implicit: true,
+        root: Some(boxes::SESSION_BOX_TYPE),
+        type_error: None,
     };
     super::box_verbs::entry_egress(&file, entry)
 }
@@ -1252,10 +1257,12 @@ fn expand_entry(
     let network_source = |key: &str| network_origins.get(key).cloned().unwrap_or_default();
     let mut ingress_sources = vec![COMMAND_LINE.to_owned()];
     let mut none_flag_cleared = false;
-    let (mode, mode_source, egress, ingress) = if box_type == boxes::TASK_BOX_TYPE {
+    let (mode, mode_source, egress, ingress, service_hosts, uses_layer) = if box_type
+        == boxes::TASK_BOX_TYPE
+    {
         let project_egress = super::box_verbs::task_project_egress(&root, &entry.name)?;
         let flags = super::box_verbs::flag_egress(&overrides.egress)?;
-        let egress = super::box_verbs::effective_egress(
+        let mut egress = super::box_verbs::effective_egress(
             project_egress.policy,
             flags,
             overrides.egress.deny_all_egress,
@@ -1268,7 +1275,21 @@ fn expand_entry(
                 vec![DEFAULT_SOURCE.to_owned()],
             ),
         };
-        (mode, source, egress.policy, None)
+        // gominimal/arch#209: as `min task run` resolves them.
+        super::box_verbs::resolve_services(
+            &project_egress.uses,
+            mode,
+            overrides.egress.deny_all_egress,
+            &mut egress,
+        );
+        (
+            mode,
+            source,
+            egress.policy,
+            None,
+            egress.service_hosts,
+            project_egress.uses_layer,
+        )
     } else {
         let mut activate = crate::ActivateArgs::unflagged();
         activate.network = overrides.network;
@@ -1305,21 +1326,40 @@ fn expand_entry(
             Some(file_mappings) => super::box_verbs::union_ingress(file_mappings, port_mappings),
             None => port_mappings,
         };
-        let egress = super::box_verbs::effective_egress(
+        let mut egress = super::box_verbs::effective_egress(
             project_egress.policy,
             flags,
             activate.egress.deny_all_egress,
         );
+        // gominimal/arch#209: as `min box start` resolves them.
+        super::box_verbs::resolve_services(
+            &project_egress.uses,
+            mode,
+            activate.egress.deny_all_egress,
+            &mut egress,
+        );
+        let service_hosts = std::mem::take(&mut egress.service_hosts);
         let policy =
             super::box_verbs::network_override_policy(&activate, port_mappings, egress.policy);
         ingress_sources = ingress_source;
-        (mode, source, policy.egress, policy.ingress)
+        (
+            mode,
+            source,
+            policy.egress,
+            policy.ingress,
+            service_hosts,
+            project_egress.uses_layer,
+        )
     };
     let mut network = spec
         .get("network")
         .and_then(toml::Value::as_table)
         .cloned()
         .unwrap_or_default();
+    // gominimal/arch#209: a service's name is never in the spec. What it
+    // resolved to is in `network.egress`, with its source.
+    network.remove("uses");
+    sources.remove("network.uses");
     network.insert("mode".to_owned(), mode.word().into());
     sources.insert("network.mode".to_owned(), mode_source);
     let egress_flagged = overrides.egress != crate::EgressArgs::default();
@@ -1337,6 +1377,19 @@ fn expand_entry(
             };
             if egress_flagged {
                 source.push(COMMAND_LINE.to_owned());
+            }
+            // gominimal/arch#209: each name a service added, with the
+            // service and the table that named it in `uses`.
+            let named_in = uses_layer.as_deref().unwrap_or(mfile::MFILE_NAME);
+            for added in &service_hosts {
+                let label = format!("the service {}, which {named_in} uses", added.service);
+                if !source.contains(&label) {
+                    source.push(label.clone());
+                }
+                sources.insert(
+                    format!("network.egress.allow_dns_hosts[{}]", added.host),
+                    vec![label],
+                );
             }
             sources.insert("network.egress".to_owned(), source);
         }

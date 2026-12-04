@@ -6965,3 +6965,52 @@ async fn an_exec_or_run_refused_for_a_released_row_ends_with_1() {
         "{err}"
     );
 }
+
+/// The exec-channel task run refuses a task whose patch entry is not under
+/// `~/` before it builds anything, keeps a `~/` entry as declared, and
+/// leaves a task with no patches alone (inbox#602). An entry added to the
+/// project's file after the context was first built is refused the same way.
+#[test]
+fn an_exec_task_run_refuses_a_patch_outside_home() {
+    let (repo, _state, mut ctx) = crate::task_patches::fixture_ctx(
+        "[tasks.abs]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\
+         patch.dir.\"/etc\" = \"read-only\"\n\n\
+         [tasks.home]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\
+         patch.file.\"~/.toolrc\" = \"read-only\"\n\n\
+         [tasks.plain]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n",
+    );
+    let graph = ctx.graph_from_all_packages().unwrap();
+    let err = super::process::declared_task(&mut ctx, graph, "abs").unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("refused task 'abs': its `patch.dir` entry `/etc` is not under `~/`"),
+        "{err}"
+    );
+
+    let graph = ctx.graph_from_all_packages().unwrap();
+    let (task, _) = super::process::declared_task(&mut ctx, graph, "home").unwrap();
+    assert_eq!(
+        task.patch.file.keys().collect::<Vec<_>>(),
+        vec!["~/.toolrc"],
+        "a `~/` entry is kept as declared"
+    );
+
+    let graph = ctx.graph_from_all_packages().unwrap();
+    let (task, _) = super::process::declared_task(&mut ctx, graph, "plain").unwrap();
+    assert!(task.patch.dir.is_empty() && task.patch.file.is_empty());
+
+    // The box edits its copy of the file: `plain` now declares a host path.
+    let manifest = std::fs::read_to_string(repo.path().join("minimal.toml")).unwrap();
+    std::fs::write(
+        repo.path().join("minimal.toml"),
+        format!("{manifest}patch.file.\"/run/x.sock\" = \"read-write\"\n"),
+    )
+    .unwrap();
+    let mut ctx = ctx.cloned_reinit().unwrap();
+    let graph = ctx.graph_from_all_packages().unwrap();
+    let err = super::process::declared_task(&mut ctx, graph, "plain").unwrap_err();
+    assert!(
+        err.to_string().contains("`patch.file` entry `/run/x.sock`"),
+        "{err}"
+    );
+}
