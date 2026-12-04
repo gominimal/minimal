@@ -60,10 +60,13 @@ pub(crate) const TPM_ID: &str = "tpm-group";
 /// What a command says after it names an encrypted file store whose key is
 /// in a file, on a host where the TPM device item is missing: the command
 /// that changes it, and what that command does and does not change.
-pub(crate) const TPM_ACCESS_NOTE: &str = "`min finalize-install` adds you to the group that can \
-     open this machine's TPM. From your next login, the TPM seals the key of each encrypted file \
-     store that Minimal makes, unless the TPM's owner hierarchy has a password. The store that \
-     exists now keeps its key in a file.";
+pub(crate) const TPM_ACCESS_NOTE: &str = "`min finalize-install --tpm` adds you to the group \
+     that can open this machine's TPM. From your next login, the TPM seals the key of each \
+     encrypted file store that Minimal makes, unless its owner hierarchy has a password and it \
+     keeps no persistent storage key. The group lets every program you run send the TPM any \
+     command, which on a TPM whose owner and lockout hierarchies have no password includes \
+     clearing it, and that destroys the other keys sealed to it. The store that exists now keeps \
+     its key in a file.";
 
 /// [`TPM_ACCESS_NOTE`] when `item`, this host's TPM device item, is
 /// missing: the device is there, it does not open for this user, and the
@@ -451,7 +454,7 @@ pub async fn cmd_finalize_install(
     if args.undo {
         return cmd_finalize_install_undo(args.show);
     }
-    let plan = plan_for_this_host(global, args.ct_mark_mask).await;
+    let plan = plan_for_this_host(global, args.ct_mark_mask, args.tpm).await;
     if args.json {
         println!("{}", plan.json());
         if plan.exit_code() != 0 {
@@ -490,7 +493,7 @@ pub async fn cmd_finalize_install(
         // A step that refuses ends the script, and a step that ran ahead of
         // it can still have installed its item. The host is read again, so
         // each item the script carried reports its own result.
-        let after = plan_for_this_host(global, args.ct_mark_mask).await;
+        let after = plan_for_this_host(global, args.ct_mark_mask, args.tpm).await;
         eprint!("{}", run_report(&plan, &after));
         exit(status.code().unwrap_or(1));
     }
@@ -679,10 +682,11 @@ fn run_script_as_root(
 
 /// Every item this host has, probed in the order the summary lists them.
 /// `ct_mark_mask` is `--ct-mark-mask`, the bits the classifier step uses.
-async fn plan_for_this_host(global: &GlobalArgs, ct_mark_mask: Option<u32>) -> Plan {
+/// `tpm` is `--tpm`: the TPM device item is in the plan only with it.
+async fn plan_for_this_host(global: &GlobalArgs, ct_mark_mask: Option<u32>, tpm: bool) -> Plan {
     // The names item sits after the user-namespace profile, ahead of the
     // `kvm` group or the classifier tree and its QUIC block helper.
-    let mut items = other_items_for_this_host(global, ct_mark_mask);
+    let mut items = other_items_for_this_host(global, ct_mark_mask, tpm);
     let at = items
         .iter()
         .take_while(|item| item.id == "userns-profile")
@@ -700,13 +704,19 @@ async fn plan_for_this_host(global: &GlobalArgs, ct_mark_mask: Option<u32>) -> P
 /// `kvm` group item when `/dev/kvm` is there but does not open for this
 /// user: joining the group is what makes the VM provider the default
 /// ([`crate::hosts::resolve_default_provider`]). The host line leaves that
-/// item out ([`host_install_for_this_host`]). Last, on a host that has a
-/// TPM device, comes the membership of that device's group, which the host
-/// line leaves out too. [`plan_for_this_host`] slots the names item in among them
+/// item out ([`host_install_for_this_host`]). Last, with `tpm` (`--tpm`)
+/// on a host that has a TPM device, comes the membership of that device's
+/// group. The membership lets every program of the user send the TPM any
+/// command, so it is never in the plan unless asked for, and the host line
+/// never asks. [`plan_for_this_host`] slots the names item in among them
 /// and the host line ([`host_install_for_this_host`]) reads them whole, so
 /// the two read the same items by construction. Every item is Linux-only,
 /// so a macOS host reads none.
-fn other_items_for_this_host(global: &GlobalArgs, ct_mark_mask: Option<u32>) -> Vec<Item> {
+fn other_items_for_this_host(
+    global: &GlobalArgs,
+    ct_mark_mask: Option<u32>,
+    tpm: bool,
+) -> Vec<Item> {
     let mut items = Vec::new();
     #[cfg(target_os = "linux")]
     {
@@ -726,10 +736,12 @@ fn other_items_for_this_host(global: &GlobalArgs, ct_mark_mask: Option<u32>) -> 
                 items.push(linux::native_kvm_item(linux::kvm_item_on_this_host(kvm)));
             }
         }
-        items.extend(linux::tpm_item_on_this_host());
+        if tpm {
+            items.extend(linux::tpm_item_on_this_host());
+        }
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = (global, ct_mark_mask);
+    let _ = (global, ct_mark_mask, tpm);
     items
 }
 
@@ -744,12 +756,9 @@ pub(crate) fn host_install_for_this_host(global: &GlobalArgs) -> crate::resolver
         // A native host's `kvm` item is an offer, not unfinished setup: the
         // native provider runs without it, so it never turns the host line
         // into a note on a healthy start.
-        other_items_unfinished: other_items_for_this_host(global, None)
+        other_items_unfinished: other_items_for_this_host(global, None, false)
             .iter()
             .filter(|item| global.use_minvmd() || item.id != KVM_ID)
-            // The TPM device item is an offer too: every command runs
-            // without it.
-            .filter(|item| item.id != TPM_ID)
             .any(|item| item.state != ItemState::Done),
         ..crate::resolver::HostInstall::default()
     }
@@ -2310,9 +2319,14 @@ pub(crate) mod linux {
                     format!(
                         "adds {operator} to the {group} group, which owns {TPM_DEVICE} (it \
                          takes effect at your next login). The TPM then seals the key of an \
-                         encrypted file store that Minimal makes after that login, unless the \
-                         TPM's owner hierarchy has a password. A store that has its key in a \
-                         file keeps it there"
+                         encrypted file store that Minimal makes after that login, so a copy of \
+                         your home directory does not decrypt on another machine, unless the \
+                         TPM's owner hierarchy has a password and the TPM keeps no persistent \
+                         storage key. A store that has its key in a file keeps it there. The \
+                         group lets every program you run send the TPM any command. On a TPM \
+                         whose owner and lockout hierarchies have no password, that includes \
+                         clearing the TPM and changing its passwords, which destroys other keys \
+                         sealed to it, such as a disk-unlock binding"
                     ),
                     format!(
                         "# TPM access: the group of {TPM_DEVICE} may open the TPM, which seals \
@@ -3115,6 +3129,7 @@ mod tests {
             json: false,
             undo,
             ct_mark_mask: None,
+            tpm: false,
         };
         assert!(undo_flags_refusal(&args(true, false, true)).is_some());
         assert_eq!(undo_flags_refusal(&args(true, true, true)), None);
@@ -5291,8 +5306,13 @@ mod tests {
             Some(
                 "adds alice to the tpmusers group, which owns /dev/tpmrm0 (it takes effect at \
                  your next login). The TPM then seals the key of an encrypted file store that \
-                 Minimal makes after that login, unless the TPM's owner hierarchy has a \
-                 password. A store that has its key in a file keeps it there"
+                 Minimal makes after that login, so a copy of your home directory does not \
+                 decrypt on another machine, unless the TPM's owner hierarchy has a password \
+                 and the TPM keeps no persistent storage key. A store that has its key in a \
+                 file keeps it there. The group lets every program you run send the TPM any \
+                 command. On a TPM whose owner and lockout hierarchies have no password, that \
+                 includes clearing the TPM and changing its passwords, which destroys other \
+                 keys sealed to it, such as a disk-unlock binding"
             )
         );
         let script = missing.script.unwrap();
@@ -5377,10 +5397,13 @@ mod tests {
         assert_eq!(
             note(tpm_item_over(denied(), Some("tss"), "alice", false)),
             Some(
-                "`min finalize-install` adds you to the group that can open this machine's TPM. \
-                 From your next login, the TPM seals the key of each encrypted file store that \
-                 Minimal makes, unless the TPM's owner hierarchy has a password. The store \
-                 that exists now keeps its key in a file."
+                "`min finalize-install --tpm` adds you to the group that can open this \
+                 machine's TPM. From your next login, the TPM seals the key of each encrypted \
+                 file store that Minimal makes, unless its owner hierarchy has a password and it \
+                 keeps no persistent storage key. The group lets every program you run send the \
+                 TPM any command, which on a TPM whose owner and lockout hierarchies have no \
+                 password includes clearing it, and that destroys the other keys sealed to it. \
+                 The store that exists now keeps its key in a file."
             )
         );
         assert_eq!(

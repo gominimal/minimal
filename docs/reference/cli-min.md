@@ -1059,14 +1059,21 @@ The script holds only what this host is missing from:
   nothing until an association adds the reserved addresses
 - membership of the `kvm` group, for the Linux VM provider. A command that
   does not name a provider also gets it where `/dev/kvm` does not open for you
-- membership of the group of the TPM device `/dev/tpmrm0`, on a host
-  where the device is there and does not open for you. The step reads the
-  group from the device and adds you to it. The TPM then seals the key of an
-  [encrypted file store](#the-encrypted-file-store-on-linux) that `min` makes
-  after your next login, unless the TPM's owner hierarchy has a password.
-  A host with no TPM device does not get this item. `--undo` takes the
-  membership back, and from your next login a store whose key the TPM
-  sealed does not open
+- with `--tpm`, membership of the group of the TPM device `/dev/tpmrm0`,
+  on a host where the device is there and does not open for you. Without
+  `--tpm`, the script never holds this item. The step reads the group from
+  the device and adds you to it. After your next login, the TPM seals the
+  key of an [encrypted file store](#the-encrypted-file-store-on-linux) that
+  `min` makes. The exception is a TPM that has an owner password and does
+  not keep a persistent storage key. What it gains: a copy of your home
+  directory does not decrypt on another machine. What it costs: the group
+  lets every program that runs as you send the TPM any command. On a TPM
+  whose owner and lockout hierarchies have no password, that includes
+  clearing the TPM and changing its passwords. Either destroys other keys
+  sealed to the TPM, such as a disk-unlock binding.
+  A host with no TPM device does not get this item. `--undo` takes back
+  only a membership that the step added. From your next login after that, a
+  store whose key the TPM sealed does not open
 
 On macOS the step installs the box-name service's program in an app bundle,
 `/Library/PrivilegedHelperTools/Minimal.app`, that root owns. The service and
@@ -1140,6 +1147,7 @@ introduces each step.
 | `--show --script` | Print the script to stdout and the summary to stderr, with no privilege prompt. Run it later with `sudo sh <file>`. Exits 0 whatever the items' states. |
 | `--show --json` | Print the summary as one JSON document under the schema `min/v1/finalize-install`. Each item has a stable id and a state: `done`, `missing`, `waiting`, or `cannot`. Exits non-zero while any item is not `done`. |
 | `--undo` | Remove everything the step installed on this host. It accepts only `--show --script`, which prints the removal script instead. |
+| `--tpm` | On Linux, also add you to the group of the TPM device. The TPM then seals the key of an encrypted file store that `min` makes. The group lets every program that runs as you send the TPM any command. Where the owner and lockout hierarchies have no password, that includes clearing the TPM. Without `--tpm`, the command never adds that membership. Not with `--undo`. |
 
 The names step points at the port the daemon's zone answerer listens on, so
 it needs a running daemon that has bound its answerer. It does not start one.
@@ -1401,17 +1409,34 @@ key. Only the sealed key is on disk, in
   while it runs. It still reads the sealed key file and the item files at each
   request. `min` asks the TPM in each command.
 
-A TPM whose owner hierarchy has a password is one that `min` cannot use. `min`
-has no way to take that password. A new store on such a host keeps its key in
-a file, as on a host with no TPM. A store whose key that TPM sealed earlier
-does not fall back, and the command fails.
+A TPM can keep a persistent storage key at handle `0x81000001`, as one that
+`systemd` or an administrator set up does. When that key is usable, the TPM
+seals the key under it, and otherwise `min` derives a storage key under the
+owner hierarchy. The sealed key file records which of the two sealed it.
+Each unseal uses that one. Because the persistent key works without the
+owner password, a TPM whose owner hierarchy has a password still seals and
+unseals under it. When that key is gone from its handle, or another key is
+there, the command fails, says so, and does not make another key. The store
+opens again once the same key is back at the handle.
+
+With no persistent storage key, a TPM whose owner hierarchy has a password
+is one that `min` cannot use. `min` has no way to take that password. A new
+store on such a host keeps its key in a file, as on a host with no TPM. A
+store whose key that TPM sealed under the derived key does not fall back,
+and the command fails. It opens again once the owner hierarchy has no
+password.
 
 When the TPM device is there and does not open for your user,
-`min finalize-install` offers to add you to the group of the device.
-The membership starts at your next login. From then on the TPM seals the key
-of a store that `min` makes. A store that already has its key in a file keeps
-it there. `min secret set` and `min auth login` say this on the line that
-names the file store.
+`min finalize-install --tpm` adds you to the group of the device. Plain
+`min finalize-install` does not. The membership starts at your next login.
+From then on the TPM seals the key of a store that `min` makes. A copy of
+your home directory then does not decrypt on another machine. The cost is
+that the group lets every program that runs as you send the TPM any command.
+A TPM can have no owner or lockout password. On such a TPM, that includes
+clearing it and changing its passwords. Either destroys other keys sealed to it,
+such as a disk-unlock binding. A store that already has its key in a file
+keeps it there. `min secret set` and `min auth login` say this on the line
+that names the file store.
 
 #### A host with no TPM
 

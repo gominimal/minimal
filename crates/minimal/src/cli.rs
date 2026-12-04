@@ -2426,6 +2426,9 @@ pub struct FinalizeInstallArgs {
         conflicts_with = "undo"
     )]
     pub ct_mark_mask: Option<u32>,
+    /// On Linux, also add you to the group of the TPM device, so the TPM seals the key of Minimal's encrypted file store. The group lets every program you run send the TPM any command, which on a TPM whose owner and lockout hierarchies have no password includes clearing it
+    #[arg(long, conflicts_with = "undo")]
+    pub tpm: bool,
 }
 
 #[derive(Debug, Args)]
