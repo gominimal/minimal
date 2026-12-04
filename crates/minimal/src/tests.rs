@@ -877,7 +877,7 @@ fn removed_spellings_name_their_replacement() {
     let cases: &[(&[&str], &str)] = &[
         (
             &["session", "activate"],
-            "start a session without attaching, as `activate` did, with \
+            "`min session activate` was removed: start a session without attaching with \
              `min session start --detach`. For `min session activate --attach`, run \
              `min session start`",
         ),
