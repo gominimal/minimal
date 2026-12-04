@@ -5211,6 +5211,15 @@ mod tests {
         );
         #[cfg(target_os = "linux")]
         {
+            // A minimal box's procfs has no `/proc/net/tcp`, so the fake
+            // procfs below cannot copy the real socket table.
+            if std::env::var_os("MINIMAL_SESSION_NAME").is_some() {
+                eprintln!(
+                    "skipping the procfs half of port_holder_is_none_when_the_lookup_fails: \
+                     this suite runs inside a minimal box, which has no /proc/net/tcp"
+                );
+                return;
+            }
             // The listener is visible in the tables, but no process's fds
             // are readable: the host would not name the holder.
             let proc = tempfile::tempdir().expect("a fake procfs");
