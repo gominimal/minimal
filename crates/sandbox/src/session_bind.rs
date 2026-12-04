@@ -1177,6 +1177,11 @@ mod tests {
     /// the link to `outside`.
     #[test]
     fn a_swap_between_the_resolve_and_the_bind_cannot_change_what_is_mounted() {
+        if crate::skip_in_minimal_box(
+            "a_swap_between_the_resolve_and_the_bind_cannot_change_what_is_mounted",
+        ) {
+            return;
+        }
         if skip_without_userns(
             "a_swap_between_the_resolve_and_the_bind_cannot_change_what_is_mounted",
         ) {
@@ -1238,6 +1243,11 @@ mod tests {
     /// staged mount.
     #[test]
     fn bind_all_lays_a_home_patch_over_a_staged_mapping_as_hakoniwa_did() {
+        if crate::skip_in_minimal_box(
+            "bind_all_lays_a_home_patch_over_a_staged_mapping_as_hakoniwa_did",
+        ) {
+            return;
+        }
         if skip_without_userns("bind_all_lays_a_home_patch_over_a_staged_mapping_as_hakoniwa_did") {
             return;
         }
