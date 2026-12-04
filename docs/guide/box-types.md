@@ -1,0 +1,92 @@
+---
+description: Define your own kind of box in minimal.toml with [box_types], and start entries of that type.
+---
+
+# Box types
+
+A Box Type is a kind of box. It gives every entry of the type its settings, and
+it sets limits that no entry of the type can lift. Minimal comes with built-in
+types, such as `session` and `task`. You define your own in `minimal.toml`, under
+`[box_types.<name>]`.
+
+## Define a type
+
+Say every CI run of a Rust project needs the Rust toolchain, and must never get
+a host-address network. Define a type `ci` that builds on `task`:
+
+```toml
+[box_types.ci]
+extends = "task"
+description = "A locked-down CI run"
+
+[box_types.ci.defaults]
+packages = ["rustc", "cargo"]
+network = { mode = "own_ip" }
+
+[box_types.ci.constraints]
+network = { mode = ["none", "own_ip"] }
+```
+
+- `extends` names the type `ci` builds on. Every type reaches a built-in type
+  through its `extends`: that built-in type decides how its boxes start.
+- `defaults` is what every entry of the type gets, unless the entry sets the
+  same key.
+- `constraints` is what an entry of the type cannot change. Here an entry can
+  set `network.mode` to `none` or `own_ip`, and nothing else.
+
+Check the type:
+
+```console
+$ min type list
+$ min type show ci
+```
+
+`min type show ci` lists each default and each constraint with the type that
+sets it.
+
+## Use the type
+
+An entry names the type with `type`, in a `[boxes.<name>]` table:
+
+```toml
+[boxes.check]
+type = "ci"
+exec = ["cargo", "test"]
+```
+
+`[tasks.<name>]` and `[sessions.<name>]` always have the type `task` or
+`session`, so an entry of your own type is a `[boxes.<name>]` entry.
+
+See what the entry gets before you run it, then run it:
+
+```console
+$ min box spec check
+$ min task run check
+```
+
+`min box spec check` renders the entry's spec from `minimal.toml`. It shows the
+type's defaults and the entry's own keys, each with the layer that set it. Minimal does
+not save that spec anywhere. It builds it again each time from
+`minimal.toml`.
+
+An entry that sets `network = { mode = "host_ip" }` falls outside the `ci`
+constraint, so `min task run check` refuses it with exit code 3 and names the
+values the type admits.
+
+## What can start
+
+How an entry of your type starts depends on the built-in type at the root of
+its chain:
+
+| Root | Starts with |
+|---|---|
+| `session` | `min session start <entry>` or `min box start <entry>` |
+| `task` | `min task run <entry>` or `min box start <entry>` |
+| `agent`, `service`, `build`, `container-build` | Nothing yet: `min box start` refuses the entry |
+
+A type whose root is `task` cannot set `env_vars` or `patches` in its
+`defaults` yet. Set them on the entry
+([#4031](https://github.com/gominimal/minimal/issues/4031)).
+
+The [`[box_types.<name>]` reference](../reference/minimal-dot-toml.md#box-types)
+lists every key and rule.

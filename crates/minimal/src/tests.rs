@@ -23782,6 +23782,17 @@ fn type_list_shows_builtin_and_project_types_with_source() {
     expected.push(vec!["base", "project", "session", "session"]);
     expected.push(vec!["rust-dev", "project", "base", "session"]);
     assert_eq!(rows[1..], expected[..], "{text}");
+    // #4022: a project with its own types gets no hint on how to define one.
+    let typed = cmd::types::type_rows(
+        &mfile::box_types::BoxTypes::from_file(
+            &std::fs::read_to_string(project.path().join(mfile::MFILE_NAME))
+                .unwrap()
+                .parse::<toml::Table>()
+                .unwrap(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(cmd::types::no_project_types_hint(&typed), None);
 
     // Outside a project, the list holds the built-in types only.
     let empty = tempfile::tempdir().unwrap();
@@ -23799,6 +23810,15 @@ fn type_list_shows_builtin_and_project_types_with_source() {
         "{text}"
     );
     assert!(!text.contains("project"), "{text}");
+    // #4022: with no project type, stderr says how to define one.
+    let builtin_only = cmd::types::type_rows(&mfile::box_types::BoxTypes::default());
+    assert_eq!(
+        cmd::types::no_project_types_hint(&builtin_only),
+        Some(
+            "This project defines no box type of its own. A [box_types.<name>] table in \
+             minimal.toml defines one, with extends naming the type it builds on."
+        )
+    );
 
     // `--repo-dir` names the project root: a directory under a project, with
     // no `minimal.toml` of its own, does not read the parent's types.

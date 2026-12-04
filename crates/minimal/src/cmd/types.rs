@@ -696,7 +696,28 @@ pub fn cmd_type_list_in(
         Some(format) => write_type_rows_as(out, format, &rows),
     }
     .context("failed to write to stdout")?;
-    out.flush().context("failed to write to stdout")
+    out.flush().context("failed to write to stdout")?;
+    // #4022: the table is stdout for scripts, so the hint goes to stderr,
+    // and only beside the table a person reads.
+    if args.output.is_none()
+        && let Some(hint) = no_project_types_hint(&rows)
+    {
+        eprintln!("{hint}");
+    }
+    Ok(())
+}
+
+/// The line `min type list` prints on stderr, after its table, when the
+/// list holds no type of the project's `[box_types]` (#4022): how to define
+/// one. `None` when the project has a type.
+#[must_use]
+pub fn no_project_types_hint(rows: &[TypeRow]) -> Option<&'static str> {
+    rows.iter()
+        .all(|row| row.source != TypeSource::Project)
+        .then_some(
+            "This project defines no box type of its own. A [box_types.<name>] table in \
+             minimal.toml defines one, with extends naming the type it builds on.",
+        )
 }
 
 /// `min type show <name>`.

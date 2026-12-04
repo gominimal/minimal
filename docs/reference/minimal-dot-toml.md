@@ -313,6 +313,56 @@ gives a value. `min task run` takes it from your shell.
 
 
 
+### `[sessions.<name>]` - Name the sessions a project starts {#sessions}
+
+A `[sessions.<name>]` entry declares a session: a long-lived box with a
+terminal that you attach to. `min session start <name>` and
+`min box start <name>` start it, and bare `min` attaches to the project's
+session box or starts one. A project with no session entry has an implicit
+`default` entry. `[defaults]` and [`[defaults.session]`](#session) apply to
+every session entry, and the entry's own keys apply after them.
+
+```toml
+[sessions.web]
+description = "The web app, with its database client"
+packages = ["nodejs", "postgresql-client"]
+lifetime = "until_stopped"
+timeout = "8h"
+network = { mode = "own_ip", egress = { allow_dns_hosts = ["registry.npmjs.org"] } }
+file_exports = ["coverage/report.html"]
+
+[sessions.web.env_vars]
+NODE_ENV = "development"
+
+[[sessions.web.lifecycle_hooks]]
+on_activate = { type = "inline", value = "npm ci" }
+```
+
+A session entry applies these keys:
+
+| Key | What it does |
+|---|---|
+| `type` | The entry's Box Type, `session` for a `[sessions.<name>]` entry. A `[boxes.<name>]` entry names a [`[box_types]`](#box-types) type here |
+| `description` | Prose for people. No command reads it |
+| `[box] name` | The box's name. Without it, Minimal derives the name from the project and the entry |
+| `packages` | The packages installed in the box, with those of `[defaults]` and `[defaults.session]` |
+| `env_vars` | Environment variables in the box, as in [`[defaults.session]`](#session) |
+| `patches` | Files copied into the box's home, as in [`[defaults.session]`](#session) |
+| `lifecycle_hooks` | Scripts that run when Minimal activates, attaches, detaches or destroys the box. `--no-hooks` drops them |
+| `hooks_on_resume` | `true` runs the `on_activate` hooks again when the box resumes |
+| `loadout_mode` | `open`, the default for a session, applies your [loadouts](./loadouts.md). `sealed` applies none |
+| `lifetime` | `until_complete`, the default, ends the box when its shell exits. `until_stopped` keeps the box after its shell exits, until `min box stop` stops it |
+| `timeout` | How long the box runs before Minimal ends it. See [`timeout`](#timeout). It applies only with `lifetime = "until_complete"` |
+| `network` | The box's network mode and its egress and ingress rules. See [`[defaults]`](#defaults) |
+| `secrets` | Variables whose sealed values come from the credential broker or your secret store. See [`min secret`](./cli-min.md#secret-set-secret-list-and-secret-rm) |
+| `file_exports` | Paths in the project, such as `coverage/report.html`, that Minimal copies back from the box when an attach sees the box end. A path cannot leave the project |
+
+A session box always has a terminal, and its first process is its login
+shell. So a session ignores the action keys of a task, such as `exec` and
+`bash`, and the other keys that only a [task](./tasks.md) reads.
+`min box spec <name>` shows every value of the entry and the layer that set
+it.
+
 ### `[tasks.*]` - Run tasks, scripts, & dev tooling {#tasks}
 
 See: [tasks](./tasks.md).
@@ -372,8 +422,9 @@ start or end with a hyphen. Each name is used once in the file, whichever
 table declares it, and `self` cannot name an entry. A file that breaks one
 of these rules fails to load with exit code 3.
 
-An entry writes its settings as flat keys, such as `timeout`, `pty_enabled`,
-`on_oom`, and the `[machine]` table. `packages`, `patches`, `env_vars`, and
+An entry writes its settings as flat keys, such as `timeout` and
+`pty_enabled`, and as tables, such as `[box]`. [`[sessions.<name>]`](#sessions)
+lists the keys a session applies. `packages`, `patches`, `env_vars`, and
 `lifecycle_hooks` mean the same in an entry as in
 [`[defaults.session]`](#session).
 
@@ -416,6 +467,68 @@ prints a line on stderr that says the task ran past its timeout. A task
 that exits with code 124 by itself gets no such line.
 
 
+
+### `[box_types.<name>]` - Define your own box types {#box-types}
+
+A Box Type is a kind of box. Every entry of the type gets its settings. The built-in types are `session`, `task`, `agent`, `service`,
+`build` and `container-build`. A project defines its own types in
+`[box_types.<name>]`. [Box types](../guide/box-types.md) walks through one.
+
+```toml
+[box_types.ci]
+extends = "task"
+description = "A locked-down CI run"
+
+[box_types.ci.defaults]
+packages = ["rustc", "cargo"]
+network = { mode = "own_ip" }
+
+[box_types.ci.constraints]
+network = { mode = ["none", "own_ip"] }
+
+[boxes.check]
+type = "ci"
+exec = ["cargo", "test"]
+```
+
+A `[box_types.<name>]` table takes these keys, and any other key fails to
+load with exit code 3:
+
+| Key | What it does |
+|---|---|
+| `extends` | Names the type this type builds on, a built-in type or another project type. Required |
+| `defaults` | Settings that every entry of the type gets, as a layer below the entry. An entry's own key wins over a default |
+| `constraints` | Values that an entry of the type must keep. A list admits each of its items, a table constrains each of its own keys, and any other value admits only itself |
+| `description` | Prose for people. No command reads it |
+
+Each project type reaches a built-in type through its chain of `extends`:
+its built-in root. A type fails to load with exit code 3, and the error names
+it, in four cases. It has no `extends`, its chain has a cycle, its chain names
+a type that does not exist, or it takes a built-in name.
+
+A constraint only narrows. It sets nothing, so it never adds a package or an
+egress rule. An entry whose value falls outside its type's constraint fails
+with exit code 3. The error names the key and the values the type admits. A type cannot widen what the type it extends constrains.
+`[defaults.<type>]` applies to every entry of a type too, as `[defaults.session]`
+does for sessions.
+
+An entry uses a project type with `type = "<name>"` in a `[boxes.<name>]`
+entry. A `[sessions.<name>]` or `[tasks.<name>]` entry always has the type
+`session` or `task`, so it cannot name a project type. What starts the entry
+depends on its type's built-in root:
+
+- A type whose root is `session` starts with `min session start <entry>` or
+  `min box start <entry>`.
+- A type whose root is `task` runs with `min task run <entry>` or
+  `min box start <entry>`. Its `defaults` cannot set `env_vars` or `patches`
+  yet: set them on the entry
+  ([#4031](https://github.com/gominimal/minimal/issues/4031)).
+- A type whose root is `agent`, `service`, `build` or `container-build`
+  cannot start yet. `min box start` refuses its entries.
+
+`min type list` lists the types the project can use, and `min type show
+<name>` shows one type's chain, defaults and constraints. `min box spec
+<entry>` shows the spec an entry of the type gets.
 
 ### `[outputs.*]` - Artifacts produced by `mip materialize` {#outputs}
 
