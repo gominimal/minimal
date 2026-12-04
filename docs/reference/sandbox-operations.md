@@ -163,7 +163,6 @@ current directory.
 
 Box helper only. Publishes `<PORT>` at the box's published address, so that
 the host can reach it. Minimal decides the request against the stance that
-`network.dynamic_ingress` sets in the box's entry, or that
 `--dynamic-ingress` sets when the box starts, as
 [`min session start`](./cli-min.md#session-start) describes.
 

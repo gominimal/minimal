@@ -280,17 +280,16 @@ extends `session`. The box of a `[box_types]` type takes that type's
 | `--detach` | Create the box, print its id and return. This terminal is not attached to the box |
 | `--network <none\|host_ip\|own_ip>` | Override of the entry's `network.mode`: the box gets this network mode. Without the flag, the box takes the entry's `network.mode`, else `host_ip`. The old hyphenated spellings `no-net`, `host-net`, and `own-ip` still work for one release, with a one-line hint naming the current spelling |
 | `--ingress <EXT:INT[/PROTO]>` | Override of the entry's `network.ingress`: each use adds one port mapping, `EXT:INT[/PROTO]` (PROTO = tcp or udp, default tcp). Requires `--network own_ip` |
-| `--allow-subnets <CIDR>` | Destination subnet the box may reach, in CIDR form (e.g. `10.0.0.0/8`). Repeatable. Adds to the `allow_subnets` that `minimal.toml` declares. Inside a declaration, an unset flag grants nothing once the daemon resolves the policy: write allow-all out as `0.0.0.0/0` and `::/0`. Boxes have no IPv6 path yet, so `::/0` is the forward-compatible spelling and grants nothing today. The opt-out below keeps the old allow-all meaning of an unset flag. An own-address (`--network own_ip`) or host-address (`--network host_ip`) box accepts the rule flags, and only an own-address box enforces them. A host that decides egress per box refuses to create a host-address box that carries them. Any other host runs that box with the rules unenforced. A `--network none` box rejects the whole egress declaration |
+| `--allow-subnets <CIDR>` | Destination subnet the box may reach, in CIDR form (e.g. `10.0.0.0/8`). Repeatable. Adds to the `allow_subnets` that `minimal.toml` declares. Inside a declaration, an unset flag grants nothing once the daemon resolves the policy: write allow-all out as `0.0.0.0/0` and `::/0`. Boxes have no IPv6 path, so `::/0` grants nothing. On a host with the opt-out below, an unset flag allows all. An own-address (`--network own_ip`) or host-address (`--network host_ip`) box accepts the rule flags, and only an own-address box enforces them. A host that decides egress per box refuses to create a host-address box that carries them. Any other host runs that box with the rules unenforced. A `--network none` box rejects the whole egress declaration |
 | `--allow-dns-hosts <HOST>` | Destination DNS hostname the box may resolve and reach (e.g. `github.com`). Repeatable. Adds to the `allow_dns_hosts` that `minimal.toml` declares. Inside a declaration, an unset flag grants nothing once the daemon resolves the policy. The opt-out below keeps the old allow-all meaning of an unset flag |
 | `--allow-service <NAME>` | Allow outbound traffic to every host of this service of the built-in Service Library, for example `github` or `claude-code`: the same as `--allow-dns-hosts` with each of the service's hosts written out. Repeatable. An unknown name is a usage error that lists the services. It adds no secret, and conflicts with `--deny-all-egress`. `min box spec` shows each host it added |
 | `--allow-protocols <PROTO>` | Outbound transport protocol the box may use: `tcp`, `udp`, or `icmp`. Repeatable. Unset lets every protocol through: the flag filters the reach the two allow lists grant. Replaces the `allow_protocols` that `minimal.toml` declares |
 | `--deny-subnets <CIDR>` | Destination subnet the box may not reach, in CIDR form — subtracted from what the allow flags admit. Repeatable; unset means nothing is denied. Adds to the `deny_subnets` that `minimal.toml` declares, so it never drops a range the file denies. A declaration with only deny flags admits nothing: there is no allow list to subtract from. Add `--allow-subnets 0.0.0.0/0 --allow-subnets ::/0` to deny a range out of allow-all |
 | `--deny-all-egress` | Declare deny-all egress: the box reaches no external address. Drops every `allow_subnets` and `allow_dns_hosts` value that `minimal.toml` declares. The file's `allow_protocols` and `deny_subnets` stay. With no `allow_protocols` from the file or `--allow-protocols`, it writes the deny-all `egress` section, every allow list present and empty. Combines with `--deny-subnets` and `--allow-protocols`, which only narrow, and conflicts with `--allow-subnets`, `--allow-dns-hosts` and `--allow-service`. A box declared by flag reads in the record exactly like one whose `minimal.toml` carries the section. On a host-address box the host's classifier decides a declared deny-all per box. An own-address box gets deny-all by default when it does not declare egress by flag or in its `minimal.toml` (see below) |
-| `--dynamic-ingress <allow\|ask\|deny>` | Override of the entry's `network.dynamic_ingress`. It sets the stance that decides the box's own requests to publish a port (`min net expose`, or a listen inside `--dynamic-range`). `allow` publishes them. `ask` asks the attached person about a `min net expose`. With nobody attached, `ask` refuses the request at once. `ask` never publishes a listen. `deny` refuses every one, the same as leaving the flag unset. Setting it declares ingress even with no `--ingress` mapping. Requires `--network own_ip`. On a VM-backed host the create registers the stance and range with the VM host daemon. That daemon admits each publish the box requests against that grant. It admits an `ask` publish only on a yes the host records. Every macOS host is VM-backed |
+| `--dynamic-ingress <allow\|ask\|deny>` | Sets the stance that decides the box's own requests to publish a port (`min net expose`, or a listen inside `--dynamic-range`). `allow` publishes them. `ask` asks the attached person about a `min net expose`. With nobody attached, `ask` refuses the request at once. `ask` never publishes a listen. `deny` refuses every one, the same as leaving the flag unset. Setting it declares ingress even with no `--ingress` mapping. Requires `--network own_ip`. On a VM-backed host the create registers the stance and range with the VM host daemon. That daemon admits each publish the box requests against that grant. It admits an `ask` publish only on a yes the host records. Every macOS host is VM-backed |
 | `--dynamic-range <LO-HI>` | Override of the port range in the entry's `network.ingress`: the inclusive host port range, such as `8000-8443`, inside which `--dynamic-ingress allow` publishes. A port outside it gets the out-of-range refusal. Requires `--dynamic-ingress`. Setting it declares ingress even with no `--ingress` mapping. The flag refuses a range that starts below 1024, a privileged port |
 | `--credentialed-upstream` | Declare a credentialed upstream for the box, so the box can reach the Box Egress Proxy. Without the flag, the box has one only when `minimal.toml` grants it a secret through the proxy |
 | `--quic443 <auto\|block\|allow>` | Override of the entry's `network.quic443`: whether the box can send UDP to port 443, the traffic of HTTP/3. `block` always blocks it, `allow` always allows it, and `auto` blocks it only when the box has a credentialed upstream |
-| `--vpn-network-names <NAME>` | Adds a name to the box's `network.vpn_network_names`. Repeatable. The box keeps the names, but `minimald` does not connect the box to a VPN yet |
 | `--loadout <NAME>` | Apply the named loadout. Repeatable. With any `--loadout`, the config file's `default_loadouts` are not applied |
 | `--no-loadouts` | Apply no loadouts, and not the config file's `default_loadouts` either. Cannot be combined with `--loadout` |
 | `--no-hooks` | Run none of the box's [lifecycle hooks](./loadouts.md#lifecycle_hooks), from the loadouts or from `minimal.toml`. The box keeps hooks off, so the choice also holds when the box is attached or detached, and when it ends |
@@ -313,7 +312,7 @@ every flag in the table except `--ingress` and `--loadout`. A task entry refuses
 `min task run <task>` and `min box run <entry>` take the same flags as a
 task entry's start: `--network`, the egress flags, `--dynamic-ingress`,
 `--dynamic-range`, `--credentialed-upstream`, `--quic443`,
-`--vpn-network-names`, `--no-loadouts` and `--no-hooks`. Put them before the task's first argument.
+`--no-loadouts` and `--no-hooks`. Put them before the task's first argument.
 
 Without `ENTRY`, the command starts the session entry named `default`. When
 no session entry has that name, it starts the project's only session entry. A
@@ -349,11 +348,9 @@ adds its values to the file's list, and `--allow-protocols` replaces it.
 `--allow-service` adds each host of the service to the `allow_dns_hosts` list.
 
 An unset `--allow-subnets` or `--allow-dns-hosts` inside a declaration
-grants nothing, whatever the box's network mode. This changes
-what a declaration with no allow list does. `--allow-dns-hosts github.com`
+grants nothing, whatever the box's network mode. `--allow-dns-hosts github.com`
 alone reaches `github.com` and no address directly. `--deny-subnets` alone
-reaches nothing. Both used to reach every address the deny left, and the
-operator opt-out named below restores that earlier meaning. An
+reaches nothing. An
 own-address box (`--network own_ip`) gets the deny-all default when it does
 not declare egress by these flags or in the project's `minimal.toml`. It
 then reaches no external address. It can still resolve names in the box zone,
@@ -376,8 +373,8 @@ This box can reach no external address: a --network own_ip box with no egress ru
 ```
 
 To give such a box reach, declare it with the allow flags, such as
-`--allow-dns-hosts github.com` or `--allow-subnets 0.0.0.0/0`. To keep the earlier allow-all default for
-every undeclared box on a host, the operator opts out. A native Linux host
+`--allow-dns-hosts github.com` or `--allow-subnets 0.0.0.0/0`. To give every undeclared own-address box on a
+host allow-all egress, the operator opts out. A native Linux host
 opts out with `minimald run --egress-deny-all-opt-out`, or with
 `MINIMALD_EGRESS_DENY_ALL_OPT_OUT=1` in the environment that starts
 `minimald`. `min` starts the daemon without the flag when it is not running,
@@ -387,8 +384,8 @@ so export the variable to keep the opt-out after such a restart (see
 (see [minvmd](./cli-minvmd.md)). A host-address box with no section
 keeps allow-all either way.
 
-The opt-out also keeps the earlier meaning of an unset allow flag inside a
-declaration. On an opted-out host, `--allow-dns-hosts github.com` alone keeps
+The opt-out also changes what an unset allow flag inside a declaration
+grants. On an opted-out host, `--allow-dns-hosts github.com` alone keeps
 allow-all addresses: the box reaches every address directly, and the names
 bound nothing. The start does not warn about it. Add `--allow-subnets` to
 bound the addresses there.
@@ -500,7 +497,7 @@ which removes stopped boxes.
 
 The command also takes the egress flags, `--dynamic-ingress`,
 `--dynamic-range`, `--credentialed-upstream`, `--quic443`,
-`--vpn-network-names`, `--no-loadouts` and `--no-hooks`, as
+`--no-loadouts` and `--no-hooks`, as
 [`session start`](#session-start) describes them. Put the flags before the
 task's first argument. A task argument that has the name of a flag goes
 after `--`. To run a task of another project, give `-C <DIR>`.
@@ -613,7 +610,7 @@ which removes stopped boxes.
 
 The command also takes the egress flags, `--dynamic-ingress`,
 `--dynamic-range`, `--credentialed-upstream`, `--quic443`,
-`--vpn-network-names`, `--no-loadouts` and `--no-hooks`, as
+`--no-loadouts` and `--no-hooks`, as
 [`session start`](#session-start) describes them. Put the flags before the
 entry's first argument. An argument that has the name of a flag goes after
 `--`. To run an entry of another project, give `-C <DIR>`.
@@ -873,7 +870,7 @@ a terminal (`tty`), is connected without one (`attached`) or runs on its own
 
 | Flag | Short | Description |
 |------|-------|-------------|
-| `--network` | | Show the box's effective network policy in place of the box: the ingress and egress rules in force, the ports the box published while it runs, the names its egress refused, and the VPN networks the box keeps |
+| `--network` | | Show the box's effective network policy in place of the box: the ingress and egress rules in force, the ports the box published while it runs, and the names its egress refused |
 | `--output <json\|yaml>` | `-o` | Write the box and its running commands in this format instead of text. With `--network`, only `json` is available |
 
 `--network` prints the rules the box runs under. A box with no egress rules
@@ -887,13 +884,9 @@ UTC. The most recent refusal comes first. A repeat of a name adds to its
 count and adds no row. The host keeps up to 32 names for each box, and a
 last row counts the older names it no longer keeps. A stopped box still
 shows the names refused while it ran. A restart of the host daemon clears
-them. With `-o json`, the document lists them in `refused_names`. The VPN networks the box keeps
-follow last, under `vpn networks (not connected yet)`. They are the
-entry's `network.vpn_network_names`, then each `--vpn-network-names`
-value. `minimald` does not connect the box to a VPN yet. With `-o json`,
+them. With `-o json`, the document lists them in `refused_names`. With `-o json`,
 `--network` writes one JSON document, `min/v1/session-policy`, in place
-of the text. The document lists the names in `vpn_network_names`. The
-command refuses `-o yaml` with `--network`, with exit code 2.
+of the text. The command refuses `-o yaml` with `--network`, with exit code 2.
 
 A `build boxes` block follows while a package builds for the box, with one
 line for each build box and what it can reach. That reach is the build box's,

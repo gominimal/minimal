@@ -30224,6 +30224,9 @@ fn cli_reference_documents_box_grammar() {
     for (noun, list) in TYPE_NOUN_VERBS {
         verbs.extend(list.iter().map(|verb| (noun, *verb)));
     }
+    // `--vpn-network-names` only stores names that no daemon acts on, so
+    // the user docs leave it out (#3999 review).
+    const UNDOCUMENTED: &[&str] = &["--vpn-network-names"];
     let mut missing = Vec::new();
     for (noun, verb) in verbs {
         let Some(section) = reference_section(&reference, noun, verb) else {
@@ -30232,6 +30235,9 @@ fn cli_reference_documents_box_grammar() {
         };
         let points_to_start = section.contains("session start");
         for flag in visible_long_flags(&model_verb(noun, verb)) {
+            if UNDOCUMENTED.contains(&flag.as_str()) {
+                continue;
+            }
             let documented =
                 names_flag(section, &flag) || (points_to_start && names_flag(session_start, &flag));
             if !documented {
