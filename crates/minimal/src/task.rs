@@ -3779,6 +3779,75 @@ mod tests {
             .expect("[defaults.task] is no layer of a ci entry");
     }
 
+    // BCLI-090, #3266: an `env_vars` or `patches` that a task entry's
+    // project Box Type sets would not reach the task box, so `min task run`
+    // and `min box run` (which `min box start` runs) refuse it with exit 3,
+    // naming the table and the entry to set it in. The entry's own
+    // `env_vars` and `patches` run.
+    #[test]
+    fn task_type_entry_run_refuses_its_type_env_vars_and_patches() {
+        let ci = "[box_types.ci]\nextends = \"task\"\n\n\
+                  [boxes.check]\ntype = \"ci\"\nexec = \"true\"\n";
+        for (layer, key, toml) in [
+            (
+                "[box_types.ci.defaults]",
+                "env_vars",
+                format!("{ci}\n[box_types.ci.defaults]\nenv_vars = {{ FOO = \"1\" }}\n"),
+            ),
+            (
+                "[box_types.ci.defaults]",
+                "patches",
+                format!(
+                    "{ci}\n[box_types.ci.defaults]\n\
+                     patches = [{{ source = \"a\", dest = \"/b\" }}]\n"
+                ),
+            ),
+            (
+                "[defaults.ci]",
+                "env_vars",
+                format!("{ci}\n[defaults.ci]\nenv_vars = {{ FOO = \"1\" }}\n"),
+            ),
+        ] {
+            let (_dir, project) = project_with(&toml);
+            for verb in [RunVerb::Task, RunVerb::Box] {
+                let refusal = task_box_network(
+                    &project,
+                    "check",
+                    verb,
+                    None,
+                    &crate::EgressArgs::default(),
+                    paths::HostKind::Minimald,
+                )
+                .expect_err("the type's value would not reach the box");
+                assert!(
+                    refusal
+                        .downcast_ref::<crate::TaskNetworkUnapplied>()
+                        .is_some(),
+                    "{refusal:#}"
+                );
+                assert_eq!(crate::TaskNetworkUnapplied::EXIT_CODE, 3);
+                assert_eq!(
+                    refusal.to_string(),
+                    format!(
+                        "{layer} in minimal.toml sets {key}, which does not reach a task box. \
+                         Remove {key} from {layer}, and set it in [boxes.check]."
+                    ),
+                    "{verb:?}"
+                );
+            }
+        }
+        let (_dir, project) = project_with(&format!(
+            "{ci}env_vars = {{ FOO = \"1\" }}\npatches = [{{ source = \"a\", dest = \"/b\" }}]\n"
+        ));
+        box_network(&project, "check", None, &crate::EgressArgs::default())
+            .expect("the entry's own env_vars and patches run");
+        let (_dir, project) = project_with(
+            "[defaults.task]\nenv_vars = { FOO = \"1\" }\n\n[tasks.build]\nexec = \"true\"\n",
+        );
+        box_network(&project, "build", None, &crate::EgressArgs::default())
+            .expect("[defaults.task] stays the gap of #3266");
+    }
+
     // BOX-059: with a broken `[box_types]`, a run of an entry of a project
     // type refuses with the first Box Type error, exit 3, and not as an
     // unknown task. A `[tasks.<name>]` entry beside it still runs.

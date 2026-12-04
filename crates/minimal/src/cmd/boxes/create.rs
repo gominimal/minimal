@@ -2214,7 +2214,71 @@ fn task_egress_from(
         return Ok(ProjectEgress::default());
     };
     refuse_unapplied_task_network(&file, &entry, network)?;
+    refuse_task_type_env(&file, &entry)?;
     entry_egress(&file, entry)
+}
+
+/// The keys of a project Box Type's defaults that do not reach a task box:
+/// a task box takes its variables and patches from its own entry table only
+/// (#3266), and `env_vars` and `patches` are their current spellings.
+/// `vars` and `vars_lenient` are the 0.7 spellings of `env_vars`.
+const TASK_TYPE_UNAPPLIED_KEYS: [&str; 4] = ["env_vars", "patches", "vars", "vars_lenient"];
+
+/// Refuses an `env_vars` or `patches` that a layer of a task entry's
+/// project Box Type sets: `[box_types.<t>.defaults]` of each project type
+/// in the entry's type chain, or `[defaults.<type>]` of the entry's own
+/// project type (BCLI-090). A task box takes its variables and its patches
+/// from its own entry table only. The box host resolves the task's own
+/// `env_vars` from what the client resolved, and mounts the task's own
+/// patches (`minimald` `env.rs`, the in-box task run), so a type's values
+/// would never reach the task. Without this refusal they are dropped in
+/// silence. `[defaults]` and `[defaults.task]` stay the gap of #3266.
+///
+/// The message names the key, the table and the entry to set it in. The
+/// command ends with exit 3, as for [`refuse_unapplied_task_network`].
+fn refuse_task_type_env(file: &toml::Table, entry: &mfile::entry::BoxEntry) -> anyhow::Result<()> {
+    let project_type = entry
+        .box_type
+        .as_deref()
+        .filter(|box_type| mfile::box_types::builtin(box_type).is_none());
+    let Some(project_type) = project_type else {
+        return Ok(());
+    };
+    let defaults_type = file
+        .get("defaults")
+        .and_then(toml::Value::as_table)
+        .and_then(|defaults| defaults.get(project_type))
+        .and_then(toml::Value::as_table)
+        .cloned()
+        .unwrap_or_default();
+    let (type_defaults, _) = entry_type_layers(file, entry);
+    let mut layers: Vec<(String, &toml::Table)> =
+        vec![(format!("[defaults.{project_type}]"), &defaults_type)];
+    layers.extend(
+        type_defaults
+            .iter()
+            .rev()
+            .filter(|(name, _)| mfile::box_types::builtin(name).is_none())
+            .map(|(name, table)| (format!("[box_types.{name}.defaults]"), table)),
+    );
+    let found = layers.iter().find_map(|(layer, table)| {
+        TASK_TYPE_UNAPPLIED_KEYS
+            .iter()
+            .find(|key| table.contains_key(**key))
+            .map(|key| (layer.clone(), *key))
+    });
+    let Some((layer, key)) = found else {
+        return Ok(());
+    };
+    let entry_table = format!("[{}.{}]", entry.table.key(), entry.name);
+    Err(TaskNetworkUnapplied {
+        message: format!(
+            "{layer} in {file} sets {key}, which does not reach a task box. Remove {key} \
+             from {layer}, and set it in {entry_table}.",
+            file = mfile::MFILE_NAME,
+        ),
+    }
+    .into())
 }
 
 /// The `[network]` keys a task box takes from `minimal.toml`: the mode, the
@@ -2226,7 +2290,9 @@ fn task_egress_from(
 const TASK_NETWORK_KEYS: [&str; 4] = ["mode", "egress", "vpn_network_names", "uses"];
 
 /// A `network` key that a task's own layers declare and that a task box
-/// does not apply, such as `quic443`, interim (#3671). The message names
+/// does not apply, such as `quic443`, interim (#3671), or an `env_vars` or
+/// `patches` that a task entry's project Box Type sets (#3266, BCLI-090).
+/// The message names
 /// the key, the table and the next step. `min task run` and `min box spec` both
 /// read the task's network through `task_project_egress`, so the text
 /// fits both commands. An invalid project `minimal.toml` refuses the same
@@ -2883,12 +2949,14 @@ fn wire_env_vars(
 /// read as `[defaults.session]` (BOX-050), and takes the lists the daemon
 /// composes from the expanded spec.
 ///
-/// A list the spec has no key for stays `None`. A task entry sends only
-/// `packages` and `lifecycle_hooks`. It sends no `env_vars` or
-/// `patches`. `min task run` reads only the `[tasks.<name>]` table, so those
-/// keys from `[defaults]` and `[defaults.task]` do not reach a task box.
-/// gominimal/minimal#3266 tracks that gap. With hooks off (`--no-hooks`), no
-/// `lifecycle_hooks` list is sent.
+/// A list the spec has no key for stays `None`. An entry whose type's
+/// built-in root is `task` sends only `packages` and `lifecycle_hooks`. It
+/// sends no `env_vars` or `patches`: the task takes them from its own entry
+/// table, which the box host reads (`mfile::File::task`). So those keys
+/// from `[defaults]` and `[defaults.task]` do not reach a task box, and
+/// gominimal/minimal#3266 tracks that gap. The run refuses them in a layer
+/// of a project Box Type that extends `task` (BCLI-090). With hooks off
+/// (`--no-hooks`), no `lifecycle_hooks` list is sent.
 ///
 /// The entry also expands with `selected` as its selected-loadouts layer,
 /// so a loadout that conflicts with the project fails here (BOX-183), and
@@ -3018,9 +3086,12 @@ pub(crate) fn box_entry(
             .transpose()
             .map_err(format_error)?;
     }
-    // A task entry sends no `env_vars` or `patches`, so the `[defaults]`
-    // and `[defaults.task]` values for them do not reach the task box.
-    // gominimal/minimal#3266 tracks that gap.
+    // A task-rooted entry sends no `env_vars` or `patches`: the box host
+    // applies the task's own, from its entry table, when the task runs, so
+    // sending the expansion's too would apply the entry's twice. The values
+    // of `[defaults]` and `[defaults.task]` do not reach the task box, which
+    // gominimal/minimal#3266 tracks. A project type's are refused at the run
+    // (`refuse_task_type_env`).
     if entry.root != Some(boxes::TASK_BOX_TYPE) {
         wire.env_vars = wire_env_vars(spec).map_err(format_error)?;
         wire.patches = list(spec, "patches").map_err(format_error)?;

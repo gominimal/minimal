@@ -507,6 +507,10 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
       verify: cargo nextest run -p minimal box_spec_keeps_earlier_network_egress_until_mode_none
       verify: cargo nextest run -p minimal network_none_flag_drops_file_egress_and_ingress_on_task_run
       <!-- unwanted; architecture.md lines 1464 and 1466 (gominimal/arch#188, BCLI-024): `mode = "none"` in a more specific layer, and `--network none` as the last layer, clear the `ingress` that earlier layers set, so it never reaches the box -->
+  - IF `min task run`, `min box run` or `min box start` names an entry whose type is a project Box Type with the built-in root `task`, and `[defaults.<type>]` or the defaults of a project Box Type in its type chain set `env_vars` or `patches`, THEN THE SYSTEM SHALL fail with exit 3, name the key, the table and the entry to set it in, and create nothing.
+    tier:   T0
+    verify: cargo nextest run -p minimal task_type_entry_run_refuses_its_type_env_vars_and_patches
+    <!-- unwanted; a task box takes its variables and patches from its own entry table, which the box host reads when the task runs, so a type's values would be dropped in silence. `[defaults]` and `[defaults.task]` stay the open gap of gominimal/minimal#3266 -->
   - IF `min task run` or `min box run` names an entry of a `[box_types]` type, and a `[box_types]` type does not resolve, THEN THE SYSTEM SHALL fail with exit 3 and the first such error, as BCLI-089 states for a start, and create nothing.
     tier:   T0
     verify: cargo nextest run -p minimal task_type_entry_run_refuses_a_broken_box_type
