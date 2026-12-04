@@ -730,7 +730,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   - IF a command line uses one of these spellings THEN THE SYSTEM SHALL add a tip to the parser's refusal that names the command that replaced the spelling, and SHALL still exit 2 and run nothing.
     tier:   T0
     verify: cargo nextest run -p minimal removed_spellings_name_their_replacement
-    <!-- Owner ruling, Karl, 2026-12-02: the refusal names the replacement, and only names it; it never runs the new command, so the 2026-11-09 ruling against aliases and shims stands. The replacements are the ones the "Old command names" note in docs/concepts/sessions.md lists. -->
+    <!-- Owner ruling, Karl, 2026-12-02: the refusal names the replacement, and only names it; it never runs the new command, so the 2026-11-09 ruling against aliases and shims stands. The replacements are the ones the "Old command names" note in docs/concepts/domain-model.md lists. -->
 
 - **BCLI-043** THE SYSTEM SHALL keep `session setup-zed` hidden and unchanged.
   tier:     T0

@@ -236,7 +236,7 @@ pub enum Command {
     /// shortcut for `min box list --all`
     //
     // Deliberate exception to the `<noun> <verb>` convention (documented in
-    // docs/reference/cli.md): `min ls` — the highest-traffic command in the
+    // docs/reference/cli-min.md): `min ls` — the highest-traffic command in the
     // CLI — keeps this bare top-level form, as the daily shortcut for
     // `min box list --all`. It is not an alias of
     // `min session list`, which is `min box list` filtered to session boxes
@@ -315,7 +315,7 @@ pub enum Command {
     /// directory.
     Login(AuthLoginArgs),
     // `init`, `add`, and `update` are deliberate exceptions to the
-    // `<noun> <verb>` convention (documented in docs/reference/cli.md): they
+    // `<noun> <verb>` convention (documented in docs/reference/cli-min.md): they
     // are passthroughs to the project-configuration commands of the same name
     // in `mip`, and keeping the spelling identical across the two CLIs is
     // worth more than the hierarchy. Do not move them under a noun.

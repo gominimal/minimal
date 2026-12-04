@@ -1,0 +1,211 @@
+---
+description: Define a task in minimal.toml and run it with min task run. Add packages, variables, services and file exports, and read the logs of a task run.
+---
+
+# Tasks
+
+A [task](../guide/glossary.md#task) is a command that `minimal.toml`
+declares. `min task run` runs it in a [box](../guide/glossary.md#box) of its
+own, on Linux and macOS. The box holds a copy of the project and the packages
+the task names. Use a task for a build, a test run, a linter or a deploy. For
+interactive work, start a session, as [Run an agent](./run-an-agent.md)
+shows.
+
+## Define a task
+
+A task is a `[tasks.<name>]` table in the project's `minimal.toml`:
+
+```toml
+[tasks.lint]
+packages = ["python", "ruff"]
+exec = "ruff check ."
+
+[tasks.greet]
+bash = "echo Hello from $(uname -s) && date"
+```
+
+`exec` runs one command with no shell. `bash` runs a bash script, so use it
+for a pipe or a `$(...)`. `echo` prints a fixed string, such as a pointer to
+the docs. A task sets exactly one of `exec`, `bash` and `echo`, so a task
+with only `echo` is valid. `packages` lists the tools the task gets.
+The [task reference](../reference/tasks.md) describes each action.
+
+## Run a task
+
+Run a task by its name from the project directory:
+
+```shell
+min task run lint
+```
+
+`min` creates a box, uploads the project to `/workbench` in it and runs the
+command there. The output of the task goes to your terminal. `min task run`
+exits with the exit code of the task.
+
+The task works on its own copy of the project. A file that it writes stays
+in the box unless the task [exports it](#import-and-export-files).
+
+A name that `minimal.toml` does not declare fails with exit code 4, and the
+error lists the declared tasks.
+
+## Add packages to a task
+
+Write the package names in the task's `packages` list, or let `min add`
+write them:
+
+```shell
+min add --task lint ruff
+```
+
+The command adds `ruff` to the `packages` list of `[tasks.lint]`. It does
+not create a task. When `minimal.toml` has no `[tasks.lint]` table, the
+command fails.
+
+When the project declares a [stack](../guide/glossary.md#stack), every task
+also gets the packages of the stack.
+[Build packages](./build-packages.md) covers build and test tasks.
+
+## Set environment variables
+
+A task starts with a clean environment. Set each variable in the task's
+`env_vars`:
+
+```toml
+[tasks.deploy]
+packages = ["railway"]
+exec = "railway up"
+env_vars.RAILS_ENV = "production"
+env_vars.AWS_PROFILE = { inherit = true }
+```
+
+A string sets a fixed value. `{ inherit = true }` copies the value from the
+shell that runs `min task run`. When that shell does not set the variable,
+`min` refuses the run before it creates the box. There is one exception.
+When the `ignore` rule of your user policy matches the name, `min` drops
+the variable without looking up its value, and the task runs without it.
+
+`min` checks the name of each variable against the `[vars]` section of your
+[user policy](../reference/user-policy.md) before it reads a value. When
+the policy does not decide a name, `min` asks you at the terminal. Without a
+terminal it stops and prints the rule to add.
+
+Every command the task runs can read an inherited variable. Do not inherit
+an API key or a token. Run work that needs a credential in a session, as the
+next section explains.
+
+## Use a service in a task
+
+`network.uses` names [services](../guide/glossary.md#service). The
+`egress` table lists the hosts that the task may reach, and `uses` adds the
+hosts of each service that it names. A task with no `mode` and no `egress`
+shares the network of its host and already reaches every host, so the
+hosts of a service change nothing for it.
+
+Name the service beside the `egress` table:
+
+```toml
+[tasks.api-check]
+packages = ["curl", "ca-certificates"]
+exec = "curl -sI https://api.anthropic.com"
+network = { egress = { allow_dns_hosts = ["example.com"] }, uses = ["claude-code"] }
+```
+
+This task may reach `example.com` and the hosts of `claude-code`, which
+are `api.anthropic.com` and `platform.claude.com`. `claude-code` holds no
+secret.
+
+A task with no `mode` runs in `host_ip` mode. Minimal enforces the egress
+rules of a `host_ip` box only on a host that can filter each box. On Linux
+without KVM, `minimald` cannot always filter the traffic of one box. It then
+runs the task without its egress rules, and the task can reach hosts that
+the list does not name.
+[What the network allows](../concepts/supply-chain-and-sandboxing.md#what-the-network-allows)
+explains the network modes.
+
+A service that holds a secret also gives the task a
+[grant](../guide/glossary.md#grant) under the service's variable. It does
+this with or without an `egress` table. For a grant, `min task run` asks
+you to approve the credential for the project before it creates the box,
+as `min session start` does.
+[Approve a credential for a project](./secrets-and-services.md#approve-a-credential-for-a-project)
+explains the question.
+
+A task cannot use your GitHub sign-in in 0.8. The secret of the `github`
+service is the sign-in. `min task run` refuses a task that holds a grant for
+the sign-in, from `uses = ["github"]` or from a `[secrets]` table. It exits
+with code 5 and creates no box. Run work that needs the sign-in in a
+session, as [GitHub access](./github-access.md) shows.
+
+Do not set `mode` in a task's `network`. `mode` is the
+[network mode](../guide/glossary.md#network-mode) of the box. A VM-backed
+host is macOS, or Linux where `/dev/kvm` opens for your user. On a
+VM-backed host, `min` refuses a task whose `mode` is `own_ip`. So do not
+copy the `network` line of a session [entry](../guide/glossary.md#entry)
+into a task. Without a `mode` key, the task shares the network of its host.
+
+## Import and export files
+
+`min task run` uploads the project directory to the box, so a task reads
+any file that is in the project. Put an input file in the project before
+you run the task.
+
+A task table also has a `patches` key, which maps a file or a directory into
+the box. In `min task run` it copies no file from the host. A `~/` path
+in that key names the home directory of the box, not your home directory on
+the host. The [tasks reference](../reference/tasks.md) describes the key.
+
+To bring a result back, declare it in `file_exports`:
+
+```toml
+[tasks.hello]
+bash = "echo hello > hello.txt"
+
+[[tasks.hello.file_exports]]
+path = "hello.txt"
+```
+
+When the task ends, `min task run` copies `/workbench/hello.txt` from the
+box to `hello.txt` in the project directory. A path can name a directory,
+and `min` then copies every file below it. `min` deletes no file in the
+project.
+
+- The path is relative to the project directory. An absolute path, a path
+  with `..` or a path inside a `.git` directory fails with exit code 3, and
+  `min` creates no box.
+- When the box holds no file at the path, `min` skips that export and
+  prints one line on stderr. If the task exited with 0, the command then
+  exits with 125.
+- `min task run --detach` copies nothing. Run `min box wait <box>` to wait
+  for the box and copy its exports.
+
+## See task runs and read logs
+
+The box of a task stays after the task ends, with its output and its files.
+`min task list` lists the task boxes of the project:
+
+```shell
+min task list
+```
+
+The command lists boxes, not the tasks that `minimal.toml` declares. Each
+row shows the id, the name and the state of one box. A task that ended
+shows its exit code, such as `exited (exit 3)`. `min` names the box
+`<project>-<task>`, and adds `-<n>` when a box already has that name.
+`--name <name>` on `min task run` sets another name.
+
+Read the output of a box, stop it or remove it by its name or id:
+
+```shell
+min task logs <box>
+min task stop <box>
+min task rm <box>
+```
+
+`min task logs -f <box>` keeps showing new output. `min task rm` removes a
+box that ended, and `--force` also removes a running box. `min box prune`
+removes stopped boxes.
+
+The [tasks reference](../reference/tasks.md) gives every key of a task
+table, with task arguments and network modes.
+[`task run`](../reference/cli-min.md#task-run) lists the flags of the
+command.

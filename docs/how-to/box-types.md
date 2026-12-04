@@ -5,7 +5,7 @@ description: Define your own kind of box in minimal.toml with [box_types], and s
 # Box types
 
 A Box Type is a kind of box. It gives every entry of the type its settings, and
-it can hold limits for its entries. Minimal comes with built-in types, such as
+it can hold limits for its entries. Minimal comes with two built-in types,
 `session` and `task`. You define your own in `minimal.toml`, under
 `[box_types.<name>]`.
 

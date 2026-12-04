@@ -5,7 +5,7 @@ description: "Build spec schema for defining Minimal packages in Nickel: build_d
 
 # Build specs
 
-Build specs declare everything about a [package](../concepts/packages.md), the fundamental unit of software
+Build specs declare everything about a [package](../concepts/supply-chain-and-sandboxing.md#packages), the fundamental unit of software
 in Minimal.
 
 This declaration includes:
@@ -16,7 +16,7 @@ This declaration includes:
    directories used at runtime for state, and a number of other data points.
 
 Build specs are defined in a [Nickel](https://nickel-lang.org/) file located at `packages/<package name>/build.ncl`, either in your codebase
-or any layer in your [software supply chain](../concepts/software-supply-chain.md). The `packages/` directory in a layer is always adjacent to
+or any layer in your [software supply chain](../concepts/supply-chain-and-sandboxing.md). The `packages/` directory in a layer is always adjacent to
 the [`minimal.toml`](./minimal-dot-toml.md) file at its base. The directory can be omitted if the layer does not define any packages.
 
 ## Example
@@ -125,8 +125,8 @@ embedded standard library, in
 
 ## Build boxes
 
-A package build for a box runs in a build box. A build box is a box of the
-`build` type. It holds the package's declared inputs and dependency outputs,
+A package build for a box runs in a build box, a box that `min` makes for
+that one build. It holds the package's declared inputs and dependency outputs,
 and nothing of the box it builds for. A build that
 declares neither `needs.dns` nor `needs.internet`, on the package or in its
 dependencies, runs its steps in an empty network namespace.

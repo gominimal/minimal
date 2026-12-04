@@ -23036,8 +23036,8 @@ async fn box_spec_renders_unenforced_sections() {
 #[test]
 fn concept_and_reference_docs_use_no_removed_session_verb() {
     const PAGES: &[&str] = &[
-        "docs/concepts/loadouts.md",
-        "docs/concepts/sessions.md",
+        "docs/concepts/domain-model.md",
+        "docs/concepts/supply-chain-and-sandboxing.md",
         "docs/reference/linux-host-setup.md",
         "docs/reference/loadouts.md",
         "docs/reference/minimal-dot-toml.md",
@@ -23062,7 +23062,7 @@ fn concept_and_reference_docs_use_no_removed_session_verb() {
     for page in PAGES {
         let text = std::fs::read_to_string(root.join(page))
             .unwrap_or_else(|e| panic!("{page} must be readable: {e}"));
-        // BCLI-044: the one migration note in docs/concepts/sessions.md (the
+        // BCLI-044: the one migration note in docs/concepts/domain-model.md (the
         // `## ` section that names `local-minimald`) names the old spellings
         // on purpose. Every other line of every page must not.
         let lines: Vec<&str> = text.lines().collect();
@@ -23072,7 +23072,7 @@ fn concept_and_reference_docs_use_no_removed_session_verb() {
             let end = (start + 1..lines.len())
                 .find(|&i| lines[i].starts_with("## "))
                 .unwrap_or(lines.len());
-            let is_note = *page == "docs/concepts/sessions.md"
+            let is_note = *page == "docs/concepts/domain-model.md"
                 && lines[start].starts_with("## ")
                 && names_local_minimald_alias(&lines[start..end].join("\n"));
             in_note[start..end].fill(is_note);
@@ -30513,6 +30513,9 @@ fn cli_reference_documents_box_grammar() {
     for (noun, list) in TYPE_NOUN_VERBS {
         verbs.extend(list.iter().map(|verb| (noun, *verb)));
     }
+    // `--vpn-network-names` only stores names that no daemon acts on, so
+    // the user docs leave it out.
+    const UNDOCUMENTED: &[&str] = &["--vpn-network-names"];
     let mut missing = Vec::new();
     for (noun, verb) in verbs {
         let Some(section) = reference_section(&reference, noun, verb) else {
@@ -30521,6 +30524,9 @@ fn cli_reference_documents_box_grammar() {
         };
         let points_to_start = section.contains("session start");
         for flag in visible_long_flags(&model_verb(noun, verb)) {
+            if UNDOCUMENTED.contains(&flag.as_str()) {
+                continue;
+            }
             let documented =
                 names_flag(section, &flag) || (points_to_start && names_flag(session_start, &flag));
             if !documented {
@@ -30582,8 +30588,8 @@ fn docs_name_aliases_only_in_one_migration_note() {
     );
     let (path, note) = &notes[0];
     assert!(
-        path.ends_with("concepts/sessions.md"),
-        "the note is in docs/concepts/sessions.md, not {}",
+        path.ends_with("concepts/domain-model.md"),
+        "the note is in docs/concepts/domain-model.md, not {}",
         path.display()
     );
     assert!(

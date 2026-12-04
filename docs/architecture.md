@@ -85,8 +85,8 @@ contributions and routes anything needing approval back to the client; the
 client gates those pending items and returns verdicts; the daemon assembles the
 final `Composition` (vars, file patches, packages, lifecycle hooks) for the
 apply layer. User policy is enforced only on the client; the daemon never runs
-it. The **boxes** crate holds these primitives. [Sessions composition](internal/sessions-composition.md)
-documents the full data flow (source: `crates/boxes/docs/COMPOSITION.md`).
+it. The **boxes** crate holds these primitives. [Sessions composition](../crates/boxes/docs/COMPOSITION.md)
+documents the full data flow.
 
 ### VM internals
 
@@ -97,7 +97,7 @@ mounts the rootfs and pseudo-filesystems, `chroot`s in, then writes a `READY`
 beacon over vsock. `minvmd` registers the host UDS↔vsock bridge and `minimald`
 serves SSH directly on that vsock port, so the CLI's connection reaches the
 session with no in-guest relay. Details and local boot instructions:
-[minvmd internals](internal/minvmd.md) (source: `crates/minvmd/README.md`). The ready beacon also
+[minvmd internals](../crates/minvmd/README.md). The ready beacon also
 carries the guest's SSH host public key
 ([spec 06](https://github.com/gominimal/minimal/blob/main/docs/specs/06-spec-ssh-host-key-in-beacon/06-spec-ssh-host-key-in-beacon.md)).
 
@@ -212,7 +212,7 @@ and inside the microVM:
 
 **shared** covers the utilities the other planes draw on:
 
-`common`, `diagnostics`, `mctx`, `mlog`, `ot`, `paths`, `version`
+`client-config`, `common`, `diagnostics`, `mctx`, `mlog`, `ot`, `paths`, `version`
 
 The planes are descriptive. [metrics/layers.toml](../metrics/layers.toml)
 holds the dependency directions, and `just metrics-layers` checks them against

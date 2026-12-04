@@ -27,22 +27,82 @@ fails the check).
 
 ## Building and testing
 
-See [README.md](README.md) for build instructions.
+Minimal is a Cargo workspace. Build and test it with the `just` recipes. Each
+recipe selects the crates that build on your operating system. The full
+workspace does not build on macOS, because the sandbox stack of `minimald` is
+Linux-only. On macOS the recipes build `minvmd`, `boxes` and `bep`, and
+`just test-cross` covers the Linux-only crates.
 
-Before opening a PR:
+```shell
+just ci      # the full pre-PR gate: fmt, clippy, cargo-deny, tests, doctests
+just test    # run the test suite
+just clippy  # lint
+```
+
+`just --list` prints every recipe. `just preflight` checks the host for the
+tools a build needs. On Linux, install
+`build-essential openssl pkg-config libssl-dev git protobuf-compiler`.
+A debug build writes the binaries to
+`target/debug/{min,mip,minimald,minvmd}`. A release build writes them to
+`target/release/`. Building the whole package registry needs 8 cores and at
+least 16 GB of RAM. [AGENTS.md](AGENTS.md#platform-matrix) has the platform
+matrix.
+
+### Ubuntu 24.04 and later
+
+A box on the `local` provider runs in an unprivileged user namespace. Ubuntu
+24.04 blocks those by default
+(`kernel.apparmor_restrict_unprivileged_userns=1`), so every box fails at
+`uid_map` with `Operation not permitted`. Install the AppArmor profile that
+grants `minimald` the `userns` permission:
+
+```shell
+sudo scripts/install-apparmor-profile.sh              # installed binary
+sudo scripts/install-apparmor-profile.sh --path "$PWD/target/debug/minimald"   # dev build
+```
+
+The install script offers to do this step. To do it later, run
+`min finalize-install`.
+`min finalize-install --show` names what it changes. See
+[Linux host setup](docs/reference/linux-host-setup.md).
+
+### What Minimal is built from
+
+The client, the daemon and the VM manager are written in Rust.
+[libkrun](https://github.com/libkrun/libkrun) runs the VM, which boots a
+custom Linux kernel image and an Alpine Linux root file system.
+[Packages](https://github.com/gominimal/pkgs/) are glibc-based. Minimal's
+build servers build them from their canonical sources.
+
+### Before you open a pull request
+
+Run the full gate:
 
 ```shell
 just ci
 ```
 
-which runs the same gates the PR lanes run (fmt, clippy, cargo-deny, the
-test suite, doctests — plus, on Linux, the locally-runnable `#[ignore]`
-tests via `just test-ignored`, which no CI lane covers), dispatched for your
-OS. It ends with `just clippy-strict`, which applies a stricter lint set to
-the lines your branch changed. Run that on its own to see just those. On macOS, `just test-cross` additionally covers the Linux-only crates
-(minimald et al.) via `cross`. If your change touches the VM/daemon path,
-also run `just e2e` (the session proof) and/or `just test-vm` (the VM
-integration harnesses).
+It runs the same gates as the PR lanes: fmt, clippy, cargo-deny, the test
+suite and the doctests. On Linux it also runs the `#[ignore]` tests that can
+run locally, through `just test-ignored`. No CI lane covers those tests. The
+gate also runs `just clippy-strict`, which applies a stricter lint set to the
+lines your branch changed. Run that recipe on its own to see only those
+findings.
+On macOS, `just ci` tests only the crates that build on macOS. Also run
+`just test-cross` there. It tests the Linux-only crates, such as `minimald`,
+through `cross`. If your change touches the VM or daemon path,
+also run `just e2e` (the session proof), `just test-vm` (the VM integration
+harnesses) or both.
+
+## Documentation
+
+User docs live in `docs/guide`, `docs/how-to`, `docs/concepts` and
+`docs/reference`. The site at [minimal.dev/docs](https://minimal.dev/docs)
+copies them at each promote, so a change reaches the site with the next
+promoted release. Tests in `crates/minimal/src/tests.rs` and
+`crates/mfile/src/lib.rs` read some pages by path and check their text. When
+you rename a page or change a heading, search those two files for the path of
+the page.
 
 ## Coding standards
 

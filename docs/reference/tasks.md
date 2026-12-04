@@ -21,7 +21,7 @@ with `type = "task"`. A task can also set the entry settings, such as
 
 _Optional_
 
-`packages` lists additional [packages](../concepts/packages.md) which will be installed in the tasks'
+`packages` lists additional [packages](../concepts/supply-chain-and-sandboxing.md#packages) which will be installed in the tasks'
 runtime environment. Packages listed here are in addition to any installed due to the stack.
 
 ```toml
@@ -58,11 +58,12 @@ bash = "echo \"hello\" > hello.txt"
 ```
 
 A third action, `echo`, prints a fixed string, such as a pointer or a
-reminder. `min task run`, `min run` inside a session and `mip run` run it as
-`/bin/echo`. The command runs in a sandbox with the task's packages, as any
-other task does. Only `min run` inside a `mip run` sandbox prints the string
-without a sandbox or packages. It does this only for a task that
-`minimal.toml` declares, not for a task that a stack provides.
+reminder. For an `echo` task that `minimal.toml` declares, `min task run`
+prints the string straight from the declaration, without a sandbox or
+packages. `min run` inside a `mip run` sandbox does the same. `min run`
+inside a session and `mip run` run the task as `/bin/echo`, in a sandbox
+with the task's packages, as any other task does. An `echo` task that a
+stack provides always runs as `/bin/echo` in a sandbox.
 
 ```toml
 [tasks.docs]
@@ -282,9 +283,9 @@ order: `deny`, then `ignore`, then `allow`. A name must match `allow` so that
 a project that you did not read cannot name a variable and get its value.
 
 An `echo` task skips this gate on your machine. `min task run` reads none
-of its `env_vars` from your shell, so it never prompts for one. The task
-still runs as `/bin/echo` in its box. There, an `inherit` variable that the
-box does not set refuses the run.
+of its `env_vars` from your shell, so it never prompts for one. For an
+`echo` task that `minimal.toml` declares, nothing reads its `env_vars`, so
+an `inherit` variable that is not set does not refuse the run.
 
 ```toml
 # user_policy.toml
