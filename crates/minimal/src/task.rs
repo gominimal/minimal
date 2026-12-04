@@ -281,7 +281,8 @@ fn task_box_network(
     // task's layers set, as it does for a session box.
     crate::clear_file_network_on_none_flag(&mut project_egress, network);
     let file_policy = project_egress.policy.is_some();
-    let egress = crate::effective_egress(project_egress.policy, flag_egress, flags.deny_all_egress);
+    let mut egress =
+        crate::effective_egress(project_egress.policy, flag_egress, flags.deny_all_egress);
     tracing::debug!(
         egress = ?egress.policy,
         sources = ?egress.sources,
@@ -297,6 +298,14 @@ fn task_box_network(
             None,
         ),
     };
+    // gominimal/arch#209: the services the task `uses`, once the mode and
+    // every flag are known.
+    crate::resolve_services(
+        &project_egress.uses,
+        mode,
+        flags.deny_all_egress,
+        &mut egress,
+    );
     let own_ip_available = kind != paths::HostKind::Minvmd;
     refuse_egress_on_none(
         mode,
@@ -433,6 +442,7 @@ fn given_egress_flags(flags: &crate::EgressArgs) -> Vec<&'static str> {
     [
         (!flags.allow_subnets.is_empty(), "--allow-subnets"),
         (!flags.allow_dns_hosts.is_empty(), "--allow-dns-hosts"),
+        (!flags.allow_service.is_empty(), "--allow-service"),
         (!flags.allow_protocols.is_empty(), "--allow-protocols"),
         (!flags.deny_subnets.is_empty(), "--deny-subnets"),
         (flags.deny_all_egress, "--deny-all-egress"),
@@ -1681,12 +1691,23 @@ pub(crate) async fn run_entry(
     // BOX-068: the task's expanded entry rides on the contribution, and the
     // daemon composes the project's part of the box from it. One span
     // covers the expansion and the compose call that sends it.
+    // An open task's loadouts are layers of the expansion, as `min box
+    // spec` shows them, so the spec sent carries their keys, their
+    // `trusted_cas` among them.
+    let selected = crate::task_selected_loadouts(
+        global,
+        &upload_root,
+        &args.entry,
+        args.other.no_loadouts,
+        amended_policy.vars().ignore().clone(),
+    )?;
     let entry_span = tracing::info_span!("box_entry", box_type = boxes::TASK_BOX_TYPE);
     let expanded = entry_span.in_scope(|| {
         crate::task_box_entry(
             &upload_root,
             &args.entry,
             request.config.hooks_enabled,
+            &selected,
             Some(global),
         )
     })?;
@@ -1697,6 +1718,11 @@ pub(crate) async fn run_entry(
         expanded.as_ref().map(|expanded| &expanded.spec),
         &args.other.vpn_network_names,
     )?;
+    // Only the client configuration's CAs go to the host's own trust
+    // store, which every box on the host shares.
+    if let Some(expanded) = &expanded {
+        request.config.host_trusted_cas = expanded.report.client_config_cas.clone();
+    }
     // BOX-220: the request carries the project name, so the daemon derives
     // a task box's name from `[project] name` as it does a session box's.
     request.config.project_name = crate::project_name_at(&upload_root)?;
@@ -2416,9 +2442,11 @@ pub(crate) fn task_activation_inputs(
         selection,
         hook_prep,
         Some(policy),
-    )?;
+    )
+    .map_err(crate::print_file_refusal)?;
     // The loads of the project's minimal.toml print nothing. Its legacy-table
-    // hints and unknown-field warnings print here, on stderr, each once.
+    // hints and unknown-field warnings print here, on stderr, each once, with
+    // the hints for a selected loadout's 0.7 keys (#3971).
     inputs.diagnostics.print();
     Ok(inputs)
 }
@@ -3385,6 +3413,29 @@ mod tests {
         );
     }
 
+    /// gominimal/arch#209: a task that `uses` a service runs with the
+    /// service's hosts in its egress. On a `host_ip` task with no egress
+    /// section, which admits every name, it adds nothing.
+    #[test]
+    fn task_box_network_resolves_the_services_it_uses() {
+        let (_dir, project) = project_with(
+            "[tasks.build]\nexec = 'true'\nnetwork = { mode = \"own_ip\", uses = [\"linear-api-key\"] }\n",
+        );
+        let net = box_network(&project, "build", None, &crate::EgressArgs::default())
+            .expect("the task runs");
+        assert_eq!(
+            net.policy.egress.and_then(|e| e.allow_dns_hosts),
+            Some(vec!["api.linear.app".to_owned()])
+        );
+        let (_dir, project) = project_with(
+            "[tasks.build]\nexec = 'true'\nnetwork = { uses = [\"linear-api-key\"] }\n",
+        );
+        let net = box_network(&project, "build", None, &crate::EgressArgs::default())
+            .expect("the task runs");
+        assert_eq!(net.mode, boxes::NetworkMode::HostNet);
+        assert_eq!(net.policy, boxes::BoxPolicy::default());
+    }
+
     /// BCLI-024, gominimal/arch#200: `min task run --network none` clears
     /// the egress and the ingress that the task inherits, as a session
     /// start does, and is not refused. An egress flag on a `none` box is
@@ -3521,6 +3572,7 @@ mod tests {
     fn task_box_network_flags_reach_the_create_request() {
         let (_dir, project) = project_with("[tasks.build]\nexec = 'true'\n");
         let flags = crate::EgressArgs {
+            allow_service: Vec::new(),
             allow_subnets: vec!["10.0.0.1/8".into()],
             allow_dns_hosts: vec!["github.com".into()],
             allow_protocols: vec!["tcp".into()],
@@ -3827,6 +3879,21 @@ mod tests {
                 "{daemon} The box's egress rules come from --deny-subnets and \
                  --deny-all-egress. Run it with --network host_ip or --network own_ip, or \
                  without --deny-subnets and --deny-all-egress."
+            )
+        );
+        // gominimal/arch#209: `--allow-service` is an egress flag, and the
+        // refusal names it.
+        assert_eq!(
+            refusal(
+                &project,
+                crate::EgressArgs {
+                    allow_service: vec!["github".into()],
+                    ..crate::EgressArgs::default()
+                }
+            ),
+            format!(
+                "{daemon} The box's egress rules come from --allow-service. Run it with \
+                 --network host_ip or --network own_ip, or without --allow-service."
             )
         );
         for (body, layer) in [

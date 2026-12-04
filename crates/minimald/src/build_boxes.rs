@@ -488,9 +488,7 @@ fn no_build_row_refusal(box_name: &str) -> String {
         "the build needs the network, and box {box_name} has no addresses for its builds. \
          An earlier version of min created the box, or its addresses were not registered \
          when it started. On the host, run `min box attach {box_name}` to register them, then \
-         run the build again. If it is refused again, remove the box with \
-         `min box rm --force {box_name}`, start it again with the command that created it, \
-         then run the build again."
+         run the build again."
     )
 }
 

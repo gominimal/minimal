@@ -1298,4 +1298,320 @@ mod tests {
             ],
         );
     }
+
+    // ---------------------------------------------------------------------------------------
+    // runtime_deps on an inline prebuilt replace_on_cycle spec (a "breaker").
+    //
+    // These tests pin what the planner of today does with such a list. They answer a question
+    // of gominimal/arch#206: "Do runtime_deps in a replace_on_cycle spec work in the tool of
+    // today?" The rule the registry proposal wants is another one (arch specs/registry
+    // decisions.md D-29 and OQ-63, owner ruling of 2026-11-28; build-specs.md §7): in the build
+    // box of a first build, a replace_on_cycle spec brings the closure of its OWN runtime_deps,
+    // and not that of its package, and a name in an inline spec means the replace_on_cycle spec
+    // of that package.
+    //
+    // Each test says which of its assertions the planner of D-29 is expected to flip. An
+    // implementer of D-29 changes those assertions; the others should hold.
+    // ---------------------------------------------------------------------------------------
+
+    /// A cycle of the packages "a" and "b", and a package "c" that needs "a" to build. "a" and
+    /// "c" each have an inline prebuilt replace_on_cycle spec. The runtime_deps of package "a"
+    /// name "d" and never "c". The two arguments are the Nickel text of the runtime_deps lists
+    /// of the two inline specs, so a test chooses what the inline specs name.
+    ///
+    /// The source goes through the Nickel evaluation of the BuildSpec contract, the decoder and
+    /// the loader, as a spec of a package tree does.
+    fn breaker_runtime_deps_graph(a_breaker_deps: &str, c_breaker_deps: &str) -> Graph {
+        let src = indoc! {r#"
+            let {BuildSpec, Source, ..} = import "minimal.ncl" in
+
+            let rec a = {
+                name = "a",
+                build_deps = [b],
+                runtime_deps = [d],
+                cmd = "",
+                replace_on_cycle = {
+                    name = "a (prebuilt)",
+                    prebuilt = true,
+                    build_deps = [
+                        {url = "http://uwu.com/a", sha256 = "aaaaaa"} | Source,
+                    ],
+                    runtime_deps = [A_BREAKER_DEPS],
+                } | BuildSpec,
+            } | BuildSpec,
+            b = {
+                name = "b",
+                build_deps = [a],
+                cmd = "",
+            } | BuildSpec,
+            c = {
+                name = "c",
+                build_deps = [a],
+                cmd = "",
+                replace_on_cycle = {
+                    name = "c (prebuilt)",
+                    prebuilt = true,
+                    build_deps = [
+                        {url = "http://uwu.com/c", sha256 = "cccccc"} | Source,
+                    ],
+                    runtime_deps = [C_BREAKER_DEPS],
+                } | BuildSpec,
+            } | BuildSpec,
+            d = {
+                name = "d",
+                build_deps = [],
+                cmd = "",
+            } | BuildSpec,
+            in
+            b
+        "#}
+        .replace("A_BREAKER_DEPS", a_breaker_deps)
+        .replace("C_BREAKER_DEPS", c_breaker_deps);
+
+        let layer = Layer::new_for_test(src).unwrap_or_else(|e| {
+            e.report_to_stderr();
+            panic!("spec parsing failed");
+        });
+        Graph::new().ingest(layer).unwrap()
+    }
+
+    /// Plans the build of "b" with nothing in any cache, and renders the plan by name: one
+    /// entry for each phase, and in it one sorted line for each build, "spec <- its build box".
+    /// A member of a box that stands in for a package says so, and so does a member that is a
+    /// first build (a build that itself had a replace_on_cycle spec in its box).
+    fn breaker_runtime_deps_plan(dp: &Graph) -> Vec<Vec<String>> {
+        let name = |bsr: &BuildSpecRef| dp.get(bsr).unwrap().name.clone();
+        let top = *dp.by_name("b").unwrap();
+        let plan: Vec<BuildPhase> = ExecPlan::with_toplevels((), dp, &[top])
+            .collect::<Result<_, _>>()
+            .unwrap();
+
+        plan.iter()
+            .map(|phase| {
+                let mut builds: Vec<String> = phase
+                    .builds
+                    .iter()
+                    .map(|build| {
+                        let mut build_box: Vec<String> = build
+                            .with_deps
+                            .iter()
+                            .map(|dep| {
+                                let stands_in = match dep.cycle_breaker() {
+                                    Some(pkg) => format!(" [in place of {}]", name(pkg)),
+                                    None => String::new(),
+                                };
+                                let first_build = match dep {
+                                    Dep::Built {
+                                        built_with_breakers: true,
+                                        ..
+                                    } => " [first build]",
+                                    _ => "",
+                                };
+                                format!("{}{stands_in}{first_build}", name(dep.bsr()))
+                            })
+                            .collect();
+                        build_box.sort();
+                        if build_box.is_empty() {
+                            build_box.push("(nothing)".to_string());
+                        }
+                        format!("{} <- {}", name(&build.spec), build_box.join(", "))
+                    })
+                    .collect();
+                builds.sort();
+                builds
+            })
+            .collect()
+    }
+
+    /// The line of the earliest build of the given spec in a rendered plan. For a package of a
+    /// cycle that is its first build.
+    fn earliest_build_of<'p>(plan: &'p [Vec<String>], spec: &str) -> &'p str {
+        let prefix = format!("{spec} <- ");
+        plan.iter()
+            .flatten()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("no build of {spec} in {plan:?}"))
+    }
+
+    /// Today: an inline prebuilt replace_on_cycle spec may declare runtime_deps. The contract,
+    /// the decoder and the loader accept the list and keep it apart from the list of the
+    /// package, and the graph plans to the end.
+    ///
+    /// D-29 is not expected to flip this test. (Under D-29 the name "c" in the inline spec
+    /// means the replace_on_cycle spec of "c", so the first assertion on the list may then
+    /// read "c (prebuilt)".)
+    #[test]
+    fn breaker_runtime_deps_are_accepted_and_kept_apart_from_the_package() {
+        let dp = breaker_runtime_deps_graph("c", "");
+        let names = |bsr: &BuildSpecRef| -> Vec<String> {
+            dp.get(bsr)
+                .unwrap()
+                .runtime_deps
+                .iter()
+                .map(|dep| dp.get(dep.bsr()).unwrap().name.clone())
+                .collect()
+        };
+
+        let a = dp.by_name("a").unwrap();
+        let a_breaker = dp.by_name("a (prebuilt)").unwrap();
+        assert_eq!(dp.get(a).unwrap().replace_on_cycle, Some(*a_breaker));
+        assert!(dp.get(a_breaker).unwrap().is_pure_prebuilt());
+
+        assert_eq!(names(a_breaker), vec!["c"]);
+        assert_eq!(names(a), vec!["d"]);
+
+        // The plan ends without an error, and its last phase is the full build of "b".
+        let plan = breaker_runtime_deps_plan(&dp);
+        assert_eq!(*plan.last().unwrap(), ["b <- a, d", "c <- a, d"]);
+    }
+
+    /// Today: the build box of a first build comes from the lists of the PACKAGES. The planner
+    /// takes the build_deps of "b" and the closure of their runtime_deps ("a", and "d" from
+    /// package "a"), and then puts the replace_on_cycle spec of "a" in the place of "a", one
+    /// for one. The runtime_deps of the replace_on_cycle spec bring nothing into the box: "c"
+    /// and "c (prebuilt)" are never in it, whatever the inline spec names.
+    ///
+    /// D-29 / OQ-63 flips this test. Under that rule the first build of "b" gets
+    /// "a (prebuilt)" and the closure of ITS list, "c (prebuilt)", and does not get "d".
+    #[test]
+    fn first_build_box_takes_the_package_runtime_deps_not_the_breaker_runtime_deps() {
+        // The inline spec of "a" names: nothing; the package "c"; the replace_on_cycle spec of
+        // "c" itself (which is what D-29 says the name "c" means).
+        for a_breaker_deps in ["", "c", "c.replace_on_cycle"] {
+            let dp = breaker_runtime_deps_graph(a_breaker_deps, "");
+            let plan = breaker_runtime_deps_plan(&dp);
+
+            // D-29 flips this to "b <- a (prebuilt) [in place of a], c (prebuilt)" for the
+            // two lists that name "c".
+            assert_eq!(
+                earliest_build_of(&plan, "b"),
+                "b <- a (prebuilt) [in place of a], d",
+                "inline spec of a has runtime_deps = [{a_breaker_deps}]",
+            );
+        }
+    }
+
+    /// Today: the planner does read the runtime_deps of a replace_on_cycle spec, but only to
+    /// find what to build. Package "c" is reachable from "b" through the inline spec of "a"
+    /// alone. With the list, the plan builds "c" two times and fetches "c (prebuilt)", and no
+    /// build box of "a" or of "b" holds either. Without the list, the plan has no "c" at all
+    /// and each build box of "a" and of "b" is the same.
+    ///
+    /// D-29 / OQ-63 flips the first plan. Under that rule the name "c" in the inline spec means
+    /// "c (prebuilt)", so the package "c" is not built for it, and "c (prebuilt)" is in the box
+    /// of the first build of "b" in the place of "d".
+    #[test]
+    fn breaker_runtime_deps_add_builds_to_the_plan_but_nothing_to_a_build_box() {
+        let with_list = breaker_runtime_deps_plan(&breaker_runtime_deps_graph("c", ""));
+        assert_eq!(
+            with_list,
+            vec![
+                vec![
+                    "a (prebuilt) <- (nothing)",
+                    "c (prebuilt) <- (nothing)",
+                    "d <- (nothing)",
+                ],
+                vec![
+                    "b <- a (prebuilt) [in place of a], d",
+                    "c <- a (prebuilt) [in place of a], d",
+                ],
+                vec!["a <- b [first build], d"],
+                vec!["b <- a, d", "c <- a, d"],
+            ],
+        );
+
+        let without_list = breaker_runtime_deps_plan(&breaker_runtime_deps_graph("", ""));
+        assert_eq!(
+            without_list,
+            vec![
+                vec!["a (prebuilt) <- (nothing)", "d <- (nothing)"],
+                vec!["b <- a (prebuilt) [in place of a], d"],
+                vec!["a <- b [first build], d"],
+                vec!["b <- a, d"],
+            ],
+        );
+    }
+
+    /// Today: a loop of inline prebuilt specs through runtime_deps plans to the end. A prebuilt
+    /// is ready at once and its box is empty, so the loop cannot block. The loop is written in
+    /// the two ways a package tree can write it: each inline spec names the PACKAGE of the
+    /// other (as gominimal/pkgs writes a list today), and each inline spec names the inline
+    /// spec of the other.
+    ///
+    /// D-29 is not expected to make either loop an error: build-specs.md §7 hashes such a loop
+    /// as one unit. It flips the boxes of the first builds, as in the tests above, and with the
+    /// first way of writing it the plan no longer builds "c".
+    #[test]
+    fn loop_of_prebuilt_breakers_through_runtime_deps_plans_to_the_end() {
+        // "a (prebuilt)" -> package "c" (-> "c (prebuilt)") -> package "a" (-> "a (prebuilt)").
+        let by_package = breaker_runtime_deps_plan(&breaker_runtime_deps_graph("c", "a"));
+        assert_eq!(
+            by_package,
+            vec![
+                vec![
+                    "a (prebuilt) <- (nothing)",
+                    "c (prebuilt) <- (nothing)",
+                    "d <- (nothing)",
+                ],
+                vec![
+                    "b <- a (prebuilt) [in place of a], d",
+                    "c <- a (prebuilt) [in place of a], d",
+                ],
+                vec!["a <- b [first build], d"],
+                vec!["b <- a, d", "c <- a, d"],
+            ],
+        );
+
+        // "a (prebuilt)" -> "c (prebuilt)" -> "a (prebuilt)". Nothing names the package "c".
+        let by_breaker = breaker_runtime_deps_plan(&breaker_runtime_deps_graph(
+            "c.replace_on_cycle",
+            "a.replace_on_cycle",
+        ));
+        assert_eq!(
+            by_breaker,
+            vec![
+                vec![
+                    "a (prebuilt) <- (nothing)",
+                    "c (prebuilt) <- (nothing)",
+                    "d <- (nothing)",
+                ],
+                vec!["b <- a (prebuilt) [in place of a], d"],
+                vec!["a <- b [first build], d"],
+                vec!["b <- a, d"],
+            ],
+        );
+    }
+
+    /// Today: the runtime_deps of a replace_on_cycle spec are in the spec hash of each spec
+    /// that reaches it. A change to the list of the inline spec of "a" changes the hash of "a"
+    /// and of its dependent "b", and so does a change one step further, to the list of the
+    /// inline spec of "c". The hash of "d", which reaches neither, stays.
+    ///
+    /// D-29 is not expected to flip this test: the lists stay in the hash (decisions.md, the
+    /// conditions of epoch 1: "a later change to a list changes each hash"). The encoding of a
+    /// cycle is the business of gominimal/minimal#1305, and this test pins no hash value.
+    #[test]
+    fn breaker_runtime_deps_are_in_the_spec_hash_of_a_dependent() {
+        let hash_of = |dp: &Graph, name: &str| dp.spec_hash(dp.by_name(name).unwrap());
+
+        let no_list = breaker_runtime_deps_graph("", "");
+        let names_c = breaker_runtime_deps_graph("c", "");
+        let c_names_d = breaker_runtime_deps_graph("c", "d");
+
+        for dependent in ["a (prebuilt)", "a", "b"] {
+            assert_ne!(
+                hash_of(&no_list, dependent),
+                hash_of(&names_c, dependent),
+                "{dependent}: the inline spec of a gains a runtime dep",
+            );
+            assert_ne!(
+                hash_of(&names_c, dependent),
+                hash_of(&c_names_d, dependent),
+                "{dependent}: the inline spec of c gains a runtime dep",
+            );
+        }
+
+        assert_eq!(hash_of(&no_list, "d"), hash_of(&names_c, "d"));
+        assert_eq!(hash_of(&names_c, "d"), hash_of(&c_names_d, "d"));
+    }
 }

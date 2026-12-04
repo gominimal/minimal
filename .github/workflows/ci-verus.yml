@@ -91,6 +91,13 @@ jobs:
                   dir="$(dirname "$(find ~/.verus -type f -name verus | head -n 1)")"
                   echo "$dir" >> "$GITHUB_PATH"
                   toolchain="$("$dir/verus" --version | sed -n 's/^ *Toolchain: *\([^ ]*\).*/\1/p' | head -n 1)"
+                  # A Verus that names no toolchain must stop the job here,
+                  # with what it printed, not at an install of nothing.
+                  if [ -z "$toolchain" ]; then
+                      echo "::error::verus --version named no toolchain"
+                      "$dir/verus" --version || true
+                      exit 1
+                  fi
                   rustup toolchain install "$toolchain" --profile minimal
             - name: Run proofs
               run: ./scripts/verus.sh

@@ -100,6 +100,15 @@ pub trait Items {
     /// [`Cause::Locked`] when every matching item is locked.
     fn lookup(&self, attributes: &[(&str, &str)]) -> Result<Option<Zeroizing<Vec<u8>>>, Cause>;
 
+    /// The secret of every item under `attributes`, in the order Secret
+    /// Service lists them. Empty when no item matches.
+    ///
+    /// # Errors
+    ///
+    /// [`Cause::Locked`] when any matching item is locked: a caller that
+    /// needs every match cannot tell what a locked one holds.
+    fn lookup_all(&self, attributes: &[(&str, &str)]) -> Result<Vec<Zeroizing<Vec<u8>>>, Cause>;
+
     /// Stores `secret` under `attributes` in the default collection. An
     /// item there that carries every one of these attributes is replaced,
     /// whatever others it carries, and the new item carries these alone.
@@ -232,6 +241,23 @@ impl Items for SessionItems {
                     "Secret Service lists the item, and it is locked".into(),
                 )),
             }
+        })
+    }
+
+    fn lookup_all(&self, attributes: &[(&str, &str)]) -> Result<Vec<Zeroizing<Vec<u8>>>, Cause> {
+        let attributes = owned(attributes);
+        self.run(async |ss| {
+            let found = ss.search_items(borrowed(&attributes)).await.map_err(sort)?;
+            if !found.locked.is_empty() {
+                return Err(Cause::Locked(
+                    "Secret Service lists a matching item, and it is locked".into(),
+                ));
+            }
+            let mut secrets = Vec::with_capacity(found.unlocked.len());
+            for item in &found.unlocked {
+                secrets.push(Zeroizing::new(item.get_secret().await.map_err(sort)?));
+            }
+            Ok(secrets)
         })
     }
 
@@ -618,6 +644,21 @@ impl Items for MemoryItems {
             )),
             Some(item) => Ok(Some(item.secret.clone())),
         }
+    }
+
+    fn lookup_all(&self, attributes: &[(&str, &str)]) -> Result<Vec<Zeroizing<Vec<u8>>>, Cause> {
+        let memory = self.answering()?;
+        let matching: Vec<&MemoryItem> = memory
+            .items
+            .iter()
+            .filter(|item| item.matches(attributes))
+            .collect();
+        if memory.locked && !matching.is_empty() {
+            return Err(Cause::Locked(
+                "Secret Service lists the item, and it is locked".into(),
+            ));
+        }
+        Ok(matching.iter().map(|item| item.secret.clone()).collect())
     }
 
     fn store(&self, _label: &str, attributes: &[(&str, &str)], secret: &[u8]) -> Result<(), Cause> {

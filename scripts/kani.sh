@@ -43,7 +43,7 @@
 #
 # Sequential on purpose: -j once OOMed CBMC running four byte-level
 # harnesses at once; the whole suite solves in seconds sequentially.
-# netcore is the exception: its default set is 104 harnesses, none above
+# netcore is the exception: none of its default set's harnesses is above
 # 2.3 GB, so it runs with --jobs 4; its three heavy harnesses (8 to 8.7 GB
 # each) run one to a job, since one of them beside three others reached a
 # 14 GB ceiling.
@@ -64,7 +64,7 @@
 # ubuntu-24.04) all 27 harnesses passed, minvmd in about 66 s.
 # netcore (2026-11-27, Kani 0.68.0, a 4-CPU machine, a 14 GB scope
 # with swap off): the default set, 112/112 at --jobs 4 (the set had 112
-# harnesses then; it has 104 since the kernel's removals), in 933 s at a
+# harnesses then; scripts/kani-netcore-harnesses.txt is the set now), in 933 s at a
 # 9.1 GB peak; each heavy harness alone in 1130 s, 472 s and 379 s at
 # 8.1, 8.6 and 8.8 GB. With a heavy one among four at once the scope
 # reached 14 GB and was stopped.
@@ -105,13 +105,14 @@
 set -eu
 
 # A harness whose assumptions no input meets passes having checked nothing.
-# Each shape harness ends with `kani::cover!(true)`, so Kani prints "a of b
-# cover properties satisfied" in its result. The check is per harness, so one
+# A harness that carries `kani::cover!` checks (one at the end of a shape
+# harness, or one in each guarded branch) makes Kani print "a of b cover
+# properties satisfied" in its result. The check is per harness, so one
 # harness's missing summary cannot be made up for by another's extra one: a
-# harness the file marks `cover` must report exactly one summary with a = b
-# and b above 0, and a harness the file marks `-` must report none. The file
-# records whether a harness has covers, not how many, so b itself is not
-# compared. Kani names the harness on a "Checking harness <name>..." line; under
+# harness its list (scripts/kani-harnesses.txt, or kani-netcore-harnesses.txt)
+# marks `cover` must report exactly one summary with a = b and b above 0, and
+# a harness it marks `-` must report none. The list records whether a harness
+# has covers, not how many, so b itself is not compared. Kani names the harness on a "Checking harness <name>..." line; under
 # --jobs each line it prints starts "Thread <n>: " where a harness's output
 # starts, and its result follows as one block, so a summary belongs to the
 # harness its thread was last checking. A summary line of any other shape,
@@ -119,7 +120,7 @@ set -eu
 # Kani must not read as a pass. It is defined before the lanes so that
 # `scripts/kani.sh covers <log> <want-file>` runs it alone, building and
 # proving nothing: scripts/kani-covers_test.sh holds each branch to its answer.
-covers() { # log, want-file (one "<cover|-> <name>" line per harness this run checks)
+covers() { # log, want-file (one "<cover|-> <name>" line per harness this run checks), crate
     awk '
         NR == FNR { want[$2] = $1; next }
         {
@@ -184,7 +185,7 @@ covers() { # log, want-file (one "<cover|-> <name>" line per harness this run ch
             print "  covers: " lines + 0 " harnesses reported " sat + 0 " of " all + 0 " cover properties satisfied"
             exit bad > 0
         }' "$2" "$1" >&2 || {
-        echo "FATAL: a netcore harness may be vacuous, or its cover summary was not read (above)" >&2
+        echo "FATAL: a $3 harness may be vacuous, or its cover summary was not read (above)" >&2
         exit 1
     }
 }
@@ -210,7 +211,7 @@ case "$lane" in
             echo "usage: scripts/kani.sh covers <log> <want-file>" >&2
             exit 2
         fi
-        covers "$2" "$3"
+        covers "$2" "$3" checked
         exit 0
         ;;
     *)
@@ -423,53 +424,71 @@ HARNESSES="$ws/scripts/kani-netcore-harnesses.txt"
 listed() { # set... : the names of the file's harnesses in these sets, sorted
     awk -v sets=" $* " '!/^#/ && NF == 3 && index(sets, " " $1 " ") { print $3 }' "$HARNESSES" | LC_ALL=C sort
 }
-kani_names() { # [cargo kani arguments]: the harnesses Kani lists for netcore, sorted
+kani_names() { # crate [cargo kani arguments]: the harnesses Kani lists for the crate, sorted
     # Kani 0.68's `list` takes no -p of its own (and a -p before it takes the
     # word `list` as a package), so it runs in the crate's directory, where
     # it writes kani-list.json.
-    rm -f "$ws/crates/netcore/kani-list.json"
-    (cd "$ws/crates/netcore" && cargo kani "$@" list --format json >/dev/null)
+    dir="$ws/crates/$1"
+    shift
+    rm -f "$dir/kani-list.json"
+    (cd "$dir" && cargo kani "$@" list --format json >/dev/null)
     python3 -I -c '
 import json, sys
 doc = json.load(open(sys.argv[1]))
 names = [n for key in ("standard-harnesses", "contract-harnesses") for f in doc.get(key, {}).values() for n in f]
 if not names: sys.exit("kani list named no harness")
-print("\n".join(names))' "$ws/crates/netcore/kani-list.json" | LC_ALL=C sort
+print("\n".join(names))' "$dir/kani-list.json" | LC_ALL=C sort
 }
-check_list() { # label, want-file, [cargo kani arguments]
-    label="$1"
-    want="$2"
-    shift 2
-    kani_names "$@" >"$ws/kani-have.txt"
+check_list() { # crate, label, want-file, list file, [cargo kani arguments]
+    crate="$1"
+    label="$2"
+    want="$3"
+    file="$4"
+    shift 4
+    kani_names "$crate" "$@" >"$ws/kani-have.txt"
     if ! cmp -s "$want" "$ws/kani-have.txt"; then
-        echo "FATAL: netcore's $label harnesses differ from scripts/kani-netcore-harnesses.txt (< the file, > Kani):" >&2
+        echo "FATAL: $crate's $label harnesses differ from $file (< the file, > Kani):" >&2
         diff "$want" "$ws/kani-have.txt" | sed -n '1,40p' >&2 || true
         exit 1
     fi
 }
+# The default lane's crates (boxes, rcache, mlog, minvmd, bep) are named the
+# same way in scripts/kani-harnesses.txt, one to a line: the crate, cover or -,
+# and the harness's name. Each crate's list is checked against Kani's, and its
+# count and the covers each harness must report are read from the file, not
+# written here.
+OTHERS="$ws/scripts/kani-harnesses.txt"
+others() { # crate: the file's harnesses of the crate, sorted
+    awk -v c="$1" '!/^#/ && NF == 3 && $1 == c { print $3 }' "$OTHERS" | LC_ALL=C sort
+}
+others_covers() { # crate: one "<cover|-> <name>" line per harness of the crate, for covers()
+    awk -v c="$1" '!/^#/ && NF == 3 && $1 == c { print $2, $3 }' "$OTHERS"
+}
 case "$lane" in
     "")
-        expect boxes 12
-        expect rcache 3
-        expect mlog 9
-        expect minvmd 5
-        expect bep 12
+        for crate in boxes rcache mlog minvmd bep; do
+            others "$crate" >"$ws/kani-want-$crate.txt"
+            check_list "$crate" default "$ws/kani-want-$crate.txt" scripts/kani-harnesses.txt
+            expect "$crate" "$(others "$crate" | wc -l | tr -d ' ')"
+            others_covers "$crate" >"$ws/kani-covers-$crate.txt"
+            covers "$ws/kani-$crate.log" "$ws/kani-covers-$crate.txt" "$crate"
+        done
         ;;
     netcore)
         listed default >"$ws/kani-want-default.txt"
-        check_list default "$ws/kani-want-default.txt"
+        check_list netcore default "$ws/kani-want-default.txt" scripts/kani-netcore-harnesses.txt
         expect netcore "$(listed default | wc -l | tr -d ' ')" --jobs 4
         awk '!/^#/ && NF == 3 && $1 == "default" { print $2, $3 }' "$HARNESSES" >"$ws/kani-covers.txt"
-        covers "$ws/kani-netcore.log" "$ws/kani-covers.txt"
+        covers "$ws/kani-netcore.log" "$ws/kani-covers.txt" netcore
         ;;
     netcore-heavy)
         # The full list is checked here, not in the default lane: listing it
         # compiles every kani-full harness module, which this lane's build
         # does anyway and the default lane's does not.
         listed default heavy full >"$ws/kani-want-all.txt"
-        check_list kani-full "$ws/kani-want-all.txt" --features kani-full
+        check_list netcore kani-full "$ws/kani-want-all.txt" scripts/kani-netcore-harnesses.txt --features kani-full
         expect netcore 1 --features kani-full --exact --harness "$harness"
         awk -v h="$harness" '!/^#/ && NF == 3 && $3 == h { print $2, $3 }' "$HARNESSES" >"$ws/kani-covers.txt"
-        covers "$ws/kani-netcore.log" "$ws/kani-covers.txt"
+        covers "$ws/kani-netcore.log" "$ws/kani-covers.txt" netcore
         ;;
 esac

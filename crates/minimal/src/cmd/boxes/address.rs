@@ -653,8 +653,12 @@ fn stopped_vm_entries(vm: &client::VmSocket) -> Vec<minimald_rpc::BoxListingEntr
     crate::attach::stopped_vm_boxes(vm)
         .into_iter()
         .map(|held| minimald_rpc::BoxListingEntry {
+            title: None,
+            last_activity: None,
+            network: None,
+            host_ip_enforcement: None,
             box_id: held.id,
-            name: Some(held.name),
+            name: held.name,
             box_type: None,
             parent: None,
             project_root: None,

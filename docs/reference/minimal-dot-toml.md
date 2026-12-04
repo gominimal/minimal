@@ -118,7 +118,8 @@ under it that has the name of a type, such as `[defaults.session]` or
 `[defaults.task]`, applies only to the entries of that type. When the same
 key is set in more than one place, the lists combine, and the more specific
 place sets every other value: the entry over `[defaults.<type>]`, and
-`[defaults.<type>]` over `[defaults]`.
+`[defaults.<type>]` over `[defaults]`. So a [`trusted_cas`](#trusted_cas)
+in `[defaults]` and one in an entry both reach the box.
 
 The `env_vars` table is the exception, and it merges by variable name. Each
 name keeps the value of the most specific place that sets it, and a name that
@@ -137,10 +138,10 @@ exec = "cargo test"
 env_vars.RUST_BACKTRACE = "1"   # this task gets RUST_LOG too
 ```
 
-`env_vars` is the only key that sets variables, in `minimal.toml` and in a
-loadout file. A table that sets `vars` or `vars_lenient` fails with exit
-code 3, and the error names the file, the table and the key. Move the
-variables to `env_vars`. A name in `env_vars` holds only ASCII letters,
+`env_vars` is the key that sets variables, in `minimal.toml` and in a
+loadout file. Release 0.8 reads the 0.7 keys `vars` and `vars_lenient` as
+`env_vars`, with a hint. See [Legacy tables](#legacy). A name in
+`env_vars` holds only ASCII letters,
 digits and `_`, and does not start with a digit. Any other name fails with
 exit code 3 in the same way.
 
@@ -168,6 +169,28 @@ mode = "none"
 [sessions.web.network]
 mode = "host_ip"   # without this mode, the egress below fails with exit code 3
 egress = { allow_dns_hosts = ["registry.npmjs.org"] }
+```
+
+`network.uses` names services of the Service Library, such as
+`uses = ["github", "claude-code"]`. The table under `min secret set` in the
+[`min` reference](cli-min.md) lists the services and their hosts. `uses`
+merges like the other `network` keys: a place that sets it replaces the list
+it inherits, and `uses = []` drops that list. After every place and every
+start flag apply, `min` adds each host of each service in the list to
+`egress.allow_dns_hosts`, unless the list already holds it. A `host_ip` box
+with no `egress` already reaches every name, so `uses` adds nothing to it. A
+`host_ip` box with an `egress` gets the hosts as if you listed them.
+`--deny-all-egress` and `--network none` leave out the hosts of every
+service. A name that is not a service fails with exit code 3, and the error
+lists the services. The box's spec never holds `uses`. `min box spec` shows
+each host a service added and names the service. `uses` adds the service's
+hosts only. It does not deliver the service's secret yet, so a `[secrets]`
+entry still declares it (gominimal/inbox#1328).
+
+```toml
+[sessions.agent.network]
+mode = "own_ip"
+uses = ["claude-code", "github"]
 ```
 
 ```toml
@@ -317,10 +340,22 @@ tables is a shorter way to write `[boxes.<name>]` with its `type` set:
 | `[services.<name>]` | `[boxes.<name>]` with `type = "service"` |
 
 This release starts a box only from an entry whose type is `session` or
-`task`. `min box start` refuses any other entry with exit code 2. This
-includes an entry of a project type that extends `session` or `task`.
+`task`, or a `[box_types]` type that extends one of them. An entry of a
+`[box_types]` type starts as the type it extends, and its box takes the
+type's `defaults`, its `network` among them. So `min session start` and
+`min box start` start an entry whose type extends `session`.
+`min box start` refuses an entry of another built-in type, or of a type
+that extends one, with exit code 2. An entry whose type does not resolve,
+or that has no `type`, is invalid configuration: a start refuses it with
+exit code 3. A `[box_types]` type that does not resolve also refuses the
+start of an entry of any other `[box_types]` type with exit code 3. An
+entry of type `session` or `task` still starts when the start names it. A
+start that names no entry and has to count the entries refuses on the broken
+one.
 `min box start` also refuses a `[boxes.<name>]` entry with `type = "task"`
-with exit code 2. Declare that task in `[tasks.<name>]` instead.
+with exit code 2. Declare that task in `[tasks.<name>]` instead. A
+`[boxes.<name>]` entry of a type that extends `task` is refused the same
+way, and cannot be declared in `[tasks.<name>]`, so it cannot start yet.
 `min session start` starts only session entries. It refuses an entry from
 `[agents.<name>]` or `[services.<name>]` with exit code 4.
 
@@ -332,7 +367,8 @@ of these rules fails to load with exit code 3.
 An entry writes its settings as flat keys, such as `timeout`, `pty_enabled`,
 `on_oom`, and the `[machine]` table. `packages`, `patches`, `env_vars`, and
 `lifecycle_hooks` mean the same in an entry as in
-[`[defaults.session]`](#session).
+[`[defaults.session]`](#session). [`trusted_cas`](#trusted_cas) is described
+below.
 
 #### `timeout` - How long a box runs {#timeout}
 
@@ -371,6 +407,88 @@ that you stop before its timeout ends as `stopped`.
 A `min task run` whose task runs past its timeout exits with code 124. It
 prints a line on stderr that says the task ran past its timeout. A task
 that exits with code 124 by itself gets no such line.
+
+#### `trusted_cas` - CA certificates a box trusts {#trusted_cas}
+
+`trusted_cas` lists CA certificates that a box trusts beside the public
+roots its packages install. Use it when a box talks to a server whose
+certificate no public CA issued, such as an internal service or a
+TLS-inspecting proxy on your network.
+
+Each item names one source, as a string:
+
+- `keychain = "<name>"` is a certificate in your machine's native store. On
+  macOS it is the certificate that Keychain Access shows under that name, in
+  your keychains or in the System keychain. On Linux it is the Secret
+  Service item whose `service` is `dev.minimal.certificate` and whose `id`
+  is the name. Its value is the certificate as PEM. `min secret` items are
+  never read here. To store one:
+  `secret-tool store --label="Corp Root" service dev.minimal.certificate id "Corp Root" < corp-ca.pem`.
+- `file = "<path>"` is a file of PEM certificates, or one DER certificate. A
+  relative path starts at the directory of the file that names it, and `~`
+  is your home directory. In `minimal.toml` the path, with its symbolic
+  links followed, stays inside the project.
+- `pem = """..."""` is the PEM text, inline.
+
+```toml
+[tasks.fetch-inputs]
+exec = "curl -fsSO https://artifacts.example.net/inputs.tar"
+packages = ["curl", "ca-certificates"]
+trusted_cas = [{ file = "certs/corp-ca.pem" }]
+```
+
+Set it in `[defaults]`, in `[defaults.<type>]` or in an entry. The key adds
+up: a box gets every certificate that any of these places names, each once.
+A [loadout](./loadouts.md#trusted_cas) adds its own under
+`loadout_mode = "open"`, and the `trusted_cas` of your
+[`config.toml`](./loadouts.md#client-config) joins every box you create. No
+command-line flag sets it.
+
+`min` reads each source when it expands the entry and puts every
+certificate into the spec as its own `pem` item, so the spec you review
+with `min box spec` holds the certificates themselves. Each certificate is
+a CA certificate within its validity, a root or an intermediate. Each of
+these fails with exit code 3, and the error names the item and the place
+that names it:
+
+- an item with no source key, with two, or with a value that is not a string;
+- a file, a store item or a PEM text that holds anything but certificates,
+  such as a private key;
+- a certificate that is not a CA's, or that has expired or is not yet valid;
+- a CA certificate whose key usage leaves out `keyCertSign`, so it cannot
+  sign certificates;
+- a `keychain` name that matches no certificate, or two different ones, and
+  a native store that `min` cannot read.
+
+Give an intermediate with its chain to the root, because some tools trust
+an intermediate only when the rest of its chain is in the store too. `min`
+prints a warning on stderr for each intermediate whose issuer is not in the
+list.
+
+The host writes the certificates into the box's trust store when it creates
+the box. They join the CA bundle and the hashed certificate directory,
+beside the roots the packages install, and the host sets
+`NODE_EXTRA_CA_CERTS` to a file that holds them, and `SSL_CERT_FILE` and
+`REQUESTS_CA_BUNDLE` to the CA bundle where the packages ship one.
+
+In a virtual machine, the host also adds the CAs of your `config.toml`, the
+user file and the organization file, to the trust store of the machine
+around the box, so its own downloads for the box trust them too. Every box
+on that machine then trusts them, and a CA there stays until the machine
+stops. A CA that only a `minimal.toml` or a loadout names stays in its box,
+because the machine's store is shared by every project on it. A box that a
+box creates adds its certificates to its own trust store only.
+
+A trusted CA is trusted for every name, so a box takes its word for any
+server it can reach. Name only CAs that you trust for that.
+
+`infrastructure_cas` is the list of CAs that the box's provider adds to it.
+No `minimal.toml`, loadout or configuration file can set it, and a file
+that sets it fails with exit code 3. The Box Egress Proxy's root
+certificate reaches a box through this list, and a box takes the list it
+was created with. A box created by an older `minimald` keeps the proxy's
+root: the host reads it from the box's record. A box that never had the
+proxy's root does not get one.
 
 
 
@@ -495,7 +613,7 @@ Minimal holds is older than `minimum_version`.
 
 ### Legacy tables {#legacy}
 
-Release 0.8 reads three older spellings, each as its new place. Each
+Release 0.8 reads these older spellings, each as its new place. Each
 time Minimal reads one, it prints a hint that names the change to make.
 Release 0.9.0 and later refuse each of them with exit code 3 and the same
 hint.
@@ -505,6 +623,20 @@ hint.
 | `[session]` | [`[defaults.session]`](#session) |
 | `state_key` and `profile` under `[defaults]` | the same keys under [`[defaults.task]`](#defaults) |
 | `[params]` | [`[args]`](#args) |
+| `vars`, a table of variables, in any table that sets variables | `env_vars` in the same table |
+| `vars_lenient`, a list of `{ name, value }` entries, in any table that sets variables | each entry as `<name> = <value>` in `env_vars` of the same table |
+
+The hint for `vars` or `vars_lenient` names the table, such as
+`[sessions.dev]`. A loadout file reads its `vars` and `vars_lenient` the
+same way, and its hint names the loadout file. See
+[Loadouts](./loadouts.md#retired-var-keys).
+
+A name that `env_vars` and `vars` in one table both set must have one
+value. Two different values fail with exit code 3, and the error names the
+table and the variable. A `vars_lenient` name that is not POSIX-shaped,
+such as `A-B`, fails as the same name in `env_vars` fails. Rename the
+variable to a POSIX-shaped name, such as `A_B`. Then update each script
+and file that reads the old name.
 
 `profile` is deprecated. A task's own `args` key is not a legacy spelling,
 and it keeps its meaning.

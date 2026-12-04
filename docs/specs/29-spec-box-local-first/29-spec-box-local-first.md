@@ -5,7 +5,7 @@ owner: mitodrummer
 epic: gominimal/inbox#731
 arch: https://github.com/gominimal/arch/blob/4f2eb87d5d12485906e73e2dcaeeae1c56e76d66/architecture.md
 arch_sha: "4f2eb87d5d12485906e73e2dcaeeae1c56e76d66"
-updated: 2026-11-23
+updated: 2026-12-01
 ---
 
 # BOX — Box — one record and one spec for every session and task on a stock install
@@ -345,9 +345,12 @@ After this ships, a developer on a stock install with no identity plane runs ses
   tier:     T0
   verify:   cargo nextest run -p minimald list_returns_every_retained_record_with_state_project_and_entry
   <!-- The `min box list` table shows the entry, and its PROJECT column shows the project name (architecture.md line 1248, "a listing shows it as the box's project"; spec 28 BCLI-001 as gominimal/minimal#3742 amends it; Karl, 2026-11-24); it does not show the origin. The `min/v1/box` objects carry the entry, the project name and the origin, and their `project` stays the root (spec 28). No field says a name took a number (Karl, 2026-11-23); a trailing `-<n>` does not show it either, since a project or entry name can end that way. -->
-  - WHERE a record was made before it carried a project name, an entry name or a name origin THE SYSTEM SHALL return a missing project name or entry name as absent, as it returns a missing project root, and a missing name origin as `written` (BOX-228), in the listing and in BOX-159's read alike.
+  - WHERE a record was made before it carried a project name, an entry name or a name origin THE SYSTEM SHALL return a missing project name or entry name as absent and a missing name origin as `written` (BOX-228), in the listing and in BOX-159's read alike.
     tier:   T0
     verify: cargo nextest run -p minimald legacy_record_lists_and_reads_missing_name_fields_as_absent
+  - WHEN the daemon starts and finds a record with no project root THE SYSTEM SHALL set its project root to the project path the record carries and its project name to the name a create derives from that root when the request carries no project name, set a missing entry name to `default` for a session and, for a task, to the one task the project's `minimal.toml` declares whose name gives the record's `task-<task>-<hex>` name, write the record, and leave absent each field it cannot fill.
+    tier:   T0
+    verify: cargo nextest run -p minimald upgrade_completes_record_of_box_from_0_7
   - WHERE a listing is scoped to a project THE SYSTEM SHALL return only the records whose project root, as BOX-001 records it, is that project's.
     tier:   T0
     verify: cargo nextest run -p minimald list_scoped_to_project_reads_project_root
@@ -487,7 +490,8 @@ After this ships, a developer on a stock install with no identity plane runs ses
   verify:   cargo nextest run -p minimal build_box_listed_while_it_runs
   <!-- state-driven; the listing is NET-171's surface too -->
 
-- **BOX-064** THE SYSTEM SHALL expand an entry in the order `[upstream]`, type defaults, `[defaults]`, `[defaults.<type>]`, entry, selected loadouts, then command-line overrides where BCLI provides them, unioning lists in that order and replacing scalars and tables wholesale, except `env_vars`, which BOX-180 merges by name, and except that the command-line override layer merges as the sub-bullets below state.
+- **BOX-064** THE SYSTEM SHALL expand an entry in the order `[upstream]`, type defaults, `[defaults]`, `[defaults.<type>]`, entry, selected loadouts, then command-line overrides where BCLI provides them, then the client configuration's `trusted_cas`, unioning lists in that order and replacing scalars and tables wholesale, except `env_vars`, which BOX-180 merges by name, and except that the command-line override layer merges as the sub-bullets below state. `trusted_cas` is one of the unioned lists: before the union, THE SYSTEM SHALL read each layer's `keychain`, `file` and `pem` items into one `pem` item per certificate, in that certificate's canonical PEM form, and union them by value. It SHALL fail the expansion with exit 3, naming the item and its layer, where an item names other than exactly one of those sources as a string, where a source holds anything but certificates, where a certificate is not a CA's or is outside its validity, where a type's defaults or the command-line override layer sets `trusted_cas`, and where any layer sets `infrastructure_cas`.
+  <!-- the trusted CAs (gominimal/inbox#1300). The client configuration's list (`config.toml`, user and organization) joins every box whatever its `loadout_mode`; a loadout's list joins at the selected-loadouts layer under BOX-167. A relative `file` path starts at the directory of the file that names it, and in a project layer the resolved path stays inside the project. `infrastructure_cas` is the provider's to add (BEP-011; spec 31) -->
   tier:     T1
   verify:   cargo nextest run -p mfile expansion_order_and_merge_rules
   property: For every set of layers, expansion equals the fold of the merge rule over the layers before the command-line overrides in the stated order, followed by the command-line override rules below.
@@ -524,10 +528,19 @@ After this ships, a developer on a stock install with no identity plane runs ses
   verify: cargo nextest run -p mfile env_vars_read_from_every_layer
   <!-- owner ruling 2026-11-16 (gominimal/arch#177): one table under one name at every layer, the task entry's included, replacing `vars`, `vars_lenient` and the task-only `env_vars` -->
 
-- **BOX-206** IF a layer that a `minimal.toml` table or a loadout file supplies sets `vars` or `vars_lenient` as one of its own keys, not as a variable name inside its `env_vars`, THEN THE SYSTEM SHALL fail the expansion with exit 3, so that the creation and `min box spec <entry>` both refuse it. The error SHALL name the file, the table that sets the key, and the key, and SHALL tell the person to move the variables to `env_vars`.
+- **BOX-206** WHERE a layer that a `minimal.toml` table or a loadout file supplies sets `vars`, a table of variables by name, or `vars_lenient`, a list of `{ name, value }` entries, as one of its own keys, not as a variable name inside its `env_vars`, THE SYSTEM SHALL read each of its variables as a variable of that layer's `env_vars` for one release, and print one hint each time it reads the key, which names the file, the table that sets the key, and the change to make.
   tier:   T0
-  verify: cargo nextest run -p mfile retired_var_keys_refused_exit3
-  <!-- owner ruling 2026-11-16: no compatibility shim, so a file that still uses a retired key learns the new key at once rather than losing its variables -->
+  verify: cargo nextest run -p mfile legacy_project_var_keys_read_as_env_vars_with_hint
+  <!-- owner ruling 2026-12-03, gominimal/minimal#3971: for 0.8 this partly supersedes the 2026-11-16 ruling (gominimal/arch#177) that no compatibility shim reads the old keys. 0.8 reads them with a hint, as BOX-050 reads a legacy table, and 0.9 refuses them. A loadout file's hint names the loadout file's path. A `vars_lenient` name that is not POSIX-shaped is still refused, by BOX-207: in 0.7 `vars_lenient` existed to admit such names, and no 0.8 key keeps them. Karl ruled on 2026-12-03 (gominimal/minimal#3971) to read every entry and let BOX-207 refuse a non-POSIX name, over refusing `vars_lenient` as a whole, so every POSIX-named entry keeps working. -->
+  - WHERE a loadout that BOX-167 applies, from `--loadout` or from `default_loadouts`, sets `vars` or `vars_lenient` at its top level THE SYSTEM SHALL read it as BOX-206 states, so that the box takes its variables, and SHALL print the hint where it prints the hints of BOX-050.
+    tier:   T0
+    verify: cargo nextest run -p minimal loadout_0_7_vars_read_as_env_vars_with_hint
+  - IF one layer sets one variable name to two different values across its `env_vars`, `vars` and `vars_lenient` THEN THE SYSTEM SHALL fail with exit 3, and the error SHALL name the file, the table and the variable.
+    tier:   T0
+    verify: cargo nextest run -p mfile legacy_loadout_var_keys_read_as_env_vars_with_hint
+  - IF a layer sets `vars` or `vars_lenient` after the release that accepted it THEN THE SYSTEM SHALL fail with exit 3 carrying the same hint.
+    tier:   T0
+    verify: cargo nextest run -p mfile legacy_loadout_var_keys_exit3_after_grace_release
 
 - **BOX-207** IF an `env_vars` table sets a variable whose name is empty, holds a character other than an ASCII letter, a digit or `_`, or starts with a digit, THEN THE SYSTEM SHALL fail the expansion with exit 3, so that the creation and `min box spec <entry>` both refuse it. The error SHALL name the variable and the file, and say which characters a name can hold.
   tier:   T0
@@ -549,7 +562,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   verify:   cargo nextest run -p mfile sealed_spec_applies_no_loadout
   <!-- architecture expansion order step 6, "selected loadouts (subject to loadout_mode)"; optional-feature on the setting; the gate reads the mode before the loadouts layer, so a loadout cannot open the gate that admits it; a loadout a flag names fails under BOX-173 before this layer; gominimal/minimal#3068 -->
 
-- **BOX-167** WHERE the `loadout_mode` that BOX-064's layers up to and including the entry set is `open` THE SYSTEM SHALL apply each selected loadout's packages, config-file patches, `env_vars` and lifecycle hooks at BOX-064's selected-loadouts layer, with its config-file patches read under the client's `[loadout-file-rules]`.
+- **BOX-167** WHERE the `loadout_mode` that BOX-064's layers up to and including the entry set is `open` THE SYSTEM SHALL apply each selected loadout's packages, config-file patches, `env_vars`, lifecycle hooks and `trusted_cas` at BOX-064's selected-loadouts layer, with its config-file patches read under the client's `[loadout-file-rules]`.
   tier:     T0
   verify:   cargo nextest run -p mfile open_spec_applies_whole_loadout
 
@@ -618,6 +631,15 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T0
     verify: cargo nextest run -p mfile implicit_default_entry_reported_as_implicit
 
+- **BOX-238** WHEN an entry is expanded THE SYSTEM SHALL report, for every value that a project layer or a selected loadout set, the principal that set it, which is the project by its root path or the loadout by its name, kept beside the spec and never in the spec's bytes.
+  tier:     T0
+  verify:   cargo nextest run -p mfile expansion_reports_principal_per_value_outside_spec_bytes
+  <!-- event-driven; decided 2026-12-01. BOX-161 names the layer and BOX-179 names the declarer of a hook. Neither says which project or loadout set an ordinary value. The root path is host-specific, so it stays beside the spec, as BOX-161 keeps the layer -->
+  - WHEN a value comes from `[upstream]` or the defaults of a built-in Box Type THE SYSTEM SHALL report its layer and no principal.
+    tier:   T0
+    verify: cargo nextest run -p mfile expansion_reports_no_principal_for_upstream_and_builtin_type_defaults
+    <!-- event-driven; neither layer has a project or a loadout. BOX-161's layer and type stay the report for these values -->
+
 - **BOX-225** WHEN an entry is expanded whose `allow_dns_hosts` names `<entry>.min.internal` for an entry of the same file whose box asks for a different name THE SYSTEM SHALL warn with a message that names the rule, the entry it names and the name that entry's box asks for, and says that `[box] name` in that entry gives its box the name the rule uses.
   tier:     T0
   verify:   cargo nextest run -p mfile allow_dns_hosts_rule_for_sibling_without_that_name_warns
@@ -632,11 +654,48 @@ After this ships, a developer on a stock install with no identity plane runs ses
   tier:     T0
   verify:   cargo nextest run -p minimald-rpc create_sends_expanded_spec_and_stores_it
 
+- **BOX-233** WHEN a box is created THE SYSTEM SHALL give the box the `network.mode`, `network.ingress` and `network.egress` of its expanded spec, from every layer that BOX-064 expands the entry from, a project Box Type's defaults included.
+  tier:     T0
+  verify:   cargo nextest run -p minimal project_egress_reads_the_type_chain_defaults
+  <!-- Before this, the create read only `[defaults]`, `[defaults.<type>]` and the entry for `network`, so a project Box Type's egress reached the spec and its projection (BOX-071) but not the box. A selected loadout sets no `network` key (BOX-167). -->
+
+- **BOX-239** WHEN an entry is expanded THE SYSTEM SHALL accept in `network.uses` a list of names of the Service Library's services, and merge `uses` like the other `network` keys. The `uses` of a more specific layer is the whole list, and `uses = []` drops the list.
+  tier:     T0
+  verify:   cargo nextest run -p minimal network_uses_merges_as_a_network_key
+  <!-- gominimal/arch#209, Named services: the library is `boxes::core::services`, and BEP-079's `--service` copies its stored-secret entries into rules. -->
+  - IF `network.uses` is not a list of names, or names a service that the library does not hold, THEN THE SYSTEM SHALL fail with exit 3, naming `network.uses`, the name and the library's services.
+    tier:   T0
+    verify: cargo nextest run -p mfile network_uses_names_library_services
+
+- **BOX-240** WHEN a box is created THE SYSTEM SHALL resolve the box's `network.uses` once, after every layer and every egress flag, by adding each host of each named service's host set to the box's `egress.allow_dns_hosts`, after the names already there, unless that list already holds the name in any letter case or with a trailing dot. A service's host set is its own hosts, the host of each authority of its stored secret, and, for a deep module's secret, the module's hosts.
+  tier:     T0
+  verify:   cargo nextest run -p minimal session_start_takes_the_hosts_of_the_services_it_uses task_box_network_resolves_the_services_it_uses session_effective_egress_resolves_the_entry_services
+  - WHERE the box's network mode is `host_ip` and the box has no `egress`, so that its egress admits every name, THE SYSTEM SHALL leave `egress.allow_dns_hosts` as it is.
+    tier:   T0
+    verify: cargo nextest run -p minimal resolve_services_adds_each_missing_host_once
+  - WHERE the box's network mode is `none`, or `--deny-all-egress` is on the creating command, THE SYSTEM SHALL leave `egress.allow_dns_hosts` without the hosts of any service.
+    tier:   T0
+    verify: cargo nextest run -p minimal resolve_services_adds_each_missing_host_once session_effective_egress_resolves_the_entry_services
+  - THE SYSTEM SHALL store the box's spec without `network.uses`, so that the projection (BOX-071) reads the resolved hosts from `egress.allow_dns_hosts`.
+    tier:   T0
+    verify: cargo nextest run -p minimal session_start_takes_the_hosts_of_the_services_it_uses
+
+- **BOX-241** WHEN a box-creating command carries `--allow-service <name>` THE SYSTEM SHALL add the host set of that service to the box's egress as `--allow-dns-hosts` adds each of its hosts, and derive no secret grant from it.
+  tier:     T0
+  verify:   cargo nextest run -p minimal allow_service_writes_out_the_host_set
+  - IF `--allow-service` names a service that the library does not hold, or comes with `--deny-all-egress`, THEN THE SYSTEM SHALL refuse the command as a usage error, exit 2, listing the library's services for an unknown name.
+    tier:   T0
+    verify: cargo nextest run -p minimal allow_service_writes_out_the_host_set
+
+- **BOX-242** WHEN `min box spec <entry>` renders an entry that `uses` a service THE SYSTEM SHALL render the hosts BOX-240 adds in `network.egress`, never `network.uses`, and name as the source of each added host the service and the table that set `uses`.
+  tier:     T0
+  verify:   cargo nextest run -p minimal box_spec_entry_shows_the_hosts_each_service_added
+
 - **BOX-179** WHEN an entry is expanded THE SYSTEM SHALL write into each table of the expanded spec's `lifecycle_hooks` a `declared_by` table naming who declared the hook: `{ kind = "loadout", name = "<loadout name>" }` for a hook that a selected loadout declares, and `{ kind = "project" }` with no host path for a hook that the project's `minimal.toml` declares in any of its layers (`[defaults]`, `[defaults.<type>]`, a project Box Type's defaults, or the entry), keeping one table for each declaration, so a hook that two declarers declare appears once for each.
   tier:     T0
   verify:   cargo nextest run -p mfile expanded_lifecycle_hooks_carry_declared_by
 
-- **BOX-071** WHEN a box is created THE SYSTEM SHALL compute, in both the client and the daemon, the Gatehouse §6.3.2 Box Spec projection of the expanded spec, exactly the §6.3.2 field set (`v`; `type.name`, `type.source`, `type.root`, and `type.registry` when the source is `org`; `network.mode`, `egress_dns`, `egress_subnets`, `egress_deny_subnets`, `ingress_ports` and `quic443`; `bep.steering`; `registry_pinned`; `registry_commit`; `loadout_mode`; `pty_enabled`; `lifetime`; the `[nesting]` bounds; `secret_grants`), under §6.3.2's field names, taking `network.egress_dns` from the spec's `egress.allow_dns_hosts`, `network.egress_subnets` from its `egress.allow_subnets` and `network.egress_deny_subnets` from its `egress.deny_subnets`, and projecting `egress.allow_protocols` nowhere, since the node enforces it unprojected; and digest it as SHA-256 over its RFC 8785 JCS bytes, encoded base64url.
+- **BOX-071** WHEN a box is created THE SYSTEM SHALL compute, in both the client and the daemon, the Gatehouse §6.3.2 Box Spec projection of the expanded spec, exactly the §6.3.2 field set (`v`; `type.name`, `type.source`, `type.root`, and `type.registry` when the source is `org`; `network.mode`, `egress_dns`, `egress_subnets`, `egress_deny_subnets`, `ingress_ports` and `quic443`; `bep.steering`; `registry_pinned`; `registry_commit`; `loadout_mode`; `pty_enabled`; `lifetime`; the `[nesting]` bounds; `secret_grants`; `trusted_cas`, as the deduplicated list of its canonical PEM strings ordered by the SHA-256 of each certificate's DER, empty when the spec has none, and never `infrastructure_cas`), under §6.3.2's field names, taking `network.egress_dns` from the spec's `egress.allow_dns_hosts`, `network.egress_subnets` from its `egress.allow_subnets` and `network.egress_deny_subnets` from its `egress.deny_subnets`, and projecting `egress.allow_protocols` nowhere, since the node enforces it unprojected; and digest it as SHA-256 over its RFC 8785 JCS bytes, encoded base64url.
   tier:     T1
   verify:   cargo nextest run -p mfile projection_is_the_6_3_2_field_set
   property: For every expanded spec, its store references' `authorities` and `inject` included, the digest equals the base64url encoding of SHA-256 over the RFC 8785 JCS bytes of the §6.3.2 record built from that spec by the stated field mapping: changing a field outside the §6.3.2 set, `egress.allow_protocols` included, leaves the digest unchanged, and changing one inside it changes the digest.
@@ -755,12 +814,32 @@ After this ships, a developer on a stock install with no identity plane runs ses
   tier:     T0
   verify:   cargo nextest run -p minimal export_through_escaping_symlink_writes_nothing
 
-- **BOX-193** IF BOX-190, BOX-191, BOX-192 or BOX-196 skips an export of a box whose entrypoint exited 0 THEN THE SYSTEM SHALL end the command that copied with exit 125 in place of 0.
+- **BOX-234** IF a `[[file_exports]]` path has a component that the client's filesystem can read as `.git`, in any letter case or with a code point that macOS HFS+ ignores in a name, THEN THE SYSTEM SHALL fail the expansion with exit 3 before any box is created, so that the creating command and `min box spec <entry>` both refuse it, and a copy SHALL refuse such a path in a stored spec too. The error SHALL quote the path, say that it is inside a `.git` folder and that an export never writes into one, and ask for a path outside every `.git` folder.
+  <!-- unwanted; gominimal/arch#209, owner ruling 2026-12-02: an export never writes into a git directory; git refuses to check out a path of that name, so a cloned repository cannot bring its own `.git` contents, and an export was the one way to write them on the client; any letter case, because a client's filesystem may fold case -->
+  tier:     T0
+  verify:   cargo nextest run -p mfile export_path_into_git_dir_refused_exit3
+
+- **BOX-235** WHEN BOX-185 copies a directory export whose tree holds an entry that BOX-234 reads as `.git`, or a directory that lands on a git directory of BOX-236, THE SYSTEM SHALL leave out that entry and everything below it, print on stderr one line for each entry left out that names the export's path and the entry and says that an export never writes into a git folder, and copy the rest of the tree.
+  <!-- event-driven; gominimal/arch#209, owner ruling 2026-12-02; the rest of the tree is the export's output, so the export still counts as copied -->
+  tier:     T0
+  verify:   cargo nextest run -p minimal directory_export_leaves_out_git_dirs
+
+- **BOX-236** IF an export's path lands at or below a git directory of the project, or the destination of any file or directory it writes resolves through a symlink in the project to a path at or below one, THEN THE SYSTEM SHALL write nothing for that export, checking every destination of the export before it writes any of them, print on stderr one line that names the export's path and says it leads into a git folder, and still copy the other exports. THE SYSTEM SHALL also check each destination again as it writes it, and write nothing at one that then leads into a git directory: the files the export already wrote stay, and the export counts as skipped, as BOX-191 says for a write that fails. A git directory of the project is a directory under the project root that BOX-234 reads as `.git`, or one that the project's repository places under the project root under another name: the directory that a `.git` link leads to or that a `.git` file's `gitdir:` line names, or the common directory that the `commondir` file of the git directory names, a `.git` directory's own included.
+  <!-- unwanted; gominimal/arch#209, owner ruling 2026-12-02, with the review of its cae81d1: a git directory under another name is covered, and the tree is checked as it stands at each write; the copy-time half of BOX-234, as BOX-192 is of BOX-189 -->
+  tier:     T0
+  verify:   cargo nextest run -p minimal export_through_symlink_into_git_dir_writes_nothing
+
+- **BOX-237** IF the copy of an export cannot read the project's `.git` file or the `commondir` file of its git directory, finds no path in it, or cannot resolve the directory that the path names because a part of it is missing, where that path would land inside the project root, THEN THE SYSTEM SHALL write nothing for that export, print on stderr one line that names the export's path and the file whose path it could not read or resolve, and still copy the other exports.
+  <!-- unwanted; review of gominimal/minimal#3924: a pointer the copy cannot read would leave its git directory unprotected, so the copy refuses rather than guess; it counts as skipped, so BOX-193 and BOX-194 apply -->
+  tier:     T0
+  verify:   cargo nextest run -p minimal git_dir_named_by_a_link_or_a_spaced_path_is_covered
+
+- **BOX-193** IF BOX-190, BOX-191, BOX-192, BOX-196, BOX-236 or BOX-237 skips an export of a box whose entrypoint exited 0 THEN THE SYSTEM SHALL end the command that copied with exit 125 in place of 0.
   <!-- unwanted; gominimal/arch#180 ruling 4: exit 1 was rejected, because a caller cannot tell it from an entrypoint that exited 1; the architecture's table gives 125 to a failure on `min`'s side of a run-style command, so no new code is added -->
   tier:     T0
   verify:   cargo nextest run -p minimal skipped_export_exit125_when_task_succeeded
 
-- **BOX-194** WHEN BOX-190, BOX-191, BOX-192 or BOX-196 skips an export of a box whose entrypoint did not exit 0, or that timed out, ran out of memory or was stopped, THE SYSTEM SHALL end the command that copied with the exit code it returns without exports, so that a timeout still exits 124 (BCLI-014). BOX-199 and BOX-201 copy no export and change no exit code.
+- **BOX-194** WHEN BOX-190, BOX-191, BOX-192, BOX-196, BOX-236 or BOX-237 skips an export of a box whose entrypoint did not exit 0, or that timed out, ran out of memory or was stopped, THE SYSTEM SHALL end the command that copied with the exit code it returns without exports, so that a timeout still exits 124 (BCLI-014). BOX-199 and BOX-201 copy no export and change no exit code.
   tier:     T0
   verify:   cargo nextest run -p minimal skipped_export_keeps_failed_task_exit_code
 
@@ -999,7 +1078,7 @@ Moved to the sibling spec `docs/specs/28-spec-box-cli` (BCLI) when the grammar w
 
 **`network` merges by key.** Decided by gominimal/arch#188: a layer that sets a key of `network` replaces that key's value whole, and the keys it does not set carry over from earlier layers. So a `[defaults.session.network.bep]` does not drop a `[defaults.network.egress]` (#3597). Inside a sub-table nothing merges, so a later `egress` replaces an earlier `egress` whole, as NET-060 says. A later layer's `mode = "none"` clears the `egress` and the `ingress` that it inherits, because a box with no network has no use for them. A layer that sets `mode = "none"` and an `egress` together is still refused with exit 3 (BOX-080).
 
-**One variable table.** Owner ruling 2026-11-16 (gominimal/arch#177, gominimal/minimal#3469): every layer names its variables in one `env_vars` table, which BOX-205 reads, and `vars`, `vars_lenient` and the task-only `env_vars` become that one table. Before, a task's `env_vars` was replaced whole while `vars` merged by name, so a task and a session read the same layers differently. With one table that BOX-180 merges, they read them the same way. A file that still sets `vars` or `vars_lenient` fails with exit 3 and names the new key (BOX-206). No shim reads the old keys, because a shim would let two names mean one table for as long as it stayed. With one table, BOX-184's check of a name set twice in one layer has nothing to check, so it is retired. `[[vars_lenient]]` was the opt-in for a name that is not POSIX-shaped. Decided on 2026-11-19: `env_vars` takes POSIX names only (BOX-207), because no shipped loadout or example uses another name, and a shell cannot read one. A per-variable opt-in can be added later without breaking a project. Accepting every name now could not be narrowed later without breaking one. The rule covers `env_vars` and a loadout's variables only. `[secrets]` and the trust variables also reach the box environment, and gominimal/arch#185 decides how they meet a variable of the same name.
+**One variable table.** Owner ruling 2026-11-16 (gominimal/arch#177, gominimal/minimal#3469): every layer names its variables in one `env_vars` table, which BOX-205 reads, and `vars`, `vars_lenient` and the task-only `env_vars` become that one table. Before, a task's `env_vars` was replaced whole while `vars` merged by name, so a task and a session read the same layers differently. With one table that BOX-180 merges, they read them the same way. The 2026-11-16 ruling had no shim read the old keys, because a shim would let two names mean one table for as long as it stayed. Owner ruling 2026-12-03 (gominimal/minimal#3971) changes that for one release. A 0.7 loadout sets its variables in `[vars]`, so the refusal broke every new box that applied one after an upgrade. 0.8 reads `vars` and `vars_lenient` in every layer as `env_vars`, with a hint that names the file, and 0.9 refuses them (BOX-206). With one table, BOX-184's check of a name set twice in one layer has nothing to check, so it is retired. `[[vars_lenient]]` was the opt-in for a name that is not POSIX-shaped. Decided on 2026-11-19: `env_vars` takes POSIX names only (BOX-207), because no shipped loadout or example uses another name, and a shell cannot read one. A per-variable opt-in can be added later without breaking a project. Accepting every name now could not be narrowed later without breaking one. The rule covers `env_vars` and a loadout's variables only. `[secrets]` and the trust variables also reach the box environment, and gominimal/arch#185 decides how they meet a variable of the same name.
 
 **A literal variable is not a secret.** Karl's decision of 2026-11-24 (gominimal/minimal#3210): a loadout or project `env_vars` value is stored in the box record as written (BOX-230). What `min box spec` shows of a loadout's values stays spec 28's (BCLI-077, gominimal/minimal#3255). A secret goes in `[secrets]`, whose `store` and `broker` sources keep the value out of the spec (BOX-080, BOX-141). The expander warns when a variable's name looks like a credential (BOX-231), and the warning prints only in `min box spec`. Redacting every value in `min box spec` was rejected because it hides ordinary configuration. Refusing such a variable was rejected because a name alone cannot tell a secret from a setting.
 
@@ -1007,9 +1086,15 @@ Moved to the sibling spec `docs/specs/28-spec-box-cli` (BCLI) when the grammar w
 
 **A task's declared exports come back on the client, after the box ends.** Decided on 2026-11-12 and 2026-11-13 (gominimal/minimal#2668): the `min` command that waits for the box copies each `[[file_exports]]` path out of the box's retained filesystem once the box ends, on every end, through the same file reads `min box cp` uses: an attached run, an attach, and `min box wait` (BOX-185, gominimal/arch#180). A detached command and `min box stop` copy nothing, because no process stays on the client to copy later (BOX-186). Each export of an end is claimed by one command at a time, and only in the project that created the box (BOX-198, BOX-199); a claim whose command loses its connection before reporting is released, so the next waiting command copies what is left (BOX-202). The copy runs on the client because the client holds the project root, and a VM-backed host serves the box's files from inside the VM, where the daemon cannot write the host's project. The alternative, the daemon copying into the host project, was rejected for that reason. A run copies on a failed or timed-out end as well, because a task's output is most often wanted when it failed, such as a test report. A path that leaves the project subtree is refused at expansion with exit 3, so a bad path never costs a run (BOX-189); a symlink can only be seen at copy time, so BOX-192 refuses it there. A skipped export turns a successful command into exit 125, the architecture's code for a failure on `min`'s side of a run-style command; exit 1 was rejected because a caller cannot tell it from an entrypoint that exited 1. A command whose box already failed keeps its code, and the record keeps the entrypoint's (BOX-193, BOX-194, BOX-197). The client reports each export to the daemon, which appends a `file_exported` event, so the record carries what was exported as it carries every other event (BOX-195). Imports, and any sync at creation, stay with gominimal/arch#163.
 
+**An export never writes into a `.git` folder.** Decided on 2026-12-02 (gominimal/arch#209, owner ruling). Git does not check out a path with that name. So a cloned project cannot bring its own `.git` contents, and an export must not write them either. The expansion refuses a path with a `.git` component (BOX-234). A directory export leaves out each `.git` entry (BOX-235). The copy refuses a symlink that leads into a `.git` folder (BOX-236). The match ignores letter case and the code points that HFS+ ignores, because a client's filesystem can read those names as `.git`. A `.git` file can place the git folder in the project under another name. That folder, and its common folder, get the same rules (BOX-235, BOX-236).
+
 **Tiers.** Expansion and merge (BOX-048, 064, 065, 142) and type constraints (BOX-059, 061, 062, 156) are T1 property tests, which constrains the expander and the type resolver to pure functions over in-memory inputs; names and ids (BOX-004, 005, 010, 143) are T1 over operation sequences, which forbids any name-keyed index; the record state machine (BOX-011, 012) is a T2 Kani harness, which constrains transitions to a pure function separate from disk writes, the shape the daemon's policy harnesses already use. Of the security-invariant requirements, BOX-001 and its collision refusal are T1 over generated stores of retained records, which requires the uniqueness check to be a pure function over the store and the candidate id, separate from the CSPRNG draw and the disk write; and BOX-072 is T1 over generated pairs of expanded specs, which requires the refusal to be a pure decision over the two digests, taken before any record is written. BOX-002 stays T0 because what it adds to BOX-001 is an effect, the id crossing from the VM host daemon into the guest, with no decision of its own to range over. BOX-041 stays T0 because the guarantee is the kernel's mount-namespace separation rather than a decision in this code, so a generator over in-box processes would exercise the same mechanism the one root-inside-the-box test does. BOX-081 stays T0 because its decision ranges over three facts (enrolment, a node-local proxy, a broker source), and its test can enumerate all eight cases. BOX-160 stays T0 because its decision is BOX-061's constraint check, already T1, applied to the built-in root's constraints; what it adds is the daemon calling that check on the spec it receives. proptest is today a dev-dependency of `minimald` only, added for NET's T1 lane; `mfile` and `boxes`, where most of this spec's T1 properties run, do not depend on it yet, so those T1s also add the dev-dependency. T3 is refused throughout: there is no Lean project, and the surrounding behaviour is not safe sequential Rust.
 
 **Generality:** a second implementation of the daemon, on a second provider or platform, fits: every requirement names the surface (record, spec, projection) and states an operation rather than a command, so a client other than the CLI drives the same behaviour, and none names a provider or a file path apart from the exceptions under host-agnostic requirements above; the identity-plane requirements are written for the un-enrolled case and the enrolled case is the same spec bytes (BOX-142). What breaks if not: a host that cannot mint the id outside a VM cannot be a VM host (BOX-002), and a host whose expander disagrees with the client's refuses creation (BOX-072).
+
+**A value names the principal that set it.** Decided on 2026-12-01. A loadout can now set reach as well as packages. A person needs to know which project or loadout supplied a value, and not only which layer. BOX-161 names the layer. BOX-179 names the declarer of a hook and nothing else. BOX-238 adds the principal for every value. The options for the project were its root path, its name, or the loadout name only. The author chose the root path. It matches the project identity a box records (BOX-001), and it keeps the host path outside the stored bytes (BOX-065). A name does not say which project, because projects can share a name. The loadout name alone answers nothing about the project. For `[upstream]` and the defaults of a built-in Box Type, the options were the layer name with no principal, the project root, or no field. The author chose the layer name with no principal, because no project set those values.
+
+**Generality:** the principal belongs to the layer model, so it applies to any new layer or Box Type. A layer with no project or loadout reports no principal.
 
 ## Security considerations
 

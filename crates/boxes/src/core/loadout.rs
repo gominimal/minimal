@@ -55,7 +55,7 @@ use std::collections::BTreeMap;
 use nutype::nutype;
 
 use crate::core::lifecyclehook::LifecycleHook;
-use crate::core::primitives::{Patch, Patches, StrictVarName, VarName, VarValue};
+use crate::core::primitives::{LenientVarEntry, Patch, Patches, StrictVarName, VarName, VarValue};
 
 /// A loadout's identifier — trimmed, and usable as a single path
 /// component that stays put: non-empty, free of path separators and
@@ -126,13 +126,58 @@ pub struct LoadoutFile {
     /// loadout cannot set the mode that decides whether it applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     loadout_mode: Option<toml::Value>,
-    /// The raw `vars` key, kept so the expansion can refuse it: a loadout
-    /// sets its variables in `env_vars` (BOX-206).
+    /// The `trusted_cas` items, as written: each a table with one of
+    /// `keychain`, `file` or `pem`. The expansion reads and checks them,
+    /// and applies them only to a box whose `loadout_mode` is `open`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trusted_cas: Vec<toml::Value>,
+    /// The raw `infrastructure_cas` key, kept so the expansion can refuse
+    /// it: only the box's provider adds those CAs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    vars: Option<toml::Value>,
-    /// The raw `vars_lenient` key, kept so the expansion can refuse it.
+    infrastructure_cas: Option<toml::Value>,
+    /// The `[vars]` table of a 0.7 loadout file, read as 0.7 read it. 0.8
+    /// reads it as `env_vars`, with a hint, through
+    /// [`Loadout::read_legacy_var_keys`]. 0.9 refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    vars_lenient: Option<toml::Value>,
+    vars: Option<BTreeMap<StrictVarName, VarValue>>,
+    /// The `[[vars_lenient]]` array of a 0.7 loadout file, read as 0.7 read
+    /// it. It is read as `vars` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vars_lenient: Option<Vec<LenientVarEntry>>,
+}
+
+/// A variable key of a 0.7 loadout file that this release reads as
+/// `env_vars` (gominimal/minimal#3971).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyVarKey {
+    /// The `[vars]` table.
+    Vars,
+    /// The `[[vars_lenient]]` array.
+    VarsLenient,
+}
+
+impl LegacyVarKey {
+    /// The key as the file writes it.
+    #[must_use]
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Vars => "vars",
+            Self::VarsLenient => "vars_lenient",
+        }
+    }
+}
+
+/// A loadout file that sets one variable name in two of its variable
+/// tables with two different values. [`Loadout::read_legacy_var_keys`]
+/// refuses it rather than pick one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegacyVarSetTwice {
+    /// The variable.
+    pub name: String,
+    /// The legacy table that set it first, or `None` for `env_vars`.
+    pub first: Option<LegacyVarKey>,
+    /// The legacy table that set it again with another value.
+    pub second: LegacyVarKey,
 }
 
 /// A loadout's `[env_vars]` table: the one table of its variables.
@@ -150,6 +195,26 @@ struct EnvVars {
 impl EnvVars {
     fn is_empty(&self) -> bool {
         self.strict.is_empty() && self.unusable.is_empty()
+    }
+
+    /// The value of `name`, in either map.
+    fn get(&self, name: &str) -> Option<&VarValue> {
+        match StrictVarName::try_new(name) {
+            Ok(strict) => self.strict.get(&strict),
+            Err(_) => self.unusable.get(name),
+        }
+    }
+
+    /// Sets `name` to `value`, in the map its shape picks.
+    fn insert(&mut self, name: String, value: VarValue) {
+        match StrictVarName::try_new(name.clone()) {
+            Ok(strict) => {
+                self.strict.insert(strict, value);
+            }
+            Err(_) => {
+                self.unusable.insert(name, value);
+            }
+        }
     }
 }
 
@@ -172,14 +237,7 @@ impl<'de> serde::Deserialize<'de> for EnvVars {
         let table = BTreeMap::<String, VarValue>::deserialize(deserializer)?;
         let mut vars = Self::default();
         for (name, value) in table {
-            match StrictVarName::try_new(name.clone()) {
-                Ok(strict) => {
-                    vars.strict.insert(strict, value);
-                }
-                Err(_) => {
-                    vars.unusable.insert(name, value);
-                }
-            }
+            vars.insert(name, value);
         }
         Ok(vars)
     }
@@ -357,6 +415,26 @@ impl Loadout {
         self.file.loadout_mode.is_some()
     }
 
+    /// The `trusted_cas` items, as the file writes them.
+    #[must_use]
+    pub fn trusted_cas(&self) -> &[toml::Value] {
+        &self.file.trusted_cas
+    }
+
+    /// Append a `trusted_cas` item, a table with one of `keychain`, `file`
+    /// or `pem`.
+    #[must_use]
+    pub fn with_trusted_ca(mut self, item: toml::Value) -> Self {
+        self.file.trusted_cas.push(item);
+        self
+    }
+
+    /// The file's `infrastructure_cas` value, which no loadout may set.
+    #[must_use]
+    pub fn infrastructure_cas(&self) -> Option<&toml::Value> {
+        self.file.infrastructure_cas.as_ref()
+    }
+
     /// Packages this loadout requires.
     #[must_use]
     pub fn packages(&self) -> &[String] {
@@ -370,15 +448,78 @@ impl Loadout {
         &self.file.env_vars.strict
     }
 
-    /// The retired variable keys, `vars` and `vars_lenient`, that the file
-    /// still sets. The expansion refuses each one (BOX-206).
+    /// The variable keys of a 0.7 loadout file, `vars` and `vars_lenient`,
+    /// that the file still sets and that are not read as `env_vars` yet.
     pub fn retired_var_keys(&self) -> impl Iterator<Item = &'static str> {
+        self.legacy_var_keys().into_iter().map(LegacyVarKey::key)
+    }
+
+    /// [`Self::retired_var_keys`], as [`LegacyVarKey`]s.
+    #[must_use]
+    pub fn legacy_var_keys(&self) -> Vec<LegacyVarKey> {
         [
-            ("vars", self.file.vars.is_some()),
-            ("vars_lenient", self.file.vars_lenient.is_some()),
+            (LegacyVarKey::Vars, self.file.vars.is_some()),
+            (LegacyVarKey::VarsLenient, self.file.vars_lenient.is_some()),
         ]
         .into_iter()
         .filter_map(|(key, set)| set.then_some(key))
+        .collect()
+    }
+
+    /// Reads the `[vars]` table and the `[[vars_lenient]]` array of a 0.7
+    /// loadout file into its `env_vars`, and returns the keys it read, in
+    /// that order. A name that `env_vars` or an earlier key already sets
+    /// to the same value is read once. A name that is not POSIX-shaped is
+    /// kept as `env_vars` keeps one, so the expansion refuses it (BOX-207).
+    ///
+    /// # Errors
+    ///
+    /// [`LegacyVarSetTwice`] when two of the tables set one name to two
+    /// different values. The loadout is left as it was.
+    pub fn read_legacy_var_keys(&mut self) -> Result<Vec<LegacyVarKey>, LegacyVarSetTwice> {
+        let keys = self.legacy_var_keys();
+        if keys.is_empty() {
+            return Ok(keys);
+        }
+        let mut env_vars = self.file.env_vars.clone();
+        let mut set_by: BTreeMap<String, Option<LegacyVarKey>> = env_vars
+            .strict
+            .keys()
+            .map(|n| n.as_ref().to_owned())
+            .chain(env_vars.unusable.keys().cloned())
+            .map(|n| (n, None))
+            .collect();
+        let vars = self
+            .file
+            .vars
+            .iter()
+            .flatten()
+            .map(|(n, v)| (LegacyVarKey::Vars, n.as_ref().to_owned(), v.clone()));
+        let lenient = self.file.vars_lenient.iter().flatten().map(|e| {
+            (
+                LegacyVarKey::VarsLenient,
+                e.name().as_ref().to_owned(),
+                e.value().clone(),
+            )
+        });
+        for (key, name, value) in vars.chain(lenient) {
+            if let Some(first) = set_by.get(&name) {
+                if env_vars.get(&name) == Some(&value) {
+                    continue;
+                }
+                return Err(LegacyVarSetTwice {
+                    name,
+                    first: *first,
+                    second: key,
+                });
+            }
+            set_by.insert(name.clone(), Some(key));
+            env_vars.insert(name, value);
+        }
+        self.file.env_vars = env_vars;
+        self.file.vars = None;
+        self.file.vars_lenient = None;
+        Ok(keys)
     }
 
     /// The file this loadout was read from. `None` for a loadout that no
@@ -598,6 +739,44 @@ mod tests {
         }
     }
 
+    // A loadout's `trusted_cas` items are kept as written, and reach the
+    // table the expansion reads. `infrastructure_cas` is kept too, so the
+    // expansion refuses it rather than drop it.
+    #[test]
+    fn loader_keeps_trusted_cas_and_infrastructure_cas() {
+        let bare = toml::from_str::<Loadout>(r#"name = "d""#).unwrap();
+        assert!(bare.trusted_cas().is_empty());
+        assert!(bare.infrastructure_cas().is_none());
+        let table = toml::Table::try_from(&bare).unwrap();
+        assert!(!table.contains_key("trusted_cas"), "{table:?}");
+        assert!(!table.contains_key("infrastructure_cas"), "{table:?}");
+
+        let l: Loadout = toml::from_str(indoc::indoc! {r#"
+            name = "d"
+            trusted_cas = [{ keychain = "Corp Root" }, { file = "ca.pem" }]
+            infrastructure_cas = [{ pem = "x" }]
+        "#})
+        .unwrap();
+        assert_eq!(l.trusted_cas().len(), 2);
+        assert_eq!(
+            l.trusted_cas()[0]
+                .get("keychain")
+                .and_then(toml::Value::as_str),
+            Some("Corp Root")
+        );
+        assert!(l.infrastructure_cas().is_some());
+        let table = toml::Table::try_from(&l).unwrap();
+        assert_eq!(
+            table.get("trusted_cas"),
+            Some(&toml::Value::Array(l.trusted_cas().to_vec()))
+        );
+        assert!(table.contains_key("infrastructure_cas"));
+
+        let built = Loadout::new(LoadoutName::try_new("e").unwrap())
+            .with_trusted_ca(l.trusted_cas()[1].clone());
+        assert_eq!(built.trusted_cas(), &l.trusted_cas()[1..]);
+    }
+
     /// `follow_symlinks` is optional: omitted → `None`, explicit
     /// bool → `Some(bool)`. Round-trip verifies the field is
     /// exposed to the composer without leaking into the wire form
@@ -701,7 +880,7 @@ mod tests {
         assert!(!table.contains_key("vars"));
 
         // A file that still sets `vars` or `vars_lenient` parses, and keeps
-        // both keys raw for the expansion to refuse.
+        // both keys until they are read as `env_vars` (#3971).
         let retired: LoadoutFile = toml::from_str(
             "[vars]\nEDITOR = \"vi\"\n[[vars_lenient]]\nname = \"my.var\"\nvalue = \"1\"\n",
         )
@@ -719,6 +898,88 @@ mod tests {
         assert_eq!(l.path(), None);
         let l = l.with_path("/loadouts/old.toml");
         assert_eq!(l.path(), Some(std::path::Path::new("/loadouts/old.toml")));
+    }
+
+    // #3971: a 0.7 loadout file's `[vars]` and `[[vars_lenient]]`, written
+    // as 0.7 wrote them, read into `env_vars`. A name set twice to one
+    // value reads once. Two values for one name are refused, and the
+    // loadout is left as it was.
+    #[test]
+    fn legacy_var_keys_read_as_env_vars() {
+        let src = indoc::indoc! {r#"
+            packages = ["helix"]
+
+            [vars]
+            EDITOR = "hx"
+            LANG = { inherit = true, default = "C" }
+
+            [[vars_lenient]]
+            name = "my.var"
+            value = "1"
+
+            [[vars_lenient]]
+            name = "PAGER"
+            value = "less"
+        "#};
+        let file: LoadoutFile = toml::from_str(src).unwrap();
+        let mut l = file.into_loadout(LoadoutName::try_new("dev").unwrap());
+        assert_eq!(
+            l.read_legacy_var_keys().unwrap(),
+            [LegacyVarKey::Vars, LegacyVarKey::VarsLenient]
+        );
+        let names: Vec<&str> = l.vars().keys().map(AsRef::as_ref).collect();
+        assert_eq!(names, ["EDITOR", "LANG", "PAGER"]);
+        assert_eq!(
+            l.vars()[&StrictVarName::try_new("LANG").unwrap()],
+            VarValue::inherit_with_default("C")
+        );
+        assert_eq!(l.retired_var_keys().count(), 0, "read once");
+        let table = toml::Table::try_from(&l).unwrap();
+        assert!(!table.contains_key("vars") && !table.contains_key("vars_lenient"));
+        // The name that is not POSIX-shaped stays for the expansion to
+        // refuse (BOX-207).
+        let written: Vec<&String> = table["env_vars"].as_table().unwrap().keys().collect();
+        assert_eq!(written, ["EDITOR", "LANG", "PAGER", "my.var"]);
+        assert_eq!(l.read_legacy_var_keys().unwrap(), [], "nothing left");
+
+        // One name in `env_vars` and in `vars`, with one value.
+        let same = "[env_vars]\nEDITOR = \"hx\"\n[vars]\nEDITOR = \"hx\"\n";
+        let mut l = toml::from_str::<LoadoutFile>(same)
+            .unwrap()
+            .into_loadout(LoadoutName::try_new("dev").unwrap());
+        assert_eq!(l.read_legacy_var_keys().unwrap(), [LegacyVarKey::Vars]);
+        assert_eq!(l.vars().len(), 1);
+
+        // Two values for one name.
+        for (src, first, second) in [
+            (
+                "[env_vars]\nEDITOR = \"hx\"\n[vars]\nEDITOR = \"vi\"\n",
+                None,
+                LegacyVarKey::Vars,
+            ),
+            (
+                "[vars]\nEDITOR = \"hx\"\n[[vars_lenient]]\nname = \"EDITOR\"\nvalue = \"vi\"\n",
+                Some(LegacyVarKey::Vars),
+                LegacyVarKey::VarsLenient,
+            ),
+        ] {
+            let mut l = toml::from_str::<LoadoutFile>(src)
+                .unwrap()
+                .into_loadout(LoadoutName::try_new("dev").unwrap());
+            assert_eq!(
+                l.read_legacy_var_keys().unwrap_err(),
+                LegacyVarSetTwice {
+                    name: "EDITOR".to_owned(),
+                    first,
+                    second,
+                }
+            );
+            assert!(l.retired_var_keys().count() > 0, "left as it was");
+        }
+
+        // A `[vars]` name that 0.7 refused is refused as 0.7 refused it.
+        let refused: Result<LoadoutFile, _> = toml::from_str("[vars]\n\"my.var\" = \"1\"\n");
+        refused.expect_err("0.7 refused a name that is not POSIX-shaped in `[vars]`");
     }
 
     /// A loadout file carries no identity of its own: it parses

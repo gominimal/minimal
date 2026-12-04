@@ -63,9 +63,9 @@ jobs:
                         - "crates/rcache/**"
                         # `sessions`, renamed `boxes`; the old path is gone.
                         - "crates/boxes/**"
-                        # The rule: this filter lists every crate that has an
-                        # `expect <crate> <n>` line in scripts/kani.sh (boxes,
-                        # rcache, mlog, minvmd, bep today). A crate that gains a
+                        # The rule: this filter lists every crate that
+                        # scripts/kani-harnesses.txt names (boxes, rcache,
+                        # mlog, minvmd, bep today). A crate that gains a
                         # harness gets a path here in the same change, or a PR
                         # touching only that crate merges with its proofs
                         # unrun, as mlog and minvmd once did (#3117).
@@ -86,6 +86,7 @@ jobs:
                         - ".github/workflows/ci-kani.yml"
                         - ".github/actions/setup-kani/**"
                         - "justfile"
+                        - "scripts/kani-harnesses.txt"
                         - "Cargo.toml"
                         - "Cargo.lock"
                         - "scripts/kani.sh"
@@ -117,7 +118,7 @@ jobs:
               run: ./scripts/kani.sh
 
     # The network kernel's default set, as scripts/kani-netcore-harnesses.txt
-    # names it (104 harnesses), four at a time
+    # names it, four at a time
     # (scripts/kani.sh). Beside the job above, not after it.
     kani-netcore:
         needs: [changes]

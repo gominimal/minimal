@@ -119,6 +119,18 @@ pub enum Error {
         /// Whether `file` is the project's `minimal.toml`.
         in_project_file: bool,
     },
+    /// One layer sets one variable in two of its variable tables, one of
+    /// them a 0.7 key that this release reads as `env_vars`, with two
+    /// different values (BOX-206). Carries the variable, the layer's table
+    /// (`None` for the top level of a loadout file), the file, and the two
+    /// keys. Exits 3.
+    VarSetTwice {
+        name: String,
+        table: Option<String>,
+        file: String,
+        first: &'static str,
+        second: &'static str,
+    },
     /// An `env_vars` table sets a variable whose name is not POSIX-shaped
     /// (BOX-207). Carries the name, the table (`None` for the top level of
     /// a loadout file) and the file. Exits 3.
@@ -136,10 +148,59 @@ pub enum Error {
         path: String,
         layer: String,
     },
+    /// A `[[file_exports]]` path has a component named `.git`, in any
+    /// letter case (BOX-234). Carries the path and the layer that set it,
+    /// as the message names it. Exits 3.
+    ExportIntoGitDir {
+        path: String,
+        layer: String,
+    },
     /// `[project] name` is not a DNS label (BOX-216). Carries the value as
     /// written. The name is never converted. Exits 3.
     InvalidProjectName {
         value: String,
+    },
+    /// A layer sets `infrastructure_cas`, which only the box's provider
+    /// adds. Carries the layer, as the message names it. Exits 3.
+    InfrastructureCasSet {
+        layer: String,
+        /// Whether `layer` is a table of the project's `minimal.toml`.
+        in_project_file: bool,
+    },
+    /// A Box Type's defaults or the command line sets `trusted_cas`, which
+    /// only minimal.toml, a loadout and config.toml add to. Carries the
+    /// layer, as the message names it. Exits 3.
+    TrustedCasNotHere {
+        layer: String,
+        /// Whether `layer` is a table of the project's `minimal.toml`.
+        in_project_file: bool,
+    },
+    /// An item of a layer's `trusted_cas` is refused. Carries the layer, as
+    /// the message names it, the item's 1-based position in the layer's
+    /// list and the problem. Exits 3.
+    TrustedCaRefused {
+        layer: String,
+        item: usize,
+        problem: Box<TrustedCaProblem>,
+        /// Whether `layer` is a table of the project's `minimal.toml`.
+        in_project_file: bool,
+    },
+}
+
+/// What is wrong with one item of a layer's `trusted_cas`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustedCaProblem {
+    /// The item is not a table with exactly one of `keychain`, `file` or
+    /// `pem`, set to a string. Carries what it is instead.
+    Item(String),
+    /// The item's source cannot be read. Carries the source, as the message
+    /// names it, and why.
+    Unread { source: String, why: String },
+    /// The source holds something that is not a CA certificate within its
+    /// validity. Carries the source, as the message names it.
+    Invalid {
+        source: String,
+        problem: crate::trusted_ca::CaProblem,
     },
 }
 
@@ -237,9 +298,14 @@ impl Error {
             | Error::BoxType(_)
             | Error::LoadoutVarConflict { .. }
             | Error::RetiredVarKey { .. }
+            | Error::VarSetTwice { .. }
             | Error::InvalidVarName { .. }
             | Error::ExportOutsideProject { .. }
-            | Error::InvalidProjectName { .. } => Some(3),
+            | Error::ExportIntoGitDir { .. }
+            | Error::InvalidProjectName { .. }
+            | Error::InfrastructureCasSet { .. }
+            | Error::TrustedCasNotHere { .. }
+            | Error::TrustedCaRefused { .. } => Some(3),
             _ => None,
         }
     }
@@ -256,6 +322,8 @@ impl Error {
             Error::LoadoutSetsLoadoutMode { .. }
             | Error::NamedLoadoutOnSealedBox { .. }
             | Error::LoadoutVarConflict { .. } => false,
+            Error::VarSetTwice { table, .. } => table.is_some(),
+            Error::LegacyTable { legacy, .. } => legacy.is_in_project_file(),
             Error::RetiredVarKey {
                 in_project_file, ..
             }
@@ -263,6 +331,15 @@ impl Error {
                 in_project_file, ..
             }
             | Error::InvalidSpecKey {
+                in_project_file, ..
+            }
+            | Error::InfrastructureCasSet {
+                in_project_file, ..
+            }
+            | Error::TrustedCasNotHere {
+                in_project_file, ..
+            }
+            | Error::TrustedCaRefused {
                 in_project_file, ..
             } => *in_project_file,
             _ => true,
@@ -405,9 +482,10 @@ impl fmt::Display for Error {
                 ),
             },
             Error::LegacyTable { path, legacy } => {
-                match path {
-                    Some(path) => write!(f, "{}: ", path.display())?,
-                    None => write!(f, "minimal.toml: ")?,
+                match (path, legacy.other_file()) {
+                    (Some(path), _) => write!(f, "{}: ", path.display())?,
+                    (None, Some(file)) => write!(f, "{}: ", sentence_start(file))?,
+                    (None, None) => write!(f, "minimal.toml: ")?,
                 }
                 write!(
                     f,
@@ -527,6 +605,32 @@ impl fmt::Display for Error {
                      read. Move its variables to an `[env_vars]` table in that file."
                 ),
             },
+            Error::VarSetTwice {
+                name,
+                table,
+                file,
+                first,
+                second,
+            } => {
+                match table {
+                    Some(table) => write!(f, "{table} in {file} sets ")?,
+                    None => write!(f, "{} sets ", sentence_start(file))?,
+                }
+                if first == second {
+                    // One `vars_lenient` list names the variable twice.
+                    write!(
+                        f,
+                        "the variable `{name}` twice in `{second}`, with two different \
+                         values. Keep one of them."
+                    )
+                } else {
+                    write!(
+                        f,
+                        "the variable `{name}` in `{first}` and in `{second}`, \
+                         with two different values. Remove `{name}` from `{second}`."
+                    )
+                }
+            }
             Error::InvalidVarName {
                 name, table, file, ..
             } => {
@@ -551,12 +655,59 @@ impl fmt::Display for Error {
                  that holds minimal.toml or names that folder itself. Give \
                  the path of a file or folder inside that folder."
             ),
+            Error::ExportIntoGitDir { path, layer } => write!(
+                f,
+                "{layer} exports `{path}`, which is inside a .git folder. \
+                 An export never writes into a .git folder. Give the path of \
+                 a file or folder outside every .git folder."
+            ),
             Error::InvalidProjectName { value } => write!(
                 f,
                 "[project] name = {value:?} in minimal.toml is not a DNS label. \
                  A DNS label holds 1 to 63 ASCII letters, digits and `-`, with \
                  no `-` at either end. Change [project] name to a DNS label."
             ),
+            Error::InfrastructureCasSet { layer, .. } => write!(
+                f,
+                "{layer} sets `infrastructure_cas`. `infrastructure_cas` is \
+                 added by the box's provider; no minimal.toml, loadout or \
+                 configuration may set it. Remove the key. To have the box \
+                 trust a CA, list it in `trusted_cas`."
+            ),
+            Error::TrustedCasNotHere { layer, .. } => write!(
+                f,
+                "{layer} sets `trusted_cas`. Only minimal.toml, a loadout and \
+                 config.toml add trusted CAs. Remove the key, and list the CA \
+                 in one of those."
+            ),
+            Error::TrustedCaRefused {
+                layer,
+                item,
+                problem,
+                ..
+            } => match &**problem {
+                TrustedCaProblem::Item(what) => write!(
+                    f,
+                    "Item {item} of `trusted_cas` in {layer} {}. Write the \
+                     item as one of `{{ keychain = \"<name>\" }}`, \
+                     `{{ file = \"<path>\" }}` or `{{ pem = \"<text>\" }}`.",
+                    crate::trusted_ca::shown_text(what)
+                ),
+                TrustedCaProblem::Unread { source, why } => write!(
+                    f,
+                    "{layer} trusts {source} in `trusted_cas`, which cannot be \
+                     read: {}. Fix the item or remove it.",
+                    // The reason can hold a path, which can hold any
+                    // character.
+                    crate::trusted_ca::shown_text(why)
+                ),
+                TrustedCaProblem::Invalid { source, problem } => write!(
+                    f,
+                    "{layer} trusts {source} in `trusted_cas`, but {problem}. \
+                     Each item must hold only CA certificates that are valid \
+                     now. Fix the item or remove it."
+                ),
+            },
         }
     }
 }
@@ -589,9 +740,14 @@ impl std::error::Error for Error {
             Error::BoxType(_) => None,
             Error::LoadoutVarConflict { .. } => None,
             Error::RetiredVarKey { .. } => None,
+            Error::VarSetTwice { .. } => None,
             Error::InvalidVarName { .. } => None,
             Error::ExportOutsideProject { .. } => None,
+            Error::ExportIntoGitDir { .. } => None,
             Error::InvalidProjectName { .. } => None,
+            Error::InfrastructureCasSet { .. } => None,
+            Error::TrustedCasNotHere { .. } => None,
+            Error::TrustedCaRefused { .. } => None,
         }
     }
 }
