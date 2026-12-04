@@ -3152,6 +3152,18 @@ fn stop_command(vm: &str) -> String {
     }
 }
 
+/// The command that starts the VM named `vm` again with its answerer
+/// pinned to `<port>`: `MINVMD_ZONE_ANSWERER_PORT=<port> minvmd run
+/// --detach` for the default VM, with `--vm <vm>` before `run` for a
+/// named one.
+fn pinned_start_command(vm: &str) -> String {
+    if vm == paths::DEFAULT_VM_NAME {
+        format!("{ANSWERER_PORT_ENV}=<port> minvmd run --detach")
+    } else {
+        format!("{ANSWERER_PORT_ENV}=<port> minvmd --vm {vm} run --detach")
+    }
+}
+
 /// The host directory of the native daemon `pid`: the
 /// `providers/local-minimald<N>` directory whose `minimald.lock` it holds
 /// open for its whole life. Read from its open files on Linux; `None` where
@@ -3245,10 +3257,11 @@ fn holder_error(port: u16, holder: Option<(u32, String)>, stop: Option<&str>) ->
     // The other remedy for a native holder: move this VM's answerer off the
     // port instead, leaving that daemon and its boxes running.
     let pin = || {
-        let vm_stop = stop_command(crate::state::vm_name());
+        let vm = crate::state::vm_name();
+        let (vm_stop, vm_start) = (stop_command(vm), pinned_start_command(vm));
         format!(
             "To leave that daemon running, stop this VM with `{vm_stop}` instead and start it \
-             again with {ANSWERER_PORT_ENV} set to a free port."
+             again with `{vm_start}`, where <port> is a free port."
         )
     };
     match (native, stop) {
@@ -8383,7 +8396,8 @@ mod tests {
                  in the VM can be given an address; run `min host stop local3` to stop that \
                  daemon and the boxes running on it, then try again. To leave that daemon \
                  running, stop this VM with `minvmd stop` instead and start it again with \
-                 MINVMD_ZONE_ANSWERER_PORT set to a free port."
+                 `MINVMD_ZONE_ANSWERER_PORT=<port> minvmd run --detach`, where <port> is a free \
+                 port."
             )
         );
         // Unknown: how to find the host to stop, and which daemons that
@@ -8399,12 +8413,21 @@ mod tests {
                  run `min host stop <host>` to stop that daemon and the boxes running on it, then \
                  try again. A daemon that another user or another Minimal directory runs is not \
                  listed: stop it from there. To leave that daemon running, stop this VM with \
-                 `minvmd stop` instead and start it again with MINVMD_ZONE_ANSWERER_PORT set to a \
-                 free port."
+                 `minvmd stop` instead and start it again with \
+                 `MINVMD_ZONE_ANSWERER_PORT=<port> minvmd run --detach`, where <port> is a free \
+                 port."
             )
         );
         assert_eq!(stop_command("default"), "minvmd stop");
         assert_eq!(stop_command("work"), "minvmd --vm work stop");
+        assert_eq!(
+            pinned_start_command("default"),
+            "MINVMD_ZONE_ANSWERER_PORT=<port> minvmd run --detach"
+        );
+        assert_eq!(
+            pinned_start_command("work"),
+            "MINVMD_ZONE_ANSWERER_PORT=<port> minvmd --vm work run --detach"
+        );
         drop(squatter);
     }
 
