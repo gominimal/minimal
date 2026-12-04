@@ -1821,9 +1821,11 @@ mod kani_proofs {
         let r = any_redemption();
         let decision = decide(&r);
         if matches!(r.unsealed, Unsealed::Undecryptable) {
+            kani::cover!(true);
             assert_eq!(decision, Decision::Refuse(Check::Undecryptable));
         }
         if matches!(decision, Decision::Admit { .. }) {
+            kani::cover!(true);
             assert!(matches!(r.unsealed, Unsealed::Opened { .. }));
         }
     }
@@ -1836,6 +1838,7 @@ mod kani_proofs {
         let r = any_redemption();
         let decision = decide(&r);
         if matches!(r.unsealed, Unsealed::OtherBox) {
+            kani::cover!(true);
             let check = if matches!(r.attribution, Attribution::NoLiveBox) {
                 Check::NoLiveBox
             } else {
@@ -1849,8 +1852,14 @@ mod kani_proofs {
             };
             match r.attribution {
                 Attribution::NoLiveBox => panic!("admitted from no live box"),
-                Attribution::OwnIp(sender) => assert_eq!(sender, box_id),
-                Attribution::HostIpCohort => assert!(r.named_box_in_cohort),
+                Attribution::OwnIp(sender) => {
+                    kani::cover!(true);
+                    assert_eq!(sender, box_id);
+                }
+                Attribution::HostIpCohort => {
+                    kani::cover!(true);
+                    assert!(r.named_box_in_cohort);
+                }
             }
         }
     }
@@ -1863,11 +1872,13 @@ mod kani_proofs {
         let decision = decide(&r);
         match r.unsealed {
             Unsealed::Unbounded => {
+                kani::cover!(true);
                 assert_eq!(decision, Decision::Refuse(Check::UnboundedMember));
             }
             Unsealed::Opened { bounds, .. }
                 if bounds.mode.is_none() || bounds.breadth.is_none() =>
             {
+                kani::cover!(true);
                 assert_eq!(decision, Decision::Refuse(Check::UnboundedMember));
             }
             _ => {}
@@ -1882,16 +1893,19 @@ mod kani_proofs {
         let r = any_redemption();
         let decision = decide(&r);
         if matches!(decision, Decision::Admit { .. }) {
+            kani::cover!(true);
             assert!(r.bound_set.contains(&r.authority));
             assert!(r.handle.authorities.contains(&r.authority));
             assert!(r.current_set.contains(&r.authority));
         }
         if decision == Decision::Refuse(Check::OutsideBoundSet) {
+            kani::cover!(true);
             assert!(
                 !r.bound_set.contains(&r.authority) || !r.handle.authorities.contains(&r.authority)
             );
         }
         if decision == Decision::Refuse(Check::OutsideCurrentSet) {
+            kani::cover!(true);
             assert!(!r.current_set.contains(&r.authority));
         }
     }
@@ -1904,6 +1918,7 @@ mod kani_proofs {
         let r = any_redemption();
         let decision = decide(&r);
         if matches!(decision, Decision::Admit { .. }) {
+            kani::cover!(true);
             let Unsealed::Opened { box_id, expiry, .. } = r.unsealed else {
                 panic!("admitted a value that did not open");
             };
@@ -1912,12 +1927,16 @@ mod kani_proofs {
         }
         if decision == Decision::Refuse(Check::Expired) {
             match r.unsealed {
-                Unsealed::Expired => {}
-                Unsealed::Opened { expiry, .. } => assert!(r.now >= expiry),
+                Unsealed::Expired => kani::cover!(true),
+                Unsealed::Opened { expiry, .. } => {
+                    kani::cover!(true);
+                    assert!(r.now >= expiry);
+                }
                 _ => panic!("refused as expired with no expiry"),
             }
         }
         if decision == Decision::Refuse(Check::Revoked) {
+            kani::cover!(true);
             let Unsealed::Opened { box_id, .. } = r.unsealed else {
                 panic!("refused as revoked with no box id");
             };
@@ -1936,9 +1955,11 @@ mod kani_proofs {
         let credentialed = r.current_set.iter().any(|a| a.host == r.authority.host);
         let declared = r.current_set.contains(&r.authority);
         if matches!(decision, Decision::Admit { .. }) {
+            kani::cover!(true);
             assert!(declared);
         }
         if decision == Decision::Refuse(Check::OffPort) {
+            kani::cover!(true);
             assert!(credentialed && !declared);
         }
     }
@@ -1951,9 +1972,11 @@ mod kani_proofs {
         let r = any_redemption();
         let decision = decide(&r);
         if matches!(decision, Decision::Admit { .. }) {
+            kani::cover!(true);
             assert!(r.egress.contains(&r.authority));
         }
         if decision == Decision::Refuse(Check::OutsideDeclaredEgress) {
+            kani::cover!(true);
             assert!(!r.egress.contains(&r.authority));
         }
         let plain = Plain {
@@ -1962,11 +1985,18 @@ mod kani_proofs {
             egress: r.egress,
         };
         match decide_plain(&plain) {
-            Ok(()) => assert!(plain.egress.contains(&plain.authority)),
+            Ok(()) => {
+                kani::cover!(true);
+                assert!(plain.egress.contains(&plain.authority));
+            }
             Err(Check::OutsideDeclaredEgress) => {
+                kani::cover!(true);
                 assert!(!plain.egress.contains(&plain.authority));
             }
-            Err(check) => assert_eq!(check, Check::HostMismatch),
+            Err(check) => {
+                kani::cover!(true);
+                assert_eq!(check, Check::HostMismatch);
+            }
         }
     }
 
@@ -1980,6 +2010,7 @@ mod kani_proofs {
         let pinned = r.request.host == Some(r.authority)
             && (r.request.target.is_none() || r.request.target == Some(r.authority));
         if matches!(decide(&r), Decision::Admit { .. }) {
+            kani::cover!(true);
             assert!(pinned);
         }
         let plain = Plain {
@@ -1988,6 +2019,7 @@ mod kani_proofs {
             egress: r.egress,
         };
         if decide_plain(&plain).is_ok() {
+            kani::cover!(true);
             assert!(pinned);
         }
     }
@@ -2014,9 +2046,11 @@ mod kani_proofs {
         let decision = decide(&r);
         let valid = handle_valid(&r.handle, r.now);
         if matches!(decision, Decision::Admit { .. }) {
+            kani::cover!(true);
             assert!(valid);
         }
         if decision == Decision::Refuse(Check::StoreHandleInvalid) {
+            kani::cover!(true);
             assert!(!valid);
         }
     }
@@ -2054,6 +2088,7 @@ mod kani_proofs {
             }
             _ => false,
         };
+        kani::cover!(all_pass);
         assert_eq!(matches!(decision, Decision::Admit { .. }), all_pass);
     }
 }

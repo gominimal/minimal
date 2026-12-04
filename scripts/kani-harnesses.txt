@@ -1,0 +1,45 @@
+# The Kani harnesses of the default lane's crates: <crate> <cover> <name>.
+# cover: `cover` when the harness prints a cover summary, `-` when it has none.
+# The lane fails unless `cargo kani list` names exactly these harnesses for each crate,
+# each verifies, and each `cover` harness reports every cover property satisfied.
+bep - audit::kani_proofs::kani_audit_chain_detects_edit
+bep - audit::kani_proofs::kani_carried_hash_reads_the_field
+bep cover redeem::kani_proofs::kani_redeem_admits_iff_all_checks_pass
+bep cover redeem::kani_proofs::kani_redeem_enforces_port_discipline
+bep cover redeem::kani_proofs::kani_redeem_pins_request_authority
+bep cover redeem::kani_proofs::kani_redeem_refuses_expired_or_revoked
+bep cover redeem::kani_proofs::kani_redeem_refuses_invalid_store_handle
+bep cover redeem::kani_proofs::kani_redeem_refuses_misattributed
+bep cover redeem::kani_proofs::kani_redeem_refuses_unbounded_member
+bep cover redeem::kani_proofs::kani_redeem_refuses_undecryptable
+bep cover redeem::kani_proofs::kani_redeem_requires_authority_in_both_sets
+bep cover redeem::kani_proofs::kani_redeem_requires_egress_admission
+boxes - core::egress::kani_proofs::kani_frame_verdict_admits_nothing_undeclared
+boxes - core::policy::kani_proofs::allowed_is_identity
+boxes - core::policy::kani_proofs::combine_is_associative
+boxes - core::policy::kani_proofs::combine_is_commutative
+boxes - core::policy::kani_proofs::combine_is_idempotent
+boxes - core::policy::kani_proofs::combine_is_max_by_severity
+boxes - core::policy::kani_proofs::denied_is_absorbing
+boxes - core::record::kani_proofs::restart_reaps_only_pending_or_materializing
+boxes - core::record::kani_proofs::state_is_exactly_one
+boxes - core::switch_request::kani_proofs::kani_switch_request_applied_iff_table_admits
+boxes cover core::egress::kani_proofs::kani_rebinding_intersection_admits_no_denied_address
+boxes cover core::loopback::kani_proofs::kani_loopback_alloc_injective
+minvmd cover vm::kani_proofs::a_filter_at_the_budget_is_forwarded_or_skipped_whole
+minvmd cover vm::kani_proofs::boot_byte_is_printable_ascii_without_a_quote
+minvmd cover vm::kani_proofs::guest_env_tokens_cross_all_or_none
+minvmd cover vm::kani_proofs::the_budget_leaves_libkrun_its_reserve
+minvmd cover vm::kani_proofs::token_fault_names_the_first_byte_outside_the_alphabet
+mlog - otel::spool::kani_proofs::prune_plan_one_file
+mlog - otel::spool::kani_proofs::prune_plan_three_files
+mlog - otel::spool::kani_proofs::prune_plan_two_files
+mlog - otel::switches::kani_proofs::a_disabled_sdk_spools_nothing
+mlog cover otel::switches::kani_proofs::a_prefixed_endpoint_never_carries_plain_headers
+mlog cover otel::switches::kani_proofs::a_prefixed_endpoint_wins
+mlog cover otel::switches::kani_proofs::an_enabled_signal_goes_to_the_nearest_endpoint
+mlog cover otel::switches::kani_proofs::nothing_is_exported_without_the_opt_in
+mlog cover otel::switches::kani_proofs::the_spool_follows_its_switches
+rcache - index_file::kani_proofs::nonzero_flags_always_rejected
+rcache - index_file::kani_proofs::record_roundtrip_is_exact
+rcache cover index_file::kani_proofs::read_record_never_panics
