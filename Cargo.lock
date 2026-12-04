@@ -1125,6 +1125,7 @@ dependencies = [
  "jaq-all",
  "libc",
  "lzma-rs",
+ "lzma-rust2",
  "nickel-lang-core",
  "ot",
  "rand 0.10.3",
@@ -3917,6 +3918,15 @@ checksum = "297e814c836ae64db86b36cf2a557ba54368d03f6afcd7d947c266692f71115e"
 dependencies = [
  "byteorder",
  "crc",
+]
+
+[[package]]
+name = "lzma-rust2"
+version = "0.26.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c7861572250348d13073a9035c6a83f3e583ec9a76a65ce92f338fe1107d8f5"
+dependencies = [
+ "sha2 0.11.1",
 ]
 
 [[package]]

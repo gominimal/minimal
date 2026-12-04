@@ -248,15 +248,45 @@ pub fn extract_compressed_tar<R: Read>(
     dest_dir: &Path,
     strip_prefix: Option<&String>,
 ) -> Result<(), ArchiveError> {
+    extract_compressed_tar_with(reader, compression, dest_dir, strip_prefix, exp::config())
+}
+
+/// [`extract_compressed_tar`] with the hydrate A/B experiment settings given
+/// explicitly instead of read from the environment. EXPERIMENT ONLY
+/// (exp/hydrate-extract-ab, minimal#1192): with [`exp::Config::default`] this
+/// is exactly `extract_compressed_tar` as it was before the experiment.
+pub fn extract_compressed_tar_with<R: Read>(
+    reader: R,
+    compression: Compression,
+    dest_dir: &Path,
+    strip_prefix: Option<&String>,
+    cfg: exp::Config,
+) -> Result<(), ArchiveError> {
+    let sync = cfg.sync;
     match compression {
-        Compression::None => extract_tar_impl(reader, dest_dir, strip_prefix),
+        Compression::None => extract_tar_impl(reader, dest_dir, strip_prefix, sync),
         Compression::Gzip => {
             let decoder = flate2::read::GzDecoder::new(reader);
-            extract_tar_impl(decoder, dest_dir, strip_prefix)
+            extract_tar_impl(decoder, dest_dir, strip_prefix, sync)
         }
         Compression::Zstd => {
             let decoder = zstd::Decoder::new(reader)?;
-            extract_tar_impl(decoder, dest_dir, strip_prefix)
+            extract_tar_impl(decoder, dest_dir, strip_prefix, sync)
+        }
+        Compression::Xz if cfg.xz == exp::XzDecoder::LzmaRust2 => {
+            // Streaming, like the gzip/zstd/bz2 arms: the decoder feeds the
+            // tar reader directly, so there is no tempfile and disk use is
+            // bounded by what the tar unpacks (no decompressed-size cap
+            // needed). Panics are contained the same way as the lzma_rs arm.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let decoder = lzma_rust2::XzReader::new(std::io::BufReader::new(reader), true);
+                extract_tar_impl(decoder, dest_dir, strip_prefix, sync)
+            }))
+            .unwrap_or_else(|_| {
+                Err(ArchiveError::CompressionError(
+                    "xz decoder panicked on malformed input".to_string(),
+                ))
+            })
         }
         Compression::Xz => {
             // The gzip/zstd/bz2 arms hand a streaming decoder straight to the
@@ -294,13 +324,19 @@ pub fn extract_compressed_tar<R: Read>(
             res?;
             let mut decomp_buf = decomp_buf.into_inner();
             std::io::Seek::rewind(&mut decomp_buf)?;
-            extract_tar_impl(decomp_buf, dest_dir, strip_prefix)
+            extract_tar_impl(decomp_buf, dest_dir, strip_prefix, sync)
         }
         Compression::Bz2 => {
             let decoder = bzip2::read::BzDecoder::new(reader);
-            extract_tar_impl(decoder, dest_dir, strip_prefix)
+            extract_tar_impl(decoder, dest_dir, strip_prefix, sync)
         }
+    }?;
+    match sync {
+        exp::SyncMode::PerFile | exp::SyncMode::None => {}
+        exp::SyncMode::End => exp::sync_filesystem(dest_dir)?,
+        exp::SyncMode::EndFiles => exp::fsync_tree(dest_dir)?,
     }
+    Ok(())
 }
 
 /// Lexically resolves `.` and `..` in a relative path without touching the
@@ -341,6 +377,7 @@ fn extract_tar_impl<R: Read>(
     reader: R,
     dest_dir: &Path,
     strip_prefix: Option<&String>,
+    sync: exp::SyncMode,
 ) -> Result<(), ArchiveError> {
     let mut archive = tar::Archive::new(reader);
 
@@ -458,12 +495,180 @@ fn extract_tar_impl<R: Read>(
         // target was checked.
         #[expect(clippy::disallowed_methods)]
         if let tar::Unpacked::File(f) = entry.unpack(dest_dir.join(&safe_path))? {
-            f.sync_all()?;
+            if sync == exp::SyncMode::PerFile {
+                f.sync_all()?;
+            }
+            // Always close the file here: an fd left open on an executable
+            // makes a later exec of it fail with ETXTBSY.
             drop(f);
         };
     }
 
     Ok(())
+}
+
+/// EXPERIMENT ONLY (exp/hydrate-extract-ab, minimal#1192; never merge).
+///
+/// Runtime toggles for A/B testing source-tarball extraction. Each is read from
+/// the environment once per process. Unset means today's behaviour, so a build
+/// with nothing set extracts exactly as before.
+///
+/// - `MINIMAL_EXP_EXTRACT_SYNC`: `per_file` (default, `sync_all` after every
+///   file), `none`, `end` (one `syncfs(2)` of the destination's filesystem
+///   after the extract; a walk that fsyncs every file off Linux), or
+///   `end_files` (fsync every extracted file after the extract finishes).
+/// - `MINIMAL_EXP_XZ`: `lzma_rs` (default, one-shot decode into a tempfile)
+///   or `lzma_rust2` (streaming `XzReader` straight into the tar reader).
+/// - `MINIMAL_EXP_EXTRACT_BLOCKING`: `0` (default, extract inline in the
+///   async `SourceLoad`) or `1` (extract on tokio's blocking pool). Read by
+///   `op`'s `SourceLoad`, not by this module's extract functions.
+pub mod exp {
+    use std::path::Path;
+    use std::sync::OnceLock;
+
+    /// When extracted files are flushed to disk.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum SyncMode {
+        /// `sync_all` after each file (today's behaviour).
+        #[default]
+        PerFile,
+        /// Never.
+        None,
+        /// One `syncfs(2)` of the destination's filesystem at the end.
+        End,
+        /// fsync every extracted file at the end.
+        EndFiles,
+    }
+
+    /// Which xz decoder the `Compression::Xz` arm uses.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum XzDecoder {
+        /// `lzma_rs::xz_decompress` into a tempfile (today's behaviour).
+        #[default]
+        LzmaRs,
+        /// `lzma_rust2::XzReader`, streamed.
+        LzmaRust2,
+    }
+
+    /// The experiment's settings.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct Config {
+        pub sync: SyncMode,
+        pub xz: XzDecoder,
+        pub extract_blocking: bool,
+    }
+
+    pub const ENV_SYNC: &str = "MINIMAL_EXP_EXTRACT_SYNC";
+    pub const ENV_XZ: &str = "MINIMAL_EXP_XZ";
+    pub const ENV_BLOCKING: &str = "MINIMAL_EXP_EXTRACT_BLOCKING";
+
+    impl SyncMode {
+        pub fn parse(s: &str) -> Result<Self, String> {
+            match s {
+                "" | "per_file" => Ok(Self::PerFile),
+                "none" => Ok(Self::None),
+                "end" => Ok(Self::End),
+                "end_files" => Ok(Self::EndFiles),
+                other => Err(format!(
+                    "{ENV_SYNC}={other:?}: expected per_file, none, end or end_files"
+                )),
+            }
+        }
+
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::PerFile => "per_file",
+                Self::None => "none",
+                Self::End => "end",
+                Self::EndFiles => "end_files",
+            }
+        }
+    }
+
+    impl XzDecoder {
+        pub fn parse(s: &str) -> Result<Self, String> {
+            match s {
+                "" | "lzma_rs" => Ok(Self::LzmaRs),
+                "lzma_rust2" => Ok(Self::LzmaRust2),
+                other => Err(format!(
+                    "{ENV_XZ}={other:?}: expected lzma_rs or lzma_rust2"
+                )),
+            }
+        }
+
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::LzmaRs => "lzma_rs",
+                Self::LzmaRust2 => "lzma_rust2",
+            }
+        }
+    }
+
+    impl Config {
+        /// Reads the three variables. An unset or empty variable is its default;
+        /// anything unrecognised is an error, so a typo cannot silently measure
+        /// the baseline.
+        pub fn from_env() -> Result<Self, String> {
+            let var = |name: &str| std::env::var(name).unwrap_or_default();
+            let extract_blocking = match var(ENV_BLOCKING).as_str() {
+                "" | "0" => false,
+                "1" => true,
+                other => return Err(format!("{ENV_BLOCKING}={other:?}: expected 0 or 1")),
+            };
+            Ok(Self {
+                sync: SyncMode::parse(&var(ENV_SYNC))?,
+                xz: XzDecoder::parse(&var(ENV_XZ))?,
+                extract_blocking,
+            })
+        }
+    }
+
+    /// The process-wide settings, read once. An invalid value is logged and the
+    /// defaults (today's behaviour) are used.
+    pub fn config() -> Config {
+        static CONFIG: OnceLock<Config> = OnceLock::new();
+        *CONFIG.get_or_init(|| {
+            Config::from_env().unwrap_or_else(|error| {
+                tracing::warn!(%error, "ignoring invalid hydrate experiment setting; using defaults");
+                Config::default()
+            })
+        })
+    }
+
+    /// `syncfs(2)` on the filesystem holding `dir`: one flush for the whole
+    /// extract. It also flushes anything else dirty on that filesystem (other
+    /// extracts running at the same time), which is what a single end-of-extract
+    /// sync would cost in production too.
+    #[cfg(target_os = "linux")]
+    pub(super) fn sync_filesystem(dir: &Path) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let handle = std::fs::File::open(dir)?;
+        // SAFETY: `handle` owns an open descriptor for the length of the call,
+        // and syncfs reads nothing but that descriptor.
+        let rc = unsafe { libc::syncfs(handle.as_raw_fd()) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// No `syncfs` off Linux: fsync every file instead.
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn sync_filesystem(dir: &Path) -> std::io::Result<()> {
+        fsync_tree(dir)
+    }
+
+    /// fsyncs every regular file under `dir`, after the extract has written
+    /// them all, so the kernel can write back in bulk before the flushes.
+    pub(super) fn fsync_tree(dir: &Path) -> std::io::Result<()> {
+        for entry in walkdir::WalkDir::new(dir) {
+            let entry = entry.map_err(std::io::Error::other)?;
+            if entry.file_type().is_file() {
+                std::fs::File::open(entry.path())?.sync_all()?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -935,6 +1140,97 @@ mod tests {
         let extract_dir = tempfile::tempdir().unwrap();
 
         let err = extract_compressed_tar(&stream[..], Compression::Xz, extract_dir.path(), None)
+            .expect_err("a malformed xz stream must error");
+        assert!(
+            matches!(err, ArchiveError::CompressionError(_) | ArchiveError::IO(_)),
+            "expected a compression/IO error, got {err:?}",
+        );
+    }
+
+    /// Every experiment setting must extract the same tree the default does,
+    /// or the A/B numbers compare different work. Also: the streaming
+    /// lzma_rust2 arm errors (does not panic) on the malformed-xz fixture.
+    #[test]
+    fn exp_settings_extract_the_same_tree() {
+        let mut tar_data = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_data);
+            for (path, body) in [
+                ("pkg-1.0/README", &b"read me"[..]),
+                ("pkg-1.0/src/a.c", &b"int a;"[..]),
+                ("pkg-1.0/src/deep/b.c", &[7u8; 70_000][..]),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_path(path).unwrap();
+                header.set_size(body.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append(&header, body).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut xz = Vec::new();
+        lzma_rs::xz_compress(&mut &tar_data[..], &mut xz).unwrap();
+
+        let read_tree = |root: &Path| {
+            let mut files: Vec<(PathBuf, Vec<u8>)> = walkdir::WalkDir::new(root)
+                .into_iter()
+                .map(|e| e.unwrap())
+                .filter(|e| e.file_type().is_file())
+                .map(|e| {
+                    let rel = e.path().strip_prefix(root).unwrap().to_owned();
+                    (rel, std::fs::read(e.path()).unwrap())
+                })
+                .collect();
+            files.sort();
+            files
+        };
+
+        let baseline_dir = tempfile::tempdir().unwrap();
+        let prefix = "pkg-1.0".to_string();
+        extract_compressed_tar_with(
+            &xz[..],
+            Compression::Xz,
+            baseline_dir.path(),
+            Some(&prefix),
+            exp::Config::default(),
+        )
+        .unwrap();
+        let baseline = read_tree(baseline_dir.path());
+        assert_eq!(baseline.len(), 3);
+
+        for sync in [
+            exp::SyncMode::PerFile,
+            exp::SyncMode::None,
+            exp::SyncMode::End,
+            exp::SyncMode::EndFiles,
+        ] {
+            for xz_decoder in [exp::XzDecoder::LzmaRs, exp::XzDecoder::LzmaRust2] {
+                let cfg = exp::Config {
+                    sync,
+                    xz: xz_decoder,
+                    extract_blocking: false,
+                };
+                let dir = tempfile::tempdir().unwrap();
+                extract_compressed_tar_with(
+                    &xz[..],
+                    Compression::Xz,
+                    dir.path(),
+                    Some(&prefix),
+                    cfg,
+                )
+                .unwrap_or_else(|e| panic!("{cfg:?}: {e}"));
+                assert_eq!(read_tree(dir.path()), baseline, "{cfg:?}");
+            }
+        }
+
+        let stream = include_bytes!("../tests/data/xz_backward_size_overflow.tar.xz");
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = exp::Config {
+            xz: exp::XzDecoder::LzmaRust2,
+            ..exp::Config::default()
+        };
+        let err = extract_compressed_tar_with(&stream[..], Compression::Xz, dir.path(), None, cfg)
             .expect_err("a malformed xz stream must error");
         assert!(
             matches!(err, ArchiveError::CompressionError(_) | ArchiveError::IO(_)),
