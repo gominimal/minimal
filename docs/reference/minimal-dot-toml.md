@@ -364,9 +364,10 @@ shell. So a session ignores the action keys of a task, such as `exec` and
 A session entry also accepts these keys, but this release does not apply them
 to a session box: `exec_enabled`, `nesting`, `volumes`, `file_imports`,
 `github_imports`, `otel`, `on_oom`, `restart` and the `[machine]` table. So
-`exec_enabled = false` does not stop `min box exec` on a session box. Nothing
-warns about such a key yet
-([#4035](https://github.com/gominimal/minimal/issues/4035)).
+`exec_enabled = false` does not stop `min box exec` on a session box. A
+session start does not refuse such a key yet
+([#4036](https://github.com/gominimal/minimal/issues/4036)), and nothing warns
+about it ([#4035](https://github.com/gominimal/minimal/issues/4035)).
 `min box spec <name>` shows every value of the entry and the layer that set
 it.
 
