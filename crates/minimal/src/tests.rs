@@ -23815,7 +23815,7 @@ fn type_list_shows_builtin_and_project_types_with_source() {
     assert_eq!(
         cmd::types::no_project_types_hint(&builtin_only),
         Some(
-            "This project defines no box type of its own. A [box_types.<name>] table in \
+            "No project box type is defined here. A [box_types.<name>] table in \
              minimal.toml defines one, with extends naming the type it builds on."
         )
     );

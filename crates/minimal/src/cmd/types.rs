@@ -715,7 +715,7 @@ pub fn no_project_types_hint(rows: &[TypeRow]) -> Option<&'static str> {
     rows.iter()
         .all(|row| row.source != TypeSource::Project)
         .then_some(
-            "This project defines no box type of its own. A [box_types.<name>] table in \
+            "No project box type is defined here. A [box_types.<name>] table in \
              minimal.toml defines one, with extends naming the type it builds on.",
         )
 }
