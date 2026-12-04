@@ -294,12 +294,10 @@ fn write_target_outside_within(
     organization: &Path,
     passes: usize,
 ) -> Result<PathBuf, anyhow::Error> {
-    let file = match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-        }
-        _ => path.to_path_buf(),
-    };
+    // The file the shared writer replaces (CFW-010): the end of any chain of
+    // links, a file that does not exist yet included. The snapshot, and so the
+    // rollback, name that file and never the link.
+    let file = crate::client_file::target_of(path);
     // A relative path is made absolute first, so a leading `..` past a
     // missing directory is applied to the working directory and not lost.
     let absolute = std::path::absolute(&file).map_err(|error| {
@@ -456,6 +454,23 @@ pub fn remove_store_rule(
     }))
 }
 
+/// The lines of the `[secret-store-rules.<id>]` section for `rule`, as the
+/// person adds them to a client file that `min` cannot write (CFW-004). A rule
+/// holds the authorities and the injection form of an item and never its value
+/// (CFW-005).
+#[must_use]
+pub fn store_rule_lines(id: &str, rule: &boxes::core::bep::StoreRuleConfig) -> Vec<String> {
+    let mut rules = toml_edit::Table::new();
+    rules.set_implicit(true);
+    rules.insert(id, toml_edit::Item::Table(store_rule_table(rule)));
+    let mut doc = toml_edit::DocumentMut::new();
+    doc.insert(
+        boxes::core::bep::STORE_RULES_TABLE,
+        toml_edit::Item::Table(rules),
+    );
+    doc.to_string().lines().map(str::to_owned).collect()
+}
+
 /// `rule` as a TOML table, with the fields in the order the docs show.
 fn store_rule_table(rule: &boxes::core::bep::StoreRuleConfig) -> toml_edit::Table {
     let mut table = toml_edit::Table::new();
@@ -515,26 +530,12 @@ pub fn restore_config(snapshot: &ConfigSnapshot) -> Result<(), anyhow::Error> {
     }
 }
 
-/// Replace the file at `path` with `bytes` in one rename, creating its
-/// directory when it is missing.
+/// Replace the client file at `path` with `bytes` by the one rule for client
+/// files ([`crate::client_file::replace`]). The error holds a
+/// [`crate::client_file::WriteError`], so a caller tells a file `min` cannot
+/// replace from a write that failed.
 fn write_config_bytes(path: &Path, bytes: &[u8]) -> Result<(), anyhow::Error> {
-    let dir = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("create `{}`: {e}", dir.display()))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)
-        .map_err(|e| anyhow::anyhow!("write `{}`: {e}", path.display()))?;
-    if let Ok(meta) = std::fs::metadata(path) {
-        // Keep the old file's mode. A failure leaves the default mode.
-        let _ = tmp.as_file().set_permissions(meta.permissions());
-    }
-    tmp.write_all(bytes)
-        .and_then(|()| tmp.as_file().sync_all())
-        .map_err(|e| anyhow::anyhow!("write `{}`: {e}", path.display()))?;
-    tmp.persist(path)
-        .map_err(|e| anyhow::anyhow!("write `{}`: {}", path.display(), e.error))?;
-    Ok(())
+    crate::client_file::replace(path, bytes).map_err(anyhow::Error::new)
 }
 
 /// The hosts of every deep module, for [`store_deny_set`].

@@ -1151,10 +1151,19 @@ pub(crate) fn gate_task_env(
         if after != user_policy {
             match crate::prompt::save_user_policy(policy_path, &after) {
                 Ok(()) => eprintln!("Updated {}", policy_path.display()),
-                Err(e) => eprintln!("warning: failed to update {}: {e}", policy_path.display()),
+                Err(e) => {
+                    crate::client_file::defer(&crate::prompt::policy_save_report(
+                        policy_path,
+                        &after,
+                        &e,
+                    ));
+                }
             }
         }
-        Ok((task_env?, after))
+        let task_env = task_env?;
+        // CFW-007, CFW-008: print what was not saved, and fail for a write that failed.
+        crate::client_file::finish_after_attach(Ok(()))?;
+        Ok((task_env, after))
     }
 }
 
@@ -1752,6 +1761,13 @@ pub(crate) async fn run_entry(
     // Interim until #3679: with no root certificate, the daemon refuses a
     // brokered task secret also where a proxy serves boxes.
     refuse_unserved_broker_secrets(request.spec.as_ref(), || crate::host_proxy_absence(global))?;
+    // BEP-105, BEP-108: a task box holds a `[secrets]` credential only in a
+    // project the user approved for it, as a session box does. The checks that
+    // the box can hold the credential at all come first, so nobody is asked to
+    // approve one that is then refused.
+    if let Some(expanded) = &expanded {
+        crate::approve_spec_secrets(global, &upload_root, &expanded.spec)?;
+    }
 
     // Loadouts and user policy, resolved before the daemon connection so a
     // broken loadout fails loudly client-side, and through the same shared
@@ -1972,10 +1988,17 @@ pub(crate) async fn run_entry(
             if final_policy != initial_policy {
                 match crate::prompt::save_user_policy(&policy_path, &final_policy) {
                     Ok(()) => eprintln!("Updated {}", policy_path.display()),
-                    Err(e) => eprintln!("warning: failed to update {}: {e}", policy_path.display()),
+                    Err(e) => {
+                        crate::client_file::defer(&crate::prompt::policy_save_report(
+                            &policy_path,
+                            &final_policy,
+                            &e,
+                        ));
+                    }
                 }
             }
             result?;
+            crate::client_file::finish_after_attach(Ok(()))?;
         }
     }
     let _ = initial_policy;
