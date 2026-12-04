@@ -556,6 +556,12 @@ pub struct HostDetail {
     pub state: HostState,
     pub socket: PathBuf,
     pub daemon_version: Option<String>,
+    /// The port the host's daemon reports its hostname proxy on, the one its
+    /// boxes dial (NET-026), as `hostname_proxy_port` in `-o json`
+    /// (gominimal/minimal#3937). `None` when the daemon is not running or
+    /// reports none, and `null` then in the JSON. The text form leaves it
+    /// out: `min ls` shows the proxy.
+    pub hostname_proxy_port: Option<u16>,
 }
 
 impl Rendered for HostDetail {
@@ -645,15 +651,50 @@ pub async fn cmd_host_show(
     let hosts = local_hosts(global.minimal_dir.as_deref())?;
     let host = named_host(&hosts, &args.host)?;
     let (state, daemon_version) = probe_host(host).await;
+    let json = args.output == Some(crate::HostShowOutputFormat::Json);
+    let hostname_proxy_port = if json && state == HostState::Running {
+        hostname_proxy_port(host).await
+    } else {
+        None
+    };
     let detail = HostDetail {
         name: host.name.clone(),
         provider: host.provider.name(),
         state,
         socket: host.socket(),
         daemon_version,
+        hostname_proxy_port,
     };
-    output::write_object(out, OutputMode::Text, &detail)?;
+    let mode = if json {
+        OutputMode::Json
+    } else {
+        OutputMode::Text
+    };
+    output::write_object(out, mode, &detail)?;
     Ok(())
+}
+
+/// The port `host`'s daemon reports its hostname proxy on, from its
+/// `ListSessions` reply: the port its boxes dial (NET-026). `None` when
+/// the daemon does not answer in time or reports none.
+async fn hostname_proxy_port(host: &LocalHost) -> Option<u16> {
+    let read = async {
+        let mut client = match client::Client::probe(&host.socket()).await {
+            Ok(client) => client,
+            Err(_) => return None,
+        };
+        match client.oneshot_rpc::<minimald_rpc::ListSessions>(()).await {
+            Ok(resp) => resp.hostname_proxy_port,
+            Err(e) => {
+                tracing::debug!(host = %host.name, "ListSessions failed: {e:#}");
+                None
+            }
+        }
+    };
+    tokio::time::timeout(client::PROBE_TIMEOUT, read)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// The local host named `name`, or the refusal that names `min host list`.

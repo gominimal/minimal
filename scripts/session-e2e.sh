@@ -122,6 +122,11 @@
 #                                    defaults.network: example.com reached,
 #                                    example.org refused at resolution
 #                                    (N176, gominimal/minimal#3990)
+#   project_task_box_type            a [boxes] entry of a project Box Type
+#                                    that extends task runs by min task run
+#                                    and min box start, and its box takes
+#                                    the type's defaults.network (BCLI-090,
+#                                    gominimal/minimal#3996)
 #   hooks                            lifecycle hooks, loadouts, patches, shells
 #   skip_scaffold                    the daemon-scaffolded blueprint upload lane
 #   sandbox                          interactive attach: in-sandbox `min add`
@@ -523,6 +528,7 @@ TASK_SEED_DIR="" # seeded by the `min task run` proof below; removed on teardown
 TN_SEED_DIR="" # seeded by the task-network proof below; removed on teardown
 PT_SEED_DIR="" # seeded by the project-Box-Type network proof below; removed on teardown
 PT_SIDS="" # the boxes the project-Box-Type network proof started; removed on teardown
+PK_SEED_DIR="" # seeded by the project task Box Type proof below; removed on teardown
 TN_LISTENER_PID="" # the task-network proof's host-side http.server; killed on teardown
 HOOK_SEED_DIR="" # seeded by the lifecycle-hooks proof below; removed on teardown
 AE_SEED_DIR="" # seeded by the attach-end proof's restart step; removed on teardown
@@ -850,6 +856,24 @@ fi
 # orientation banner (built-in `default` loadout). An operator's own
 # `default_loadouts`/`default.toml` must not leak into the canonical proof.
 export XDG_CONFIG_HOME="$WORK/config"
+
+# BEP-105: a box that holds a [secrets] credential needs an approval for its
+# project, and a project file cannot supply one. The sessions below start
+# headless and cannot answer the question, so this runner's own policy file
+# allows every credential it holds, as a CI runner for trusted jobs does
+# (arch D6, "Deciding a credential"). Every write of user_policy.toml in this
+# script goes through e2e_policy, so no case drops the rule: it writes the
+# policy text it is given, if any, and then the rule.
+e2e_policy() {
+  mkdir -p "$XDG_CONFIG_HOME/minimal"
+  {
+    if [ "$#" -gt 0 ]; then
+      printf '%s\n' "$1"
+    fi
+    printf '[credential-rules]\naction_for_unspecified = "allow"\n'
+  } >"$XDG_CONFIG_HOME/minimal/user_policy.toml"
+}
+e2e_policy
 if [ -n "$E2E_VM" ]; then
   mkdir -p "$XDG_CONFIG_HOME/minimal"
   printf '[host-exposures]\ne2e = { proto = "tcp", port = %s }\n' "$E2E_HOST_EXPOSURE_PORT" \
@@ -875,8 +899,12 @@ export RUST_LOG="${RUST_LOG:-warn,minimald::exec=info}"
 # the RUST_LOG minvmd was started with — so the listen path's debug records
 # (plan, watcher start, sockets seen, verdicts, admissions) must ride this
 # default to reach the guest at all. Widened only when nothing was set by hand.
+# `minimald::guest=info` carries the line naming the CA file the guest's
+# TLS clients read, which the lifecycle proof checks.
+E2E_GUEST_INFO=""
 if [ -n "${E2E_VM:-}" ] && [ "$RUST_LOG" = "warn,minimald::exec=info" ]; then
-  export RUST_LOG="$RUST_LOG,minimald::net::listeners=debug,minimald::net::provider=debug,minimald::box_runtime=debug"
+  export RUST_LOG="$RUST_LOG,minimald::net::listeners=debug,minimald::net::provider=debug,minimald::box_runtime=debug,minimald::guest=info"
+  E2E_GUEST_INFO=1
 fi
 
 # Millisecond clock: GNU date on Linux; macOS `date` has no %N, use perl.
@@ -1090,6 +1118,17 @@ mnl() {
   fi
 }
 
+# The ids of the boxes `min box list --all -o json` lists, one per line. A
+# build box's row has no id and prints none. Fails with the listing's own status when it fails.
+box_ids() {
+  local json
+  json="$(mnl box list --all -o json)" || return $?
+  printf '%s\n' "$json" | python3 -c 'import json, sys
+for row in json.load(sys.stdin):
+    if row.get("id"):
+        print(row["id"])'
+}
+
 # The local host that `min host stop` stops: the name `min host list` prints
 # for this lane's daemon. A VM lane runs it in the default VM of the first
 # VM host, and the native lane on the first native host. A second daemon
@@ -1101,8 +1140,9 @@ else
 fi
 
 # The port this run's daemon serves its hostname proxy on: `hostname_proxy_port`
-# in `min ls --json`, the port the daemon itself reports, with the HOSTNAME
-# PROXY row's text (NET-026) as the fallback only where jq is not available.
+# in `min host show $E2E_HOST -o json`, the port the daemon itself reports
+# (#3937 moved it there from `min ls --json`), with the HOSTNAME PROXY row's
+# text (NET-026) as the fallback only where the host gave none.
 # The default is 7654 (DEFAULT_EGRESS_PROXY_PORT, crates/minimald/src/net/proxy.rs),
 # but an unpinned daemon whose default is busy — a dev box already running its
 # own minimald — selects a free port instead (NET-025), so every proof that
@@ -1116,9 +1156,9 @@ fi
 # PROXY_PORT set; 1 when the row still says the proxy is not serving (a pinned
 # port another process owns — the daemon retries that by design, so the caller
 # degrades or fails by lane); 2 when no row named an address at all; 3 when
-# the row names several ports and jq is not available to read the one the
-# daemon reports — said once and returned at once, since waiting changes
-# nothing about that.
+# the row names several ports and `min host show -o json` gave none to say
+# which one the daemon reports — said once and returned at once, since
+# waiting changes nothing about that.
 PROXY_PORT=""
 PROXY_LS_OUT=""
 proxy_port_from_ls() {
@@ -1130,17 +1170,20 @@ proxy_port_from_ls() {
     case "$PROXY_LS_OUT" in
       *"the hostname proxy is not serving"*) ;;
       *)
-        # The port the daemon itself reports (`hostname_proxy_port` in the
-        # JSON listing): on a VM lane the row also names every host port the
-        # VM host's proxy serves on (NET-154), and the first of those is not
-        # the one a box dials. The row's text is the fallback without jq.
-        PROXY_PORT="$(mnl ls --json 2>/dev/null \
-          | jq -r 'first(.. | objects | select(has("hostname_proxy_port")) | .hostname_proxy_port | numbers)' 2>/dev/null || true)"
+        # The port the daemon itself reports (`hostname_proxy_port` in
+        # `min host show -o json`): on a VM lane the row also names every
+        # host port the VM host's proxy serves on (NET-154), and the first of
+        # those is not the one a box dials. The row's text is the fallback.
+        PROXY_PORT="$(mnl host show "$E2E_HOST" -o json 2>/dev/null | python3 -c '
+import json, sys
+port = json.load(sys.stdin).get("hostname_proxy_port")
+print(port if isinstance(port, int) else "")' 2>/dev/null || true)"
         case "$PROXY_PORT" in *[!0-9]*|"") PROXY_PORT="" ;; esac
         # The text fallback takes the row's port only when the row names one:
         # a row naming several (a VM host's served ports) is read through
-        # jq alone, since the first listed is not the one a box dials, and a
-        # lane without jq fails here rather than probe a port no box dials.
+        # `min host show -o json` alone, since the first listed is not the one
+        # a box dials, and the run fails here rather than probe a port no box
+        # dials.
         if [ -z "$PROXY_PORT" ]; then
           local row_ports
           row_ports="$(printf '%s\n' "$PROXY_LS_OUT" | grep -F -- 'HOSTNAME PROXY' \
@@ -1149,7 +1192,7 @@ proxy_port_from_ls() {
             1) PROXY_PORT="$row_ports" ;;
             0) ;;
             *)
-              echo "hostname proxy: the row names several ports ($(printf '%s' "$row_ports" | tr '\n' ' ')) and jq is not available to read the reported one; not guessing"
+              echo "hostname proxy: the row names several ports ($(printf '%s' "$row_ports" | tr '\n' ' ')) and 'min host show $E2E_HOST -o json' gave no hostname_proxy_port to say which one boxes dial; not guessing"
               ambiguous=1
               ;;
           esac
@@ -1175,12 +1218,12 @@ proxy_port_from_ls() {
   return 0
 }
 
-# proxy_port_from_ls returned 3: the row names several ports and jq is not
-# there to read the reported one. Says so and fails; every caller of the
+# proxy_port_from_ls returned 3: the row names several ports and
+# `min host show -o json` gave no reported one. Says so and fails; every caller of the
 # helper routes code 3 here so the transcript names the real cause, not "no
 # address".
-proxy_port_fail_without_jq() {
-  echo "::error::'min ls' names several HOSTNAME PROXY ports for this run's daemon (a VM host's served ports) and jq is not available to read the one the daemon reports (hostname_proxy_port in min ls --json); install jq on this lane"
+proxy_port_fail_unreported() {
+  echo "::error::'min ls' names several HOSTNAME PROXY ports for this run's daemon (a VM host's served ports), and 'min host show $E2E_HOST -o json' gave no hostname_proxy_port to say which one its boxes dial"
   echo "--- min ls ---"; printf '%s\n' "${1:-}"
   fail
 }
@@ -1299,6 +1342,10 @@ teardown() {
   [ -n "$TN_SEED_DIR" ] && rm -rf "$TN_SEED_DIR"
   for pt_sid in $PT_SIDS; do mnl box rm --force "$pt_sid" >/dev/null 2>&1 || true; done
   [ -n "$PT_SEED_DIR" ] && rm -rf "$PT_SEED_DIR"
+  if [ -n "$PK_SEED_DIR" ]; then
+    for pk_box in e2e-pk-run e2e-pk-start; do mnl box rm --force "$pk_box" </dev/null >/dev/null 2>&1 || true; done
+    rm -rf "$PK_SEED_DIR"
+  fi
   if [ -n "$TN_LISTENER_PID" ]; then
     kill "$TN_LISTENER_PID" 2>/dev/null || true
     TN_LISTENER_PID=""
@@ -1607,7 +1654,7 @@ fail() {
 # the other side.
 hook_allow() {
   mkdir -p "$XDG_CONFIG_HOME/minimal"
-  printf '[hooks]\nallow = ["%s"]\n' "$1" > "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy "$(printf '[hooks]\nallow = ["%s"]' "$1")"
 }
 # `mktemp -d`, then resolve it. macOS's /tmp is a symlink to /private/tmp,
 # and `min session start` reports the project by its RESOLVED path —
@@ -1719,7 +1766,7 @@ box_exited_check() {
 }
 
 # Destroys box $1 (an id or a name) and asserts it is no longer listed. $2
-# is the id to look for in `min ls --raw`, $3 names the leg for the error.
+# is the id to look for in `min box list --all`, $3 names the leg for the error.
 # `--force`: the box can hold in-session files, and without a terminal a
 # destroy of such a box refuses unless `--force` confirms it.
 destroy_box_and_assert_gone() {
@@ -1730,7 +1777,7 @@ destroy_box_and_assert_gone() {
     fail
   }
   # Capture, then match: `| grep -q` exits early and SIGPIPEs the producer.
-  listed="$(mnl ls --raw 2>/dev/null || true)"
+  listed="$(box_ids 2>/dev/null || true)"
   if printf '%s\n' "$listed" | grep -Fqx "$id"; then
     echo "::error::$leg: box $id is still listed after 'min box rm --force $box'"
     fail
@@ -1797,14 +1844,39 @@ proof_shared_session
 echo "::endgroup::"
 
 # The session must be listed.
-mnl ls --raw 2>/dev/null | grep -Fqx "$sid" \
-  || { echo "::error::'min ls --raw' does not list new session $sid"; fail; }
+box_ids 2>/dev/null | grep -Fqx "$sid" \
+  || { echo "::error::'min box list --all' does not list new session $sid"; fail; }
 
 # Warm: the daemon is up; a second CLI call must succeed without respawning.
 t0=$(now_ms)
 mnl ls >/dev/null 2>&1 || { echo "::error::warm 'min ls' failed"; fail; }
 t1=$(now_ms)
 echo "warm 'min ls': $((t1 - t0))ms"
+
+# On a VM lane the guest daemon logs, at boot, the CA file its own TLS
+# clients read. A CA added to the VM's own trust store reaches the guest's
+# fetches only if that file is the bundle the trust store writer appends to.
+if [ -n "$E2E_VM" ]; then
+  local boot_log esc probe_line
+  boot_log="${MINVMD_BOOT_LOG:-$XDG_STATE_HOME/minimal/providers/local-minvmd0/boot.log}"
+  esc=$'\033'
+  probe_line="$(sed "s/${esc}[[][0-9;]*m//g" "$boot_log" 2>/dev/null \
+    | grep -F "the guest's TLS clients read their CA file" | tail -n1)"
+  case "$probe_line" in
+    *"read their CA file /etc/ssl/certs/ca-certificates.crt"*)
+      echo "guest trust: the guest's TLS clients read /etc/ssl/certs/ca-certificates.crt" ;;
+    "")
+      if [ -n "$E2E_GUEST_INFO" ]; then
+        echo "::error::the boot log has no line naming the CA file the guest's TLS clients read"
+        fail
+      else
+        echo "guest trust: not checked, RUST_LOG was set by hand and may leave out minimald::guest=info"
+      fi ;;
+    *)
+      echo "::error::the guest's TLS clients read another CA file than the bundle the trust store writes: $probe_line"
+      fail ;;
+  esac
+fi
 }
 
 # ---------------------------------------------------------------------------
@@ -2343,7 +2415,7 @@ mnl box rm --force "$stop_sid" </dev/null >"$WORK/box-exec-rm.out" 2>&1 || {
   cat "$WORK/box-exec-rm.out" 2>/dev/null || true
   fail
 }
-listed="$(mnl ls --raw 2>/dev/null || true)"
+listed="$(box_ids 2>/dev/null || true)"
 if printf '%s\n' "$listed" | grep -Fqx "$stop_sid"; then
   echo "::error::box $stop_sid is still listed after 'min box rm'"
   fail
@@ -2565,7 +2637,8 @@ ls_json="$(mnl ls --json 2>"$WORK/ls-json.err")" \
 # exit SIGPIPEs the producer under pipefail and reads as "not found".
 if ! printf '%s' "$ls_json" | python3 -c '
 import json, sys
-names = [s.get("name") for s in json.load(sys.stdin)["sessions"]]
+# min ls --json writes the min/v1/box array (#3937).
+names = [b.get("name") for b in json.load(sys.stdin)]
 want, old = sys.argv[1], sys.argv[2]
 if want not in names:
     sys.exit("renamed name not listed")
@@ -6695,11 +6768,11 @@ STUB
         ;;
     esac
     echo "hint: $(head -n1 "$np_hint_err")"
-    mnl ls --raw 2>/dev/null | grep -Fqx "$np_hint_sid" || {
+    box_ids 2>/dev/null | grep -Fqx "$np_hint_sid" || {
       echo "::error::the session activated through --network no-net is not listed"
       exit 1
     }
-    echo "step: min ls --raw lists the legacy-spelling session → exit 0"
+    echo "step: min box list --all lists the legacy-spelling session → exit 0"
     mnl box rm --force "$np_hint_sid" >/dev/null 2>&1 || true
     echo "step: min box rm --force (the hint probe's throwaway) → exit 0"
 
@@ -7500,7 +7573,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     cat "$WORK/dirty-refuse.err" 2>/dev/null || true
     fail
   fi
-  listed="$(mnl ls --raw 2>/dev/null || true)"
+  listed="$(box_ids 2>/dev/null || true)"
   if ! printf '%s\n' "$listed" | grep -Fqx "$sr_sid"; then
     echo "::error::the dirty gate refused 'min box rm $sr_sid', but the box is not listed any more"
     fail
@@ -7533,7 +7606,8 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   # against — not in the run's subshell, where it would reach `min` just the
   # same but read as an accident (SC2030).
   mkdir -p "$XDG_CONFIG_HOME/minimal"
-  printf '[vars]\nallow = ["E2E_INHERIT_MARKER"]\n' > "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy '[vars]
+allow = ["E2E_INHERIT_MARKER"]'
   export E2E_INHERIT_MARKER=hello-from-the-host
   env_out="$(cd "$TASK_SEED_DIR" && mnl task run e2e-envprint 2>"$WORK/env-inherit.err")"
   rc=$?
@@ -7563,7 +7637,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
 
   # Without the allow entry the var is refused at the policy gate, and the
   # error carries the `[vars] allow` snippet to paste.
-  rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy
   export E2E_INHERIT_MARKER=hello-from-the-host
   (cd "$TASK_SEED_DIR" && mnl task run e2e-envprint >/dev/null 2>"$WORK/env-ungranted.err")
   rc=$?
@@ -8025,6 +8099,93 @@ fi
 }
 
 # ---------------------------------------------------------------------------
+# An entry of a project Box Type that extends `task` runs (BCLI-090,
+# BOX-233, gominimal/minimal#3996). The seed declares `ci`, a type that
+# extends `task` and whose `defaults.network` sets mode none, and the entry
+# `e2e-pt-check` of that type, declared as `[boxes.e2e-pt-check]`. Both
+# `min task run` and `min box start` run the entry: the daemon finds the
+# task in `[boxes]`, the run prints the task's output and exits 0, and each
+# box's stored spec has the type's network mode. No switch is needed: the
+# box has no network.
+proof_project_task_box_type() {
+if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
+  echo "::group::project task Box Type proof (BCLI-090)"
+  PK_SEED_DIR="$(mktemp -d /tmp/mnlk.XXXXXX)"
+  {
+    awk '
+      /^\[upstream\]/            { grab = 1; print; next }
+      grab && (/^$/ || /^\[/)    { exit }
+      grab                       { print }
+    ' "$ROOT/.minimal/minimal.toml"
+    printf '\n[stack]\nuse = "shell"\n'
+    printf '\n[box_types.ci]\nextends = "task"\n'
+    printf '\n[box_types.ci.defaults.network]\nmode = "none"\n'
+    printf '\n[boxes.e2e-pt-check]\ntype = "ci"\necho = "PT_TASK_OK"\n'
+  } > "$PK_SEED_DIR/minimal.toml"
+  mkdir "$PK_SEED_DIR/.git"
+  pk_cleanup() {
+    for pk_box in e2e-pk-run e2e-pk-start; do
+      mnl box rm --force "$pk_box" </dev/null >/dev/null 2>&1 || true
+    done
+    rm -rf "$PK_SEED_DIR"; PK_SEED_DIR=""
+  }
+  # pk_mode_check <box>: the box's stored spec has the type's network mode.
+  pk_mode_check() {
+    local pk_spec pk_mode
+    pk_spec="$(mnl box spec "$1" -o json </dev/null 2>"$WORK/pk-spec.err")" || {
+      echo "::error::'min box spec $1 -o json' failed"
+      cat "$WORK/pk-spec.err" 2>/dev/null || true
+      pk_cleanup
+      fail
+    }
+    pk_mode="$(jq -r '.spec.network.mode' <<<"$pk_spec")"
+    if [ "$pk_mode" != "none" ]; then
+      echo "::error::BOX-233: the stored spec of $1 has network mode '$pk_mode', want 'none' from the defaults.network of its type ci"
+      printf '%s\n' "$pk_spec"
+      pk_cleanup
+      fail
+    fi
+  }
+
+  pk_out="$(cd "$PK_SEED_DIR" && mnl task run --name e2e-pk-run e2e-pt-check \
+    </dev/null 2>"$WORK/pk-run.err")" || {
+    echo "::error::'min task run e2e-pt-check' did not run the [boxes] entry of the type ci, which extends task"
+    echo "--- stderr ---"; cat "$WORK/pk-run.err" 2>/dev/null || true
+    pk_cleanup
+    fail
+  }
+  if [[ "$pk_out" != *PT_TASK_OK* ]]; then
+    echo "::error::'min task run e2e-pt-check' printed no PT_TASK_OK"
+    printf '%s\n' "$pk_out"
+    pk_cleanup
+    fail
+  fi
+  pk_mode_check e2e-pk-run
+  echo "min task run e2e-pt-check: PT_TASK_OK, network mode none"
+
+  pk_id="$(cd "$PK_SEED_DIR" && mnl box start --name e2e-pk-start e2e-pt-check \
+    </dev/null 2>"$WORK/pk-start.err")" || {
+    echo "::error::'min box start e2e-pt-check' did not start the [boxes] entry of the type ci, which extends task"
+    echo "--- stderr ---"; cat "$WORK/pk-start.err" 2>/dev/null || true
+    pk_cleanup
+    fail
+  }
+  pk_id="$(printf '%s\n' "$pk_id" | tail -n1 | tr -d '\r')"
+  if ! mnl box wait "$pk_id" </dev/null >/dev/null 2>"$WORK/pk-wait.err"; then
+    echo "::error::'min box wait $pk_id' did not end 0 for the task box of e2e-pt-check"
+    cat "$WORK/pk-wait.err" 2>/dev/null || true
+    pk_cleanup
+    fail
+  fi
+  pk_mode_check "$pk_id"
+  echo "min box start e2e-pt-check: box $pk_id ended 0, network mode none"
+  pk_cleanup
+  echo "project task Box Type proof OK (min task run and min box start run a [boxes] entry of a type that extends task; its box takes the type's defaults.network)"
+  echo "::endgroup::"
+fi
+}
+
+# ---------------------------------------------------------------------------
 # Lifecycle-hooks proofs. These are the only coverage of hook execution that
 # goes through the real nsenter injection: the unit tests substitute a
 # host-side command builder for it, so a break in the injection, in the
@@ -8150,16 +8311,16 @@ __e2e_same_shell=yes' \
     fail
   fi
   # The detach chord leaves the session running, and it must survive it.
-  # Capture-then-match, never `mnl ls --raw | grep -q`: grep's early exit
+  # Capture-then-match, never `box_ids | grep -q`: grep's early exit
   # SIGPIPEs the CLI under pipefail, and a failed listing would read as a
   # gone session. On a miss, print what the listing said and its stderr so
-  # a failed `min ls` is told apart from a session that is truly gone.
+  # a failed listing is told apart from a session that is truly gone.
   hook_ls_status=0
-  hook_ls="$(mnl ls --raw 2>"$WORK/hooks-ls.err")" || hook_ls_status=$?
+  hook_ls="$(box_ids 2>"$WORK/hooks-ls.err")" || hook_ls_status=$?
   if ! printf '%s\n' "$hook_ls" | grep -Fq -- "$hook_sid"; then
     echo "::error::session gone after the detach chord"
-    echo "--- min ls --raw (exit $hook_ls_status) ---"; printf '%s\n' "$hook_ls"
-    echo "--- min ls --raw stderr ---"; cat "$WORK/hooks-ls.err" 2>/dev/null || true
+    echo "--- min box list --all (exit $hook_ls_status) ---"; printf '%s\n' "$hook_ls"
+    echo "--- min box list --all stderr ---"; cat "$WORK/hooks-ls.err" 2>/dev/null || true
     echo "--- attach transcript ---"; printf '%s\n' "$attach_out"
     echo "--- attach stderr ---"; cat "$WORK/hooks-attach.err" 2>/dev/null || true
     fail
@@ -8242,7 +8403,7 @@ exit' TERM=vt220 python3 "$ROOT/scripts/e2e-attach-pty.py" - \
     echo "on_destroy: output check skipped (guest-side daemon log)"
   fi
   # Lane-agnostic half: a failing teardown hook must not keep the session.
-  if mnl ls --raw 2>/dev/null | grep -q -- "$hook_sid"; then
+  if box_ids 2>/dev/null | grep -q -- "$hook_sid"; then
     echo "::error::a failing on_destroy hook blocked the teardown"
     fail
   fi
@@ -8302,7 +8463,7 @@ exit' TERM=vt220 python3 "$ROOT/scripts/e2e-attach-pty.py" - \
   # execution: it must refuse, and the error must carry a snippet the user
   # can act on. Asserting the snippet's CONTENT is what catches a regression
   # to an unmatchable project path.
-  rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy
   if (cd "$HOOK_SEED_DIR" && mnl session start --detach --no-input >/dev/null 2>"$WORK/hooks-gate.err"); then
     echo "::error::activation with un-allow-listed project hooks should have refused"
     fail
@@ -8356,7 +8517,7 @@ exit' TERM=vt220 python3 "$ROOT/scripts/e2e-attach-pty.py" - \
   mnl box rm --force "$nohooks_sid" >/dev/null 2>&1 || true
   echo "--no-hooks suppresses execution and composition OK"
   rm -rf "$HOOK_SEED_DIR"; HOOK_SEED_DIR=""
-  rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy
   echo "::endgroup::"
 
   # -- Loadout-declared hooks ------------------------------------------------
@@ -8770,7 +8931,7 @@ if [[ "$relay_out" != *"RELAY_SIZE[41 117]"* ]]; then
   echo "--- transcript ---"; printf '%s\n' "$relay_out"
   fail
 fi
-if ! mnl ls --raw 2>/dev/null | grep -Fqx "$relay_sid"; then
+if ! box_ids 2>/dev/null | grep -Fqx "$relay_sid"; then
   echo "::error::the session is gone after the detach chord"
   fail
 fi
@@ -8956,7 +9117,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     echo "--- stderr ---"; cat "$WORK/hooks-restart.err" 2>/dev/null || true
     fail
   }
-  rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy
 fi
 
 # Shut the daemon down; it must not survive.
@@ -9022,7 +9183,7 @@ if [ -n "$HOOK_RESTART_SID" ]; then
       fail
     fi
   fi
-  if mnl ls --raw 2>/dev/null | grep -q -- "$HOOK_RESTART_SID"; then
+  if box_ids 2>/dev/null | grep -q -- "$HOOK_RESTART_SID"; then
     echo "::error::the hooks-restart session survived its destroy"
     fail
   fi
@@ -19684,12 +19845,17 @@ proof_bep_proxy_env_sets_node_use_env_proxy() {
 }
 
 # Trust-store proofs (BEP-011). A GitHub grant box gets the proxy's root in
-# its own CA bundle copy and in /etc/ssl/certs under its subject hash, and
-# the trust variables point at them. A box with no grant, from the same
-# packages, gets none of it. Both seeds add ca-certificates, so the grant
-# box's bundle holds the system roots beside the root.
+# its own CA bundle copy, in the file of all its added CAs, and in
+# /etc/ssl/certs as a file of its own linked under its subject hash, and the
+# trust variables point at them. The grant box adds no other CA, so the file
+# of all its added CAs holds the root alone. A box with no grant, from the
+# same packages, gets none of it. Both seeds add ca-certificates, so the
+# grant box's bundle holds the system roots beside the root.
 BEP_TRUST_BUNDLE=/etc/ssl/certs/ca-certificates.crt
-BEP_TRUST_ROOT=/etc/ssl/certs/minimal-box-egress-proxy-root.pem
+BEP_TRUST_ROOT=/etc/ssl/certs/minimal-box-cas.pem
+# The file of its own each added CA gets, which its subject-hash link names:
+# the first 16 hex digits of the certificate's SHA-256.
+BEP_TRUST_ONE_CA='minimal-box-ca-[0-9a-f]{16}\.pem'
 
 # Records case $1 as NOT RUN and returns 1 when this target cannot start a
 # GitHub grant box: the same gates as the sealed-value proof.
@@ -19797,8 +19963,8 @@ proof_bep_root_ca_present_in_box_trust_store() {
   fi
   # The hashed directory links the root under its subject hash.
   tp_hash="$(openssl x509 -noout -subject_hash -in "$WORK/$tp_case.root")"
-  if ! grep -Eq "^$tp_hash\.[0-9] ${BEP_TRUST_ROOT##*/}\$" "$WORK/$tp_case.links"; then
-    echo "::error::the grant box's /etc/ssl/certs has no link $tp_hash.N to ${BEP_TRUST_ROOT##*/}"
+  if ! grep -Eq "^$tp_hash\.[0-9] $BEP_TRUST_ONE_CA\$" "$WORK/$tp_case.links"; then
+    echo "::error::the grant box's /etc/ssl/certs has no link $tp_hash.N to a minimal-box-ca-*.pem file"
     echo "--- links ---"; cat "$WORK/$tp_case.links"
     fail
   fi
@@ -19825,8 +19991,8 @@ proof_bep_root_ca_absent_from_box_without_credentialed_upstream() {
     echo "::error::the box with no grant has a file at $BEP_TRUST_ROOT"
     fail
   fi
-  if grep -q " ${BEP_TRUST_ROOT##*/}\$" "$WORK/$ta_case.links"; then
-    echo "::error::the box with no grant links ${BEP_TRUST_ROOT##*/} in /etc/ssl/certs"
+  if grep -Eq " $BEP_TRUST_ONE_CA\$" "$WORK/$ta_case.links"; then
+    echo "::error::the box with no grant links a minimal-box-ca-*.pem file in /etc/ssl/certs"
     fail
   fi
   if [ -n "$ta_grant" ] && grep -qFf <(grep -v -- '-----' "$ta_grant") "$WORK/$ta_case.bundle"; then
@@ -20195,7 +20361,8 @@ GOA_TCP_PROBE_EOF
   # mirroring the task proof's [vars] allow idiom, and remove the entry
   # once the box is up so nothing later reads it as standing policy.
   mkdir -p "$XDG_CONFIG_HOME/minimal"
-  printf '[vars]\nallow = ["NPM_CONFIG_CACHE"]\n' > "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy '[vars]
+allow = ["NPM_CONFIG_CACHE"]'
 
   # ---- the hostname-only box ----------------------------------------------
   goa_t_args=""
@@ -20212,7 +20379,7 @@ GOA_TCP_PROBE_EOF
     fail
   }
   goa_t_sid="$(printf '%s\n' "$goa_t_sid" | tail -n1 | tr -d '\r')"
-  rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy
   echo "hostname-only box: $goa_t_sid ($GOA_T_NAME)"
 
   # The box must be able to run a probe at all — a host that is itself a
@@ -20403,18 +20570,19 @@ $(cat "$WORK/goa-$label-1.err" "$WORK/goa-$label-2.err" 2>/dev/null || true)"
   # it needs the public internet. The rule is minvmd's, so a target without
   # a VM has nothing to prove here.
   if [ -n "$E2E_VM" ]; then
-    printf '[vars]\nallow = ["NPM_CONFIG_CACHE"]\n' > "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+    e2e_policy '[vars]
+allow = ["NPM_CONFIG_CACHE"]'
     goa_r_sid="$(cd "$GOA_T_SEED_DIR" && mnl session start --detach --no-input \
       --name "$GOA_R_NAME" --network own_ip \
       --allow-subnets 0.0.0.0/0 --allow-dns-hosts github.com \
       2>"$WORK/goa-activate-r.err")" || {
-      rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+      e2e_policy
       echo "::error::'min session start' for the resolver-reach box failed"
       echo "--- stderr ---"; cat "$WORK/goa-activate-r.err" 2>/dev/null || true
       fail
     }
     goa_r_sid="$(printf '%s\n' "$goa_r_sid" | tail -n1 | tr -d '\r')"
-    rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+    e2e_policy
     echo "resolver-reach box: $goa_r_sid ($GOA_R_NAME)"
     goa_tcp_out="$(mnl box exec "$goa_r_sid" -- \
       bash -c "/usr/bin/timeout 30 python3 /workbench/e2e-dns-tcp-probe.py github.com" \
@@ -25313,8 +25481,8 @@ proof_min_internal_names_through_proxy() {
   #    host that already runs a minimald — a dev box serving its own sessions
   #    — has it taken. This run's daemon does not fight for it: an unpinned
   #    daemon whose default is busy selects a free port (NET-025) and reports
-  #    the one it serves as `hostname_proxy_port` in `min ls --json` (the
-  #    HOSTNAME PROXY row's text, NET-026, is the fallback without jq). Every
+  #    the one it serves as `hostname_proxy_port` in `min host show -o json`
+  #    (the HOSTNAME PROXY row's text, NET-026, is the fallback). Every
   #    probe below goes through THAT port, read here, never through the
   #    literal default: a request sent to :7654 on such a host reaches the
   #    other daemon, which knows nothing about this run's boxes and answers
@@ -25327,7 +25495,7 @@ proof_min_internal_names_through_proxy() {
   #    then degrades to the one name requirement that needs no listener.
   proxy_port_from_ls; proxy_bind_taken=$?
   proxy_ls_out="$PROXY_LS_OUT"
-  [ "$proxy_bind_taken" -eq 3 ] && proxy_port_fail_without_jq "$proxy_ls_out"
+  [ "$proxy_bind_taken" -eq 3 ] && proxy_port_fail_unreported "$proxy_ls_out"
   if [ "$proxy_bind_taken" -eq 2 ]; then
     echo "::error::'min ls' shows no HOSTNAME PROXY address for this run's daemon, so there is no proxy port to send the probes through (NET-026)"
     echo "--- min ls ---"; printf '%s\n' "${proxy_ls_out:-}"
@@ -26062,7 +26230,7 @@ proof_own_ip_deny_all_box_answers_published_port() {
   # never the literal default: see proxy_port_from_ls.
   proxy_port_from_ls; da_bind_taken=$?
   da_ls_out="$PROXY_LS_OUT"
-  [ "$da_bind_taken" -eq 3 ] && proxy_port_fail_without_jq "$da_ls_out"
+  [ "$da_bind_taken" -eq 3 ] && proxy_port_fail_unreported "$da_ls_out"
   if [ "$da_bind_taken" -eq 1 ]; then
     if da_gate_can_skip; then
       echo "::warning::deny-all answer proof SKIPPED — this run's daemon reports its hostname proxy as not serving (a pinned port another process owns)"
@@ -26595,7 +26763,7 @@ proof_port_publishes_on_listen_and_box_outlives_client() {
     # (NET-026), never the literal default: see proxy_port_from_ls.
     proxy_port_from_ls; po_bind_taken=$?
     po_ls="$PROXY_LS_OUT"
-    [ "$po_bind_taken" -eq 3 ] && proxy_port_fail_without_jq "$po_ls"
+    [ "$po_bind_taken" -eq 3 ] && proxy_port_fail_unreported "$po_ls"
     if [ "$po_bind_taken" -eq 1 ]; then
       if po_can_skip; then
         echo "::warning::port-publish half SKIPPED — this run's daemon reports its hostname proxy as not serving (a pinned port another process owns)"
@@ -30213,7 +30381,7 @@ proof_proxy_refuses_like_direct() {
   #    See proxy_port_from_ls.
   proxy_port_from_ls; par_bind_taken=$?
   par_ls_out="$PROXY_LS_OUT"
-  [ "$par_bind_taken" -eq 3 ] && proxy_port_fail_without_jq "$par_ls_out"
+  [ "$par_bind_taken" -eq 3 ] && proxy_port_fail_unreported "$par_ls_out"
   if [ "$par_bind_taken" -eq 1 ]; then
     if par_gate_can_skip; then
       echo "::warning::proxy parity proof SKIPPED — this run's daemon reports its hostname proxy as not serving (a pinned port another process owns)"
@@ -31200,7 +31368,7 @@ run_mock_bucket_install() {
 # switch resolution must come from the installed prefixes alone. Stops any
 # daemon under the harness's state base; then activates a VM box and checks
 # the outcome: the CLI's last stdout line is the new session's UUID, and
-# `min ls --raw` lists it. Prints the UUID on stdout — every diagnostic goes
+# `min box list --all` lists it. Prints the UUID on stdout — every diagnostic goes
 # to STDERR, so the capture keeps only the id. Returns nonzero on any
 # failure; the caller (in its install-proof subshell) unwinds with
 # `exit 1`, printing any extra diagnostics of its own first.
@@ -31229,8 +31397,8 @@ drive_installed_vm_pair() {
     echo "::error::activate's last stdout line is not a session UUID: '$dvp_sid'" >&2
     return 1
   fi
-  if ! mnl ls --raw 2>/dev/null | grep -Fqx "$dvp_sid"; then
-    echo "::error::'min ls --raw' does not list $dvp_ls_label $dvp_sid" >&2
+  if ! box_ids 2>/dev/null | grep -Fqx "$dvp_sid"; then
+    echo "::error::'min box list --all' does not list $dvp_ls_label $dvp_sid" >&2
     return 1
   fi
   printf '%s\n' "$dvp_sid"
@@ -31593,7 +31761,7 @@ proof_linux_stock_install_runs_vm_boxes() {
       echo "::error::could not destroy the stock-installed VM session $sb_sid"
       exit 1
     }
-    if mnl ls --raw 2>/dev/null | grep -Fqx "$sb_sid"; then
+    if box_ids 2>/dev/null | grep -Fqx "$sb_sid"; then
       echo "::error::the stock-installed VM session survived its destroy"
       exit 1
     fi
@@ -32078,38 +32246,34 @@ proof_two_named_vms_on_one_machine() {
     || { echo "::error::'min ls' — no flag — failed on a two-VM host"
          echo "--- stderr ---"; cat "$WORK/two-vm-ls.err" 2>/dev/null || true
          fail; }
-  # The table's VM column: each box's row names the VM it lives on. awk
-  # field compare again — the column is padded, and a name can be a prefix.
-  if ! printf '%s\n' "$tw_ls" | awk -v vm=default -v sid="$tw_a_sid" \
-       '$1 == vm && $2 == sid { found = 1 } END { exit !found }'; then
-    echo "::error::min ls does not show box A's row attributed to VM default (NET-057)"
-    echo "--- min ls output ---"; printf '%s\n' "$tw_ls"
-    fail
-  fi
-  if ! printf '%s\n' "$tw_ls" | awk -v vm="$tw_name" -v sid="$tw_b_sid" \
-       '$1 == vm && $2 == sid { found = 1 } END { exit !found }'; then
-    echo "::error::min ls does not show box B's row attributed to VM $tw_name (NET-057)"
-    echo "--- min ls output ---"; printf '%s\n' "$tw_ls"
-    fail
-  fi
-  printf '%s\n' "$tw_ls" | sed 's/^/  /'
-  # The machine surface of the same statement: `min ls --json` stays ONE
-  # object whose single sessions array carries every VM's boxes, each
-  # attributed — a pipeline parsing `.sessions` sees both VMs without ever
-  # knowing a flag (crates/minimal/src/cmd/list.rs).
-  for tw_vm in default "$tw_name"; do
-    tw_json_has="$(mnl ls --json 2>/dev/null | python3 -c '
+  # NET-057 (amended by Karl's ruling on #3937): each box's host — its VM —
+  # shows in `min ls -o wide` and always in the JSON, as `host`. The default
+  # VM is the host local-minvmd0, and a named VM is <vm>.local-minvmd0.
+  tw_json="$(mnl ls --json 2>"$WORK/two-vm-ls-json.err")" \
+    || { echo "::error::'min ls --json' failed on a two-VM host"
+         cat "$WORK/two-vm-ls-json.err" 2>/dev/null || true
+         fail; }
+  if ! printf '%s' "$tw_json" | python3 -c '
 import json, sys
-doc = json.load(sys.stdin)
-print("yes" if any(s.get("vm") == sys.argv[1] for s in doc["sessions"]) else "no")' \
-      "$tw_vm" 2>/dev/null || true)"
-    if [ "$tw_json_has" != "yes" ]; then
-      echo "::error::min ls --json's one sessions array does not attribute a box to VM '$tw_vm' (NET-057)"
-      mnl ls --json 2>&1 | head -40 || true
-      fail
-    fi
-  done
-  echo "min ls --json: both VMs' boxes in one sessions array, each entry attributed to its VM"
+hosts = {b.get("id"): b.get("host") for b in json.load(sys.stdin)}
+a, b, vm = sys.argv[1], sys.argv[2], sys.argv[3]
+if hosts.get(a) != "local-minvmd0":
+    sys.exit("box A is on %r, not local-minvmd0" % hosts.get(a))
+if hosts.get(b) != vm + ".local-minvmd0":
+    sys.exit("box B is on %r, not %s.local-minvmd0" % (hosts.get(b), vm))
+' "$tw_a_sid" "$tw_b_sid" "$tw_name"; then
+    echo "::error::min ls --json does not attribute each box to its VM's host (NET-057)"
+    printf '%s\n' "$tw_json" | head -60
+    fail
+  fi
+  tw_wide="$(mnl ls -o wide 2>/dev/null || true)"
+  if ! printf '%s\n' "$tw_wide" | grep -F -- "$tw_b_sid" | grep -Fq -- "  $tw_name.local-minvmd0  "; then
+    echo "::error::min ls -o wide does not show box B's host $tw_name.local-minvmd0 (NET-057)"
+    echo "--- min ls -o wide ---"; printf '%s\n' "$tw_wide"
+    fail
+  fi
+  printf '%s\n' "$tw_wide" | sed 's/^/  /'
+  echo "min ls: each box's host names its VM, in -o wide and in the JSON"
 
   # ---- NET-059's discovery: two published ports, one per VM ----------------
   tw_port_a="$(two_vm_ls_proxy_port default "$tw_ls")"
@@ -32292,13 +32456,17 @@ exit' python3 "$ROOT/scripts/e2e-attach-pty.py" - \
   # VMM (crates/minvmd/src/cmd/stop.rs → rpc_client.rs, force: true), so a
   # user stopping a VM with work still in it is the normal case. The default
   # VM must not notice.
-  tw_ls_pre="$(mnl ls 2>"$WORK/two-vm-ls-pre.err")" \
+  tw_ls_pre="$(mnl ls -o wide 2>"$WORK/two-vm-ls-pre.err")" \
     || { echo "::error::'min ls' failed with both VMs running — the pre-stop baseline the beats below compare against needs it"
          echo "--- min ls stdout ---"; printf '%s\n' "$tw_ls_pre"
          echo "--- min ls stderr ---"; cat "$WORK/two-vm-ls-pre.err" 2>/dev/null || true
          fail; }
+  # `min ls` is `min box list --all` (#3937): the box's id is the first
+  # column, and with `-o wide` a box on VM <vm> names `<vm>.<host>` in its
+  # HOST column.
   if ! printf '%s\n' "$tw_ls_pre" | awk -v vm="$tw_name" -v sid="$tw_b_sid" \
-       '$1 == vm && $2 == sid { found = 1 } END { exit !found }'; then
+       '$1 == sid { for (i = 2; i <= NF; i++) if (index($i, vm ".") == 1) found = 1 }
+        END { exit !found }'; then
     echo "::error::box B is not in the listing right before the stop — the stopped-VM beats below need a box that WAS listed, or its vanishing would prove nothing about the stop"
     echo "--- min ls output ---"; printf '%s\n' "$tw_ls_pre"
     fail
@@ -32327,19 +32495,15 @@ exit' python3 "$ROOT/scripts/e2e-attach-pty.py" - \
   fi
   echo "stop: minvmd --vm $tw_name stop -> '$(minvmd --vm "$tw_name" status --json 2>/dev/null || true)'"
   two_vm_diag_forwarders after-stop
-  # The stopped VM contributes nothing to the one listing, silently. Both of
-  # the contributions the pre-stop listing above asserted are now gone, and
-  # the stop is the only thing that ran between: the listing spans every VM
-  # on the host — it enumerates state directories, so the down VM is still
-  # walked and its stale socket probed — and one that is down answers "not
-  # running": exit 0, no warning, no row for the box that was live in it, no
-  # discovery line for its proxy (list_other_vm → ProbeRefusal::NotRunning,
-  # crates/minimal/src/cmd/list.rs). And the default VM did not move: its box
-  # is still listed, its daemon still running, its published port still
-  # routing its box's name. The table keeps its VM column whatever the count
-  # of VMs (every row prints it, crates/minimal/src/cmd/list.rs), so the
-  # default's row is asserted by its id alone — the identity no stop can move.
-  tw_ls_after="$(mnl ls 2>"$WORK/two-vm-ls-after.err")" \
+  # The stopped VM changes the one listing silently: exit 0 and no warning.
+  # Its proxy's discovery line is gone, because no daemon serves it. Box B
+  # stays listed, marked stopped, from the VM's persisted box records
+  # (NET-152, persisted_box_names in crates/minvmd/src/box_registry.rs). The
+  # stop is the only thing that ran between the two listings. And the
+  # default VM did not move: its box is still listed, its daemon still
+  # running, its published port still routing its box's name. The default's
+  # row is asserted by its id alone, the identity no stop can move.
+  tw_ls_after="$(mnl ls -o wide 2>"$WORK/two-vm-ls-after.err")" \
     || { echo "::error::'min ls' failed with $tw_name stopped — a listing spanning every VM cannot error on one that is down (NET-055)"
          echo "--- min ls stdout ---"; printf '%s\n' "$tw_ls_after"
          echo "--- min ls stderr ---"; cat "$WORK/two-vm-ls-after.err" 2>/dev/null || true
@@ -32350,13 +32514,19 @@ exit' python3 "$ROOT/scripts/e2e-attach-pty.py" - \
     echo "--- min ls stderr ---"; printf '%s\n' "$tw_ls_err"
     fail
   fi
-  if printf '%s\n' "$tw_ls_after" | grep -Fq -- "$tw_b_sid"; then
-    echo "::error::the stopped named VM's box is still in the listing — the box was live at the stop; a stopped VM must contribute nothing"
+  # An exited box keeps its record until `min box rm` or `min box prune`, so
+  # NET-152 lists box B, marked stopped, on its stopped VM. Box B exited
+  # before the stop: the VM host daemon keeps a box with no row in its
+  # persisted records until the box's destroy, whatever its name hold does.
+  if ! printf '%s\n' "$tw_ls_after" | awk -v vm="$tw_name" -v sid="$tw_b_sid" \
+       '$1 == sid { for (i = 2; i <= NF; i++) { if ($i == "stopped") s = 1; if (index($i, vm ".") == 1) v = 1 } }
+        END { exit !(s && v) }'; then
+    echo "::error::min ls does not list box B as a stopped box on the stopped VM $tw_name (NET-152)"
     echo "--- min ls output ---"; printf '%s\n' "$tw_ls_after"
     fail
   fi
   if [ -n "$(two_vm_ls_proxy_port "$tw_name" "$tw_ls_after")" ]; then
-    echo "::error::the stopped named VM's proxy discovery line is still in the listing — a stopped VM must contribute nothing"
+    echo "::error::the stopped named VM's proxy discovery line is still in the listing — with no daemon serving it, it must be gone"
     echo "--- min ls output ---"; printf '%s\n' "$tw_ls_after"
     fail
   fi
@@ -32669,7 +32839,7 @@ while True:
 #     default VM stops and frees the preferred port, the named VM takes it
 #     back, and its `HOSTNAME PROXY` row lists both ports. A request through
 #     each port reaches the box.
-#   * a stopped VM's boxes stay in `min ls`, marked `(stopped)`.
+#   * a stopped VM's boxes stay in `min ls`, each `stopped` (NET-152).
 #   * inside a box, `min net expose --public` and an expose outside the
 #     box's --dynamic-range are refused, and each refusal says nothing was
 #     published.
@@ -32786,31 +32956,38 @@ proof_ls_and_box_commands_tell_the_truth() {
     echo "check: $1: $line"
   }
 
-  # The cells of one box's row in a `min ls` table, as `VM|ADDRESS|STATUS|EGRESS`.
-  # The columns are cut at the header's own offsets, so a cell with spaces in
-  # it (`lsvm (stopped)`, `deny-all (default)`) stays whole.
+  # The cells of one box's row in a `min ls -o wide` table, as
+  # `VM|ADDRESS|STATE|EGRESS`. The VM is read from the HOST cell: the default
+  # VM is the host local-minvmd0, and a named VM is <vm>.local-minvmd0. The
+  # columns are cut at the header's own offsets (a header column is the
+  # text between runs of two spaces), so a cell with spaces in it
+  # (`deny-all (default)`) stays whole.
   lt_ls_cells() {
     printf '%s\n' "$2" | python3 -c '
-import sys
+import re, sys
 name = sys.argv[1]
 lines = sys.stdin.read().splitlines()
-header = next((l for l in lines if "SESSION ID" in l and "EGRESS" in l), None)
+header = next((l for l in lines if l.startswith("ID ") and "EGRESS" in l), None)
 if header is None:
     sys.exit(0)
-cols = ["VM", "SESSION ID", "NAME", "ADDRESS", "STATUS", "EGRESS", "TITLE"]
-starts = {c: header.find(c) for c in cols}
+cols = [(m.group(0), m.start()) for m in re.finditer(r"\S+(?: \S+)*", header)]
+starts = {c: s for c, s in cols}
 def cell(row, col):
-    start = starts[col]
+    start = starts.get(col, -1)
     if start < 0:
         return ""
     later = sorted(s for s in starts.values() if s > start)
     end = later[0] if later else len(row)
     return row[start:end].strip()
+def vm(host):
+    if host == "local-minvmd0":
+        return "default"
+    return host[: -len(".local-minvmd0")] if host.endswith(".local-minvmd0") else host
 for row in lines:
     if row is header or "  " not in row:
         continue
     if cell(row, "NAME") == name:
-        print("|".join(cell(row, c) for c in ["VM", "ADDRESS", "STATUS", "EGRESS"]))
+        print("|".join([vm(cell(row, "HOST")), cell(row, "ADDRESS"), cell(row, "STATE"), cell(row, "EGRESS")]))
         break
 ' "$1"
   }
@@ -32941,8 +33118,8 @@ for row in lines:
   echo "responder: $lt_b answers 127.0.0.1:$lt_port with $lt_marker"
 
   # ---- `min ls`: every box on every VM, with its address and egress -------
-  lt_run ls mnl ls
-  lt_want_rc ok "min ls with both VMs running"
+  lt_run ls mnl ls -o wide
+  lt_want_rc ok "min ls -o wide with both VMs running"
   local lt_ls="$LT_OUT" lt_cells_a lt_cells_b
   lt_cells_a="$(lt_ls_cells "$lt_a" "$lt_ls")"
   lt_cells_b="$(lt_ls_cells "$lt_b" "$lt_ls")"
@@ -33146,13 +33323,13 @@ $LT_ERR"
   TWO_VM_NAME=""
   # `min ls` starts the default VM again and lists the stopped VM's box from
   # its persisted record.
-  lt_run ls-stopped mnl ls
-  lt_want_rc ok "min ls with VM $lt_vm stopped"
+  lt_run ls-stopped mnl ls -o wide
+  lt_want_rc ok "min ls -o wide with VM $lt_vm stopped"
   lt_cells_b="$(lt_ls_cells "$lt_b" "$LT_OUT")"
   echo "check: min ls row for $lt_b: ${lt_cells_b:-<missing>}"
-  if [ "$(printf '%s' "$lt_cells_b" | cut -d'|' -f1)" != "$lt_vm (stopped)" ] \
+  if [ "$(printf '%s' "$lt_cells_b" | cut -d'|' -f1)" != "$lt_vm" ] \
      || [ "$(printf '%s' "$lt_cells_b" | cut -d'|' -f3)" != stopped ]; then
-    echo "::error::min ls does not list $lt_b as a stopped box on '$lt_vm (stopped)'"
+    echo "::error::min ls does not list $lt_b as a stopped box on VM '$lt_vm' (NET-152)"
     printf '%s\n' "$LT_OUT"
     lt_fail
   fi
@@ -33967,6 +34144,7 @@ case "${1:-}" in
     proof_task_run
     proof_task_network_inherits_session
     proof_project_box_type_network
+    proof_project_task_box_type
     proof_hooks
     proof_skip_scaffold
     proof_tty_relay
@@ -34090,7 +34268,7 @@ case "${1:-}" in
     proof_daemon_fetch_under_deny_all_host_address_box
     ;;
   lifecycle | session_exec | exec_reattach | box_exec | attach_ends_on_stop | session_rename | session_outbound_request | own_ip | own_ip_egress_declared_and_enforced | task_run | task_network_inherits_session | hooks \
-    | project_box_type_network \
+    | project_box_type_network | project_task_box_type \
     | skip_scaffold | tty_relay | sandbox | restart | fresh_install_own_ip_ingress_publishes_loopback \
     | own_ip_box_registers_with_the_vm_host_without_a_provider_flag \
     | vm_host_row_read_tracks_create_and_destroy \
@@ -34173,7 +34351,7 @@ case "${1:-}" in
     echo "usage: $0 [case]"
     echo "  no argument: every proof, in the whole-lane order"
     echo "  cases: lifecycle session_exec exec_reattach box_exec attach_ends_on_stop session_rename session_outbound_request own_ip own_ip_egress_declared_and_enforced task_run task_network_inherits_session hooks"
-    echo "         project_box_type_network"
+    echo "         project_box_type_network project_task_box_type"
     echo "         skip_scaffold tty_relay sandbox restart fresh_install_own_ip_ingress_publishes_loopback"
     echo "         own_ip_box_registers_with_the_vm_host_without_a_provider_flag"
     echo "         vm_host_row_read_tracks_create_and_destroy"

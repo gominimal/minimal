@@ -487,7 +487,11 @@ enum BoxLook {
 /// stays as it is.
 fn stopped_vm_holds(vm: &crate::client::VmSocket, name: &str) -> Option<HeldBy> {
     let held = stopped_vm_boxes(vm);
-    if held.iter().any(|h| h.name.eq_ignore_ascii_case(name)) {
+    if held.iter().any(|h| {
+        h.name
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case(name))
+    }) {
         return Some(HeldBy::Name);
     }
     held.iter()

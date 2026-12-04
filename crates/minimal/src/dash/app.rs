@@ -1350,6 +1350,7 @@ fn prepare_create(
             loadouts: crate::loadouts::resolve_active_loadouts(loadouts, client_config, global)?
                 .loadouts,
             ignore: Some(inputs.user_policy.vars().ignore().clone()),
+            service_facts: mfile::expand::ServiceFacts::default(),
         },
         global: Some(global.clone()),
     };

@@ -4757,6 +4757,45 @@ mod admission_refusal_tests {
         let mngr = server.state.sessions_manager().await;
         assert!(mngr.list_boxes(None).await.unwrap().is_empty());
     }
+
+    // BOX-001: a spec whose type is built on another built-in type than the
+    // creating verb's reaches the client with exit code 3 and its text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verb_root_refusal_reply_carries_exit_code() {
+        let server = TestServer::new().await;
+        let mut client = server.connect().await;
+        let mut req = create_session_req("ci-as-session", "/uwu");
+        req.config.creating_verb = minimald_rpc::CreatingVerb::Session;
+        req.spec = Some(serde_json_lenient::json!({
+            "v": 0,
+            "entry": "check",
+            "box": {"type": "ci"},
+            "type": {"root": "task"},
+            "install": {"packages": []},
+            "network": {"mode": "host_ip"},
+        }));
+        match client.call::<CreateSession>(&req).await {
+            CreateSessionReply::Err {
+                error,
+                code,
+                exit_code,
+                hint,
+            } => {
+                assert_eq!(
+                    error,
+                    "The box spec names the type `ci`, which extends the built-in type `task`, \
+                     and this command creates `session` boxes. No box was created. Run \
+                     `min task run check` to run a box of that type."
+                );
+                assert_eq!(exit_code, Some(3), "{error}");
+                assert_eq!(code, None);
+                assert_eq!(hint, None);
+            }
+            CreateSessionReply::Ok(reply) => panic!("the create is refused, not {reply:?}"),
+        }
+        let mngr = server.state.sessions_manager().await;
+        assert!(mngr.list_boxes(None).await.unwrap().is_empty());
+    }
 }
 
 /// The id this daemon process took when it started, which the session list
