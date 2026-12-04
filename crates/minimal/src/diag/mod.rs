@@ -131,11 +131,15 @@ pub struct BugArgs {
     /// Send the bundle to the diag portal and print its report URL
     ///
     /// The bundle leaves this computer. It is the same file that min bug
-    /// writes without --upload. min redacts values that look like secrets,
-    /// and the bundle holds no file contents. The portal keeps it for the
-    /// Minimal team for 7 days. No one diagnoses it until someone signs in
-    /// at the report URL and starts the diagnosis. min also prints the min diag delete command
-    /// that removes it sooner.
+    /// writes without --upload. It holds logs, config, state and process
+    /// and network listings from this computer and from each daemon. min
+    /// redacts values that look like secrets, such as tokens. It lists the
+    /// files of boxes and projects by name and size, and never copies their
+    /// contents.
+    /// The portal keeps it for the Minimal team for 7 days. No one
+    /// diagnoses it until someone signs in at the report URL and starts the
+    /// diagnosis. min also prints the min diag delete command that removes
+    /// it sooner.
     #[arg(long)]
     pub upload: bool,
     #[command(flatten)]

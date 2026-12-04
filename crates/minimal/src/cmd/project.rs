@@ -1150,17 +1150,13 @@ pub(crate) fn should_warm_host_cache(use_minvmd: bool) -> bool {
 
 /// Whether the user typed the old `--session` spelling of `min add --box`.
 /// `typed` is the process argv. clap gives the alias no trace in the
-/// parsed args, so this counts the typed `--session` words. A package
-/// list can hold a literal `--session` after the first package (the list
-/// is a trailing var arg), so those do not count.
+/// parsed args, so this counts every typed `--session` word, before and
+/// after a `--`. A package list can hold a literal `--session` (the list
+/// is a trailing var arg), so the words that clap put in the package list
+/// do not count.
 pub(crate) fn typed_add_session_flag(typed: &[String], packages: &[String]) -> bool {
     let is_session = |arg: &&String| arg.as_str() == "--session";
-    let typed = typed
-        .iter()
-        .take_while(|arg| arg.as_str() != "--")
-        .filter(is_session)
-        .count();
-    typed > packages.iter().filter(is_session).count()
+    typed.iter().filter(is_session).count() > packages.iter().filter(is_session).count()
 }
 
 /// The line `min add --session` prints on stderr before it does what
@@ -1865,6 +1861,14 @@ mod add_tests {
         assert!(!typed_add_session_flag(
             &argv(&["min", "add", "--box", "--", "--session"]),
             &argv(&["--session"])
+        ));
+        assert!(typed_add_session_flag(
+            &argv(&["min", "add", "--session", "--", "ripgrep", "--session"]),
+            &argv(&["ripgrep", "--session"])
+        ));
+        assert!(!typed_add_session_flag(
+            &argv(&["min", "add", "--box", "--", "ripgrep", "--session"]),
+            &argv(&["ripgrep", "--session"])
         ));
     }
 }

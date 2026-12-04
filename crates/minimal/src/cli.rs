@@ -2331,10 +2331,11 @@ pub struct EgressArgs {
     ///
     /// Repeat the flag for more subnets. It adds to the allow_subnets that
     /// minimal.toml declares for the box. Once you give any egress flag, an
-    /// --allow-subnets or --allow-dns-hosts list that you do not give
-    /// allows nothing, unless the host opts out. So --allow-dns-hosts
-    /// github.com alone reaches no address directly, and --allow-subnets
-    /// 0.0.0.0/0 allows every address.
+    /// --allow-subnets or --allow-dns-hosts list that neither a flag nor
+    /// minimal.toml gives allows nothing, unless the host opts out. So with
+    /// no allow_subnets in minimal.toml, --allow-dns-hosts github.com alone
+    /// reaches no address directly. --allow-subnets 0.0.0.0/0, or
+    /// allow_subnets = ["0.0.0.0/0"] in minimal.toml, allows every address.
     ///
     /// The egress flags work with --network own_ip and --network host_ip.
     /// own_ip enforces every rule. On a host_ip box, a host that filters
@@ -2348,8 +2349,9 @@ pub struct EgressArgs {
     /// Allow outbound traffic to this DNS host name, such as github.com
     ///
     /// Repeat the flag for more hosts. It adds to the allow_dns_hosts that
-    /// minimal.toml declares for the box. Without --allow-subnets, the box
-    /// reaches the named hosts by name and no address directly.
+    /// minimal.toml declares for the box. When neither --allow-subnets nor
+    /// minimal.toml allows a subnet, the box reaches the named hosts by name
+    /// and no address directly.
     #[arg(long = "allow-dns-hosts", value_name = "HOST", value_parser = parse_dns_host)]
     pub allow_dns_hosts: Vec<String>,
     /// Allow outbound traffic to every host of this service, such as github
