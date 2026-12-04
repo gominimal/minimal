@@ -120,6 +120,35 @@ pub enum Error {
         first: String,
         second: String,
     },
+    /// A loadout's `[network]` table holds a key other than `uses` and the
+    /// two egress lists (BOX-239). Carries the loadout's file, as a message
+    /// names it, and the key. Exits 3.
+    LoadoutNetworkKey {
+        loadout_file: String,
+        key: String,
+    },
+    /// A loadout names a service that the Service Library does not hold
+    /// (BOX-239). Carries the loadout's file and the name, and the names the
+    /// library holds. Exits 3.
+    LoadoutUnknownService {
+        loadout_file: String,
+        name: String,
+        known: String,
+    },
+    /// A grant that a service in `network.uses` derives has the variable
+    /// name of a `client_env` entry of `[secrets]` (BEP-103). Carries the
+    /// variable and the service. Exits 3.
+    DerivedGrantConflictsWithClientEnv {
+        variable: String,
+        service: String,
+    },
+    /// One variable name is delivered as a plain value and as a sealed grant
+    /// (BOX-243). Carries the name, and what delivers each. Exits 3.
+    OneNameTwoDeliveries {
+        name: String,
+        plain: String,
+        sealed: String,
+    },
     /// A layer sets `vars` or `vars_lenient` as one of its own keys
     /// (BOX-206). Carries the key, the table that sets it (`None` for the
     /// top level of a loadout file) and the file. Exits 3.
@@ -309,6 +338,10 @@ impl Error {
             | Error::ConstraintViolated { .. }
             | Error::BoxType(_)
             | Error::LoadoutVarConflict { .. }
+            | Error::DerivedGrantConflictsWithClientEnv { .. }
+            | Error::OneNameTwoDeliveries { .. }
+            | Error::LoadoutNetworkKey { .. }
+            | Error::LoadoutUnknownService { .. }
             | Error::RetiredVarKey { .. }
             | Error::VarSetTwice { .. }
             | Error::InvalidVarName { .. }
@@ -333,6 +366,8 @@ impl Error {
         match self {
             Error::LoadoutSetsLoadoutMode { .. }
             | Error::NamedLoadoutOnSealedBox { .. }
+            | Error::LoadoutNetworkKey { .. }
+            | Error::LoadoutUnknownService { .. }
             | Error::LoadoutVarConflict { .. } => false,
             Error::VarSetTwice { table, .. } => table.is_some(),
             Error::LegacyTable { legacy, .. } => legacy.is_in_project_file(),
@@ -619,6 +654,39 @@ impl fmt::Display for Error {
                 // The first layer starts a sentence. `second` is mid-sentence.
                 sentence_start(first)
             ),
+            Error::LoadoutNetworkKey { loadout_file, key } => write!(
+                f,
+                "{loadout_file} sets {key} in its [network] table. A loadout's [network] \
+                 table holds `uses` and the two egress lists `egress.allow_dns_hosts` and \
+                 `egress.allow_subnets`, and no other key. Remove {key}; a project, a box \
+                 type or your policy states a restriction."
+            ),
+            Error::LoadoutUnknownService {
+                loadout_file,
+                name,
+                known,
+            } => write!(
+                f,
+                "{loadout_file} names the service {name:?} in its [network] uses, which \
+                 Minimal does not know. Its services are {known}. Fix the name, or remove \
+                 it from uses."
+            ),
+            Error::DerivedGrantConflictsWithClientEnv { variable, service } => write!(
+                f,
+                "The service {service} in network.uses gives the box a sealed secret under \
+                 the name {variable}, and [secrets] already copies {variable} from your \
+                 environment with source = \"client_env\". Remove the {variable} entry from \
+                 [secrets], or remove {service} from network.uses."
+            ),
+            Error::OneNameTwoDeliveries {
+                name,
+                plain,
+                sealed,
+            } => write!(
+                f,
+                "The name {name} is delivered two ways: {plain} gives it as a plain value, \
+                 and {sealed} gives it as a sealed secret. Keep one of them."
+            ),
             Error::RetiredVarKey {
                 key, table, file, ..
             } => match table {
@@ -769,6 +837,10 @@ impl std::error::Error for Error {
             // once.
             Error::BoxType(_) => None,
             Error::LoadoutVarConflict { .. } => None,
+            Error::DerivedGrantConflictsWithClientEnv { .. } => None,
+            Error::OneNameTwoDeliveries { .. } => None,
+            Error::LoadoutNetworkKey { .. } => None,
+            Error::LoadoutUnknownService { .. } => None,
             Error::RetiredVarKey { .. } => None,
             Error::VarSetTwice { .. } => None,
             Error::InvalidVarName { .. } => None,

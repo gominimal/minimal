@@ -856,6 +856,24 @@ fi
 # orientation banner (built-in `default` loadout). An operator's own
 # `default_loadouts`/`default.toml` must not leak into the canonical proof.
 export XDG_CONFIG_HOME="$WORK/config"
+
+# BEP-105: a box that holds a [secrets] credential needs an approval for its
+# project, and a project file cannot supply one. The sessions below start
+# headless and cannot answer the question, so this runner's own policy file
+# allows every credential it holds, as a CI runner for trusted jobs does
+# (arch D6, "Deciding a credential"). Every write of user_policy.toml in this
+# script goes through e2e_policy, so no case drops the rule: it writes the
+# policy text it is given, if any, and then the rule.
+e2e_policy() {
+  mkdir -p "$XDG_CONFIG_HOME/minimal"
+  {
+    if [ "$#" -gt 0 ]; then
+      printf '%s\n' "$1"
+    fi
+    printf '[credential-rules]\naction_for_unspecified = "allow"\n'
+  } >"$XDG_CONFIG_HOME/minimal/user_policy.toml"
+}
+e2e_policy
 if [ -n "$E2E_VM" ]; then
   mkdir -p "$XDG_CONFIG_HOME/minimal"
   printf '[host-exposures]\ne2e = { proto = "tcp", port = %s }\n' "$E2E_HOST_EXPOSURE_PORT" \
@@ -1636,7 +1654,7 @@ fail() {
 # the other side.
 hook_allow() {
   mkdir -p "$XDG_CONFIG_HOME/minimal"
-  printf '[hooks]\nallow = ["%s"]\n' "$1" > "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy "$(printf '[hooks]\nallow = ["%s"]' "$1")"
 }
 # `mktemp -d`, then resolve it. macOS's /tmp is a symlink to /private/tmp,
 # and `min session start` reports the project by its RESOLVED path —
@@ -7588,7 +7606,8 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
   # against — not in the run's subshell, where it would reach `min` just the
   # same but read as an accident (SC2030).
   mkdir -p "$XDG_CONFIG_HOME/minimal"
-  printf '[vars]\nallow = ["E2E_INHERIT_MARKER"]\n' > "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy '[vars]
+allow = ["E2E_INHERIT_MARKER"]'
   export E2E_INHERIT_MARKER=hello-from-the-host
   env_out="$(cd "$TASK_SEED_DIR" && mnl task run e2e-envprint 2>"$WORK/env-inherit.err")"
   rc=$?
@@ -7618,7 +7637,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
 
   # Without the allow entry the var is refused at the policy gate, and the
   # error carries the `[vars] allow` snippet to paste.
-  rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy
   export E2E_INHERIT_MARKER=hello-from-the-host
   (cd "$TASK_SEED_DIR" && mnl task run e2e-envprint >/dev/null 2>"$WORK/env-ungranted.err")
   rc=$?
@@ -8444,7 +8463,7 @@ exit' TERM=vt220 python3 "$ROOT/scripts/e2e-attach-pty.py" - \
   # execution: it must refuse, and the error must carry a snippet the user
   # can act on. Asserting the snippet's CONTENT is what catches a regression
   # to an unmatchable project path.
-  rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy
   if (cd "$HOOK_SEED_DIR" && mnl session start --detach --no-input >/dev/null 2>"$WORK/hooks-gate.err"); then
     echo "::error::activation with un-allow-listed project hooks should have refused"
     fail
@@ -8498,7 +8517,7 @@ exit' TERM=vt220 python3 "$ROOT/scripts/e2e-attach-pty.py" - \
   mnl box rm --force "$nohooks_sid" >/dev/null 2>&1 || true
   echo "--no-hooks suppresses execution and composition OK"
   rm -rf "$HOOK_SEED_DIR"; HOOK_SEED_DIR=""
-  rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy
   echo "::endgroup::"
 
   # -- Loadout-declared hooks ------------------------------------------------
@@ -9098,7 +9117,7 @@ if [ -n "$SEED_DIR" ] || [ -n "$SEEDED_MFILE" ]; then
     echo "--- stderr ---"; cat "$WORK/hooks-restart.err" 2>/dev/null || true
     fail
   }
-  rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy
 fi
 
 # Shut the daemon down; it must not survive.
@@ -20342,7 +20361,8 @@ GOA_TCP_PROBE_EOF
   # mirroring the task proof's [vars] allow idiom, and remove the entry
   # once the box is up so nothing later reads it as standing policy.
   mkdir -p "$XDG_CONFIG_HOME/minimal"
-  printf '[vars]\nallow = ["NPM_CONFIG_CACHE"]\n' > "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy '[vars]
+allow = ["NPM_CONFIG_CACHE"]'
 
   # ---- the hostname-only box ----------------------------------------------
   goa_t_args=""
@@ -20359,7 +20379,7 @@ GOA_TCP_PROBE_EOF
     fail
   }
   goa_t_sid="$(printf '%s\n' "$goa_t_sid" | tail -n1 | tr -d '\r')"
-  rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+  e2e_policy
   echo "hostname-only box: $goa_t_sid ($GOA_T_NAME)"
 
   # The box must be able to run a probe at all — a host that is itself a
@@ -20550,18 +20570,19 @@ $(cat "$WORK/goa-$label-1.err" "$WORK/goa-$label-2.err" 2>/dev/null || true)"
   # it needs the public internet. The rule is minvmd's, so a target without
   # a VM has nothing to prove here.
   if [ -n "$E2E_VM" ]; then
-    printf '[vars]\nallow = ["NPM_CONFIG_CACHE"]\n' > "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+    e2e_policy '[vars]
+allow = ["NPM_CONFIG_CACHE"]'
     goa_r_sid="$(cd "$GOA_T_SEED_DIR" && mnl session start --detach --no-input \
       --name "$GOA_R_NAME" --network own_ip \
       --allow-subnets 0.0.0.0/0 --allow-dns-hosts github.com \
       2>"$WORK/goa-activate-r.err")" || {
-      rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+      e2e_policy
       echo "::error::'min session start' for the resolver-reach box failed"
       echo "--- stderr ---"; cat "$WORK/goa-activate-r.err" 2>/dev/null || true
       fail
     }
     goa_r_sid="$(printf '%s\n' "$goa_r_sid" | tail -n1 | tr -d '\r')"
-    rm -f "$XDG_CONFIG_HOME/minimal/user_policy.toml"
+    e2e_policy
     echo "resolver-reach box: $goa_r_sid ($GOA_R_NAME)"
     goa_tcp_out="$(mnl box exec "$goa_r_sid" -- \
       bash -c "/usr/bin/timeout 30 python3 /workbench/e2e-dns-tcp-probe.py github.com" \

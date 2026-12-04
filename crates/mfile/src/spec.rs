@@ -1511,6 +1511,9 @@ pub fn ignored_section_warning(section: &str) -> String {
     if section == boxes::core::bep::STORE_RULES_TABLE {
         return boxes::core::bep::PROJECT_STORE_RULES_IGNORED.to_owned();
     }
+    if section == boxes::credential_rules::CREDENTIAL_RULES_TABLE {
+        return boxes::credential_rules::PROJECT_CREDENTIAL_RULES_IGNORED.to_owned();
+    }
     format!(
         "minimal.toml has a [{section}] table. A project cannot set {section}, \
          so the table is ignored. Put the rules in your own config.toml instead. \
