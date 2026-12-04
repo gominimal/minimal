@@ -2773,6 +2773,60 @@ access: 1 entries
         assert!(matches!(store.remove("-x"), Err(StoreError::InvalidId(_))));
     }
 
+    // `min secret set`, `min secret list` and `min secret rm`, in a session
+    // that cannot reach the keyring that held this user's secrets, are
+    // refused, and the encrypted file store takes nothing.
+    #[cfg(all(target_os = "linux", feature = "secret-service"))]
+    #[test]
+    fn linux_secrets_are_refused_where_the_keyring_that_held_them_is_out_of_reach() {
+        use crate::file_items::testing::MemoryTpm;
+        use crate::file_items::{FileItems, HostKeys, TpmFailure};
+        use crate::host_items::HostItems;
+        use crate::secret_items::{Cause, MemoryItems};
+
+        // A session that cannot reach the keyring that held this user's
+        // secrets on this host: the marker is there and the service does
+        // not answer.
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets");
+        let marker = dir.path().join("secret-service-used");
+        std::fs::write(&marker, b"").unwrap();
+        let absent = Cause::Unreachable("no session bus answered".into());
+        let service = MemoryItems::default();
+        service.set_failure(Some(absent.clone()));
+        let tpm = MemoryTpm::failing(TpmFailure::Absent("This host has no TPM device".into()));
+        let items = HostItems::over(
+            service,
+            Some(FileItems::new(
+                secrets.clone(),
+                HostKeys::new(&secrets, tpm),
+            )),
+        )
+        .marked_at(marker.clone());
+        let elsewhere = format!(
+            "a Secret Service keyring has held this user's secrets on this machine, and this session cannot reach it: {absent}. Run the command again from the desktop session. If this machine no longer has that keyring, run `rm '{}'`, and Minimal then keeps secrets in its encrypted file store",
+            marker.display()
+        );
+        let store = host::SecretItems::new(items);
+        let refusal = |err: StoreError, action: &str| {
+            assert!(
+                matches!(err, StoreError::KeyringElsewhere { .. }),
+                "{err:?}"
+            );
+            assert_eq!(
+                err.to_string(),
+                format!("Minimal did not {action}: {elsewhere}.")
+            );
+        };
+        refusal(
+            store.set(SERVICE, "claude", b"value").unwrap_err(),
+            "store the secret",
+        );
+        refusal(store.list().unwrap_err(), "list the secrets");
+        refusal(store.remove("claude").unwrap_err(), "remove the secret");
+        assert!(!secrets.exists(), "the file store took nothing");
+    }
+
     // A Linux host without a usable Secret Service gets a refusal that
     // names what to install or set up, and a locked keyring one that says
     // so. Neither shows a prompt.

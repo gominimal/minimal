@@ -1417,7 +1417,11 @@ Each unseal uses that one. Because the persistent key works without the
 owner password, a TPM whose owner hierarchy has a password still seals and
 unseals under it. When that key is gone from its handle, or another key is
 there, the command fails, says so, and does not make another key. The store
-opens again once the same key is back at the handle.
+opens again once the same key is back at the handle. A storage key made under
+the owner hierarchy from the same template is the same key, unless someone
+cleared the TPM since. So a key that `systemd` made at boot comes back when
+its setup runs again. On a host that has that unit, run
+`sudo systemctl restart systemd-tpm2-setup.service`.
 
 With no persistent storage key, a TPM whose owner hierarchy has a password
 is one that `min` cannot use. `min` has no way to take that password. A new

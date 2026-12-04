@@ -1244,6 +1244,48 @@ mod tests {
         other.try_lock().expect("the lock is free once dropped");
     }
 
+    // A sign-in in a session that cannot reach the keyring that held this
+    // user's secrets is refused, and the encrypted file store takes
+    // nothing.
+    #[cfg(all(target_os = "linux", feature = "secret-service"))]
+    #[test]
+    fn a_linux_sign_in_is_refused_where_the_keyring_that_held_it_is_out_of_reach() {
+        use crate::file_items::testing::MemoryTpm;
+        use crate::file_items::{FileItems, HostKeys, TpmFailure};
+        use crate::host_items::HostItems;
+        use crate::secret_items::{Cause, MemoryItems};
+
+        // A session that cannot reach the keyring that held this user's
+        // secrets on this host: the marker is there and the service does
+        // not answer.
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets");
+        let marker = dir.path().join("secret-service-used");
+        std::fs::write(&marker, b"").unwrap();
+        let absent = Cause::Unreachable("no session bus answered".into());
+        let service = MemoryItems::default();
+        service.set_failure(Some(absent.clone()));
+        let tpm = MemoryTpm::failing(TpmFailure::Absent("This host has no TPM device".into()));
+        let items = HostItems::over(
+            service,
+            Some(FileItems::new(
+                secrets.clone(),
+                HostKeys::new(&secrets, tpm),
+            )),
+        )
+        .marked_at(marker.clone());
+        let elsewhere = format!(
+            "a Secret Service keyring has held this user's secrets on this machine, and this session cannot reach it: {absent}. Run the command again from the desktop session. If this machine no longer has that keyring, run `rm '{}'`, and Minimal then keeps secrets in its encrypted file store",
+            marker.display()
+        );
+        let err = host::write_in(&items, "meta", "secret").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("Minimal did not write the sign-in: {elsewhere}")
+        );
+        assert!(!secrets.exists(), "the file store took nothing");
+    }
+
     // The sign-in is two Secret Service items, each under the one attribute
     // `service`. A write replaces both in place, and a line end after the
     // held text reads the same.
