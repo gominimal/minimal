@@ -25,8 +25,10 @@ bash = "echo Hello from $(uname -s) && date"
 ```
 
 `exec` runs one command with no shell. `bash` runs a bash script, so use it
-for a pipe or a `$(...)`. A task sets exactly one of the two. `packages`
-lists the tools the task gets.
+for a pipe or a `$(...)`. `echo` prints a fixed string, such as a pointer to
+the docs. A task sets exactly one of `exec`, `bash` and `echo`, so a task
+with only `echo` is valid. `packages` lists the tools the task gets.
+The [task reference](../reference/tasks.md) describes each action.
 
 ## Run a task
 
@@ -78,7 +80,9 @@ env_vars.AWS_PROFILE = { inherit = true }
 
 A string sets a fixed value. `{ inherit = true }` copies the value from the
 shell that runs `min task run`. When that shell does not set the variable,
-`min` refuses the run before it creates the box.
+`min` refuses the run before it creates the box. There is one exception.
+When the `ignore` rule of your user policy matches the name, `min` drops
+the variable without looking up its value, and the task runs without it.
 
 `min` checks the name of each variable against the `[vars]` section of your
 [user policy](../reference/user-policy.md) before it reads a value. When
@@ -107,6 +111,14 @@ network = { egress = { allow_dns_hosts = ["git.example.com"] }, uses = ["github"
 ```
 
 This task may reach `git.example.com` and the hosts of `github`.
+
+A task with no `mode` runs in `host_ip` mode. Minimal enforces the egress
+rules of a `host_ip` box only on a host that can filter each box. On Linux
+without KVM, `minimald` cannot always filter the traffic of one box. It then
+runs the task without its egress rules, and the task can reach hosts that
+the list does not name.
+[What the network allows](../concepts/supply-chain-and-sandboxing.md#what-the-network-allows)
+explains the network modes.
 
 A task cannot use your GitHub sign-in in this release. `min task run`
 refuses a task that declares a [grant](../guide/glossary.md#grant) for the

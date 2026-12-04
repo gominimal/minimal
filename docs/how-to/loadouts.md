@@ -24,7 +24,11 @@ rule for a variable that both set.
 ## Create a loadout
 
 Create the directory, then write one TOML file in it. The name of the file
-is the name of the loadout, so `dev.toml` defines the loadout `dev`:
+is the name of the loadout, so `dev.toml` defines the loadout `dev`.
+
+The examples on this page use `~/.config`. When `XDG_CONFIG_HOME` holds an
+absolute path, `min` reads `$XDG_CONFIG_HOME/minimal` in its place, so use
+that directory instead.
 
 ```shell
 mkdir -p ~/.config/minimal/loadouts
@@ -60,8 +64,7 @@ A loadout holds four kinds of settings:
 - `[[lifecycle_hooks]]` runs a script inside the box. `on_activate` runs
   when `min` creates the box, and `on_attach` runs each time you attach.
 
-When `XDG_CONFIG_HOME` holds an absolute path, the directory is
-`$XDG_CONFIG_HOME/minimal/loadouts`. To keep a loadout in a git repository,
+To keep a loadout in a git repository,
 use a directory in place of the file, such as
 `~/.config/minimal/loadouts/dev/loadout.toml`. The
 [loadouts reference](../reference/loadouts.md) gives every key.
@@ -86,8 +89,9 @@ does not change a box that exists. To pick up the edit, remove the box with
 
 ## Apply loadouts by default
 
-In `~/.config/minimal/config.toml`, list the loadouts that every start
-applies:
+In `~/.config/minimal/config.toml`, or `$XDG_CONFIG_HOME/minimal/config.toml`
+when `XDG_CONFIG_HOME` holds an absolute path, list the loadouts that every
+start applies:
 
 ```toml
 [loadouts]

@@ -31,9 +31,12 @@ locked_commit = "<commit hash>"
 ```
 
 `locked_commit` is the [registry pin](../guide/glossary.md#registry-pin).
-Minimal reads every build spec and stack at that commit, so the pin fixes the
-version of every package the project can use. Two people who start a box from
-the same `minimal.toml` get the same packages. The pin moves only when you run
+Minimal reads every build spec and stack of the registry at that commit, so
+the pin fixes the version of every package that the registry defines. Two
+people who start a box from the same `minimal.toml` get the same registry
+packages. The pin does not cover the packages in the project's own
+`packages/` directory or the packages that a loadout adds. A change to either
+one can change the packages of a box. The pin moves only when you run
 [`min update`](../reference/cli-min.md#init-add-update). That command sets
 `locked_commit` to the current head of `branch` and leaves the change in your
 working tree for you to review and commit.
