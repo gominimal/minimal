@@ -8693,6 +8693,14 @@ impl BoxRegistry {
         })
     }
 
+    /// Whether this registry keeps a box with no row (#3988): a reconcile
+    /// pass then has kept boxes to check against the guest's list, so the
+    /// reconcile thread runs one (#3989).
+    #[must_use]
+    pub fn holds_kept_boxes(&self) -> bool {
+        !self.kept_box_set().is_empty()
+    }
+
     /// Whether any `host_ip` box's rules are held, resident or set aside,
     /// any credentialed id waits for its box's destroy to revoke it, or any
     /// requester build row waits for its box's end: a reconcile has nothing
@@ -12242,9 +12250,6 @@ mod tests {
         assert_eq!(std::fs::read(&path).expect("the file stays"), unusable);
     }
 
-    /// NET-148, NET-152: a VM's persisted box records read without a daemon
-    /// — each box's name and id — and a file of another version, or one that
-    /// does not parse, reads as no boxes and is left exactly as it was.
     /// #3988, #3989: a reconcile forgets a kept box the guest does not list,
     /// once the grace for its create has passed: an unused mint, a create
     /// that failed after it, or a box the guest removed. A mint whose create
@@ -12323,6 +12328,9 @@ mod tests {
         );
     }
 
+    /// NET-148, NET-152: a VM's persisted box records read without a daemon
+    /// — each box's name and id — and a file of another version, or one that
+    /// does not parse, reads as no boxes and is left exactly as it was.
     #[test]
     fn persisted_box_names_read_without_a_daemon() {
         let dir = tempfile::tempdir().expect("a temp dir");

@@ -1189,7 +1189,13 @@ where
                 }
                 while receiver.try_recv().is_ok() {}
                 last = Some(std::time::Instant::now());
-                if !boxes.holds_host_ip_boxes() && !boxes.build_grants().holds_any() {
+                // A kept box with no row is checked against the guest's
+                // list too (#3989), so a VM whose only boxes are kept ones
+                // still runs a pass.
+                if !boxes.holds_host_ip_boxes()
+                    && !boxes.build_grants().holds_any()
+                    && !boxes.holds_kept_boxes()
+                {
                     continue;
                 }
                 // Taken before the read, so a box a client admits while the
@@ -10984,6 +10990,48 @@ mod tests {
                 std::time::Instant::now() < deadline,
                 "the resident host_ip boxes stayed {:?}, not {want:?}",
                 resident_host_ip_sessions(registry)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// #3988, #3989: a VM whose only box is a kept one, a minted id with no
+    /// row and no `host_ip` rules, still runs a reconcile pass, and the pass
+    /// forgets the box once its grace has passed and the guest does not list
+    /// it, so a stopped VM's listing never shows it.
+    #[test]
+    fn reconcile_thread_forgets_a_kept_box_the_guest_does_not_list() {
+        const NOT_SOON: Duration = Duration::from_secs(3600);
+        let registry = BoxRegistry::new(SUBNET);
+        registry.freeze_clock();
+        let unused = boxes::SessionId::mint();
+        registry.keep_minted_box(unused);
+        assert!(registry.holds_kept_boxes());
+        assert!(!registry.holds_host_ip_boxes());
+        assert!(!registry.build_grants().holds_any());
+        registry.advance_clock(crate::box_registry::KEPT_BOX_RECONCILE_GRACE);
+        let (calls_tx, calls) = std::sync::mpsc::channel();
+        let (answers, answers_rx) = std::sync::mpsc::channel();
+        let nudge = spawn_host_ip_reconcile_with(
+            registry.clone(),
+            NOT_SOON,
+            scripted_guest_reader(calls_tx, answers_rx),
+            |_: &str| {},
+            |_| {},
+        )
+        .expect("the reconcile thread starts");
+        nudge.nudge();
+        calls
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a VM with only a kept box still reads the guest's list");
+        answers
+            .send(Ok(std::collections::BTreeMap::new()))
+            .expect("the reader waits");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while registry.holds_kept_boxes() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pass did not forget the kept box the guest does not list"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
