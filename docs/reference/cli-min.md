@@ -1064,7 +1064,9 @@ The script holds only what this host is missing from:
   group from the device and adds you to it. The TPM then seals the key of an
   [encrypted file store](#the-encrypted-file-store-on-linux) that `min` makes
   after your next login, unless the TPM's owner hierarchy has a password.
-  A host with no TPM device does not get this item
+  A host with no TPM device does not get this item. `--undo` takes the
+  membership back, and from your next login a store whose key the TPM
+  sealed does not open
 
 On macOS the step installs the box-name service's program in an app bundle,
 `/Library/PrivilegedHelperTools/Minimal.app`, that root owns. The service and

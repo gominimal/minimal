@@ -4151,7 +4151,9 @@ const MACOS_UNDO_VM_RUNNING_NOTE: &str = "note: a VM is running, so the loopback
 #[cfg(any(test, not(target_os = "macos")))]
 const LINUX_UNDO_WHAT: &str = "Remove what `min finalize-install` installed on this host: the \
      resolver setting for box names, Minimal's DNS service, the user-namespace profile, \
-     the classifier tree, and the kvm and TPM device group memberships the step added";
+     the classifier tree, and the kvm and TPM device group memberships the step added. From \
+     the next login after the TPM device group membership is gone, an encrypted file store \
+     whose key the TPM sealed does not open";
 
 /// The AppArmor profile directory the user-namespace profile installs under.
 #[cfg(any(test, not(target_os = "macos")))]
