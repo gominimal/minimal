@@ -729,6 +729,7 @@ mod tests {
 
     fn entry(id: &str, name: Option<&str>, box_type: &str, state: &str) -> BoxListingEntry {
         BoxListingEntry {
+            type_root: None,
             title: None,
             last_activity: None,
             network: None,

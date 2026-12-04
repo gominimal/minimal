@@ -503,17 +503,21 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
     verify: cargo nextest run -p minimal task_type_entry_run_refuses_a_broken_box_type
     <!-- unwanted; `min init <entry> --type task` appends a `[boxes.<entry>]` entry with no action for the person to fill in, so the entry cannot fail the file's load -->
 
-- **BCLI-030** THE SYSTEM SHALL provide `min session list|start|attach|logs|stop|rm` and `min task run|list|logs|stop|rm` as aliases of the `min box` forms, filtered to boxes of that type, `min session attach` included (BCLI-032).
+- **BCLI-030** THE SYSTEM SHALL provide `min session list|start|attach|logs|stop|rm` and `min task run|list|logs|stop|rm` as aliases of the `min box` forms, filtered to the boxes whose type is that type or a type whose built-in root is that type (BOX-059), `min session attach` included (BCLI-032).
   tier:     T0
   verify:   cargo nextest run -p minimal type_noun_verbs_alias_box_forms
+  verify:   cargo nextest run -p minimal typed_records_cover_types_built_on_the_noun
+  verify:   cargo nextest run -p minimal type_nouns_cover_project_types_built_on_them
+  <!-- owner ruling 2026-12-03, gominimal/minimal#3997 (Karl): a type noun covers the types that extend it, as `min session start` starts an entry of a session-rooted project type. A box records its own type (BOX-001), and the noun matches it by its built-in root, so recording `netsess` or `ci` hides no box from `min session` or `min task`. -->
 
-- **BCLI-032** WHEN `min session attach <box>` runs THE SYSTEM SHALL behave as `min box attach <box>` (BCLI-068), filtered to boxes of type `session`.
+- **BCLI-032** WHEN `min session attach <box>` runs THE SYSTEM SHALL behave as `min box attach <box>` (BCLI-068), filtered to the boxes of type `session` or of a type whose built-in root is `session` (BCLI-030).
   tier:     T0
   verify:   cargo nextest run -p minimal session_attach_is_box_attach_filtered_to_sessions
+  verify:   cargo nextest run -p minimal type_nouns_cover_project_types_built_on_them
   - IF `min session attach` targets a box without `pty_enabled` THEN THE SYSTEM SHALL report BCLI-068's refusal for a box without a PTY.
     tier:   T0
     verify: cargo nextest run -p minimal session_attach_non_pty_reports_box_attach_refusal
-  - WHEN `min session attach` runs with no address THE SYSTEM SHALL resolve the box as a bare `min box attach` does (BCLI-068), counting only boxes of type `session`.
+  - WHEN `min session attach` runs with no address THE SYSTEM SHALL resolve the box as a bare `min box attach` does (BCLI-068), counting only boxes of type `session` or of a type whose built-in root is `session`.
     <!-- event-driven; the architecture's `min box attach` paragraph (L492): `min session attach` is the same verb filtered to sessions, with and without an address -->
     tier:   T0
     verify: cargo nextest run -p minimal session_attach_without_address_picks_project_else_sole

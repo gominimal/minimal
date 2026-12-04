@@ -1542,12 +1542,12 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_certificate: Option<String>,
 
-    /// The Box Type this box was created as (BOX-001): the type the
-    /// creating verb names: [`SESSION_BOX_TYPE`] for every box
-    /// `min session activate` creates, and [`TASK_BOX_TYPE`] for every box
-    /// `min task run` creates. Daemon-owned: the create stamps it from
-    /// the request's creating verb, and no client field names the type.
-    /// `None` for a record that predates the field.
+    /// The Box Type this box was created as (BOX-001): the type its
+    /// received spec names, such as a project type built on
+    /// [`SESSION_BOX_TYPE`] or [`TASK_BOX_TYPE`], else the creating verb's
+    /// type for a create that sends no spec. Daemon-owned: the create
+    /// stamps it, after admission checked the spec's built-in root
+    /// (BOX-160). `None` for a record that predates the field.
     #[serde(default)]
     pub box_type: Option<String>,
 

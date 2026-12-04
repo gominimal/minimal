@@ -177,7 +177,10 @@ min session list [--all] [--parent <BOX>] [-o json|wide]
 
 Lists the session boxes of the current project, in any state. It is
 `min box list` limited to session boxes, with the same columns and the same
-flags, except `--type`. The noun sets the type. `--all` lists the session
+flags, except `--type`. The noun sets the type. A session box is a box of
+the type `session` or of a `[box_types]` type that extends `session`. Such a
+box shows its own type in the `TYPE` column, and `min session attach`,
+`logs`, `stop` and `rm` find it too. `--all` lists the session
 boxes of every project. `--parent <BOX>` lists only the session boxes that
 are child boxes of that box. `-o json`, or
 `--output json`, writes the boxes as one JSON array, and `-o wide` adds the
@@ -450,7 +453,8 @@ min task rm [--force] <BOX>
 These are the [`box list`](#box-list), [`box logs`](#box-logs),
 [`box stop`](#box-stop) and [`box rm`](#box-rm) commands for task boxes only,
 with the same flags. `min task list` does not take `--type`, because the
-noun sets the type. A task that ended shows its exit code in the list, such
+noun sets the type. A task box is a box of the type `task` or of a
+`[box_types]` type that extends `task`, and the list shows its own type. A task that ended shows its exit code in the list, such
 as `exited (exit 3)`, until `min box prune` removes it. `min task logs` does
 not take `--exec`.
 
@@ -469,6 +473,7 @@ type, else the project's only entry.
 The command starts an entry whose type is `session` or `task`, or a
 `[box_types]` type that extends one of them. An entry of a `[box_types]` type
 starts as the type it extends, and its box takes that type's `defaults`.
+The box records the entry's own type, which `min box list` shows.
 An entry of another built-in type, or of a type that extends one, is refused
 with exit code 2 before the command creates a box. An entry whose type does
 not resolve, or that has no `type`, is an invalid `minimal.toml`: the command

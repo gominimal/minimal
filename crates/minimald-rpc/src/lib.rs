@@ -3477,6 +3477,12 @@ pub struct BoxListingEntry {
     /// The box's type, `None` for a record that predates the field.
     #[serde(default)]
     pub box_type: Option<String>,
+    /// The built-in type the box's type is built on (BOX-059): the type
+    /// itself for a built-in type, and the stored spec's `type.root` for a
+    /// project type. `None` when the daemon cannot tell, and from a daemon
+    /// that predates the field. [`Self::is_of_type_noun`] reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_root: Option<String>,
     /// The box that created this one, `None` for a box created outside
     /// any box.
     #[serde(default)]
@@ -3544,6 +3550,17 @@ pub struct BoxListingEntry {
     /// input, from the same live attributes. `None` when neither is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_activity: Option<chrono::DateTime<Utc>>,
+}
+
+impl BoxListingEntry {
+    /// Whether a type noun, `session` or `task`, covers this box
+    /// (BCLI-030; owner ruling 2026-12-03, gominimal/minimal#3997): the
+    /// box's type is `noun`, or its type is built on `noun`. A record
+    /// with no type is covered by no noun.
+    #[must_use]
+    pub fn is_of_type_noun(&self, noun: &str) -> bool {
+        self.box_type.as_deref() == Some(noun) || self.type_root.as_deref() == Some(noun)
+    }
 }
 
 /// A build box running for a box (NET-171). It keeps no record (BOX-210), so
@@ -4955,6 +4972,7 @@ mod box_listing_tests {
 
     fn entry(state: &str) -> BoxListingEntry {
         BoxListingEntry {
+            type_root: None,
             title: None,
             last_activity: None,
             network: None,

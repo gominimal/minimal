@@ -148,6 +148,9 @@ pub(crate) fn put_task_spec(
         // projection digest.
         spec.name = None;
         if let Some(expanded) = expanded {
+            // BOX-001: the spec names the entry's own Box Type, such as a
+            // project type that extends `task`, and its built-in root.
+            spec.take_entry_type(expanded);
             take_expanded_exports(spec, expanded);
             // The expansion holds the names `[defaults]` and the task's
             // type declare too. A flag value adds to them below.
@@ -1689,10 +1692,10 @@ pub(crate) async fn run_entry(
     // The task's timeout, for the line a run past it prints (BOX-037).
     let timeout_secs = spec.as_ref().and_then(|spec| spec.timeout);
     request.config.ends_with_run = true;
-    // BOX-001: the record's type is the one the expanded spec names. Both
-    // verbs resolve the entry as a declared task (`declared_task`), and
-    // `task_box_spec` names the task type, so `min box run` creates a task
-    // box too.
+    // BOX-001: the record's type is the one the expanded spec names: the
+    // entry's type, `task` or a project type built on it. Both verbs
+    // resolve the entry as a declared task (`declared_task`). The creating
+    // verb is the type a spec-less create files the box under.
     request.config.creating_verb = minimald_rpc::CreatingVerb::Task;
 
     // Upload per the normal activate rules: tarball sync (the default), the
@@ -3622,6 +3625,10 @@ mod tests {
                 serde_json_lenient::from_value(request.spec.clone().expect("a spec"))
                     .expect("the spec reads");
             assert_eq!(stored.entry, "check", "{verb:?}");
+            // BOX-001: the stored spec names the entry's own type and the
+            // built-in root it extends.
+            assert_eq!(stored.box_type, "ci", "{verb:?}");
+            assert_eq!(stored.root(), boxes::TASK_BOX_TYPE, "{verb:?}");
             assert!(
                 !stored.pty_enabled,
                 "{verb:?}: the task root has no terminal"

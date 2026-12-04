@@ -50,6 +50,11 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T1
     verify: cargo nextest run -p minimald colliding_box_id_refuses_creation
     property: For every generated store of retained records and every minted `box_id` that one of them names, creation is refused and the store is unchanged.
+  - WHERE the received spec names a project Box Type THE SYSTEM SHALL record that type as the box's `box_type`, store the spec with the type's built-in root as its `type.root` (BOX-059, BOX-071), and report that root with the box when the box is listed or read.
+    tier:   T0
+    verify: cargo nextest run -p mfile spec_names_project_box_type_and_root
+    verify: cargo nextest run -p minimald create_records_the_project_type_its_spec_names
+    <!-- owner ruling 2026-12-03, gominimal/minimal#3997 (Karl): a box of the entry `[boxes.net]` with `type = "netsess"`, which extends `session`, records `netsess`, not `session`. The type nouns match a box by its built-in root (spec 28 BCLI-030), so the record hides nothing from `min session` or `min task`. A record of a built-in type, the only kind an earlier release wrote, is its own root, and BOX-003's migration is unchanged. -->
   - WHERE a box is created on a path that sends the daemon no expanded spec THE SYSTEM SHALL record as its `box_type` the type of the creating verb, `session` for a box created by `min session start` or a bare `min`, and `task` for one created by `min task run`.
     tier:   T0
     verify: cargo nextest run -p minimald legacy_create_path_records_type_from_creating_verb
