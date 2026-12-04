@@ -30514,3 +30514,75 @@ fn no_project_box_trusts_client_and_loadout_cas() {
         (None, Vec::new())
     );
 }
+
+// #4036: a session entry's `exec_enabled`, flat or under `[io]`, reaches
+// the stored spec the start sends as `io.exec_enabled`, the key minimald's
+// exec gate reads (`stored_spec_disables_exec`, BOX-153). So
+// `exec_enabled = false` stops `min box exec` on the session box. An entry
+// that does not set it sends none, and exec stays allowed. When one layer
+// sets it flat and a later one under `[io]`, the later layer's value wins,
+// so a `[defaults] exec_enabled = true` cannot reopen exec on an entry
+// that disables it.
+#[tokio::test]
+async fn a_session_stores_exec_enabled_for_the_exec_gate() {
+    for (defaults, body, stored) in [
+        ("", "exec_enabled = false", Some(false)),
+        ("", "[sessions.dev.io]\nexec_enabled = false", Some(false)),
+        ("", "exec_enabled = true", Some(true)),
+        ("", "", None),
+        (
+            "exec_enabled = true",
+            "[sessions.dev.io]\nexec_enabled = false",
+            Some(false),
+        ),
+        (
+            "[defaults.io]\nexec_enabled = false",
+            "exec_enabled = true",
+            Some(true),
+        ),
+        ("exec_enabled = false", "", Some(false)),
+        // One table sets both forms and they disagree: no layer is later,
+        // so the gate fails closed.
+        (
+            "",
+            "exec_enabled = true\n[sessions.dev.io]\nexec_enabled = false",
+            Some(false),
+        ),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join(mfile::MFILE_NAME),
+            format!("[defaults]\n{defaults}\n[sessions.dev]\npackages = [\"bash\"]\n{body}\n"),
+        )
+        .unwrap();
+        let root = camino::Utf8Path::from_path(project.path()).unwrap();
+        let (mut request, spec) = planned_entry_spec(StartVerb::Session, "dev", root);
+        let expanded = crate::session_box_expansion(
+            root,
+            Some("dev"),
+            true,
+            &crate::SelectedLoadouts::default(),
+        )
+        .expect("the entry expands")
+        .expect("the project has a minimal.toml");
+        crate::put_expanded_spec(&mut request, &spec, &expanded.spec).expect("the spec goes on");
+        let sent = request.spec.expect("a spec");
+        assert_eq!(
+            sent.get("io")
+                .and_then(|io| io.get("exec_enabled"))
+                .and_then(serde_json_lenient::Value::as_bool),
+            stored,
+            "{defaults:?} / {body:?}: {sent}"
+        );
+        // The stored spec reads back, as the daemon and `min box spec` read it.
+        let read: mfile::spec::BoxSpec =
+            serde_json_lenient::from_value(sent).expect("the stored spec reads");
+        assert_eq!(
+            read.kept_keys
+                .get("io.exec_enabled")
+                .and_then(|kept| kept.0.as_bool()),
+            stored,
+            "{defaults:?} / {body:?}"
+        );
+    }
+}
