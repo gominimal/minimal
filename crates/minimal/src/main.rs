@@ -777,6 +777,16 @@ fn machine_output_mode(cli: &minimal::Cli) -> bool {
         Some(minimal::Command::Box(minimal::BoxArgs {
             command: minimal::BoxCommand::Wait(args),
         })) => args.output.is_some(),
+        // gominimal/minimal#3937: a `min host show -o json` failure is one
+        // `min/v1/error` object.
+        Some(minimal::Command::Host(minimal::HostArgs {
+            command: minimal::HostCommand::Show(args),
+        })) => args.output.is_some(),
+        // `min ls --json` and `min ls -o json` write `min box list --all -o
+        // json`'s array, so a failure is its error object too.
+        Some(minimal::Command::Ls(args)) => {
+            args.json || args.output == Some(minimal::BoxListOutputFormat::Json)
+        }
         // BCLI-019, BCLI-020: `min type list|show -o json|yaml|toml`.
         Some(minimal::Command::Type(minimal::TypeArgs {
             command: minimal::TypeCommand::List(minimal::TypeListArgs { output }),
@@ -1206,6 +1216,18 @@ mod tests {
             command: None,
         };
         assert!(!machine_output_mode(&cli));
+
+        // `min ls --json` and `min ls -o json` are machine modes; the table,
+        // `-o wide` included, is not.
+        for (argv, machine) in [
+            (&["min", "ls", "--json"][..], true),
+            (&["min", "ls", "-o", "json"][..], true),
+            (&["min", "ls", "-o", "wide"][..], false),
+            (&["min", "ls"][..], false),
+        ] {
+            let cli = <minimal::Cli as clap::Parser>::try_parse_from(argv).expect("parses");
+            assert_eq!(machine_output_mode(&cli), machine, "{argv:?}");
+        }
 
         // `min box audit -o jsonl` is a machine mode, its text form is not.
         for (output, machine) in [
