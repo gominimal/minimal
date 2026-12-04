@@ -97,6 +97,14 @@ check "$root/want-one" 1 "a summary on a thread that named no harness fails" \
 check "$root/want-one" 1 "a summary for a harness this run does not check fails" \
     'Checking harness m::h...\n ** 1 of 1 cover properties satisfied\nChecking harness m::other...\n ** 1 of 1 cover properties satisfied\n' 'a cover summary for no harness this run checks (m::other)'
 
+# An empty want-file names nothing to check. Read by line number, the log's own
+# first line would be taken for the want-file's and its lines for harnesses.
+: >"$root/want-none"
+check "$root/want-none" 1 "an empty want-file fails, with a log of summaries" \
+    'cover m::h\n- m::z\nChecking harness m::h...\n ** 1 of 1 cover properties satisfied\n' \
+    'the want-file names no harness'
+check "$root/want-none" 1 "an empty want-file fails, with an empty log" '' 'the want-file names no harness'
+
 got=0
 "$script" covers "$root/log" >/dev/null 2>&1 || got=$?
 if [ "$got" = 2 ]; then ok "covers without a want-file is a usage error"; else bad "covers without a want-file: exit $got, want 2"; fi

@@ -122,7 +122,9 @@ set -eu
 # proving nothing: scripts/kani-covers_test.sh holds each branch to its answer.
 covers() { # log, want-file (one "<cover|-> <name>" line per harness this run checks), crate
     awk '
-        NR == FNR { want[$2] = $1; next }
+        # By name, not NR == FNR: with an empty want-file that test holds for the
+        # log too, and the lines of the log would be read as harnesses to check.
+        FILENAME == ARGV[1] { if (NF) { want[$2] = $1; listed++ }; next }
         {
             line = $0
             sub(/\r$/, "", line)
@@ -178,6 +180,10 @@ covers() { # log, want-file (one "<cover|-> <name>" line per harness this run ch
             }
         }
         END {
+            if (listed == 0) {
+                print "  the want-file names no harness: nothing to check the log against"
+                bad++
+            }
             for (h in want) if (want[h] == "cover" && !(h in seen)) {
                 print "  " h ": the file marks it cover, and Kani reported no cover summary for it"
                 bad++
