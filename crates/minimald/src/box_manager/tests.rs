@@ -1837,7 +1837,7 @@ async fn daemon_scaffold_writes_entry_tables() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn project_composable_contribution_reaches_composer() {
     let (_state, _cache, mngr, id, response) =
-        create_and_configure("[session]\npackages = [\"rustc\"]\n").await;
+        create_and_configure("[defaults.session]\npackages = [\"rustc\"]\n").await;
     assert!(
         response.is_none(),
         "a project package needs no client gate, so the loadout finalizes"
@@ -1905,7 +1905,12 @@ pub(crate) async fn active_session_needing(
     };
     let id = mngr.create_session(config, None).await.unwrap();
     seed_workspace_package(mngr, id, pkg).await;
-    seed_workspace_mfile(mngr, id, &format!("[session]\npackages = [\"{pkg}\"]\n")).await;
+    seed_workspace_mfile(
+        mngr,
+        id,
+        &format!("[defaults.session]\npackages = [\"{pkg}\"]\n"),
+    )
+    .await;
 
     let handle = session(mngr, id).await;
     handle
@@ -1987,7 +1992,7 @@ async fn configure_with_package_check(
     seed_workspace_mfile(
         &mngr,
         id,
-        &format!("[session]\npackages = [{}]\n", packages.join(", ")),
+        &format!("[defaults.session]\npackages = [{}]\n", packages.join(", ")),
     )
     .await;
     let handle = session(&mngr, id).await;
@@ -2104,7 +2109,7 @@ async fn finalize_refusal_names_the_upstream_pin() {
             id,
             &format!(
                 "[upstream]\nrepo = \"{repo}\"\nlocked_commit = \"{commit}\"\n\n\
-                 [session]\npackages = [\"pkg-ok\", \"no-such-pkg-up\"]\n"
+                 [defaults.session]\npackages = [\"pkg-ok\", \"no-such-pkg-up\"]\n"
             ),
         )
         .await;
@@ -2259,7 +2264,7 @@ async fn finalize_with_an_expired_package_check_still_activates() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn created_session_composition_carries_project_packages() {
     let (_state, _cache, mngr, id, _response) =
-        create_and_configure("[session]\npackages = [\"ripgrep\", \"jq\"]\n").await;
+        create_and_configure("[defaults.session]\npackages = [\"ripgrep\", \"jq\"]\n").await;
 
     let comp = peek_composition(&mngr, id).await;
     let package_names: std::collections::BTreeSet<&str> =
@@ -2343,7 +2348,7 @@ async fn build_composables_project_provenance_names_declared_path() {
     let project = TempDir::new().unwrap();
     let mfile_path = project.path().join(mfile::MFILE_NAME);
     let mut f = std::fs::File::create(&mfile_path).unwrap();
-    writeln!(f, "[session]\npackages = [\"cargo\"]").unwrap();
+    writeln!(f, "[defaults.session]\npackages = [\"cargo\"]").unwrap();
     drop(f);
 
     let cache = TempDir::new().unwrap();
@@ -2411,7 +2416,7 @@ async fn run_compose_returns_invalid_input_when_graph_resolution_fails() {
     let mut f = std::fs::File::create(&mfile_path).unwrap();
     writeln!(
         f,
-        "[stdlib]\nminimum_version = \"999.0.0\"\n\n[session]\npackages = [\"cargo\"]"
+        "[stdlib]\nminimum_version = \"999.0.0\"\n\n[defaults.session]\npackages = [\"cargo\"]"
     )
     .unwrap();
     drop(f);
@@ -8548,7 +8553,7 @@ async fn composes_from_stored_expanded_spec_not_minimal_toml() {
     std::fs::create_dir(&tree).unwrap();
     std::fs::write(
         tree.join(mfile::MFILE_NAME),
-        "[[session.lifecycle_hooks]]\n\
+        "[[defaults.session.lifecycle_hooks]]\n\
          description = \"from-toml\"\n\
          on_activate = { type = \"inline\", value = \"echo from-toml\" }\n",
     )

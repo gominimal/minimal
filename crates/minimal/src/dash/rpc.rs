@@ -2147,7 +2147,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(mfile::MFILE_NAME),
-            "[session]\npackages = [\"git\"]\n\n\
+            "[defaults.session]\npackages = [\"git\"]\n\n\
              [sessions.dev]\npackages = [\"rust\"]\n\n\
              [sessions.dev.network]\nmode = \"own_ip\"\n\n\
              [sessions.dev.network.egress]\nallow_dns_hosts = [\"registry.npmjs.org\"]\n\n\

@@ -114,8 +114,8 @@ on_activate = { type = "inline", value = "hx --grammar fetch >/dev/null 2>&1 || 
 ```
 
 `[[lifecycle_hooks]]` is top-level here because this is a loadout; in a
-project `minimal.toml` the same hooks nest under `[session]`, written
-`[[session.lifecycle_hooks]]`.
+project `minimal.toml` the same hooks nest under `[defaults.session]`, written
+`[[defaults.session.lifecycle_hooks]]`.
 
 Saved as `<config>/minimal/loadouts/dev.toml`, this is applied with
 `min session start --loadout dev`, or automatically via
@@ -679,7 +679,7 @@ second only when `default_loadouts` is non-empty.
 
 At activation, the client composes the selected loadouts into a single
 contribution and ships it to the daemon, where it is merged with the
-project's contribution (the `[session]` block of the project's
+project's contribution (the `[defaults.session]` table of the project's
 `minimal.toml`, plus per-package contributions) into the session's final
 configuration. Merge semantics across all contributors:
 

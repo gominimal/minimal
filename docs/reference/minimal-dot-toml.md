@@ -448,8 +448,7 @@ refuses the entry with the same error.
 #### `timeout` - How long a box runs {#timeout}
 
 `timeout` sets how long a box can run. Set it in `[defaults]`,
-`[defaults.session]`, the legacy `[session]` table or a session entry for a
-session. Set it in a task's own `[tasks.<name>]` or `[boxes.<name>]` table
+`[defaults.session]` or a session entry for a session. Set it in a task's own `[tasks.<name>]` or `[boxes.<name>]` table
 for a task. In this release, a task does not read `timeout` from
 `[defaults]`, `[defaults.task]` or its type's `defaults` ([#3885](https://github.com/gominimal/minimal/issues/3885)):
 
