@@ -4,8 +4,8 @@
 //! layout moves:
 //!
 //! - a top-level `[session]` table, now `[defaults.session]` (BOX-050);
-//! - `state_key` and `profile` under top-level `[defaults]`, now under
-//!   `[defaults.task]` (BOX-051);
+//! - `state_key` under top-level `[defaults]`, now under `[defaults.task]`
+//!   (BOX-051);
 //! - a top-level `[params]` parameter schema, now `[args]` (BOX-052).
 //!
 //! Releases before [`REFUSING_RELEASE`] read each one as its new location and
@@ -49,9 +49,9 @@ pub fn this_release() -> &'static str {
 pub enum LegacyTable {
     /// A top-level `[session]` table (BOX-050).
     Session,
-    /// `state_key` or `profile`, or both, under top-level `[defaults]`
-    /// (BOX-051).
-    DefaultsTaskKeys { state_key: bool, profile: bool },
+    /// `state_key` under top-level `[defaults]` (BOX-051). A `profile`
+    /// there is not read: the expansion refuses it (#4038).
+    DefaultsStateKey,
     /// A top-level `[params]` parameter schema (BOX-052).
     Params,
     /// `vars` or `vars_lenient`, the variable keys of 0.7, in a layer of
@@ -71,9 +71,7 @@ impl LegacyTable {
     pub fn what(&self) -> String {
         match self {
             LegacyTable::Session => "the `[session]` table".to_owned(),
-            LegacyTable::DefaultsTaskKeys { .. } => {
-                format!("{} under `[defaults]`", self.keys())
-            }
+            LegacyTable::DefaultsStateKey => "`state_key` under `[defaults]`".to_owned(),
             LegacyTable::Params => "the `[params]` table".to_owned(),
             LegacyTable::VarKey {
                 key,
@@ -105,18 +103,6 @@ impl LegacyTable {
         }
     }
 
-    /// The keys of [`LegacyTable::DefaultsTaskKeys`], as the text names them.
-    fn keys(&self) -> &'static str {
-        match self {
-            LegacyTable::DefaultsTaskKeys {
-                state_key: true,
-                profile: true,
-            } => "`state_key` and `profile`",
-            LegacyTable::DefaultsTaskKeys { profile: true, .. } => "`profile`",
-            _ => "`state_key`",
-        }
-    }
-
     /// The hint: the change to make, and the release that stops reading
     /// the old spelling. The same text goes to stderr during the grace
     /// window and into the exit-3 refusal after it.
@@ -129,24 +115,11 @@ impl LegacyTable {
                 "Rename `[session]` to `[defaults.session]` in minimal.toml. \
                  Release {refusing} and later refuse `[session]`."
             ),
-            LegacyTable::DefaultsTaskKeys { state_key, profile } => {
-                let keys = self.keys();
-                let them = if *state_key && *profile {
-                    "these keys"
-                } else {
-                    "it"
-                };
-                let deprecated = if *profile {
-                    " `profile` is deprecated."
-                } else {
-                    ""
-                };
-                format!(
-                    "Move {keys} from `[defaults]` to `[defaults.task]` in \
-                     minimal.toml.{deprecated} Release {refusing} and later refuse \
-                     {them} under `[defaults]`."
-                )
-            }
+            LegacyTable::DefaultsStateKey => format!(
+                "Move `state_key` from `[defaults]` to `[defaults.task]` in \
+                 minimal.toml. Release {refusing} and later refuse it under \
+                 `[defaults]`."
+            ),
             LegacyTable::Params => format!(
                 "Rename `[params]` to `[args]` in minimal.toml. \
                  Release {refusing} and later refuse `[params]`."
@@ -251,8 +224,9 @@ fn merge_under(old: toml::Table, new: &mut toml::Table) {
 
 /// Rewrites a raw `minimal.toml` document to the Box Spec layout, for the
 /// entry expansion: `[session]` becomes `[defaults.session]`, `state_key`
-/// and `profile` under `[defaults]` move to `[defaults.task]`, and
-/// `[params]` becomes `[args]`. A task entry's own `args` is not touched.
+/// under `[defaults]` moves to `[defaults.task]`, and `[params]` becomes
+/// `[args]`. A `profile` under `[defaults]` stays there, where the
+/// expansion refuses it with a hint (#4038). A task entry's own `args` is not touched.
 ///
 /// Returns one [`LegacyTable`] for each legacy table it read. The caller
 /// prints each one, on every read.
@@ -273,9 +247,9 @@ pub fn canonicalize(doc: &mut toml::Table, release: &str) -> Result<Vec<LegacyTa
             .and_then(|d| d.get(k))
             .is_some_and(|v| !v.is_table())
     };
-    let (state_key, profile) = (is_key("state_key"), is_key("profile"));
-    if state_key || profile {
-        found.push(LegacyTable::DefaultsTaskKeys { state_key, profile });
+    let state_key = is_key("state_key");
+    if state_key {
+        found.push(LegacyTable::DefaultsStateKey);
     }
     let params = matches!(doc.get("params"), Some(toml::Value::Table(_)));
     if params {
@@ -299,13 +273,8 @@ pub fn canonicalize(doc: &mut toml::Table, release: &str) -> Result<Vec<LegacyTa
             }
         }
     }
-    if let Some(toml::Value::Table(defaults)) = doc.get_mut("defaults") {
-        if state_key {
-            move_under(defaults, "state_key", "task");
-        }
-        if profile {
-            move_under(defaults, "profile", "task");
-        }
+    if state_key && let Some(toml::Value::Table(defaults)) = doc.get_mut("defaults") {
+        move_under(defaults, "state_key", "task");
     }
     if params && let Some(toml::Value::Table(old)) = doc.remove("params") {
         let new = doc
@@ -342,10 +311,10 @@ pub(crate) fn settle(
     if file.session.is_some() {
         found.push(LegacyTable::Session);
     }
-    let state_key = file.defaults.state_key.is_some();
-    let profile = file.defaults.profile.is_some();
-    if state_key || profile {
-        found.push(LegacyTable::DefaultsTaskKeys { state_key, profile });
+    // A `profile` under `[defaults]` is not a legacy spelling: the
+    // expansion refuses it with a hint (#4038), and a load warns of it.
+    if file.defaults.state_key.is_some() {
+        found.push(LegacyTable::DefaultsStateKey);
     }
     if file.params.is_some() {
         found.push(LegacyTable::Params);
@@ -748,8 +717,8 @@ mod tests {
             [sessions.dev]
             timeout = "2h"
             pty_enabled = true
-            on_oom = "kill"
-            machine = { cpus = 4, memory = "8GiB" }
+            lifetime = "until_stopped"
+            exec_enabled = false
             packages = ["git"]
             patches = { "/etc/motd" = { inline = "hi" } }
             env_vars = { EDITOR = "hx" }
@@ -760,8 +729,8 @@ mod tests {
         assert!(hints.is_empty(), "{hints:?}");
         assert_eq!(spec["timeout"].as_str(), Some("2h"));
         assert_eq!(spec["pty_enabled"].as_bool(), Some(true));
-        assert_eq!(spec["on_oom"].as_str(), Some("kill"));
-        assert_eq!(spec["machine"]["cpus"].as_integer(), Some(4));
+        assert_eq!(spec["lifetime"].as_str(), Some("until_stopped"));
+        assert_eq!(spec["exec_enabled"].as_bool(), Some(false));
         assert_eq!(spec["packages"].as_array().map(Vec::len), Some(1));
         assert_eq!(spec["patches"]["/etc/motd"]["inline"].as_str(), Some("hi"));
         assert_eq!(spec["env_vars"]["EDITOR"].as_str(), Some("hx"));
@@ -865,10 +834,7 @@ mod tests {
             ("[session]\npackages = [\"git\"]\n", LegacyTable::Session),
             (
                 "[defaults]\nstate_key = \"dev\"\n",
-                LegacyTable::DefaultsTaskKeys {
-                    state_key: true,
-                    profile: false,
-                },
+                LegacyTable::DefaultsStateKey,
             ),
             (
                 "[params.mode]\ntype = \"string\"\ndefault = \"x\"\n",
@@ -921,27 +887,23 @@ mod tests {
         assert!(settled(new, "9.0.0").expect("reads").1.is_empty());
     }
 
-    // BOX-051: `state_key` and `profile` under `[defaults]` read as
-    // `[defaults.task]`, with one hint that names `profile` as deprecated.
+    // BOX-051: `state_key` under `[defaults]` reads as `[defaults.task]`,
+    // with one hint. A `profile` there is not moved: the expansion refuses
+    // it where the file wrote it, with a hint (#4038).
     #[test]
     fn legacy_defaults_task_keys_with_hint() {
         let src = r#"
             [defaults]
             state_key = "dev"
-            profile = "old"
             packages = ["git"]
 
             [tasks.lint]
             exec = "cargo clippy"
         "#;
         let (spec, hints) = expand_canonical(src, "lint");
-        let legacy = LegacyTable::DefaultsTaskKeys {
-            state_key: true,
-            profile: true,
-        };
+        let legacy = LegacyTable::DefaultsStateKey;
         assert_eq!(hints, std::slice::from_ref(&legacy));
         assert_eq!(spec["state_key"].as_str(), Some("dev"));
-        assert_eq!(spec["profile"].as_str(), Some("old"));
         // A session entry no longer takes the task keys.
         let (spec, _) = expand_canonical(&format!("{src}\n[sessions.dev]\n"), "dev");
         assert!(!spec.contains_key("state_key"), "{spec:?}");
@@ -949,15 +911,23 @@ mod tests {
 
         assert_eq!(
             legacy.to_string(),
-            "hint: Move `state_key` and `profile` from `[defaults]` to \
-             `[defaults.task]` in minimal.toml. `profile` is deprecated. \
-             Release 0.9.0 and later refuse these keys under `[defaults]`."
+            "hint: Move `state_key` from `[defaults]` to `[defaults.task]` in \
+             minimal.toml. Release 0.9.0 and later refuse it under `[defaults]`."
         );
-        let only = LegacyTable::DefaultsTaskKeys {
-            state_key: true,
-            profile: false,
-        };
-        assert!(!only.hint().contains("deprecated"), "{only}");
+
+        // `profile` stays under `[defaults]`, is no legacy spelling, and the
+        // expansion refuses it there.
+        let with_profile = format!("{src}\n").replace(
+            "state_key = \"dev\"",
+            "state_key = \"dev\"\nprofile = \"old\"",
+        );
+        let mut canonical = doc(&with_profile);
+        let found = canonicalize(&mut canonical, IN_GRACE).expect("inside grace");
+        assert_eq!(found, std::slice::from_ref(&legacy));
+        assert_eq!(canonical["defaults"]["profile"].as_str(), Some("old"));
+        assert!(canonical["defaults"]["task"].get("profile").is_none());
+        let (_, hints) = settled(&with_profile, IN_GRACE).expect("inside grace");
+        assert_eq!(hints, std::slice::from_ref(&legacy));
 
         // The loaded file gives the task its state key from either spelling.
         let (file, hints) = settled(src, IN_GRACE).expect("inside grace");

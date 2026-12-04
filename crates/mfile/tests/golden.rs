@@ -7,6 +7,11 @@
 //! pinned in `tests/golden/vectors.json`. The six built-in types render
 //! their definitions equal to theirs.
 //!
+//! The design's example sets keys that no box applies yet, which this
+//! release refuses (BOX-076, #4038). Each entry that sets one is refused
+//! naming it, and its vector is the expansion of the entry without
+//! [`REFUSED_KEYS`].
+//!
 //! The vectors file holds one vector on each line, as JCS. When a vector
 //! fails, the test names it and the first byte that differs. After an
 //! intended change, run the test with `MFILE_BLESS_GOLDEN=1` to write the
@@ -23,6 +28,10 @@ use mfile::projection::Json;
 fn golden_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden")
 }
+
+/// The keys of the example's session and task entries that this release
+/// refuses (#4038).
+const REFUSED_KEYS: [&str; 2] = ["file_imports", "volumes"];
 
 /// The vector of one entry, expanded as `min box start` expands it: the
 /// file's legacy tables read, the type chain and `[defaults]` layers
@@ -46,7 +55,20 @@ fn entry_vector(doc: &toml::Table, types: &BoxTypes, entry: &BoxEntry) -> Json {
         ..Layers::default()
     }
     .with_file_defaults(&defaults, entry.box_type.as_deref(), &project_types);
-    let mut expansion = expand(entry, &layers).expect("the entry expands");
+    let mut entry = entry.clone();
+    for key in REFUSED_KEYS {
+        if !entry.body.contains_key(key) {
+            continue;
+        }
+        let err = expand(&entry, &layers).expect_err("the entry sets a refused key");
+        assert!(
+            matches!(&err, mfile::Error::InvalidSpecKey { key: k, .. } if k == key),
+            "{} is refused naming {key}: {err}",
+            entry.name
+        );
+        entry.body.remove(key);
+    }
+    let mut expansion = expand(&entry, &layers).expect("the entry expands");
     mfile::network::canonicalize(&mut expansion.spec).expect("the network canonicalises");
     let spec = expansion.spec_bytes().expect("the spec serialises");
     let projection = expansion.projection(&resolved);

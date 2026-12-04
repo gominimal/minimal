@@ -22963,14 +22963,14 @@ async fn box_spec_argument_directory_then_entry_then_box() {
 }
 
 // BCLI-023: every section of the spec renders, whether or not this host
-// enforces it.
+// enforces it. `network.vpn_network_names` is one the daemon does not
+// enforce.
 #[tokio::test]
 async fn box_spec_renders_unenforced_sections() {
     let (_project, global) = spec_project(
         "[sessions.default]\ntimeout = \"2h\"\nlifetime = \"until_stopped\"\n\
-         on_oom = \"restart\"\nvolumes = [\"data\"]\n\n\
-         [sessions.default.machine]\ncpus = 2\n\n\
-         [sessions.default.otel]\nenabled = true\n",
+         execution = { hooks_on_resume = true }\n\n\
+         [sessions.default.network]\nvpn_network_names = [\"corp\"]\n",
     );
     let toml = box_spec_text(&global, &["min", "box", "spec", "default"])
         .await
@@ -22978,13 +22978,12 @@ async fn box_spec_renders_unenforced_sections() {
     let parsed: toml::Table = toml::from_str(&toml).expect("the render is TOML");
     assert_eq!(parsed["timeout"].as_str(), Some("2h"));
     assert_eq!(parsed["lifetime"].as_str(), Some("until_stopped"));
-    assert_eq!(parsed["on_oom"].as_str(), Some("restart"));
-    assert_eq!(parsed["volumes"], toml::Value::Array(vec!["data".into()]));
-    assert_eq!(parsed["machine"]["cpus"].as_integer(), Some(2));
-    assert_eq!(parsed["otel"]["enabled"].as_bool(), Some(true));
-    for key in [
-        "timeout", "lifetime", "on_oom", "volumes", "machine", "otel",
-    ] {
+    assert_eq!(parsed["execution"]["hooks_on_resume"].as_bool(), Some(true));
+    assert_eq!(
+        parsed["network"]["vpn_network_names"],
+        toml::Value::Array(vec!["corp".into()])
+    );
+    for key in ["timeout", "lifetime", "execution", "network"] {
         assert!(
             toml.contains(&format!("# {key}: from [sessions.default]\n")),
             "{key}\n{toml}"
@@ -22995,9 +22994,7 @@ async fn box_spec_renders_unenforced_sections() {
         .await
         .expect("the entry renders");
     let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
-    for key in [
-        "timeout", "lifetime", "on_oom", "volumes", "machine", "otel",
-    ] {
+    for key in ["timeout", "lifetime", "execution", "network"] {
         assert!(!doc["spec"][key].is_null(), "{key}\n{json}");
     }
 }

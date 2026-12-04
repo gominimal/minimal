@@ -249,6 +249,10 @@ pub enum TrustedCaProblem {
 pub enum SpecKeyProblem {
     /// No box setting has this name.
     Unknown,
+    /// No box setting has this name, and the key was in use: a release
+    /// or a committed `minimal.toml` set it (#4038). Carries the sentences
+    /// that name what to do instead.
+    Removed { hint: &'static str },
     /// The key is inside an `[upstream]` table, and is not one of the
     /// registry pin's keys.
     UnknownUpstream,
@@ -501,6 +505,12 @@ impl fmt::Display for Error {
                     "{layer} sets `{key}`, which is not a box setting. \
                      Remove the key or correct its name."
                 ),
+                SpecKeyProblem::Removed { hint } => {
+                    write!(
+                        f,
+                        "{layer} sets `{key}`, which is not a box setting. {hint}"
+                    )
+                }
                 SpecKeyProblem::UnknownUpstream => write!(
                     f,
                     "{layer} sets `{key}`, which is not an `[upstream]` setting. \

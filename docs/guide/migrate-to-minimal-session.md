@@ -74,9 +74,12 @@ Release 0.8 moves three spellings that a 0.7 `minimal.toml` uses:
 
 - `[session]` becomes `[defaults.session]`, and its
   `[[session.lifecycle_hooks]]` become `[[defaults.session.lifecycle_hooks]]`.
-- `state_key` and `profile` under `[defaults]` move to `[defaults.task]`. A
-  `state_key` there applies to tasks only.
+- `state_key` under `[defaults]` moves to `[defaults.task]`, where it
+  applies to tasks only.
 - `[params]` becomes `[args]`.
+
+Release 0.8 refuses `profile` in every table, because profiles were removed.
+List the packages a box needs in `packages` instead.
 
 Release 0.8 also renames the variable keys, in `minimal.toml` and in each
 loadout file:
