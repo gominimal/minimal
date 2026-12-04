@@ -528,6 +528,7 @@ TASK_SEED_DIR="" # seeded by the `min task run` proof below; removed on teardown
 TN_SEED_DIR="" # seeded by the task-network proof below; removed on teardown
 PT_SEED_DIR="" # seeded by the project-Box-Type network proof below; removed on teardown
 PT_SIDS="" # the boxes the project-Box-Type network proof started; removed on teardown
+PK_SEED_DIR="" # seeded by the project task Box Type proof below; removed on teardown
 TN_LISTENER_PID="" # the task-network proof's host-side http.server; killed on teardown
 HOOK_SEED_DIR="" # seeded by the lifecycle-hooks proof below; removed on teardown
 AE_SEED_DIR="" # seeded by the attach-end proof's restart step; removed on teardown
@@ -1308,6 +1309,10 @@ teardown() {
   [ -n "$TN_SEED_DIR" ] && rm -rf "$TN_SEED_DIR"
   for pt_sid in $PT_SIDS; do mnl box rm --force "$pt_sid" >/dev/null 2>&1 || true; done
   [ -n "$PT_SEED_DIR" ] && rm -rf "$PT_SEED_DIR"
+  if [ -n "$PK_SEED_DIR" ]; then
+    for pk_box in e2e-pk-run e2e-pk-start; do mnl box rm --force "$pk_box" </dev/null >/dev/null 2>&1 || true; done
+    rm -rf "$PK_SEED_DIR"
+  fi
   if [ -n "$TN_LISTENER_PID" ]; then
     kill "$TN_LISTENER_PID" 2>/dev/null || true
     TN_LISTENER_PID=""

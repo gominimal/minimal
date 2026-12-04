@@ -3051,7 +3051,8 @@ impl File {
             }
             if let Some(p) = &task.profile {
                 warn(format!(
-                    "[tasks.{task_name}]profile = \"{p}\" defined, but profiles were removed in 0.5.1; move its packages to [tasks.{task_name}] packages"
+                    "[{table}.{task_name}]profile = \"{p}\" defined, but profiles were removed in 0.5.1; move its packages to [{table}.{task_name}] packages",
+                    table = self.task_table(task_name),
                 ));
             }
         }
@@ -3818,6 +3819,20 @@ mod tests {
             assert_eq!(err.to_string(), text, "{body}");
             assert!(file.task_entry_refusal("other").is_none());
         }
+
+        // The removed-`profile` warning names the entry's own table.
+        let file = File::from_toml_bytes(
+            b"[boxes.check]\ntype = \"task\"\nexec = \"true\"\nprofile = \"old\"\n",
+        )
+        .expect("the file reads");
+        let warnings = file.unknown_field_warnings();
+        assert!(
+            warnings.iter().any(|w| w.contains(
+                "[boxes.check]profile = \"old\" defined, but profiles were removed in 0.5.1; \
+                 move its packages to [boxes.check] packages"
+            )),
+            "{warnings:?}"
+        );
 
         // A task check names the entry's own table.
         let file = File::from_toml_bytes(

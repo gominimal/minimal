@@ -492,7 +492,7 @@ The box model is `docs/specs/29-spec-box-local-first` (BOX): the record, the spe
   verify:   cargo nextest run -p minimal project_type_entry_starts_by_its_root
   verify:   cargo nextest run -p mfile boxes_task_entries_read_as_tasks
   <!-- event-driven; the architecture's Addressing: `min task run` narrows the search to entries whose type's built-in root is `task`, and `min box` searches every entry regardless of type. `[tasks.<name>]` is sugar for `type = "task"` (BOX-046), so an entry of a type that extends `task` is declared as `[boxes.<name>]`. The box host reads the task from the project's file too, so the file reads such an entry as a task (BOX-063). This ends the interim refusal of gominimal/minimal#3213 (gominimal/minimal#3996) -->
-  - WHEN `min task run <entry>`, `min box run <entry>` or `min box start <entry>` runs an entry whose project Box Type's defaults set `network` THE SYSTEM SHALL send the create request with that network, as BOX-233 states, and the stored spec SHALL carry it.
+  - WHEN `min task run <entry>`, `min box run <entry>` or `min box start <entry>` runs an entry whose project Box Type's defaults set `network` THE SYSTEM SHALL send the create request with the network that BOX-064's layers resolve, the type's defaults under the entry's own tables and the command line's override flags (BCLI-024), as BOX-233 states, and the stored spec SHALL carry it.
     tier:   T0
     verify: cargo nextest run -p minimal task_type_entry_run_takes_its_type_network
   - WHEN `min task run <entry>`, `min box run <entry>` or `min box start <entry>` runs an entry whose project Box Type's defaults set `packages` THE SYSTEM SHALL send those packages with the box's entry, as BOX-064 unions them.

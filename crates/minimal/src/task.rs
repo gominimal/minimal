@@ -3503,6 +3503,29 @@ mod tests {
         .expect_err("an egress flag on a none box is refused");
     }
 
+    /// gominimal/arch#188, NET-037: a more specific `mode` in a legacy
+    /// spelling, `no-net`, clears the `ingress` of an earlier layer as
+    /// `none` does, so that ingress does not refuse the run. An `ingress`
+    /// with no such mode still does.
+    #[test]
+    fn task_legacy_no_net_mode_clears_inherited_ingress() {
+        let (_dir, project) = project_with(
+            "[defaults.network]\ningress = [{ port = 8080 }]\n\n\
+             [tasks.offline]\nexec = 'true'\n\n[tasks.offline.network]\nmode = \"no-net\"\n\n\
+             [tasks.online]\nexec = 'true'\n",
+        );
+        crate::task_project_egress(&project, "offline", None)
+            .expect("no-net clears the inherited ingress");
+        let refusal = crate::task_project_egress(&project, "online", None)
+            .expect_err("the ingress reaches no task box");
+        assert!(
+            refusal
+                .downcast_ref::<crate::TaskNetworkUnapplied>()
+                .is_some(),
+            "{refusal:#}"
+        );
+    }
+
     /// gominimal/arch#188: `network.mode` and `network.egress` can come
     /// from two tables. The own_ip refusal names the table that sets the
     /// mode, not the table that sets the egress.
@@ -3835,6 +3858,11 @@ mod tests {
                 "env_vars",
                 format!("{ci}\n[defaults.ci]\nenv_vars = {{ FOO = \"1\" }}\n"),
             ),
+            (
+                "[defaults.ci]",
+                "patch",
+                format!("{ci}\n[defaults.ci.patch.file]\n\"~/fixture\" = \"ro\"\n"),
+            ),
         ] {
             let (_dir, project) = project_with(&toml);
             for verb in [RunVerb::Task, RunVerb::Box] {
@@ -3854,19 +3882,28 @@ mod tests {
                     "{refusal:#}"
                 );
                 assert_eq!(crate::TaskNetworkUnapplied::EXIT_CODE, 3);
+                let remedy = if key == "env_vars" {
+                    format!("Remove {key} from {layer}, and set it in [boxes.check].")
+                } else {
+                    format!(
+                        "Remove {key} from {layer}. A task takes its patches only from the \
+                         patch table of its own entry, [boxes.check]."
+                    )
+                };
                 assert_eq!(
                     refusal.to_string(),
                     format!(
                         "{layer} in minimal.toml sets {key}, which does not reach a task box. \
-                         Remove {key} from {layer}, and set it in [boxes.check]."
+                         {remedy}"
                     ),
                     "{verb:?}"
                 );
             }
         }
         let (_dir, project) = project_with(&format!(
-            "{ci}env_vars = {{ FOO = \"1\" }}\npatches = [{{ source = \"a\", dest = \"/b\" }}]\n"
+            "{ci}env_vars = {{ FOO = \"1\" }}\n\n[boxes.check.patch.file]\n\"~/fixture\" = \"ro\"\n"
         ));
+        declared_task(&project, "check").expect("the entry's own patch table reads as a task's");
         box_network(&project, "check", None, &crate::EgressArgs::default())
             .expect("the entry's own env_vars and patches run");
         let (_dir, project) = project_with(
