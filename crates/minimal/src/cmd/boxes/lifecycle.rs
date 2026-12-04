@@ -96,9 +96,7 @@ pub(crate) fn assess_at_risk(resp: Option<minimald_rpc::SessionDeltaResponse>) -
             }
             if unpushed_commits > 0 {
                 let s = if unpushed_commits == 1 { "" } else { "s" };
-                lines.push(format!(
-                    "{unpushed_commits} commit{s} not pushed to any remote"
-                ));
+                lines.push(format!("{unpushed_commits} commit{s} {NOT_PUSHED}"));
             }
             AtRiskState::Dirty(lines)
         }
@@ -390,13 +388,18 @@ pub struct BoxRunningRefusal {
     cause: RmRefusalCause,
 }
 
+/// The end of the at-risk line for commits that no remote has, such as a
+/// commit on a detached `HEAD`.
+const NOT_PUSHED: &str = "not pushed to any remote";
+
 /// Why `min box rm` without `--force` refused the box.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RmRefusalCause {
+    /// The box has work that removing it deletes, and no person was there
+    /// to confirm. Holds the at-risk lines the prompt would have shown.
+    ChangedFiles(Vec<String>),
     /// The box is running.
     Running,
-    /// The box has changed files, and no person was there to confirm.
-    ChangedFiles,
     /// The box's files could not be checked, and no person was there to
     /// confirm. Holds what failed, when the daemon said.
     Unchecked(Option<CheckFailure>),
@@ -414,11 +417,12 @@ impl BoxRunningRefusal {
         }
     }
 
-    /// The headless refusal for the box `target`, which has changed files.
-    pub(crate) fn changed_files(target: impl Into<String>) -> Self {
+    /// The headless refusal for the box `target`, which has the work at
+    /// risk that `lines` lists.
+    pub(crate) fn changed_files(target: impl Into<String>, lines: Vec<String>) -> Self {
         Self {
             target: target.into(),
-            cause: RmRefusalCause::ChangedFiles,
+            cause: RmRefusalCause::ChangedFiles(lines),
         }
     }
 
@@ -441,12 +445,23 @@ impl std::fmt::Display for BoxRunningRefusal {
                 "{target} is running. Stop it with min box stop {target}, \
                  or remove it now with min box rm {target} --force."
             ),
-            RmRefusalCause::ChangedFiles => write!(
-                f,
-                "{target} has changed files, so it was not removed. \
-                 Removing it deletes them. \
-                 Run min box rm {target} --force to remove it anyway."
-            ),
+            RmRefusalCause::ChangedFiles(lines) => {
+                // Only unpushed commits: no file has changed, so the
+                // headline names the commits.
+                let what = if !lines.is_empty() && lines.iter().all(|l| l.ends_with(NOT_PUSHED)) {
+                    "commits not pushed to any remote"
+                } else {
+                    "changed files"
+                };
+                writeln!(
+                    f,
+                    "{target} has {what}, so it was not removed. Removing it deletes them."
+                )?;
+                for line in lines {
+                    writeln!(f, "{line}")?;
+                }
+                write!(f, "Run min box rm {target} --force to remove it anyway.")
+            }
             RmRefusalCause::Unchecked(failure) => {
                 write!(
                     f,
@@ -696,7 +711,7 @@ pub(crate) fn rm_gate(
             }
         }
         Err(_) => Err(match at_risk {
-            AtRiskState::Dirty(_) => BoxRunningRefusal::changed_files(target),
+            AtRiskState::Dirty(lines) => BoxRunningRefusal::changed_files(target, lines.clone()),
             AtRiskState::Unreadable(failure) => {
                 BoxRunningRefusal::unchecked(target, Some(failure.clone()))
             }

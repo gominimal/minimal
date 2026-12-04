@@ -11387,8 +11387,8 @@ async fn box_rm_without_force_gates_changed_files() {
         assert_eq!(
             box_command_ending(&Err(err)),
             (
-                "web has changed files, so it was not removed. \
-                 Removing it deletes them. \
+                "web has changed files, so it was not removed. Removing it deletes them.\n\
+                 1 file with uncommitted changes:\n  notes.txt\n\
                  Run min box rm web --force to remove it anyway."
                     .to_owned(),
                 2
@@ -11396,6 +11396,22 @@ async fn box_rm_without_force_gates_changed_files() {
             "no_input {no_input}, stdin_is_terminal {stdin_is_terminal}"
         );
     }
+
+    // N191: a git box whose only risk is an unpushed commit, such as one on
+    // a detached HEAD, says so instead of claiming changed files.
+    let unpushed = AtRiskState::Dirty(vec!["1 commit not pushed to any remote".to_owned()]);
+    let err = rm_gate("web", false, &unpushed, &mut headless_rm()).expect_err("refused headless");
+    assert_eq!(
+        box_command_ending(&Err(err)),
+        (
+            "web has commits not pushed to any remote, so it was not removed. \
+             Removing it deletes them.\n\
+             1 commit not pushed to any remote\n\
+             Run min box rm web --force to remove it anyway."
+                .to_owned(),
+            2
+        ),
+    );
 
     // A state that cannot be read is gated too: asked on a terminal, with
     // a line that says so.
