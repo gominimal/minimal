@@ -1905,6 +1905,20 @@ mod tests {
         assert_eq!(failure_exit_code(&e), 3);
     }
 
+    /// Exit codes: a client `config.toml` whose `trusted_cas` is not valid
+    /// ends the run with exit 3, through any context over it.
+    #[test]
+    fn invalid_client_trusted_cas_exits_3() {
+        let invalid = minimal::config::TrustedCasConfigInvalid(
+            boxes::client::config::ConfigError::Validation {
+                path: "/etc/minimal/config.toml".into(),
+                source: boxes::client::config::ValidationError::TrustedCaSources { item: 1 },
+            },
+        );
+        let e = anyhow::Error::new(invalid).context("starting the box");
+        assert_eq!(failure_exit_code(&e), 3);
+    }
+
     /// #3252: a task's `minimal.toml` that sets a `network` key a task box
     /// does not apply refuses the run with exit 3, the code an invalid
     /// project file ends with, through the context the run adds over it.

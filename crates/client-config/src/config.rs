@@ -17,7 +17,7 @@ use crate::store_rules::{
 };
 
 /// Root of the minimal client config.
-#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Config {
@@ -71,11 +71,12 @@ pub struct Config {
     /// `trusted_cas`: the CAs every box this client creates trusts beside
     /// the roots its packages install, whatever the box's `loadout_mode`.
     /// A top-level list, so it goes before the first table in the file, or
-    /// is written as `[[trusted_cas]]` tables. Each item names exactly one
-    /// source, which [`Config::validate`] checks. The client reads the
-    /// certificates when it expands a box.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub trusted_cas: Vec<TrustedCaItem>,
+    /// is written as `[[trusted_cas]]` tables. Kept here as written:
+    /// [`read_trusted_cas`] alone reads and checks it, so a fault in it
+    /// fails only a create, with the exit code for invalid configuration,
+    /// and never a command that does not use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_cas: Option<toml::Value>,
 }
 
 /// One item of `trusted_cas`: exactly one of `keychain`, `file` or `pem`.
@@ -508,15 +509,14 @@ impl Config {
     /// Validate every section, failing loudly. Validates the session-key
     /// leader against the termios-special and wrapping-ambiguous reject
     /// sets (the UX gate; the daemon re-runs the same check as a silent
-    /// backstop), and that each `trusted_cas` item sets exactly one
-    /// source.
+    /// backstop). `trusted_cas` is checked by [`read_trusted_cas`].
     ///
     /// # Errors
     ///
     /// Returns [`ValidationError`] when a section is invalid.
     pub fn validate(&self) -> Result<(), ValidationError> {
         self.session_keys.to_session_keys()?;
-        check_trusted_cas(&self.trusted_cas)
+        Ok(())
     }
 }
 
@@ -812,19 +812,21 @@ mod tests {
                 file = "ca.pem"
             "#},
         );
-        let a = read_config_file(&inline).unwrap();
-        let b = read_config_file(&tables).unwrap();
-        assert_eq!(a.trusted_cas, b.trusted_cas);
-        assert_eq!(a.trusted_cas.len(), 2);
-        assert_eq!(a.trusted_cas[0].keychain.as_deref(), Some("Corp Root"));
-        assert_eq!(a.trusted_cas[1].file.as_deref(), Some("ca.pem"));
+        let a = read_trusted_cas(&inline).unwrap();
+        let b = read_trusted_cas(&tables).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0].keychain.as_deref(), Some("Corp Root"));
+        assert_eq!(a[1].file.as_deref(), Some("ca.pem"));
         assert_eq!(
-            a.trusted_cas[1].to_value(),
+            a[1].to_value(),
             toml::Value::Table(toml::from_str("file = \"ca.pem\"").unwrap())
         );
-        let written = toml::to_string(&a).unwrap();
+        // The whole config keeps the key as written, and writes it back.
+        let whole = read_config_file(&inline).unwrap();
+        let written = toml::to_string(&whole).unwrap();
         let back: Config = toml::from_str(&written).unwrap();
-        assert_eq!(back.trusted_cas, a.trusted_cas);
+        assert_eq!(back.trusted_cas, whole.trusted_cas);
         // A config with none writes no key.
         assert!(
             !toml::to_string(&Config::default())
@@ -834,7 +836,8 @@ mod tests {
     }
 
     /// An item with two sources, with none, or with a key that is not a
-    /// source is refused at load.
+    /// source is refused by the `trusted_cas` read. The whole config's read
+    /// takes the file, since only a create uses the list.
     #[test]
     fn trusted_cas_item_must_set_exactly_one_known_source() {
         let dir = TempDir::new().unwrap();
@@ -846,7 +849,8 @@ mod tests {
             ("none.toml", "trusted_cas = [{ pem = \"b\" }, {}]\n"),
         ] {
             let path = write_file(dir.path(), name, body);
-            let err = read_config_file(&path).unwrap_err();
+            read_config_file(&path).expect("the whole config does not read trusted_cas");
+            let err = read_trusted_cas(&path).unwrap_err();
             assert!(
                 matches!(
                     &err,
@@ -864,17 +868,12 @@ mod tests {
             "trusted_cas = [{ pem = \"b\" }, {}]\n",
         );
         assert!(
-            read_config_file(&path)
+            read_trusted_cas(&path)
                 .unwrap_err()
                 .to_string()
                 .contains("invalid config")
         );
-        let err = Config {
-            trusted_cas: vec![TrustedCaItem::default()],
-            ..Config::default()
-        }
-        .validate()
-        .unwrap_err();
+        let err = check_trusted_cas(&[TrustedCaItem::default()]).unwrap_err();
         assert_eq!(
             err.to_string(),
             "item 1 of `trusted_cas` must set exactly one of `keychain`, `file` or `pem`"
@@ -884,9 +883,10 @@ mod tests {
             ("number.toml", "trusted_cas = [{ file = 1 }]\n"),
         ] {
             let path = write_file(dir.path(), name, body);
+            read_config_file(&path).expect("the whole config does not read trusted_cas");
             assert!(
                 matches!(
-                    read_config_file(&path).unwrap_err(),
+                    read_trusted_cas(&path).unwrap_err(),
                     ConfigError::Parse { .. }
                 ),
                 "{name}"

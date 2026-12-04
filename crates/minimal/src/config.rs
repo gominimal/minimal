@@ -634,19 +634,19 @@ pub fn client_trusted_cas(global: &GlobalArgs) -> Result<Vec<toml::Value>, anyho
 
 /// A client `config.toml` that does not parse, or whose `trusted_cas` is
 /// not valid. A create that reads it ends with exit 3, the code for invalid
-/// configuration.
+/// configuration. Its source is the read's error.
 #[derive(Debug)]
 pub struct TrustedCasConfigInvalid(pub boxes::client::config::ConfigError);
 
 impl std::fmt::Display for TrustedCasConfigInvalid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        f.write_str("the client configuration's `trusted_cas` is not valid")
     }
 }
 
 impl std::error::Error for TrustedCasConfigInvalid {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.0.source()
+        Some(&self.0)
     }
 }
 

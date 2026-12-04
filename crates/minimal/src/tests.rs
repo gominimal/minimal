@@ -30289,6 +30289,29 @@ async fn exit_code_table_box_host_client_host_unreachable() {
     assert_eq!(err.to_string(), "Could not reach host beta.local-minvmd0.");
 }
 
+#[tokio::test]
+async fn box_spec_entry_refuses_an_invalid_client_trusted_cas() {
+    // An item of the client configuration's `trusted_cas` that sets no
+    // source fails `min box spec <entry>` with the typed error that exits
+    // 3, not through the read of the whole configuration.
+    let (_project, global) = spec_project("[sessions.default]\n");
+    let config = global.config_dir.clone().unwrap().join("minimal");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("config.toml"), "trusted_cas = [{}]\n").unwrap();
+    let err = box_spec_text(&global, &["min", "box", "spec", "default"])
+        .await
+        .expect_err("the entry is refused");
+    assert!(
+        err.downcast_ref::<crate::config::TrustedCasConfigInvalid>()
+            .is_some(),
+        "{err:#}"
+    );
+    assert!(
+        format!("{err:#}").contains("item 1 of `trusted_cas`"),
+        "{err:#}"
+    );
+}
+
 // BCLI-021: `min box spec <entry>` lists each trusted CA beside the spec,
 // with the layer or the client configuration that named it: comment lines
 // after the TOML spec, and a `trusted_cas` key beside `spec` in JSON. The
