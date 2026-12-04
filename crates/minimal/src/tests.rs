@@ -5866,18 +5866,13 @@ async fn proxy_exits_when_the_daemon_closes_the_socket() {
 /// `--ingress`, which neither verb takes yet (#3163), and says the box
 /// takes the task's `network.mode` with no flag. Both verbs' help says a
 /// list egress flag adds to minimal.toml's list and `--deny-all-egress`
-/// refuses the two allow flags (arch#166, #3143). `min session activate --network` keeps
+/// refuses the three allow flags (arch#166, #3143). `min session activate --network` keeps
 /// the session wording.
 #[test]
 fn task_run_help_describes_the_task_box_network() {
     use clap::CommandFactory as _;
 
-    let short = "Network mode for the task box: `none` gives the box no network (every socket \
-                 it opens to a destination outside itself fails), `host_ip` shares the host's \
-                 network namespace, and `own_ip` gives the box its own IP address; unless the \
-                 host opts out, an `own_ip` box with no egress rules can reach no external \
-                 address. With no flag, the box takes the `network.mode` minimal.toml declares \
-                 for the task, else `host_ip`";
+    let short = "Choose the box's network: none, host_ip or own_ip";
     let mut cmd = Cli::command();
     for noun in ["task", "box"] {
         let run = cmd
@@ -5896,9 +5891,16 @@ fn task_run_help_describes_the_task_box_network() {
         assert_eq!(
             network.get_long_help().map(ToString::to_string),
             Some(format!(
-                "{short}.\n\nOn a host that runs boxes in a VM, `own_ip` is refused.\n\n\
-                 The hyphenated spellings `no-net`, `host-net`, and `own-ip` are still \
-                 accepted, but each prints a one-line hint naming the current spelling."
+                "{short}.\n\n\
+                 With none, the box has no network. Each socket it opens to a destination \
+                 outside the box fails. host_ip shares the host's network namespace. own_ip \
+                 gives the box its own IP address. Unless the host opts out, an own_ip box \
+                 with no egress rules reaches no external address.\n\n\
+                 Without the flag, the box takes the network.mode that minimal.toml declares \
+                 for the task, else host_ip.\n\n\
+                 On a host that runs boxes in a VM, min refuses own_ip.\n\n\
+                 min still accepts the old spellings no-net, host-net and own-ip. Each one \
+                 prints a one-line hint with the new spelling."
             )),
         );
 
@@ -5912,10 +5914,10 @@ fn task_run_help_describes_the_task_box_network() {
             "`{noun} run` does not take --ingress yet (#3163): {help}"
         );
         for line in [
-            "Adds to the `allow_subnets` that minimal.toml declares for the box",
-            "Adds to the `deny_subnets` that minimal.toml",
-            "Replaces the `allow_protocols` that minimal.toml declares",
-            "Cannot be combined with `--allow-subnets` or `--allow-dns-hosts`",
+            "It adds to the allow_subnets that minimal.toml declares for the box",
+            "It adds to the deny_subnets that minimal.toml",
+            "It replaces the allow_protocols that minimal.toml declares",
+            "cannot be combined with --allow-subnets, --allow-dns-hosts or --allow-service",
         ] {
             assert!(
                 help.split_whitespace()
@@ -29372,9 +29374,9 @@ fn box_show_help_explains_name_origin_and_identity() {
     let help = rendered_help(&["box", "show"]);
     let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
     for phrase in [
-        "`Name origin` says where the box's name came from: `written` for a name given with `--name` or the spec's `[box] name`, and `derived` for a name Minimal made",
-        "`Identity` is the per-box identity the box runs under. `none` means the box has none, because this host is not enrolled with a Gatehouse.",
-        "`unknown` means the host reports an identity that this `min` does not know.",
+        "Name origin says where the box's name came from: written for a name given with --name or the spec's [box] name, and derived for a name Minimal made",
+        "Identity is the per-box identity the box runs under. The value none means the box has no identity, because this host is not enrolled with a Gatehouse.",
+        "The value unknown means the host reports an identity that this min does not know.",
     ] {
         assert!(flat.contains(phrase), "{phrase:?} in:\n{help}");
     }
