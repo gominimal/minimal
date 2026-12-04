@@ -6,7 +6,7 @@ description: "Per-developer loadout reference: the loadout TOML schema, config-d
 # Loadouts
 
 A loadout is a per-developer bundle of packages, environment variables, file
-patches, and lifecycle hooks that the [`min` session CLI](./cli-min.md) layers
+patches, lifecycle hooks, and trusted CA certificates that the [`min` session CLI](./cli-min.md) layers
 into the sessions it activates. The project's
 [`minimal.toml`](./minimal-dot-toml.md) describes what every contributor's
 session needs; a loadout carries what *you* want on top (your editor,
@@ -464,6 +464,32 @@ always destroyable.
 removed. A hook file that still declares it is rejected with an error
 pointing at `on_destroy`.
 
+### `trusted_cas` - CA certificates your boxes trust {#trusted_cas}
+
+_Optional_
+
+CA certificates that a box with this loadout trusts beside the public roots
+its packages install. Each item names one source, as in
+[`minimal.toml`](./minimal-dot-toml.md#trusted_cas): `keychain` (a
+certificate in your machine's native store, by name), `file` (a PEM or DER
+file) or `pem` (the PEM text, inline). A relative `file` path starts at the
+directory of the loadout file.
+
+```toml
+trusted_cas = [{ keychain = "Example Corp Root CA" }]
+```
+
+A loadout adds its certificates only to a box whose `loadout_mode` is
+`open`, and they join the ones the project names. The same checks apply as
+in `minimal.toml`, and a failed one ends the command with exit code 3,
+naming the loadout. A loadout cannot set `infrastructure_cas`, and a loadout
+that sets it fails with exit code 3.
+
+For a CA that every box you create needs, such as the root of your
+organization's TLS-inspecting proxy, use the `trusted_cas` of
+[`config.toml`](#client-config) instead: it applies whatever the box's
+`loadout_mode`.
+
 ### `follow_symlinks` - Symlink handling for patch sources {#follow_symlinks}
 
 _Optional_
@@ -542,6 +568,24 @@ follow_symlinks  = false
 
 A missing file is equivalent to the defaults; unknown keys are rejected so
 a typo (`[loadout]` for `[loadouts]`) fails loudly.
+
+The same `config.toml` takes a top-level `trusted_cas` list. Its CA
+certificates join every box you create, whatever its `loadout_mode`. Write
+the key before the first table of the file, or as `[[trusted_cas]]` tables:
+
+```toml
+trusted_cas = [{ keychain = "Example Corp Root CA" }]
+
+[loadouts]
+default_loadouts = ["helix"]
+```
+
+Each item takes exactly one of `keychain`, `file` or `pem`, as in
+[`minimal.toml`](./minimal-dot-toml.md#trusted_cas). A relative `file` path
+starts at the directory of the `config.toml` that names it. `min` reads the
+list of the organization's `/etc/minimal/config.toml` too, and a box gets
+the certificates of both files. `min box spec <ENTRY>` names the client
+configuration as the place that named each of them.
 
 ### Session keys {#session-keys}
 
@@ -650,6 +694,8 @@ configuration. Merge semantics across all contributors:
   a conflict.
 - **Lifecycle hooks** concatenate in declaration order; setup transitions
   run in that order and teardown transitions in reverse.
+- **Trusted CAs** deduplicate by certificate: a certificate that the project
+  and a loadout both name reaches the box once.
 
 Two loadouts with the same name cannot be applied together.
 

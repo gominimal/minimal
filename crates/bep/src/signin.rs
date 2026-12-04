@@ -303,6 +303,16 @@ pub enum SignInError {
     /// The account name is not a GitHub login.
     #[error("GitHub returned an account name that is not a GitHub login")]
     Account,
+    /// A Linux session with no Secret Service, where Minimal's encrypted
+    /// file store did not read or write the sign-in, or where Minimal did
+    /// not use it because the user's keyring has held secrets.
+    #[error("Minimal did not {action}: {detail}")]
+    FileStore {
+        /// What was being done.
+        action: &'static str,
+        /// What the file store said.
+        detail: String,
+    },
 }
 
 /// The host keychain, as the sign-in item uses it. One sign-in, two parts.
@@ -328,6 +338,18 @@ pub trait Keychain {
     ///
     /// When the keychain refuses the write.
     fn write(&self, metadata: &Metadata, material: &Material) -> Result<(), SignInError>;
+
+    /// Minimal's encrypted file store, as a message names it after "in",
+    /// when that store holds the item: its directory, and how its key is
+    /// held. `None` when no item is held, and when the host keychain holds
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// When the keychain refuses the read.
+    fn file_store(&self) -> Result<Option<String>, SignInError> {
+        Ok(None)
+    }
 
     /// Replace both parts of the held item in place, and create no item
     /// (BEP-069). The write happens only while the held item is the
@@ -358,6 +380,10 @@ pub trait Keychain {
 impl<T: Keychain + ?Sized> Keychain for Arc<T> {
     fn metadata(&self) -> Result<Option<Metadata>, SignInError> {
         (**self).metadata()
+    }
+
+    fn file_store(&self) -> Result<Option<String>, SignInError> {
+        (**self).file_store()
     }
 
     fn material(&self) -> Result<Option<Material>, SignInError> {
@@ -650,6 +676,7 @@ pub fn new_instance_id() -> Result<String, SignInError> {
 #[derive(Debug, Default)]
 pub struct MemoryKeychain {
     items: Mutex<Vec<(&'static str, String)>>,
+    file_store: Mutex<Option<String>>,
 }
 
 impl MemoryKeychain {
@@ -667,6 +694,14 @@ impl MemoryKeychain {
     #[must_use]
     pub fn raw(&self) -> Option<(String, String)> {
         Some((self.item(META_SERVICE)?, self.item(SERVICE)?))
+    }
+
+    /// Answers [`Keychain::file_store`] with `named` while an item is
+    /// held, as a Linux host with no Secret Service does.
+    pub fn keep_in_file_store(&self, named: &str) {
+        if let Ok(mut g) = self.file_store.lock() {
+            *g = Some(named.to_owned());
+        }
     }
 
     /// Delete both items, as a logout does.
@@ -702,6 +737,13 @@ impl Keychain for MemoryKeychain {
         let secret = encode_secret(metadata, material)?;
         self.store(SERVICE, secret)?;
         self.store(META_SERVICE, metadata.encode())
+    }
+
+    fn file_store(&self) -> Result<Option<String>, SignInError> {
+        if self.item(META_SERVICE).is_none() {
+            return Ok(None);
+        }
+        Ok(self.file_store.lock().ok().and_then(|g| g.clone()))
     }
 
     fn update(&self, metadata: &Metadata, material: &Material) -> Result<Updated, SignInError> {
@@ -820,6 +862,17 @@ impl Keychain for HostKeychain {
         Ok(())
     }
 
+    fn file_store(&self) -> Result<Option<String>, SignInError> {
+        #[cfg(all(target_os = "linux", feature = "secret-service"))]
+        {
+            host::file_store()
+        }
+        #[cfg(not(all(target_os = "linux", feature = "secret-service")))]
+        {
+            Ok(None)
+        }
+    }
+
     fn update(&self, metadata: &Metadata, material: &Material) -> Result<Updated, SignInError> {
         // BEP-069: the check and the write happen under the item lock, so a
         // logout that holds it for its delete cannot fall between them.
@@ -831,6 +884,26 @@ impl Keychain for HostKeychain {
             }
             _ => Ok(Updated::Gone),
         }
+    }
+}
+
+/// Checks that this host has a store to keep a sign-in in, before a person
+/// signs in. On a Linux host with no Secret Service, that store is
+/// Minimal's encrypted file store, and the check makes its key when it has
+/// none.
+///
+/// # Errors
+///
+/// [`SignInError::FileStore`] when the file store is not usable, and any
+/// error of a Secret Service that answers.
+pub fn check_host_keychain() -> Result<(), SignInError> {
+    #[cfg(all(target_os = "linux", feature = "secret-service"))]
+    {
+        host::check_writable()
+    }
+    #[cfg(not(all(target_os = "linux", feature = "secret-service")))]
+    {
+        Ok(())
     }
 }
 
@@ -1013,7 +1086,8 @@ mod host {
 #[cfg(all(target_os = "linux", feature = "secret-service"))]
 mod host {
     use super::{LABEL, META_SERVICE, Material, SERVICE, SignInError, decode_captured};
-    use crate::secret_items::{Cause, Items, SessionItems};
+    use crate::host_items::HostItems;
+    use crate::secret_items::{Cause, Items};
 
     /// The label of the item under [`META_SERVICE`].
     const META_LABEL: &str = "Minimal GitHub sign-in details";
@@ -1025,15 +1099,35 @@ mod host {
     const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
     pub(super) fn metadata() -> Result<Option<String>, SignInError> {
-        metadata_in(&SessionItems::within(READ_TIMEOUT))
+        metadata_in(&HostItems::within(READ_TIMEOUT))
     }
 
     pub(super) fn material() -> Result<Option<Material>, SignInError> {
-        material_in(&SessionItems::within(READ_TIMEOUT))
+        material_in(&HostItems::within(READ_TIMEOUT))
     }
 
     pub(super) fn write(metadata: &str, secret: &str) -> Result<(), SignInError> {
-        write_in(&SessionItems::new(), metadata, secret)
+        write_in(&HostItems::new(), metadata, secret)
+    }
+
+    /// The encrypted file store, as a message names it after "in", when
+    /// it holds the sign-in.
+    pub(super) fn file_store() -> Result<Option<String>, SignInError> {
+        let items = HostItems::within(READ_TIMEOUT);
+        items
+            .place(&[("service", META_SERVICE)])
+            .map(|place| {
+                place
+                    .filter(|place| place.is_file_store())
+                    .map(|place| items.named(place))
+            })
+            .map_err(|cause| refused("read the sign-in", &cause))
+    }
+
+    pub(super) fn check_writable() -> Result<(), SignInError> {
+        HostItems::new()
+            .ready()
+            .map_err(|cause| refused("write the sign-in", &cause))
     }
 
     /// Read the metadata from the item under [`META_SERVICE`]. That item's
@@ -1074,9 +1168,15 @@ mod host {
         let store = |label, service, secret: &str| {
             items
                 .store(label, &[("service", service)], secret.as_bytes())
-                .map_err(|cause| SignInError::Keychain {
-                    action: "write the sign-in",
-                    detail: cause.with_next_step(),
+                .map_err(|cause| match cause {
+                    Cause::Files(detail) | Cause::Elsewhere(detail) => SignInError::FileStore {
+                        action: "write the sign-in",
+                        detail,
+                    },
+                    cause => SignInError::Keychain {
+                        action: "write the sign-in",
+                        detail: cause.with_next_step(),
+                    },
                 })
         };
         store(LABEL, SERVICE, secret)?;
@@ -1084,9 +1184,15 @@ mod host {
     }
 
     fn refused(action: &'static str, cause: &Cause) -> SignInError {
-        SignInError::Keychain {
-            action,
-            detail: cause.to_string(),
+        match cause {
+            Cause::Files(detail) | Cause::Elsewhere(detail) => SignInError::FileStore {
+                action,
+                detail: detail.clone(),
+            },
+            cause => SignInError::Keychain {
+                action,
+                detail: cause.to_string(),
+            },
         }
     }
 }
@@ -1136,6 +1242,48 @@ mod tests {
         );
         drop(held);
         other.try_lock().expect("the lock is free once dropped");
+    }
+
+    // A sign-in in a session that cannot reach the keyring that held this
+    // user's secrets is refused, and the encrypted file store takes
+    // nothing.
+    #[cfg(all(target_os = "linux", feature = "secret-service"))]
+    #[test]
+    fn a_linux_sign_in_is_refused_where_the_keyring_that_held_it_is_out_of_reach() {
+        use crate::file_items::testing::MemoryTpm;
+        use crate::file_items::{FileItems, HostKeys, TpmFailure};
+        use crate::host_items::HostItems;
+        use crate::secret_items::{Cause, MemoryItems};
+
+        // A session that cannot reach the keyring that held this user's
+        // secrets on this host: the marker is there and the service does
+        // not answer.
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets");
+        let marker = dir.path().join("secret-service-used");
+        std::fs::write(&marker, b"").unwrap();
+        let absent = Cause::Unreachable("no session bus answered".into());
+        let service = MemoryItems::default();
+        service.set_failure(Some(absent.clone()));
+        let tpm = MemoryTpm::failing(TpmFailure::Absent("This host has no TPM device".into()));
+        let items = HostItems::over(
+            service,
+            Some(FileItems::new(
+                secrets.clone(),
+                HostKeys::new(&secrets, tpm),
+            )),
+        )
+        .marked_at(marker.clone());
+        let elsewhere = format!(
+            "a Secret Service keyring has held this user's secrets on this machine, and this session cannot reach it: {absent}. Run the command again from the desktop session. If this machine no longer has that keyring, run `rm '{}'`, and Minimal then keeps secrets in its encrypted file store",
+            marker.display()
+        );
+        let err = host::write_in(&items, "meta", "secret").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("Minimal did not write the sign-in: {elsewhere}")
+        );
+        assert!(!secrets.exists(), "the file store took nothing");
     }
 
     // The sign-in is two Secret Service items, each under the one attribute

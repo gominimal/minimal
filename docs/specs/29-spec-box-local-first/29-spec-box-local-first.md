@@ -50,6 +50,15 @@ After this ships, a developer on a stock install with no identity plane runs ses
     tier:   T1
     verify: cargo nextest run -p minimald colliding_box_id_refuses_creation
     property: For every generated store of retained records and every minted `box_id` that one of them names, creation is refused and the store is unchanged.
+  - WHERE the received spec names a project Box Type THE SYSTEM SHALL record that type as the box's `box_type`, store the spec with the type's built-in root as its `type.root` (BOX-059, BOX-071), and report that root with the box when the box is listed or read.
+    tier:   T0
+    verify: cargo nextest run -p mfile spec_names_project_box_type_and_root
+    verify: cargo nextest run -p minimald create_records_the_project_type_its_spec_names
+    <!-- owner ruling 2026-12-03, gominimal/minimal#3997 (Karl), pending in gominimal/arch#217 ("Type nouns filter by built-in root"), which amends the architecture's Type nouns paragraph (L482) that filters each noun to boxes of that type: a box of the entry `[boxes.net]` with `type = "netsess"`, which extends `session`, records `netsess`, not `session`. The type nouns match a box by its built-in root (spec 28 BCLI-030), so the record hides nothing from `min session` or `min task`. A record of a built-in type, the only kind an earlier release wrote, is its own root, and BOX-003's migration is unchanged. -->
+  - IF the type that the received spec names has a built-in root other than the creating verb's type, `session` for `min session start` and `task` for `min task run`, THEN THE SYSTEM SHALL refuse the creation with exit 3, naming the spec's type, its root and the verb's type, and file no record.
+    tier:   T0
+    verify: cargo nextest run -p minimald create_refuses_a_spec_rooted_at_another_verbs_type
+    <!-- unwanted; the record takes the spec's type, so without the check a `session` create could file a box of the `task` root, or the reverse (gominimal/minimal#4008 review) -->
   - WHERE a box is created on a path that sends the daemon no expanded spec THE SYSTEM SHALL record as its `box_type` the type of the creating verb, `session` for a box created by `min session start` or a bare `min`, and `task` for one created by `min task run`.
     tier:   T0
     verify: cargo nextest run -p minimald legacy_create_path_records_type_from_creating_verb
@@ -490,7 +499,8 @@ After this ships, a developer on a stock install with no identity plane runs ses
   verify:   cargo nextest run -p minimal build_box_listed_while_it_runs
   <!-- state-driven; the listing is NET-171's surface too -->
 
-- **BOX-064** THE SYSTEM SHALL expand an entry in the order `[upstream]`, type defaults, `[defaults]`, `[defaults.<type>]`, entry, selected loadouts, then command-line overrides where BCLI provides them, unioning lists in that order and replacing scalars and tables wholesale, except `env_vars`, which BOX-180 merges by name, and except that the command-line override layer merges as the sub-bullets below state.
+- **BOX-064** THE SYSTEM SHALL expand an entry in the order `[upstream]`, type defaults, `[defaults]`, `[defaults.<type>]`, entry, selected loadouts, then command-line overrides where BCLI provides them, then the client configuration's `trusted_cas`, unioning lists in that order and replacing scalars and tables wholesale, except `env_vars`, which BOX-180 merges by name, and except that the command-line override layer merges as the sub-bullets below state. `trusted_cas` is one of the unioned lists: before the union, THE SYSTEM SHALL read each layer's `keychain`, `file` and `pem` items into one `pem` item per certificate, in that certificate's canonical PEM form, and union them by value. It SHALL fail the expansion with exit 3, naming the item and its layer, where an item names other than exactly one of those sources as a string, where a source holds anything but certificates, where a certificate is not a CA's or is outside its validity, where a type's defaults or the command-line override layer sets `trusted_cas`, and where any layer sets `infrastructure_cas`.
+  <!-- the trusted CAs (gominimal/inbox#1300). The client configuration's list (`config.toml`, user and organization) joins every box whatever its `loadout_mode`; a loadout's list joins at the selected-loadouts layer under BOX-167. A relative `file` path starts at the directory of the file that names it, and in a project layer the resolved path stays inside the project. `infrastructure_cas` is the provider's to add (BEP-011; spec 31) -->
   tier:     T1
   verify:   cargo nextest run -p mfile expansion_order_and_merge_rules
   property: For every set of layers, expansion equals the fold of the merge rule over the layers before the command-line overrides in the stated order, followed by the command-line override rules below.
@@ -561,7 +571,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   verify:   cargo nextest run -p mfile sealed_spec_applies_no_loadout
   <!-- architecture expansion order step 6, "selected loadouts (subject to loadout_mode)"; optional-feature on the setting; the gate reads the mode before the loadouts layer, so a loadout cannot open the gate that admits it; a loadout a flag names fails under BOX-173 before this layer; gominimal/minimal#3068 -->
 
-- **BOX-167** WHERE the `loadout_mode` that BOX-064's layers up to and including the entry set is `open` THE SYSTEM SHALL apply each selected loadout's packages, config-file patches, `env_vars` and lifecycle hooks at BOX-064's selected-loadouts layer, with its config-file patches read under the client's `[loadout-file-rules]`.
+- **BOX-167** WHERE the `loadout_mode` that BOX-064's layers up to and including the entry set is `open` THE SYSTEM SHALL apply each selected loadout's packages, config-file patches, `env_vars`, lifecycle hooks and `trusted_cas` at BOX-064's selected-loadouts layer, with its config-file patches read under the client's `[loadout-file-rules]`.
   tier:     T0
   verify:   cargo nextest run -p mfile open_spec_applies_whole_loadout
 
@@ -694,7 +704,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
   tier:     T0
   verify:   cargo nextest run -p mfile expanded_lifecycle_hooks_carry_declared_by
 
-- **BOX-071** WHEN a box is created THE SYSTEM SHALL compute, in both the client and the daemon, the Gatehouse §6.3.2 Box Spec projection of the expanded spec, exactly the §6.3.2 field set (`v`; `type.name`, `type.source`, `type.root`, and `type.registry` when the source is `org`; `network.mode`, `egress_dns`, `egress_subnets`, `egress_deny_subnets`, `ingress_ports` and `quic443`; `bep.steering`; `registry_pinned`; `registry_commit`; `loadout_mode`; `pty_enabled`; `lifetime`; the `[nesting]` bounds; `secret_grants`), under §6.3.2's field names, taking `network.egress_dns` from the spec's `egress.allow_dns_hosts`, `network.egress_subnets` from its `egress.allow_subnets` and `network.egress_deny_subnets` from its `egress.deny_subnets`, and projecting `egress.allow_protocols` nowhere, since the node enforces it unprojected; and digest it as SHA-256 over its RFC 8785 JCS bytes, encoded base64url.
+- **BOX-071** WHEN a box is created THE SYSTEM SHALL compute, in both the client and the daemon, the Gatehouse §6.3.2 Box Spec projection of the expanded spec, exactly the §6.3.2 field set (`v`; `type.name`, `type.source`, `type.root`, and `type.registry` when the source is `org`; `network.mode`, `egress_dns`, `egress_subnets`, `egress_deny_subnets`, `ingress_ports` and `quic443`; `bep.steering`; `registry_pinned`; `registry_commit`; `loadout_mode`; `pty_enabled`; `lifetime`; the `[nesting]` bounds; `secret_grants`; `trusted_cas`, as the deduplicated list of its canonical PEM strings ordered by the SHA-256 of each certificate's DER, empty when the spec has none, and never `infrastructure_cas`), under §6.3.2's field names, taking `network.egress_dns` from the spec's `egress.allow_dns_hosts`, `network.egress_subnets` from its `egress.allow_subnets` and `network.egress_deny_subnets` from its `egress.deny_subnets`, and projecting `egress.allow_protocols` nowhere, since the node enforces it unprojected; and digest it as SHA-256 over its RFC 8785 JCS bytes, encoded base64url.
   tier:     T1
   verify:   cargo nextest run -p mfile projection_is_the_6_3_2_field_set
   property: For every expanded spec, its store references' `authorities` and `inject` included, the digest equals the base64url encoding of SHA-256 over the RFC 8785 JCS bytes of the §6.3.2 record built from that spec by the stated field mapping: changing a field outside the §6.3.2 set, `egress.allow_protocols` included, leaves the digest unchanged, and changing one inside it changes the digest.

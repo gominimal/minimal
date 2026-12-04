@@ -51,8 +51,16 @@ pub const DEFAULT_SESSION_ENTRY: &str = "default";
 pub struct BoxSpec {
     /// The spec shape's version, [`BOX_SPEC_VERSION`].
     pub v: u32,
-    /// The Box Type's name: `session` or `task`. Serialized as `box.type`.
+    /// The Box Type's name: `session`, `task`, or the project type of the
+    /// entry the box comes from, such as one that extends `session`
+    /// (BOX-001). Serialized as `box.type`.
     pub box_type: String,
+    /// The built-in type that [`Self::box_type`] is built on, when it is
+    /// a project type (BOX-059). Serialized as `type.root`, the
+    /// projection's `type.root` (BOX-071), which the daemon's admission
+    /// reads (BOX-160). `None` for a built-in type, which is its own root,
+    /// and the key is then left out. [`Self::root`] reads it.
+    pub type_root: Option<String>,
     /// The box's own name, when the spec sets one. Serialized as
     /// `box.name`, and left out when unset. [`Self::box_name`] reads it.
     pub name: Option<String>,
@@ -108,6 +116,14 @@ pub struct BoxSpec {
     /// ends. The daemon only keeps them, so a box that declares exports
     /// can resume from its stored spec.
     pub file_exports: Option<Vec<StoredExport>>,
+    /// The CAs the box trusts beside the roots its packages install, one
+    /// item for each certificate, in canonical PEM. Serialized as the
+    /// top-level `trusted_cas` list, and left out when `None`.
+    pub trusted_cas: Option<Vec<SpecCa>>,
+    /// The CAs the box's provider adds, in the same form. Only the provider
+    /// writes it, never a client. Serialized as the top-level
+    /// `infrastructure_cas` list, and left out when `None`.
+    pub infrastructure_cas: Option<Vec<SpecCa>>,
     /// The keys of a stored spec that the schema of a spec names, but that
     /// no field above types, such as `io.exec_enabled` or
     /// `network.dynamic_ingress`. Each value is kept as it was written,
@@ -115,6 +131,15 @@ pub struct BoxSpec {
     /// `nesting`, `secrets`, `env_vars` or `patches`, is kept whole. A newer client can store such a key, and
     /// the box still resumes from its stored spec.
     pub kept_keys: std::collections::BTreeMap<String, StoredExport>,
+}
+
+/// One item of a spec's `trusted_cas` or `infrastructure_cas`: one CA
+/// certificate in canonical PEM ([`crate::trusted_ca::canonical_pem`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpecCa {
+    /// The certificate.
+    pub pem: String,
 }
 
 /// One `[[file_exports]]` item of a stored spec, kept as it was written:
@@ -177,10 +202,10 @@ impl Entrypoint {
         ])
     }
 
-    /// The entrypoint a box of `box_type` from `entry` gets when its spec
-    /// names none: a spec stored before `execution.exec` existed.
-    fn implied(box_type: &str, entry: &str) -> Self {
-        if box_type == boxes::TASK_BOX_TYPE {
+    /// The entrypoint a box whose type's built-in root is `root`, from
+    /// `entry`, gets when its spec names none: a spec stored before `execution.exec` existed.
+    fn implied(root: &str, entry: &str) -> Self {
+        if root == boxes::TASK_BOX_TYPE {
             Self::for_task(entry)
         } else {
             Self::Shell
@@ -299,7 +324,7 @@ impl BoxSpec {
     ) -> Self {
         let ranking = Ranking { report, type_chain };
         let packages = layered_packages(expanded, ranking);
-        Self::build(
+        let mut spec = Self::build(
             boxes::SESSION_BOX_TYPE,
             entry,
             &packages,
@@ -307,7 +332,9 @@ impl BoxSpec {
             Entrypoint::Shell,
             Some((expanded, Some(ranking))),
             flags,
-        )
+        );
+        spec.take_entry_type(expanded);
+        spec
     }
 
     /// The spec of a task box, from the `[tasks.<name>]` entry and the
@@ -357,6 +384,18 @@ impl BoxSpec {
         // BOX-203: the entry's exports, for the command that waits for the
         // box to copy them when it ends.
         let file_exports = extra.and_then(|(t, _)| crate::expand::stored_file_exports(t));
+        // Only an expanded entry has its `trusted_cas` read into `pem`
+        // items.
+        let trusted_cas = extra
+            .filter(|(_, ranking)| ranking.is_some())
+            .and_then(|(t, _)| crate::expand::trusted_ca_pems(t))
+            .map(|pems| pems.into_iter().map(|pem| SpecCa { pem }).collect());
+        // #4036: `exec_enabled`, written flat or under `[io]`, for
+        // minimald's exec gate (BOX-153).
+        let mut kept_keys = std::collections::BTreeMap::new();
+        if let Some(value) = extra.and_then(|(t, ranking)| entry_exec_enabled(t, ranking)) {
+            kept_keys.insert("io.exec_enabled".to_owned(), StoredExport(value));
+        }
         let mut seen = std::collections::BTreeSet::new();
         let packages = packages
             .iter()
@@ -366,6 +405,7 @@ impl BoxSpec {
         Self {
             v: BOX_SPEC_VERSION,
             box_type: box_type.to_string(),
+            type_root: None,
             name: None,
             entry: entry.to_string(),
             packages,
@@ -384,8 +424,34 @@ impl BoxSpec {
             },
             lifecycle_hooks: None,
             file_exports,
-            kept_keys: std::collections::BTreeMap::new(),
+            trusted_cas,
+            infrastructure_cas: None,
+            kept_keys,
         }
+    }
+
+    /// The built-in type the box's type is built on (BOX-059): `type.root`
+    /// for a project type, else the box's own built-in type.
+    #[must_use]
+    pub fn root(&self) -> &str {
+        self.type_root.as_deref().unwrap_or(&self.box_type)
+    }
+
+    /// Names on the spec the Box Type of the entry the box comes from,
+    /// the expanded entry's `type`, built on the spec's built-in type
+    /// (BOX-001, BOX-059). A project type sets `box.type` to its own name
+    /// and `type.root` to the built-in. A built-in type, or an expansion
+    /// that names no type, leaves the spec as it is.
+    pub fn take_entry_type(&mut self, expanded: &toml::Table) {
+        let Some(entry_type) = expanded.get("type").and_then(toml::Value::as_str) else {
+            return;
+        };
+        if crate::box_types::builtin(entry_type).is_some() {
+            return;
+        }
+        let root = self.root().to_owned();
+        self.box_type = entry_type.to_owned();
+        self.type_root = Some(root);
     }
 
     /// The name a box created from this spec takes (BOX-163): the spec's
@@ -433,6 +499,29 @@ fn hooks_on_resume(extra: &toml::Table, ranking: Option<Ranking<'_>>) -> bool {
 fn entry_lifetime(extra: &toml::Table, ranking: Ranking<'_>) -> Option<Lifetime> {
     later_value(extra, Some(ranking), "lifetime", "box")
         .and_then(|value| value.clone().try_into().ok())
+}
+
+/// The entry's `exec_enabled`, written flat or under `[io]` (#4036). The
+/// form the later layer set wins, so an entry's `[io] exec_enabled = false`
+/// holds over a `[defaults] exec_enabled = true`. When the two forms
+/// disagree and no layer is later, as when one table sets both or a task
+/// (which has no ranking) does, the gate fails closed: `false`.
+fn entry_exec_enabled(table: &toml::Table, ranking: Option<Ranking<'_>>) -> Option<toml::Value> {
+    let flat = table.get("exec_enabled");
+    let nested = table
+        .get("io")
+        .and_then(toml::Value::as_table)
+        .and_then(|io| io.get("exec_enabled"));
+    if let (Some(f), Some(n)) = (flat, nested)
+        && f != n
+    {
+        let rank = |k: &str| ranking.and_then(|r| r.key(k));
+        let (f_at, n_at) = (rank("exec_enabled"), rank("io"));
+        if f_at.is_none() || n_at.is_none() || f_at == n_at {
+            return Some(false.into());
+        }
+    }
+    later_value(table, ranking, "exec_enabled", "io").cloned()
 }
 
 /// The value of the setting `key`, written flat or under `section` with
@@ -585,12 +674,23 @@ struct SpecDoc {
     execution: Option<DocExecution>,
     install: DocInstall,
     network: DocNetwork,
+    /// The `[type]` table: the built-in root of a project type (BOX-059,
+    /// BOX-071). Absent for a built-in type, and from a spec stored before
+    /// the key existed.
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    type_table: Option<DocType>,
     /// Absent from a spec that carries no hook list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lifecycle_hooks: Option<Vec<SpecHook>>,
     /// Absent from a spec that declares no exports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     file_exports: Option<Vec<StoredExport>>,
+    /// Absent from a spec that trusts no CA of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trusted_cas: Option<Vec<SpecCa>>,
+    /// Absent from a spec the provider added no CA to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    infrastructure_cas: Option<Vec<SpecCa>>,
     /// The `[nesting]` section, kept whole. Absent when the spec sets none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     nesting: Option<StoredExport>,
@@ -660,6 +760,14 @@ struct DocBox {
 }
 
 kept_fields!(DocBox, "box", [loadout_mode, volumes]);
+
+/// The `[type]` table of a stored spec: `root`, the built-in type a project
+/// type is built on.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DocType {
+    root: String,
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -913,8 +1021,11 @@ impl From<BoxSpec> for SpecDoc {
             execution: Some(execution),
             install,
             network,
+            type_table: spec.type_root.map(|root| DocType { root }),
             lifecycle_hooks: spec.lifecycle_hooks,
             file_exports: spec.file_exports,
+            trusted_cas: spec.trusted_cas,
+            infrastructure_cas: spec.infrastructure_cas,
             nesting: kept.remove("nesting"),
             secrets: kept.remove("secrets"),
             env_vars: kept.remove("env_vars"),
@@ -949,12 +1060,18 @@ impl From<SpecDoc> for BoxSpec {
         let timeout = doc.execution.as_ref().and_then(|e| e.timeout);
         let entrypoint = match doc.execution {
             Some(execution) => execution.exec.map_or(Entrypoint::Shell, Entrypoint::Exec),
-            None => Entrypoint::implied(&doc.box_table.box_type, &doc.entry),
+            None => Entrypoint::implied(
+                doc.type_table
+                    .as_ref()
+                    .map_or(doc.box_table.box_type.as_str(), |t| t.root.as_str()),
+                &doc.entry,
+            ),
         };
         let lifetime = doc.box_table.lifetime;
         Self {
             v: doc.v,
             box_type: doc.box_table.box_type,
+            type_root: doc.type_table.map(|t| t.root),
             name: doc.box_table.name,
             entry: doc.entry,
             packages: doc.install.packages,
@@ -971,6 +1088,8 @@ impl From<SpecDoc> for BoxSpec {
             },
             lifecycle_hooks: doc.lifecycle_hooks,
             file_exports: doc.file_exports,
+            trusted_cas: doc.trusted_cas,
+            infrastructure_cas: doc.infrastructure_cas,
             kept_keys: kept,
         }
     }
@@ -1491,6 +1610,44 @@ mod tests {
         assert!(refused.to_string().contains("file_imports"), "{refused}");
     }
 
+    // A stored spec keeps its `trusted_cas` and `infrastructure_cas`, each
+    // a list of `{ pem }` items, and a spec without them writes neither
+    // key, so its bytes are as before.
+    #[test]
+    fn stored_spec_with_cas_round_trips() {
+        let spec = BoxSpec::for_session(None, SpecFlags::default());
+        let table = toml::Table::try_from(&spec).unwrap();
+        assert!(!table.contains_key("trusted_cas"));
+        assert!(!table.contains_key("infrastructure_cas"));
+
+        let ca = |pem: &str| SpecCa {
+            pem: pem.to_owned(),
+        };
+        let with = BoxSpec {
+            trusted_cas: Some(vec![ca("one"), ca("two")]),
+            infrastructure_cas: Some(vec![ca("three")]),
+            ..spec
+        };
+        let written = toml::Table::try_from(&with).unwrap();
+        assert_eq!(
+            written["trusted_cas"][1]["pem"].as_str(),
+            Some("two"),
+            "{written:?}"
+        );
+        let read: BoxSpec = written.clone().try_into().unwrap();
+        assert_eq!(read, with);
+
+        // An item with another key is refused.
+        let mut bad = written;
+        bad.get_mut("trusted_cas")
+            .and_then(toml::Value::as_array_mut)
+            .and_then(|items| items.first_mut())
+            .and_then(toml::Value::as_table_mut)
+            .unwrap()
+            .insert("file".to_owned(), "ca.pem".into());
+        assert!(bad.try_into::<BoxSpec>().is_err());
+    }
+
     // #3257: a spec stored before `env_vars` and `patches` existed reads
     // back without them, and a spec that carries them keeps each whole
     // through a read and a write.
@@ -1681,6 +1838,7 @@ mod tests {
             BoxSpec {
                 v: BOX_SPEC_VERSION,
                 box_type: "session".to_string(),
+                type_root: None,
                 name: None,
                 entry: "default".to_string(),
                 packages: vec!["git".to_string(), "ripgrep".to_string()],
@@ -1697,6 +1855,8 @@ mod tests {
                 },
                 lifecycle_hooks: None,
                 file_exports: None,
+                trusted_cas: None,
+                infrastructure_cas: None,
                 kept_keys: std::collections::BTreeMap::new(),
             }
         );
@@ -1842,6 +2002,64 @@ mod tests {
             .insert("retries".to_string(), true.into());
         let refused = toml::from_str::<BoxSpec>(&toml::to_string(&value).unwrap()).unwrap_err();
         assert!(refused.to_string().contains("retries"), "{refused}");
+    }
+
+    // #4036: a task box's spec carries `[tasks.x]`'s `exec_enabled`, flat
+    // or under `[io]`, as `io.exec_enabled`, for minimald's exec gate. A
+    // task that sets neither carries none. A task has no ranking, so when
+    // the two forms disagree the gate fails closed.
+    #[test]
+    fn task_spec_carries_exec_enabled_and_fails_closed_on_a_tie() {
+        let file: crate::File = toml::from_str(
+            r#"
+            [tasks.flat]
+            exec = ["true"]
+            exec_enabled = false
+
+            [tasks.nested]
+            exec = ["true"]
+            io = { exec_enabled = false }
+
+            [tasks.open]
+            exec = ["true"]
+            exec_enabled = true
+
+            [tasks.plain]
+            exec = ["true"]
+
+            [tasks.both]
+            exec = ["true"]
+            exec_enabled = true
+            io = { exec_enabled = false }
+            "#,
+        )
+        .unwrap();
+        for (task, stored) in [
+            ("flat", Some(false)),
+            ("nested", Some(false)),
+            ("open", Some(true)),
+            ("plain", None),
+            ("both", Some(false)),
+        ] {
+            let spec = BoxSpec::for_task(task, &file.tasks[task], SpecFlags::default()).unwrap();
+            assert_eq!(
+                spec.kept_keys
+                    .get("io.exec_enabled")
+                    .and_then(|kept| kept.0.as_bool()),
+                stored,
+                "{task}"
+            );
+            // The stored form is the `[io]` key minimald reads.
+            let value: toml::Value = toml::from_str(&toml::to_string(&spec).unwrap()).unwrap();
+            assert_eq!(
+                value
+                    .get("io")
+                    .and_then(|io| io.get("exec_enabled"))
+                    .and_then(toml::Value::as_bool),
+                stored,
+                "{task}"
+            );
+        }
     }
 
     // BOX-028: an entry that sets `hooks_on_resume = true` carries the key
@@ -2638,5 +2856,64 @@ mod tests {
         let err = expand_in("[sessions.dev]\nparams = \"x\"\n", "dev").expect_err("not a table");
         assert_eq!(err.exit_code(), Some(3));
         assert!(err.to_string().contains("`params` takes a table"), "{err}");
+    }
+
+    // BOX-001, BOX-059: the spec of a session entry whose project Box Type
+    // extends `session` names that type in `box.type` and its built-in root
+    // in `type.root`, and reads back the same. The projection names the
+    // same type and root. An entry of the built-in type writes no `[type]`.
+    #[test]
+    fn spec_names_project_box_type_and_root() {
+        let file = "[box_types.netsess]\nextends = \"session\"\n\n\
+                    [boxes.net]\ntype = \"netsess\"\n\n[sessions.dev]\n";
+        let (net, chain) = expand_typed(file, "net");
+        let spec =
+            BoxSpec::for_session_entry("net", &net.spec, &net.report, &chain, SpecFlags::default());
+        assert_eq!(spec.box_type, "netsess");
+        assert_eq!(spec.type_root.as_deref(), Some(boxes::SESSION_BOX_TYPE));
+        assert_eq!(spec.root(), boxes::SESSION_BOX_TYPE);
+        assert_eq!(spec.entrypoint, Entrypoint::Shell);
+        let stored = toml::Table::try_from(&spec).unwrap();
+        assert_eq!(
+            stored["box"]["type"].as_str(),
+            Some("netsess"),
+            "{stored:?}"
+        );
+        assert_eq!(
+            stored["type"]["root"].as_str(),
+            Some("session"),
+            "{stored:?}"
+        );
+        let text = toml::to_string(&spec).unwrap();
+        assert_eq!(toml::from_str::<BoxSpec>(&text).unwrap(), spec);
+        let facts = crate::projection::TypeFacts::of_spec(&stored, boxes::SESSION_BOX_TYPE)
+            .expect("the spec names its root");
+        assert_eq!(facts.name, "netsess");
+        assert_eq!(facts.root, "session");
+
+        let dev = expand_in(file, "dev").expect("dev expands");
+        let spec =
+            BoxSpec::for_session_entry("dev", &dev.spec, &dev.report, &[], SpecFlags::default());
+        assert_eq!(spec.box_type, boxes::SESSION_BOX_TYPE);
+        assert_eq!(spec.type_root, None);
+        let stored = toml::Table::try_from(&spec).unwrap();
+        assert!(stored.get("type").is_none(), "{stored:?}");
+
+        // A task spec takes its entry's project type the same way, and a
+        // stored task spec with no `execution` implies the task's
+        // entrypoint from its root.
+        let file: crate::File = toml::from_str("[tasks.check]\nexec = [\"true\"]\n").unwrap();
+        let mut task =
+            BoxSpec::for_task("check", &file.tasks["check"], SpecFlags::default()).unwrap();
+        let mut expanded = toml::Table::new();
+        expanded.insert("type".to_owned(), toml::Value::String("ci".to_owned()));
+        task.take_entry_type(&expanded);
+        assert_eq!(task.box_type, "ci");
+        assert_eq!(task.root(), boxes::TASK_BOX_TYPE);
+        let mut stored = toml::Table::try_from(&task).unwrap();
+        stored.remove("execution");
+        let read: BoxSpec = stored.try_into().unwrap();
+        assert_eq!(read.entrypoint, Entrypoint::for_task("check"));
+        assert_eq!(read.type_root.as_deref(), Some(boxes::TASK_BOX_TYPE));
     }
 }

@@ -19,7 +19,8 @@ platform from [Install](./install.md).
 - Every session and task is a box. A box stays after it stops or ends, until
   `min box rm` or `min box prune` removes it.
 - 0.8 removes nine commands. `min session activate` is now
-  `min session start`. `min session destroy`, `exec`, `rename`, `policy` and
+  `min session start --detach`, and `min session activate --attach` is now
+  `min session start`, which attaches this terminal. `min session destroy`, `exec`, `rename`, `policy` and
   `hooks` are now `min box` commands. `min session run` is now
   `min task run <task>`. `min stop` is now `min host stop <host>`.
   `min task run --path <dir>` is now `min -C <dir> task run <task>`. When you

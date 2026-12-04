@@ -199,6 +199,8 @@ min box rm --force <box>
   settings to every box you start.
 - [Tasks](../how-to/tasks.md) shows how to run one command in a box of its
   own.
+- [Box types](../how-to/box-types.md) shows how to define your own kind of
+  box, with the settings and limits every box of it gets.
 - [Build packages](../how-to/build-packages.md) shows how to build and test
   the project through `min`.
 - The [Glossary](./glossary.md) defines each term on this page.

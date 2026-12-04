@@ -21,7 +21,8 @@ Spec names.
 A named set of default settings and limits for a box. Session, task, agent
 and service are Box Types, and 0.8 starts boxes of the session and task types
 only. [`min type list`](../reference/cli-min.md#type-list-alias-ls-and-type-show)
-prints the Box Types a project can use.
+prints the Box Types a project can use, and [Box types](../how-to/box-types.md)
+shows how to define one in `minimal.toml`.
 
 ### Session
 

@@ -531,6 +531,7 @@ fn create_session_request_round_trips() {
                 sealed: "sealed-value".into(),
             }],
             root_certificate: Some("-----BEGIN CERTIFICATE-----".into()),
+            host_trusted_cas: Vec::new(),
             // The non-defaults, so neither field can round-trip green
             // while it is left off the wire.
             creating_verb: CreatingVerb::Task,
@@ -611,6 +612,7 @@ fn create_request_constructor_round_trips() {
                 attrs: Default::default(),
                 sealed_deliveries: Vec::new(),
                 root_certificate: None,
+                host_trusted_cas: Vec::new(),
                 creating_verb: CreatingVerb::Session,
                 project_root: None,
                 host_ip_registration: None,
@@ -2208,6 +2210,7 @@ fn reap_and_prune_requests_round_trip() {
     assert_eq!(bare, PruneBoxesRequest::default());
 
     let entry = BoxListingEntry {
+        type_root: None,
         title: None,
         last_activity: None,
         network: None,
@@ -2268,6 +2271,7 @@ fn reap_and_prune_requests_round_trip() {
 fn preview_prune_and_show_disk_round_trip() {
     let id = SessionId::parse_str("00000000-0000-0000-0000-000000000001").unwrap();
     let entry = BoxListingEntry {
+        type_root: None,
         title: None,
         last_activity: None,
         network: None,

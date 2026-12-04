@@ -226,7 +226,8 @@ the rest of the move to 0.8.
 
 | Old spelling | Use |
 |--------------|---------|
-| `min session activate` | `min session start` |
+| `min session activate` | `min session start --detach`. `activate` did not attach, and `min session start` attaches unless you add `--detach` |
+| `min session activate --attach` | `min session start` |
 | `min session destroy <box>` | `min box rm --force <box>` |
 | `min session exec <box>` | `min box exec <box> -- <command>` |
 | `min session rename <box> <name>` | `min box rename <box> <name>` |
@@ -235,6 +236,7 @@ the rest of the move to 0.8.
 | `min session run` | `min task run <task>`, which runs a task in a box of its own |
 | `min task run --path <dir>` | `min -C <dir> task run <task>` |
 | `min stop` | `min host stop <host>`. `min host list` prints the host names |
+| `min ls --raw` | `min ls -o json`, which writes the boxes as one JSON array |
 | `min box start --new` | `min box start <entry>`, which makes a new box when Minimal derives the box name. For an entry that writes its name, add `--name <name>` |
 | `min session start --new` | `min session start <entry>`, which makes a new box when Minimal derives the box name. For an entry that writes its name, add `--name <name>` |
 

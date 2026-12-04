@@ -986,7 +986,8 @@ impl AttachVerb {
         }
     }
 
-    /// The only Box Type the verb sees, or `None` for every type.
+    /// The type noun whose boxes the verb sees, or `None` for every type.
+    /// A noun covers its own type and the types built on it (BCLI-030).
     fn box_type(self) -> Option<&'static str> {
         match self {
             Self::SessionAttach => Some(boxes::SESSION_BOX_TYPE),
@@ -1004,7 +1005,7 @@ impl AttachVerb {
             boxes: listing.boxes.clone().map(|boxes| {
                 boxes
                     .into_iter()
-                    .filter(|entry| entry.box_type.as_deref() == Some(box_type))
+                    .filter(|entry| entry.is_of_type_noun(box_type))
                     .collect()
             }),
         }

@@ -180,6 +180,9 @@ fn main() -> ExitCode {
     // Service, for `bep`, `bep serve` and `bep --replace-key` alike.
     #[cfg(target_os = "linux")]
     {
+        // The proxy reads the encrypted file store at each request. It
+        // asks the TPM for the store's key once and keeps it in memory.
+        let _kept = bep::host_items::keep_store_key();
         match bep::linux_store::LinuxStore::at_home() {
             Some(store) => run(&store, &args),
             None => {
