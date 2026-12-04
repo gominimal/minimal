@@ -622,9 +622,13 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
     // item keeps the layer that named it.
     refuse_infrastructure_cas(entry, &ordered)?;
     let resolved = resolve_trusted_cas(entry, &ordered, layers, unix_now())?;
-    let client_config_cas = resolved
-        .last()
-        .and_then(Option::as_ref)
+    // Found by its layer, not its position, so no layer added after it can
+    // reach the store every box on the host shares.
+    let client_config_cas = ordered
+        .iter()
+        .zip(&resolved)
+        .find(|((origin, _), _)| origin.layer == Layer::ClientConfig)
+        .and_then(|(_, own)| own.as_ref())
         .and_then(trusted_ca_pems)
         .unwrap_or_default();
     let ordered: Vec<(Origin, &toml::Table)> = ordered
