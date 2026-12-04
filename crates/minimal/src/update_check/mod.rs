@@ -88,7 +88,7 @@ pub const LOCK_STALE: Duration = Duration::from_secs(60 * 60);
 /// The whole request, connect included. One attempt.
 pub const REQUEST_BUDGET: Duration = Duration::from_secs(2);
 /// Where the docs explain the check and the switches.
-pub const DOCS_URL: &str = "https://minimal.dev/docs/reference/telemetry#update-check";
+pub const DOCS_URL: &str = "https://docs.minimal.dev/reference/telemetry#update-check";
 /// The channel of a build nobody installed from a channel: never notified.
 pub const SOURCE_CHANNEL: &str = "source";
 /// The channel the installer records for a `--version` install: it is

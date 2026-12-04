@@ -25,8 +25,10 @@ macro_rules! top_level_help {
             "{about-with-newline}\n",
             "{usage-heading} {usage}\n",
             "\n",
-            "Run min with no command to attach to this project's\n",
-            "box, or to start one.\n",
+            "Run min with no command to attach to a box of this\n",
+            "project. With no box here, min attaches to your one\n",
+            "other box or lets you pick one. With no box at all,\n",
+            "it starts one. Without a terminal, it prints a report.\n",
             "\n",
             "Get started:\n",
             "  auth       Sign in to GitHub for your boxes\n",
@@ -408,6 +410,7 @@ pub enum Command {
     /// config.toml, the loadouts directory and the daemon logs. It marks
     /// each path that exists. --config-dir moves the config paths, and
     /// --minimal-dir moves the state paths.
+    #[command(after_long_help = "Examples:\n  min dirs\n  min --config-dir ~/minimal-test dirs")]
     Dirs,
     /// Check that no record of the egress audit log was changed
     ///
@@ -420,6 +423,7 @@ pub enum Command {
     /// changed or removed.
     // BEP-049: whole-log verification of the audit chain is a `min doctor`
     // check, never a `min box audit` flag.
+    #[command(after_long_help = "Examples:\n  min doctor\n  min doctor || echo \"exit code $?\"")]
     Doctor,
     /// Collect a diagnostic bundle for a bug report
     ///
@@ -444,8 +448,17 @@ pub enum Command {
         after_long_help = "Examples:\n  min diag collect --upload\n  min diag upload minimal-diag-20261204T031500Z.tar.zst\n  min diag delete <id> <token>"
     )]
     Diag(diag::DiagArgs),
-    /// WireGuard mesh: join, leave, and inspect remote-access state
+    /// Join this computer to another computer's WireGuard mesh
+    ///
+    /// min mesh join records the other computer's address and prints the
+    /// steps to swap public keys by hand. Over the mesh, this computer
+    /// reaches the task boxes there that have their own IP address. min
+    /// mesh status shows this computer's public key, subnets and peers.
+    /// min mesh leave removes the record that min mesh join wrote.
     #[cfg(feature = "remote-access")]
+    #[command(
+        after_long_help = "Examples:\n  min mesh join mesh.example.com:51820\n  min mesh status\n  min mesh leave"
+    )]
     Mesh(MeshArgs),
     /// Proxy stdio to a daemon UDS socket (used as an SSH ProxyCommand).
     #[command(hide = true)]
@@ -533,17 +546,19 @@ pub enum Command {
     ///
     /// min update does not update min itself. Run the installer again to
     /// do that.
+    #[command(after_long_help = "Examples:\n  min update\n  git diff minimal.toml")]
     Update(UpdateArgs),
     /// Print the version of min and of the daemon
     ///
     /// min version always prints the min version. When the daemon answers,
     /// it also prints the daemon version and the standard library version.
     /// It never starts a daemon.
+    #[command(after_long_help = "Examples:\n  min version\n  min --version")]
     Version,
     /// Check now whether your channel has a newer release
     ///
     /// min makes this check by itself once a day. See
-    /// https://minimal.dev/docs/reference/telemetry#update-check for what
+    /// https://docs.minimal.dev/reference/telemetry#update-check for what
     /// it sends and how to turn it off.
     #[command(name = "update-check", hide = true)]
     UpdateCheck(UpdateCheckArgs),
@@ -580,10 +595,10 @@ pub enum Command {
     ///
     /// min dash opens a full-screen view of the boxes on every host that
     /// runs on this computer. It covers the local and local-minvmd
-    /// providers. Pick
-    /// a box to see its details, and press Enter to attach to it. You can
-    /// also create, rename and remove boxes there. It needs a terminal.
-    /// When no daemon runs, min starts one first.
+    /// providers. Pick a box to see its details, and press Enter to attach
+    /// to it. You can also create, rename and remove boxes there. It needs
+    /// a terminal. When no daemon runs, min starts one first.
+    #[command(after_long_help = "Examples:\n  min dash")]
     Dash,
     /// Set up tab completion of min commands in your shell
     ///
@@ -1877,9 +1892,10 @@ pub struct BoxRunArgs {
 pub struct BoxStartArgs {
     /// The entry of minimal.toml to create the box from
     ///
-    /// With no entry named, min uses the entry named default. When no
-    /// entry is a session entry and none is named default, that is a
-    /// default session entry. Else min uses the project's only entry.
+    /// With no entry named, min uses the entry named default. A project
+    /// with no session entry and no entry named default gets a default
+    /// session entry, and min uses that. Else min uses the project's only
+    /// entry.
     pub entry: Option<String>,
     /// Name the box, in place of the [box] name in minimal.toml
     #[arg(long)]
@@ -2034,9 +2050,10 @@ pub struct BoxOverrideArgs {
     pub no_hooks: bool,
 }
 
-/// WireGuard mesh subcommands for authenticated remote PTask access (UC7 /
-/// UC2b). The mesh lets a laptop, or another host's PTasks, reach this host's
-/// PTasks over an encrypted tunnel.
+// WireGuard mesh subcommands for authenticated remote PTask access (UC7 /
+// UC2b). The mesh lets a laptop, or another host's PTasks, reach this host's
+// PTasks over an encrypted tunnel. Not a doc comment: the help of min mesh
+// is the doc comment on `Command::Mesh`.
 #[cfg(feature = "remote-access")]
 #[derive(Debug, Args)]
 pub struct MeshArgs {
@@ -2047,43 +2064,30 @@ pub struct MeshArgs {
 #[cfg(feature = "remote-access")]
 #[derive(Debug, Subcommand)]
 pub enum MeshCommand {
-    /// Enrol this machine into a remote minimald's WireGuard mesh
+    /// Record another computer's mesh address and print the key steps
     ///
-    /// v1 uses manual key exchange: this records the target and prints the
-    /// steps to swap public keys. Once enrolled you can reach the remote
-    /// host's own-IP PTasks by their switch IPs over the tunnel.
-    ///
-    /// Example:
-    ///
-    ///   min mesh join mesh.example.com:51820
-    #[command(verbatim_doc_comment)]
+    /// min mesh join writes the address to a file on this computer. Then it
+    /// prints the steps to swap public keys with the other computer. You
+    /// swap the keys by hand. min refuses an address with no host or with
+    /// port 0.
     Join(MeshJoinArgs),
-    /// Leave the WireGuard mesh and drop this machine's local enrolment
+    /// Remove the mesh record that min mesh join wrote
     ///
-    /// Removes the local enrolment record written by `min mesh join`.
-    /// Peer entries on the remote minimald must be removed there (manual v1).
-    ///
-    /// Example:
-    ///
-    ///   min mesh leave
-    #[command(verbatim_doc_comment)]
+    /// min mesh leave removes the record on this computer only. Remove
+    /// this computer's peer entry on the other computer too.
     Leave,
-    /// Show this minimald's mesh status: public key, advertised subnets, peers
+    /// Show this computer's mesh public key, subnets and peers
     ///
-    /// Queries the local minimald for its WireGuard public key, the switch
-    /// subnets it advertises to the mesh, and each peer's last handshake.
-    ///
-    /// Example:
-    ///
-    ///   min mesh status
-    #[command(verbatim_doc_comment)]
+    /// min mesh status asks the daemon for its WireGuard public key, the
+    /// subnets it shares with the mesh and the last handshake with each
+    /// peer. With no mesh set up, it says so.
     Status,
 }
 
 #[cfg(feature = "remote-access")]
 #[derive(Debug, Args)]
 pub struct MeshJoinArgs {
-    /// Address of the remote minimald exposing the mesh (`host:port`)
+    /// The other computer's mesh address, as host:port
     pub address: String,
 }
 
@@ -2850,10 +2854,11 @@ pub struct InitArgs {
     // one message the task fixes.
     /// Add an entry with this name to minimal.toml, with --type
     ///
-    /// The name is 1 to 63 characters of a-z, 0-9 and hyphens, and does
-    /// not start or end with a hyphen, and some names are reserved. min
-    /// looks for minimal.toml in this directory and the ones above it, or
-    /// only in the -C directory when you give one.
+    /// Use 1 to 63 characters: a-z, 0-9 and hyphens. The name cannot start
+    /// or end with a hyphen. Some names are reserved.
+    ///
+    /// min looks for minimal.toml in this directory and the ones above it.
+    /// With -C, min looks only in that directory.
     #[arg(value_name = "ENTRY")]
     pub entry: Option<String>,
     /// Give the new entry this Box Type

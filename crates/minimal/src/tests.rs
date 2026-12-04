@@ -899,7 +899,7 @@ fn top_level_help_names_every_visible_command() {
         );
         assert!(
             help.contains(
-                "Run min with no command to attach to this project's\nbox, or to start one."
+                "Run min with no command to attach to a box of this\nproject. With no box here, min attaches to your one\nother box or lets you pick one. With no box at all,\nit starts one. Without a terminal, it prints a report."
             ),
             "the top-level help says what a bare min does:\n{help}"
         );

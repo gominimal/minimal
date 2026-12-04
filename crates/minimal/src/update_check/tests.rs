@@ -588,7 +588,7 @@ fn the_notice_names_the_pointer_and_the_docs_page() {
     assert!(text.contains("0.7.2"), "{text}");
     assert!(
         text.contains(
-            "the stable channel is now at 0.7.2. How to update: https://minimal.dev/docs/"
+            "the stable channel is now at 0.7.2. How to update: https://docs.minimal.dev/"
         ),
         "{text}"
     );
@@ -598,7 +598,7 @@ fn the_notice_names_the_pointer_and_the_docs_page() {
     };
     assert!(
         notice(&brew, "0.7.2")
-            .contains("is now at 0.7.2. How to update: https://minimal.dev/docs/")
+            .contains("is now at 0.7.2. How to update: https://docs.minimal.dev/")
     );
     let other = Install {
         method: "snap".into(),
