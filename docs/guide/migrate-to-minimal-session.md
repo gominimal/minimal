@@ -54,7 +54,7 @@ Prior to v0.5.0, `minimal.toml` had five sections: `upstream`, `harness`, `defau
 |---|---|
 | `[upstream]` | Unchanged |
 | `[harness]` | Renamed to [`[stack]`](../concepts/stacks.md). A `minimal.toml` with `[harness]` fails to parse |
-| `[defaults]` | `profile` deprecated (see [Profiles](#profiles)) |
+| `[defaults]` | `profile` removed (see [Profiles](#profiles)) |
 | `[outputs]` | Unchanged |
 | `[tasks]` | Tasks that set `interactive = true` move to [sessions](#sessions). Non-interactive tasks (test, build) stay tasks |
 
@@ -78,7 +78,8 @@ Release 0.8 moves three spellings that a 0.7 `minimal.toml` uses:
   applies to tasks only.
 - `[params]` becomes `[args]`.
 
-Release 0.8 refuses `profile` in every table, because profiles were removed.
+Profiles were removed. A start or `min box spec` of an entry fails with exit
+code 3 when a table that the entry takes its settings from sets `profile`.
 List the packages a box needs in `packages` instead.
 
 Release 0.8 also renames the variable keys, in `minimal.toml` and in each

@@ -22991,6 +22991,33 @@ async fn box_spec_argument_directory_then_entry_then_box() {
     );
 }
 
+// #4067: an entry's flat `name` is the box's written name. The start's
+// expansion names the box from it, and `min box spec` renders it as
+// `box.name`.
+#[tokio::test]
+async fn flat_name_names_the_box_in_start_and_box_spec() {
+    let (project, global) = spec_project("[sessions.dev]\nname = \"docs-preview\"\n");
+    let dir = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 path");
+    let expanded =
+        crate::session_box_expansion(dir, Some("dev"), true, &crate::SelectedLoadouts::default())
+            .expect("the entry expands")
+            .expect("the project has a minimal.toml");
+    assert_eq!(
+        crate::expanded_box_name(&expanded.spec).as_deref(),
+        Some("docs-preview")
+    );
+    let toml = box_spec_text(&global, &["min", "box", "spec", "dev"])
+        .await
+        .expect("the entry renders");
+    let parsed: toml::Table = toml::from_str(&toml).expect("the render is TOML");
+    assert_eq!(
+        parsed["box"]["name"].as_str(),
+        Some("docs-preview"),
+        "{toml}"
+    );
+    assert!(!parsed.contains_key("name"), "{toml}");
+}
+
 // BOX-160, #4044: `pty_enabled`, flat or under `[io]`, follows the entry's
 // built-in root. A session-rooted entry that sets `false`, or a task-rooted
 // one that sets `true`, is refused with exit 3 by the start's expansion and

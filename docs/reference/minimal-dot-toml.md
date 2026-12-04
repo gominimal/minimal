@@ -346,7 +346,7 @@ A session entry applies these keys:
 |---|---|
 | `type` | The entry's Box Type, `session` for a `[sessions.<name>]` entry. A `[boxes.<name>]` entry names a [`[box_types]`](#box-types) type here |
 | `description` | Prose for people. No command reads it |
-| `[box] name` | The box's name. Without it, Minimal derives the name from the project and the entry |
+| `[box] name` | The box's name. A flat `name` sets it too. Setting both to different values fails with exit code 3. Without either, Minimal derives the name from the project and the entry |
 | `packages` | The packages installed in the box, with those of `[defaults]` and `[defaults.session]` |
 | `env_vars` | Environment variables in the box, as in [`[defaults.session]`](#session) |
 | `patches` | Files copied into the box's home, as in [`[defaults.session]`](#session) |
@@ -774,6 +774,7 @@ such as `A-B`, fails as the same name in `env_vars` fails. Rename the
 variable to a POSIX-shaped name, such as `A_B`. Then update each script
 and file that reads the old name.
 
-Release 0.8 refuses `profile` in every table with exit code 3, because
-profiles were removed. List the packages a box needs in `packages` instead.
+Profiles were removed. A start or `min box spec` of an entry fails with
+exit code 3 when a table that the entry takes its settings from sets
+`profile`. List the packages a box needs in `packages` instead.
 A task's own `args` key is not a legacy spelling, and it keeps its meaning.

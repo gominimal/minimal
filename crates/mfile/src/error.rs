@@ -119,6 +119,17 @@ pub enum Error {
         root: &'static str,
         in_project_file: bool,
     },
+    /// A spec sets the box's name twice, as a flat `name` and as
+    /// `box.name`, to two different values (#4067). Carries each layer as
+    /// the message names it, each value, and whether the flat key's layer
+    /// is a table of the project's `minimal.toml`. Exits 3.
+    NameSetTwice {
+        flat_layer: String,
+        nested_layer: String,
+        flat: String,
+        nested: String,
+        in_project_file: bool,
+    },
     /// The entry's Box Type does not resolve, or the entry cannot use it.
     /// Exits 3.
     BoxType(Box<crate::box_types::BoxTypeError>),
@@ -356,6 +367,7 @@ impl Error {
             | Error::NamedLoadoutOnSealedBox { .. }
             | Error::ConstraintViolated { .. }
             | Error::TerminalExcluded { .. }
+            | Error::NameSetTwice { .. }
             | Error::BoxType(_)
             | Error::LoadoutVarConflict { .. }
             | Error::DerivedGrantConflictsWithClientEnv { .. }
@@ -401,6 +413,9 @@ impl Error {
                 in_project_file, ..
             }
             | Error::TerminalExcluded {
+                in_project_file, ..
+            }
+            | Error::NameSetTwice {
                 in_project_file, ..
             }
             | Error::InfrastructureCasSet {
@@ -671,6 +686,18 @@ impl fmt::Display for Error {
                      type is `{root}`. {has}. Remove `{key}`, or set it to `{fix}`."
                 )
             }
+            Error::NameSetTwice {
+                flat_layer,
+                nested_layer,
+                flat,
+                nested,
+                ..
+            } => write!(
+                f,
+                "{flat_layer} sets `name` to {flat:?}, and {nested_layer} sets \
+                 `box.name` to {nested:?}. Both set the box's name. Remove one of \
+                 them, or give them the same value."
+            ),
             // The type error's own message is the whole message.
             Error::BoxType(error) => write!(f, "{error}"),
             Error::ConstraintViolated {
@@ -882,6 +909,7 @@ impl std::error::Error for Error {
             Error::NamedLoadoutOnSealedBox { .. } => None,
             Error::ConstraintViolated { .. } => None,
             Error::TerminalExcluded { .. } => None,
+            Error::NameSetTwice { .. } => None,
             // `Display` prints the type error, so a chain printer prints it
             // once.
             Error::BoxType(_) => None,

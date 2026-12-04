@@ -844,8 +844,61 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
     expansion.report.implicit = entry.implicit;
     expansion.report.client_config_cas = client_config_cas;
     check_keys(entry, &expansion)?;
+    fold_flat_name(entry, &mut expansion)?;
     check_file_exports(entry, &expansion)?;
     Ok(expansion)
+}
+
+/// Moves an entry's flat `name` to `box.name`, the box's written name, as
+/// the architecture's example writes it (#4067). A spec that sets both
+/// keys to one value keeps it. Two different values are refused with exit
+/// 3, naming each key and the layer that set it. [`check_keys`] has
+/// already checked that each is a string.
+fn fold_flat_name(entry: &BoxEntry, expansion: &mut Expansion) -> Result<(), Error> {
+    let Some(name) = expansion.spec.remove("name") else {
+        return Ok(());
+    };
+    let name_origin = expansion.report.values.remove("name");
+    let nested = expansion
+        .spec
+        .get("box")
+        .and_then(|b| b.get("name"))
+        .cloned();
+    match nested {
+        Some(nested) if nested != name => {
+            let flat_at = name_origin.as_ref().and_then(ValueOrigin::first);
+            let nested_at = expansion
+                .report
+                .values
+                .get("box")
+                .and_then(ValueOrigin::first);
+            Err(Error::NameSetTwice {
+                flat_layer: layer_words(entry, flat_at),
+                nested_layer: layer_words(entry, nested_at),
+                flat: name.as_str().unwrap_or_default().to_owned(),
+                nested: nested.as_str().unwrap_or_default().to_owned(),
+                in_project_file: in_project_file(flat_at),
+            })
+        }
+        Some(_) => Ok(()),
+        None => {
+            let table = expansion
+                .spec
+                .entry("box")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if let Some(table) = table.as_table_mut() {
+                table.insert("name".to_owned(), name);
+            }
+            if let Some(origin) = name_origin {
+                expansion
+                    .report
+                    .values
+                    .entry("box".to_owned())
+                    .or_insert(origin);
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Refuses a `pty_enabled`, flat or under `[io]`, that the entry's built-in
@@ -856,8 +909,8 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
 ///
 /// It reads `ordered`, the layers before the fold, so a value that a later
 /// layer's `io` table drops by replacing the table is still checked. For
-/// each spelling, the last layer that sets it decides: a later layer that
-/// sets the root's own value overrides an earlier one.
+/// each spelling, the last layer that sets it to true or false decides: a
+/// later layer that sets the root's own value overrides an earlier one.
 fn check_terminal(entry: &BoxEntry, ordered: &[(Origin, &toml::Table)]) -> Result<(), Error> {
     let (root, terminal) = match entry.root {
         Some(root @ "session") => (root, true),
@@ -870,12 +923,18 @@ fn check_terminal(entry: &BoxEntry, ordered: &[(Origin, &toml::Table)]) -> Resul
                 Some(section) => table.get(section)?.as_table()?,
                 None => *table,
             };
-            table.get("pty_enabled").map(|value| (origin, value))
+            // Only a true or false value supersedes a lower one, so a
+            // malformed value cannot hide an excluded one. `check_keys`
+            // refuses a malformed value that the fold keeps.
+            table
+                .get("pty_enabled")
+                .and_then(toml::Value::as_bool)
+                .map(|value| (origin, value))
         });
         let Some((origin, value)) = last else {
             continue;
         };
-        if value.as_bool() != Some(!terminal) {
+        if value == terminal {
             continue;
         }
         return Err(Error::TerminalExcluded {
@@ -898,7 +957,6 @@ const REPLACED_KEYS: &[&str] = &[
     "execution.exec",
     "install.packages",
     "loadouts",
-    "name",
     "profile",
 ];
 
@@ -2866,6 +2924,7 @@ const SPEC_KEYS: &[(&str, Shape)] = &[
     ("lifetime", Shape::Str),
     ("loadout_mode", Shape::Str),
     ("machine", Shape::Table),
+    ("name", Shape::Str),
     ("nesting", Shape::Table),
     ("network", Shape::Table),
     ("on_oom", Shape::Str),
@@ -2960,10 +3019,6 @@ fn unknown_key(key: &str) -> SpecKeyProblem {
         "profile" => {
             "Profiles were removed. Remove `profile`, and list the packages \
              the box needs in `packages` of the same table."
-        }
-        "name" => {
-            "The box's name is `name` in the `[box]` table. Remove `name`, \
-             and write `box = { name = \"<name>\" }` in the same table."
         }
         "install.packages" => {
             "An entry's packages are its `packages` key. Move the list to \
@@ -4044,6 +4099,64 @@ mod tests {
         assert!(ok.is_ok(), "{ok:?}");
     }
 
+    // #4067: an entry's flat `name` is the box's written name, as the
+    // architecture's example writes it. The expansion moves it to
+    // `box.name`. The same value in both keys is kept, and two different
+    // values are refused with exit 3, naming each key and its layer.
+    #[test]
+    fn flat_name_folds_into_box_name() {
+        let e = expand_in(
+            "[sessions.dev]\nname = \"docs-preview\"\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect("a flat name expands");
+        assert!(!e.spec.contains_key("name"), "{:?}", e.spec);
+        assert_eq!(e.spec["box"]["name"].as_str(), Some("docs-preview"));
+        assert_eq!(
+            e.report.values["box"],
+            ValueOrigin::Value(Origin::of(Layer::Entry))
+        );
+        let bytes = e.spec_bytes().expect("writes");
+        assert!(bytes.contains("[box]\nname = \"docs-preview\""), "{bytes}");
+
+        // With other `[box]` keys, and the same value in both keys.
+        let e = expand_in(
+            "[defaults]\nname = \"web\"\n\
+             [sessions.dev]\nbox = { name = \"web\", lifetime = \"until_stopped\" }\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect("one value in both keys expands");
+        assert_eq!(e.spec["box"]["name"].as_str(), Some("web"));
+        assert_eq!(e.spec["box"]["lifetime"].as_str(), Some("until_stopped"));
+        assert!(!e.spec.contains_key("name"));
+
+        let err = expand_in(
+            "[defaults]\nname = \"web\"\n[sessions.dev]\nbox = { name = \"api\" }\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect_err("two names are refused");
+        assert_eq!(err.exit_code(), Some(3));
+        assert!(err.is_in_project_file());
+        assert_eq!(
+            err.to_string(),
+            "`[defaults]` in minimal.toml sets `name` to \"web\", and `[sessions.dev]` \
+             in minimal.toml sets `box.name` to \"api\". Both set the box's name. Remove \
+             one of them, or give them the same value."
+        );
+
+        // A name that is not a string is refused by its shape.
+        let err = expand_in("[sessions.dev]\nname = 5\n", "dev", Layers::default())
+            .expect_err("not a string");
+        assert_eq!(
+            err.to_string(),
+            "`[sessions.dev]` in minimal.toml sets `name` to a whole number, but \
+             `name` takes a string. Fix the value."
+        );
+    }
+
     // BOX-160, #4044: `pty_enabled`, flat or under `[io]`, follows the
     // entry's built-in root. A session-rooted entry that sets `false`, or a
     // task-rooted one that sets `true`, is refused with exit 3, naming the
@@ -4171,6 +4284,35 @@ mod tests {
                 "{file}"
             );
         }
+        // A malformed value does not hide a lower excluded one (CodeRabbit
+        // on #4067).
+        let err = expand_in(
+            "[defaults.io]\npty_enabled = false\n\
+             [defaults.session.io]\npty_enabled = \"yes\"\n\
+             [sessions.dev.io]\nexec_enabled = true\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect_err("the lower false is refused");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "`[defaults]` in minimal.toml sets `io.pty_enabled` to `false`, but the \
+                 entry's built-in type is `session`. {session} `io.pty_enabled`, or set it \
+                 to `true`."
+            )
+        );
+        // A malformed value the fold keeps is refused by its shape.
+        let err = expand_in(
+            "[sessions.dev.io]\npty_enabled = \"yes\"\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect_err("a malformed value is refused");
+        assert!(
+            matches!(&err, Error::InvalidSpecKey { key, .. } if key == "io.pty_enabled"),
+            "{err:?}"
+        );
         // A later layer that sets the root's own value overrides.
         expand_in(
             "[defaults.io]\npty_enabled = false\n[sessions.dev.io]\npty_enabled = true\n",
@@ -4282,14 +4424,6 @@ mod tests {
                 replaced(
                     "Profiles were removed. Remove `profile`, and list the packages \
                      the box needs in `packages` of the same table.",
-                ),
-            ),
-            (
-                "name = \"web\"",
-                "name",
-                replaced(
-                    "The box's name is `name` in the `[box]` table. Remove `name`, \
-                     and write `box = { name = \"<name>\" }` in the same table.",
                 ),
             ),
             (
