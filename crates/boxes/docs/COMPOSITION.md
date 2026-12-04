@@ -148,10 +148,11 @@ own checkouts dir (`~/.local/state/minimal/vcs/…`), a
 `LinkConfig::Dir` upstream is read at its path. The graph is loaded on
 the box's behalf: a `dir` link must name a directory inside the
 workspace (`..` resolved by name and kept inside it, no symlink on
-the way), a `repo` that names a
-repository on the daemon's machine (a path, `file://`, a remote
-helper) is refused, and every layer's `minimal.toml` is read beneath
-the workspace or the checkout it comes from (inbox#1258).
+the way), a `repo` that git reaches without the network (a path,
+`file://`, a remote helper) is refused, and every layer's
+`minimal.toml` is read beneath the workspace or the checkout it comes
+from (inbox#1258). A network URL is fetched over the network even when
+its host is the daemon's own machine (`ssh://localhost/...`).
 Package/stack/profile definitions typically come from those
 upstream layers, not from the uploaded workspace; a project that
 defines its *own* local `packages/`, `stacks/`, or `profiles/`

@@ -3,10 +3,15 @@
 //! The daemon loads a box's package graph from the box's workspace, which the
 //! box controls, and from every link its layers name: `[upstream]` and each
 //! sideload. A link to a directory on the daemon's machine is followed only
-//! beneath the workspace, and a link to a repository on the daemon's machine
-//! is refused, since cloning one reads whatever that repository leads to (its
-//! object alternates, a `.git` file naming another directory). A host-side
-//! load, where the user chose the project, follows every link as before.
+//! beneath the workspace, and a link to a repository git reaches without the
+//! network (a path, `file://`, or a remote helper such as `ext::`) is
+//! refused, since cloning one reads whatever that repository leads to (its
+//! object alternates, a `.git` file naming another directory). A repository
+//! by a network URL is cloned over the network even when its host is this
+//! machine (`ssh://localhost/...`, `http://127.0.0.1/...`): that is the
+//! daemon fetching a remote with its own credentials, as it does for any
+//! network remote, not a read of the daemon's files. A host-side load, where
+//! the user chose the project, follows every link as before.
 
 use mfile::LinkConfig;
 use std::path::{Component, Path, PathBuf};
@@ -58,12 +63,28 @@ impl BoxScope {
     /// directory beneath the workspace with its `..` resolved by name
     /// (`.minimal/../pkgs` is `pkgs`), and any other link as it is.
     pub fn resolve_link(&self, link: &LinkConfig) -> Result<LinkConfig, Error> {
+        self.resolve_link_from(link, None)
+    }
+
+    /// [`Self::resolve_link`] for a link named by the layer read from
+    /// `declared_in` (a checkout, or a directory the scope followed): a
+    /// relative `dir` was joined onto that layer's directory when its file
+    /// was read, and a refusal shows it relative to that directory again, as
+    /// the layer wrote it, rather than the daemon's own path to the layer.
+    pub fn resolve_link_from(
+        &self,
+        link: &LinkConfig,
+        declared_in: Option<&Path>,
+    ) -> Result<LinkConfig, Error> {
         if self.local_links == LocalLinks::Follow {
             return Ok(link.clone());
         }
         match link {
             LinkConfig::Dir { dir } => Ok(LinkConfig::Dir {
-                dir: self.resolve_dir(dir)?.to_string_lossy().into_owned(),
+                dir: self
+                    .resolve_dir(dir, declared_in)?
+                    .to_string_lossy()
+                    .into_owned(),
             }),
             LinkConfig::Git { repo, .. } => check_remote(repo).map(|()| link.clone()),
         }
@@ -81,17 +102,23 @@ impl BoxScope {
         }
     }
 
-    fn resolve_dir(&self, dir: &str) -> Result<PathBuf, Error> {
+    fn resolve_dir(&self, dir: &str, declared_in: Option<&Path>) -> Result<PathBuf, Error> {
         let path = Path::new(dir);
         let refuse = |shown: &Path, reason: &str| Error::LinkRefused {
             link: shown.display().to_string(),
             reason: reason.to_string(),
         };
         // A relative `dir` was joined onto the declaring file's directory
-        // when the file was read: show it as written, under the workspace.
+        // when the file was read: show it under the workspace, or under the
+        // layer outside it that declared it, never by the daemon's path to
+        // that layer.
         let Ok(rel) = path.strip_prefix(&self.root) else {
+            let shown = declared_in
+                .filter(|layer| !layer.as_os_str().is_empty())
+                .and_then(|layer| path.strip_prefix(layer).ok())
+                .unwrap_or(path);
             return Err(refuse(
-                path,
+                shown,
                 "a session follows an upstream or sideload directory only inside the \
                  project; move it into the project, or name the layer by its repository URL",
             ));
@@ -189,6 +216,11 @@ mod tests {
             "git+ssh://example.com/r.git",
             "git@github.com:gominimal/pkgs.git",
             "example.com:r.git",
+            // A loopback host is still reached over the network (see the
+            // module docs).
+            "ssh://localhost/srv/repos/pkgs",
+            "localhost:/srv/repos/pkgs",
+            "http://127.0.0.1:8080/pkgs.git",
         ] {
             assert!(!is_local_remote(url), "{url}");
         }

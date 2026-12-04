@@ -483,15 +483,19 @@ impl<'lc, SP: SourceProvider, LC: LayerCache> ChainLoader<'lc, SP, LC> {
     }
 
     /// Loads a single layer from the given origin, using the cache where possible.
+    /// `declared_in` is the directory of the layer that names `upstream`
+    /// (`None` for the leaf). Gives back the layer and the directory it was
+    /// read from.
     fn load_layer(
         &mut self,
         upstream: &Upstream,
         params: Option<HashMap<String, args::DiskArg>>,
-    ) -> Result<Layer, Error> {
+        declared_in: Option<&std::path::Path>,
+    ) -> Result<(Layer, PathBuf), Error> {
         // For a box, the link as the scope resolves it (`..` resolved by
         // name), judged before anything at it is resolved or read.
         let link = match &self.scope {
-            Some(scope) => scope.resolve_link(&upstream.link)?,
+            Some(scope) => scope.resolve_link_from(&upstream.link, declared_in)?,
             None => upstream.link.clone(),
         };
         let origin = link.as_spec_origin().unwrap();
@@ -509,7 +513,7 @@ impl<'lc, SP: SourceProvider, LC: LayerCache> ChainLoader<'lc, SP, LC> {
             .get(&load_opts)
             .map_err(|e| Error::Fetch(format!("layer-cache fetch: {:?}", e)))?
         {
-            Ok(layer)
+            Ok((layer, src_path))
         } else {
             let layer = match &self.scope {
                 Some(scope) => Layer::new_within(scope.bound_for(&src_path), &src_path, &load_opts),
@@ -519,7 +523,7 @@ impl<'lc, SP: SourceProvider, LC: LayerCache> ChainLoader<'lc, SP, LC> {
             if let Err(e) = self.lc.insert(load_opts, &layer) {
                 tracing::warn!("Failed to cache layer for origin {:?}: {:?}", origin, e);
             }
-            Ok(layer)
+            Ok((layer, src_path))
         }
     }
 
@@ -566,18 +570,23 @@ impl<'lc, SP: SourceProvider, LC: LayerCache> ChainLoader<'lc, SP, LC> {
     pub fn load_chain(&mut self, leaf: LinkConfig) -> Result<Graph, Error> {
         let mut layers = Vec::with_capacity(6);
         let mut cursor = Some(Upstream::from_link(leaf));
+        // The directory of the layer that named `cursor` and its sideloads.
+        let mut declared_in: Option<PathBuf> = None;
 
         while let Some(upstream) = cursor.take() {
             // Load sideloads declared by this layer. They are pushed before
             // the declaring layer so they can depend on packages from the upstream.
             for sideload in upstream.sideloads().iter().rev() {
-                layers.push(self.load_layer(
+                let (layer, _) = self.load_layer(
                     &Upstream::from_link(sideload.link().clone()),
                     sideload.params().cloned(),
-                )?);
+                    declared_in.as_deref(),
+                )?;
+                layers.push(layer);
             }
 
-            let layer = self.load_layer(&upstream, None)?;
+            let (layer, src_path) = self.load_layer(&upstream, None, declared_in.as_deref())?;
+            declared_in = Some(src_path);
             cursor = Self::next_upstream(&layer, &upstream.link.as_spec_origin().unwrap())?;
             layers.push(layer);
         }
@@ -1785,6 +1794,45 @@ mod tests {
         let shown = format!("{err:?}");
         assert!(matches!(err, Error::Decode(_)), "error: {shown}");
         assert!(!shown.contains("outside-secret"), "error: {shown}");
+    }
+
+    /// A checkout's layer that names a directory beside it by a relative
+    /// `dir` is refused, and the refusal shows the `dir` as the layer wrote
+    /// it, not the daemon's path to its checkout.
+    #[test]
+    fn box_chain_shows_a_checkouts_relative_dir_as_written() {
+        let (_dir, ws, _) = workspace_beside_a_layer();
+        let remote = LinkConfig::Git {
+            repo: "https://example.com/pkgs.git".to_string(),
+            branch: None,
+            locked_commit: Some("abc123".to_string()),
+        };
+        std::fs::write(
+            ws.join(MFILE_NAME),
+            "[upstream]\nrepo = \"https://example.com/pkgs.git\"\nlocked_commit = \"abc123\"\n",
+        )
+        .unwrap();
+        let checkout = TempDir::new().unwrap();
+        write_package(checkout.path(), "upstream-pkg");
+        std::fs::write(
+            checkout.path().join(MFILE_NAME),
+            "[upstream]\ndir = \"../elsewhere\"\n",
+        )
+        .unwrap();
+        let checkout_path = checkout.path().display().to_string();
+        let mut sp = SourceProviderFake(HashMap::from_iter([(remote, checkout)]));
+
+        let (link, reason) = assert_link_refused(load_for_box(&mut sp, &ws));
+
+        assert_eq!(
+            link,
+            std::path::Path::new("..")
+                .join("elsewhere")
+                .display()
+                .to_string()
+        );
+        assert!(!reason.contains(&checkout_path), "{reason}");
+        assert!(reason.contains("only inside the project"), "{reason}");
     }
 
     /// The leaf's own `minimal.toml` is read beneath the workspace too: one
