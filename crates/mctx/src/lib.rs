@@ -2534,11 +2534,13 @@ mod tests {
             err.contains("only from an https, http, ssh or git URL"),
             "{err}"
         );
-        // Worded as the graph's own report words it, not as a Rust struct.
+        // Worded as the graph's own report words it (after op::Error's own
+        // `other: ` prefix), not as a Rust struct.
         assert!(
-            err.starts_with(&format!("the upstream or sideload '{repo}' is refused: ")),
+            err.contains(&format!("the upstream or sideload '{repo}' is refused: ")),
             "{err}"
         );
+        assert!(!err.contains("LinkRefused"), "{err}");
 
         // Unconfined, the clone is tried, and fails for its own reason.
         let host = context_naming_fakepkgs(
