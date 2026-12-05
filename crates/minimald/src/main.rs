@@ -389,6 +389,13 @@ fn open_lock_file(path: impl AsRef<std::path::Path>) -> std::io::Result<std::fs:
 }
 
 fn main() -> Result<(), MainError> {
+    // minimald runs boxes for others: as the kernel's root, a box runs as the
+    // box kernel ids, or the launch is refused with minimald named. First,
+    // before any sandbox is made, so it cannot fail.
+    let _ = sandbox::set_root_box_ids(sandbox::RootBoxIds::Kernel {
+        program: Some("minimald"),
+    });
+
     // We re-exec to power some machinery for joining namespaces, do that before async/other-threads
     // are setup.
     if std::env::args_os()

@@ -382,10 +382,11 @@ impl<C: Channel> Sandbox<C> {
         let listener = listener::Listener::new(&sock_path, &rootfs, channel)
             .map_err(|e| Error::IO("creating env socket", sock_path, e))?;
         // When the box runs as the box kernel ids (`BoxIds::Kernel`), `/run`
-        // is the one bind it uses that is not idmapped (the launch closure
-        // writes below it, in `/run/.minimal`, as the namespace's root, which
-        // no idmap maps). The directory and the socket are given to the box
-        // kernel ids, so the box reaches the socket and owns the directory.
+        // is the one writable bind of the box that is not idmapped (the
+        // launch closure writes below it, in `/run/.minimal`, as the
+        // namespace's root, which no idmap maps). The directory and the
+        // socket are given to the box kernel ids, so the box reaches the
+        // socket and owns the directory.
         #[cfg(target_os = "linux")]
         if box_ids()? == BoxIds::Kernel {
             give_run_dir_to(
@@ -2572,6 +2573,57 @@ fn exit_127(what: &str, err: &std::io::Error, hint: Option<&str>) -> ! {
     }
 }
 
+/// How a process whose effective uid is 0 runs its boxes, set once with
+/// [`set_root_box_ids`] before its first box. A process that never sets it
+/// gets [`RootBoxIds::Kernel`] with no program named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootBoxIds {
+    /// A root process that runs boxes for others (`minimald`): when its uid 0
+    /// is the kernel's, a box runs as the box kernel ids and never as kernel
+    /// uid 0, and a process that cannot do that is refused. `program` names
+    /// the process in the refusal, which tells the user to start it
+    /// differently.
+    Kernel {
+        /// The process's name as the user starts it, such as `minimald`.
+        program: Option<&'static str>,
+    },
+    /// A root process that runs boxes for the person who started it (`mip`):
+    /// a box maps onto the process's own ids, root included, as every
+    /// process's boxes did before the box kernel ids. Such a box holds no
+    /// capability, and its kernel uid is the caller's own.
+    Caller,
+}
+
+/// The [`RootBoxIds`] of this process: set by [`set_root_box_ids`], or
+/// fixed at the default by the first launch's decision.
+static ROOT_BOX_IDS: std::sync::OnceLock<RootBoxIds> = std::sync::OnceLock::new();
+
+/// Sets how this process runs its boxes when its effective uid is 0. Call it
+/// once, before the first sandbox is made: the first launch decides the box
+/// ids for the life of the process.
+///
+/// # Errors
+///
+/// The setting given back, when one was set before or a launch has already
+/// decided with the default.
+pub fn set_root_box_ids(ids: RootBoxIds) -> Result<(), RootBoxIds> {
+    ROOT_BOX_IDS.set(ids)
+}
+
+/// Whether this process's boxes run as the box kernel ids
+/// ([`config::BOX_KERNEL_UID`] and [`config::BOX_KERNEL_GID`], with
+/// idmapped binds) rather than mapped onto the process's own ids: the
+/// decision every launch in this process takes, for a caller (a test) whose
+/// expectations depend on it.
+///
+/// # Errors
+///
+/// [`Error::BoxIdsRefused`] when this process can launch no box at all.
+#[cfg(target_os = "linux")]
+pub fn boxes_run_as_kernel_ids() -> Result<bool, Error> {
+    Ok(box_ids()? == BoxIds::Kernel)
+}
+
 /// The ids a box runs under, decided from what the daemon can do ([`box_ids`]).
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2592,6 +2644,8 @@ enum BoxIds {
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy)]
 struct DaemonPowers<'a> {
+    /// How this process runs its boxes as root ([`set_root_box_ids`]).
+    root_box_ids: RootBoxIds,
     /// The daemon's effective uid is 0.
     euid_root: bool,
     /// `/proc/self/uid_map` and `/proc/self/gid_map`, `None` when unreadable.
@@ -2636,7 +2690,9 @@ fn map_id_outward(map: &str, id: u32) -> Option<u64> {
 /// refuses the launch when it can do neither safely.
 ///
 /// A daemon whose effective uid is not 0 maps the box onto its own uid
-/// ([`BoxIds::Daemon`]). So does a root daemon whose uid 0 is not the
+/// ([`BoxIds::Daemon`]). So does a root process that runs boxes for the
+/// person who started it ([`RootBoxIds::Caller`], `mip`), whatever its uid 0
+/// is. So does a root daemon whose uid 0 is not the
 /// kernel's uid 0, root in a user namespace whose map sends 0 elsewhere (a
 /// rootless container): its own uid is not the kernel's root, so a box that
 /// holds it passes no root check. The map names only the parent namespace's
@@ -2656,6 +2712,10 @@ fn map_id_outward(map: &str, id: u32) -> Option<u64> {
 /// kernel's root, so the refusal is the safe answer.
 #[cfg(target_os = "linux")]
 fn decide_box_ids(powers: DaemonPowers<'_>) -> Result<BoxIds, String> {
+    let program = match powers.root_box_ids {
+        RootBoxIds::Kernel { program } => program,
+        RootBoxIds::Caller => return Ok(BoxIds::Daemon),
+    };
     if !powers.euid_root {
         return Ok(BoxIds::Daemon);
     }
@@ -2668,15 +2728,21 @@ fn decide_box_ids(powers: DaemonPowers<'_>) -> Result<BoxIds, String> {
     }
     let mut missing = Vec::new();
     let mapped = |map: Option<&str>, id: u32| map.is_some_and(|m| map_id_outward(m, id).is_some());
+    // The process as the refusal names it: the program its caller named, or
+    // no name, since nothing here proves which program this is.
+    let (subject, owner) = match program {
+        Some(name) => (name.to_string(), format!("{name}'s")),
+        None => ("this process".to_string(), "its".to_string()),
+    };
     if !mapped(powers.uid_map, config::BOX_KERNEL_UID) {
         missing.push(format!(
-            "uid {} mapped in minimald's user namespace",
+            "uid {} mapped in {owner} user namespace",
             config::BOX_KERNEL_UID
         ));
     }
     if !mapped(powers.gid_map, config::BOX_KERNEL_GID) {
         missing.push(format!(
-            "gid {} mapped in minimald's user namespace",
+            "gid {} mapped in {owner} user namespace",
             config::BOX_KERNEL_GID
         ));
     }
@@ -2684,7 +2750,7 @@ fn decide_box_ids(powers: DaemonPowers<'_>) -> Result<BoxIds, String> {
         .cap_eff
         .is_none_or(|caps| caps & CAP_SYS_ADMIN_BIT == 0)
     {
-        missing.push("CAP_SYS_ADMIN in minimald's effective capabilities".to_string());
+        missing.push(format!("CAP_SYS_ADMIN in {owner} effective capabilities"));
     }
     if !powers.mount_setattr {
         missing.push("mount_setattr(2) in the kernel, which needs Linux 5.12".to_string());
@@ -2693,8 +2759,8 @@ fn decide_box_ids(powers: DaemonPowers<'_>) -> Result<BoxIds, String> {
         return Ok(BoxIds::Kernel);
     }
     Err(format!(
-        "minimald runs as root, so a box runs as uid {}, which needs: {}. Start minimald as \
-         an unprivileged user, or give it what is missing.",
+        "{subject} runs as root, so a box runs as uid {}, which needs: {}. Start {subject} \
+         as an unprivileged user, or give it what is missing.",
         config::BOX_KERNEL_UID,
         missing.join("; ")
     ))
@@ -2723,6 +2789,7 @@ fn box_ids() -> Result<BoxIds, Error> {
                     .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
             });
         decide_box_ids(DaemonPowers {
+            root_box_ids: *ROOT_BOX_IDS.get_or_init(|| RootBoxIds::Kernel { program: None }),
             euid_root: nix::unistd::geteuid().is_root(),
             uid_map: uid_map.as_deref(),
             gid_map: gid_map.as_deref(),
@@ -6014,7 +6081,18 @@ mod tests {
 
         let other = config::BOX_KERNEL_UID;
         assert_ne!(me, other, "the test needs a uid the pipe's owner is not");
-        let handover = give_stream_to_box_user(fd, other).expect("the handover of a pipe");
+        let handover = give_stream_to_box_user(fd, other);
+        // Root gives the pipe away only where the box kernel uid is mapped,
+        // which is where its boxes run as the box kernel ids; root whose uid 0
+        // is not the kernel's has it unmapped, and the kernel says EINVAL.
+        if me == 0 && !matches!(box_ids(), Ok(BoxIds::Kernel)) {
+            eprintln!(
+                "skipping the handover to uid {other}: root here does not run its boxes as \
+                 the box kernel ids, so that uid need not be mapped ({handover:?})"
+            );
+            return;
+        }
+        let handover = handover.expect("the handover of a pipe");
         if me == 0 {
             assert_eq!(handover, StreamHandover::Given);
             assert_eq!(fd_owner(fd), other, "the pipe is the other uid's now");
@@ -8425,7 +8503,10 @@ int main(void) {
     /// (a kernel before 5.12), or a map it cannot read. A root daemon nested
     /// in a rootless namespace can map 0 onto its parent's 0: a file the
     /// kernel's root owns that does not show as uid 0 there says it is not
-    /// the kernel's root, and one that cannot be read keeps the refusal.
+    /// the kernel's root, and one that cannot be read keeps the refusal. A
+    /// root process that runs boxes for its caller (`mip`) maps the box onto
+    /// its own uid whatever it can do. The refusal names the program its
+    /// caller named, and no program when none was named.
     #[cfg(target_os = "linux")]
     #[test]
     fn box_ids_follow_what_the_daemon_can_do() {
@@ -8433,6 +8514,9 @@ int main(void) {
         const ROOTLESS: &str = "         0     100000      65536\n";
         const SHORT: &str = "         0          0      65536\n";
         let root = DaemonPowers {
+            root_box_ids: RootBoxIds::Kernel {
+                program: Some("minimald"),
+            },
             euid_root: true,
             uid_map: Some(INIT),
             gid_map: Some(INIT),
@@ -8473,6 +8557,26 @@ int main(void) {
             "root nested in a rootless namespace maps 0 onto its parent's 0, but the \
              kernel's root is not mapped there, so the box takes the daemon's own uid"
         );
+        for powers in [
+            root,
+            DaemonPowers {
+                uid_map: Some(SHORT),
+                gid_map: Some(SHORT),
+                cap_eff: Some(0),
+                mount_setattr: false,
+                ..root
+            },
+        ] {
+            assert_eq!(
+                decide_box_ids(DaemonPowers {
+                    root_box_ids: RootBoxIds::Caller,
+                    ..powers
+                }),
+                Ok(BoxIds::Daemon),
+                "a root process that runs boxes for its caller maps the box onto its own \
+                 uid, whether or not it could idmap"
+            );
+        }
         let kernel_uid = format!("uid {}", config::BOX_KERNEL_UID);
         let kernel_gid = format!("gid {}", config::BOX_KERNEL_GID);
         for (powers, names) in [
@@ -8529,7 +8633,7 @@ int main(void) {
                 assert!(refusal.contains(name), "{name} missing from: {refusal}");
             }
         }
-        // The whole text minimald passes up as the box-start error: the
+        // The whole text the caller passes up as the box-start error: the
         // refusal alone, with no I/O wording or path around it.
         let shown = |powers: DaemonPowers<'_>| {
             Error::BoxIdsRefused(decide_box_ids(powers).expect_err("refused")).to_string()
@@ -8556,6 +8660,20 @@ int main(void) {
              CAP_SYS_ADMIN in minimald's effective capabilities; mount_setattr(2) in the kernel, \
              which needs Linux 5.12. Start minimald as an unprivileged user, or give it what is \
              missing."
+        );
+        assert_eq!(
+            shown(DaemonPowers {
+                root_box_ids: RootBoxIds::Kernel { program: None },
+                uid_map: Some(SHORT),
+                gid_map: Some(SHORT),
+                cap_eff: Some(0),
+                mount_setattr: false,
+                ..root
+            }),
+            "this process runs as root, so a box runs as uid 66536, which needs: uid 66536 \
+             mapped in its user namespace; gid 66536 mapped in its user namespace; CAP_SYS_ADMIN \
+             in its effective capabilities; mount_setattr(2) in the kernel, which needs Linux \
+             5.12. Start this process as an unprivileged user, or give it what is missing."
         );
     }
 
