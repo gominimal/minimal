@@ -19,14 +19,20 @@ controls.py --judge-kani, and KANI-VERSION.txt, what cargo kani says its version
 exists is never overwritten: a run is made in a fresh directory. A run directory is continued only by the same
 cut and the same cargo kani; another is refused. A checkout is named once (two paths to one tree are refused),
 and a control whose harnesses would share an output file is refused. A run that outlives --time is killed with
-every process it started. The script exits 1 unless every run ended by an exit of its own: a run past --time, or
+every process it started. A control whose evidence digest (controls.py) is not the one the cut wrote beside its
+copy is refused, before any run or any output kept from one: its pairing, or its edits, changed after the cut, so
+what would run is not what the cut is of. Each checkout is held by this run alone (a lock on its
+crates/netcore/src) from before its tree is checked until the run ends; a checkout another run holds is refused.
+The script exits 1 unless every run ended by an exit of its own: a run past --time, or
 one ended by a signal (an out-of-memory kill under --memory, say), is written down as such and fails it.
 
 This script judges nothing. controls.py --judge-kani RUN --cut-dir CUT reads the outputs into a run file, and
 controls.py --check binds it.
 """
 import concurrent.futures
+import fcntl
 import hashlib
+import importlib.util
 import os
 import re
 import shutil
@@ -134,6 +140,12 @@ def one(checkout, tree, job, cut, run, command, seconds, memory):
 
 def main():
     given = options(sys.argv[1:])
+    # controls.py's own evidence digest, loaded by its path so that no other file answers the import. Loaded
+    # first: controls.py starts itself again isolated (-I -B) when it is not, and with it this script, before
+    # anything here is held or written.
+    spec = importlib.util.spec_from_file_location("kani_controls_evidence", os.path.join(HERE, "controls.py"))
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
     for flag in ("--cut-dir", "--run-dir", "--checkout"):
         if flag not in given:
             sys.exit(__doc__)
@@ -152,6 +164,17 @@ def main():
             sys.exit("kani_controls.py: --checkout %s and --checkout %s are one working tree (%s); nothing run"
                      % (seen[key], checkout, os.path.realpath(src)))
         seen[key] = checkout
+    # Each checkout is this run's alone until it ends: a second runner in the same tree would put its copy over
+    # ours and could put ours back as the files it keeps. The lock is on the directory the copies are put in, held
+    # by the open descriptor for the life of the process, and taken before anything reads the tree.
+    held = []
+    for checkout in checkouts:
+        descriptor = os.open(os.path.join(checkout, "crates", "netcore", "src"), os.O_RDONLY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("kani_controls.py: %s is in use by another kani_controls.py; nothing run" % checkout)
+        held.append(descriptor)
     only = set(given["--only"][0].split(",")) if "--only" in given else None
     seconds = int(given.get("--time", ["900"])[0])
     memory = given.get("--memory", [""])[0]
@@ -165,14 +188,16 @@ def main():
     tree = head.rsplit(" tree ", 1)[1].strip()
     with open(os.path.join(HERE, "controls.toml"), "rb") as file:
         controls = {control["id"]: control for control in tomllib.load(file)["control"]}
-    jobs = []
+    jobs, changed = [], []
     for line in copies_text.split("\n"):
         if not line or line.startswith("#"):
             continue
-        control, directory = line.split("\t")[:2]
+        control, directory, digest = (line.split("\t") + [""])[:3]
         table = controls.get(control, {})
         if table.get("state") != "live" or (only is not None and control not in only):
             continue
+        if table.get("kani") and gate.evidence(table) != digest:
+            changed.append(control)
         for entry in table.get("kani", []):
             harness, _, features = entry.partition(" ")
             jobs.append((control, directory, harness, features))
@@ -184,6 +209,9 @@ def main():
         if other != harness:
             sys.exit("kani_controls.py: %s names %s and %s, whose outputs would be one file, %s; nothing run"
                      % (control, other, harness, log_name(harness)))
+    if changed:
+        sys.exit("kani_controls.py: %s changed after the cut (its evidence digest is not the one copies.tsv names): "
+                 "cut again; nothing run" % ", ".join(changed[:5] + (["..."] if len(changed) > 5 else [])))
     os.makedirs(run, exist_ok=True)
     bound = os.path.join(run, "copies.tsv")
     if os.path.exists(bound):

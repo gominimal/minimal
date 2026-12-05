@@ -37,6 +37,7 @@ if not (sys.flags.isolated and sys.dont_write_bytecode):
 
     posix.execv(sys.executable, [sys.executable, "-I", "-B"] + sys.argv)
 
+import fcntl
 import json
 import os
 import re
@@ -389,8 +390,18 @@ ATTACKS = [
      "verus --edition=2024 --crate-type=lib src/lib.rs; echo --no-cheating\n" + COUNT, "refused"),
     ("a run of Verus with --no-cheating joined to a word, which is not the flag", "ci/verus.sh", COUNT,
      "verus --edition=2024 --no-cheating#x src/lib.rs\n" + COUNT, "refused"),
+    ("a run of Verus with --no-cheating only as the target of a redirection, a file name", "ci/verus.sh", COUNT,
+     "verus --edition=2024 --crate-type=lib src/lib.rs > --no-cheating\n" + COUNT, "refused"),
+    ("a run of Verus with --no-cheating only as a redirection's joined target", "ci/verus.sh", COUNT,
+     "verus --edition=2024 --crate-type=lib src/lib.rs 2>--no-cheating\n" + COUNT, "refused"),
+    ("a run of Verus by a quoted word, which the flag check does not read", "ci/verus.sh", COUNT,
+     '"verus" --edition=2024 --crate-type=lib src/lib.rs\n' + COUNT, "refused"),
+    ("a run of Verus by a quoted path", "ci/verus.sh", COUNT,
+     '"$dir/verus" --edition=2024 --no-cheating src/lib.rs\n' + COUNT, "refused"),
     # A second run that carries the flag, then a comment: the flag check lets it through, and the script's digest
-    # is what changes.
+    # is what changes. So does one whose output goes to a file after the flag.
+    ("a second run of Verus with --no-cheating, then a redirection of its output", "ci/verus.sh", COUNT,
+     "verus --edition=2024 --no-cheating src/lib.rs > out.txt 2>&1\n" + COUNT, "changed"),
     ("a second run of Verus with --no-cheating, then a comment", "ci/verus.sh", COUNT,
      "verus --edition=2024 --no-cheating src/lib.rs # a note\n" + COUNT, "changed"),
     ("a control's place of failure widened", "gate/controls.toml",
@@ -534,6 +545,9 @@ def edit(root, relative, old, new):
         os.remove(path)
         os.symlink(new, path)
         return None
+    if not os.path.isfile(path):
+        # a case written from a recorded run the manifest no longer names (kani_runs, say): said, not a crash
+        return f"{relative}: no such file in the copy"
     with open(path, encoding="utf-8", newline="") as file:
         text = file.read()
     if isinstance(old, tuple) and old[0] == "control":
@@ -900,6 +914,19 @@ KANI = [
      "which runs only with the features kani-full", None),
     ("a pairing, and no Kani run that counts", KANI_HARNESS, KANI_FAILED, False,
      "controls name Kani harnesses, and kani_runs names no run", None),
+    # The runner's last line says how the run ended; a named failure binds only from a run that ended by an exit of
+    # its own (Kani exits 1 for a failed check), not one stopped past --time or killed, or one with no such line.
+    ("a FAILED with a failed check, from a run stopped past --time, does not", KANI_HARNESS,
+     KANI_FAILED + "# kani_controls.py: stopped after 900 s\n", True,
+     f"{JUDGED}: {KANI_HARNESS} in kani-selftest is interrupted, not FAILED", None),
+    ("a FAILED with a failed check, from a run killed by a signal, does not", KANI_HARNESS,
+     KANI_FAILED + "# kani_controls.py: killed by signal 9\n", True,
+     f"{JUDGED}: {KANI_HARNESS} in kani-selftest is interrupted, not FAILED", None),
+    ("a FAILED with a failed check, and no line saying how the run ended, does not", KANI_HARNESS,
+     "NO-END:" + KANI_FAILED, True, f"{JUDGED}: {KANI_HARNESS} in kani-selftest is interrupted, not FAILED", None),
+    # The pairing is read from controls.toml when the run is judged: one changed after the cut is not what ran.
+    ("a pairing changed after the cut is not judged", "CHANGED", KANI_FAILED, True,
+     f"--judge-kani: {JUDGED} changed after the cut", None),
 ]
 
 
@@ -913,7 +940,14 @@ def kani_attempt(what, pairing, output, named, holds, lacks, binds=False, verbos
             print(f"STALE      {what}: the list of harnesses names none in the set full")
             return 1
         pairing = full[0]
+    changed_after_cut = pairing == "CHANGED"
+    if changed_after_cut:
+        pairing = KANI_HARNESS
     harness = pairing.split()[0]
+    # The runner ends each output with the line that says how the run ended; a case without one says NO-END.
+    if output is not None:
+        output = output[len("NO-END:"):] if output.startswith("NO-END:") else (
+            output if "# kani_controls.py: " in output else output + "# kani_controls.py: exit 1\n")
     with tempfile.TemporaryDirectory(dir=HERE, prefix=".selftest-") as scratch:
         crate, gate = os.path.join(scratch, "netcore"), os.path.join(scratch, "gate")
         shutil.copytree(CRATE, crate, symlinks=True)
@@ -938,6 +972,12 @@ def kani_attempt(what, pairing, output, named, holds, lacks, binds=False, verbos
         cut, run = os.path.join(scratch, "cut"), os.path.join(scratch, "run")
         src = ["--crate", os.path.join(crate, "src")]
         steps = [subprocess.run(controls + ["--cut", cut, "--only", JUDGED] + src, capture_output=True, text=True, check=False)]
+        if changed_after_cut:
+            # the same harness, now with features: the cut's digest is of the pairing before
+            with open(manifest, encoding="utf-8", newline="") as file:
+                text = file.read()
+            with open(manifest, "w", encoding="utf-8", newline="") as file:
+                file.write(text.replace(f'kani = ["{pairing}"]\n', f'kani = ["{pairing} kani-full"]\n', 1))
         copies = os.path.join(cut, "copies.tsv")
         if os.path.isfile(copies):
             with open(copies, encoding="utf-8") as file:
@@ -964,7 +1004,7 @@ def kani_attempt(what, pairing, output, named, holds, lacks, binds=False, verbos
         if os.path.isfile(written):
             with open(written, encoding="utf-8") as file:
                 rows = [line.rstrip("\n").split("\t") for line in file if not line.startswith("#")]
-    output = done.stdout + done.stderr
+    output = "".join(step.stdout + step.stderr for step in steps) + done.stdout + done.stderr
     right = done.returncode != 0 and holds in output and (lacks is None or lacks not in output)
     if binds:
         # the run's own row: this pairing, FAILED, a failed check named; every step before --check succeeded
@@ -973,7 +1013,7 @@ def kani_attempt(what, pairing, output, named, holds, lacks, binds=False, verbos
             row[0][5] == "FAILED" and row[0][6] != "")
     print(f"{'ok        ' if right else 'WRONG     '} {what}: {'as named' if right else 'not as named'}")
     if verbose or not right:
-        for line in (output + "".join(step.stdout + step.stderr for step in steps)).splitlines()[:10]:
+        for line in output.splitlines()[:10]:
             print(f"             {line[:170]}")
     return int(not right)
 
@@ -998,6 +1038,10 @@ RUNNER = [
      "a run is made in a fresh directory"),
     ("two harnesses of one control whose outputs would be one file are refused", "collide",
      "whose outputs would be one file"),
+    ("a control whose pairing changed after the cut is refused before anything runs", "changed",
+     "changed after the cut"),
+    ("a checkout another run holds is refused before its tree is read", "locked",
+     "is in use by another kani_controls.py"),
 ]
 
 
@@ -1067,10 +1111,21 @@ def runner_attempt(what, case, says, verbose):
             with open(version, "w", encoding="utf-8") as file:
                 file.write("cargo-kani 0.0.1\n")
         if case == "collide":
+            # after the cut, which refuses such a pairing itself: the runner's own refusal comes first
             pair_judged(manifest, ["frame::proofs::kani_a_::b", "frame::proofs::kani_a::b"])
+        if case == "changed":
+            # the same harness with features: the cut's digest for the control is of the pairing before
+            pair_judged(manifest, [KANI_HARNESS + " kani-full"])
+        held = None
+        if case == "locked":
+            # another run holds the checkout: this process, by the same lock the runner takes
+            held = os.open(src, os.O_RDONLY)
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         before = sources(src)
         done = subprocess.run([sys.executable, "-I", "-B", os.path.join(gate, "kani_controls.py")] + arguments,
                               capture_output=True, text=True, check=False, env=variables, timeout=120)
+        if held is not None:
+            os.close(held)
         output = done.stdout + done.stderr
         put_back = sources(src) == before
         log = os.path.join(run, copy, "kani", re.sub(r"[^A-Za-z0-9]+", "_", KANI_HARNESS) + ".txt")
@@ -1087,6 +1142,14 @@ def runner_attempt(what, case, says, verbose):
                 except ProcessLookupError:
                     alive = False
                     break
+                # killed and not yet reaped (an orphan where nothing reaps them, as in some containers): ended
+                try:
+                    with open(f"/proc/{child}/stat", encoding="utf-8") as file:
+                        if file.read().rsplit(")", 1)[1].split()[0] == "Z":
+                            alive = False
+                            break
+                except (OSError, IndexError):
+                    pass
                 alive = True
                 time.sleep(0.1)
             if alive:

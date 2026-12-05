@@ -698,7 +698,11 @@ def judge_kani(rundir, cutdir, run_id):
     harnesses, and each harness, the last verdict Kani printed in RUNDIR/<dir>/kani/<harness file> (kani_log).
     FAILED with a failed check named is the harness seeing the edit; SUCCESSFUL, no verdict, or no file is said as
     it is and binds nothing. FAILED with no failed check is not_judged: Kani says FAILED when the verifier stops
-    with no result for any property (CBMC out of memory, say), which is not a check seeing the edit."""
+    with no result for any property (CBMC out of memory, say), which is not a check seeing the edit. A run the
+    runner did not see end by an exit of its own (its last line `# kani_controls.py: exit N`: stopped past --time,
+    killed by a signal, or no such line) is interrupted, whatever it printed before. A control whose evidence digest
+    is not the one the cut wrote is refused: its pairing (the harnesses, their features) is read from controls.toml,
+    and one changed after the cut is not what ran."""
     cs = {c['id']: c for c in load_file()}
     copies, head = bound_cut(rundir, cutdir, '--judge-kani')
     cut_tree = head.rsplit(' tree ', 1)[1].strip() if ' tree ' in head else '?'
@@ -710,6 +714,11 @@ def judge_kani(rundir, cutdir, run_id):
     outp = HERE + '/results/%s.tsv' % run_id
     if os.path.exists(outp):
         sys.exit('--judge-kani: %s exists; refused (nothing is overwritten)' % outp)
+    changed = [cid for cid, _, control in copies
+               if cs.get(cid) and cs[cid].get('state') == 'live' and kani_pairs(cs[cid]) and evidence(cs[cid]) != control]
+    if changed:
+        sys.exit('--judge-kani: %s changed after the cut (its evidence digest is not the one copies.tsv names): its '
+                 'pairing now is not what ran; nothing written' % ', '.join(changed[:5] + (['...'] if len(changed) > 5 else [])))
     lines = []
     for cid, d, control in copies:
         c = cs.get(cid)
@@ -723,6 +732,9 @@ def judge_kani(rundir, cutdir, run_id):
             failed = re.search(r'(?m)^Failed Checks: (.*)$', text)
             checks = re.sub(r'\s+', ' ', failed.group(1)).strip()[:140] if failed else ''
             verdict = verdicts[-1] if verdicts else 'no_verdict'
+            ends = re.findall(r'(?m)^# kani_controls\.py: (.*)$', text)
+            if not ends or not re.fullmatch(r'exit \d+', ends[-1]):
+                verdict = 'interrupted'
             lines.append((cid, control, harness, features, 'not_judged' if verdict == 'FAILED' and not checks
                           else verdict, checks))
     if not lines:
@@ -733,7 +745,8 @@ def judge_kani(rundir, cutdir, run_id):
             else 'unknown: the run directory holds no KANI-VERSION.txt'))
         w.write('# evidence: the sha256 of each control\'s evidence text (controls.py), as the cut wrote it\n')
         w.write('# verdict: the last verdict Kani printed for the harness on the control\'s copy; FAILED is the '
-                'harness seeing the edit, and is written only with a failed check named (not_judged otherwise)\n')
+                'harness seeing the edit, and is written only with a failed check named (not_judged otherwise), of a run that '
+                'ended by an exit of its own (interrupted otherwise)\n')
         w.write('\t'.join(KANI_COLUMNS) + '\n')
         for cid, control, harness, features, verdict, failed in lines:
             w.write('\t'.join([cid, 'tree %s' % cut_tree, control, harness, features, verdict, failed]) + '\n')
@@ -742,6 +755,9 @@ def judge_kani(rundir, cutdir, run_id):
     for cid, _, harness, _, verdict, _ in lines:
         if verdict != 'FAILED':
             print('  %s: %s: %s' % (cid, harness, verdict))
+    if any(l[4] == 'interrupted' for l in lines):
+        print('  interrupted: the runner did not see the run end by an exit of its own (past --time, a signal, or no '
+              'end line); run the pairing again in a fresh run directory, with a longer --time or more --memory')
     return all(l[4] == 'FAILED' for l in lines)
 
 
