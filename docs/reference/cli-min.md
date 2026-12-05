@@ -1388,8 +1388,9 @@ the box can read. The proxy does not hold them. The
 `claude-code-oauth-token` service stores the token of a Claude subscription,
 and the proxy sends it to `api.anthropic.com` for the box.
 
-`min secret set` refuses an unknown name and lists the services. Both refusals come before the
-command reads the value.
+A name that is not in the library is a secret of your own. Without rule flags,
+`min secret set` stores its value and leaves its rule as it is. The refusals of
+a library name come before the command reads the value.
 
 When a rule for `<ID>` exists with other fields, `min secret set` shows the
 current and the new fields and replaces the rule only when you answer yes.
