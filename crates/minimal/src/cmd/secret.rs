@@ -3248,8 +3248,8 @@ attributes:
             ),
             "{err}"
         );
-        // The old `anthropic` preset is the `claude-code-oauth-token` service.
-        // A preset no service matches, and a bare `--preset`, list the
+        // A preset no service matches, `anthropic` included, and a bare
+        // `--preset`, list the
         // services rather than name one that does not exist.
         let names = services::SERVICE_LIBRARY
             .iter()
@@ -3281,9 +3281,10 @@ attributes:
                     "--preset",
                     "anthropic",
                 ][..],
-                "--preset is replaced by --service. Run the command again with \
-                 --service claude-code-oauth-token"
-                    .to_owned(),
+                format!(
+                    "--preset is replaced by --service, and there is no service named anthropic. \
+                     Run the command again with --service <name>, where <name> is one of: {names}"
+                ),
             ),
             (
                 &[

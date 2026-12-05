@@ -2675,8 +2675,8 @@ fn service_long_help() -> String {
 }
 
 /// The parser of the retired `--preset`: it refuses every value, naming
-/// `--service`, so clap exits 2. A preset whose rule a stored-secret service
-/// gives as it was, under the same name or another, names that service. A
+/// `--service`, so clap exits 2. A preset that names a stored-secret service
+/// names that service. A
 /// sign-in service names `min auth login`, as `--service` does. A service
 /// that gives hosts only names `network.uses` and `--allow-service`, as
 /// `--service` does. Any other
@@ -2685,13 +2685,7 @@ fn service_long_help() -> String {
 /// an MCP host, and no service does.
 fn refuse_preset(name: &str) -> Result<String, String> {
     use boxes::core::services::{self, ServiceSecret};
-    // The old `anthropic` preset sent a bearer token, the form of a Claude
-    // subscription's OAuth token (Karl's owner ruling, 2026-12-02).
-    let lookup = if name == "anthropic" {
-        "claude-code-oauth-token"
-    } else {
-        name
-    };
+    let lookup = name;
     Err(
         match services::service(lookup).map(|service| service.secret) {
             Some(ServiceSecret::Store { .. }) => format!(
