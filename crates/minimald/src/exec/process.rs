@@ -1665,29 +1665,6 @@ impl Exec for TokioExec {
     }
 }
 
-/// Git environment variables that relocate a repository away from the
-/// process working directory. Inheriting any of these from the daemon
-/// would make `git init` / `git upload-pack` target a repository other
-/// than the session workspace, so they are stripped from the child
-/// process.
-pub(super) fn git_repo_location_env() -> BTreeSet<String> {
-    [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_NAMESPACE",
-        "GIT_CEILING_DIRECTORIES",
-        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-        "GIT_QUARANTINE_PATH",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect()
-}
-
 /// What to run inside the session, and whether a shell stands between the
 /// client's words and the process.
 #[derive(Debug, Clone)]

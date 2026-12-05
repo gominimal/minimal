@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 mod attach_shell;
 mod audit;
 mod box_actor;
+mod box_git;
 mod box_manager;
 pub mod box_ops;
 pub mod box_runtime;
