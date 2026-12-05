@@ -1317,7 +1317,7 @@ mod tests {
             repo = \"git@fakehub.com:minimal/apex.git\"
             locked_commit = \"abc123\"
 
-            [params]
+            [args]
             enum = {type = \"[\\\"a\\\", \\\"b\\\"]\", default =\"b\"}
             cmd = {type = \"string\", default =\"tar\"}
             "
