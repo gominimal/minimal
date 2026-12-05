@@ -648,11 +648,16 @@ mod tests {
     /// An Ethernet frame carrying an empty UDP datagram from the node's
     /// address to port 443 outside, with this DSCP.
     fn from_node(dscp: u8) -> Vec<u8> {
+        from(NODE, dscp)
+    }
+
+    /// The same from `src`.
+    fn from(src: u32, dscp: u8) -> Vec<u8> {
         let mut f = vec![0u8; 12];
         f.extend_from_slice(&[0x08, 0x00]);
         f.extend_from_slice(&[0x45, dscp << 2, 0, 28]);
         f.extend_from_slice(&[0, 0, 0, 0, 64, 17, 0, 0]);
-        f.extend_from_slice(&NODE.to_be_bytes());
+        f.extend_from_slice(&src.to_be_bytes());
         f.extend_from_slice(&OUTSIDE.to_be_bytes());
         f.extend_from_slice(&[0x9c, 0x40, 0x01, 0xbb, 0, 8, 0, 0]);
         f
@@ -693,5 +698,105 @@ mod tests {
         assert_eq!(judged, Outcome::Misrouted);
         let judged = c.finish_cohort(first, &mut own, &mut pins, now);
         assert!(matches!(judged, Outcome::Cohort(_)));
+    }
+
+    /// The tables of `addr` with the one named by `apart` (0 the reply
+    /// table, 1 the notes, 2 the DNS table) taken from the tables of `other`.
+    fn one_apart(addr: u32, other: u32, apart: usize) -> BoxTables {
+        let own = tables_for(addr, limits()).unwrap();
+        let others = tables_for(other, limits()).unwrap();
+        match apart {
+            0 => BoxTables {
+                flows: others.flows,
+                ..own
+            },
+            1 => BoxTables {
+                notes: others.notes,
+                ..own
+            },
+            _ => BoxTables {
+                pins: others.pins,
+                ..own
+            },
+        }
+    }
+
+    const BOX: u32 = NET + 7;
+
+    /// [`config`] with one row at `BOX` that allows no subnet.
+    fn config_with_a_row() -> Config {
+        use crate::policy::{Abilities, Declared, Enforced, Section, effective};
+        let d = Declared {
+            allow_subnets: Section::Listed(Vec::new()),
+            deny_subnets: Section::Listed(Vec::new()),
+            allow_protocols: Section::Absent,
+            laned: false,
+            host_address: false,
+        };
+        let host = Abilities {
+            per_box_host_address: true,
+        };
+        let rules = match effective(&d, &host).enforced() {
+            Enforced::Whole(e) => e.rules(),
+            Enforced::Part(_) => panic!("every block is kept"),
+        };
+        let mut c = config();
+        assert!(c.sources.add(BOX));
+        c.decls.push(crate::split::RowDecl {
+            rules,
+            resolves_names: false,
+            alias_by_name: false,
+            name_id: 1,
+            task_row: false,
+            names_boxes: Vec::new(),
+        });
+        c
+    }
+
+    #[test]
+    fn a_rows_frame_with_any_one_table_of_another_box_is_misrouted() {
+        let c = config_with_a_row();
+        let first = c.egress_first(&from(BOX, 0), APEX);
+        assert!(matches!(arm_of(first), Arm::Row(0, _)));
+        let now = Instant { ms: 1_000 };
+        for apart in 0..3 {
+            let mut mixed = one_apart(BOX, NET + 9, apart);
+            assert_eq!(
+                c.finish_row(first, &mut mixed, now),
+                Outcome::Misrouted,
+                "table {apart}"
+            );
+        }
+        let mut own = tables_for(BOX, limits()).unwrap();
+        assert!(matches!(
+            c.finish_row(first, &mut own, now),
+            Outcome::Row(0, _)
+        ));
+    }
+
+    #[test]
+    fn the_nodes_frame_with_any_one_table_of_another_box_is_misrouted() {
+        let c = config();
+        let first = c.egress_first(&from_node(0), APEX);
+        let now = Instant { ms: 1_000 };
+        for apart in 0..3 {
+            let mut mixed = one_apart(NODE, NET + 7, apart);
+            assert_eq!(
+                c.finish_node(first, &mut mixed, now),
+                Outcome::Misrouted,
+                "table {apart}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_cohorts_frame_with_the_nodes_notes_of_another_box_is_misrouted() {
+        let c = config();
+        let first = c.egress_first(&from_node(crate::origin::BOX_COHORT_DSCP), APEX);
+        let now = Instant { ms: 1_000 };
+        let mut mixed = one_apart(NODE, NET + 7, 1);
+        let mut pins = Pins::new(NODE, limits().pins).unwrap();
+        let judged = c.finish_cohort(first, &mut mixed, &mut pins, now);
+        assert_eq!(judged, Outcome::Misrouted);
     }
 }

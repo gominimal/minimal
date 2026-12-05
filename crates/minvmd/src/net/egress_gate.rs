@@ -6022,13 +6022,7 @@ fn outcome_verdict(
     table: &BoxTable,
 ) -> Result<GateAdmit, GateDrop> {
     let line = outcome_line(outcome, src, frame, members, table);
-    agreed(
-        line,
-        netcore::finish::admits(outcome),
-        outcome,
-        src,
-        frame.dst,
-    )
+    agreed(line, outcome, src, frame.dst)
 }
 
 /// How many frames the gate dropped because its own match and the network
@@ -6048,40 +6042,65 @@ fn say_disagreed(what: &dyn std::fmt::Debug, passes: bool) {
     );
 }
 
-/// `line` when it passes the frame exactly when the kernel does (`passes`,
-/// from `finish::admits`). Otherwise the gate's match is at fault, not the
-/// kernel's step: the frame is dropped under [`INTERNAL_RULE`] with
-/// [`InternalCause::Disagreed`], said as an error and counted.
-fn agreed(
-    line: Result<GateAdmit, GateDrop>,
-    passes: bool,
-    outcome: netcore::finish::Outcome,
-    src: [u8; 4],
-    dst: Option<[u8; 4]>,
-) -> Result<GateAdmit, GateDrop> {
-    if line.is_ok() == passes {
-        return line;
-    }
-    say_disagreed(&outcome, passes);
-    Err(GateDrop::Internal {
-        src: Some(src),
-        dst,
-        cause: InternalCause::Disagreed,
-    })
-}
+/// The gate's own answer on a frame's fate, and the two guards that alone
+/// read it: a caller of [`outcome_line`] or [`deliver_line`] has no answer
+/// to act on but the one a guard returns, and each guard asks the kernel
+/// itself. A drop decided elsewhere (bytes that are no frame, a refused
+/// source, a poisoned lock) does not pass through here.
+mod own {
+    use super::{GateAdmit, GateDrop, InternalCause, Seen, say_disagreed};
 
-/// `line`, the relay's own answer to whether a frame toward a guest is
-/// delivered, when the kernel gives the same for what the frame did to its
-/// box's tables (`ingress::delivers`). Otherwise the frame is dropped, said
-/// as an error and counted.
-fn delivery_agreed(line: bool, seen: Seen) -> bool {
-    let delivers = netcore::ingress::delivers(seen);
-    if line == delivers {
-        return line;
+    /// What the gate's own match says of a frame.
+    pub(super) struct Own<T>(T);
+
+    impl<T> Own<T> {
+        pub(super) fn new(line: T) -> Self {
+            Own(line)
+        }
+
+        #[cfg(test)]
+        pub(super) fn peek(&self) -> &T {
+            &self.0
+        }
     }
-    say_disagreed(&seen, delivers);
-    false
+
+    /// `line` when it passes the frame exactly when the kernel does
+    /// (`finish::admits` of `outcome`, asked here). Otherwise the gate's match is at
+    /// fault, not the kernel's step: the frame is dropped under
+    /// [`INTERNAL_RULE`](super::INTERNAL_RULE) with
+    /// [`InternalCause::Disagreed`], said as an error and counted.
+    pub(super) fn agreed(
+        line: Own<Result<GateAdmit, GateDrop>>,
+        outcome: netcore::finish::Outcome,
+        src: [u8; 4],
+        dst: Option<[u8; 4]>,
+    ) -> Result<GateAdmit, GateDrop> {
+        let passes = netcore::finish::admits(outcome);
+        if line.0.is_ok() == passes {
+            return line.0;
+        }
+        say_disagreed(&outcome, passes);
+        Err(GateDrop::Internal {
+            src: Some(src),
+            dst,
+            cause: InternalCause::Disagreed,
+        })
+    }
+
+    /// `line`, the relay's own answer to whether a frame toward a guest is
+    /// delivered, when the kernel gives the same for what the frame did to
+    /// its box's tables (`ingress::delivers`). Otherwise the frame is
+    /// dropped, said as an error and counted.
+    pub(super) fn delivery_agreed(line: Own<bool>, seen: Seen) -> bool {
+        let delivers = netcore::ingress::delivers(seen);
+        if line.0 == delivers {
+            return line.0;
+        }
+        say_disagreed(&seen, delivers);
+        false
+    }
 }
+use own::{Own, agreed, delivery_agreed};
 
 /// An outcome's admit by its kind, or its drop with what the line names.
 fn outcome_line(
@@ -6090,7 +6109,7 @@ fn outcome_line(
     frame: &GuestFrame,
     members: usize,
     table: &BoxTable,
-) -> Result<GateAdmit, GateDrop> {
+) -> Own<Result<GateAdmit, GateDrop>> {
     use netcore::cohort::CohortJudged;
     use netcore::finish::Outcome;
     use netcore::judge::Judged;
@@ -6114,7 +6133,7 @@ fn outcome_line(
             cause: InternalCause::Misrouted,
         }),
     };
-    match outcome {
+    let line = match outcome {
         Outcome::NotAFrame(why) => Err(GateDrop::NotAFrame {
             rule: rule_name(netcore::report::not_a_frame(why)),
         }),
@@ -6217,7 +6236,8 @@ fn outcome_line(
                 },
             }
         }
-    }
+    };
+    Own::new(line)
 }
 
 /// What the gate does with one frame the switch sent toward a guest, by the
@@ -6561,12 +6581,12 @@ fn deliver_line(
     said: &Recorded,
     at: Option<(&dns_pins::L4Packet, Option<&BoxRecord>)>,
     limiter: &DropLimiter,
-) -> bool {
+) -> Own<bool> {
     if let Some((_, Some(record))) = at {
         note_flows_ended(record, said.ended, "expired or closed by the client");
     }
     let named = |record: Option<&BoxRecord>| record.map(BoxRecord::name);
-    match said.seen {
+    let line = match said.seen {
         Seen::ProxyOpening => {
             if let Some((pkt, record)) = at {
                 limiter.warn_proxy_opening(
@@ -6631,7 +6651,8 @@ fn deliver_line(
             Noted::Noted | Noted::Renoted | Noted::NotAConnect | Noted::ClientAtQuota | Noted::Full,
         )
         | Seen::Flow(Inbound::Refreshed { .. } | Inbound::Ended | Inbound::Untracked) => true,
-    }
+    };
+    Own::new(line)
 }
 
 /// What the relay reads of a frame toward a guest it delivers: the frame's
@@ -6671,8 +6692,9 @@ fn settle_toward_guest(
     Some((heard, record))
 }
 
-/// The gate's decision for one frame toward a guest (`bytes`): the kernel
-/// reads it and names whose tables it belongs to. Bytes that are not a frame
+/// The gate's decision for one frame toward a guest (`bytes`): the kernel's
+/// reader reads it, by the bytes alone; whose tables it belongs to is read
+/// when it is recorded. Bytes that are not a frame
 /// (too short for their header, an ARP packet of another shape, or an IPv4
 /// header with a bad version, header length or total length) are dropped
 /// and recorded nowhere, under the rule for bytes that are no frame; a TCP
@@ -17428,6 +17450,7 @@ mod tests {
         for outcome in outcomes {
             listed(outcome);
             let line = super::outcome_line(outcome, LEASE, &frame, 1, &table);
+            let line = line.peek();
             assert_eq!(
                 line.is_ok(),
                 netcore::finish::admits(outcome),
@@ -17439,7 +17462,7 @@ mod tests {
                 "{outcome:?} is given {line:?}"
             );
             assert_eq!(
-                super::outcome_verdict(outcome, LEASE, &frame, 1, &table),
+                &super::outcome_verdict(outcome, LEASE, &frame, 1, &table),
                 line,
                 "{outcome:?}"
             );
@@ -17464,26 +17487,36 @@ mod tests {
             cause: InternalCause::Disagreed,
         });
         let refused = Err(GateDrop::UnknownSource { src: LEASE });
+        let own = super::Own::new;
+        // An outcome the kernel passes, beside `Misrouted`, which it does not.
+        let passing = Outcome::Cohort(netcore::cohort::CohortJudged::ReplyFlow);
+        assert!(netcore::finish::admits(passing) && !netcore::finish::admits(Outcome::Misrouted));
         assert_eq!(
-            super::agreed(Ok(GateAdmit::Row), false, Outcome::Misrouted, LEASE, dst),
+            super::agreed(own(Ok(GateAdmit::Row)), Outcome::Misrouted, LEASE, dst),
             disagreed
         );
+        assert_eq!(super::agreed(own(refused), passing, LEASE, dst), disagreed);
         assert_eq!(
-            super::agreed(refused, true, Outcome::Misrouted, LEASE, dst),
-            disagreed
-        );
-        assert_eq!(
-            super::agreed(Ok(GateAdmit::Row), true, Outcome::Misrouted, LEASE, dst),
+            super::agreed(own(Ok(GateAdmit::Row)), passing, LEASE, dst),
             Ok(GateAdmit::Row)
         );
         assert_eq!(
-            super::agreed(refused, false, Outcome::Misrouted, LEASE, dst),
+            super::agreed(own(refused), Outcome::Misrouted, LEASE, dst),
             refused
         );
-        assert!(!super::delivery_agreed(true, Seen::ProxyOpening));
-        assert!(!super::delivery_agreed(false, Seen::Passed));
-        assert!(super::delivery_agreed(true, Seen::Passed));
-        assert!(!super::delivery_agreed(false, Seen::ProxyOpening));
+        assert!(!super::delivery_agreed(
+            super::Own::new(true),
+            Seen::ProxyOpening
+        ));
+        assert!(!super::delivery_agreed(
+            super::Own::new(false),
+            Seen::Passed
+        ));
+        assert!(super::delivery_agreed(super::Own::new(true), Seen::Passed));
+        assert!(!super::delivery_agreed(
+            super::Own::new(false),
+            Seen::ProxyOpening
+        ));
         assert!(
             super::DISAGREED.load(Ordering::Relaxed) >= before + 4,
             "each disagreement is counted"
@@ -17561,7 +17594,7 @@ mod tests {
             listed(seen);
             said.seen = seen;
             let at = Some((&pkt, Some(&*record)));
-            let line = super::deliver_line(&said, at, &limiter);
+            let line = *super::deliver_line(&said, at, &limiter).peek();
             assert_eq!(line, netcore::ingress::delivers(seen), "{seen:?}");
             assert_eq!(
                 super::deliver_toward_guest(&said, at, &limiter),
