@@ -14,8 +14,9 @@ is not available inside a sandbox. The helper comes in these forms:
 - **The `mip run` helper**, in the sandbox of a task that
   [`mip run`](./cli-mip.md#run) runs, on Linux only. It has fewer commands.
 
-In a box, run `min --help` to print the helper's commands, and add `--help`
-to a command to print its usage. The `mip run` helper has no top-level
+In a box, run `min --help` to print the helper's commands by group. Add
+`--help` to a command to print its usage, its flags and an example. The
+`mip run` helper has no top-level
 `--help`. Run `min` there with no arguments: it prints its commands on
 stderr and exits 1.
 
@@ -43,20 +44,26 @@ command.
 
 | Flag | Description |
 |------|-------------|
-| `--session` | In a box, also add the packages to the `packages` list of `[defaults.session]`. In a `mip run` sandbox, install them without a record |
+| `--box` | Box helper only. Also add the packages to the `packages` list of `[defaults.session]` |
+| `--session` | In a box, the 0.8 name of `--box`. In a `mip run` sandbox, install the packages without a record |
 | `--runtime` | Also add the packages to `stack.runtime_packages` |
 | `--build` | Also add the packages to `stack.build_packages` |
 | `--task` | `mip run` helper only. Also add the packages to the packages of the task that is running |
 
 With no flag, the two helpers do different things:
 
-- In a box, `min add <pkg>` is `min add --session <pkg>`. It installs the
+- In a box, `min add <pkg>` is `min add --box <pkg>`. It installs the
   package and records it in the `packages` list of `[defaults.session]` in
   the box's `minimal.toml`. A top-level `[session]` table from an older
   `minimal.toml` moves under `[defaults]` when `min add` writes the file.
 - In a `mip run` sandbox, `min add <pkg>` installs the package for this
   sandbox only and leaves `minimal.toml` unchanged. It prints a line that
   says so.
+
+In a box, `min add --session <pkg>` still works in 0.8 and does what
+`min add --box <pkg>` does. It first prints a line on stderr that names
+`min add --box` with the same packages. 0.9 removes `--session` from the
+box helper.
 
 A package that sets environment variables prints an `export` line. Run it
 to apply the variables in your current shell.
@@ -119,6 +126,11 @@ error.
 
 Box helper only. Builds the packages in a clean room. The builds go into the
 local cache. The `mip run` helper refuses the command.
+
+| Flag | Description |
+|------|-------------|
+| `--rebuild` | Build the named packages even when a cache holds them |
+| `--verbose` | Print each line of the build logs |
 
 A build that you ask for inside a box runs in a build box. Its reach depends
 on where the package comes from. A box that does not admit the network
