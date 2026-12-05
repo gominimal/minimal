@@ -18985,6 +18985,129 @@ async fn restart_refuses_stored_spec_its_root_excludes_keeps_state() {
     );
 }
 
+/// The spec a create of an entry of the project type `box_type`, built on
+/// the built-in `root`, sends (BOX-001, BOX-059): `box.type` names the
+/// project type and `type.root` its root. The lifetime is `until_stopped`,
+/// so the box restarts.
+fn project_type_spec(box_type: &str, root: &str, pty_enabled: bool) -> serde_json_lenient::Value {
+    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    spec.lifetime = mfile::spec::Lifetime::UntilStopped;
+    spec.pty_enabled = pty_enabled;
+    spec.box_type = box_type.to_string();
+    spec.type_root = Some(root.to_string());
+    serde_json_lenient::to_value(&spec).expect("a spec serializes")
+}
+
+/// BOX-001, BOX-025, BOX-160, BOX-176: a box filed under a project type,
+/// with `[type] root` in its stored spec, launches from that spec, resumes
+/// on attach after a stop, and restarts, running or stopped. The stored
+/// spec reads back with its type and root on each path. The admission
+/// check of a restart reads the project type's root: a `ci` box, built on
+/// `task`, whose stored spec sets a terminal is refused as a `task` box.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_typed_boxes_launch_resume_and_restart_from_stored_spec() {
+    use boxes::core::record::RecordState;
+    use minimald_rpc::RestartRefusalKind;
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+
+    // A `netsess` box, built on `session`.
+    let net = create_session_with_spec(
+        &mut client,
+        Some("netsess-box"),
+        "/uwu",
+        Some(project_type_spec("netsess", "session", true)),
+    )
+    .await;
+    assert_eq!(
+        read_record(&server, net).await.box_type.as_deref(),
+        Some("netsess")
+    );
+    let stored = std::fs::read(record_dir(&server, net).await.join("spec.json")).unwrap();
+    let read = crate::box_runtime::stored_spec(&stored).expect("the daemon reads the stored spec");
+    assert_eq!(
+        (read.box_type.as_str(), read.type_root.as_deref()),
+        ("netsess", Some("session"))
+    );
+    // The first launch reads the stored spec (`held_spec`).
+    launch_host_for(&server, net).await;
+    // A stopped `netsess` box resumes on attach (`checked_stored_spec`).
+    stop_through_daemon(&server, net).await;
+    attach_and_echo(&mut client, net)
+        .await
+        .expect("an attach to a stopped netsess box resumes it");
+    assert_eq!(
+        read_record(&server, net).await.state().unwrap(),
+        RecordState::Running
+    );
+    // A running `netsess` box restarts.
+    assert!(
+        restart_box_in(&server, net)
+            .await
+            .expect("a running netsess box restarts"),
+        "the box was running"
+    );
+    let record = read_record(&server, net).await;
+    assert_eq!(record.state().unwrap(), RecordState::Running);
+    assert_eq!(record.box_type.as_deref(), Some("netsess"));
+
+    // A `ci` box, built on `task`.
+    let ci = create_task_with_spec(
+        &mut client,
+        Some("ci-box"),
+        "/ci",
+        Some(project_type_spec("ci", "task", false)),
+    )
+    .await;
+    assert_eq!(
+        read_record(&server, ci).await.box_type.as_deref(),
+        Some("ci")
+    );
+    launch_host_for(&server, ci).await;
+    assert!(
+        restart_box_in(&server, ci)
+            .await
+            .expect("a running ci box restarts"),
+        "the box was running"
+    );
+    stop_through_daemon(&server, ci).await;
+    assert!(
+        !restart_box_in(&server, ci)
+            .await
+            .expect("a stopped ci box restarts"),
+        "the box was stopped"
+    );
+    assert_eq!(
+        read_record(&server, ci).await.state().unwrap(),
+        RecordState::Running
+    );
+
+    // The root check reads the project type's root: a terminal is refused
+    // for a `ci` box, as for a `task` box.
+    let ending = stop_through_daemon(&server, ci).await;
+    rewrite_spec(&server, ci, &project_type_spec("ci", "task", true)).await;
+    let refusal = restart_refusal(&server, ci).await;
+    assert_eq!(
+        (refusal.kind, refusal.exit_code),
+        (RestartRefusalKind::Spec, 3),
+        "{refusal}"
+    );
+    for words in [
+        "`io.pty_enabled` to `true`",
+        "type `ci`, which extends the built-in type `task`",
+    ] {
+        assert!(
+            refusal.message.contains(words),
+            "{words:?} not in {refusal}"
+        );
+    }
+    assert_eq!(
+        read_record(&server, ci).await.state().unwrap(),
+        RecordState::Stopped(ending)
+    );
+}
+
 /// BOX-176: a restart meets a resume's refusals before it stops anything,
 /// and leaves the box as it was, a running box still running. The name
 /// check comes before the spec check, and the box's own name does not trip

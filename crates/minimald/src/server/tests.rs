@@ -3463,7 +3463,7 @@ impl Listener for FedVsockListener {
     }
 
     fn refused_cid(peer: &Self::Addr) -> Option<u32> {
-        <tokio_vsock::VsockListener as Listener>::refused_cid(peer)
+        <crate::cloexec_vsock::VsockListener as Listener>::refused_cid(peer)
     }
 }
 

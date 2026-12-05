@@ -488,6 +488,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "tpm2-protocol",
  "tracing",
  "tracing-subscriber",
  "zbus",
@@ -4167,7 +4168,7 @@ dependencies = [
 
 [[package]]
 name = "minimal"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -4228,7 +4229,7 @@ dependencies = [
 
 [[package]]
 name = "minimal-client"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -4261,7 +4262,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "minimald"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "args",
@@ -4372,7 +4373,7 @@ dependencies = [
 
 [[package]]
 name = "minvmd"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "bep",
@@ -4415,7 +4416,7 @@ dependencies = [
 
 [[package]]
 name = "minzoned"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -4439,7 +4440,7 @@ dependencies = [
 
 [[package]]
 name = "mip"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "args",
@@ -8217,6 +8218,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
+name = "tpm2-protocol"
+version = "1.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e2ae13a8d68194ea41090da811730b59f368871785a006f737c5bb6cce6bf5e"
+
+[[package]]
 name = "tracing"
 version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8559,7 +8566,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "version"
-version = "0.8.0"
+version = "0.9.0"
 
 [[package]]
 name = "version_check"

@@ -471,6 +471,8 @@ fn every_create_session_asserts_the_daemon_build() {
             // A unit test's request, never sent: it checks the task box's
             // network and egress.
             "task.rs::task_box_network_flags_reach_the_create_request = asserts nothing",
+            // A unit test's request, never sent: it checks the stored spec.
+            "task.rs::task_type_entry_run_takes_its_type_network = asserts nothing",
             // A unit test's request, never sent: it reads the spec a
             // `min box start` stores, and only that spec reaches the daemon.
             "tests.rs::box_start_detach_then_wait_copies_declared_file_exports = asserts nothing",
@@ -2272,7 +2274,8 @@ fn finalize_install_parses_its_flags() {
             script: false,
             json: false,
             undo: false,
-            ct_mark_mask: None
+            ct_mark_mask: None,
+            tpm: false
         }))
     ));
     let cli = Cli::try_parse_from(["min", "finalize-install", "--show", "--script"]).unwrap();
@@ -2283,7 +2286,8 @@ fn finalize_install_parses_its_flags() {
             script: true,
             json: false,
             undo: false,
-            ct_mark_mask: None
+            ct_mark_mask: None,
+            tpm: false
         }))
     ));
     let cli = Cli::try_parse_from(["min", "finalize-install", "--show", "--json"]).unwrap();
@@ -2294,7 +2298,8 @@ fn finalize_install_parses_its_flags() {
             script: false,
             json: true,
             undo: false,
-            ct_mark_mask: None
+            ct_mark_mask: None,
+            tpm: false
         }))
     ));
     let cli =
@@ -2306,7 +2311,8 @@ fn finalize_install_parses_its_flags() {
             script: true,
             json: false,
             undo: true,
-            ct_mark_mask: None
+            ct_mark_mask: None,
+            tpm: false
         }))
     ));
     // `--script` and `--json` need `--show`; `--json` describes an install,
@@ -2321,6 +2327,32 @@ fn finalize_install_parses_its_flags() {
     ] {
         assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
     }
+}
+
+/// `--tpm` asks for the TPM device item, which no run carries without it,
+/// and is refused with `--undo`, which takes back only what it added.
+#[test]
+fn finalize_install_parses_tpm() {
+    use clap::Parser as _;
+    let cli = Cli::try_parse_from(["min", "finalize-install", "--tpm"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Command::FinalizeInstall(FinalizeInstallArgs {
+            tpm: true,
+            undo: false,
+            ..
+        }))
+    ));
+    let cli = Cli::try_parse_from(["min", "finalize-install", "--show", "--tpm"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Some(Command::FinalizeInstall(FinalizeInstallArgs {
+            tpm: true,
+            show: true,
+            ..
+        }))
+    ));
+    assert!(Cli::try_parse_from(["min", "finalize-install", "--undo", "--tpm"]).is_err());
 }
 
 /// `--ct-mark-mask` takes two contiguous bits in 0x-prefixed hex, the
@@ -4138,13 +4170,15 @@ async fn start_typed_session_entry_stores_its_own_body() {
 
     // The activation grants dev's own secret.
     let (_, secrets, _, _) =
-        crate::project_bep_and_grants(root, Some("dev")).expect("the project loads");
+        crate::project_bep_and_grants(root, Some("dev"), &crate::SelectedLoadouts::default())
+            .expect("the project loads");
     assert_eq!(
         secrets.keys().map(ToString::to_string).collect::<Vec<_>>(),
         vec!["DEV_TOKEN".to_owned()]
     );
     let (_, secrets, _, _) =
-        crate::project_bep_and_grants(root, Some("default")).expect("the project loads");
+        crate::project_bep_and_grants(root, Some("default"), &crate::SelectedLoadouts::default())
+            .expect("the project loads");
     assert!(secrets.is_empty(), "default has no secret: {secrets:?}");
 
     // The `default` entry keeps its own body.
@@ -4251,24 +4285,22 @@ fn project_type_entry_starts_by_its_root() {
         "{error:#}"
     );
 
-    // A `task`-rooted project type: `min box start` reaches the `[boxes]`
-    // task refusal (#3213), which names the type and no move to `[tasks]`.
-    // `min session start` finds no session entry by that name.
-    let ci = "[box_types.ci]\nextends = \"task\"\n\n[boxes.check]\ntype = \"ci\"\n";
-    let refusal = refused_start(StartVerb::Box, ci, "check");
-    assert_eq!(
-        refusal,
-        StartEntryRefusal::TaskNotInTasks {
-            entry: "check".into(),
-            box_type: "ci".into(),
-        }
+    // A `task`-rooted project type (BCLI-090): `min box start` plans the
+    // detached run of the entry, as for a `[tasks.<name>]` entry. `min
+    // session start` finds no session entry by that name.
+    let ci = "[box_types.ci]\nextends = \"task\"\n\n[boxes.check]\ntype = \"ci\"\necho = 'x'\n";
+    let plan = plan_start(
+        &typed_start(StartVerb::Box, Some("check")),
+        &start_entries(ci),
+        false,
     );
-    assert_eq!(refusal.exit_code(), 2);
-    assert_eq!(
-        refusal.to_string(),
-        "Cannot start check. min box start runs only the tasks declared as [tasks.<name>] \
-         in minimal.toml, and check is declared as [boxes.check] with the type \"ci\", \
-         which extends task."
+    assert!(
+        matches!(
+            plan,
+            Ok(StartPlan::Detached { ref entry, ref run })
+                if entry == "check" && run.entry == "check" && run.detach
+        ),
+        "{plan:?}"
     );
     let refusal = refused_start(StartVerb::Session, ci, "check");
     assert_eq!(refusal.exit_code(), 4);
@@ -5008,29 +5040,13 @@ fn box_start_without_entry_picks_default_else_sole() {
         Ok(StartPlan::Detached { ref entry, .. }) if entry == "default"
     ));
 
-    // A task entry declared under `[boxes]` is refused with exit 2, before
-    // anything is created: the run finds its task in `[tasks]` only.
+    // A task entry declared under `[boxes]` starts detached too (BCLI-090,
+    // #3213): the run finds its task in `[boxes]` as in `[tasks]`.
     let entries = start_entries("[boxes.build]\ntype = \"task\"\necho = 'x'\n");
-    let error = plan_start(&typed_start(verb, Some("build")), &entries, false)
-        .expect_err("a [boxes] task entry is refused");
-    let refusal = error
-        .downcast_ref::<StartEntryRefusal>()
-        .expect("a start refusal");
-    assert_eq!(
-        refusal,
-        &StartEntryRefusal::TaskNotInTasks {
-            entry: "build".into(),
-            box_type: "task".into(),
-        }
-    );
-    assert_eq!(refusal.exit_code(), 2);
-    assert_eq!(
-        refusal.to_string(),
-        "Cannot start build. min box start runs only the tasks declared as [tasks.<name>] \
-         in minimal.toml, and build is declared as [boxes.build]. Declare it as \
-         [tasks.build] to start it."
-    );
-    assert_eq!(refusal.to_string().lines().count(), 1, "one line");
+    assert!(matches!(
+        plan_start(&typed_start(verb, Some("build")), &entries, false),
+        Ok(StartPlan::Detached { ref entry, .. }) if entry == "build"
+    ));
 }
 
 // BCLI-072: several entries and none named `default`: exit 2, listing
@@ -5288,7 +5304,7 @@ fn decide_workspace_upload_covers_empty_vcs_blueprint_and_headless() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(
         home.path().join(mfile::MFILE_NAME),
-        "[[session.lifecycle_hooks]]\n\
+        "[[defaults.session.lifecycle_hooks]]\n\
          on_activate = { type = \"inline\", value = \"echo hi\" }\n",
     )
     .unwrap();
@@ -5470,7 +5486,7 @@ fn refuse_dropped_hooks_before_create_refuses_the_home_skip() {
     let home = tempfile::tempdir().unwrap();
     std::fs::write(
         home.path().join(mfile::MFILE_NAME),
-        "[[session.lifecycle_hooks]]\n\
+        "[[defaults.session.lifecycle_hooks]]\n\
          on_activate = { type = \"inline\", value = \"echo hi\" }\n",
     )
     .unwrap();
@@ -5697,7 +5713,7 @@ fn project_lifecycle_hook_count_detects_declared_hooks() {
     let with_hook = tempfile::tempdir().unwrap();
     std::fs::write(
         with_hook.path().join(mfile::MFILE_NAME),
-        "[[session.lifecycle_hooks]]\n\
+        "[[defaults.session.lifecycle_hooks]]\n\
              on_activate = { type = \"inline\", value = \"echo hi\" }\n",
     )
     .unwrap();
@@ -10694,6 +10710,7 @@ fn address_host(provider: &'static str, host: &str, selected: bool) -> LocalHost
 /// One box record for the box address tests.
 fn address_entry(id: &str, name: &str, state: &str) -> minimald_rpc::BoxListingEntry {
     minimald_rpc::BoxListingEntry {
+        type_root: None,
         title: None,
         last_activity: None,
         network: None,
@@ -15447,6 +15464,7 @@ impl EventLines for FakeLines {
 
 fn fake_listed(id: boxes::BoxId, parent: Option<boxes::BoxId>) -> minimald_rpc::BoxListingEntry {
     minimald_rpc::BoxListingEntry {
+        type_root: None,
         title: None,
         last_activity: None,
         network: None,
@@ -16321,6 +16339,7 @@ fn waited_entry(
     signal: Option<i32>,
 ) -> minimald_rpc::BoxListingEntry {
     minimald_rpc::BoxListingEntry {
+        type_root: None,
         reason: reason.map(str::to_owned),
         exit_code,
         signal,
@@ -17934,6 +17953,94 @@ async fn session_attach_is_box_attach_filtered_to_sessions() {
     assert_eq!(refusal.exit_code(), 4, "{refusal}");
 }
 
+/// BCLI-030, BOX-001 (owner ruling 2026-12-03, gominimal/minimal#3997): a
+/// box of a project type records that type. The type nouns cover the types
+/// built on them: `min session list` lists a `netsess` box beside a plain
+/// session, and `min session attach` finds it. `min task list` lists a `ci`
+/// box, and `min task stop`, `rm` and `logs` resolve it. Neither noun
+/// reaches a box of the other root.
+#[tokio::test]
+async fn type_nouns_cover_project_types_built_on_them() {
+    use minimald_rpc::CreatingVerb;
+    let (alpha, _state) = exec_attach_host("alpha.local-minvmd0").await;
+    let typed = |box_type: &str, pty: bool, root: &str| {
+        serde_json_lenient::json!({
+            "v": 1,
+            "io": {"pty_enabled": pty},
+            "box": {"type": box_type},
+            "type": {"root": root},
+        })
+    };
+    let net = alpha
+        .create_with(
+            "netbox",
+            typed("netsess", true, "session"),
+            CreatingVerb::Session,
+        )
+        .await;
+    let ci = alpha
+        .create_with("cibox", typed("ci", false, "task"), CreatingVerb::Task)
+        .await;
+    alpha.create("dev", None).await;
+    let hosts = [alpha.host.clone()];
+    assert_eq!(
+        shown_record(&alpha.host, net).await.box_type.as_deref(),
+        Some("netsess")
+    );
+    assert_eq!(
+        shown_record(&alpha.host, ci).await.box_type.as_deref(),
+        Some("ci")
+    );
+
+    let list = async |noun: &str| {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        typed_list_on_hosts(noun, hosts.to_vec(), None, &mut out, &mut err)
+            .await
+            .expect("the typed list");
+        String::from_utf8(out).unwrap()
+    };
+    let sessions = list(boxes::SESSION_BOX_TYPE).await;
+    assert!(sessions.contains("  netbox  "), "{sessions}");
+    assert!(sessions.contains("  netsess  "), "{sessions}");
+    assert!(sessions.contains("  dev  "), "{sessions}");
+    assert!(!sessions.contains("cibox"), "{sessions}");
+    let tasks = list(boxes::TASK_BOX_TYPE).await;
+    assert!(tasks.contains("  cibox  "), "{tasks}");
+    assert!(!tasks.contains("netbox"), "{tasks}");
+    assert!(!tasks.contains("  dev  "), "{tasks}");
+
+    let attached = attached_by(AttachVerb::SessionAttach, &hosts, Some("netbox"), None)
+        .await
+        .expect("min session attach finds a netsess box");
+    assert_eq!(attached.box_id, net);
+    let err = attach_on_hosts(
+        AttachVerb::SessionAttach,
+        hosts.to_vec(),
+        Some("cibox"),
+        None,
+        None,
+        true,
+        no_attach,
+    )
+    .await
+    .expect_err("a ci box is no session");
+    assert!(err.downcast_ref::<BoxAddressRefusal>().is_some(), "{err:#}");
+
+    // `min task stop`, `rm` and `logs` resolve through the same typed
+    // lookup.
+    let resolved = cmd::resolve_box_of_type(hosts.to_vec(), "cibox", "task", "task stop")
+        .await
+        .expect("the task noun finds a ci box");
+    assert_eq!(resolved.box_id, ci);
+    cmd::resolve_box_of_type(hosts.to_vec(), "netbox", "task", "task stop")
+        .await
+        .expect_err("the task noun does not find a netsess box");
+    let resolved = cmd::resolve_box_of_type(hosts.to_vec(), "netbox", "session", "session rm")
+        .await
+        .expect("the session noun finds a netsess box");
+    assert_eq!(resolved.box_id, net);
+}
+
 /// BCLI-032: `min session attach` of a session with no terminal gives the
 /// refusal `min box attach` gives: the logs hint while it runs, and the
 /// hint by lifetime once it stopped.
@@ -18177,6 +18284,7 @@ lifecycle_hooks = [{ on_activate = { type = "inline", value = "echo project" } }
             "[[lifecycle_hooks]]\non_activate = { type = \"inline\", value = \"echo rust\" }\n",
         )],
         ignore: None,
+        ..Default::default()
     };
     let expanded = crate::session_box_expansion(root, None, true, &selected)
         .expect("the entry expands")
@@ -18252,6 +18360,7 @@ lifecycle_hooks = [{ on_activate = { type = "inline", value = "echo project" } }
             "[[lifecycle_hooks]]\non_activate = { type = \"inline\", value = \"echo rust\" }\n",
         )],
         ignore: None,
+        ..Default::default()
     };
     let expanded = crate::session_box_expansion(root, None, true, &selected)
         .expect("the entry expands")
@@ -18357,6 +18466,7 @@ env_vars = { PROJECT = "yes" }
             "packages = [\"ripgrep\"]\nenv_vars = { RUST_LOG = \"debug\" }\n",
         )],
         ignore: None,
+        ..Default::default()
     };
     let start = parsed_start(&["min", "box", "start"]);
     let StartPlan::Session { args, options, .. } =
@@ -18415,6 +18525,7 @@ fn conflicting_loadout_var_refused_before_create() {
     let mut selected = crate::SelectedLoadouts {
         loadouts: vec![named_loadout("ed", "env_vars = { EDITOR = \"vi\" }\n")],
         ignore: None,
+        ..Default::default()
     };
     let error = crate::session_box_expansion(root, None, true, &selected)
         .expect_err("the loadout conflicts with the entry");
@@ -18487,6 +18598,11 @@ fn seven_loadout_hints(file: &std::path::Path) -> Vec<String> {
 // way.
 #[test]
 fn loadout_0_7_vars_read_as_env_vars_with_hint() {
+    // The grace window's behaviour: past it the legacy spelling is refused
+    // at load, as mfile's legacy tests check, and nothing reads it here.
+    if mfile::legacy::past_grace(mfile::legacy::this_release()) {
+        return;
+    }
     let (project, config, global) = loadout_project(
         "[sessions.default]\nloadout_mode = \"open\"\n",
         "[loadouts]\ndefault_loadouts = ['ed']\n",
@@ -18523,6 +18639,7 @@ fn loadout_0_7_vars_read_as_env_vars_with_hint() {
         let selected = crate::SelectedLoadouts {
             loadouts: active.loadouts,
             ignore: None,
+            ..Default::default()
         };
         let expanded = crate::session_box_expansion(&root, None, true, &selected)
             .unwrap_or_else(|e| panic!("{selection:?}: the entry expands: {e:#}"))
@@ -18654,6 +18771,11 @@ fn loadout_0_7_vars_read_as_env_vars_with_hint() {
 // fails to stage after a loadout was read with a hint.
 #[test]
 fn loadout_refusals_carry_earlier_0_7_hints() {
+    // The grace window's behaviour: past it the legacy spelling is refused
+    // at load, as mfile's legacy tests check, and nothing reads it here.
+    if mfile::legacy::past_grace(mfile::legacy::this_release()) {
+        return;
+    }
     let (project, config, global) = loadout_project(
         "[sessions.default]\nloadout_mode = \"open\"\n",
         "",
@@ -18731,6 +18853,11 @@ fn loadout_refusals_carry_earlier_0_7_hints() {
 /// start prints.
 #[tokio::test]
 async fn box_spec_loadout_0_7_vars_read_as_env_vars() {
+    // The grace window's behaviour: past it the legacy spelling is refused
+    // at load, as mfile's legacy tests check, and nothing reads it here.
+    if mfile::legacy::past_grace(mfile::legacy::this_release()) {
+        return;
+    }
     let (_project, global) = spec_project("[sessions.default]\nloadout_mode = \"open\"\n");
     let dir = global.config_dir.clone().unwrap().join("minimal/loadouts");
     std::fs::create_dir_all(&dir).unwrap();
@@ -18879,29 +19006,35 @@ echo = "ok"
     )
     .unwrap();
     let legacy_root = camino::Utf8Path::from_path(legacy.path()).expect("a UTF-8 path");
-    let entry = crate::session_box_entry(legacy_root, None, true)
-        .expect("the legacy table expands")
-        .expect("the implicit default entry");
-    assert_eq!(entry.name, "default");
-    let (legacy_vars, _) = start_from_entry(&mut daemon, "legacy", legacy.path(), entry).await;
-    assert_eq!(legacy_vars, ["EDITOR=vi"]);
-    let legacy_task = crate::task_box_entry(
-        legacy_root,
-        "check",
-        true,
-        &crate::SelectedLoadouts::default(),
-        None,
-    )
-    .expect("the legacy project's task entry expands")
-    .expect("the legacy project declares the task")
-    .wire;
-    let (legacy_task_vars, _) =
-        start_from_entry(&mut daemon, "legacy-check", legacy.path(), legacy_task).await;
-    assert_eq!(
-        legacy_task_vars,
-        Vec::<String>::new(),
-        "a legacy [session] table stays off the task"
-    );
+    // Past the grace window the legacy table is refused, and nothing
+    // expands from it.
+    if mfile::legacy::past_grace(mfile::legacy::this_release()) {
+        assert!(crate::session_box_entry(legacy_root, None, true).is_err());
+    } else {
+        let entry = crate::session_box_entry(legacy_root, None, true)
+            .expect("the legacy table expands")
+            .expect("the implicit default entry");
+        assert_eq!(entry.name, "default");
+        let (legacy_vars, _) = start_from_entry(&mut daemon, "legacy", legacy.path(), entry).await;
+        assert_eq!(legacy_vars, ["EDITOR=vi"]);
+        let legacy_task = crate::task_box_entry(
+            legacy_root,
+            "check",
+            true,
+            &crate::SelectedLoadouts::default(),
+            None,
+        )
+        .expect("the legacy project's task entry expands")
+        .expect("the legacy project declares the task")
+        .wire;
+        let (legacy_task_vars, _) =
+            start_from_entry(&mut daemon, "legacy-check", legacy.path(), legacy_task).await;
+        assert_eq!(
+            legacy_task_vars,
+            Vec::<String>::new(),
+            "a legacy [session] table stays off the task"
+        );
+    }
 
     // A project with two session entries and no `default` cannot pick one.
     // The start fails with the refusal, and sends no entry.
@@ -21137,7 +21270,10 @@ async fn box_spec_renders_formats_secrets_as_refs() {
     );
     assert!(
         toml.contains(
-            "# secrets: from [sessions.default]\n[secrets.API_KEY]\nsource = \"client_env\"\n"
+            "# secrets: from [sessions.default]\n\
+             # secrets.API_KEY: from [sessions.default]\n\
+             # secrets.API_KEY.approval: undecided\n\
+             [secrets.API_KEY]\nsource = \"client_env\"\n"
         ),
         "{toml}"
     );
@@ -21175,9 +21311,10 @@ async fn box_spec_renders_formats_secrets_as_refs() {
     .await
     .expect("the entry renders");
     assert!(
-        yaml.starts_with("entry: default\nloadouts:\n  - default\nschema: min/v1/spec\nsources:\n"),
+        yaml.starts_with("entry: default\nleft_out: []\nloadouts:\n  - default\nprincipals:\n"),
         "{yaml}"
     );
+    assert!(yaml.contains("\nschema: min/v1/spec\nsources:\n"), "{yaml}");
     // The built-in `default` loadout folds its `env_vars` into the spec
     // before `network` (BCLI-021).
     assert!(yaml.contains("\nspec:\n  env_vars:\n"), "{yaml}");
@@ -21268,8 +21405,8 @@ async fn box_spec_path_form_renders_bep_rows() {
     );
 
     let (_project, global) = spec_project(
-        "[session.network.bep]\nsteering = \"proxy_env\"\n\n\
-         [session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:full\"]\n",
+        "[defaults.session.network.bep]\nsteering = \"proxy_env\"\n\n\
+         [defaults.session.secrets.GH_TOKEN]\nsource = \"broker\"\nscopes = [\"github:full\"]\n",
     );
     // A `host_ip` box with no egress reaches every host. An `own_ip` box
     // with no egress is refused, as the start refuses it (BEP-008).
@@ -21416,11 +21553,97 @@ async fn box_spec_keeps_earlier_network_egress_until_mode_none() {
         "{toml}"
     );
 
-    let egress = task_project_egress(root, "offline").expect("the task loads");
+    let egress = task_project_egress(root, "offline", None).expect("the task loads");
     assert_eq!(egress.mode, Some(boxes::NetworkMode::NoNet));
     assert_eq!(egress.mode_layer.as_deref(), Some("[tasks.offline]"));
     assert_eq!(egress.policy, None);
     assert_eq!(egress.ingress, None);
+}
+
+// BCLI-090, BCLI-021: `min box spec` renders an entry of a project Box Type
+// that extends `task` on the task path, by its built-in root: the network
+// it renders is the one `min task run` gives the box, the type's defaults
+// included. A network key that a task box does not apply refuses the spec
+// as it refuses the run, exit 3, and so does `--ingress`, exit 2.
+#[tokio::test]
+async fn box_spec_renders_a_task_type_entry_as_its_run() {
+    let ci = "[box_types.ci]\nextends = \"task\"\n\n\
+              [box_types.ci.defaults.network]\nmode = \"none\"\n\n\
+              [boxes.check]\ntype = \"ci\"\necho = \"x\"\n";
+    let (project, global) = spec_project(ci);
+    let root = camino::Utf8Path::from_path(project.path()).unwrap();
+    let toml = box_spec_text(&global, &["min", "box", "spec", "check"])
+        .await
+        .expect("the entry renders");
+    let parsed: toml::Table = toml::from_str(&toml).expect("the render is TOML");
+    let run = task_project_egress(root, "check", None).expect("the run's network");
+    assert_eq!(run.mode, Some(boxes::NetworkMode::NoNet));
+    assert_eq!(parsed["network"]["mode"].as_str(), Some("none"), "{toml}");
+    assert!(
+        !parsed["network"].as_table().unwrap().contains_key("egress"),
+        "{toml}"
+    );
+    assert!(
+        toml.contains("# network.mode: from type ci defaults\n"),
+        "{toml}"
+    );
+
+    let error = box_spec_text(
+        &global,
+        &["min", "box", "spec", "check", "--ingress", "8080:80"],
+    )
+    .await
+    .expect_err("a task entry takes no --ingress");
+    assert!(format!("{error:#}").contains("--ingress"), "{error:#}");
+
+    // BCLI-024: `--network none` clears the egress the type's defaults set,
+    // as `min task run --network none` does.
+    let ci_egress = "[box_types.ci]\nextends = \"task\"\n\n\
+                     [box_types.ci.defaults.network]\nmode = \"host_ip\"\n\
+                     egress = { allow_dns_hosts = [\"t.example\"] }\n\n\
+                     [boxes.check]\ntype = \"ci\"\necho = \"x\"\n";
+    let (_egress_project, egress_global) = spec_project(ci_egress);
+    let declared = box_spec_text(&egress_global, &["min", "box", "spec", "check"])
+        .await
+        .expect("the entry renders");
+    assert!(declared.contains("t.example"), "{declared}");
+    let cleared = box_spec_text(
+        &egress_global,
+        &["min", "box", "spec", "check", "--network", "none"],
+    )
+    .await
+    .expect("the entry renders with --network none");
+    let cleared_table: toml::Table = toml::from_str(&cleared).expect("the render is TOML");
+    assert_eq!(
+        cleared_table["network"]["mode"].as_str(),
+        Some("none"),
+        "{cleared}"
+    );
+    assert!(
+        !cleared_table["network"]
+            .as_table()
+            .unwrap()
+            .contains_key("egress"),
+        "--network none clears the type's egress: {cleared}"
+    );
+    assert!(!cleared.contains("t.example"), "{cleared}");
+
+    let (_project, global) = spec_project(&format!(
+        "{ci}\n[defaults.ci.network]\nquic443 = \"block\"\n"
+    ));
+    let error = box_spec_text(&global, &["min", "box", "spec", "check"])
+        .await
+        .expect_err("an unapplied key refuses the spec");
+    assert!(
+        error.downcast_ref::<TaskNetworkUnapplied>().is_some(),
+        "{error:#}"
+    );
+    assert!(
+        error
+            .to_string()
+            .starts_with("[defaults.ci] in minimal.toml sets network.quic443"),
+        "{error:#}"
+    );
 }
 
 // gominimal/arch#188, BOX-080: `mode = "none"` with an `egress` that the
@@ -21446,7 +21669,7 @@ async fn box_spec_keeps_earlier_network_egress_refuses_mode_none_with_egress() {
         "{error:#}"
     );
 
-    let error = task_project_egress(root, "offline").expect_err("the run is refused");
+    let error = task_project_egress(root, "offline", None).expect_err("the run is refused");
     let invalid = error
         .downcast_ref::<ProjectFileInvalid>()
         .expect("an invalid minimal.toml");
@@ -21661,7 +21884,8 @@ async fn box_spec_bare_reads_defaults_network_bep_matches_start_projection() {
     );
     let path = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 path");
     let (start_bep, start_secrets, _, start_quic443) =
-        crate::project_bep_and_grants(path, Some("one")).expect("the start projection");
+        crate::project_bep_and_grants(path, Some("one"), &crate::SelectedLoadouts::default())
+            .expect("the start projection");
     assert_eq!(
         start_bep.steering,
         Some(boxes::core::bep::Steering::ProxyEnv)
@@ -22023,6 +22247,7 @@ async fn box_spec_entry_folds_selected_loadouts_as_start() {
         .expect("the loadout resolves")
         .loadouts,
         ignore: None,
+        ..Default::default()
     };
     let start = crate::session_box_expansion(root, Some("default"), true, &selected)
         .expect("the entry expands")
@@ -22325,7 +22550,7 @@ async fn box_spec_box_renders_stored_copy() {
     let project = tempfile::tempdir().unwrap();
     std::fs::write(
         project.path().join(mfile::MFILE_NAME),
-        "[session]\npackages = [\"git\"]\n",
+        "[defaults.session]\npackages = [\"git\"]\n",
     )
     .unwrap();
     let root = camino::Utf8Path::from_path(project.path()).unwrap();
@@ -22453,7 +22678,11 @@ async fn rename_box(
 #[tokio::test]
 async fn box_spec_box_shows_record_name_and_origin() {
     let project = tempfile::tempdir().unwrap();
-    std::fs::write(project.path().join(mfile::MFILE_NAME), "[session]\n").unwrap();
+    std::fs::write(
+        project.path().join(mfile::MFILE_NAME),
+        "[defaults.session]\n",
+    )
+    .unwrap();
     let root = camino::Utf8Path::from_path(project.path()).unwrap();
     let (_state, mut global, server) = show_network_daemon().await;
     let elsewhere = tempfile::tempdir().unwrap();
@@ -22499,7 +22728,11 @@ async fn box_spec_box_shows_record_name_and_origin() {
 #[tokio::test]
 async fn box_spec_box_labels_box_name_as_default_request() {
     let project = tempfile::tempdir().unwrap();
-    std::fs::write(project.path().join(mfile::MFILE_NAME), "[session]\n").unwrap();
+    std::fs::write(
+        project.path().join(mfile::MFILE_NAME),
+        "[defaults.session]\n",
+    )
+    .unwrap();
     let root = camino::Utf8Path::from_path(project.path()).unwrap();
     let (_state, mut global, server) = show_network_daemon().await;
     let elsewhere = tempfile::tempdir().unwrap();
@@ -22568,6 +22801,7 @@ on_detach = { type = "external", value = "./cleanup.sh" }
 "#,
         )],
         ignore: None,
+        ..Default::default()
     };
     let expanded = crate::session_box_expansion(root, None, true, &selected)
         .expect("the entry expands")
@@ -22737,15 +22971,119 @@ async fn box_spec_argument_directory_then_entry_then_box() {
     );
 }
 
+// #4067: an entry's flat `name` is the box's written name. The start's
+// expansion names the box from it, and `min box spec` renders it as
+// `box.name`.
+#[tokio::test]
+async fn flat_name_names_the_box_in_start_and_box_spec() {
+    let (project, global) = spec_project("[sessions.dev]\nname = \"docs-preview\"\n");
+    let dir = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 path");
+    let expanded =
+        crate::session_box_expansion(dir, Some("dev"), true, &crate::SelectedLoadouts::default())
+            .expect("the entry expands")
+            .expect("the project has a minimal.toml");
+    assert_eq!(
+        crate::expanded_box_name(&expanded.spec).as_deref(),
+        Some("docs-preview")
+    );
+    let toml = box_spec_text(&global, &["min", "box", "spec", "dev"])
+        .await
+        .expect("the entry renders");
+    let parsed: toml::Table = toml::from_str(&toml).expect("the render is TOML");
+    assert_eq!(
+        parsed["box"]["name"].as_str(),
+        Some("docs-preview"),
+        "{toml}"
+    );
+    assert!(!parsed.contains_key("name"), "{toml}");
+}
+
+// BOX-160, #4044: `pty_enabled`, flat or under `[io]`, follows the entry's
+// built-in root. A session-rooted entry that sets `false`, or a task-rooted
+// one that sets `true`, is refused with exit 3 by the start's expansion and
+// by `min box spec` alike, with the same text. The root's own value is
+// accepted by both.
+#[tokio::test]
+async fn pty_enabled_against_built_in_root_refused_by_start_and_box_spec() {
+    for (setting, key) in [
+        ("pty_enabled = VALUE", "pty_enabled"),
+        ("io = { pty_enabled = VALUE }", "io.pty_enabled"),
+    ] {
+        let set = |v: bool| setting.replace("VALUE", &v.to_string());
+        for (root, entry, refused) in [("session", "dev", false), ("task", "lint", true)] {
+            let table = if root == "task" {
+                format!("[tasks.{entry}]\nexec = \"true\"\n")
+            } else {
+                format!("[sessions.{entry}]\n")
+            };
+            let (has, fix) = if root == "task" {
+                ("A task never has a terminal.", "false")
+            } else {
+                ("A session always has a terminal.", "true")
+            };
+            let message = format!(
+                "`[{}s.{entry}]` in minimal.toml sets `{key}` to `{refused}`, but the \
+                 entry's built-in type is `{root}`. {has} Remove `{key}`, or set it \
+                 to `{fix}`.",
+                if root == "task" { "task" } else { "session" }
+            );
+            for value in [refused, !refused] {
+                let (project, global) = spec_project(&format!("{table}{}\n", set(value)));
+                let dir = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 path");
+                // The start's expansion.
+                let started = if root == "task" {
+                    crate::task_box_entry(
+                        dir,
+                        entry,
+                        true,
+                        &crate::SelectedLoadouts::default(),
+                        None,
+                    )
+                    .map(|_| ())
+                } else {
+                    crate::session_box_expansion(
+                        dir,
+                        Some(entry),
+                        true,
+                        &crate::SelectedLoadouts::default(),
+                    )
+                    .map(|_| ())
+                };
+                // `min box spec <entry>`.
+                let spec = box_spec_text(&global, &["min", "box", "spec", entry]).await;
+                if value != refused {
+                    started.unwrap_or_else(|e| panic!("{root} {key} = {value} starts: {e:#}"));
+                    spec.unwrap_or_else(|e| panic!("{root} {key} = {value} renders: {e:#}"));
+                    continue;
+                }
+                let error = started.expect_err("the start refuses it");
+                let invalid = error
+                    .downcast_ref::<crate::ProjectFileInvalid>()
+                    .unwrap_or_else(|| panic!("an invalid minimal.toml: {error:#}"));
+                assert!(
+                    matches!(invalid.error, mfile::Error::TerminalExcluded { .. }),
+                    "{error:#}"
+                );
+                assert_eq!(invalid.error.exit_code(), Some(3));
+                assert_eq!(invalid.error.to_string(), message);
+                let error = spec.expect_err("`min box spec` refuses it");
+                let refused_by_spec = spec_project_error(&error);
+                assert_eq!(refused_by_spec.exit_code(), Some(3));
+                assert_eq!(refused_by_spec.to_string(), message);
+            }
+        }
+    }
+}
+
 // BCLI-023: every section of the spec renders, whether or not this host
-// enforces it.
+// enforces it. `network.vpn_network_names` is one the daemon does not
+// enforce.
 #[tokio::test]
 async fn box_spec_renders_unenforced_sections() {
     let (_project, global) = spec_project(
         "[sessions.default]\ntimeout = \"2h\"\nlifetime = \"until_stopped\"\n\
-         on_oom = \"restart\"\nvolumes = [\"data\"]\n\n\
-         [sessions.default.machine]\ncpus = 2\n\n\
-         [sessions.default.otel]\nenabled = true\n",
+         execution = { hooks_on_resume = true }\n\n\
+         [sessions.default.network]\nvpn_network_names = [\"corp\"]\n",
     );
     let toml = box_spec_text(&global, &["min", "box", "spec", "default"])
         .await
@@ -22753,13 +23091,12 @@ async fn box_spec_renders_unenforced_sections() {
     let parsed: toml::Table = toml::from_str(&toml).expect("the render is TOML");
     assert_eq!(parsed["timeout"].as_str(), Some("2h"));
     assert_eq!(parsed["lifetime"].as_str(), Some("until_stopped"));
-    assert_eq!(parsed["on_oom"].as_str(), Some("restart"));
-    assert_eq!(parsed["volumes"], toml::Value::Array(vec!["data".into()]));
-    assert_eq!(parsed["machine"]["cpus"].as_integer(), Some(2));
-    assert_eq!(parsed["otel"]["enabled"].as_bool(), Some(true));
-    for key in [
-        "timeout", "lifetime", "on_oom", "volumes", "machine", "otel",
-    ] {
+    assert_eq!(parsed["execution"]["hooks_on_resume"].as_bool(), Some(true));
+    assert_eq!(
+        parsed["network"]["vpn_network_names"],
+        toml::Value::Array(vec!["corp".into()])
+    );
+    for key in ["timeout", "lifetime", "execution", "network"] {
         assert!(
             toml.contains(&format!("# {key}: from [sessions.default]\n")),
             "{key}\n{toml}"
@@ -22770,9 +23107,7 @@ async fn box_spec_renders_unenforced_sections() {
         .await
         .expect("the entry renders");
     let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
-    for key in [
-        "timeout", "lifetime", "on_oom", "volumes", "machine", "otel",
-    ] {
+    for key in ["timeout", "lifetime", "execution", "network"] {
         assert!(!doc["spec"][key].is_null(), "{key}\n{json}");
     }
 }
@@ -23232,6 +23567,85 @@ fn sealed_task_run_prints_nothing_about_loadouts() {
     );
 }
 
+// BOX-059, BCLI-090: `min task run default` of a `[boxes.default]` entry
+// whose type does not resolve is refused with the Box Type error, exit 3,
+// and never as the implicit session's terminal, exit 2. The run checks the
+// type before the terminal.
+#[test]
+fn task_run_of_an_unresolved_default_entry_refuses_its_type() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join(mfile::MFILE_NAME),
+        "[boxes.default]\ntype = \"nope\"\nexec = \"true\"\n",
+    )
+    .unwrap();
+    let root = camino::Utf8Path::from_path(project.path()).unwrap();
+    let error =
+        crate::refuse_unresolved_run_entry(root, "default").expect_err("the type does not resolve");
+    assert_eq!(
+        box_type_refusal(&error),
+        "Cannot start the box: the project's minimal.toml does not load: \
+         `[boxes.default]` has the type `nope`, which is not a built-in type and not in \
+         `[box_types]`."
+    );
+
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text = std::fs::read_to_string(manifest.join("src/task.rs")).unwrap();
+    let body = function_body(&text, "run_entry").expect("task.rs defines run_entry");
+    let unresolved = body
+        .find("refuse_unresolved_run_entry(")
+        .expect("the run checks the entry's type");
+    let terminal = body
+        .find("refuse_terminal_entry(Some(&file)")
+        .expect("the run checks the terminal");
+    assert!(unresolved < terminal, "the type is checked first");
+}
+
+// BCLI-090, BOX-171: an entry of a project Box Type that extends `task`
+// takes its `loadout_mode` from its own table and from its type's
+// defaults, read through the type chain, as a `[tasks.<name>]` entry does.
+// `min task run` and `min box start` share this selection (`run_entry`).
+// Without one, the entry keeps the `task` root's `sealed` default.
+#[test]
+fn task_type_entry_takes_its_loadout_mode() {
+    let (project, _config, global) = loadout_project(
+        "[box_types.ci]\nextends = \"task\"\n\n\
+         [box_types.ci-open]\nextends = \"task\"\n\n\
+         [box_types.ci-open.defaults]\nloadout_mode = 'open'\n\n\
+         [boxes.by-entry]\ntype = \"ci\"\necho = 'x'\nloadout_mode = 'open'\n\n\
+         [boxes.by-type]\ntype = \"ci-open\"\necho = 'x'\n\n\
+         [boxes.sealed]\ntype = \"ci\"\necho = 'x'\n",
+        "",
+        &[("default.toml", "packages = [\"zellij\"]\n")],
+    );
+    let root = utf8(&project);
+    let line = |task: &str| {
+        task::task_activation_inputs(
+            &global,
+            &root,
+            task,
+            false,
+            false,
+            boxes::core::policy::UserPolicy::default(),
+        )
+        .unwrap_or_else(|e| panic!("{task}: {e:#}"))
+        .loadouts_line()
+    };
+    for task in ["by-entry", "by-type"] {
+        assert_eq!(
+            line(task).as_deref(),
+            Some("Applying loadouts: default"),
+            "{task}: an open entry takes its default loadouts"
+        );
+        assert_eq!(
+            crate::task_loadout_mode(&root, task).expect("the mode reads"),
+            mfile::expand::LoadoutMode::Open,
+            "{task}"
+        );
+    }
+    assert_eq!(line("sealed"), None, "the task root's sealed default");
+}
+
 // BOX-175: a sealed box reads no loadout that `default_loadouts` names,
 // and not the `default` loadout either, so a broken or missing one does
 // not fail it. An open box reads them, and fails on the broken one.
@@ -23423,6 +23837,17 @@ fn type_list_shows_builtin_and_project_types_with_source() {
     expected.push(vec!["base", "project", "session", "session"]);
     expected.push(vec!["rust-dev", "project", "base", "session"]);
     assert_eq!(rows[1..], expected[..], "{text}");
+    // #4022: a project with its own types gets no hint on how to define one.
+    let typed = cmd::types::type_rows(
+        &mfile::box_types::BoxTypes::from_file(
+            &std::fs::read_to_string(project.path().join(mfile::MFILE_NAME))
+                .unwrap()
+                .parse::<toml::Table>()
+                .unwrap(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(cmd::types::no_project_types_hint(&typed), None);
 
     // Outside a project, the list holds the built-in types only.
     let empty = tempfile::tempdir().unwrap();
@@ -23440,6 +23865,15 @@ fn type_list_shows_builtin_and_project_types_with_source() {
         "{text}"
     );
     assert!(!text.contains("project"), "{text}");
+    // #4022: with no project type, stderr says how to define one.
+    let builtin_only = cmd::types::type_rows(&mfile::box_types::BoxTypes::default());
+    assert_eq!(
+        cmd::types::no_project_types_hint(&builtin_only),
+        Some(
+            "No project box type is defined here. A [box_types.<name>] table in \
+             minimal.toml defines one, with extends naming the type it builds on."
+        )
+    );
 
     // `--repo-dir` names the project root: a directory under a project, with
     // no `minimal.toml` of its own, does not read the parent's types.
@@ -23461,6 +23895,7 @@ fn type_list_shows_builtin_and_project_types_with_source() {
         &deep,
         &TypeListArgs::default(),
         &mut out,
+        &mut Vec::new(),
     )
     .expect("the list renders from a subdirectory");
     let text = String::from_utf8(out).unwrap();
@@ -23521,6 +23956,61 @@ fn type_show(
     };
     cmd::types::cmd_type_show(globals, &args, &mut out)?;
     Ok(String::from_utf8(out).unwrap())
+}
+
+/// #4022: `min type list` with no project type prints the hint on stderr,
+/// after a stdout that holds the table alone. With `-o`, stdout is the
+/// format alone and stderr stays empty, so a script's parse never meets
+/// the hint. A project with its own type gets no hint.
+#[test]
+fn type_list_hint_is_stderr_only_and_not_with_an_output_format() {
+    let hint = "No project box type is defined here. A [box_types.<name>] table in \
+                minimal.toml defines one, with extends naming the type it builds on.\n";
+    let run = |dir: &std::path::Path, output| {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        cmd::types::cmd_type_list_in(
+            &type_globals(dir),
+            dir,
+            &TypeListArgs { output },
+            &mut out,
+            &mut err,
+        )
+        .expect("the list renders");
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    };
+
+    let empty = tempfile::tempdir().unwrap();
+    let (out, err) = run(empty.path(), None);
+    assert_eq!(err, hint);
+    assert!(
+        !out.contains("box_types"),
+        "the hint stays off stdout: {out}"
+    );
+    assert!(out.lines().any(|l| l.starts_with("session ")), "{out}");
+
+    for format in [
+        TypeOutputFormat::Json,
+        TypeOutputFormat::Yaml,
+        TypeOutputFormat::Toml,
+    ] {
+        let (out, err) = run(empty.path(), Some(format));
+        assert_eq!(err, "", "{format:?}");
+        assert!(!out.contains("box_types"), "{format:?}: {out}");
+    }
+    let (out, _) = run(empty.path(), Some(TypeOutputFormat::Json));
+    serde_json_lenient::from_str::<serde_json_lenient::Value>(&out).expect("stdout is JSON alone");
+
+    let typed = tempfile::tempdir().unwrap();
+    std::fs::write(
+        typed.path().join(mfile::MFILE_NAME),
+        "[box_types.ci]\nextends = \"task\"\n",
+    )
+    .unwrap();
+    let (_, err) = run(typed.path(), None);
+    assert_eq!(err, "", "a project type gets no hint");
 }
 
 /// `min type list` of `globals`'s project, in `output`.
@@ -25066,6 +25556,7 @@ async fn box_messages_name_the_box_and_the_next_step() {
     let beta_host = address_host(LOCAL_MINVMD_PROVIDER, "beta.local-minvmd0", false);
     let named = address_entry("0199f000-0000-7000-8000-000000000001", "web", "running");
     let unnamed = minimald_rpc::BoxListingEntry {
+        type_root: None,
         name: None,
         ..address_entry("0199f000-0000-7000-8000-000000000002", "", "running")
     };
@@ -29457,6 +29948,252 @@ async fn box_spec_entry_shows_the_hosts_each_service_added() {
     }
 }
 
+/// A project whose default session `uses` the service of a stored secret and
+/// whose config holds a `dev` loadout with a `[network]` table.
+fn spec_project_with_loadout() -> (tempfile::TempDir, GlobalArgs) {
+    let (project, global) = spec_project(
+        "[sessions.default]\nnetwork = { mode = \"own_ip\", \
+         bep = { steering = \"proxy_env\" }, uses = [\"anthropic-oauth-token\"] }\n",
+    );
+    let config = global.config_dir.clone().unwrap().join("minimal");
+    std::fs::create_dir_all(config.join("loadouts")).unwrap();
+    std::fs::write(
+        config.join("loadouts/dev.toml"),
+        "[network]\nuses = [\"claude-code\"]\n[network.egress]\n\
+         allow_dns_hosts = [\"tool.example\"]\nallow_subnets = [\"10.9.0.0/16\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        config.join("config.toml"),
+        "[secret-store-rules.anthropic-oauth-token]\nauthorities = [\"api.anthropic.com\"]\n\
+         header = \"Authorization\"\nprefix = \"Bearer \"\n",
+    )
+    .unwrap();
+    (project, global)
+}
+
+async fn spec_json(global: &GlobalArgs) -> serde_json_lenient::Value {
+    let json = box_spec_text(
+        global,
+        &[
+            "min",
+            "box",
+            "spec",
+            "default",
+            "--loadout",
+            "dev",
+            "-o",
+            "json",
+        ],
+    )
+    .await
+    .expect("the entry renders");
+    serde_json_lenient::from_str(&json).expect("JSON")
+}
+
+// BCLI-088: each host a service or a loadout's list added names who added
+// it, and each grant a service derived names the service.
+#[tokio::test]
+async fn box_spec_shows_service_hosts_and_derived_grants_with_source() {
+    let (_project, global) = spec_project_with_loadout();
+    let doc = spec_json(&global).await;
+    let sources = &doc["sources"];
+    // A host the loadout's own list added, and the subnet.
+    assert_eq!(
+        sources["network.egress.allow_dns_hosts[tool.example]"],
+        serde_json_lenient::json!(["the loadout dev"]),
+        "{doc}"
+    );
+    assert_eq!(
+        sources["network.egress.allow_subnets[10.9.0.0/16]"],
+        serde_json_lenient::json!(["the loadout dev"]),
+        "{doc}"
+    );
+    // A host a loadout's service added names the loadout, and a host the
+    // box's own `uses` added names its table.
+    assert_eq!(
+        sources["network.egress.allow_dns_hosts[platform.claude.com]"],
+        serde_json_lenient::json!(["the service claude-code, which the loadout dev names"]),
+        "{doc}"
+    );
+    assert_eq!(
+        sources["network.egress.allow_dns_hosts[api.anthropic.com]"],
+        serde_json_lenient::json!([
+            "the service anthropic-oauth-token, which [sessions.default] uses"
+        ]),
+        "{doc}"
+    );
+    // The grant the service derived names the service.
+    assert_eq!(
+        sources["secrets.CLAUDE_CODE_OAUTH_TOKEN"],
+        serde_json_lenient::json!([
+            "the service anthropic-oauth-token, which [sessions.default] uses"
+        ]),
+        "{doc}"
+    );
+    assert_eq!(
+        doc["spec"]["secrets"]["CLAUDE_CODE_OAUTH_TOKEN"]["id"],
+        "anthropic-oauth-token"
+    );
+}
+
+// BCLI-088: each grant says whether the project is approved, undecided or
+// denied for its credential.
+#[tokio::test]
+async fn box_spec_shows_each_grant_asker_and_approval_state() {
+    let (project, global) = spec_project_with_loadout();
+    let policy = global
+        .config_dir
+        .clone()
+        .unwrap()
+        .join("minimal/user_policy.toml");
+    let rule = |action: &str| {
+        format!(
+            "[credential-rules]\nrules = [{{ project = {:?}, credential = {{ source = \"store\", \
+             store = \"keychain\", id = \"anthropic-oauth-token\" }}, action = \"{action}\" }}]\n",
+            std::fs::canonicalize(project.path()).unwrap()
+        )
+    };
+    for (policy_text, state) in [
+        (None, "undecided"),
+        (Some(rule("allow")), "approved"),
+        (Some(rule("deny")), "denied"),
+    ] {
+        match &policy_text {
+            Some(text) => std::fs::write(&policy, text).unwrap(),
+            None => drop(std::fs::remove_file(&policy)),
+        }
+        let doc = spec_json(&global).await;
+        assert_eq!(
+            doc["sources"]["secrets.CLAUDE_CODE_OAUTH_TOKEN.approval"],
+            serde_json_lenient::json!([state]),
+            "{doc}"
+        );
+    }
+}
+
+// BCLI-088: what a loadout brought that the box left out is reported beside the
+// spec with its reason, and is not in the spec.
+#[tokio::test]
+async fn box_spec_names_what_a_loadout_left_out_and_why() {
+    // A project with no grant of its own, so `--deny-all-egress` refuses nothing.
+    let (_project, global) = spec_project("[sessions.default]\nnetwork = { mode = \"own_ip\" }\n");
+    let config = global.config_dir.clone().unwrap().join("minimal");
+    std::fs::create_dir_all(config.join("loadouts")).unwrap();
+    std::fs::write(
+        config.join("loadouts/dev.toml"),
+        "[network]\nuses = [\"claude-code\"]\n[network.egress]\n\
+         allow_dns_hosts = [\"tool.example\"]\nallow_subnets = [\"10.9.0.0/16\"]\n",
+    )
+    .unwrap();
+    let json = box_spec_text(
+        &global,
+        &[
+            "min",
+            "box",
+            "spec",
+            "default",
+            "--loadout",
+            "dev",
+            "--deny-all-egress",
+            "-o",
+            "json",
+        ],
+    )
+    .await
+    .expect("the entry renders");
+    let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
+    let left = doc["left_out"].as_array().expect("a list");
+    let find = |what: &str| {
+        left.iter()
+            .find(|l| l["what"] == what)
+            .unwrap_or_else(|| panic!("{what} not reported: {doc}"))
+    };
+    let service = find("the service claude-code");
+    assert_eq!(service["loadout"], "dev");
+    assert!(
+        service["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("--deny-all-egress")),
+        "{service}"
+    );
+    assert!(
+        find("its egress lists")["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("no network"))
+    );
+    // Nothing the loadout left out is in the spec.
+    assert!(!doc["spec"].to_string().contains("tool.example"), "{doc}");
+    // The TOML form says it in a comment.
+    let toml = box_spec_text(
+        &global,
+        &[
+            "min",
+            "box",
+            "spec",
+            "default",
+            "--loadout",
+            "dev",
+            "--deny-all-egress",
+        ],
+    )
+    .await
+    .expect("the entry renders");
+    assert!(
+        toml.contains("# Left out: the service claude-code of the loadout dev: "),
+        "{toml}"
+    );
+    // A box that takes everything reports nothing left out.
+    let json = box_spec_text(
+        &global,
+        &[
+            "min",
+            "box",
+            "spec",
+            "default",
+            "--loadout",
+            "dev",
+            "-o",
+            "json",
+        ],
+    )
+    .await
+    .expect("the entry renders");
+    let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
+    assert_eq!(doc["left_out"], serde_json_lenient::json!([]), "{doc}");
+}
+
+// BCLI-085: `-o json` names beside each value the principal that BOX-238
+// reports: the project by its root, the loadout by its name.
+#[tokio::test]
+async fn box_spec_json_names_principal_per_value() {
+    let (project, global) = spec_project_with_loadout();
+    let doc = spec_json(&global).await;
+    let root = std::fs::canonicalize(project.path()).unwrap();
+    let principals = &doc["principals"];
+    assert_eq!(
+        principals["network.mode"],
+        serde_json_lenient::json!([{ "kind": "project", "path": root.display().to_string() }]),
+        "{doc}"
+    );
+    assert_eq!(
+        principals["network.egress.allow_dns_hosts[tool.example]"],
+        serde_json_lenient::json!([{ "kind": "loadout", "name": "dev" }]),
+        "{doc}"
+    );
+    // A derived grant is the project's: its `uses` asked for it.
+    assert_eq!(
+        principals["secrets.CLAUDE_CODE_OAUTH_TOKEN"][0]["kind"], "project",
+        "{doc}"
+    );
+    // The root is host-specific, so it is never in the spec.
+    assert!(
+        !doc["spec"]
+            .to_string()
+            .contains(&root.display().to_string())
+    );
+}
+
 /// gominimal/arch#209: `--allow-service <name>` is `--allow-dns-hosts` with
 /// the service's host set written out, and derives no secret. An unknown
 /// name, and the flag with `--deny-all-egress`, are usage errors.
@@ -30266,6 +31003,7 @@ fn task_entry_takes_its_loadouts_trusted_cas() {
             &format!("trusted_cas = [{{ pem = '''\n{}''' }}]\n", ca.pem),
         )],
         ignore: None,
+        ..Default::default()
     };
     let expanded = crate::task_box_entry(root_path, "check", true, &selected, None)
         .expect("the task entry expands")
@@ -30321,6 +31059,7 @@ fn no_project_box_trusts_client_and_loadout_cas() {
             ),
         )],
         ignore: None,
+        ..Default::default()
     };
     let dir_path = camino::Utf8Path::from_path(dir.path()).expect("a UTF-8 path");
 
@@ -30344,4 +31083,76 @@ fn no_project_box_trusts_client_and_loadout_cas() {
             .expect("nothing to read"),
         (None, Vec::new())
     );
+}
+
+// #4036: a session entry's `exec_enabled`, flat or under `[io]`, reaches
+// the stored spec the start sends as `io.exec_enabled`, the key minimald's
+// exec gate reads (`stored_spec_disables_exec`, BOX-153). So
+// `exec_enabled = false` stops `min box exec` on the session box. An entry
+// that does not set it sends none, and exec stays allowed. When one layer
+// sets it flat and a later one under `[io]`, the later layer's value wins,
+// so a `[defaults] exec_enabled = true` cannot reopen exec on an entry
+// that disables it.
+#[tokio::test]
+async fn a_session_stores_exec_enabled_for_the_exec_gate() {
+    for (defaults, body, stored) in [
+        ("", "exec_enabled = false", Some(false)),
+        ("", "[sessions.dev.io]\nexec_enabled = false", Some(false)),
+        ("", "exec_enabled = true", Some(true)),
+        ("", "", None),
+        (
+            "exec_enabled = true",
+            "[sessions.dev.io]\nexec_enabled = false",
+            Some(false),
+        ),
+        (
+            "[defaults.io]\nexec_enabled = false",
+            "exec_enabled = true",
+            Some(true),
+        ),
+        ("exec_enabled = false", "", Some(false)),
+        // One table sets both forms and they disagree: no layer is later,
+        // so the gate fails closed.
+        (
+            "",
+            "exec_enabled = true\n[sessions.dev.io]\nexec_enabled = false",
+            Some(false),
+        ),
+    ] {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join(mfile::MFILE_NAME),
+            format!("[defaults]\n{defaults}\n[sessions.dev]\npackages = [\"bash\"]\n{body}\n"),
+        )
+        .unwrap();
+        let root = camino::Utf8Path::from_path(project.path()).unwrap();
+        let (mut request, spec) = planned_entry_spec(StartVerb::Session, "dev", root);
+        let expanded = crate::session_box_expansion(
+            root,
+            Some("dev"),
+            true,
+            &crate::SelectedLoadouts::default(),
+        )
+        .expect("the entry expands")
+        .expect("the project has a minimal.toml");
+        crate::put_expanded_spec(&mut request, &spec, &expanded.spec).expect("the spec goes on");
+        let sent = request.spec.expect("a spec");
+        assert_eq!(
+            sent.get("io")
+                .and_then(|io| io.get("exec_enabled"))
+                .and_then(serde_json_lenient::Value::as_bool),
+            stored,
+            "{defaults:?} / {body:?}: {sent}"
+        );
+        // The stored spec reads back, as the daemon and `min box spec` read it.
+        let read: mfile::spec::BoxSpec =
+            serde_json_lenient::from_value(sent).expect("the stored spec reads");
+        assert_eq!(
+            read.kept_keys
+                .get("io.exec_enabled")
+                .and_then(|kept| kept.0.as_bool()),
+            stored,
+            "{defaults:?} / {body:?}"
+        );
+    }
 }

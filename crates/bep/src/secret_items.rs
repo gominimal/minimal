@@ -6,11 +6,16 @@
 //! ([`store`](crate::store)), and the client's signing key in `min`.
 //! [`SessionItems`] is the user's Secret Service on the session bus.
 //! [`MemoryItems`] holds items in memory, for tests.
+//! [`HostItems`](crate::host_items::HostItems) is what a command uses: the
+//! user's Secret Service, and Minimal's encrypted file store
+//! ([`file_items`](crate::file_items)) on a host that has none.
 //!
-//! No call unlocks a keyring or shows a prompt. A search returns the paths
-//! of locked and unlocked items apart, a secret is read from an unlocked
-//! item only, and a write asks whether the collection is locked first. A
-//! locked item or collection is [`Cause::Locked`].
+//! No call unlocks a keyring or asks for a prompt. A search returns the
+//! paths of locked and unlocked items apart, a secret is read from an
+//! unlocked item only, and a write asks whether the collection is locked
+//! first. A locked item or collection is [`Cause::Locked`]. A collection
+//! that locks between that question and the write can still show its
+//! prompt.
 //!
 //! A value is bytes: Secret Service keeps what it is given, of any length
 //! and in any encoding.
@@ -40,8 +45,20 @@ pub enum Cause {
     Unreachable(String),
     /// The session bus answers, and no Secret Service is on it.
     NoProvider(String),
-    /// Secret Service did not answer in this time. No prompt is ever
-    /// waiting, so the provider is stuck. A [`store`](Items::store) or a
+    /// Secret Service answers, and it has no default collection to take a
+    /// new item. Only [`store`](Items::store) ends this way.
+    NoCollection(String),
+    /// Secret Service is absent in this session, and it has held an item
+    /// for this user, so the call did not go to Minimal's encrypted file
+    /// store ([`host_items`](crate::host_items)). The text names what to
+    /// do.
+    Elsewhere(String),
+    /// Minimal's encrypted file store failed: a file of it is damaged or
+    /// belongs to another user, or the TPM did not unseal its key.
+    Files(String),
+    /// Secret Service did not answer in this time. No call asks for a
+    /// prompt, so the provider is stuck, unless a collection locked
+    /// between a write's question and the write and its prompt waits. A [`store`](Items::store) or a
     /// [`clear`](Items::clear) that ends this way sends nothing more, but
     /// Secret Service can still act on a request it was already sent: the
     /// item is in an unknown state.
@@ -75,6 +92,9 @@ impl std::fmt::Display for Cause {
             Self::Locked(detail)
             | Self::Unreachable(detail)
             | Self::NoProvider(detail)
+            | Self::NoCollection(detail)
+            | Self::Elsewhere(detail)
+            | Self::Files(detail)
             | Self::Unsettled(detail)
             | Self::Other(detail) => f.write_str(detail),
             Self::NoAnswer(timeout) => {
@@ -84,6 +104,80 @@ impl std::fmt::Display for Cause {
                     timeout.as_secs()
                 )
             }
+        }
+    }
+}
+
+/// The store that holds an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// The user's Secret Service.
+    SecretService,
+    /// Minimal's encrypted file store, whose key the TPM seals.
+    FileStoreTpm,
+    /// Minimal's encrypted file store, whose key is in a file beside it.
+    FileStoreFile,
+}
+
+impl Place {
+    /// The name in a log line and in the proxy's published identity.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::SecretService => "secret-service",
+            Self::FileStoreTpm => "file-store-tpm",
+            Self::FileStoreFile => "file-store-file",
+        }
+    }
+
+    /// The place with this [`name`](Self::name).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::SecretService, Self::FileStoreTpm, Self::FileStoreFile]
+            .into_iter()
+            .find(|place| place.name() == name)
+    }
+
+    /// Whether the place is Minimal's encrypted file store.
+    #[must_use]
+    pub const fn is_file_store(self) -> bool {
+        !matches!(self, Self::SecretService)
+    }
+
+    /// How the store's key is held, as the words after the store's name.
+    /// Empty for Secret Service.
+    const fn key(self) -> &'static str {
+        match self {
+            Self::SecretService => "",
+            Self::FileStoreTpm => ", with its key sealed by the TPM",
+            Self::FileStoreFile => {
+                ", whose key is in a file that lets any program running as this user read every item"
+            }
+        }
+    }
+
+    /// The place as a message names it after "in" or "from", with the
+    /// directory of the encrypted file store.
+    #[must_use]
+    pub fn in_dir(self, dir: &std::path::Path) -> String {
+        match self {
+            Self::SecretService => self.to_string(),
+            place => format!(
+                "the encrypted file store in {}{}",
+                dir.display(),
+                place.key()
+            ),
+        }
+    }
+}
+
+/// The place as a message for a person names it, after "in" or "from",
+/// where the message does not know the store's directory.
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SecretService => f.write_str("Secret Service"),
+            place => write!(f, "the encrypted file store{}", place.key()),
         }
     }
 }
@@ -113,12 +207,31 @@ pub trait Items {
     /// item there that carries every one of these attributes is replaced,
     /// whatever others it carries, and the new item carries these alone.
     ///
+    /// Minimal's encrypted file store replaces only the item with these
+    /// attributes and no others
+    /// ([`FileItems`](crate::file_items::FileItems)). Every caller writes
+    /// and reads an item under one fixed set of attributes, so the two
+    /// rules replace the same item.
+    ///
     /// # Errors
     ///
     /// [`Cause::Locked`] when the default collection is locked. After
     /// [`Cause::NoAnswer`] or [`Cause::Unsettled`] the item holds the old
     /// secret or the new one.
     fn store(&self, label: &str, attributes: &[(&str, &str)], secret: &[u8]) -> Result<(), Cause>;
+
+    /// Checks that [`store`](Items::store) has somewhere to put an item
+    /// now. Writes nothing and shows no prompt. A command asks before a
+    /// person types a secret or signs in.
+    ///
+    /// # Errors
+    ///
+    /// As [`store`](Items::store) before it writes: [`Cause::NoCollection`]
+    /// when there is no default collection, and [`Cause::Locked`] when it
+    /// is locked.
+    fn writable(&self) -> Result<(), Cause> {
+        Ok(())
+    }
 
     /// Removes every item under `attributes`, and gives the count.
     ///
@@ -140,7 +253,46 @@ pub trait Items {
         attributes: &[(&str, &str)],
         key: &str,
     ) -> Result<Vec<String>, Cause>;
+
+    /// The store that holds the item under `attributes`, the one a
+    /// [`lookup`](Items::lookup) reads, or `None` when no item matches.
+    /// Reads no secret. Secret Service, unless the items are in another
+    /// store. `attributes` names at least one attribute: with none, the
+    /// answer is `None`, whatever the store holds.
+    ///
+    /// # Errors
+    ///
+    /// When the store does not answer the search.
+    fn place(&self, attributes: &[(&str, &str)]) -> Result<Option<Place>, Cause> {
+        let Some((key, _)) = attributes.first() else {
+            return Ok(None);
+        };
+        let held = self.attribute_values(attributes, key)?;
+        Ok((!held.is_empty()).then_some(Place::SecretService))
+    }
+
+    /// [`lookup`](Items::lookup), for a caller that must not take "no
+    /// item" for an answer while a store that can hold the item was not
+    /// asked. The proxy's key store is one: a key that looks missing must
+    /// not be made again while the keyring that can hold it is out of
+    /// reach.
+    ///
+    /// # Errors
+    ///
+    /// As [`lookup`](Items::lookup). Where no store holds the item and one
+    /// of them was not asked, the error is why that one was not asked.
+    fn lookup_everywhere(
+        &self,
+        attributes: &[(&str, &str)],
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, Cause> {
+        self.lookup(attributes)
+    }
 }
+
+/// What a change that Secret Service did not settle can still do, as a
+/// sentence after its cause.
+pub const SERVICE_UNSETTLED: &str =
+    "Secret Service can still make the change, or it made a part of it";
 
 /// The user's Secret Service, on the session bus. Each call makes its own
 /// connection and ends within the timeout.
@@ -264,21 +416,17 @@ impl Items for SessionItems {
     fn store(&self, label: &str, attributes: &[(&str, &str)], secret: &[u8]) -> Result<(), Cause> {
         let attributes = owned(attributes);
         self.run(async |ss| {
-            let collection = ss.get_default_collection().await.map_err(|err| match err {
-                Error::NoResult => Cause::Other("Secret Service has no default collection".into()),
-                err => sort(err),
-            })?;
-            // `CreateItem` on a locked collection answers with a prompt to
-            // unlock it, so the write asks first and never shows one.
-            if collection.is_locked().await.map_err(sort)? {
-                return Err(Cause::Locked("the default collection is locked".into()));
-            }
+            let collection = unlocked_default(ss).await?;
             collection
                 .create_item(label, borrowed(&attributes), secret, true, CONTENT_TYPE)
                 .await
                 .map(|_| ())
                 .map_err(sort_sent)
         })
+    }
+
+    fn writable(&self) -> Result<(), Cause> {
+        self.run(async |ss| unlocked_default(ss).await.map(|_| ()))
     }
 
     fn clear(&self, attributes: &[(&str, &str)]) -> Result<usize, Cause> {
@@ -303,7 +451,7 @@ impl Items for SessionItems {
                         cause
                     } else {
                         Cause::Unsettled(format!(
-                            "Secret Service removed {removed} of {matching} matching items, and then: {cause}"
+                            "Secret Service removed {removed} of {matching} matching items, and then: {cause}. {SERVICE_UNSETTLED}"
                         ))
                     });
                 }
@@ -337,6 +485,23 @@ impl Items for SessionItems {
 /// The session encrypts each secret on the bus (`EncryptionType::Dh`), and
 /// a Secret Service that refuses that is refused here. No call falls back
 /// to a session that carries secrets in the clear.
+/// The default collection, which takes a write. `CreateItem` on a locked
+/// collection answers with a prompt to unlock it, so a write refuses a
+/// collection that is locked when it asks. A collection that locks
+/// between the question and the write can still show the prompt.
+async fn unlocked_default<'a>(
+    ss: &'a SecretService<'static>,
+) -> Result<secret_service::Collection<'a>, Cause> {
+    let collection = ss.get_default_collection().await.map_err(|err| match err {
+        Error::NoResult => Cause::NoCollection("Secret Service has no default collection".into()),
+        err => sort(err),
+    })?;
+    if collection.is_locked().await.map_err(sort)? {
+        return Err(Cause::Locked("the default collection is locked".into()));
+    }
+    Ok(collection)
+}
+
 async fn connect(
     timeout: Duration,
     address: Option<&str>,
@@ -470,7 +635,7 @@ fn sort_sent(err: Error) -> Cause {
         // The deadline of the call says the same, with its time.
         cause @ Cause::NoAnswer(_) => cause,
         cause if lost => Cause::Unsettled(format!(
-            "the answer from Secret Service did not arrive: {cause}"
+            "the answer from Secret Service did not arrive: {cause}. {SERVICE_UNSETTLED}"
         )),
         cause => cause,
     }
@@ -679,6 +844,13 @@ impl Items for MemoryItems {
         match held {
             Some(at) => memory.items[at] = item,
             None => memory.items.push(item),
+        }
+        Ok(())
+    }
+
+    fn writable(&self) -> Result<(), Cause> {
+        if self.answering()?.locked {
+            return Err(Cause::Locked("the default collection is locked".into()));
         }
         Ok(())
     }
