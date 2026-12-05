@@ -1237,9 +1237,7 @@ async fn session_delta_rpc_reports_vcs_state_for_a_git_workspace() {
 /// finalize, so its tree reads against the files it was created with even
 /// though no host ever launched. Stopped and unchanged, it reads clean, and
 /// a plain `min box rm` removes it. A change made with no host, as `min box
-/// exec` makes one, reads as changed. Before the baseline moved to
-/// finalize, such a box whose tree is not a git repository answered
-/// `Unchecked`, and `min box rm` refused it without `--force`.
+/// exec` makes one, reads as changed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_delta_rpc_reads_a_never_attached_box_against_its_creation() {
     use minimald_rpc::{SessionDelta, SessionDeltaRequest, SessionDeltaResponse};

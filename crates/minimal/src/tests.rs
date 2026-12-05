@@ -11490,8 +11490,7 @@ async fn box_rm_without_force_gates_changed_files() {
     // Over a harness daemon: a box that never launched, started detached
     // and then stopped, has the record of its files from its finalize. Its
     // tree is not a git repository, and nothing in it changed. So a
-    // headless `min box rm` removes it with no `--force` (pc's run on
-    // 0.8.0-dev.818, E4).
+    // headless `min box rm` removes it with no `--force`.
     let state = tempfile::tempdir().expect("a temp minimal state dir");
     let global = GlobalArgs {
         repo_dir: None,

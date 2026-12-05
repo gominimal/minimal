@@ -140,8 +140,8 @@ pub(crate) fn effective_session_policy(
 pub(crate) const PACKAGE_CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// This session's workspace baseline for the shell-exit prompt's change
-/// detection, established once when the box is finalized (or, for a box
-/// finalized before that, before the first host launches) and reused
+/// detection, established once when the box is finalized (or, by an actor
+/// that did not finalize the box, before its first host launches) and reused
 /// across every host teardown and rebuild. Re-arming the baseline at each
 /// launch would re-snapshot an already-modified workspace when a "keep
 /// filesystem" exit is followed by a reattach, so the next exit would detect
@@ -167,7 +167,7 @@ impl fmt::Debug for WorkspaceBaseline {
     }
 }
 
-/// The baseline the box of `record` persisted at its first launch, bound to
+/// The baseline the box of `record` persisted when it was armed, bound to
 /// its tree at `root`. `None` when there is none, or it cannot be read.
 /// Unlike [`BoxActor::load_or_arm_baseline`] it never arms a fresh one, so
 /// a check of a box that is not running cannot call its changes clean.
@@ -631,11 +631,7 @@ impl BoxActor {
 
                 // The workspace baseline is armed here, once the upload and
                 // the scaffold have filled the tree and before any hook or
-                // `min box exec` can change it. Arming at the first host
-                // launch left a box started detached and never attached
-                // without one, so a plain `min box rm` of it, stopped, could
-                // not check a tree that is not a git repository. A later
-                // launch reuses this baseline.
+                // `min box exec` can change it. A later launch reuses it.
                 if matches!(self.workspace_baseline, WorkspaceBaseline::Unarmed) {
                     let workspace_root = paths_obj
                         .workspace_path()
