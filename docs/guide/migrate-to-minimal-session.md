@@ -54,7 +54,7 @@ Prior to v0.5.0, `minimal.toml` had five sections: `upstream`, `harness`, `defau
 |---|---|
 | `[upstream]` | Unchanged |
 | `[harness]` | Renamed to [`[stack]`](../concepts/stacks.md). A `minimal.toml` with `[harness]` fails to parse |
-| `[defaults]` | `profile` deprecated (see [Profiles](#profiles)) |
+| `[defaults]` | `profile` removed (see [Profiles](#profiles)) |
 | `[outputs]` | Unchanged |
 | `[tasks]` | Tasks that set `interactive = true` move to [sessions](#sessions). Non-interactive tasks (test, build) stay tasks |
 
@@ -74,12 +74,26 @@ Release 0.8 moves three spellings that a 0.7 `minimal.toml` uses:
 
 - `[session]` becomes `[defaults.session]`, and its
   `[[session.lifecycle_hooks]]` become `[[defaults.session.lifecycle_hooks]]`.
-- `state_key` and `profile` under `[defaults]` move to `[defaults.task]`. A
-  `state_key` there applies to tasks only.
+- `state_key` under `[defaults]` moves to `[defaults.task]`, where it
+  applies to tasks only.
 - `[params]` becomes `[args]`.
 
+Profiles were removed. A start or `min box spec` of an entry fails with exit
+code 3 when a table that the entry takes its settings from sets `profile`.
+List the packages a box needs in `packages` instead.
+
+Release 0.8 also renames the variable keys, in `minimal.toml` and in each
+loadout file:
+
+- `vars` becomes `env_vars` in the same table. A loadout's `[vars]` becomes
+  `[env_vars]`.
+- Each `vars_lenient` entry becomes `<name> = <value>` in `env_vars`.
+  `env_vars` refuses a name that is not POSIX-shaped, such as `A-B`, with
+  exit code 3. Rename such a variable to a POSIX-shaped name, such as `A_B`.
+  Then update each script and file that reads the old name.
+
 Release 0.8 still reads each older spelling, and prints a hint that names the
-change each time it reads one. Release 0.9.0 and later refuse each one: `min`
+change each time it reads one. A loadout's hint names the loadout file. Release 0.9.0 and later refuse each one: `min`
 exits with code 3, and `mip` exits with code 1.
 [Legacy tables](../reference/minimal-dot-toml.md#legacy) in the reference
 lists them.

@@ -47,15 +47,15 @@ These stories come from the author's description of the work. They do not come f
   verify:   cargo nextest run -p minimal unwritable_client_file_is_left_unchanged
   <!-- unwanted; the cases are a read-only file, a read-only folder and a link into a read-only place -->
 
-- **CFW-003** IF `min` cannot replace a client file THEN THE SYSTEM SHALL finish the other steps of the command and exit with their status.
+- **CFW-003** IF `min` cannot replace a client file THEN THE SYSTEM SHALL finish the other steps of the command and exit with their status, except for a command whose only purpose is the write, which SHALL fail.
   tier:     T0
   verify:   cargo nextest run -p minimal read_only_client_file_completes_command_and_succeeds
-  <!-- unwanted; a read-only file is not a failure, so the exit status comes from the rest of the command. A command can ask the person before a step that the unwritten file makes unsafe, as `min secret set` does (BEP-093), and the answer decides whether that step runs -->
+  <!-- unwanted; a read-only file is not a failure, so the exit status comes from the rest of the command. A command can ask the person before a step that the unwritten file makes unsafe, as `min secret set` does (BEP-093), and the answer decides whether that step runs. A command whose only purpose is to write the file, such as a command that sets a configuration key, has no other step to finish, so it fails and prints the lines (gominimal/arch#209) -->
 
-- **CFW-004** IF `min` cannot replace a client file THEN THE SYSTEM SHALL print on standard error the path of the file, the reason it did not change, and the lines to add.
+- **CFW-004** IF `min` cannot replace a client file THEN THE SYSTEM SHALL print on standard error the path of the file, the reason it did not change, and the lines to add or to remove.
   tier:     T0
   verify:   cargo nextest run -p minimal read_only_client_file_prints_path_and_lines_on_stderr
-  <!-- unwanted; printed text. The person learns which file to edit and what to put in it. Standard error keeps standard output clean for a script that reads it, and for `-o json` -->
+  <!-- unwanted; printed text. The person learns which file to edit and what to put in it or to take out of it. `min secret rm` prints lines to remove (BEP-053). Standard error keeps standard output clean for a script that reads it, and for `-o json` -->
 
 - **CFW-005** THE SYSTEM SHALL leave every secret value out of the lines it asks the person to add to a client file.
   tier:     T0
@@ -67,10 +67,10 @@ These stories come from the author's description of the work. They do not come f
   verify:   cargo nextest run -p minimal failed_client_file_write_completes_other_steps
   <!-- unwanted; a step that BEP-093 or BEP-096 makes conditional on an answer waits for that answer, as in CFW-003. The test covers a full disk on `min secret set`, where the item is stored only after a yes -->
 
-- **CFW-007** IF a write to a client file fails on a file that `min` can replace THEN THE SYSTEM SHALL print on standard error the path of the file and the cause, with the lines to add.
+- **CFW-007** IF a write to a client file fails on a file that `min` can replace THEN THE SYSTEM SHALL print on standard error the path of the file and the cause, with the lines to add or to remove.
   tier:     T0
   verify:   cargo nextest run -p minimal failed_client_file_write_prints_path_cause_and_lines
-  <!-- unwanted; printed text. The person learns that the setting did not save, why, and what to add -->
+  <!-- unwanted; printed text. The person learns that the setting did not save, why, and what to add or to take out -->
 
 - **CFW-008** IF a write to a client file fails on a file that `min` can replace THEN THE SYSTEM SHALL exit with a non-zero status, after the attach ends when the command attaches a shell.
   tier:     T0
@@ -108,8 +108,8 @@ These stories come from the author's description of the work. They do not come f
 
 ## Non-goals
 
-- What a remembered approval does when `min` cannot save the policy file. The approval flow that gominimal/arch#209 proposes has no requirement yet. CFW-003 and CFW-004 cover the write failure itself. A later spec adds the approval behaviour.
-- The layout of the consent table in the user policy file: [BEP-094](../24-spec-box-egress-proxy/24-spec-box-egress-proxy.md) and the open question below.
+- The approval flow itself, and what a remembered approval does when `min` cannot save the policy file. [BEP-108](../24-spec-box-egress-proxy/24-spec-box-egress-proxy.md) states both. CFW-003 and CFW-004 cover the write failure.
+- The layout of the consent table in the user policy file: [BEP-094](../24-spec-box-egress-proxy/24-spec-box-egress-proxy.md) and [BEP-106](../24-spec-box-egress-proxy/24-spec-box-egress-proxy.md).
 - Writing a project `minimal.toml` or an organization configuration. `min` never writes them: [BEP-079](../24-spec-box-egress-proxy/24-spec-box-egress-proxy.md).
 - The contents of the Cedar policy file are in [spec 32](../32-spec-cedar-user-policy/32-spec-cedar-user-policy.md). This spec covers only how `min` writes it.
 
@@ -143,4 +143,4 @@ These stories come from the author's description of the work. They do not come f
 
 ## Open questions
 
-- [NEEDS CLARIFICATION (MEDIUM): what does a remembered approval do when the user policy file refuses writes? The author ruled that the answer holds for the current run and the lines print, with no failure. The approval flow from gominimal/arch#209 must carry this as a requirement, and it has none yet.]
+None.

@@ -730,10 +730,11 @@ established for its disk/log/env/system helpers.
   element by element, only:
   - element 0, the command name, after the free-text scrub (R5.8);
   - a flag name: `--[a-z0-9][a-z0-9-]{0,31}` that the free-text scrub leaves
-    unchanged (so no token prefix), or `-X` with `X` one ASCII letter or
-    digit. For `--name=value` the name and its `=` are kept and the value
-    is judged alone by R5.7; for `-Xrest` the `-X` is kept and `rest` is
-    masked whole;
+    unchanged (so no token prefix), or `-X` with `X` one ASCII letter.
+    For `--name=value` the name and its `=` are kept and the value is
+    judged alone by R5.7; for `-Xrest` the `-X` is kept and `rest` is
+    masked whole. `-` and a digit open a number, not a flag: the element is
+    a value, kept only when R5.7 keeps it;
   - `--`, after which every element is a value;
   - a value R5.7 keeps.
 
@@ -748,10 +749,14 @@ established for its disk/log/env/system helpers.
 - **R5.7**: A value shall be kept only when it is an integer of one to three
   ASCII digits with an optional leading `-`, or exactly one of `-`,
   `true`, `false`, `yes`, `no`, `on`, `off`. Each kept shape is a
-  public set of at most 1,999 members, so a kept value tells at most 11 bits.
-  Two kept positions are not small sets and are stated as residual risk, each
-  pinned by a test so a change to it is noticed: a secret typed as a
-  lowercase flag name, and a secret typed as the command itself.
+  public set of at most 2,220 members (an integer is kept as written, leading
+  zeros included), so a kept value tells under 12 bits. A kept value is shown
+  as it is: a secret of one to three digits (a PIN after a flag) is not
+  masked. A placeholder gives its value's length, and for `-Xrest` the
+  letter `X`, so a value that opens with `-` and a letter shows that one
+  letter. Two kept positions are not small sets and are stated as residual
+  risk, each pinned by a test so a change to it is noticed: a secret typed as
+  a lowercase flag name, and a secret typed as the command itself.
 - **R5.8**: Free text — log tails, the telemetry spool, the kernel boot line,
   the panic extract, and any string in a bundle that is not an argv element —
   shall keep the list scrub (`scrub_secrets`): a header's value under a
@@ -767,7 +772,9 @@ established for its disk/log/env/system helpers.
   `timeout_secs` judged by R5.7, any other member masking the payload
   whole), and a framed `min://task/run`, whose task name is element 0 and
   whose args follow it (its cwd judged by R5.7). A bare `min://task/run
-  <task>` keeps its task name as a command. An exec id
+  <task>` keeps its task name as a command, unless the payload holds
+  whitespace: that is a command line with no boundaries, masked whole. An
+  exec id
   (`min://exec/attach`, `/output`, `/wait`) is kept when it is
   UUID-shaped. Any other form — a shell command, a package build, a check, a
   payload that does not parse — shall have its payload masked whole, and a

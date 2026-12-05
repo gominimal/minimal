@@ -72,13 +72,164 @@ pub async fn cmd_box_show(global: &GlobalArgs, args: BoxShowArgs) -> Result<(), 
             bail!("{error}")
         }
     };
+    let details = show_details(&mut client, id).await;
     tracing::info!(verb = "box show", box_id = %id, outcome = "ok", host = %host.host);
+    let home = super::list::home();
     let mut out = std::io::stdout().lock();
     match args.output {
-        None => render_box_show(&mut out, &shown, host.provider, &host.host)?,
-        Some(format) => render_box_show_as(&mut out, format, &shown, host.provider, &host.host)?,
+        None => render_box_show_with(
+            &mut out,
+            &shown,
+            &details,
+            host.provider,
+            &host.host,
+            home.as_deref(),
+        )?,
+        Some(format) => render_box_show_doc_as(
+            &mut out,
+            format,
+            &shown_box_doc_with(&shown, &details, host.provider, &host.host),
+        )?,
     }
     Ok(())
+}
+
+/// When box `id` was created: the time a UUIDv7 id holds (Karl's ruling E
+/// on gominimal/minimal#3937). `None` for an id of another version.
+pub(crate) fn box_created(id: boxes::SessionId) -> Option<chrono::DateTime<chrono::Utc>> {
+    let uuid: &uuid::Uuid = id.as_ref();
+    if uuid.get_version_num() != 7 {
+        return None;
+    }
+    let (secs, nanos) = uuid.get_timestamp()?.to_unix();
+    chrono::DateTime::from_timestamp(i64::try_from(secs).ok()?, nanos)
+}
+
+/// What `min box show` reads beside the record (gominimal/minimal#3937):
+/// the box's ports and whether the host stores its spec. A read that fails
+/// leaves its part `None`, and the text shows `-` for it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ShowDetails {
+    /// The ports the box declared, then the ports it published at runtime,
+    /// each from the read that worked. `None` when neither read worked.
+    pub(crate) ports: Option<Vec<ShownPort>>,
+    /// The box's policy could not be read, so `ports` holds no declared
+    /// port.
+    pub(crate) declared_unread: bool,
+    /// The runtime ports could not be read, so `ports` holds no runtime
+    /// port.
+    pub(crate) runtime_unread: bool,
+    /// Whether the host stores the spec the box was created with. `None`
+    /// when the host did not answer.
+    pub(crate) spec_stored: Option<bool>,
+}
+
+/// One port of a box as `min box show` shows it: the host side, the port
+/// in the box, and whether the box published it at runtime (NET-044) or
+/// declared it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ShownPort {
+    pub(crate) proto: String,
+    /// `:<port>` for a declared mapping, the bound address for a runtime one.
+    pub(crate) host: String,
+    pub(crate) box_port: u16,
+    pub(crate) runtime: bool,
+}
+
+impl std::fmt::Display for ShownPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {} → :{}", self.proto, self.host, self.box_port)?;
+        if self.runtime {
+            write!(f, " (runtime)")?;
+        }
+        Ok(())
+    }
+}
+
+/// Reads [`ShowDetails`] for box `id`. Each read that fails goes to the log
+/// and leaves its part unknown; the record still shows.
+async fn show_details(client: &mut client::Client, id: boxes::SessionId) -> ShowDetails {
+    use minimald_rpc::{
+        Errorable, GetBoxSpec, GetBoxSpecRequest, GetEffectiveSessionPolicy,
+        GetEffectiveSessionPolicyRequest, GetLiveIngress, GetLiveIngressRequest,
+    };
+    let declared = match client
+        .oneshot_rpc::<GetEffectiveSessionPolicy>(GetEffectiveSessionPolicyRequest::Id(id))
+        .await
+    {
+        Ok(Errorable::Ok(policy)) => Some(
+            policy
+                .ingress
+                .map(|ingress| ingress.port_mappings)
+                .unwrap_or_default(),
+        ),
+        Ok(Errorable::Err { error }) => {
+            tracing::info!(verb = "box show", box_id = %id, "policy not read: {error}");
+            None
+        }
+        Err(error) => {
+            tracing::info!(verb = "box show", box_id = %id, "policy not read: {error:#}");
+            None
+        }
+    };
+    let live = match client
+        .oneshot_rpc::<GetLiveIngress>(GetLiveIngressRequest::Id(id))
+        .await
+    {
+        Ok(Errorable::Ok(live)) => Some(live),
+        Ok(Errorable::Err { error }) => {
+            tracing::info!(verb = "box show", box_id = %id, "runtime ports not read: {error}");
+            None
+        }
+        Err(error) => {
+            tracing::info!(verb = "box show", box_id = %id, "runtime ports not read: {error:#}");
+            None
+        }
+    };
+    let spec_stored = match client
+        .oneshot_rpc::<GetBoxSpec>(GetBoxSpecRequest { id })
+        .await
+    {
+        Ok(Errorable::Ok(reply)) => Some(reply.spec.is_some()),
+        Ok(Errorable::Err { error }) => {
+            tracing::info!(verb = "box show", box_id = %id, "spec not read: {error}");
+            None
+        }
+        Err(error) => {
+            tracing::info!(verb = "box show", box_id = %id, "spec not read: {error:#}");
+            None
+        }
+    };
+    let (declared_unread, runtime_unread) = (declared.is_none(), live.is_none());
+    // Each read that worked gives its ports, so a failed policy read keeps
+    // the runtime ports and the reverse (each flag says which one failed).
+    let ports = (!declared_unread || !runtime_unread).then(|| {
+        let declared = declared
+            .unwrap_or_default()
+            .into_iter()
+            .map(|mapping| ShownPort {
+                proto: mapping.proto.to_string(),
+                host: format!(":{}", mapping.external_port),
+                box_port: mapping.internal_port,
+                runtime: false,
+            });
+        let live = live
+            .unwrap_or_default()
+            .into_iter()
+            .map(|mapping| ShownPort {
+                proto: mapping.proto.to_string(),
+                host: mapping.local,
+                box_port: mapping.internal_port,
+                runtime: true,
+            });
+        declared.chain(live).collect()
+    });
+    ShowDetails {
+        ports,
+        declared_unread,
+        runtime_unread,
+        spec_stored,
+    }
 }
 
 /// One box as `min box show -o` writes it (BCLI-033): the `min/v1/box`
@@ -105,6 +256,25 @@ pub(crate) struct ShownBoxDoc {
     identity: &'static str,
     provider: String,
     host: String,
+    /// gominimal/minimal#3937: the box's address, egress posture and
+    /// enforcement, as `min box list -o json` names them.
+    loopback_address: Option<String>,
+    egress_posture: Option<serde_json_lenient::Value>,
+    host_ip_enforcement: Option<serde_json_lenient::Value>,
+    /// The declared and runtime ports, `null` when the host gave neither.
+    /// A read that failed leaves the other's ports and sets its flag,
+    /// `declared_ports_unread` or `runtime_ports_unread`.
+    ports: Option<Vec<ShownPort>>,
+    declared_ports_unread: bool,
+    runtime_ports_unread: bool,
+    /// Whether the host stores the box's spec, which `min box spec <BOX>`
+    /// prints. `null` when the host did not answer.
+    spec_stored: Option<bool>,
+    /// When the box was created, from its id, and its last terminal
+    /// activity, both RFC 3339 UTC, and its terminal's title (ruling E).
+    created: Option<String>,
+    last_activity: Option<String>,
+    title: Option<String>,
     execs: Vec<ShownExecDoc>,
 }
 
@@ -138,15 +308,46 @@ fn identity_word(identity: &minimald_rpc::BoxIdentity) -> &'static str {
 }
 
 /// The document `min box show -o` writes for `shown`, on `host` of
-/// `provider`.
+/// `provider`, with nothing read beside the record.
+#[cfg(test)]
 pub(crate) fn shown_box_doc(
     shown: &minimald_rpc::ShowBoxResponse,
     provider: &str,
     host: &str,
 ) -> ShownBoxDoc {
+    shown_box_doc_with(shown, &ShowDetails::default(), provider, host)
+}
+
+/// [`shown_box_doc`] with the `details` read beside the record.
+pub(crate) fn shown_box_doc_with(
+    shown: &minimald_rpc::ShowBoxResponse,
+    details: &ShowDetails,
+    provider: &str,
+    host: &str,
+) -> ShownBoxDoc {
     use crate::output::ObjectType;
     let record = &shown.record;
+    let network = record.network.as_ref();
     ShownBoxDoc {
+        loopback_address: network
+            .and_then(|network| network.loopback_address)
+            .map(|address| address.to_string()),
+        egress_posture: network
+            .and_then(|network| network.egress_posture)
+            .and_then(|posture| serde_json_lenient::to_value(posture).ok()),
+        host_ip_enforcement: record
+            .host_ip_enforcement
+            .and_then(|enforcement| serde_json_lenient::to_value(enforcement).ok()),
+        ports: details.ports.clone(),
+        declared_ports_unread: details.declared_unread,
+        runtime_ports_unread: details.runtime_unread,
+        spec_stored: details.spec_stored,
+        created: box_created(record.box_id)
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        last_activity: record
+            .last_activity
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        title: record.title.clone(),
         schema: ObjectType::Box.schema(),
         id: record.box_id.to_string(),
         name: record.name.clone(),
@@ -183,6 +384,7 @@ pub(crate) fn shown_box_doc(
 /// # Errors
 ///
 /// Fails when the document does not encode or `out` fails.
+#[cfg(test)]
 pub(crate) fn render_box_show_as(
     out: &mut impl std::io::Write,
     format: BoxShowOutputFormat,
@@ -190,7 +392,19 @@ pub(crate) fn render_box_show_as(
     provider: &str,
     host: &str,
 ) -> std::io::Result<()> {
-    let doc = shown_box_doc(shown, provider, host);
+    render_box_show_doc_as(out, format, &shown_box_doc(shown, provider, host))
+}
+
+/// Writes `doc` in `format`, as [`render_box_show_as`] describes.
+///
+/// # Errors
+///
+/// Fails when the document does not encode or `out` fails.
+pub(crate) fn render_box_show_doc_as(
+    out: &mut impl std::io::Write,
+    format: BoxShowOutputFormat,
+    doc: &ShownBoxDoc,
+) -> std::io::Result<()> {
     match format {
         BoxShowOutputFormat::Json => {
             serde_json_lenient::to_writer_pretty(&mut *out, &doc)?;
@@ -486,6 +700,7 @@ pub(crate) fn render_box_network(
             &facts.unaudited_listen_ports,
             facts.audit_log.as_deref(),
         )?;
+        write_refused_names(out, &facts.refused_names, facts.refused_names_not_kept)?;
     }
     out.flush().context("Failed to write policy")?;
     Ok(())
@@ -556,11 +771,25 @@ pub(crate) const SPEC_NOT_STORED: &str = "not stored (created before Minimal 0.8
 /// says it has no stored spec. A `Live execs:` block follows when the box
 /// runs execs, with one row for each: its exec id, `tty`, `detached` or
 /// `attached`, and its command.
+#[cfg(test)]
 pub(crate) fn render_box_show(
     out: &mut impl std::io::Write,
     shown: &minimald_rpc::ShowBoxResponse,
     provider: &str,
     host: &str,
+) -> std::io::Result<()> {
+    render_box_show_with(out, shown, &ShowDetails::default(), provider, host, None)
+}
+
+/// [`render_box_show`] with the `details` read beside the record, and the
+/// project root under `home` written from `~` (gominimal/minimal#3937).
+pub(crate) fn render_box_show_with(
+    out: &mut impl std::io::Write,
+    shown: &minimald_rpc::ShowBoxResponse,
+    details: &ShowDetails,
+    provider: &str,
+    host: &str,
+    home: Option<&camino::Utf8Path>,
 ) -> std::io::Result<()> {
     let record = &shown.record;
     let or_none = |value: Option<String>| value.unwrap_or_else(|| NO_VALUE.to_string());
@@ -575,17 +804,10 @@ pub(crate) fn render_box_show(
             "Parent",
             or_none(record.parent.map(|parent| parent.to_string())),
         ),
-        ("Project name", or_none(record.project_name.clone())),
-        (
-            "Project",
-            or_none(record.project_root.as_ref().map(|root| root.to_string())),
-        ),
+        // gominimal/minimal#3937: the project as the listing shows it.
+        ("Project", super::list::project_cell(record, home)),
+        ("State", record.state.clone()),
     ];
-    // #3936: a box that a release before 0.8 created has no stored spec.
-    if shown.created_before_0_8 {
-        lines.push(("Spec", SPEC_NOT_STORED.to_string()));
-    }
-    lines.push(("State", record.state.clone()));
     if matches!(record.state.as_str(), "stopped" | "exited") {
         lines.push(("Reason", or_none(record.reason.clone())));
         lines.push((
@@ -597,12 +819,71 @@ pub(crate) fn render_box_show(
         // only for a stopped or exited box, and `-` means it did not.
         lines.push(("Disk", or_none(shown.disk_bytes.map(format_disk))));
     }
+    // gominimal/minimal#3937 (ruling E): when the box was created, from
+    // its id, and its terminal's last activity and title, in local time as
+    // `min box list -o wide` shows the activity.
+    lines.push((
+        "Created",
+        or_none(box_created(record.box_id).map(super::list::last_activity_cell)),
+    ));
+    lines.push((
+        "Last activity",
+        or_none(record.last_activity.map(super::list::last_activity_cell)),
+    ));
+    // A program in the box sets the title, so its control characters are
+    // escaped before they reach this terminal.
+    lines.push((
+        "Title",
+        or_none(
+            record
+                .title
+                .as_deref()
+                .map(|title| crate::cmd::box_audit::printable(title).into_owned()),
+        ),
+    ));
+    // gominimal/minimal#3937: where the box answers, what it may reach,
+    // its ports, and whether `min box spec` can show its stored spec.
+    let network = record.network.as_ref();
+    lines.push((
+        "Address",
+        or_none(
+            network
+                .and_then(|network| network.loopback_address)
+                .map(|address| address.to_string()),
+        ),
+    ));
+    lines.push((
+        "Egress",
+        super::policy::egress_posture_cell(
+            network.and_then(|network| network.egress_posture),
+            record.host_ip_enforcement,
+        ),
+    ));
+    lines.push(("Ports", ports_line(details)));
+    lines.push((
+        "Spec",
+        // #3936: a box that a release before 0.8 created has no stored
+        // spec, and the line says why.
+        match details.spec_stored {
+            _ if shown.created_before_0_8 => SPEC_NOT_STORED.to_string(),
+            Some(true) => format!("stored; run `min box spec {}` to see it", record.box_id),
+            Some(false) => "none stored".to_string(),
+            None => NO_VALUE.to_string(),
+        },
+    ));
     lines.push(("Identity", identity.to_string()));
     lines.push(("Provider", provider.to_string()));
     lines.push(("Host", host.to_string()));
+    // The values line up after the longest label and its colon.
+    let width = lines
+        .iter()
+        .map(|(label, _)| label.len())
+        .max()
+        .unwrap_or(0)
+        + 1;
     for (label, value) in lines {
         let label = format!("{label}:");
-        writeln!(out, "{label:<13} {value}")?;
+        writeln!(out, "{label:<width$} {value}")?;
     }
     // BCLI-067: one row for each live exec, with its id, whether it holds a
     // terminal, and its command.
@@ -615,6 +896,32 @@ pub(crate) fn render_box_show(
         }
     }
     write_build_boxes(out, &record.build_boxes)
+}
+
+/// The `Ports` line of `min box show`: each declared port, then each port
+/// published at runtime, or `none`. `-` when the host gave neither. When
+/// one read failed, the line says which after the ports the other gave.
+fn ports_line(details: &ShowDetails) -> String {
+    let mut line = match &details.ports {
+        // No port is known, and a read that failed may hold some, so the
+        // line cannot say the box has none. The notes below say which read
+        // failed: both, when neither worked.
+        None => NO_VALUE.to_string(),
+        Some(ports) if ports.is_empty() && details.declared_unread => NO_VALUE.to_string(),
+        Some(ports) if ports.is_empty() => "none".to_string(),
+        Some(ports) => ports
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    if details.declared_unread {
+        line.push_str(" (the declared ports could not be read)");
+    }
+    if details.runtime_unread {
+        line.push_str(" (the ports published at runtime could not be read)");
+    }
+    line
 }
 
 /// What one build box may reach, in a person's words (NET-171).
@@ -789,6 +1096,193 @@ mod build_box_tests {
         let mut none = Vec::new();
         write_build_boxes(&mut none, &[]).unwrap();
         assert!(none.is_empty());
+    }
+
+    /// gominimal/minimal#3937: `min box show` names the box's address,
+    /// egress and ports, and whether its spec is stored, and its Project line
+    /// reads as the listing's.
+    #[test]
+    fn box_show_names_address_egress_ports_and_spec() {
+        let mut record: minimald_rpc::BoxListingEntry =
+            serde_json_lenient::from_value(serde_json_lenient::json!({
+                "box_id": "0199e0a0-0000-7000-8000-000000000001",
+                "name": "web",
+                "box_type": "session",
+                "state": "running",
+                "project_root": "/home/dev/src/webapp",
+                "project_name": "webapp",
+            }))
+            .expect("a listing entry");
+        record.network = Some(minimald_rpc::BoxNetworkFacts {
+            loopback_address: Some(std::net::Ipv4Addr::new(127, 0, 64, 2)),
+            egress_posture: Some(minimald_rpc::EgressPosture::DeclaredRules),
+            at_fallback: Some(false),
+        });
+        let active = chrono::DateTime::parse_from_rfc3339("2026-12-02T21:30:05Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        record.last_activity = Some(active);
+        record.title = Some("vim notes.md".to_string());
+        let created = box_created(record.box_id).expect("a UUIDv7 id");
+        let shown: minimald_rpc::ShowBoxResponse = serde_json_lenient::from_value(
+            serde_json_lenient::json!({ "record": record, "identity": { "kind": "none" } }),
+        )
+        .expect("a show reply");
+        let port = |host: &str, box_port, runtime| ShownPort {
+            proto: "tcp".to_string(),
+            host: host.to_string(),
+            box_port,
+            runtime,
+        };
+        let details = ShowDetails {
+            ports: Some(vec![
+                port(":3000", 3000, false),
+                port("127.0.64.2:8080", 8080, true),
+            ]),
+            declared_unread: false,
+            runtime_unread: false,
+            spec_stored: Some(true),
+        };
+        let render = |details: &ShowDetails| {
+            let mut out = Vec::new();
+            render_box_show_with(
+                &mut out,
+                &shown,
+                details,
+                "local",
+                "local0",
+                Some(camino::Utf8Path::new("/home/dev")),
+            )
+            .unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let text = render(&details);
+        for line in [
+            "Project:       webapp (~/src/webapp)\n".to_string(),
+            format!(
+                "Created:       {}\n",
+                super::super::list::last_activity_cell(created)
+            ),
+            format!(
+                "Last activity: {}\n",
+                super::super::list::last_activity_cell(active)
+            ),
+            "Title:         vim notes.md\n".to_string(),
+            "Address:       127.0.64.2\n".to_string(),
+            "Egress:        declared rules\n".to_string(),
+            "Ports:         tcp :3000 → :3000, tcp 127.0.64.2:8080 → :8080 (runtime)\n"
+                .to_string(),
+            "Spec:          stored; run `min box spec 0199e0a0-0000-7000-8000-000000000001` to see it\n"
+                .to_string(),
+        ] {
+            assert!(text.contains(line.as_str()), "{line:?} in:\n{text}");
+        }
+        // A box with no ports says none, and one whose runtime ports could
+        // not be read says so after the declared ones. A host that gave no
+        // policy or no spec answer shows `-`.
+        let text = render(&ShowDetails {
+            ports: Some(Vec::new()),
+            declared_unread: false,
+            runtime_unread: false,
+            spec_stored: Some(false),
+        });
+        assert!(text.contains("Ports:         none\n"), "{text}");
+        assert!(text.contains("Spec:          none stored\n"), "{text}");
+        let text = render(&ShowDetails {
+            ports: Some(vec![port(":3000", 3000, false)]),
+            declared_unread: false,
+            runtime_unread: true,
+            spec_stored: None,
+        });
+        assert!(
+            text.contains(
+                "Ports:         tcp :3000 → :3000 (the ports published at runtime could not be read)\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("Spec:          -\n"), "{text}");
+        // A failed policy read keeps the runtime ports and says which read
+        // failed, in the text and in the document.
+        let declared_failed = ShowDetails {
+            ports: Some(vec![port("127.0.64.2:8080", 8080, true)]),
+            declared_unread: true,
+            runtime_unread: false,
+            spec_stored: Some(true),
+        };
+        let text = render(&declared_failed);
+        assert!(
+            text.contains(
+                "Ports:         tcp 127.0.64.2:8080 → :8080 (runtime) (the declared ports could not be read)\n"
+            ),
+            "{text}"
+        );
+        let doc = serde_json_lenient::to_value(shown_box_doc_with(
+            &shown,
+            &declared_failed,
+            "local",
+            "local0",
+        ))
+        .unwrap();
+        assert_eq!(doc["ports"][0]["host"], "127.0.64.2:8080");
+        assert_eq!(doc["declared_ports_unread"], true);
+        assert_eq!(doc["runtime_ports_unread"], false);
+        assert!(render(&ShowDetails::default()).contains("Ports:         -\n"));
+        // Both reads failed: the line keeps both notes after `-`.
+        let both_failed = ShowDetails {
+            ports: None,
+            declared_unread: true,
+            runtime_unread: true,
+            spec_stored: Some(true),
+        };
+        assert!(
+            render(&both_failed).contains(
+                "Ports:         - (the declared ports could not be read) (the ports published at \
+                 runtime could not be read)\n"
+            ),
+            "{}",
+            render(&both_failed)
+        );
+        // With the declared read failed and no runtime port, the box may
+        // still declare ports, so the line does not say `none`.
+        let nothing_known = ShowDetails {
+            ports: Some(Vec::new()),
+            declared_unread: true,
+            runtime_unread: false,
+            spec_stored: Some(true),
+        };
+        assert!(
+            render(&nothing_known)
+                .contains("Ports:         - (the declared ports could not be read)\n"),
+            "{}",
+            render(&nothing_known)
+        );
+
+        // The document carries the same facts.
+        let doc =
+            serde_json_lenient::to_value(shown_box_doc_with(&shown, &details, "local", "local0"))
+                .unwrap();
+        assert_eq!(doc["loopback_address"], "127.0.64.2");
+        assert_eq!(doc["spec_stored"], true);
+        assert_eq!(doc["ports"][1]["host"], "127.0.64.2:8080");
+        assert_eq!(doc["ports"][1]["runtime"], true);
+        assert_eq!(
+            doc["created"],
+            created.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        );
+        assert_eq!(doc["last_activity"], "2026-12-02T21:30:05Z");
+        assert_eq!(doc["title"], "vim notes.md");
+        // A UUIDv7 id holds its creation time: 0x0199e0a00000 ms.
+        assert_eq!(created.timestamp_millis(), 0x0199_e0a0_0000);
+
+        // A program in the box sets the title, so the text escapes its
+        // control characters: no escape sequence reaches the terminal.
+        let mut hostile = shown.clone();
+        hostile.record.title = Some("vim\u{1b}[2J\u{1b}]0;owned\u{7}".to_string());
+        let mut out = Vec::new();
+        render_box_show_with(&mut out, &hostile, &details, "local", "local0", None).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(text.contains("Title:         vim\\u{1b}[2J"), "{text}");
     }
 }
 

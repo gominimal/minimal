@@ -4,8 +4,8 @@
 //! layout moves:
 //!
 //! - a top-level `[session]` table, now `[defaults.session]` (BOX-050);
-//! - `state_key` and `profile` under top-level `[defaults]`, now under
-//!   `[defaults.task]` (BOX-051);
+//! - `state_key` under top-level `[defaults]`, now under `[defaults.task]`
+//!   (BOX-051);
 //! - a top-level `[params]` parameter schema, now `[args]` (BOX-052).
 //!
 //! Releases before [`REFUSING_RELEASE`] read each one as its new location and
@@ -17,9 +17,19 @@
 //! the Box Spec layout, for the entry expansion. [`settle`] does the same
 //! for a loaded [`File`], whose fields keep the old layout, so the new
 //! spellings that the hints name work on this release too.
+//!
+//! 0.7 set variables with a `vars` table and a `vars_lenient` array, in a
+//! layer of `minimal.toml` and at the top level of a loadout file. 0.8 sets
+//! them in one `env_vars` table (BOX-205). In the same window, 0.8 reads
+//! each of the old keys as `env_vars` and gives one hint each time it reads
+//! one, which names the file and the table (BOX-206, owner ruling
+//! 2026-12-03, gominimal/minimal#3971). [`fold_var_keys`] does that for a
+//! raw `minimal.toml` document, and [`settle_loadout`] for a loadout.
 
 use std::fmt;
 use std::path::Path;
+
+use boxes::core::loadout::{LegacyVarKey, Loadout};
 
 use crate::{Error, File, Session};
 
@@ -39,11 +49,20 @@ pub fn this_release() -> &'static str {
 pub enum LegacyTable {
     /// A top-level `[session]` table (BOX-050).
     Session,
-    /// `state_key` or `profile`, or both, under top-level `[defaults]`
-    /// (BOX-051).
-    DefaultsTaskKeys { state_key: bool, profile: bool },
+    /// `state_key` under top-level `[defaults]` (BOX-051). A `profile`
+    /// there is not read: the expansion refuses it (#4038).
+    DefaultsStateKey,
     /// A top-level `[params]` parameter schema (BOX-052).
     Params,
+    /// `vars` or `vars_lenient`, the variable keys of 0.7, in a layer of
+    /// `minimal.toml` or at the top level of a loadout file (BOX-206).
+    /// Carries the key, the table that sets it (`None` for a loadout file)
+    /// and the file, as a message names them.
+    VarKey {
+        key: LegacyVarKey,
+        table: Option<String>,
+        file: String,
+    },
 }
 
 impl LegacyTable {
@@ -52,22 +71,35 @@ impl LegacyTable {
     pub fn what(&self) -> String {
         match self {
             LegacyTable::Session => "the `[session]` table".to_owned(),
-            LegacyTable::DefaultsTaskKeys { .. } => {
-                format!("{} under `[defaults]`", self.keys())
-            }
+            LegacyTable::DefaultsStateKey => "`state_key` under `[defaults]`".to_owned(),
             LegacyTable::Params => "the `[params]` table".to_owned(),
+            LegacyTable::VarKey {
+                key,
+                table: Some(table),
+                ..
+            } => format!("`{}` in {table}", key.key()),
+            LegacyTable::VarKey {
+                key, table: None, ..
+            } => format!("`{}`", key.key()),
         }
     }
 
-    /// The keys of [`LegacyTable::DefaultsTaskKeys`], as the text names them.
-    fn keys(&self) -> &'static str {
+    /// Whether the legacy table is in the project's `minimal.toml`. A
+    /// loadout file's variable key is not.
+    #[must_use]
+    pub fn is_in_project_file(&self) -> bool {
+        !matches!(self, LegacyTable::VarKey { table: None, .. })
+    }
+
+    /// The file that carries the legacy key, as a message names it, when it
+    /// is not `minimal.toml`.
+    #[must_use]
+    pub fn other_file(&self) -> Option<&str> {
         match self {
-            LegacyTable::DefaultsTaskKeys {
-                state_key: true,
-                profile: true,
-            } => "`state_key` and `profile`",
-            LegacyTable::DefaultsTaskKeys { profile: true, .. } => "`profile`",
-            _ => "`state_key`",
+            LegacyTable::VarKey {
+                table: None, file, ..
+            } => Some(file),
+            _ => None,
         }
     }
 
@@ -83,28 +115,32 @@ impl LegacyTable {
                 "Rename `[session]` to `[defaults.session]` in minimal.toml. \
                  Release {refusing} and later refuse `[session]`."
             ),
-            LegacyTable::DefaultsTaskKeys { state_key, profile } => {
-                let keys = self.keys();
-                let them = if *state_key && *profile {
-                    "these keys"
-                } else {
-                    "it"
-                };
-                let deprecated = if *profile {
-                    " `profile` is deprecated."
-                } else {
-                    ""
-                };
-                format!(
-                    "Move {keys} from `[defaults]` to `[defaults.task]` in \
-                     minimal.toml.{deprecated} Release {refusing} and later refuse \
-                     {them} under `[defaults]`."
-                )
-            }
+            LegacyTable::DefaultsStateKey => format!(
+                "Move `state_key` from `[defaults]` to `[defaults.task]` in \
+                 minimal.toml. Release {refusing} and later refuse it under \
+                 `[defaults]`."
+            ),
             LegacyTable::Params => format!(
                 "Rename `[params]` to `[args]` in minimal.toml. \
                  Release {refusing} and later refuse `[params]`."
             ),
+            LegacyTable::VarKey { key, table, file } => {
+                let place = match table {
+                    Some(table) => format!("{table} in {file}"),
+                    None => file.clone(),
+                };
+                match key {
+                    LegacyVarKey::Vars => format!(
+                        "Rename `vars` to `env_vars` in {place}. \
+                         Release {refusing} and later refuse `vars`."
+                    ),
+                    LegacyVarKey::VarsLenient => format!(
+                        "Move each `vars_lenient` entry to `env_vars` as \
+                         `<name> = <value>` in {place}. Release {refusing} and \
+                         later refuse `vars_lenient`."
+                    ),
+                }
+            }
         }
     }
 }
@@ -188,8 +224,9 @@ fn merge_under(old: toml::Table, new: &mut toml::Table) {
 
 /// Rewrites a raw `minimal.toml` document to the Box Spec layout, for the
 /// entry expansion: `[session]` becomes `[defaults.session]`, `state_key`
-/// and `profile` under `[defaults]` move to `[defaults.task]`, and
-/// `[params]` becomes `[args]`. A task entry's own `args` is not touched.
+/// under `[defaults]` moves to `[defaults.task]`, and `[params]` becomes
+/// `[args]`. A `profile` under `[defaults]` stays there, where the
+/// expansion refuses it with a hint (#4038). A task entry's own `args` is not touched.
 ///
 /// Returns one [`LegacyTable`] for each legacy table it read. The caller
 /// prints each one, on every read.
@@ -210,36 +247,18 @@ pub fn canonicalize(doc: &mut toml::Table, release: &str) -> Result<Vec<LegacyTa
             .and_then(|d| d.get(k))
             .is_some_and(|v| !v.is_table())
     };
-    let (state_key, profile) = (is_key("state_key"), is_key("profile"));
-    if state_key || profile {
-        found.push(LegacyTable::DefaultsTaskKeys { state_key, profile });
+    let state_key = is_key("state_key");
+    if state_key {
+        found.push(LegacyTable::DefaultsStateKey);
     }
     let params = matches!(doc.get("params"), Some(toml::Value::Table(_)));
     if params {
         found.push(LegacyTable::Params);
     }
     admit(&found, release, None)?;
-    // BOX-206: a legacy `[session]` that still sets `vars` or
-    // `vars_lenient` is refused under its own name, before it moves.
-    if let Some(toml::Value::Table(old)) = doc.get("session")
-        && let Some(key) = crate::expand::RETIRED_VAR_KEYS
-            .iter()
-            .find(|k| old.contains_key(**k))
-    {
-        tracing::debug!(
-            rule = "BOX-206",
-            key = *key,
-            table = "[session]",
-            file = crate::MFILE_NAME,
-            "a legacy [session] table sets a retired variable key"
-        );
-        return Err(Error::RetiredVarKey {
-            key: (*key).to_owned(),
-            table: Some("`[session]`".to_owned()),
-            file: crate::MFILE_NAME.to_owned(),
-            in_project_file: true,
-        });
-    }
+    // BOX-206: each layer's `vars` and `vars_lenient` read as its
+    // `env_vars`, a legacy `[session]`'s before it moves.
+    found.extend(fold_var_keys(doc, release, None)?);
 
     if session && let Some(toml::Value::Table(old)) = doc.remove("session") {
         let defaults = doc
@@ -254,13 +273,8 @@ pub fn canonicalize(doc: &mut toml::Table, release: &str) -> Result<Vec<LegacyTa
             }
         }
     }
-    if let Some(toml::Value::Table(defaults)) = doc.get_mut("defaults") {
-        if state_key {
-            move_under(defaults, "state_key", "task");
-        }
-        if profile {
-            move_under(defaults, "profile", "task");
-        }
+    if state_key && let Some(toml::Value::Table(defaults)) = doc.get_mut("defaults") {
+        move_under(defaults, "state_key", "task");
     }
     if params && let Some(toml::Value::Table(old)) = doc.remove("params") {
         let new = doc
@@ -297,10 +311,10 @@ pub(crate) fn settle(
     if file.session.is_some() {
         found.push(LegacyTable::Session);
     }
-    let state_key = file.defaults.state_key.is_some();
-    let profile = file.defaults.profile.is_some();
-    if state_key || profile {
-        found.push(LegacyTable::DefaultsTaskKeys { state_key, profile });
+    // A `profile` under `[defaults]` is not a legacy spelling: the
+    // expansion refuses it with a hint (#4038), and a load warns of it.
+    if file.defaults.state_key.is_some() {
+        found.push(LegacyTable::DefaultsStateKey);
     }
     if file.params.is_some() {
         found.push(LegacyTable::Params);
@@ -347,6 +361,297 @@ pub(crate) fn settle(
         }
     }
     Ok(found)
+}
+
+/// Reads the 0.7 variable keys of a loaded loadout, `vars` and
+/// `vars_lenient`, into its `env_vars`, as [`fold_var_keys`] reads them in
+/// `minimal.toml` (BOX-206, gominimal/minimal#3971).
+///
+/// Returns one [`LegacyTable`] for each key it read. Each one's hint names
+/// the loadout file. The caller prints each one, on every read.
+///
+/// # Errors
+///
+/// [`Error::LegacyTable`] when the loadout carries a legacy key and
+/// `release` is [`REFUSING_RELEASE`] or later. [`Error::VarSetTwice`] when
+/// two of its variable tables set one name to two different values. Both
+/// exit 3.
+pub fn settle_loadout(loadout: &mut Loadout, release: &str) -> Result<Vec<LegacyTable>, Error> {
+    let file = match loadout.path() {
+        Some(path) => format!("the loadout file {}", path.display()),
+        None => format!("the loadout `{}`", loadout.name()),
+    };
+    let found: Vec<LegacyTable> = loadout
+        .legacy_var_keys()
+        .into_iter()
+        .map(|key| LegacyTable::VarKey {
+            key,
+            table: None,
+            file: file.clone(),
+        })
+        .collect();
+    admit(&found, release, loadout.path())?;
+    loadout
+        .read_legacy_var_keys()
+        .map_err(|twice| set_twice(twice.name, twice.first, twice.second, None, &file))?;
+    Ok(found)
+}
+
+/// The refusal of a variable that two variable tables of one layer set to
+/// two different values. `first` is `None` for `env_vars`.
+fn set_twice(
+    name: String,
+    first: Option<LegacyVarKey>,
+    second: LegacyVarKey,
+    table: Option<&str>,
+    file: &str,
+) -> Error {
+    tracing::debug!(
+        rule = "BOX-206",
+        variable = %name,
+        table = ?table,
+        file = %file,
+        "a layer sets one variable twice with two values"
+    );
+    Error::VarSetTwice {
+        name,
+        table: table.map(str::to_owned),
+        file: file.to_owned(),
+        first: first.map_or(crate::expand::ENV_VARS_KEY, LegacyVarKey::key),
+        second: second.key(),
+    }
+}
+
+/// The 0.7 variable keys that `layer` sets, in key order. A key that names
+/// one of `types`, the project Box Types declared in the file, with a table
+/// is not one: under `[defaults]` it is that type's `[defaults.<type>]`
+/// table, as the expansion reads it. 0.7 had no project Box Types and no
+/// variables under `[defaults]`, so no 0.7 file means the legacy key there.
+fn layer_var_keys(layer: &toml::Table, types: &[String]) -> Vec<LegacyVarKey> {
+    [LegacyVarKey::Vars, LegacyVarKey::VarsLenient]
+        .into_iter()
+        .filter(|key| layer.contains_key(key.key()) && !names_type_table(layer, key.key(), types))
+        .collect()
+}
+
+/// Whether `key` of `layer` is the defaults table of one of `types`.
+fn names_type_table(layer: &toml::Table, key: &str, types: &[String]) -> bool {
+    types.iter().any(|t| t == key) && layer.get(key).is_some_and(toml::Value::is_table)
+}
+
+/// The project Box Types that `doc` declares, by name.
+fn project_types(doc: &toml::Table) -> Vec<String> {
+    doc.get(crate::box_types::BOX_TYPES_TABLE)
+        .and_then(toml::Value::as_table)
+        .map(|t| t.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// The tables of a raw `minimal.toml` that are layers of an expansion and
+/// can carry `vars` or `vars_lenient` (BOX-206): a legacy `[session]`,
+/// `[defaults]`, `[defaults.<type>]`, the `defaults` of each
+/// `[box_types.<name>]`, and each entry. Each comes with its path in the
+/// document and its label, as a message names it.
+fn layer_tables(doc: &toml::Table) -> Vec<(Vec<String>, String)> {
+    let path = |keys: &[&str]| keys.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>();
+    let is_table = |v: &toml::Value| v.is_table();
+    let mut tables = Vec::new();
+    if doc.get("session").is_some_and(is_table) {
+        tables.push((path(&["session"]), "`[session]`".to_owned()));
+    }
+    let box_types = doc
+        .get(crate::box_types::BOX_TYPES_TABLE)
+        .and_then(toml::Value::as_table);
+    if let Some(defaults) = doc.get("defaults").and_then(toml::Value::as_table) {
+        tables.push((path(&["defaults"]), "`[defaults]`".to_owned()));
+        for (key, value) in defaults {
+            let type_name = crate::expand::BUILTIN_BOX_TYPES.contains(&key.as_str())
+                || box_types.is_some_and(|t| t.contains_key(key));
+            if type_name && value.is_table() {
+                tables.push((
+                    path(&["defaults", key]),
+                    format!("`{}`", crate::error::EntryHeader("defaults", key)),
+                ));
+            }
+        }
+    }
+    for (name, value) in box_types.into_iter().flatten() {
+        if value.get("defaults").is_some_and(is_table) {
+            tables.push((
+                path(&[crate::box_types::BOX_TYPES_TABLE, name, "defaults"]),
+                format!(
+                    "the `defaults` table of `{}`",
+                    crate::error::EntryHeader(crate::box_types::BOX_TYPES_TABLE, name)
+                ),
+            ));
+        }
+    }
+    for table in crate::entry::EntryTable::ALL {
+        let Some(entries) = doc.get(table.key()).and_then(toml::Value::as_table) else {
+            continue;
+        };
+        for (name, value) in entries {
+            if value.is_table() {
+                tables.push((path(&[table.key(), name]), entry_label(table.key(), name)));
+            }
+        }
+    }
+    tables
+}
+
+/// An entry's table, as a message names it.
+pub(crate) fn entry_label(table: &str, name: &str) -> String {
+    format!("`{}`", crate::error::EntryHeader(table, name))
+}
+
+/// The table at `path` in `doc`.
+fn table_at_mut<'a>(doc: &'a mut toml::Table, path: &[String]) -> Option<&'a mut toml::Table> {
+    path.iter()
+        .try_fold(doc, |table, key| table.get_mut(key)?.as_table_mut())
+}
+
+/// Reads `vars` and `vars_lenient` in each layer of a raw `minimal.toml`
+/// document as that layer's `env_vars` (BOX-206, gominimal/minimal#3971).
+/// `path` is the file's path, when the caller knows it, for a refusal.
+///
+/// Returns one [`LegacyTable`] for each key it read. The caller prints
+/// each one, on every read.
+///
+/// # Errors
+///
+/// [`Error::LegacyTable`] when a layer carries one and `release` is
+/// [`REFUSING_RELEASE`] or later. [`Error::VarSetTwice`] when two variable
+/// tables of one layer set one name to two different values. Both exit 3.
+pub fn fold_var_keys(
+    doc: &mut toml::Table,
+    release: &str,
+    path: Option<&Path>,
+) -> Result<Vec<LegacyTable>, Error> {
+    let mut found = Vec::new();
+    let mut layers = Vec::new();
+    let project_types = project_types(doc);
+    // Only `[defaults]` holds a table for each type, `[defaults.<type>]`.
+    let types_at = |at: &[String]| -> Vec<String> {
+        if at == ["defaults"] {
+            project_types.clone()
+        } else {
+            Vec::new()
+        }
+    };
+    for (at, label) in layer_tables(doc) {
+        let types = types_at(&at);
+        let Some(layer) = table_at_mut(doc, &at) else {
+            continue;
+        };
+        let keys = layer_var_keys(layer, &types);
+        if keys.is_empty() {
+            continue;
+        }
+        found.extend(keys.into_iter().map(|key| LegacyTable::VarKey {
+            key,
+            table: Some(label.clone()),
+            file: crate::MFILE_NAME.to_owned(),
+        }));
+        layers.push((at, label));
+    }
+    admit(&found, release, path)?;
+    for (at, label) in layers {
+        let types = types_at(&at);
+        if let Some(layer) = table_at_mut(doc, &at) {
+            fold_layer(layer, &label, &types)?;
+        }
+    }
+    Ok(found)
+}
+
+/// [`fold_var_keys`] for one entry's table, `body`, of `minimal.toml`,
+/// labelled `label`, for a reader of the entries alone. It returns no hint:
+/// the load of the file gives them.
+///
+/// # Errors
+///
+/// As [`fold_var_keys`].
+pub(crate) fn fold_entry_var_keys(
+    body: &mut toml::Table,
+    label: &str,
+    release: &str,
+) -> Result<(), Error> {
+    let found: Vec<LegacyTable> = layer_var_keys(body, &[])
+        .into_iter()
+        .map(|key| LegacyTable::VarKey {
+            key,
+            table: Some(label.to_owned()),
+            file: crate::MFILE_NAME.to_owned(),
+        })
+        .collect();
+    admit(&found, release, None)?;
+    fold_layer(body, label, &[])
+}
+
+/// Moves the variables of `vars`, a table by name, and of `vars_lenient`,
+/// an array of `{ name, value }` tables, into `layer`'s `env_vars`. A name
+/// that a table before it sets to the same value is read once. A key whose
+/// shape 0.7 did not read, or an `env_vars` that is not a table, stays as
+/// it is, so the expansion refuses it. A key that names one of `types` is
+/// that type's table, and stays ([`layer_var_keys`]).
+fn fold_layer(layer: &mut toml::Table, label: &str, types: &[String]) -> Result<(), Error> {
+    let env_vars = crate::expand::ENV_VARS_KEY;
+    if layer.get(env_vars).is_some_and(|v| !v.is_table()) {
+        return Ok(());
+    }
+    let mut set_by: std::collections::BTreeMap<String, Option<LegacyVarKey>> = layer
+        .get(env_vars)
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flatten()
+        .map(|(name, _)| (name.clone(), None))
+        .collect();
+    let mut merged = layer
+        .get(env_vars)
+        .and_then(toml::Value::as_table)
+        .cloned()
+        .unwrap_or_default();
+    let mut read = false;
+    for key in layer_var_keys(layer, types) {
+        let Some(vars) = layer.get(key.key()).and_then(|v| legacy_vars(key, v)) else {
+            continue;
+        };
+        for (name, value) in vars {
+            if let Some(first) = set_by.get(&name) {
+                if merged.get(&name) == Some(&value) {
+                    continue;
+                }
+                return Err(set_twice(name, *first, key, Some(label), crate::MFILE_NAME));
+            }
+            set_by.insert(name.clone(), Some(key));
+            merged.insert(name, value);
+        }
+        layer.remove(key.key());
+        read = true;
+    }
+    if read {
+        layer.insert(env_vars.to_owned(), toml::Value::Table(merged));
+    }
+    Ok(())
+}
+
+/// The variables of one 0.7 key, by name, in the order the file writes
+/// them. `None` when the key does not have the shape 0.7 read.
+fn legacy_vars(key: LegacyVarKey, value: &toml::Value) -> Option<Vec<(String, toml::Value)>> {
+    match key {
+        LegacyVarKey::Vars => value
+            .as_table()
+            .map(|t| t.iter().map(|(n, v)| (n.clone(), v.clone())).collect()),
+        LegacyVarKey::VarsLenient => value
+            .as_array()?
+            .iter()
+            .map(|item| {
+                let item = item.as_table()?;
+                let name = item.get("name")?.as_str()?;
+                Some((name.to_owned(), item.get("value")?.clone()))
+            })
+            .collect(),
+    }
 }
 
 impl Session {
@@ -412,8 +717,8 @@ mod tests {
             [sessions.dev]
             timeout = "2h"
             pty_enabled = true
-            on_oom = "kill"
-            machine = { cpus = 4, memory = "8GiB" }
+            lifetime = "until_stopped"
+            exec_enabled = false
             packages = ["git"]
             patches = { "/etc/motd" = { inline = "hi" } }
             env_vars = { EDITOR = "hx" }
@@ -424,8 +729,8 @@ mod tests {
         assert!(hints.is_empty(), "{hints:?}");
         assert_eq!(spec["timeout"].as_str(), Some("2h"));
         assert_eq!(spec["pty_enabled"].as_bool(), Some(true));
-        assert_eq!(spec["on_oom"].as_str(), Some("kill"));
-        assert_eq!(spec["machine"]["cpus"].as_integer(), Some(4));
+        assert_eq!(spec["lifetime"].as_str(), Some("until_stopped"));
+        assert_eq!(spec["exec_enabled"].as_bool(), Some(false));
         assert_eq!(spec["packages"].as_array().map(Vec::len), Some(1));
         assert_eq!(spec["patches"]["/etc/motd"]["inline"].as_str(), Some("hi"));
         assert_eq!(spec["env_vars"]["EDITOR"].as_str(), Some("hx"));
@@ -497,9 +802,24 @@ mod tests {
             assert_eq!(hints.len(), 1);
             assert_eq!(file.session.expect("reads").packages, ["git"]);
         }
-        let file = File::from_toml_bytes(b"[session]\npackages = [\"git\"]\n")
-            .expect("this release reads [session]");
-        assert_eq!(file.session.expect("reads").packages, ["git"]);
+        // This release reads `[session]` inside the grace window, and
+        // refuses it past it.
+        let loaded = File::from_toml_bytes(b"[session]\npackages = [\"git\"]\n");
+        if past_grace(this_release()) {
+            assert!(
+                matches!(
+                    loaded,
+                    Err(Error::LegacyTable {
+                        legacy: LegacyTable::Session,
+                        ..
+                    })
+                ),
+                "{loaded:?}"
+            );
+        } else {
+            let file = loaded.expect("this release reads [session]");
+            assert_eq!(file.session.expect("reads").packages, ["git"]);
+        }
 
         // Where a file carries both spellings, lists union and the new
         // spelling's other values win.
@@ -529,10 +849,7 @@ mod tests {
             ("[session]\npackages = [\"git\"]\n", LegacyTable::Session),
             (
                 "[defaults]\nstate_key = \"dev\"\n",
-                LegacyTable::DefaultsTaskKeys {
-                    state_key: true,
-                    profile: false,
-                },
+                LegacyTable::DefaultsStateKey,
             ),
             (
                 "[params.mode]\ntype = \"string\"\ndefault = \"x\"\n",
@@ -585,27 +902,23 @@ mod tests {
         assert!(settled(new, "9.0.0").expect("reads").1.is_empty());
     }
 
-    // BOX-051: `state_key` and `profile` under `[defaults]` read as
-    // `[defaults.task]`, with one hint that names `profile` as deprecated.
+    // BOX-051: `state_key` under `[defaults]` reads as `[defaults.task]`,
+    // with one hint. A `profile` there is not moved: the expansion refuses
+    // it where the file wrote it, with a hint (#4038).
     #[test]
     fn legacy_defaults_task_keys_with_hint() {
         let src = r#"
             [defaults]
             state_key = "dev"
-            profile = "old"
             packages = ["git"]
 
             [tasks.lint]
             exec = "cargo clippy"
         "#;
         let (spec, hints) = expand_canonical(src, "lint");
-        let legacy = LegacyTable::DefaultsTaskKeys {
-            state_key: true,
-            profile: true,
-        };
+        let legacy = LegacyTable::DefaultsStateKey;
         assert_eq!(hints, std::slice::from_ref(&legacy));
         assert_eq!(spec["state_key"].as_str(), Some("dev"));
-        assert_eq!(spec["profile"].as_str(), Some("old"));
         // A session entry no longer takes the task keys.
         let (spec, _) = expand_canonical(&format!("{src}\n[sessions.dev]\n"), "dev");
         assert!(!spec.contains_key("state_key"), "{spec:?}");
@@ -613,15 +926,33 @@ mod tests {
 
         assert_eq!(
             legacy.to_string(),
-            "hint: Move `state_key` and `profile` from `[defaults]` to \
-             `[defaults.task]` in minimal.toml. `profile` is deprecated. \
-             Release 0.9.0 and later refuse these keys under `[defaults]`."
+            "hint: Move `state_key` from `[defaults]` to `[defaults.task]` in \
+             minimal.toml. Release 0.9.0 and later refuse it under `[defaults]`."
         );
-        let only = LegacyTable::DefaultsTaskKeys {
-            state_key: true,
-            profile: false,
-        };
-        assert!(!only.hint().contains("deprecated"), "{only}");
+
+        // `profile` stays under `[defaults]`, is no legacy spelling, and the
+        // expansion refuses it there.
+        let with_profile = format!("{src}\n").replace(
+            "state_key = \"dev\"",
+            "state_key = \"dev\"\nprofile = \"old\"",
+        );
+        let mut canonical = doc(&with_profile);
+        let found = canonicalize(&mut canonical, IN_GRACE).expect("inside grace");
+        assert_eq!(found, std::slice::from_ref(&legacy));
+        assert_eq!(canonical["defaults"]["profile"].as_str(), Some("old"));
+        assert!(canonical["defaults"]["task"].get("profile").is_none());
+        let (_, hints) = settled(&with_profile, IN_GRACE).expect("inside grace");
+        assert_eq!(hints, std::slice::from_ref(&legacy));
+
+        // From the refusing release on, a `profile` under `[defaults]` is
+        // still no legacy spelling: the legacy pass leaves it in place, so
+        // the expansion's "Profiles were removed" hint is the one the user
+        // reads, never a legacy refusal that points at `[defaults.task]`.
+        let only_profile = "[defaults]\nprofile = \"old\"\n";
+        let mut at_refusal = doc(only_profile);
+        let found = canonicalize(&mut at_refusal, "0.9.0").expect("not refused at 0.9.0");
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(at_refusal["defaults"]["profile"].as_str(), Some("old"));
 
         // The loaded file gives the task its state key from either spelling.
         let (file, hints) = settled(src, IN_GRACE).expect("inside grace");
@@ -715,5 +1046,290 @@ mod tests {
         assert_eq!(legacy.tasks, new.tasks);
         new.validate().expect("[args] validates as [params] did");
         assert!(new.params.expect("reads").0.contains_key("mode"));
+    }
+
+    /// A loadout read from `path`, written as `src`.
+    fn loadout(src: &str, path: &str) -> Loadout {
+        toml::from_str::<boxes::core::loadout::LoadoutFile>(src)
+            .expect("test loadout parses")
+            .into_loadout(boxes::core::loadout::LoadoutName::try_new("ed").expect("a name"))
+            .with_path(path)
+    }
+
+    /// A 0.7 loadout file, as 0.7 wrote it: a `[vars]` table, the shape of
+    /// the loadouts that broke on upgrade (#3876), and a `[[vars_lenient]]`
+    /// entry.
+    const SEVEN: &str = "description = \"my models\"\n\n\
+                         [vars]\n\
+                         OPENROUTER_API_KEY_NAME = \"openrouter\"\n\
+                         EXAMPLE = \"value\"\n\n\
+                         [[vars_lenient]]\n\
+                         name = \"PAGER\"\n\
+                         value = \"less\"\n";
+
+    /// The hint for `key` in the loadout file at `path`.
+    fn loadout_hint(key: &str, path: &str) -> String {
+        match key {
+            "vars" => format!(
+                "hint: Rename `vars` to `env_vars` in the loadout file {path}. \
+                 Release 0.9.0 and later refuse `vars`."
+            ),
+            _ => format!(
+                "hint: Move each `vars_lenient` entry to `env_vars` as \
+                 `<name> = <value>` in the loadout file {path}. Release 0.9.0 \
+                 and later refuse `vars_lenient`."
+            ),
+        }
+    }
+
+    // BOX-206, #3971: a 0.7 loadout's `[vars]` and `[[vars_lenient]]` read
+    // as `[env_vars]` inside the grace window, with one hint each that names
+    // the loadout file and the change to make.
+    #[test]
+    fn legacy_loadout_var_keys_read_as_env_vars_with_hint() {
+        let path = "/home/u/.config/minimal/loadouts/ed.toml";
+        let mut l = loadout(SEVEN, path);
+        let hints = settle_loadout(&mut l, IN_GRACE).expect("inside the grace window");
+        let printed: Vec<String> = hints.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            printed,
+            [
+                loadout_hint("vars", path),
+                loadout_hint("vars_lenient", path)
+            ]
+        );
+        let names: Vec<&str> = l.vars().keys().map(AsRef::as_ref).collect();
+        assert_eq!(names, ["EXAMPLE", "OPENROUTER_API_KEY_NAME", "PAGER"]);
+        assert!(
+            settle_loadout(&mut l, IN_GRACE)
+                .expect("read once")
+                .is_empty()
+        );
+
+        // One name in `[env_vars]` and `[vars]` with two values is refused,
+        // naming the file, the name and both keys.
+        let mut l = loadout(
+            "[env_vars]\nEDITOR = \"hx\"\n[vars]\nEDITOR = \"vi\"\n",
+            path,
+        );
+        let err = settle_loadout(&mut l, IN_GRACE).expect_err("two values");
+        assert_eq!(err.exit_code(), Some(3));
+        assert!(!err.is_in_project_file(), "{err:?}");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "The loadout file {path} sets the variable `EDITOR` in `env_vars` and \
+                 in `vars`, with two different values. Remove `EDITOR` from `vars`."
+            )
+        );
+        // With one value it reads once.
+        let mut l = loadout(
+            "[env_vars]\nEDITOR = \"vi\"\n[vars]\nEDITOR = \"vi\"\n",
+            path,
+        );
+        assert_eq!(
+            settle_loadout(&mut l, IN_GRACE).expect("one value").len(),
+            1
+        );
+        assert_eq!(l.vars().len(), 1);
+
+        // A loadout in the 0.8 spelling has nothing to read.
+        let mut l = loadout("[env_vars]\nEDITOR = \"vi\"\n", path);
+        assert!(settle_loadout(&mut l, "9.0.0").expect("reads").is_empty());
+    }
+
+    // BOX-206, #3971: from 0.9 a 0.7 loadout key fails with exit 3 and the
+    // same hint, as a legacy table of minimal.toml does (BOX-050). The
+    // refusal is not in the project's minimal.toml.
+    #[test]
+    fn legacy_loadout_var_keys_exit3_after_grace_release() {
+        let path = "/home/u/.config/minimal/loadouts/ed.toml";
+        for release in ["0.9.0", "0.9.0-dev.1.gabc", "1.0.0"] {
+            let mut l = loadout(SEVEN, path);
+            let err = settle_loadout(&mut l, release).expect_err("past grace");
+            assert_eq!(err.exit_code(), Some(3), "{err}");
+            assert!(!err.is_in_project_file(), "{err:?}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{path}: this release no longer reads `vars`.\n{}",
+                    loadout_hint("vars", path)
+                )
+            );
+            assert_eq!(l.retired_var_keys().count(), 2, "left as it was");
+        }
+        let mut l = loadout(SEVEN, path);
+        assert_eq!(
+            settle_loadout(&mut l, "0.8.4").expect("inside grace").len(),
+            2
+        );
+    }
+
+    /// The hint for `key` in `table` of minimal.toml.
+    fn project_hint(key: &str, table: &str) -> String {
+        match key {
+            "vars" => format!(
+                "hint: Rename `vars` to `env_vars` in {table} in minimal.toml. \
+                 Release 0.9.0 and later refuse `vars`."
+            ),
+            _ => format!(
+                "hint: Move each `vars_lenient` entry to `env_vars` as \
+                 `<name> = <value>` in {table} in minimal.toml. Release 0.9.0 \
+                 and later refuse `vars_lenient`."
+            ),
+        }
+    }
+
+    /// A 0.7 minimal.toml, as 0.7 wrote it, with 0.8's layers that a 0.7
+    /// spelling would have set.
+    const SEVEN_PROJECT: &str = "[session]\n\
+                                 packages = [\"git\"]\n\
+                                 [session.vars]\n\
+                                 EDITOR = \"hx\"\n\
+                                 [[session.vars_lenient]]\n\
+                                 name = \"PAGER\"\n\
+                                 value = \"less\"\n\
+                                 [tasks.lint]\n\
+                                 exec = \"true\"\n\
+                                 [tasks.lint.vars]\n\
+                                 RUST_LOG = \"debug\"\n\
+                                 [defaults.vars]\n\
+                                 LANG = \"C\"\n\
+                                 [sessions.dev.vars]\n\
+                                 HOST = \"dev\"\n";
+
+    // BOX-206, #3971: every layer of minimal.toml reads its 0.7 `vars` and
+    // `vars_lenient` as its `env_vars`, with one hint each that names the
+    // table and the change. A loaded file keeps the hints and the variables.
+    #[test]
+    fn legacy_project_var_keys_read_as_env_vars_with_hint() {
+        let mut d = doc(SEVEN_PROJECT);
+        let hints: Vec<String> = canonicalize(&mut d, IN_GRACE)
+            .expect("inside grace")
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            hints,
+            [
+                LegacyTable::Session.to_string(),
+                project_hint("vars", "`[session]`"),
+                project_hint("vars_lenient", "`[session]`"),
+                project_hint("vars", "`[defaults]`"),
+                project_hint("vars", "`[sessions.dev]`"),
+                project_hint("vars", "`[tasks.lint]`"),
+            ]
+        );
+        let session = &d["defaults"]["session"]["env_vars"];
+        assert_eq!(session["EDITOR"].as_str(), Some("hx"));
+        assert_eq!(session["PAGER"].as_str(), Some("less"));
+        assert_eq!(d["defaults"]["env_vars"]["LANG"].as_str(), Some("C"));
+        assert!(d["defaults"]["session"].get("vars").is_none());
+        assert_eq!(
+            d["tasks"]["lint"]["env_vars"]["RUST_LOG"].as_str(),
+            Some("debug")
+        );
+
+        // The entry reads with its variable, from the raw bytes too, inside
+        // the grace window. Past it, the raw read and the load refuse.
+        let past = past_grace(this_release());
+        if past {
+            assert!(read_entries(SEVEN_PROJECT.as_bytes()).is_err());
+            assert!(File::from_toml_bytes(SEVEN_PROJECT.as_bytes()).is_err());
+        } else {
+            let entries = read_entries(SEVEN_PROJECT.as_bytes()).expect("entries read");
+            let dev = entries.iter().find(|e| e.name == "dev").expect("dev");
+            assert_eq!(dev.body["env_vars"]["HOST"].as_str(), Some("dev"));
+            assert!(!dev.body.contains_key("vars"));
+        }
+        let (spec, _) = expand_canonical(SEVEN_PROJECT, "dev");
+        assert_eq!(spec["env_vars"]["HOST"].as_str(), Some("dev"));
+        assert_eq!(spec["env_vars"]["EDITOR"].as_str(), Some("hx"));
+        assert_eq!(spec["env_vars"]["LANG"].as_str(), Some("C"));
+
+        // A loaded file keeps one line for each, and its session the vars.
+        if !past {
+            let file = File::from_toml_bytes(SEVEN_PROJECT.as_bytes()).expect("loads");
+            assert!(
+                file.diagnostics()
+                    .contains(&project_hint("vars", "`[sessions.dev]`"))
+            );
+            let session = file.session.expect("a session");
+            let names: Vec<&str> = session.vars.keys().map(AsRef::as_ref).collect();
+            assert_eq!(names, ["EDITOR", "PAGER"]);
+            assert_eq!(file.tasks["lint"].vars.len(), 1);
+        }
+
+        // A project Box Type named `vars` keeps its `[defaults.vars]` table:
+        // it is that type's defaults, not the legacy key of `[defaults]`.
+        // Its own `vars` key is a legacy key of that table.
+        let typed = "[box_types.vars]\nextends = \"session\"\n\
+                     [defaults.vars]\npackages = [\"git\"]\n\
+                     [defaults.vars.vars]\nB = \"2\"\n\
+                     [boxes.site]\ntype = \"vars\"\n";
+        let mut d = doc(typed);
+        let hints: Vec<String> = canonicalize(&mut d, IN_GRACE)
+            .expect("inside grace")
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(hints, [project_hint("vars", "`[defaults.vars]`")]);
+        assert!(d["defaults"].get("env_vars").is_none(), "{d:?}");
+        assert_eq!(d["defaults"]["vars"]["packages"][0].as_str(), Some("git"));
+        assert_eq!(d["defaults"]["vars"]["env_vars"]["B"].as_str(), Some("2"));
+        if !past {
+            let file = File::from_toml_bytes(typed.as_bytes()).expect("loads");
+            assert_eq!(
+                file.diagnostics()
+                    .iter()
+                    .filter(|l| l.starts_with("hint:"))
+                    .collect::<Vec<_>>(),
+                [&project_hint("vars", "`[defaults.vars]`")]
+            );
+        }
+        // Without the type, `[defaults.vars]` is the legacy key.
+        let mut d = doc("[defaults.vars]\nB = \"2\"\n");
+        assert_eq!(
+            canonicalize(&mut d, IN_GRACE).expect("inside grace").len(),
+            1
+        );
+        assert_eq!(d["defaults"]["env_vars"]["B"].as_str(), Some("2"));
+
+        // Two values for one name in one layer are refused.
+        let twice = "[sessions.dev]\nenv_vars = { A = \"1\" }\nvars = { A = \"2\" }\n";
+        let err = canonicalize(&mut doc(twice), IN_GRACE).expect_err("two values");
+        assert_eq!(err.exit_code(), Some(3));
+        assert!(err.is_in_project_file());
+        assert_eq!(
+            err.to_string(),
+            "`[sessions.dev]` in minimal.toml sets the variable `A` in `env_vars` and \
+             in `vars`, with two different values. Remove `A` from `vars`."
+        );
+        let err = read_entries(twice.as_bytes()).expect_err("two values");
+        assert_eq!(err.exit_code(), Some(3));
+
+        // One `vars_lenient` list that names a variable twice, with two
+        // values, says so in its own words.
+        let in_one_list = "[sessions.dev]\nvars_lenient = [{ name = \"A\", value = \"1\" }, \
+                           { name = \"A\", value = \"2\" }]\n";
+        let err = canonicalize(&mut doc(in_one_list), IN_GRACE).expect_err("two values");
+        assert_eq!(err.exit_code(), Some(3));
+        assert_eq!(
+            err.to_string(),
+            "`[sessions.dev]` in minimal.toml sets the variable `A` twice in \
+             `vars_lenient`, with two different values. Keep one of them."
+        );
+
+        // From 0.9 each is refused with exit 3 and the same hint.
+        let err = canonicalize(&mut doc("[sessions.dev.vars]\nA = \"1\"\n"), "0.9.0")
+            .expect_err("past grace");
+        assert_eq!(err.exit_code(), Some(3));
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "minimal.toml: this release no longer reads `vars` in `[sessions.dev]`.\n{}",
+                project_hint("vars", "`[sessions.dev]`")
+            )
+        );
     }
 }

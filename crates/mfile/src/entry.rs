@@ -92,6 +92,19 @@ pub struct BoxEntry {
     /// Whether the file does not declare the entry: the implicit default
     /// session entry (BOX-165) that [`implicit_default_entry`] gives.
     pub implicit: bool,
+    /// The built-in root of the entry's type (BOX-059): the type itself for
+    /// a built-in type, else the built-in type that a project type reaches
+    /// through the `extends` chain of the file's `[box_types]`. `None` when
+    /// the type does not resolve, and [`BoxEntry::type_error`] then says
+    /// why. [`read_entries`] sets it.
+    pub root: Option<&'static str>,
+    /// Why the entry's type resolves to no built-in root: no type, a type
+    /// that is neither built in nor declared, or, for any type that is not
+    /// built in, the first error of a `[box_types]` that does not resolve.
+    /// Each is invalid configuration, exit 3. `None` when
+    /// [`BoxEntry::root`] is set, and for an entry [`read_entries`] did not
+    /// read.
+    pub type_error: Option<crate::box_types::BoxTypeError>,
 }
 
 /// The name of the implicit default session entry.
@@ -103,8 +116,9 @@ pub const DEFAULT_ENTRY_NAME: &str = "default";
 /// A project needs one when none of `entries` has the type `session` or a
 /// type whose built-in root is `session`, and no entry is named `default`.
 /// A project with no `minimal.toml` has no entries, so it needs one.
-/// `builtin_root` gives the built-in root of a type: for a built-in type,
-/// the type itself, and `None` for a type it cannot resolve.
+/// An entry's root is its [`BoxEntry::root`], or what `builtin_root` gives
+/// for its type: for a built-in type, the type itself, and `None` for a
+/// type it cannot resolve.
 ///
 /// The entry has an empty body: it sets no value of its own, so every
 /// value of its expansion comes from the project's other layers.
@@ -115,6 +129,7 @@ pub fn implicit_default_entry(
 ) -> Option<BoxEntry> {
     let blocks = |e: &BoxEntry| {
         e.name == DEFAULT_ENTRY_NAME
+            || e.root == Some("session")
             || e.box_type
                 .as_deref()
                 .is_some_and(|t| t == "session" || builtin_root(t) == Some("session"))
@@ -128,6 +143,8 @@ pub fn implicit_default_entry(
         box_type: Some("session".to_owned()),
         body: toml::Table::new(),
         implicit: true,
+        root: Some("session"),
+        type_error: None,
     })
 }
 
@@ -166,9 +183,17 @@ impl EntryTables {
 /// [`Error::Format`] when the bytes are not TOML or an entry table is not a
 /// table of tables. [`Error::InvalidEntryName`] for the first entry whose
 /// name is `self`, is not DNS-safe, or names an earlier entry, or whose
-/// `type` is not a string or differs from its sugar table's noun.
+/// `type` is not a string or differs from its sugar table's noun. The
+/// errors of [`crate::legacy::fold_var_keys`] for an entry that sets a 0.7
+/// `vars` or `vars_lenient`.
 pub fn read_entries(bytes: &[u8]) -> Result<Vec<BoxEntry>, Error> {
     let mut tables: EntryTables = toml::from_slice(bytes).map_err(Error::Format)?;
+    // Each entry's built-in root, or why it has none. A broken
+    // `[box_types]` fails every entry of a type that is not built in with
+    // its first error. The read never refuses for it: a start of such an
+    // entry refuses with that error (BOX-059).
+    let doc: toml::Table = toml::from_slice(bytes).map_err(Error::Format)?;
+    let roots = crate::box_types::EntryRoots::from_file(&doc);
     let mut seen: BTreeMap<String, EntryTable> = BTreeMap::new();
     let mut entries = Vec::new();
     for table in EntryTable::ALL {
@@ -184,17 +209,31 @@ pub fn read_entries(bytes: &[u8]) -> Result<Vec<BoxEntry>, Error> {
                 });
             }
             seen.insert(name.clone(), table);
+            // BOX-206: a 0.7 `vars` or `vars_lenient` reads as `env_vars`.
+            // The load of the file gives the hint.
+            crate::legacy::fold_entry_var_keys(
+                &mut body,
+                &crate::legacy::entry_label(table.key(), &name),
+                crate::legacy::this_release(),
+            )?;
             let box_type = entry_type(table, &name, body.get("type"))?;
             if let Some(t) = &box_type {
                 body.insert("type".to_owned(), toml::Value::String(t.clone()));
             }
-            entries.push(BoxEntry {
+            let mut entry = BoxEntry {
                 name,
                 table,
                 box_type,
                 body,
                 implicit: false,
-            });
+                root: None,
+                type_error: None,
+            };
+            match roots.root(&entry) {
+                Ok(root) => entry.root = Some(root),
+                Err(error) => entry.type_error = Some(error),
+            }
+            entries.push(entry);
         }
     }
     Ok(entries)
@@ -257,6 +296,7 @@ pub fn is_dns_safe(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::box_types::BoxTypeError;
 
     fn invalid(src: &str) -> (Error, String) {
         let err = read_entries(src.as_bytes()).expect_err("the name is invalid");
@@ -395,6 +435,84 @@ mod tests {
 
         // A file with no entry tables has no entries.
         assert!(read_entries(b"[defaults]\n").expect("reads").is_empty());
+    }
+
+    // BOX-059: each entry carries its type's built-in root, a project Box
+    // Type's through its `extends` chain, so a start can pick the verb's
+    // entries by root (gominimal/minimal#3990).
+    #[test]
+    fn read_entries_resolves_each_entry_root() {
+        let entries = read_entries(
+            b"[box_types.netsess]\nextends = \"session\"\n\
+              [box_types.web-dev]\nextends = \"netsess\"\n\
+              [box_types.ci]\nextends = \"task\"\n\
+              [boxes.web]\ntype = \"web-dev\"\n\
+              [boxes.check]\ntype = \"ci\"\n\
+              [boxes.bot]\ntype = \"agent\"\n\
+              [boxes.odd]\ntype = \"nope\"\n\
+              [boxes.bare]\n\
+              [sessions.dev]\n\
+              [tasks.build]\n",
+        )
+        .expect("reads");
+        let roots: Vec<(&str, Option<&str>)> =
+            entries.iter().map(|e| (e.name.as_str(), e.root)).collect();
+        assert_eq!(
+            roots,
+            [
+                ("bare", None),
+                ("bot", Some("agent")),
+                ("check", Some("task")),
+                ("odd", None),
+                ("web", Some("session")),
+                ("dev", Some("session")),
+                ("build", Some("task")),
+            ]
+        );
+        // A session-rooted project type blocks the implicit default.
+        assert!(implicit_default_entry(&entries, |_| None).is_none());
+
+        // A broken `[box_types]` fails every entry of a type that is not
+        // built in with its first error in name order, a valid type's entry
+        // included. A built-in entry keeps its root, and the entries still
+        // read.
+        let entries = read_entries(
+            b"[box_types.loop]\nextends = \"loop\"\n\
+              [box_types.bad]\nextends = \"session\"\nnope = 1\n\
+              [box_types.under-bad]\nextends = \"bad\"\n\
+              [box_types.netsess]\nextends = \"session\"\n\
+              [boxes.cyc]\ntype = \"loop\"\n\
+              [boxes.sub]\ntype = \"under-bad\"\n\
+              [boxes.web]\ntype = \"netsess\"\n\
+              [boxes.bare]\n\
+              [sessions.dev]\n",
+        )
+        .expect("reads");
+        let first = BoxTypeError::UnknownKey {
+            name: "bad".into(),
+            key: "nope".into(),
+        };
+        let roots: Vec<(&str, Option<&str>, Option<&BoxTypeError>)> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.root, e.type_error.as_ref()))
+            .collect();
+        assert_eq!(
+            roots,
+            [
+                (
+                    "bare",
+                    None,
+                    Some(&BoxTypeError::NoType {
+                        table: "boxes",
+                        entry: "bare".into()
+                    })
+                ),
+                ("cyc", None, Some(&first)),
+                ("sub", None, Some(&first)),
+                ("web", None, Some(&first)),
+                ("dev", Some("session"), None),
+            ]
+        );
     }
 
     // BOX-046: a name that is not DNS-safe, not unique, or `self` exits 3

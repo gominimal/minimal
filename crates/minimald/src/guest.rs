@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use russh::keys::ssh_key::PublicKey;
 use tokio::io::AsyncWriteExt;
-use tokio_vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
+use tokio_vsock::{VMADDR_CID_HOST, VsockAddr};
 
 /// Vsock port the guest connects out to (on the host, CID 2) to announce it has
 /// booted. The host listens here for the one-shot `READY` marker.
@@ -306,7 +306,7 @@ async fn emit_marker(payload: &[u8], label: &str) -> std::io::Result<()> {
     let addr = VsockAddr::new(VMADDR_CID_HOST, BOOT_MARKER_PORT);
     let mut last_err = None;
     for attempt in 1..=MAX_ATTEMPTS {
-        match VsockStream::connect(addr).await {
+        match crate::cloexec_vsock::connect(addr).await {
             Ok(mut stream) => {
                 stream.write_all(payload).await?;
                 AsyncWriteExt::shutdown(&mut stream).await?;
@@ -565,6 +565,25 @@ pub fn enter_rootfs(device: &str) -> std::io::Result<()> {
     }
 
     stage_self_exe();
+
+    // The guest's trust store takes the client configuration's CAs later,
+    // as plain file writes. The rootfs is read-only, so the store moves to
+    // the /run tmpfs now, before any build box binds it. Best-effort: a
+    // guest that cannot do this boots with the store it shipped, and the
+    // CAs then reach only the boxes.
+    match install_writable_trust_store() {
+        Ok(copied) => tracing::info!(
+            copied,
+            dir = GUEST_TRUST_DIR,
+            "moved the guest's CA directory to a writable copy"
+        ),
+        Err(error) => tracing::warn!(
+            %error,
+            "could not make the guest's CA directory writable; the client \
+             configuration's CAs reach only the boxes, never the guest's own fetches"
+        ),
+    }
+    log_tls_ca_file();
 
     tracing::info!(device, "switched to upstream rootfs (pivot_root)");
     Ok(())
@@ -1351,7 +1370,7 @@ async fn serve_time_updates<R: tokio::io::AsyncRead + Unpin>(
 ///
 /// [`Infallible`]: std::convert::Infallible
 pub async fn run_timekeep_listener(port: u32) -> std::io::Result<std::convert::Infallible> {
-    use tokio_vsock::{VMADDR_CID_ANY, VsockListener};
+    use crate::cloexec_vsock::{VMADDR_CID_ANY, VsockListener};
 
     let listener = VsockListener::bind(VsockAddr::new(VMADDR_CID_ANY, port))?;
     tracing::info!(port, "listening for host time updates on vsock");
@@ -1472,6 +1491,70 @@ fn install_resolv_conf(nameserver: std::net::Ipv4Addr) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Logs the CA file the guest's own TLS clients read. They find their roots
+/// through openssl-probe, which takes the first CA file it finds, and the
+/// trust store writer appends to [`crate::box_runtime::BOX_CA_BUNDLE`]. Any
+/// other file means a CA added to the guest's store never reaches its
+/// fetches, so that is a warning.
+fn log_tls_ca_file() {
+    let bundle = std::path::Path::new(crate::box_runtime::BOX_CA_BUNDLE);
+    match openssl_probe::probe().cert_file {
+        Some(file) if file == bundle => tracing::info!(
+            "the guest's TLS clients read their CA file {}",
+            file.display()
+        ),
+        Some(file) => tracing::warn!(
+            bundle = %bundle.display(),
+            "the guest's TLS clients read their CA file {}, not the bundle that \
+             added CAs are written to",
+            file.display()
+        ),
+        None => tracing::warn!(
+            bundle = %bundle.display(),
+            "the guest's TLS clients read their CA file none: this rootfs has no CA \
+             file they look for"
+        ),
+    }
+}
+
+/// Where the guest's CA directory lives after boot: a copy of the rootfs's
+/// own `/etc/ssl/certs` on the `/run` tmpfs, bound over it.
+const GUEST_TRUST_DIR: &str = "/run/minimal-trust/certs";
+
+/// Copies the read-only rootfs's CA directory to [`GUEST_TRUST_DIR`],
+/// following each link, and bind-mounts the copy over the directory, once
+/// at boot. Every later addition is then a plain file write that every
+/// mount namespace sees, a build box's fetch sandbox included, since it
+/// binds the guest's `/etc/ssl` after this. Returns how many files it
+/// copied.
+fn install_writable_trust_store() -> std::io::Result<usize> {
+    let certs = std::path::Path::new(crate::box_runtime::BOX_CA_DIR);
+    if !certs.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("the rootfs has no {}", certs.display()),
+        ));
+    }
+    let copied =
+        crate::trust_store::copy_dereferenced(certs, std::path::Path::new(GUEST_TRUST_DIR))?;
+    let src = CString::new(GUEST_TRUST_DIR).expect("no NUL in the trust dir");
+    let dst = CString::new(crate::box_runtime::BOX_CA_DIR).expect("no NUL in the CA dir");
+    // SAFETY: bind-mount with valid C paths, MS_BIND, and no fs-type/data.
+    let rc = unsafe {
+        libc::mount(
+            src.as_ptr(),
+            dst.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(copied)
+}
+
 /// Brings the guest's `lo` up: the interface every loopback address the guest
 /// serves on lives on, and the one its kernel leaves down until something
 /// does this — the microVM's pid-1 has no service manager to bring it up for
@@ -1516,7 +1599,7 @@ fn set_interface_mac(ifname: &str, mac: [u8; 6]) -> std::io::Result<()> {
         *dst = b as libc::c_char;
     }
 
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -1585,7 +1668,7 @@ fn configure_interface_v4(
         s
     };
 
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }

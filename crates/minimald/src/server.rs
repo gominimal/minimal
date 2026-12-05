@@ -590,7 +590,7 @@ impl ServerState {
         // knows today (dirs). Additional flags (offline, stdlib
         // override, num-parallel-builds) will thread through from
         // the CLI as follow-up work; today the defaults hold.
-        let mctx_config = mctx::ConfigBuilder::new()
+        let mctx_config = crate::task_patches::config_builder()
             .with_cache_dir(minimal_cache_dir.as_utf8_path())
             .with_state_dir(minimal_state_dir.as_utf8_path())
             .with_daemon_id(daemon_id.clone())
@@ -1017,7 +1017,7 @@ impl ServerStateHandle {
 ///
 /// The russh stack is transport-agnostic, so any listener yielding an
 /// async byte stream works: a [`UnixListener`] for the native UDS daemon
-/// or a [`tokio_vsock::VsockListener`] for the in-VM (pid-1) guest.
+/// or a [`crate::cloexec_vsock::VsockListener`] for the in-VM (pid-1) guest.
 pub trait Listener: Send {
     /// The accepted connection's byte stream.
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
@@ -1139,7 +1139,7 @@ impl Listener for UnixListener {
 /// device, fixed upstream by `0ecf4d5f7`); a socat relay was the prior
 /// workaround.
 #[cfg(target_os = "linux")]
-impl Listener for tokio_vsock::VsockListener {
+impl Listener for crate::cloexec_vsock::VsockListener {
     type Stream = tokio_vsock::VsockStream;
     type Addr = tokio_vsock::VsockAddr;
 
@@ -1147,7 +1147,7 @@ impl Listener for tokio_vsock::VsockListener {
     const IS_LOCAL: bool = true;
 
     async fn accept(&self) -> std::io::Result<(Self::Stream, Self::Addr)> {
-        tokio_vsock::VsockListener::accept(self).await
+        crate::cloexec_vsock::VsockListener::accept(self).await
     }
 
     /// The vsock listener serves only the host (NET-139): a vsock listener
@@ -2323,14 +2323,14 @@ async fn write_proxy_port_held_report<W: tokio::io::AsyncWrite + Unpin>(
 #[cfg(target_os = "linux")]
 async fn report_publish_outcome(payload: &[u8], label: &str) {
     use tokio::io::AsyncWriteExt;
-    use tokio_vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
+    use tokio_vsock::{VMADDR_CID_HOST, VsockAddr};
 
     const MAX_ATTEMPTS: u32 = 5;
     const BACKOFF: Duration = Duration::from_millis(100);
 
     let addr = VsockAddr::new(VMADDR_CID_HOST, VM_HOST_MARKER_PORT);
     for attempt in 1..=MAX_ATTEMPTS {
-        match VsockStream::connect(addr).await {
+        match crate::cloexec_vsock::connect(addr).await {
             Ok(mut stream) => {
                 if let Err(error) = stream.write_all(payload).await {
                     tracing::warn!(

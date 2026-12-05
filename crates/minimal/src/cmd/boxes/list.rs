@@ -36,29 +36,7 @@ pub async fn cmd_box_list(global: &GlobalArgs, args: BoxListArgs) -> Result<(), 
     // BCLI-026: `--parent` names a box as every box verb does, so it
     // resolves over the same hosts before the listing reads them.
     let parent = resolve_list_parent(hosts.clone(), args.parent.as_deref(), "box list").await?;
-    let mut listed = Vec::new();
-    for host in hosts {
-        match list_host_boxes(&host, scope.clone()).await {
-            Ok(records) => listed.extend(records.into_iter().map(|record| ListedBox {
-                provider: host.provider.to_string(),
-                host: host.host.clone(),
-                record,
-            })),
-            Err(HostRead::Selected(err)) => {
-                tracing::info!(verb = "box list", outcome = "error", host = %host.host, "{err:#}");
-                return Err(err);
-            }
-            Err(HostRead::Unreachable(err)) => {
-                tracing::info!(
-                    verb = "box list",
-                    outcome = "host unreachable",
-                    host = %host.host,
-                    "{err:#}"
-                );
-                eprintln!("{}", unreachable_host_line(&host.host));
-            }
-        }
-    }
+    let listed = listed_boxes_on_hosts(hosts, scope, &mut std::io::stderr()).await?;
     let filter = BoxListFilter {
         box_type: args.box_type.as_deref(),
         parent,
@@ -82,6 +60,44 @@ pub async fn cmd_box_list(global: &GlobalArgs, args: BoxListArgs) -> Result<(), 
         )?,
     }
     Ok(())
+}
+
+/// The boxes `hosts` hold in `scope`, every project's when it is `None`,
+/// each with its provider and host. A stopped host gives its persisted
+/// boxes to a listing of every project (NET-152). A host other than the
+/// selected one that does not answer is left out, with a line on `err`
+/// saying so. A failure of the selected host fails the listing.
+pub(crate) async fn listed_boxes_on_hosts(
+    hosts: Vec<crate::cmd::list::LocalHost>,
+    scope: Option<paths::HostAbsPath>,
+    err: &mut impl std::io::Write,
+) -> Result<Vec<ListedBox>, anyhow::Error> {
+    let mut listed = Vec::new();
+    for host in hosts {
+        match list_host_boxes(&host, scope.clone()).await {
+            Ok(records) => listed.extend(records.into_iter().map(|record| ListedBox {
+                provider: host.provider.to_string(),
+                host: host.host.clone(),
+                record,
+            })),
+            Err(HostRead::Selected(error)) => {
+                tracing::info!(verb = "box list", outcome = "error", host = %host.host, "{error:#}");
+                return Err(error);
+            }
+            Err(HostRead::Unreachable(error)) => {
+                tracing::info!(
+                    verb = "box list",
+                    outcome = "host unreachable",
+                    host = %host.host,
+                    "{error:#}"
+                );
+                // The note is advisory, so a closed stderr does not fail
+                // the listing.
+                let _ = writeln!(err, "{}", unreachable_host_line(&host.host));
+            }
+        }
+    }
+    Ok(listed)
 }
 
 /// One row of a listing: a box record, or a running build box that the
@@ -265,7 +281,11 @@ async fn list_selected_host(
 }
 
 /// The records of a host this process did not start, probed ungated as
-/// `min ls` probes its other VMs. A host that is not running gives none.
+/// `min ls` probes its other VMs. A host that is not running gives the
+/// boxes its persisted records hold, each `stopped`, to a listing of every
+/// project (NET-152, Karl's ruling B on gominimal/minimal#3937). A listing
+/// scoped to one project gets none of them: the persisted records hold no
+/// project root to match.
 async fn list_other_host(
     sock: &std::path::Path,
     scope: Option<paths::HostAbsPath>,
@@ -277,7 +297,12 @@ async fn list_other_host(
     let read = tokio::time::timeout(client::PROBE_TIMEOUT, async {
         let mut client = match client::Client::probe(sock).await {
             Ok(client) => client,
-            Err(client::ProbeRefusal::NotRunning) => return Ok(Vec::new()),
+            Err(client::ProbeRefusal::NotRunning) => {
+                return Ok(match scope {
+                    None => stopped_host_boxes(sock),
+                    Some(_) => Vec::new(),
+                });
+            }
             Err(client::ProbeRefusal::Unreachable(e)) => return Err(e),
         };
         list_box_records(&mut client, scope).await
@@ -291,6 +316,46 @@ async fn list_other_host(
         )
     });
     read.and_then(|records| records)
+}
+
+/// The boxes a stopped host's persisted records hold (NET-152), read from
+/// the state dir beside its socket: one `stopped` entry per box, with its
+/// name and id and nothing a daemon would have reported. A native host
+/// keeps no such records, so it gives none.
+pub(crate) fn stopped_host_boxes(sock: &std::path::Path) -> Vec<minimald_rpc::BoxListingEntry> {
+    let held = sock
+        .parent()
+        .map(minvmd::box_registry::persisted_box_names)
+        .unwrap_or_default();
+    tracing::debug!(
+        sock = %sock.display(),
+        boxes = held.len(),
+        "read a stopped host's persisted box records"
+    );
+    held.into_iter()
+        .map(|held| minimald_rpc::BoxListingEntry {
+            box_id: held.id,
+            name: held.name,
+            box_type: None,
+            type_root: None,
+            parent: None,
+            project_root: None,
+            project_name: None,
+            entry: None,
+            name_origin: boxes::NameOrigin::default(),
+            state: "stopped".to_string(),
+            reason: None,
+            exit_code: None,
+            signal: None,
+            pty_enabled: false,
+            lifetime: None,
+            build_boxes: Vec::new(),
+            network: None,
+            host_ip_enforcement: None,
+            title: None,
+            last_activity: None,
+        })
+        .collect()
 }
 
 /// The project root that a scoped listing sends for `dir`: the root a
@@ -672,6 +737,12 @@ mod tests {
     use minimald_rpc::{BoxIdentity, BoxListingEntry, ShowBoxResponse};
 
     /// `entry` as the native host `local0` lists it.
+    /// The Created line's value `min box show` prints for the box `id`.
+    fn created_cell(id: &str) -> String {
+        let id = boxes::SessionId::parse_str(id).unwrap();
+        last_activity_cell(super::super::show::box_created(id).expect("a UUIDv7 id"))
+    }
+
     fn local(entry: BoxListingEntry) -> ListedBox {
         ListedBox {
             provider: "local".to_string(),
@@ -723,6 +794,7 @@ mod tests {
 
     fn entry(id: &str, name: Option<&str>, box_type: &str, state: &str) -> BoxListingEntry {
         BoxListingEntry {
+            type_root: None,
             title: None,
             last_activity: None,
             network: None,
@@ -1168,24 +1240,33 @@ ID                                    TYPE     NAME          ENTRY  STATE       
         render_box_show(&mut out, &shown, "local", "local0").unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "\
-ID:           0199e0a0-0000-7000-8000-000000000001
-Name:         kept-session
-Name origin:  written
-Entry:        -
-Type:         session
-Parent:       -
-Project name: -
-Project:      /home/dev/proj
-State:        stopped
-Reason:       stopped
-Exit code:    -
-Signal:       15
-Disk:         -
-Identity:     none
-Provider:     local
-Host:         local0
-"
+            format!(
+                "\
+ID:            0199e0a0-0000-7000-8000-000000000001
+Name:          kept-session
+Name origin:   written
+Entry:         -
+Type:          session
+Parent:        -
+Project:       /home/dev/proj
+State:         stopped
+Reason:        stopped
+Exit code:     -
+Signal:        15
+Disk:          -
+Created:       {created}
+Last activity: -
+Title:         -
+Address:       -
+Egress:        -
+Ports:         -
+Spec:          -
+Identity:      none
+Provider:      local
+Host:          local0
+",
+                created = created_cell("0199e0a0-0000-7000-8000-000000000001")
+            )
         );
 
         // A read of a child task box that exited, with a live exec.
@@ -1205,26 +1286,35 @@ Host:         local0
         render_box_show(&mut out, &shown, "local", "local0").unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "\
-ID:           0199e0a0-0000-7000-8000-000000000002
-Name:         -
-Name origin:  written
-Entry:        -
-Type:         task
-Parent:       0199e0a0-0000-7000-8000-000000000001
-Project name: -
-Project:      /home/dev/proj
-State:        exited
-Reason:       exit
-Exit code:    0
-Signal:       -
-Disk:         -
-Identity:     unknown
-Provider:     local
-Host:         local0
+            format!(
+                "\
+ID:            0199e0a0-0000-7000-8000-000000000002
+Name:          -
+Name origin:   written
+Entry:         -
+Type:          task
+Parent:        0199e0a0-0000-7000-8000-000000000001
+Project:       /home/dev/proj
+State:         exited
+Reason:        exit
+Exit code:     0
+Signal:        -
+Disk:          -
+Created:       {created}
+Last activity: -
+Title:         -
+Address:       -
+Egress:        -
+Ports:         -
+Spec:          -
+Identity:      unknown
+Provider:      local
+Host:          local0
 Live execs:
   exec-1  detached  sleep 60
-"
+",
+                created = created_cell("0199e0a0-0000-7000-8000-000000000002")
+            )
         );
 
         // The argument to `min box show` finds the box the listing prints.
@@ -1545,20 +1635,29 @@ ID                                    TYPE     NAME   ENTRY  STATE            AD
         render_box_show(&mut out, &shown, "local-minvmd", "local-minvmd0").unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "\
-ID:           0199e0a0-0000-7000-8000-000000000001
-Name:         dev
-Name origin:  written
-Entry:        -
-Type:         session
-Parent:       -
-Project name: -
-Project:      /home/dev/proj
-State:        running
-Identity:     unknown
-Provider:     local-minvmd
-Host:         local-minvmd0
-"
+            format!(
+                "\
+ID:            0199e0a0-0000-7000-8000-000000000001
+Name:          dev
+Name origin:   written
+Entry:         -
+Type:          session
+Parent:        -
+Project:       /home/dev/proj
+State:         running
+Created:       {created}
+Last activity: -
+Title:         -
+Address:       -
+Egress:        -
+Ports:         -
+Spec:          -
+Identity:      unknown
+Provider:      local-minvmd
+Host:          local-minvmd0
+",
+                created = created_cell("0199e0a0-0000-7000-8000-000000000001")
+            )
         );
 
         let mut stopped = entry(
@@ -1580,11 +1679,11 @@ Host:         local-minvmd0
         let mut out = Vec::new();
         render_box_show(&mut out, &shown, "local", "local0").unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("State:        stopped\n"), "{text}");
-        assert!(text.contains("Signal:       9\n"), "{text}");
-        assert!(text.contains("Identity:     none\n"), "{text}");
+        assert!(text.contains("State:         stopped\n"), "{text}");
+        assert!(text.contains("Signal:        9\n"), "{text}");
+        assert!(text.contains("Identity:      none\n"), "{text}");
         assert!(
-            text.contains("Provider:     local\nHost:         local0\n"),
+            text.contains("Provider:      local\nHost:          local0\n"),
             "{text}"
         );
     }
@@ -1692,20 +1791,29 @@ ID                                    TYPE     NAME       ENTRY    STATE    ADDR
         render_box_show(&mut out, &shown, "local", "local0").unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "\
-ID:           0199e0a0-0000-7000-8000-000000000001
-Name:         proj-lint
-Name origin:  derived
-Entry:        lint
-Type:         task
-Parent:       -
-Project name: proj
-Project:      /home/dev/proj
-State:        running
-Identity:     none
-Provider:     local
-Host:         local0
-"
+            format!(
+                "\
+ID:            0199e0a0-0000-7000-8000-000000000001
+Name:          proj-lint
+Name origin:   derived
+Entry:         lint
+Type:          task
+Parent:        -
+Project:       proj (/home/dev/proj)
+State:         running
+Created:       {created}
+Last activity: -
+Title:         -
+Address:       -
+Egress:        -
+Ports:         -
+Spec:          -
+Identity:      none
+Provider:      local
+Host:          local0
+",
+                created = created_cell("0199e0a0-0000-7000-8000-000000000001")
+            )
         );
 
         let mut out = Vec::new();
@@ -1732,9 +1840,10 @@ Host:         local0
         let mut out = Vec::new();
         render_box_show(&mut out, &legacy, "local", "local0").unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("Name origin:  written\n"), "{text}");
-        assert!(text.contains("Entry:        -\n"), "{text}");
-        assert!(text.contains("Project name: -\n"), "{text}");
+        assert!(text.contains("Name origin:   written\n"), "{text}");
+        assert!(text.contains("Entry:         -\n"), "{text}");
+        // With no project name, Project shows the root alone.
+        assert!(text.contains("Project:       /home/dev/proj\n"), "{text}");
     }
 
     /// #3936: a box that Minimal 0.7 created has no stored spec. Once the
@@ -1763,21 +1872,29 @@ Host:         local0
         render_box_show(&mut out, &shown, "local", "local0").unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "\
-ID:           0199e0a0-0000-7000-8000-000000000001
-Name:         webapp
-Name origin:  written
-Entry:        default
-Type:         session
-Parent:       -
-Project name: webapp
-Project:      /home/dev/webapp
-Spec:         not stored (created before Minimal 0.8)
-State:        running
-Identity:     none
-Provider:     local
-Host:         local0
-"
+            format!(
+                "\
+ID:            0199e0a0-0000-7000-8000-000000000001
+Name:          webapp
+Name origin:   written
+Entry:         default
+Type:          session
+Parent:        -
+Project:       webapp (/home/dev/webapp)
+State:         running
+Created:       {created}
+Last activity: -
+Title:         -
+Address:       -
+Egress:        -
+Ports:         -
+Spec:          not stored (created before Minimal 0.8)
+Identity:      none
+Provider:      local
+Host:          local0
+",
+                created = created_cell("0199e0a0-0000-7000-8000-000000000001")
+            )
         );
 
         let typed = ShowBoxResponse {
@@ -1787,6 +1904,9 @@ Host:         local0
         let mut out = Vec::new();
         render_box_show(&mut out, &typed, "local", "local0").unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(!text.contains("Spec:"), "{text}");
+        // A box from 0.8 on has a `Spec:` line about its stored spec, never
+        // the pre-0.8 one.
+        assert!(!text.contains(SPEC_NOT_STORED), "{text}");
+        assert!(text.contains("\nSpec:          -\n"), "{text}");
     }
 }

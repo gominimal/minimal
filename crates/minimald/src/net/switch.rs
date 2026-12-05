@@ -596,7 +596,7 @@ async fn connect_switch_vsock(cid: u32, port: u32) -> io::Result<tokio_vsock::Vs
     // must fail the attach fast, not stall OwnIp bring-up forever.
     tokio::time::timeout(VSOCK_CONNECT_TIMEOUT, async {
         let mut sock =
-            tokio_vsock::VsockStream::connect(tokio_vsock::VsockAddr::new(cid, port)).await?;
+            crate::cloexec_vsock::connect(tokio_vsock::VsockAddr::new(cid, port)).await?;
         // `VsockStream` has an inherent (blocking, std::io) `write_all` that
         // shadows the async trait method, so disambiguate to the tokio trait —
         // same hazard `guest.rs` notes for `shutdown`.
@@ -2011,6 +2011,18 @@ impl BoxGate {
             hostname_proxy_port,
             super::dns::ProxyListenerState::down(),
         )
+    }
+
+    /// Keeps every name this gate's DNS gate refuses (NET-141) in `log`,
+    /// the record of the box that `min box show <box> --network` reads
+    /// (NET-172).
+    #[must_use]
+    pub(crate) fn with_refused_name_log(
+        mut self,
+        log: Arc<super::refused_names::RefusedNameLog>,
+    ) -> Self {
+        self.dns.set_refused_name_log(log);
+        self
     }
 
     /// [`Self::for_session`], with the switch's shared state of the Box

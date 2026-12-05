@@ -9,7 +9,7 @@ use super::*;
 ///
 /// The three-way split is deliberate: proven-clean destroys without a word,
 /// proven-dirty gates with the listing, and unknowable gates without one —
-/// an unreadable tree (stopped session, RPC failure) cannot prove dirt, but
+/// an unreadable tree (an RPC failure, a failed read) cannot prove dirt, but
 /// it cannot prove cleanliness either, so the gate stays conservative.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AtRiskState {
@@ -21,6 +21,45 @@ pub(crate) enum AtRiskState {
     Dirty(Vec<String>),
     /// The state could not be determined: gate, but without a listing.
     Unknowable,
+    /// The daemon tried to check the files and said what failed: gate, and
+    /// name the failure.
+    Unreadable(CheckFailure),
+}
+
+/// What failed when the daemon could not check a box's files: the path it
+/// could not check, and the failure in plain words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CheckFailure {
+    pub(crate) path: String,
+    pub(crate) error: String,
+}
+
+impl CheckFailure {
+    /// The sentence that names the path and the failure. A control
+    /// character in either is printed escaped, so a directory name cannot
+    /// move the cursor or clear the warning it is printed in.
+    pub(crate) fn sentence(&self) -> String {
+        format!(
+            "Checking {} failed: {}.",
+            escape_controls(&self.path),
+            escape_controls(self.error.trim_end_matches('.'))
+        )
+    }
+}
+
+/// `text` with each control character written as its escape (`\u{1b}`,
+/// `\n`), and every other character as it is.
+fn escape_controls(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            let escaped: Vec<char> = if c.is_control() {
+                c.escape_default().collect()
+            } else {
+                vec![c]
+            };
+            escaped
+        })
+        .collect()
 }
 
 /// Classifies the daemon's [`minimald_rpc::SessionDeltaResponse`] (or its
@@ -40,6 +79,7 @@ pub(crate) fn assess_at_risk(resp: Option<minimald_rpc::SessionDeltaResponse>) -
     }
     match resp {
         None | Some(R::Unavailable) => AtRiskState::Unknowable,
+        Some(R::Unchecked { path, error }) => AtRiskState::Unreadable(CheckFailure { path, error }),
         Some(R::Vcs {
             uncommitted,
             unpushed_commits,
@@ -351,15 +391,15 @@ pub struct BoxRunningRefusal {
 }
 
 /// Why `min box rm` without `--force` refused the box.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum RmRefusalCause {
     /// The box is running.
     Running,
     /// The box has changed files, and no person was there to confirm.
     ChangedFiles,
     /// The box's files could not be checked, and no person was there to
-    /// confirm.
-    Unchecked,
+    /// confirm. Holds what failed, when the daemon said.
+    Unchecked(Option<CheckFailure>),
 }
 
 impl BoxRunningRefusal {
@@ -383,11 +423,11 @@ impl BoxRunningRefusal {
     }
 
     /// The headless refusal for the box `target`, whose files could not be
-    /// checked for changes.
-    pub(crate) fn unchecked(target: impl Into<String>) -> Self {
+    /// checked for changes. `failure` is what failed, when the daemon said.
+    pub(crate) fn unchecked(target: impl Into<String>, failure: Option<CheckFailure>) -> Self {
         Self {
             target: target.into(),
-            cause: RmRefusalCause::Unchecked,
+            cause: RmRefusalCause::Unchecked(failure),
         }
     }
 }
@@ -395,7 +435,7 @@ impl BoxRunningRefusal {
 impl std::fmt::Display for BoxRunningRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let target = &self.target;
-        match self.cause {
+        match &self.cause {
             RmRefusalCause::Running => write!(
                 f,
                 "{target} is running. Stop it with min box stop {target}, \
@@ -407,12 +447,17 @@ impl std::fmt::Display for BoxRunningRefusal {
                  Removing it deletes them. \
                  Run min box rm {target} --force to remove it anyway."
             ),
-            RmRefusalCause::Unchecked => write!(
-                f,
-                "The files of {target} could not be checked for changes, \
-                 so it was not removed. \
-                 Run min box rm {target} --force to remove it anyway."
-            ),
+            RmRefusalCause::Unchecked(failure) => {
+                write!(
+                    f,
+                    "The files of {target} could not be checked for changes, \
+                     so it was not removed. "
+                )?;
+                if let Some(failure) = failure {
+                    write!(f, "{} ", failure.sentence())?;
+                }
+                write!(f, "Run min box rm {target} --force to remove it anyway.")
+            }
         }
     }
 }
@@ -637,11 +682,11 @@ pub(crate) fn rm_gate(
     match destroy_gate(force, at_risk, prompt.no_input, prompt.stdin_is_terminal) {
         Ok(DestroyGate::Proceed) => Ok(()),
         Ok(DestroyGate::Confirm) => {
+            let unchecked = format!("The files of {target} could not be checked for changes.");
             let lines = match at_risk {
                 AtRiskState::Dirty(lines) => lines.clone(),
-                _ => vec![format!(
-                    "The files of {target} could not be checked for changes."
-                )],
+                AtRiskState::Unreadable(failure) => vec![unchecked, failure.sentence()],
+                _ => vec![unchecked],
             };
             let question = format!("Remove {target}? This permanently deletes its files.");
             if (prompt.ask)(&lines, &question)? {
@@ -652,7 +697,10 @@ pub(crate) fn rm_gate(
         }
         Err(_) => Err(match at_risk {
             AtRiskState::Dirty(_) => BoxRunningRefusal::changed_files(target),
-            _ => BoxRunningRefusal::unchecked(target),
+            AtRiskState::Unreadable(failure) => {
+                BoxRunningRefusal::unchecked(target, Some(failure.clone()))
+            }
+            _ => BoxRunningRefusal::unchecked(target, None),
         }
         .into()),
     }
@@ -711,9 +759,8 @@ pub(crate) async fn rm_preflight(
     if running {
         return Err(BoxRunningRefusal::new(target).into());
     }
-    // Until gominimal/inbox#1295, the daemon answers `Unavailable` for a
-    // box with no live host. So `box_delta` gets `Unavailable` here and
-    // `at_risk` is `Unknowable`.
+    // The daemon reads the kept tree of a box with no live host, so a
+    // stopped or exited box that is unchanged reads clean here.
     let at_risk = assess_at_risk(box_delta(client, box_id).await);
     tracing::debug!(r#box = target, ?at_risk, "rm checked the box's files");
     rm_gate(target, force, &at_risk, prompt)
@@ -1990,6 +2037,27 @@ mod tests {
         assert_eq!(
             PruneNeedsYes.to_string(),
             "Prune removes boxes. Pass --yes to confirm, or --dry-run to see what it would remove."
+        );
+    }
+
+    /// A check failure prints a control character in its path escaped.
+    #[test]
+    fn check_failure_escapes_control_characters() {
+        let failure = super::CheckFailure {
+            path: "/s/boxes/web/tree/\u{1b}[2Jlocked".to_owned(),
+            error: "permission denied".to_owned(),
+        };
+        assert_eq!(
+            failure.sentence(),
+            "Checking /s/boxes/web/tree/\\u{1b}[2Jlocked failed: permission denied."
+        );
+        let plain = super::CheckFailure {
+            path: "/s/boxes/web/tree/my dir".to_owned(),
+            error: "permission denied.".to_owned(),
+        };
+        assert_eq!(
+            plain.sentence(),
+            "Checking /s/boxes/web/tree/my dir failed: permission denied."
         );
     }
 }

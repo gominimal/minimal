@@ -59,7 +59,11 @@ const RETIRED_COMMANDS: &[(&[&str], Retired, &str)] = &[
     (
         &["session"],
         Retired::Verb("activate"),
-        "`min session activate` was removed: start a session with `min session start`",
+        // 0.7's `activate` attached only with `--attach`, and `min session
+        // start` attaches unless `--detach` is given (BCLI-029).
+        "`min session activate` was removed: start a session without attaching with \
+         `min session start --detach`. For `min session activate --attach`, run \
+         `min session start`",
     ),
     (
         &["session"],
@@ -94,6 +98,11 @@ const RETIRED_COMMANDS: &[(&[&str], Retired, &str)] = &[
         Retired::Verb("run"),
         "`min session run` was removed: run a task in a box of its own with \
          `min task run <TASK>`",
+    ),
+    (
+        &["ls"],
+        Retired::Flag("raw"),
+        "`min ls --raw` was removed: list the boxes as JSON with `min ls -o json`",
     ),
     (
         &["task", "run"],
@@ -223,12 +232,13 @@ pub fn with_retired_command_hint(mut err: clap::Error, args: &[String]) -> clap:
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// List sessions
+    /// List the boxes of every project, with this machine's host rows: the
+    /// shortcut for `min box list --all`
     //
     // Deliberate exception to the `<noun> <verb>` convention (documented in
     // docs/reference/cli.md): `min ls` — the highest-traffic command in the
-    // CLI — keeps this bare top-level form, with its `--raw` and `--json`
-    // flags, for the scripts that read it. It is not an alias of
+    // CLI — keeps this bare top-level form, as the daily shortcut for
+    // `min box list --all`. It is not an alias of
     // `min session list`, which is `min box list` filtered to session boxes
     // (BCLI-030) and takes the `min box list` flags. Not an oversight — do
     // not remove it.
@@ -302,7 +312,9 @@ pub enum Command {
     ///
     /// Opens GitHub in your browser. With `--device`, or in a build with no
     /// browser sign-in, prints a code to enter at github.com instead. The
-    /// token is kept in the host keychain and never written to a file.
+    /// token is kept in the host keychain. On a Linux host with no Secret
+    /// Service keyring, it is kept in an encrypted file in your home
+    /// directory.
     Login(AuthLoginArgs),
     // `init`, `add`, and `update` are deliberate exceptions to the
     // `<noun> <verb>` convention (documented in docs/reference/cli.md): they
@@ -386,6 +398,10 @@ pub struct SessionArgs {
 }
 
 #[derive(Debug, Subcommand)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one value per run, parsed once from the command line"
+)]
 pub enum SessionCommand {
     // BCLI-030: `min box list`, filtered to session boxes.
     /// List the session boxes of the current project, in any state, as
@@ -568,8 +584,19 @@ pub enum BoxCommand {
     /// lists the boxes of every project
     List(BoxListArgs),
     /// Show one box: its id, name, type, parent, project, state, how it
-    /// ended, the identity it runs under, and its provider and host.
-    /// `--network` shows the box's effective network policy in its place
+    /// ended, when it was created, its last activity and title, its address,
+    /// egress and ports, whether its spec is stored, the identity it runs
+    /// under, and its provider and host. `--network` shows
+    /// the box's effective network policy in its place
+    ///
+    /// `Name origin` says where the box's name came from: `written` for a
+    /// name given with `--name` or the spec's `[box] name`, and `derived`
+    /// for a name Minimal made from the project's name and the entry's.
+    ///
+    /// `Identity` is the per-box identity the box runs under. `none` means
+    /// the box has none, because this host is not enrolled with a Gatehouse.
+    /// `unknown` means the host reports an identity that this `min` does not
+    /// know.
     Show(BoxShowArgs),
     /// Stop a running box and keep it: its record, its events and its
     /// files stay until `min box rm` removes them. `--force` kills every
@@ -741,6 +768,17 @@ pub enum HostCommand {
 pub struct HostShowArgs {
     /// The host, as `min host list` prints it (`local0`, `local-minvmd0`)
     pub host: String,
+    /// The format to write the host in (default: text)
+    #[arg(short = 'o', long = "output", value_enum)]
+    pub output: Option<HostShowOutputFormat>,
+}
+
+/// The rendering `min host show` writes, beside the text default.
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum HostShowOutputFormat {
+    /// One `min/v1/host` JSON object, with the port the host's hostname
+    /// proxy serves boxes on
+    Json,
 }
 
 // BCLI-049: `min host stop <host> [--force]`.
@@ -1962,6 +2000,12 @@ pub struct EgressArgs {
     /// named hosts by name and no address directly; see `--allow-subnets`.
     #[arg(long = "allow-dns-hosts", value_name = "HOST", value_parser = parse_dns_host)]
     pub allow_dns_hosts: Vec<String>,
+    /// Allow outbound traffic to every host of this service of the built-in
+    /// Service Library, e.g. `github`: the same as `--allow-dns-hosts` with
+    /// each of the service's hosts. Repeatable. It adds no secret. `min box
+    /// spec` shows the hosts it added
+    #[arg(long = "allow-service", value_name = "NAME", value_parser = parse_service_name)]
+    pub allow_service: Vec<String>,
     /// Allow this outbound transport protocol: tcp, udp, or icmp.
     /// Repeatable; unset allows every protocol. Replaces the
     /// `allow_protocols` that minimal.toml declares for the box. Narrows
@@ -1985,7 +2029,7 @@ pub struct EgressArgs {
     /// only on a host that can filter each box.
     #[arg(
         long = "deny-all-egress",
-        conflicts_with_all = ["allow_subnets", "allow_dns_hosts"]
+        conflicts_with_all = ["allow_subnets", "allow_dns_hosts", "allow_service"]
     )]
     pub deny_all_egress: bool,
 }
@@ -2116,6 +2160,19 @@ pub(crate) const START_NETWORK_LONG_HELP: &str = concat!(
     "The hyphenated spellings `no-net`, `host-net`, and `own-ip` are still accepted, but each \
      prints a one-line hint naming the current spelling."
 );
+
+/// The parser of `--allow-service`: a name the Service Library holds
+/// (gominimal/arch#209). Any other name is a usage error that lists the
+/// services.
+pub(crate) fn parse_service_name(raw: &str) -> Result<String, String> {
+    if boxes::core::services::service(raw).is_some() {
+        return Ok(raw.to_owned());
+    }
+    Err(format!(
+        "there is no service named {raw}. The services are: {}",
+        boxes::core::services::service_names().join(", ")
+    ))
+}
 
 /// The value of one `--allow-dns-hosts`: a DNS hostname, checked as the
 /// egress policy checks it, so a bad host is a usage error (exit 2) before
@@ -2354,13 +2411,27 @@ pub struct AttachArgs {
 
 #[derive(Debug, Args)]
 pub struct LsArgs {
-    /// Output raw session IDs (one per line) for piping into scripts
-    #[arg(long)]
-    pub raw: bool,
-    /// Output the full session list as JSON (pretty-printed). Conflicts
-    /// with `--raw`.
-    #[arg(long, conflicts_with = "raw")]
+    /// Write the boxes as one JSON array, as `min box list --all -o json`
+    /// does. The same as `-o json`
+    #[arg(long, conflicts_with = "output")]
     pub json: bool,
+    /// `json` writes the boxes as one JSON array; `wide` adds the PARENT,
+    /// PROVIDER, HOST and LAST ACTIVITY columns, as `min box list -o wide`
+    /// does
+    #[arg(short = 'o', long = "output", value_enum)]
+    pub output: Option<BoxListOutputFormat>,
+}
+
+impl LsArgs {
+    /// The rendering asked for: `--json` is `-o json`.
+    #[must_use]
+    pub fn output(&self) -> Option<BoxListOutputFormat> {
+        if self.json {
+            Some(BoxListOutputFormat::Json)
+        } else {
+            self.output
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -2415,6 +2486,9 @@ pub struct FinalizeInstallArgs {
         conflicts_with = "undo"
     )]
     pub ct_mark_mask: Option<u32>,
+    /// On Linux, also add you to the group of the TPM device, so the TPM seals the key of an encrypted file store that Minimal makes after your next login. A store whose key is in a file already keeps it there. The group lets every program you run send the TPM any command, which on a TPM whose owner and lockout hierarchies have no password includes clearing it
+    #[arg(long, conflicts_with = "undo")]
+    pub tpm: bool,
 }
 
 // gominimal/inbox#1179: `min uninstall [--yes] [--dry-run]`.
@@ -2542,7 +2616,9 @@ pub enum AuthCommand {
     ///
     /// Opens GitHub in your browser. With `--device`, or in a build with no
     /// browser sign-in, prints a code to enter at github.com instead. The
-    /// token is kept in the host keychain and never written to a file.
+    /// token is kept in the host keychain. On a Linux host with no Secret
+    /// Service keyring, it is kept in an encrypted file in your home
+    /// directory.
     Login(AuthLoginArgs),
     /// Show whether you are signed in to GitHub, and when the token expires
     ///
@@ -2614,7 +2690,9 @@ fn service_long_help() -> String {
 /// The parser of the retired `--preset`: it refuses every value, naming
 /// `--service`, so clap exits 2. A preset whose rule a stored-secret service
 /// gives as it was, under the same name or another, names that service. A
-/// sign-in service names `min auth login`, as `--service` does. Any other
+/// sign-in service names `min auth login`, as `--service` does. A service
+/// that gives hosts only names `network.uses` and `--allow-service`, as
+/// `--service` does. Any other
 /// value, and a bare `--preset`, lists the stored-secret services instead:
 /// the old `cloudflare`, `linear` and `sentry` presets sent the secret to
 /// an MCP host, and no service does.
@@ -2636,7 +2714,13 @@ fn refuse_preset(name: &str) -> Result<String, String> {
                 "--preset is replaced by --service, and {lookup} is a sign-in, not a stored secret. \
              Run `min auth login` to sign in"
             ),
-            Some(ServiceSecret::None) | None => {
+            // A service that gives hosts only exists, but has no secret.
+            Some(ServiceSecret::None) => format!(
+                "--preset is replaced by --service, and {lookup} gives hosts only, with no \
+                 secret to store. To let a box reach its hosts, add \"{lookup}\" to \
+                 network.uses in minimal.toml, or start the box with --allow-service {lookup}"
+            ),
+            None => {
                 let names = services::SERVICE_LIBRARY
                     .iter()
                     .filter(|service| matches!(service.secret, ServiceSecret::Store { .. }))

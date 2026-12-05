@@ -1230,23 +1230,144 @@ async fn session_delta_rpc_reports_vcs_state_for_a_git_workspace() {
     );
 }
 
-/// A session without a running host cannot say what is at risk: the RPC
-/// answers `Unavailable` (never an error), and the client gates the
-/// destroy conservatively without a listing.
+/// A box that never launched has no baseline to read its tree against.
+/// When its tree is not a git repository either, the RPC answers
+/// `Unchecked` with the tree and that reason, never an error, and the
+/// client gates the removal on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn session_delta_rpc_is_unavailable_without_a_running_host() {
+async fn session_delta_rpc_names_why_a_never_launched_box_is_unchecked() {
     use minimald_rpc::{SessionDelta, SessionDeltaRequest, SessionDeltaResponse};
 
     let server = TestServer::new().await;
     let mut client = server.connect().await;
-    // Configured but never attached: no host was minted, as for a
-    // stopped session or one recovered after a daemon restart.
+    // Configured but never attached: no host was minted, and no baseline
+    // was recorded.
     let session_id = create_session(&mut client).await;
+    let paths = session_paths(&server, session_id).await;
 
     let resp = client
         .call::<SessionDelta>(&SessionDeltaRequest { id: session_id })
         .await;
-    assert_eq!(resp, SessionDeltaResponse::Unavailable);
+    assert_eq!(
+        resp,
+        SessionDeltaResponse::Unchecked {
+            path: paths.working.as_utf8_path().to_string(),
+            error: "it is not a git repository, and there is no readable record \
+                    of the files from when the box started"
+                .to_owned(),
+        }
+    );
+}
+
+/// Stops the box `id` through the `StopBox` RPC, forced, and fails the test
+/// on a refusal.
+async fn stop_box(client: &mut TestClient, id: SessionId) {
+    use minimald_rpc::{Errorable, StopBox, StopBoxRequest};
+    match client
+        .call::<StopBox>(&StopBoxRequest { id, force: true })
+        .await
+    {
+        Errorable::Ok(_) => {}
+        Errorable::Err { error } => panic!("StopBox failed: {error}"),
+    }
+}
+
+/// gominimal/minimal#3991: a stopped box keeps its tree, so the RPC reads
+/// it against the baseline of its first launch, with no host running. An
+/// unchanged box reads clean, which lets `min box rm` remove it without
+/// `--force`. A change made after the stop still reads as changed, and so
+/// does it after a daemon restart, which reads the persisted baseline and
+/// never arms a fresh one against the changed tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_delta_rpc_reads_a_stopped_box_against_its_first_launch() {
+    use minimald_rpc::{SessionDelta, SessionDeltaRequest, SessionDeltaResponse};
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let session_id = create_until_stopped_session(&mut client).await;
+    let paths = session_paths(&server, session_id).await;
+    let working = paths.working.as_utf8_path().as_std_path().to_path_buf();
+    tokio::fs::write(working.join("seeded.txt"), b"v1")
+        .await
+        .unwrap();
+
+    let mut channel = client.open_shell(session_id).await;
+    await_echo(&mut channel).await;
+    stop_box(&mut client, session_id).await;
+
+    let delta = async |client: &mut TestClient| {
+        client
+            .call::<SessionDelta>(&SessionDeltaRequest { id: session_id })
+            .await
+    };
+    assert_eq!(
+        delta(&mut client).await,
+        SessionDeltaResponse::ChangedSinceActivation { rows: vec![] },
+        "an unchanged stopped box reads clean"
+    );
+
+    tokio::fs::write(working.join("scratch.txt"), b"made after the stop")
+        .await
+        .unwrap();
+    let changed = SessionDeltaResponse::ChangedSinceActivation {
+        rows: vec!["A scratch.txt".to_owned()],
+    };
+    assert_eq!(delta(&mut client).await, changed);
+
+    // The restart: the fresh actor never launched this box, so only the
+    // persisted baseline can answer.
+    server
+        .state
+        .sessions_manager()
+        .await
+        .shutdown(true)
+        .await
+        .expect("a forced shutdown has nothing left to refuse it");
+    drop(client);
+    let server = TestServer::new_in(server.into_state_dir()).await;
+    let mut client = server.connect().await;
+    assert_eq!(delta(&mut client).await, changed);
+}
+
+/// gominimal/minimal#3991: when the tree of a stopped box cannot be read,
+/// the RPC names the path that failed and the failure in plain words.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_delta_rpc_names_the_path_it_could_not_read() {
+    use minimald_rpc::{SessionDelta, SessionDeltaRequest, SessionDeltaResponse};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+    let session_id = create_until_stopped_session(&mut client).await;
+    let paths = session_paths(&server, session_id).await;
+    let working = paths.working.as_utf8_path().as_std_path().to_path_buf();
+
+    let mut channel = client.open_shell(session_id).await;
+    await_echo(&mut channel).await;
+    stop_box(&mut client, session_id).await;
+
+    let locked = working.join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("inside.txt"), b"x").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        // A privileged runner reads it anyway: nothing fails to check.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipping: this user reads a directory with mode 000");
+        return;
+    }
+
+    let resp = client
+        .call::<SessionDelta>(&SessionDeltaRequest { id: session_id })
+        .await;
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        resp,
+        SessionDeltaResponse::Unchecked {
+            path: locked.display().to_string(),
+            error: "permission denied".to_owned(),
+        }
+    );
 }
 
 /// Selecting "delete" on the shell-exit prompt must tear the connection down
@@ -14700,7 +14821,8 @@ fn build_record(mode: boxes::NetworkMode, egress: Option<boxes::EgressPolicy>) -
         bound_ports: std::collections::BTreeSet::new(),
         ends_with_run: false,
         sealed_deliveries: Vec::new(),
-        root_certificate: None,
+        infrastructure_cas: Vec::new(),
+        host_trusted_cas: Vec::new(),
         box_type: None,
         parent: None,
         project_root: None,
@@ -18838,6 +18960,129 @@ async fn restart_refuses_stored_spec_its_root_excludes_keeps_state() {
     assert_eq!(
         read_record(&server, id).await.state().unwrap(),
         RecordState::Running
+    );
+}
+
+/// The spec a create of an entry of the project type `box_type`, built on
+/// the built-in `root`, sends (BOX-001, BOX-059): `box.type` names the
+/// project type and `type.root` its root. The lifetime is `until_stopped`,
+/// so the box restarts.
+fn project_type_spec(box_type: &str, root: &str, pty_enabled: bool) -> serde_json_lenient::Value {
+    let mut spec = mfile::spec::BoxSpec::for_session(None, mfile::spec::SpecFlags::default());
+    spec.lifetime = mfile::spec::Lifetime::UntilStopped;
+    spec.pty_enabled = pty_enabled;
+    spec.box_type = box_type.to_string();
+    spec.type_root = Some(root.to_string());
+    serde_json_lenient::to_value(&spec).expect("a spec serializes")
+}
+
+/// BOX-001, BOX-025, BOX-160, BOX-176: a box filed under a project type,
+/// with `[type] root` in its stored spec, launches from that spec, resumes
+/// on attach after a stop, and restarts, running or stopped. The stored
+/// spec reads back with its type and root on each path. The admission
+/// check of a restart reads the project type's root: a `ci` box, built on
+/// `task`, whose stored spec sets a terminal is refused as a `task` box.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_typed_boxes_launch_resume_and_restart_from_stored_spec() {
+    use boxes::core::record::RecordState;
+    use minimald_rpc::RestartRefusalKind;
+
+    let server = TestServer::new().await;
+    let mut client = server.connect().await;
+
+    // A `netsess` box, built on `session`.
+    let net = create_session_with_spec(
+        &mut client,
+        Some("netsess-box"),
+        "/uwu",
+        Some(project_type_spec("netsess", "session", true)),
+    )
+    .await;
+    assert_eq!(
+        read_record(&server, net).await.box_type.as_deref(),
+        Some("netsess")
+    );
+    let stored = std::fs::read(record_dir(&server, net).await.join("spec.json")).unwrap();
+    let read = crate::box_runtime::stored_spec(&stored).expect("the daemon reads the stored spec");
+    assert_eq!(
+        (read.box_type.as_str(), read.type_root.as_deref()),
+        ("netsess", Some("session"))
+    );
+    // The first launch reads the stored spec (`held_spec`).
+    launch_host_for(&server, net).await;
+    // A stopped `netsess` box resumes on attach (`checked_stored_spec`).
+    stop_through_daemon(&server, net).await;
+    attach_and_echo(&mut client, net)
+        .await
+        .expect("an attach to a stopped netsess box resumes it");
+    assert_eq!(
+        read_record(&server, net).await.state().unwrap(),
+        RecordState::Running
+    );
+    // A running `netsess` box restarts.
+    assert!(
+        restart_box_in(&server, net)
+            .await
+            .expect("a running netsess box restarts"),
+        "the box was running"
+    );
+    let record = read_record(&server, net).await;
+    assert_eq!(record.state().unwrap(), RecordState::Running);
+    assert_eq!(record.box_type.as_deref(), Some("netsess"));
+
+    // A `ci` box, built on `task`.
+    let ci = create_task_with_spec(
+        &mut client,
+        Some("ci-box"),
+        "/ci",
+        Some(project_type_spec("ci", "task", false)),
+    )
+    .await;
+    assert_eq!(
+        read_record(&server, ci).await.box_type.as_deref(),
+        Some("ci")
+    );
+    launch_host_for(&server, ci).await;
+    assert!(
+        restart_box_in(&server, ci)
+            .await
+            .expect("a running ci box restarts"),
+        "the box was running"
+    );
+    stop_through_daemon(&server, ci).await;
+    assert!(
+        !restart_box_in(&server, ci)
+            .await
+            .expect("a stopped ci box restarts"),
+        "the box was stopped"
+    );
+    assert_eq!(
+        read_record(&server, ci).await.state().unwrap(),
+        RecordState::Running
+    );
+
+    // The root check reads the project type's root: a terminal is refused
+    // for a `ci` box, as for a `task` box.
+    let ending = stop_through_daemon(&server, ci).await;
+    rewrite_spec(&server, ci, &project_type_spec("ci", "task", true)).await;
+    let refusal = restart_refusal(&server, ci).await;
+    assert_eq!(
+        (refusal.kind, refusal.exit_code),
+        (RestartRefusalKind::Spec, 3),
+        "{refusal}"
+    );
+    for words in [
+        "`io.pty_enabled` to `true`",
+        "type `ci`, which extends the built-in type `task`",
+    ] {
+        assert!(
+            refusal.message.contains(words),
+            "{words:?} not in {refusal}"
+        );
+    }
+    assert_eq!(
+        read_record(&server, ci).await.state().unwrap(),
+        RecordState::Stopped(ending)
     );
 }
 

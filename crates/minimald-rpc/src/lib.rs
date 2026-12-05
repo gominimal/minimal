@@ -650,12 +650,21 @@ pub struct BoxConfig {
     /// A daemon that predates the field ignores it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sealed_deliveries: Vec<boxes::SealedDelivery>,
-    /// The Box Egress Proxy's root certificate, PEM-encoded, for the box to
-    /// trust. `None` until the proxy publishes the certificate
-    /// (<https://github.com/gominimal/minimal/issues/2437>), and the daemon
-    /// reads nothing from it yet.
+    /// The Box Egress Proxy's root certificate, PEM-encoded, as the client
+    /// read it from the proxy's published identity, for a box with a grant
+    /// the proxy serves. The daemon checks it against the published root,
+    /// and adds it to the stored spec's `infrastructure_cas` when the box
+    /// takes the proxy's interception. `None` for a box with no such grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_certificate: Option<String>,
+    /// The CAs of the client configuration (user and organization
+    /// `config.toml`), each in canonical PEM: the CAs the Box Host's own
+    /// trust store may take for the box's fetches. Outside the spec and its
+    /// projection. A project or a loadout never adds to it, since every box
+    /// on the host shares that store. Empty when the client configuration
+    /// names none. A daemon that predates the field ignores it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_trusted_cas: Vec<String>,
     /// The client verb that asked for the box. The daemon stamps the
     /// record's Box Type from it. A client that predates the field sends
     /// none, and the box is a session.
@@ -1516,6 +1525,10 @@ pub struct ExposeDecisionReport {
 /// The host clamps a longer one, so a report cannot grow the host's log.
 pub const REFUSED_EGRESS_TEXT_MAX: usize = 64;
 
+/// The longest `name` a [`RefusedEgressReport`] carries: the longest DNS
+/// name in its text form. The host clamps a longer one.
+pub const REFUSED_NAME_MAX: usize = 253;
+
 /// The in-VM daemon's report of one refused own-address egress flow: the
 /// relay dropped a box's frame against its egress rules and said so in its
 /// rate-limited drop line, and the same event is reported to the host,
@@ -1537,6 +1550,12 @@ pub struct RefusedEgressReport {
     /// The rule that dropped it, as the drop line names it, at most
     /// [`REFUSED_EGRESS_TEXT_MAX`] bytes.
     pub rule: String,
+    /// The name the box looked up, when the refusal is of a name and not
+    /// of a flow (NET-172): its resolver answered NXDOMAIN (NET-141). At
+    /// most [`REFUSED_NAME_MAX`] bytes. Omitted for a flow, so a
+    /// host that predates the field reads a flow's report unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// The read-only row verb's key: the box's name, the identity a row is
@@ -2689,6 +2708,7 @@ impl CreateSessionRequest {
                 attrs: Default::default(),
                 sealed_deliveries: Vec::new(),
                 root_certificate: None,
+                host_trusted_cas: Vec::new(),
                 creating_verb: CreatingVerb::default(),
                 project_root: None,
                 host_ip_registration: None,
@@ -3467,6 +3487,12 @@ pub struct BoxListingEntry {
     /// The box's type, `None` for a record that predates the field.
     #[serde(default)]
     pub box_type: Option<String>,
+    /// The built-in type the box's type is built on (BOX-059): the type
+    /// itself for a built-in type, and the stored spec's `type.root` for a
+    /// project type. `None` when the daemon cannot tell, and from a daemon
+    /// that predates the field. [`Self::is_of_type_noun`] reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_root: Option<String>,
     /// The box that created this one, `None` for a box created outside
     /// any box.
     #[serde(default)]
@@ -3534,6 +3560,17 @@ pub struct BoxListingEntry {
     /// input, from the same live attributes. `None` when neither is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_activity: Option<chrono::DateTime<Utc>>,
+}
+
+impl BoxListingEntry {
+    /// Whether a type noun, `session` or `task`, covers this box
+    /// (BCLI-030; owner ruling 2026-12-03, gominimal/minimal#3997): the
+    /// box's type is `noun`, or its type is built on `noun`. A record
+    /// with no type is covered by no noun.
+    #[must_use]
+    pub fn is_of_type_noun(&self, noun: &str) -> bool {
+        self.box_type.as_deref() == Some(noun) || self.type_root.as_deref() == Some(noun)
+    }
 }
 
 /// A build box running for a box (NET-171). It keeps no record (BOX-210), so
@@ -4009,7 +4046,7 @@ pub enum SessionDeltaResponse {
         /// One row per file with uncommitted changes (untracked renders
         /// as `A`).
         uncommitted: Vec<String>,
-        /// Commits on any branch that no remote has.
+        /// Commits on any branch, or on a detached HEAD, that no remote has.
         unpushed_commits: u64,
     },
     /// No usable VCS state (no root `.git`, git missing or failing): the
@@ -4017,6 +4054,11 @@ pub enum SessionDeltaResponse {
     /// which may include work that was committed during the session. An
     /// empty vec means nothing changed since activation.
     ChangedSinceActivation { rows: Vec<String> },
+    /// The workspace exists, but reading it failed: `path` is what could not
+    /// be checked, and `error` says why in plain words, lower-case, for the
+    /// client to print after the path. A client that predates this variant
+    /// fails to decode it and treats the answer as [`Self::Unavailable`].
+    Unchecked { path: String, error: String },
     /// Neither VCS state nor a baseline delta could be computed — no such
     /// session, no running host, no baseline, or the bounded computation
     /// failed. The caller cannot claim anything about the workspace.
@@ -4333,6 +4375,40 @@ pub struct BoxRuntimeFacts {
     /// same silence an empty list reads as.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_port_collisions: Vec<SharedPortCollision>,
+    /// The names this box looked up that its egress refused (NET-172):
+    /// one row per name, the most recent refusal first. Serde-defaulted and
+    /// omitted when empty, so a daemon that predates the field reads as a
+    /// box that was refused nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_names: Vec<RefusedName>,
+    /// How many refused names the daemon stopped keeping for this box,
+    /// because the box was refused more distinct names than it keeps
+    /// (NET-172). Omitted when zero.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub refused_names_not_kept: u64,
+}
+
+/// Serde helper: leave a zero count out.
+const fn is_zero_u64(count: &u64) -> bool {
+    *count == 0
+}
+
+/// One name a box looked up that its egress refused (NET-141), as the
+/// daemon keeps it for the box (NET-172). A repeat of the name is counted
+/// on this row, never kept as a row of its own.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RefusedName {
+    /// The name, lowercased and without the root dot.
+    pub name: String,
+    /// The record type of the last refused query for the name (`A`,
+    /// `AAAA`, ...).
+    pub query_type: String,
+    /// How many queries for the name were refused.
+    pub count: u64,
+    /// When the name was first refused: Unix seconds.
+    pub first_refused: i64,
+    /// When the name was last refused: Unix seconds.
+    pub last_refused: i64,
 }
 
 impl OneshotSshRpc for GetSessionRuntimeFacts {
@@ -4906,6 +4982,7 @@ mod box_listing_tests {
 
     fn entry(state: &str) -> BoxListingEntry {
         BoxListingEntry {
+            type_root: None,
             title: None,
             last_activity: None,
             network: None,

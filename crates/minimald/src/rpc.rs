@@ -2330,6 +2330,21 @@ pub(crate) fn effective_policy_reply(
     }
 }
 
+/// The record id of the box that `id` names: its `box_id` first, its
+/// record id second, as [`crate::box_manager::BoxManagerHandle::record_ids`]
+/// resolves a listed id (gominimal/arch Addressing). An id no record names
+/// stays as it is, and the lookup that follows finds nothing.
+async fn record_id_of(
+    mngr: &crate::box_manager::BoxManagerHandle,
+    id: SessionId,
+) -> Result<SessionId, ConnectionError> {
+    let ids = mngr
+        .record_ids(&[id])
+        .await
+        .map_err(|e| ConnectionError::Internal(e.to_string()))?;
+    Ok(ids.first().copied().unwrap_or(id))
+}
+
 /// `GetEffectiveSessionPolicy`: the same record
 /// [`serve_get_session_policy`] serves, with the egress half resolved to what
 /// the gate enforces — the answer `min session policy` renders (NET-075).
@@ -2354,7 +2369,11 @@ async fn serve_get_effective_session_policy(
             let opt_out = s.deny_all_opt_out().await;
             let mngr = s.sessions_manager().await;
             let predicate = match req {
-                GetEffectiveSessionPolicyRequest::Id(id) => BoxKeyPredicate::Id(id),
+                // A box is named by its `box_id` (a VM guest's differs from
+                // its record id), as `ShowBox` resolves it.
+                GetEffectiveSessionPolicyRequest::Id(id) => {
+                    BoxKeyPredicate::Id(record_id_of(&mngr, id).await?)
+                }
                 GetEffectiveSessionPolicyRequest::Name(name) => BoxKeyPredicate::Name(name),
             };
             let record = mngr
@@ -2411,7 +2430,10 @@ async fn serve_get_live_ingress(
         .handle_channel(c, async |req| {
             let mngr = s.sessions_manager().await;
             let predicate = match req {
-                minimald_rpc::GetLiveIngressRequest::Id(id) => BoxKeyPredicate::Id(id),
+                // As `GetEffectiveSessionPolicy` resolves it.
+                minimald_rpc::GetLiveIngressRequest::Id(id) => {
+                    BoxKeyPredicate::Id(record_id_of(&mngr, id).await?)
+                }
                 minimald_rpc::GetLiveIngressRequest::Name(name) => BoxKeyPredicate::Name(name),
             };
             let session = mngr
@@ -2516,12 +2538,18 @@ async fn serve_get_session_runtime_facts(
                     // the registry's lock, a plain map lookup, so it never
                     // holds up the reply.
                     let shared_port_collisions = shared_port_collisions_of(&mngr, record.id);
+                    // NET-172: the names the box's egress refused, as the
+                    // box's DNS gate kept them.
+                    let (refused_names, refused_names_not_kept) =
+                        crate::net::refused_names::refused_names_of(record.id);
                     Ok(Errorable::Ok(minimald_rpc::BoxRuntimeFacts {
                         id: record.id,
                         host_ip_enforcement,
                         unaudited_listen_ports,
                         audit_log,
                         shared_port_collisions,
+                        refused_names,
+                        refused_names_not_kept,
                     }))
                 }
             }
@@ -2584,10 +2612,10 @@ async fn serve_get_session_hooks(
 
 /// `SessionDelta`: the session workspace's at-risk report — VCS-exact
 /// (uncommitted files, unpushed commits) when the tree is a git repository,
-/// the changed-since-activation rows otherwise. Best-effort by contract: an
-/// unknown session, a session without a running host, and a failed
-/// computation all answer `Unavailable` rather than an error — the client's
-/// destroy confirm renders with or without the listing.
+/// the changed-since-activation rows otherwise. A box without a running
+/// host is read from its kept tree. Best-effort by contract: an unknown
+/// box answers `Unavailable`, and a failed computation answers `Unchecked`
+/// with what failed, rather than an error.
 async fn serve_session_delta(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
@@ -4720,6 +4748,45 @@ mod admission_refusal_tests {
             } => {
                 assert!(error.contains("io.pty_enabled"), "{error}");
                 assert!(error.contains("No box was created."), "{error}");
+                assert_eq!(exit_code, Some(3), "{error}");
+                assert_eq!(code, None);
+                assert_eq!(hint, None);
+            }
+            CreateSessionReply::Ok(reply) => panic!("the create is refused, not {reply:?}"),
+        }
+        let mngr = server.state.sessions_manager().await;
+        assert!(mngr.list_boxes(None).await.unwrap().is_empty());
+    }
+
+    // BOX-001: a spec whose type is built on another built-in type than the
+    // creating verb's reaches the client with exit code 3 and its text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verb_root_refusal_reply_carries_exit_code() {
+        let server = TestServer::new().await;
+        let mut client = server.connect().await;
+        let mut req = create_session_req("ci-as-session", "/uwu");
+        req.config.creating_verb = minimald_rpc::CreatingVerb::Session;
+        req.spec = Some(serde_json_lenient::json!({
+            "v": 0,
+            "entry": "check",
+            "box": {"type": "ci"},
+            "type": {"root": "task"},
+            "install": {"packages": []},
+            "network": {"mode": "host_ip"},
+        }));
+        match client.call::<CreateSession>(&req).await {
+            CreateSessionReply::Err {
+                error,
+                code,
+                exit_code,
+                hint,
+            } => {
+                assert_eq!(
+                    error,
+                    "The box spec names the type `ci`, which extends the built-in type `task`, \
+                     and this command creates `session` boxes. No box was created. Run \
+                     `min task run check` to run a box of that type."
+                );
                 assert_eq!(exit_code, Some(3), "{error}");
                 assert_eq!(code, None);
                 assert_eq!(hint, None);

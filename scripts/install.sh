@@ -528,7 +528,7 @@ offer_package_removal() {
 # Minimal box-name service — on macOS, the boot unit that reserves the local
 # range too; on Linux, the user-namespace profile (recorded as the step's
 # own), the classifier tree (recorded the same way) with the units that
-# rebuild it at boot, and the kvm group membership. None of it is in
+# rebuild it at boot, and the kvm and TPM device group memberships. None of it is in
 # the install record, and all of it outlives `min`. The profile may instead
 # have been installed separately, with root, by install-apparmor-profile.sh
 # (no record): it outlives minimald the same way, so it rides in the same
@@ -553,6 +553,7 @@ maybe_remove_finalize_install() {
     _aa_tunable="$_aa_dir/tunables/minimald"
     _aa_record="$_fi_root/var/lib/minimal/finalize-install-apparmor-profile"
     _kvm_record="$_fi_root/var/lib/minimal/finalize-install-kvm-group"
+    _tpm_record="$_fi_root/var/lib/minimal/finalize-install-tpm-group"
     _cls_record="$_fi_root/var/lib/minimal/finalize-install-classifier"
     _cls_root=/sys/fs/cgroup/minimald.slice
     _lib_dir="$_fi_root/usr/local/lib/minimal"
@@ -704,6 +705,12 @@ maybe_remove_finalize_install() {
             _fi_owned=1
             _fi_undo="$_fi_undo${_fi_undo:+
 }      while IFS= read -r u; do sudo gpasswd -d \"\$u\" kvm; done < $(shq "$_kvm_record"); sudo rm -f $(shq "$_kvm_record")"
+        fi
+        if [ -e "$_tpm_record" ]; then
+            _fi_list="$_fi_list${_fi_list:+, }the TPM device group membership"
+            _fi_owned=1
+            _fi_undo="$_fi_undo${_fi_undo:+
+}      while read -r g u; do sudo gpasswd -d \"\$u\" \"\$g\"; done < $(shq "$_tpm_record"); sudo rm -f $(shq "$_tpm_record")"
         fi
     fi
     [ -n "$_fi_list" ] || return 0
@@ -1315,7 +1322,9 @@ min_stop() {
                 return 1
                 ;;
         esac
-        if printf '%s\n' "$_boxes" | grep -qE '"state": *"running"'; then
+        # A box is live while pending, materializing or running, as the
+        # daemon counts it and as listed_box_ids reads it.
+        if printf '%s\n' "$_boxes" | grep -qE '"state": *"(pending|materializing|running)"'; then
             echo "$sessions_live_msg" >&2
             return 1
         fi
@@ -1364,7 +1373,15 @@ confirm_force_stop() {
             ;;
         *)
             say "warning: the running daemon has active sessions:"
-            "$bindir/min" ls >&2 </dev/null || true
+            # Only the live boxes, the ones a yes covers: a box that is
+            # stopped or exited ends nothing. A listing that fails, or that
+            # names no session because only a build box runs (its id is
+            # null), falls back to `min ls`, which shows every row.
+            if _live="$(listed_box_ids)" && [ -n "$(printf '%s' "$_live" | tr -d '[:space:]')" ]; then
+                printf '%s\n' "$_live" | sed '/^$/d; s/^/  /' >&2
+            else
+                "$bindir/min" ls >&2 </dev/null || true
+            fi
             ;;
     esac
     say ""
@@ -1395,11 +1412,56 @@ confirm_force_stop() {
 # passed --force-stop, or answered yes on the terminal. The post-swap stop
 # reads it, so it never forces a stop the user did not agree to. A yes covers
 # only the sessions the question listed, so their ids are kept in
-# pre_swap_sessions (`min ls --raw`, one per line). A listing that fails leaves
+# pre_swap_sessions (listed_box_ids, one per line). A listing that fails leaves
 # it empty, and then every session the post-swap stop finds counts as new.
 daemon_stop_tried=0
 daemon_stop_consent=0
 pre_swap_sessions=
+
+# listed_box_ids prints the id of every box the installed min lists, one per
+# line. A min from 0.7 or from the 0.8 development line before #3937 has
+# `min ls --raw`. A later one removed it, so its ids come from
+# `min box list --all -o json`, kept to the live boxes, since the consent
+# covers live sessions: a stopped box on a stopped VM is in that listing and
+# in no question the user answered. The JSON writes each object's keys one
+# per line, an object opening and closing at two spaces: a line that starts
+# with `"id": "` holds a box's id, and a `"state"` of `pending`,
+# `materializing` or `running` marks it live, as the daemon counts it. A
+# build box's id is null, and a string value cannot start a line, so neither
+# is read as an id. Fails when neither listing works, when a host did not
+# answer, and when the JSON has a layout this parser does not know.
+listed_box_ids() {
+    if _ids="$("$bindir/min" ls --raw 2>/dev/null </dev/null)"; then
+        printf '%s\n' "$_ids"
+        return 0
+    fi
+    # A host that did not answer leaves its boxes out of a listing that
+    # still exits 0, and a live session there would go unseen, so that
+    # listing proves nothing either.
+    _lerr="$(mktemp 2>/dev/null || mktemp -t minimal)" || return 1
+    _json="$("$bindir/min" box list --all -o json 2>"$_lerr" </dev/null)" || {
+        rm -f "$_lerr"
+        return 1
+    }
+    if grep -qF -e "$host_unreached_msg" "$_lerr"; then
+        rm -f "$_lerr"
+        return 1
+    fi
+    rm -f "$_lerr"
+    # A layout this parser does not know fails rather than reading as no
+    # live box: a listing with content but no `"id":` key it recognises, or
+    # one whose objects do not each close where this parser expects, proves
+    # nothing, and the post-swap check must then refuse to force a stop.
+    printf '%s\n' "$_json" | awk '
+        /^  \{/ { id = ""; running = 0 }
+        /^ *"id": / { keys++ }
+        /^ *"id": *"/ { id = $0; sub(/^ *"id": *"/, "", id); sub(/".*$/, "", id) }
+        /^ *"state": *"(pending|materializing|running)"/ { running = 1 }
+        /^  \}/ { closed++; if (id != "" && running) print id }
+        !/^[ \t]*[][]*[ \t]*$/ { content = 1 }
+        END { if ((content && keys == 0) || closed != keys) exit 1 }
+    '
+}
 stop_running_daemon() {
     [ "$daemon_stop_tried" -eq 0 ] || return 0
     daemon_stop_tried=1
@@ -1419,8 +1481,7 @@ stop_running_daemon() {
         fi
         case "$_stop_out" in
             *"$sessions_live_msg"*|*"$boxes_unknown_msg"*)
-                pre_swap_sessions="$("$bindir/min" ls --raw 2>/dev/null </dev/null)" \
-                    || pre_swap_sessions=
+                pre_swap_sessions="$(listed_box_ids)" || pre_swap_sessions=
                 confirm_force_stop pre "$_stop_out" || return 1
                 daemon_stop_consent=1
                 ;;
@@ -1918,7 +1979,7 @@ stop_stale_daemon_now() {
 # Succeeds when every live session the daemon lists now was in the list the
 # pre-swap yes covered. A failed listing proves nothing, so it fails too.
 sessions_seen_pre_swap() {
-    _now="$("$bindir/min" ls --raw 2>/dev/null </dev/null)" || return 1
+    _now="$(listed_box_ids)" || return 1
     printf '%s\n' "$_now" | while read -r _id; do
         [ -z "$_id" ] && continue
         printf '%s\n' "$pre_swap_sessions" | grep -qxF -e "$_id" || exit 1
