@@ -1250,19 +1250,20 @@ mod tests {
         // A type that sets a key in both forms is not checked against
         // itself, and each form constrains the type that extends it.
         let both = "[box_types.dev]\nextends = \"session\"\n\
-                    constraints = { restart = [\"never\", \"always\"], execution = { restart = \"never\" } }\n";
+                    constraints = { lifetime = [\"until_complete\", \"until_stopped\"], \
+                    box = { lifetime = \"until_complete\" } }\n";
         types(both).expect("one type's two forms are not checked against each other");
         let err = types(&format!(
-            "{both}[box_types.leaf]\nextends = \"dev\"\nconstraints = {{ restart = \"always\" }}\n"
+            "{both}[box_types.leaf]\nextends = \"dev\"\nconstraints = {{ lifetime = \"until_stopped\" }}\n"
         ))
-        .expect_err("the section form of dev excludes always");
+        .expect_err("the section form of dev excludes until_stopped");
         assert_eq!(
             err,
             BoxTypeError::Loosening {
                 name: "leaf".into(),
-                key: "restart".into(),
+                key: "lifetime".into(),
                 parent: "dev".into(),
-                value: Some("\"always\"".into()),
+                value: Some("\"until_stopped\"".into()),
             }
         );
 

@@ -615,7 +615,7 @@ forward = "ctrl-]"
 | `leader` | `ctrl-]` | The chord that enters command mode, as a logical key name (`"ctrl-]"`, `"ctrl-^"`, `"d"`, …). Rejected loudly at load if termios-special (`ctrl-c`, `ctrl-w`, `ctrl-\`, … — consumed by the line discipline before the app) or wrapping-ambiguous (`ctrl-i` = TAB, `ctrl-m` = CR, …) |
 | `bell_on_leader` | `false` | Ring the terminal bell (BEL `0x07`) on entering command mode. The terminal renders it per its own bell config; minimal picks no modality |
 | `subcommands.detach` | `d` | The command-mode key that detaches the channel |
-| `subcommands.forward` | `ctrl-]` | The command-mode key that verbatim-forwards a leader byte down the PTY (for nested sessions). Defaults to the resolved `leader`, so a double-press forwards |
+| `subcommands.forward` | `ctrl-]` | The command-mode key that verbatim-forwards a leader byte down the PTY, to a program in the box that reads it. Defaults to the resolved `leader`, so a double-press forwards |
 
 Key names take one of two forms: `ctrl-<glyph>`, where the glyph is a single
 ASCII character in `@`..`~` (so `ctrl-2` and `ctrl-?` are rejected), or a

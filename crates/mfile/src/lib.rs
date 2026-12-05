@@ -2885,6 +2885,66 @@ impl File {
         }
     }
 
+    /// Each `profile` that a table other than a task's own sets, with the
+    /// table as a warning names it, in file order of the tables: the
+    /// session defaults, a `[sessions.<name>]` entry, a `[boxes.<name>]`
+    /// entry that is no task, a `[defaults.<type>]` table and a Box Type's
+    /// `defaults`. A task's own `profile` and `[defaults]`'s are warned of
+    /// with their own text.
+    fn untasked_profiles(&self) -> Vec<(String, String)> {
+        let profile = |t: &toml::Table| {
+            t.get("profile")
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+        };
+        let mut found = Vec::new();
+        if let Some(p) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.extra.get("profile"))
+            .and_then(toml::Value::as_str)
+        {
+            found.push(("defaults.session".to_owned(), p.to_owned()));
+        }
+        for (key, label) in [("sessions", "sessions"), ("boxes", "boxes")] {
+            let Some(entries) = self.extra.get(key).and_then(toml::Value::as_table) else {
+                continue;
+            };
+            for (name, body) in entries {
+                if key == "boxes"
+                    && (self.box_tasks.contains_key(name)
+                        || self.box_task_refusals.contains_key(name))
+                {
+                    continue;
+                }
+                if let Some(p) = body.as_table().and_then(profile) {
+                    found.push((format!("{label}.{name}"), p));
+                }
+            }
+        }
+        for (name, body) in &self.defaults.extra {
+            if let Some(p) = body.as_table().and_then(profile) {
+                found.push((format!("defaults.{name}"), p));
+            }
+        }
+        if let Some(types) = self
+            .extra
+            .get(BOX_TYPES_TABLE)
+            .and_then(toml::Value::as_table)
+        {
+            for (name, ty) in types {
+                if let Some(p) = ty
+                    .get("defaults")
+                    .and_then(toml::Value::as_table)
+                    .and_then(profile)
+                {
+                    found.push((format!("{BOX_TYPES_TABLE}.{name}.defaults"), p));
+                }
+            }
+        }
+        found
+    }
+
     /// The tables the file wrote its session settings in, as a warning
     /// names them: `[defaults.session]`, the legacy `[session]`, or both
     /// when the file writes both.
@@ -3064,6 +3124,13 @@ impl File {
                     table = self.task_table(task_name),
                 ));
             }
+        }
+        // #4081: 0.8 starts a box from a table that sets `profile`, and
+        // warns of it, wherever the table is.
+        for (table, p) in self.untasked_profiles() {
+            warn(format!(
+                "[{table}]profile = \"{p}\" defined, but profiles were removed in 0.5.1; move its packages to [{table}] packages"
+            ));
         }
         for (output_name, output) in &self.outputs {
             if !output.extra.is_empty() {
@@ -6019,6 +6086,58 @@ mod tests {
         std::fs::write(&path, body).unwrap();
         let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
         (capture.contents(), path, dir)
+    }
+
+    /// #4081: on 0.8, a `profile` in any table still loads, and each one
+    /// warns, naming the table that sets it and where its packages go.
+    #[test]
+    fn profile_in_any_table_warns_and_loads() {
+        let body = "\
+[defaults]
+profile = \"old\"
+
+[defaults.session]
+profile = \"s\"
+
+[defaults.devbox]
+profile = \"d\"
+
+[box_types.devbox]
+extends = \"session\"
+defaults = { profile = \"t\" }
+
+[sessions.shell]
+profile = \"dev\"
+
+[boxes.web]
+type = \"devbox\"
+profile = \"w\"
+
+[tasks.lint]
+bash = \"true\"
+profile = \"ci\"
+";
+        let (out, _path, _dir) = load_warnings(body);
+        for line in [
+            "warning: [defaults]profile = \"old\" defined, but profiles were removed in 0.5.1; \
+             move its packages to each task's [tasks.<name>] packages (or [stack] \
+             build_packages / runtime_packages, which apply to every task)",
+            "warning: [tasks.lint]profile = \"ci\" defined, but profiles were removed in \
+             0.5.1; move its packages to [tasks.lint] packages",
+            "warning: [defaults.session]profile = \"s\" defined, but profiles were removed \
+             in 0.5.1; move its packages to [defaults.session] packages",
+            "warning: [sessions.shell]profile = \"dev\" defined, but profiles were removed \
+             in 0.5.1; move its packages to [sessions.shell] packages",
+            "warning: [boxes.web]profile = \"w\" defined, but profiles were removed in \
+             0.5.1; move its packages to [boxes.web] packages",
+            "warning: [defaults.devbox]profile = \"d\" defined, but profiles were removed \
+             in 0.5.1; move its packages to [defaults.devbox] packages",
+            "warning: [box_types.devbox.defaults]profile = \"t\" defined, but profiles were \
+             removed in 0.5.1; move its packages to [box_types.devbox.defaults] packages",
+        ] {
+            assert!(out.contains(line), "{line}\n{out}");
+        }
+        assert!(!out.contains("unknown fields"), "{out}");
     }
 
     /// #3188: the entry tables, `[box_types]`, the box settings in

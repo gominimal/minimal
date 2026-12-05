@@ -22962,15 +22962,155 @@ async fn box_spec_argument_directory_then_entry_then_box() {
     );
 }
 
+// #4081: on 0.8, a `profile` in a session entry, a task entry or
+// `[defaults]` warns when the file loads, and the start's expansion and
+// `min box spec` go on.
+#[tokio::test]
+async fn profile_warns_and_starts_on_0_8() {
+    let body = "[defaults]\nprofile = \"old\"\n\n\
+                [sessions.dev]\nprofile = \"dev\"\n\n\
+                [tasks.lint]\nexec = \"true\"\nprofile = \"ci\"\n";
+    let (project, global) = spec_project(body);
+    let dir = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 path");
+    let file = mfile::File::from_dir_quiet(project.path())
+        .unwrap_or_else(|refusal| panic!("the file loads: {}", refusal.error()));
+    let lines = file.diagnostics().join("\n");
+    for line in [
+        "warning: [sessions.dev]profile = \"dev\" defined, but profiles were removed in \
+         0.5.1; move its packages to [sessions.dev] packages",
+        "warning: [tasks.lint]profile = \"ci\" defined, but profiles were removed in 0.5.1; \
+         move its packages to [tasks.lint] packages",
+        "warning: [defaults]profile = \"old\" defined, but profiles were removed in 0.5.1; \
+         move its packages to each task's [tasks.<name>] packages (or [stack] \
+         build_packages / runtime_packages, which apply to every task)",
+    ] {
+        assert!(lines.contains(line), "{line}\n{lines}");
+    }
+    crate::session_box_expansion(dir, Some("dev"), true, &crate::SelectedLoadouts::default())
+        .expect("the session entry expands")
+        .expect("the project has a minimal.toml");
+    crate::task_box_entry(dir, "lint", true, &crate::SelectedLoadouts::default(), None)
+        .expect("the task entry expands");
+    for entry in ["dev", "lint"] {
+        box_spec_text(&global, &["min", "box", "spec", entry])
+            .await
+            .unwrap_or_else(|e| panic!("{entry} renders: {e:#}"));
+    }
+}
+
+// #4067: an entry's flat `name` is the box's written name. The start's
+// expansion names the box from it, and `min box spec` renders it as
+// `box.name`.
+#[tokio::test]
+async fn flat_name_names_the_box_in_start_and_box_spec() {
+    let (project, global) = spec_project("[sessions.dev]\nname = \"docs-preview\"\n");
+    let dir = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 path");
+    let expanded =
+        crate::session_box_expansion(dir, Some("dev"), true, &crate::SelectedLoadouts::default())
+            .expect("the entry expands")
+            .expect("the project has a minimal.toml");
+    assert_eq!(
+        crate::expanded_box_name(&expanded.spec).as_deref(),
+        Some("docs-preview")
+    );
+    let toml = box_spec_text(&global, &["min", "box", "spec", "dev"])
+        .await
+        .expect("the entry renders");
+    let parsed: toml::Table = toml::from_str(&toml).expect("the render is TOML");
+    assert_eq!(
+        parsed["box"]["name"].as_str(),
+        Some("docs-preview"),
+        "{toml}"
+    );
+    assert!(!parsed.contains_key("name"), "{toml}");
+}
+
+// BOX-160, #4044: `pty_enabled`, flat or under `[io]`, follows the entry's
+// built-in root. A session-rooted entry that sets `false`, or a task-rooted
+// one that sets `true`, is refused with exit 3 by the start's expansion and
+// by `min box spec` alike, with the same text. The root's own value is
+// accepted by both.
+#[tokio::test]
+async fn pty_enabled_against_built_in_root_refused_by_start_and_box_spec() {
+    for (setting, key) in [
+        ("pty_enabled = VALUE", "pty_enabled"),
+        ("io = { pty_enabled = VALUE }", "io.pty_enabled"),
+    ] {
+        let set = |v: bool| setting.replace("VALUE", &v.to_string());
+        for (root, entry, refused) in [("session", "dev", false), ("task", "lint", true)] {
+            let table = if root == "task" {
+                format!("[tasks.{entry}]\nexec = \"true\"\n")
+            } else {
+                format!("[sessions.{entry}]\n")
+            };
+            let (has, fix) = if root == "task" {
+                ("A task never has a terminal.", "false")
+            } else {
+                ("A session always has a terminal.", "true")
+            };
+            let message = format!(
+                "`[{}s.{entry}]` in minimal.toml sets `{key}` to `{refused}`, but the \
+                 entry's built-in type is `{root}`. {has} Remove `{key}`, or set it \
+                 to `{fix}`.",
+                if root == "task" { "task" } else { "session" }
+            );
+            for value in [refused, !refused] {
+                let (project, global) = spec_project(&format!("{table}{}\n", set(value)));
+                let dir = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 path");
+                // The start's expansion.
+                let started = if root == "task" {
+                    crate::task_box_entry(
+                        dir,
+                        entry,
+                        true,
+                        &crate::SelectedLoadouts::default(),
+                        None,
+                    )
+                    .map(|_| ())
+                } else {
+                    crate::session_box_expansion(
+                        dir,
+                        Some(entry),
+                        true,
+                        &crate::SelectedLoadouts::default(),
+                    )
+                    .map(|_| ())
+                };
+                // `min box spec <entry>`.
+                let spec = box_spec_text(&global, &["min", "box", "spec", entry]).await;
+                if value != refused {
+                    started.unwrap_or_else(|e| panic!("{root} {key} = {value} starts: {e:#}"));
+                    spec.unwrap_or_else(|e| panic!("{root} {key} = {value} renders: {e:#}"));
+                    continue;
+                }
+                let error = started.expect_err("the start refuses it");
+                let invalid = error
+                    .downcast_ref::<crate::ProjectFileInvalid>()
+                    .unwrap_or_else(|| panic!("an invalid minimal.toml: {error:#}"));
+                assert!(
+                    matches!(invalid.error, mfile::Error::TerminalExcluded { .. }),
+                    "{error:#}"
+                );
+                assert_eq!(invalid.error.exit_code(), Some(3));
+                assert_eq!(invalid.error.to_string(), message);
+                let error = spec.expect_err("`min box spec` refuses it");
+                let refused_by_spec = spec_project_error(&error);
+                assert_eq!(refused_by_spec.exit_code(), Some(3));
+                assert_eq!(refused_by_spec.to_string(), message);
+            }
+        }
+    }
+}
+
 // BCLI-023: every section of the spec renders, whether or not this host
-// enforces it.
+// enforces it. `network.vpn_network_names` is one the daemon does not
+// enforce.
 #[tokio::test]
 async fn box_spec_renders_unenforced_sections() {
     let (_project, global) = spec_project(
         "[sessions.default]\ntimeout = \"2h\"\nlifetime = \"until_stopped\"\n\
-         on_oom = \"restart\"\nvolumes = [\"data\"]\n\n\
-         [sessions.default.machine]\ncpus = 2\n\n\
-         [sessions.default.otel]\nenabled = true\n",
+         execution = { hooks_on_resume = true }\n\n\
+         [sessions.default.network]\nvpn_network_names = [\"corp\"]\n",
     );
     let toml = box_spec_text(&global, &["min", "box", "spec", "default"])
         .await
@@ -22978,13 +23118,12 @@ async fn box_spec_renders_unenforced_sections() {
     let parsed: toml::Table = toml::from_str(&toml).expect("the render is TOML");
     assert_eq!(parsed["timeout"].as_str(), Some("2h"));
     assert_eq!(parsed["lifetime"].as_str(), Some("until_stopped"));
-    assert_eq!(parsed["on_oom"].as_str(), Some("restart"));
-    assert_eq!(parsed["volumes"], toml::Value::Array(vec!["data".into()]));
-    assert_eq!(parsed["machine"]["cpus"].as_integer(), Some(2));
-    assert_eq!(parsed["otel"]["enabled"].as_bool(), Some(true));
-    for key in [
-        "timeout", "lifetime", "on_oom", "volumes", "machine", "otel",
-    ] {
+    assert_eq!(parsed["execution"]["hooks_on_resume"].as_bool(), Some(true));
+    assert_eq!(
+        parsed["network"]["vpn_network_names"],
+        toml::Value::Array(vec!["corp".into()])
+    );
+    for key in ["timeout", "lifetime", "execution", "network"] {
         assert!(
             toml.contains(&format!("# {key}: from [sessions.default]\n")),
             "{key}\n{toml}"
@@ -22995,9 +23134,7 @@ async fn box_spec_renders_unenforced_sections() {
         .await
         .expect("the entry renders");
     let doc: serde_json_lenient::Value = serde_json_lenient::from_str(&json).expect("JSON");
-    for key in [
-        "timeout", "lifetime", "on_oom", "volumes", "machine", "otel",
-    ] {
+    for key in ["timeout", "lifetime", "execution", "network"] {
         assert!(!doc["spec"][key].is_null(), "{key}\n{json}");
     }
 }

@@ -78,6 +78,10 @@ Release 0.8 moves three spellings that a 0.7 `minimal.toml` uses:
   `state_key` there applies to tasks only.
 - `[params]` becomes `[args]`.
 
+`profile` is deprecated: profiles were removed. Release 0.8 still starts a
+box from a table that sets `profile`, and loading the file prints a warning
+that names the table. List the packages a box needs in `packages` instead.
+
 Release 0.8 also renames the variable keys, in `minimal.toml` and in each
 loadout file:
 

@@ -748,8 +748,8 @@ mod tests {
             [sessions.dev]
             timeout = "2h"
             pty_enabled = true
-            on_oom = "kill"
-            machine = { cpus = 4, memory = "8GiB" }
+            lifetime = "until_stopped"
+            exec_enabled = false
             packages = ["git"]
             patches = { "/etc/motd" = { inline = "hi" } }
             env_vars = { EDITOR = "hx" }
@@ -760,8 +760,8 @@ mod tests {
         assert!(hints.is_empty(), "{hints:?}");
         assert_eq!(spec["timeout"].as_str(), Some("2h"));
         assert_eq!(spec["pty_enabled"].as_bool(), Some(true));
-        assert_eq!(spec["on_oom"].as_str(), Some("kill"));
-        assert_eq!(spec["machine"]["cpus"].as_integer(), Some(4));
+        assert_eq!(spec["lifetime"].as_str(), Some("until_stopped"));
+        assert_eq!(spec["exec_enabled"].as_bool(), Some(false));
         assert_eq!(spec["packages"].as_array().map(Vec::len), Some(1));
         assert_eq!(spec["patches"]["/etc/motd"]["inline"].as_str(), Some("hi"));
         assert_eq!(spec["env_vars"]["EDITOR"].as_str(), Some("hx"));

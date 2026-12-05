@@ -205,19 +205,7 @@ table and the change. Release 0.9.0 and later refuse `vars` with exit code 3.
 See [Legacy tables](./minimal-dot-toml.md#legacy). A name
 holds only ASCII letters, digits and `_`, and does not start with a digit.
 
-A task's `env_vars` merges by name with the `env_vars` of
-[`[defaults]` and `[defaults.task]`](./minimal-dot-toml.md#defaults). The task
-gets every name that those tables set, and its own value wins for a name that
-both set:
-
-```toml
-[defaults.task.env_vars]
-RUST_LOG = "info"
-CC = "clang"
-
-[tasks.my_task]
-env_vars.CC = "gcc"   # my_task gets CC = "gcc" and RUST_LOG = "info"
-```
+A task takes its `env_vars` from its own table:
 
 ```toml
 [tasks.my_task]
