@@ -1385,11 +1385,7 @@ the box can read. The proxy does not hold them. The
 and the proxy sends it to `api.anthropic.com` for the box.
 
 `min secret set` refuses an unknown name and lists the services. Both refusals come before the
-command reads the value. `--service` replaces `--preset`, which is now a usage error that names
-`--service`. For `github` it names `min auth login`. For any other preset it lists the
-services that hold a stored secret. The old `cloudflare`, `linear`
-and `sentry` presets sent the value to an MCP host. Each service sends it to the provider's API
-host.
+command reads the value.
 
 When a rule for `<ID>` exists with other fields, `min secret set` shows the
 current and the new fields and replaces the rule only when you answer yes.
