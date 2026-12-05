@@ -1345,7 +1345,7 @@ does not change it. The entries are:
 | Service | Variable | Authorities | Injection |
 |---|---|---|---|
 | `anthropic-api-key` | `ANTHROPIC_API_KEY` | `api.anthropic.com` | `x-api-key: <value>` |
-| `anthropic-oauth-token` | `CLAUDE_CODE_OAUTH_TOKEN` | `api.anthropic.com` | `Authorization: Bearer <value>` |
+| `claude-code-oauth-token` | `CLAUDE_CODE_OAUTH_TOKEN` | `api.anthropic.com` | `Authorization: Bearer <value>` |
 | `cloudflare-api-token` | `CLOUDFLARE_API_TOKEN` | `api.cloudflare.com` | `Authorization: Bearer <value>` |
 | `linear-api-key` | `LINEAR_API_KEY` | `api.linear.app` | `Authorization: <value>` |
 | `sentry-auth-token` | `SENTRY_AUTH_TOKEN` | `sentry.io`, `us.sentry.io`, `de.sentry.io` | `Authorization: Bearer <value>` |
@@ -1381,12 +1381,12 @@ reach that data. `min secret set` refuses both, and names `network.uses` and
 A `/login` inside a box writes its credentials to
 `~/.claude/.credentials.json` in the box, in plain text that any process in
 the box can read. The proxy does not hold them. The
-`anthropic-oauth-token` service stores the token of a Claude subscription,
+`claude-code-oauth-token` service stores the token of a Claude subscription,
 and the proxy sends it to `api.anthropic.com` for the box.
 
 `min secret set` refuses an unknown name and lists the services. Both refusals come before the
 command reads the value. `--service` replaces `--preset`, which is now a usage error that names
-`--service`. For the old `anthropic` preset it names `--service anthropic-oauth-token`, the
+`--service`. For the old `anthropic` preset it names `--service claude-code-oauth-token`, the
 token of a Claude subscription, which writes the same rule. For `github` it names `min auth login`. For any other preset it lists the
 services that hold a stored secret. The old `cloudflare`, `linear`
 and `sentry` presets sent the value to an MCP host. Each service sends it to the provider's API
