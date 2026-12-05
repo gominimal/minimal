@@ -128,6 +128,18 @@ fn tell_the_runner(line: &str) {
     }
 }
 
+/// Whether this process's boxes run as the box kernel ids, the decision every
+/// launch here takes (`sandbox::boxes_run_as_kernel_ids`), which the proofs
+/// follow rather than the effective uid: root whose uid 0 is not the kernel's
+/// maps its boxes onto its own uid. A process that can launch no box (root
+/// without `CAP_SYS_ADMIN`, say) fails here with the reason, as it would fail
+/// every launch: a host that runs these proofs as root promised to launch
+/// boxes, and a skip would be a false green.
+fn boxes_run_as_kernel_ids() -> bool {
+    sandbox::boxes_run_as_kernel_ids()
+        .unwrap_or_else(|refusal| panic!("this process can launch no box: {refusal}"))
+}
+
 /// Announces `proof` on the CI runner, so a failing run of the lane names the
 /// proof that failed. Two lines of insurance: a start line — a run that dies
 /// without a panic (a hang, a proof the slow-timeout kills) still names the
@@ -780,13 +792,22 @@ async fn boxes_run_as_a_nonzero_kernel_uid() {
         );
         return;
     }
+    let kernel_ids = boxes_run_as_kernel_ids();
+    if nix::unistd::geteuid().is_root() && !kernel_ids {
+        eprintln!(
+            "skipping boxes_run_as_a_nonzero_kernel_uid: root here is not the kernel's root, \
+             so its boxes map onto its own uid, and the probe reads the box's map only one \
+             level up, where that uid shows as 0"
+        );
+        return;
+    }
     announce_to_the_runner("boxes_run_as_a_nonzero_kernel_uid");
 
     let what = "an open box";
     let report = box_report(NetPlan::host()).await;
     let daemon_uid = nix::unistd::getuid().as_raw();
     let daemon_gid = nix::unistd::getgid().as_raw();
-    let (kernel_uid, kernel_gid) = if daemon_uid == 0 {
+    let (kernel_uid, kernel_gid) = if kernel_ids {
         (BOX_KERNEL_UID, BOX_KERNEL_GID)
     } else {
         (daemon_uid, daemon_gid)
@@ -882,7 +903,7 @@ async fn boxes_keep_their_parent_death_signal_and_not_the_daemon_run_dir() {
     );
 
     let listed = reported_errno(&report, "daemon_run_dir_opendir_errno", what);
-    if nix::unistd::geteuid().is_root() {
+    if boxes_run_as_kernel_ids() {
         assert_eq!(
             listed,
             libc::EACCES,
@@ -1583,10 +1604,11 @@ async fn boxes_take_a_read_only_file_below_a_rootfs_directory() {
         );
         return;
     }
-    if !nix::unistd::geteuid().is_root() {
+    if !boxes_run_as_kernel_ids() {
         eprintln!(
             "skipping boxes_take_a_read_only_file_below_a_rootfs_directory: the \
-             mount point is made ahead of the launch only under a root daemon"
+             mount point is made ahead of the launch only when boxes run as the box \
+             kernel ids"
         );
         return;
     }
