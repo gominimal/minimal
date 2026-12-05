@@ -153,7 +153,7 @@ while [ $# -gt 0 ]; do
 done
 [ "$(uname -s)" = Darwin ] || die "this builds a macOS package; run it on macOS"
 [ "$(uname -m)" = arm64 ] || die "the package carries the darwin/arm64 artifact set; build it on Apple Silicon"
-for tool in curl shasum pkgbuild productbuild codesign xattr; do
+for tool in curl shasum file pkgbuild productbuild codesign xattr; do
     command -v "$tool" >/dev/null || die "$tool is not on PATH"
 done
 case "$MIN_OS" in
@@ -304,12 +304,16 @@ done
 # --- 3. The signing team on every downloaded program -----------------------
 # A downloaded file matched the manifest's checksum, but the manifest came
 # from the same bucket: whoever could change one could change both. A
-# Developer ID signature is what they could not make, so every Mach-O the
-# manifest staged (min, minvmd, gvproxy-min, libkrun, and the programs of
-# bep.app and Minimal.app) must carry minimal's before this script runs
-# one or the package carries it. A program inside an app bundle is checked
-# as the bundle, whose signature names its Info.plist. What --with put in
-# place is the builder's own, and is not checked.
+# Developer ID signature is what they could not make, so every program the
+# manifest staged must carry minimal's before this script runs one or the
+# package carries it. Under bin/ that is every file, whatever its type:
+# step 1 makes a file there executable, and a shell script with a matching
+# checksum would otherwise pass for min, which step 4 runs on this machine.
+# A file inside an app bundle (bep.app, Minimal.app) is checked as the
+# bundle, whose signature seals each file in it, Info.plist included. Under
+# lib/ and data/ only the Mach-O files are code (libkrun); the guest's
+# kernel and disk images are data that nothing on this machine runs. What
+# --with put in place is the builder's own, and is not checked.
 team_requirement='=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "3G47C5HY64"'
 verified="|"
 while IFS= read -r -d '' f; do
@@ -323,7 +327,10 @@ while IFS= read -r -d '' f; do
         case "$dest" in "$r" | "$r"/*) mine=1 ;; esac
     done
     [ "$mine" -eq 0 ] || continue
-    case "$(file -b "$f")" in Mach-O*) ;; *) continue ;; esac
+    case "$dest" in
+        bin/*) ;;
+        *) case "$(file -b "$f")" in Mach-O*) ;; *) continue ;; esac ;;
+    esac
     case "$f" in
         *.app/*) subject="${f%%.app/*}.app" ;;
         *) subject="$f" ;;
