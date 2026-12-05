@@ -766,7 +766,7 @@ hint.
 | Older spelling | Write instead |
 |---|---|
 | `[session]` | [`[defaults.session]`](#session) |
-| `state_key` under `[defaults]` | the same key under [`[defaults.task]`](#defaults) |
+| `state_key` and `profile` under `[defaults]` | the same keys under [`[defaults.task]`](#defaults) |
 | `[params]` | [`[args]`](#args) |
 | `vars`, a table of variables, in any table that sets variables | `env_vars` in the same table |
 | `vars_lenient`, a list of `{ name, value }` entries, in any table that sets variables | each entry as `<name> = <value>` in `env_vars` of the same table |
@@ -783,7 +783,7 @@ such as `A-B`, fails as the same name in `env_vars` fails. Rename the
 variable to a POSIX-shaped name, such as `A_B`. Then update each script
 and file that reads the old name.
 
-Profiles were removed. A start or `min box spec` of an entry fails with
-exit code 3 when a table that the entry takes its settings from sets
-`profile`. List the packages a box needs in `packages` instead.
+`profile` is deprecated: profiles were removed. Release 0.8 still starts a
+box from a table that sets `profile`, and loading the file prints a warning
+that names the table. List the packages a box needs in `packages` instead.
 A task's own `args` key is not a legacy spelling, and it keeps its meaning.

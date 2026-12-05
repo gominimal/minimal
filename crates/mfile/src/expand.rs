@@ -952,13 +952,7 @@ fn check_terminal(entry: &BoxEntry, ordered: &[(Origin, &toml::Table)]) -> Resul
 /// refuses them in the expanded spec, and [`refuse_unapplied_keys`] in
 /// each layer before the fold, with [`unknown_key`]'s hint where one
 /// exists.
-const REPLACED_KEYS: &[&str] = &[
-    "box.type",
-    "execution.exec",
-    "install.packages",
-    "loadouts",
-    "profile",
-];
+const REPLACED_KEYS: &[&str] = &["box.type", "execution.exec", "install.packages", "loadouts"];
 
 /// The keys that the architecture's `box.toml` specifies and this release
 /// does not implement yet, top-level or under their section. Each stays a
@@ -2941,6 +2935,9 @@ const SPEC_KEYS: &[(&str, Shape)] = &[
     ("params", Shape::Table),
     ("patch", Shape::Table),
     ("patches", Shape::TableOrList),
+    // Profiles were removed. A file that sets one still starts on 0.8, and
+    // loading it warns of the key (#4081).
+    ("profile", Shape::Str),
     ("pty_enabled", Shape::Bool),
     ("restart", Shape::Str),
     ("secrets", Shape::Table),
@@ -3024,10 +3021,6 @@ fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
 /// committed `minimal.toml` used (#4038), else [`SpecKeyProblem::Unknown`].
 fn unknown_key(key: &str) -> SpecKeyProblem {
     let hint = match key {
-        "profile" => {
-            "Profiles were removed. Remove `profile`, and list the packages \
-             the box needs in `packages` of the same table."
-        }
         "install.packages" => {
             "An entry's packages are its `packages` key. Move the list to \
              `packages` in the same table."
@@ -4351,6 +4344,39 @@ mod tests {
         );
     }
 
+    // #4081: on 0.8, a `profile` in any layer still expands. Loading the
+    // file warns of it (`mfile::File`), and the start goes on.
+    #[test]
+    fn profile_in_any_layer_expands_on_0_8() {
+        for (file, name) in [
+            ("[sessions.dev]\nprofile = \"dev\"\n", "dev"),
+            ("[tasks.lint]\nexec = \"x\"\nprofile = \"ci\"\n", "lint"),
+            ("[defaults]\nprofile = \"old\"\n[sessions.dev]\n", "dev"),
+            (
+                "[defaults.task]\nprofile = \"old\"\n[tasks.lint]\nexec = \"x\"\n",
+                "lint",
+            ),
+            (
+                "[defaults.session]\nprofile = \"old\"\n[sessions.dev]\n",
+                "dev",
+            ),
+        ] {
+            let e =
+                expand_in(file, name, Layers::default()).unwrap_or_else(|e| panic!("{file}: {e}"));
+            assert!(e.spec.contains_key("profile"), "{file}");
+        }
+        let e = expand_in(
+            "[sessions.dev]\n",
+            "dev",
+            Layers {
+                type_defaults: vec![("dev".to_owned(), table("profile = \"t\""))],
+                ..Layers::default()
+            },
+        )
+        .expect("a type's profile expands");
+        assert_eq!(e.spec["profile"].as_str(), Some("t"));
+    }
+
     // #4038: a key that the architecture's `box.toml` specifies and this
     // release does not implement yet is refused as not supported yet, flat
     // or under its section, in every layer and for every root. A key that
@@ -4429,14 +4455,6 @@ mod tests {
                 "io = { stderr_mimetype = \"text/plain\" }",
                 "io.stderr_mimetype",
                 not_yet("io.stderr_mimetype"),
-            ),
-            (
-                "profile = \"dev\"",
-                "profile",
-                replaced(
-                    "Profiles were removed. Remove `profile`, and list the packages \
-                     the box needs in `packages` of the same table.",
-                ),
             ),
             (
                 "install = { packages = [\"git\"] }",

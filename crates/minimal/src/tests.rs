@@ -22962,6 +22962,42 @@ async fn box_spec_argument_directory_then_entry_then_box() {
     );
 }
 
+// #4081: on 0.8, a `profile` in a session entry, a task entry or
+// `[defaults]` warns when the file loads, and the start's expansion and
+// `min box spec` go on.
+#[tokio::test]
+async fn profile_warns_and_starts_on_0_8() {
+    let body = "[defaults]\nprofile = \"old\"\n\n\
+                [sessions.dev]\nprofile = \"dev\"\n\n\
+                [tasks.lint]\nexec = \"true\"\nprofile = \"ci\"\n";
+    let (project, global) = spec_project(body);
+    let dir = camino::Utf8Path::from_path(project.path()).expect("a UTF-8 path");
+    let file = mfile::File::from_dir_quiet(project.path())
+        .unwrap_or_else(|refusal| panic!("the file loads: {}", refusal.error()));
+    let lines = file.diagnostics().join("\n");
+    for line in [
+        "warning: [sessions.dev]profile = \"dev\" defined, but profiles were removed in \
+         0.5.1; move its packages to [sessions.dev] packages",
+        "warning: [tasks.lint]profile = \"ci\" defined, but profiles were removed in 0.5.1; \
+         move its packages to [tasks.lint] packages",
+        "warning: [defaults]profile = \"old\" defined, but profiles were removed in 0.5.1; \
+         move its packages to each task's [tasks.<name>] packages (or [stack] \
+         build_packages / runtime_packages, which apply to every task)",
+    ] {
+        assert!(lines.contains(line), "{line}\n{lines}");
+    }
+    crate::session_box_expansion(dir, Some("dev"), true, &crate::SelectedLoadouts::default())
+        .expect("the session entry expands")
+        .expect("the project has a minimal.toml");
+    crate::task_box_entry(dir, "lint", true, &crate::SelectedLoadouts::default(), None)
+        .expect("the task entry expands");
+    for entry in ["dev", "lint"] {
+        box_spec_text(&global, &["min", "box", "spec", entry])
+            .await
+            .unwrap_or_else(|e| panic!("{entry} renders: {e:#}"));
+    }
+}
+
 // #4067: an entry's flat `name` is the box's written name. The start's
 // expansion names the box from it, and `min box spec` renders it as
 // `box.name`.

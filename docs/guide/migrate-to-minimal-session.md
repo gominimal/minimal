@@ -54,7 +54,7 @@ Prior to v0.5.0, `minimal.toml` had five sections: `upstream`, `harness`, `defau
 |---|---|
 | `[upstream]` | Unchanged |
 | `[harness]` | Renamed to [`[stack]`](../concepts/stacks.md). A `minimal.toml` with `[harness]` fails to parse |
-| `[defaults]` | `profile` removed (see [Profiles](#profiles)) |
+| `[defaults]` | `profile` deprecated (see [Profiles](#profiles)) |
 | `[outputs]` | Unchanged |
 | `[tasks]` | Tasks that set `interactive = true` move to [sessions](#sessions). Non-interactive tasks (test, build) stay tasks |
 
@@ -74,13 +74,13 @@ Release 0.8 moves three spellings that a 0.7 `minimal.toml` uses:
 
 - `[session]` becomes `[defaults.session]`, and its
   `[[session.lifecycle_hooks]]` become `[[defaults.session.lifecycle_hooks]]`.
-- `state_key` under `[defaults]` moves to `[defaults.task]`, where it
-  applies to tasks only.
+- `state_key` and `profile` under `[defaults]` move to `[defaults.task]`. A
+  `state_key` there applies to tasks only.
 - `[params]` becomes `[args]`.
 
-Profiles were removed. A start or `min box spec` of an entry fails with exit
-code 3 when a table that the entry takes its settings from sets `profile`.
-List the packages a box needs in `packages` instead.
+`profile` is deprecated: profiles were removed. Release 0.8 still starts a
+box from a table that sets `profile`, and loading the file prints a warning
+that names the table. List the packages a box needs in `packages` instead.
 
 Release 0.8 also renames the variable keys, in `minimal.toml` and in each
 loadout file:
