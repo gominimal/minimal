@@ -90,7 +90,9 @@ What changes in 0.8:
 - `min session activate`, `destroy`, `exec`, `rename`, `policy`, `hooks` and
   `run`, bare `min stop` and `min task run --path` are gone. Use
   `min session start`, the `min box` verbs, `min host stop <HOST>` and
-  `-C <DIR>`. When you type an old command, `min` names the one to use in
+  `-C <DIR>`. `min session start` attaches this terminal to the session, as
+  `activate --attach` did, so a script that ran `min session activate` runs
+  `min session start --detach`. When you type an old command, `min` names the one to use in
   its place. Run `min box --help` to see the verbs.
 - A box without a name that you chose takes `<project>` for the default entry,
   or `<project>-<entry>` for another entry. When a box already has that name,
@@ -99,9 +101,10 @@ What changes in 0.8:
   `[box] name` exactly as you wrote it. When any box on the host has that
   name, in any state, the command refuses and creates nothing.
 - One table, `env_vars`, sets environment variables in `minimal.toml` and in
-  loadout files. A session, task or defaults table, or a loadout file, that
-  sets `vars` or `vars_lenient` fails with exit code 3. The message
-  names the file and the key. Rename `vars` to `env_vars`. Move each
+  loadout files. Release 0.8 reads `vars` and `vars_lenient` in a session,
+  task or defaults table, or in a loadout file, as `env_vars`, and prints a
+  hint that names the file and the key. Release 0.9.0 and later refuse them
+  with exit code 3. Rename `vars` to `env_vars`. Move each
   `vars_lenient` entry into `env_vars` as `NAME = "value"`. Minimal refuses a
   name in `env_vars` that starts with a digit, or that holds a character
   other than a letter, a digit or `_`.

@@ -97,6 +97,12 @@ impl BoxActor {
         // Built here, per launch, so a respawn starts from an empty set and
         // nothing a dead spawn published can answer for its successor.
         self.publications = Default::default();
+        // A start builds its context first, and with no minimal.toml that
+        // scaffold fetches over the network, so the VM's own store takes
+        // the box's host CAs before it. The activation added them already.
+        if matches!(phase, LaunchPhase::Attached) {
+            self.add_trusted_cas_to_vm_store().await;
+        }
         Ok(box_runtime::SandboxLauncher {
             ctx: match phase {
                 LaunchPhase::Attached => self.context(true).await,
@@ -155,8 +161,11 @@ impl BoxActor {
                 .as_utf8_path()
                 .as_std_path()
                 .to_path_buf(),
-            // BEP-011: the root the record holds, for a box that gets one.
-            root_certificate: box_runtime::launch_root_certificate(record),
+            // BEP-011: the CAs the stored spec and the record name, for the
+            // box's own trust store, and the client configuration's, for the
+            // VM's own on a microVM.
+            trust_cas: box_runtime::launch_trust_cas(record, spec.spec.as_deref()),
+            system_cas: box_runtime::launch_system_cas(record),
             // The spec the box starts from; its entrypoint is the launch's
             // first process.
             spec,

@@ -15,7 +15,7 @@ pub mod box_types;
 pub mod duration;
 pub mod entry;
 mod error;
-pub use error::{EntryNameRule, Error, SpecKeyProblem};
+pub use error::{EntryNameRule, Error, SpecKeyProblem, TrustedCaProblem};
 pub mod expand;
 pub mod legacy;
 pub mod network;
@@ -26,6 +26,7 @@ mod project_composable;
 pub use project_composable::ProjectComposable;
 pub mod spec;
 mod tasks;
+pub mod trusted_ca;
 use serde::{Deserializer, Serializer};
 pub use tasks::{Task, TaskAction};
 
@@ -1059,6 +1060,22 @@ pub struct File {
     // green on this branch. Declined; nothing to version.
     #[serde(default)]
     pub tasks: BTreeMap<String, Task>,
+    /// The task entries the file declares as `[boxes.<name>]`: each entry
+    /// whose type's built-in root is `task` (BOX-059, BOX-063), read as a
+    /// task. A project Box Type that extends `task` is one such type.
+    /// [`File::task`] and [`File::iter_tasks`] read them beside
+    /// [`File::tasks`]. They stay out of that map, so a serialized file
+    /// writes no `[tasks.<name>]` table that the file did not write.
+    #[serde(skip)]
+    box_tasks: BTreeMap<String, Task>,
+    /// The `[boxes.<name>]` entries whose type's built-in root is `task`
+    /// and that do not read as a task, each with the reader's error, or
+    /// `None` when the entry sets no action key. The load keeps them out of
+    /// the tasks and does not fail on them, so the rest of the file still
+    /// serves, as `min init <entry> --type task` writes such an entry. A
+    /// run of the entry refuses it ([`File::task_entry_refusal`]).
+    #[serde(skip)]
+    box_task_refusals: BTreeMap<String, Option<String>>,
     /// Output definitions.
     #[serde(default)]
     pub outputs: HashMap<String, Output>,
@@ -1141,6 +1158,9 @@ fn unknown_entry_keys(extra: &HashMap<String, toml::Value>) -> Vec<&str> {
         // BOX-206: the expansion refuses a retired variable key, so it is
         // not reported as unknown.
         .filter(|key| !expand::RETIRED_VAR_KEYS.contains(key))
+        // The expansion refuses `infrastructure_cas` with its own message
+        // too, so it is not reported as unknown either.
+        .filter(|key| *key != expand::INFRASTRUCTURE_CAS_KEY)
         .collect();
     keys.sort_unstable();
     keys
@@ -1441,6 +1461,46 @@ impl Reader<'_> {
     }
 }
 
+/// The task entries of a `minimal.toml` declared as `[boxes.<name>]`: each
+/// entry whose type's built-in root is `task` (BOX-059), a project Box Type
+/// that extends `task` included, read as a task (BOX-063). A
+/// `[tasks.<name>]` entry is sugar for `type = "task"` (BOX-046), and the
+/// file's own [`File::tasks`] holds it.
+///
+/// An entry table that does not read, an entry whose type does not
+/// resolve, and a broken `[box_types]` add no task here. The start of such
+/// an entry refuses it with the entry reader's error. An entry that does not
+/// read as a task comes back in the second map, with the reader's error, or
+/// `None` when it sets no action key.
+fn read_box_tasks(bytes: &[u8]) -> (BTreeMap<String, Task>, BTreeMap<String, Option<String>>) {
+    let mut tasks = BTreeMap::new();
+    let mut refusals = BTreeMap::new();
+    let Ok(entries) = entry::read_entries(bytes) else {
+        return (tasks, refusals);
+    };
+    for entry in entries {
+        if entry.table != entry::EntryTable::Boxes || entry.root != Some(boxes::TASK_BOX_TYPE) {
+            continue;
+        }
+        let mut body = entry.body;
+        // The type is the entry's, not a task setting.
+        body.remove("type");
+        if !TaskAction::KEYS.iter().any(|key| body.contains_key(*key)) {
+            refusals.insert(entry.name, None);
+            continue;
+        }
+        match toml::Value::Table(body).try_into::<Task>() {
+            Ok(task) => {
+                tasks.insert(entry.name, task);
+            }
+            Err(error) => {
+                refusals.insert(entry.name, Some(error.message().to_owned()));
+            }
+        }
+    }
+    (tasks, refusals)
+}
+
 /// What [`File::resolve_beneath`] found for a name under a workspace.
 #[cfg(target_os = "linux")]
 enum Beneath {
@@ -1474,6 +1534,7 @@ impl File {
     fn parse(bytes: &[u8], path: Option<&Path>) -> Result<Self, Error> {
         let (mut file, mut hints) = Self::deserialize_var_keys(bytes, path)?;
         hints.extend(legacy::settle(&mut file, legacy::this_release(), path)?);
+        (file.box_tasks, file.box_task_refusals) = read_box_tasks(bytes);
         file.diagnostics
             .extend(hints.into_iter().map(|legacy| legacy.to_string()));
         Ok(file)
@@ -1683,7 +1744,8 @@ impl File {
         // `task.extra`. Refuse the task here, before `unknown_field_warnings`
         // would misreport the extra action key as unknown and suggest an
         // upgrade.
-        for (task_name, task) in &self.tasks {
+        for (task_name, task) in self.iter_tasks() {
+            let table = self.task_table(task_name);
             let extra_actions = TaskAction::KEYS
                 .iter()
                 .filter(|k| task.extra.contains_key(**k))
@@ -1695,9 +1757,9 @@ impl File {
                 return Err(Error::MultipleTaskActions(task_name.clone(), keys));
             }
             if tasks == TaskCheck::Refuse {
-                task.refuse_interactive(task_name)?;
+                task.refuse_interactive(table, task_name)?;
                 if let Some(key) = &task.state_key {
-                    refuse_state_key(error::EntryHeader("tasks", task_name).to_string(), key)?;
+                    refuse_state_key(error::EntryHeader(table, task_name).to_string(), key)?;
                 }
             }
         }
@@ -1717,10 +1779,10 @@ impl File {
         if let Some(session) = &self.session {
             check_entry_timeout("`[defaults.session]` in minimal.toml", &session.extra)?;
         }
-        for (task_name, task) in &self.tasks {
+        for (task_name, task) in self.iter_tasks() {
             let layer = format!(
                 "`{}` in minimal.toml",
-                error::EntryHeader("tasks", task_name)
+                error::EntryHeader(self.task_table(task_name), task_name)
             );
             check_entry_timeout(&layer, &task.extra)?;
         }
@@ -2855,6 +2917,14 @@ impl File {
             if self.extra.contains_key(boxes::core::bep::STORE_RULES_TABLE) {
                 warn(boxes::core::bep::PROJECT_STORE_RULES_IGNORED.to_owned());
             }
+            // BEP-106: a project cannot approve its own credential. The
+            // table is ignored with its own warning.
+            if self
+                .extra
+                .contains_key(boxes::credential_rules::CREDENTIAL_RULES_TABLE)
+            {
+                warn(boxes::credential_rules::PROJECT_CREDENTIAL_RULES_IGNORED.to_owned());
+            }
             // NET-159: a project cannot open host ports to its boxes. The
             // table is ignored with its own warning, as the store rules are.
             if self
@@ -2868,6 +2938,7 @@ impl File {
             keys.sort_unstable();
             for key in keys.into_iter().filter(|key| {
                 key.as_str() != boxes::core::bep::STORE_RULES_TABLE
+                    && key.as_str() != boxes::credential_rules::CREDENTIAL_RULES_TABLE
                     && key.as_str() != boxes::core::egress::HOST_EXPOSURES_TABLE
                     // The entry tables and the project's Box Types are read
                     // by `entry` and `expand`, not by this struct.
@@ -2913,6 +2984,7 @@ impl File {
                 !type_defaults
                     && !expand::is_spec_key(key)
                     && !expand::RETIRED_VAR_KEYS.contains(&key.as_str())
+                    && key.as_str() != expand::INFRASTRUCTURE_CAS_KEY
             })
             .map(|(key, _)| key.as_str())
             .collect();
@@ -2976,7 +3048,7 @@ impl File {
             }
         }
 
-        for (task_name, task) in &self.tasks {
+        for (task_name, task) in self.iter_tasks() {
             let unknown = unknown_entry_keys(&task.extra);
             if !unknown.is_empty() {
                 warn(format!(
@@ -2988,7 +3060,8 @@ impl File {
             }
             if let Some(p) = &task.profile {
                 warn(format!(
-                    "[tasks.{task_name}]profile = \"{p}\" defined, but profiles were removed in 0.5.1; move its packages to [tasks.{task_name}] packages"
+                    "[{table}.{task_name}]profile = \"{p}\" defined, but profiles were removed in 0.5.1; move its packages to [{table}.{task_name}] packages",
+                    table = self.task_table(task_name),
                 ));
             }
         }
@@ -3078,16 +3151,47 @@ impl File {
     ///
     /// The returned task will not have had any string interpolations applied.
     pub fn task(&self, name: &str) -> Option<Task> {
-        self.tasks.get(name).map(|t| {
-            let mut task = t.clone();
-            self.hydrate_task_defaults(&mut task);
-            task
-        })
+        self.tasks
+            .get(name)
+            .or_else(|| self.box_tasks.get(name))
+            .map(|t| {
+                let mut task = t.clone();
+                self.hydrate_task_defaults(&mut task);
+                task
+            })
     }
 
-    /// Iterates the tasks defined in the minimal file.
+    /// Iterates the tasks defined in the minimal file, in name order: the
+    /// `[tasks.<name>]` entries and the `[boxes.<name>]` entries whose
+    /// type's built-in root is `task`.
     pub fn iter_tasks(&self) -> impl Iterator<Item = (&String, &Task)> {
-        self.tasks.iter()
+        let mut tasks: Vec<(&String, &Task)> =
+            self.tasks.iter().chain(self.box_tasks.iter()).collect();
+        tasks.sort_unstable_by_key(|(name, _)| *name);
+        tasks.into_iter()
+    }
+
+    /// Why the `[boxes.<name>]` entry `name`, whose type's built-in root is
+    /// `task`, is no task: it sets no action key, or does not read as a
+    /// task. `None` for any other name.
+    #[must_use]
+    pub fn task_entry_refusal(&self, name: &str) -> Option<Error> {
+        self.box_task_refusals
+            .get(name)
+            .map(|source| Error::BoxTaskEntry {
+                name: name.to_owned(),
+                source: source.clone(),
+            })
+    }
+
+    /// The entry table that declares task `name`: `boxes` for a
+    /// `[boxes.<name>]` task entry, else `tasks`.
+    fn task_table(&self, name: &str) -> &'static str {
+        if self.box_tasks.contains_key(name) {
+            entry::EntryTable::Boxes.key()
+        } else {
+            entry::EntryTable::Tasks.key()
+        }
     }
 
     /// Applies additional settings to hydrate a task, namely:
@@ -3658,6 +3762,101 @@ mod tests {
     use std::sync::Arc;
     use tempfile::tempdir;
 
+    // BOX-063, BCLI-090: a `[boxes.<name>]` entry whose type's built-in
+    // root is `task` is a task, a project Box Type that extends `task`
+    // included. A session-rooted entry, an unresolved type and a broken
+    // `[box_types]` add none. The file writes no `[tasks]` table for them.
+    #[test]
+    fn boxes_task_entries_read_as_tasks() {
+        let file = File::from_toml_bytes(
+            b"[box_types.ci]\nextends = \"task\"\n\
+              [box_types.netsess]\nextends = \"session\"\n\
+              [boxes.check]\ntype = \"ci\"\nexec = \"make check\"\npackages = [\"make\"]\n\
+              [boxes.build]\ntype = \"task\"\nbash = \"true\"\n\
+              [boxes.web]\ntype = \"netsess\"\n\
+              [boxes.odd]\ntype = \"nope\"\nexec = \"true\"\n\
+              [tasks.lint]\necho = \"x\"\n",
+        )
+        .expect("the file reads");
+        let names: Vec<&str> = file.iter_tasks().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["build", "check", "lint"]);
+        let check = file.task("check").expect("a task-rooted entry is a task");
+        assert_eq!(check.action, TaskAction::exec_from_str("make check"));
+        assert_eq!(check.packages, ["make"]);
+        assert!(!check.extra.contains_key("type"), "{:?}", check.extra);
+        assert!(file.task("web").is_none());
+        assert!(file.task("odd").is_none());
+        file.validate().expect("the file validates");
+        let written = toml::to_string(&file).expect("the file serializes");
+        assert!(!written.contains("[tasks.check]"), "{written}");
+        assert!(!written.contains("[tasks.build]"), "{written}");
+
+        // A broken `[box_types]` gives a project type's entry no task.
+        let file = File::from_toml_bytes(
+            b"[box_types.ci]\nextends = \"ci\"\n\
+              [boxes.check]\ntype = \"ci\"\nexec = \"true\"\n\
+              [boxes.build]\ntype = \"task\"\nexec = \"true\"\n",
+        )
+        .expect("the file reads");
+        assert!(file.task("check").is_none());
+        assert!(
+            file.task("build").is_some(),
+            "a built-in type still resolves"
+        );
+
+        // A task entry that does not read as a task is no task, and the
+        // file still loads: `min init <entry> --type task` writes one with
+        // no action. Its run refuses it, exit 3.
+        for (body, text) in [
+            (
+                "[box_types.ci]\nextends = \"task\"\n[boxes.check]\ntype = \"ci\"\n",
+                "`[boxes.check]` in minimal.toml declares a task, and it sets no action. \
+                 Set one of `exec`, `bash`, `cmdcmd` or `echo` in `[boxes.check]`.",
+            ),
+            (
+                "[boxes.check]\ntype = \"task\"\nexec = \"true\"\ninteractive = \"yes\"\n",
+                "`[boxes.check]` in minimal.toml declares a task, and it does not read as \
+                 one: invalid type: string \"yes\", expected a boolean. Fix the entry.",
+            ),
+        ] {
+            let file = File::from_toml_bytes(body.as_bytes()).expect("the file loads");
+            assert!(file.task("check").is_none(), "{body}");
+            let err = file
+                .task_entry_refusal("check")
+                .expect("the entry is refused");
+            assert_eq!(err.exit_code(), Some(3), "{err}");
+            assert_eq!(err.to_string(), text, "{body}");
+            assert!(file.task_entry_refusal("other").is_none());
+        }
+
+        // The removed-`profile` warning names the entry's own table.
+        let file = File::from_toml_bytes(
+            b"[boxes.check]\ntype = \"task\"\nexec = \"true\"\nprofile = \"old\"\n",
+        )
+        .expect("the file reads");
+        let warnings = file.unknown_field_warnings();
+        assert!(
+            warnings.iter().any(|w| w.contains(
+                "[boxes.check]profile = \"old\" defined, but profiles were removed in 0.5.1; \
+                 move its packages to [boxes.check] packages"
+            )),
+            "{warnings:?}"
+        );
+
+        // A task check names the entry's own table.
+        let file = File::from_toml_bytes(
+            b"[boxes.check]\ntype = \"task\"\nexec = \"true\"\ninteractive = true\n",
+        )
+        .expect("the file reads");
+        assert_eq!(
+            file.validate()
+                .expect_err("an interactive task")
+                .to_string(),
+            "`[boxes.check]` in minimal.toml sets `interactive = true`, and a task cannot be \
+             interactive. Declare the entry as `[sessions.check]` instead."
+        );
+    }
+
     #[test]
     fn deserialize_smoketest() {
         let mf: File = toml::from_str(indoc! {
@@ -3759,6 +3958,8 @@ mod tests {
                 layout: None,
                 diagnostics: Vec::new(),
                 session_tables: "",
+                box_tasks: BTreeMap::new(),
+                box_task_refusals: BTreeMap::new(),
             }
         )
     }
@@ -5037,6 +5238,16 @@ mod tests {
     /// the same lines for the same file and content writes nothing.
     #[test]
     fn graph_load_and_refused_load_print_the_hints() {
+        // These hints are the grace window's. Past it the legacy table is
+        // refused, and nothing reads it to give a hint.
+        if crate::legacy::past_grace(crate::legacy::this_release()) {
+            let refused = File::from_toml_bytes(b"[session]\npackages = [\"git\"]\n");
+            assert!(
+                matches!(refused, Err(Error::LegacyTable { .. })),
+                "{refused:?}"
+            );
+            return;
+        }
         let dir = tempdir().unwrap();
         let path = dir.path().join(MFILE_NAME);
         std::fs::write(&path, "[session]\npackages = [\"git\"]\n").unwrap();
@@ -5382,11 +5593,17 @@ mod tests {
                 "`[tasks.lint]` in minimal.toml sets `timeout` to a decimal number",
             ),
             (
-                "[session]\ntimeout = \"9223372036854775808\"\n",
+                "[defaults.session]\ntimeout = \"9223372036854775808\"\n",
                 "`[defaults.session]` in minimal.toml sets `timeout` to a duration that is too long",
             ),
         ];
+        // The legacy `[session]` case reads only inside the grace window.
+        // Past it the table itself is refused, as the legacy tests show.
+        let past_grace = crate::legacy::past_grace(crate::legacy::this_release());
         for (file, start) in cases {
+            if past_grace && file.starts_with("[session]") {
+                continue;
+            }
             let dir = tempdir().unwrap();
             std::fs::write(dir.path().join(MFILE_NAME), file).unwrap();
             let err = File::from_dir(dir.path()).expect_err("a bad timeout is refused");
@@ -5452,7 +5669,7 @@ mod tests {
         let dir = tempdir().unwrap();
         std::fs::write(
             dir.path().join(MFILE_NAME),
-            "[session]\ntimeout = \"8h\"\n\n[tasks.lint]\nexec = [\"true\"]\ntimeout = 90\n",
+            "[defaults.session]\ntimeout = \"8h\"\n\n[tasks.lint]\nexec = [\"true\"]\ntimeout = 90\n",
         )
         .unwrap();
 
@@ -5465,6 +5682,30 @@ mod tests {
 
         // Another unknown key in the same entry is still reported, alone.
         let task: Task = toml::from_str("exec = [\"true\"]\ntimeout = 90\ncolour = 1\n").unwrap();
+        assert_eq!(unknown_entry_keys(&task.extra), ["colour"]);
+    }
+
+    /// `infrastructure_cas` is refused by the expansion with its own
+    /// message, so the load does not also report it as an unknown field,
+    /// in `[defaults]`, `[defaults.session]`, `[session]` or a task.
+    #[test]
+    fn infrastructure_cas_is_not_reported_unknown() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MFILE_NAME),
+            "[defaults]\ninfrastructure_cas = []\n\n\
+             [defaults.session]\ninfrastructure_cas = []\n\n\
+             [tasks.lint]\nexec = [\"true\"]\ninfrastructure_cas = []\n",
+        )
+        .unwrap();
+
+        let capture = Diags::of(&File::from_dir(dir.path()).expect("the file loads"));
+
+        let out = capture.contents();
+        assert!(!out.contains("unknown fields"), "{out}");
+
+        let task: Task =
+            toml::from_str("exec = [\"true\"]\ninfrastructure_cas = []\ncolour = 1\n").unwrap();
         assert_eq!(unknown_entry_keys(&task.extra), ["colour"]);
     }
 
@@ -5506,6 +5747,25 @@ mod tests {
         }
     }
 
+    /// BEP-106: a project's `[credential-rules]` table is ignored with its
+    /// own warning, not the generic unknown-field one.
+    #[test]
+    fn project_credential_rules_ignored_with_warning() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(MFILE_NAME),
+            "[credential-rules]\nrules = [{ credential = { source = \"client_env\", name = \"X\" }, action = \"ask\" }]\n",
+        )
+        .unwrap();
+        let capture = Diags::of(&File::from_dir(dir.path()).expect("the file still reads"));
+        let out = capture.contents();
+        assert!(
+            out.contains(boxes::credential_rules::PROJECT_CREDENTIAL_RULES_IGNORED),
+            "{out}"
+        );
+        assert_eq!(count_unknown_warnings(&capture), 0, "{out}");
+    }
+
     /// BEP-037: a project's `[secret-store-rules]` table, at the top level
     /// or under `[session]`, is ignored with its own warning, not the
     /// generic unknown-field one.
@@ -5515,6 +5775,14 @@ mod tests {
             "[secret-store-rules.claude]\nauthorities = [\"api.anthropic.com\"]\nheader = \"x-api-key\"\n",
             "[session.secret-store-rules.claude]\nauthorities = [\"api.anthropic.com\"]\n",
         ] {
+            // The legacy `[session]` form reads only inside the grace window.
+            if body
+                .lines()
+                .any(|line| line.starts_with("[session]") || line.starts_with("[session."))
+                && crate::legacy::past_grace(crate::legacy::this_release())
+            {
+                continue;
+            }
             let dir = tempdir().unwrap();
             std::fs::write(dir.path().join(MFILE_NAME), body).unwrap();
             let capture = Diags::of(&File::from_dir(dir.path()).expect("the file still reads"));
@@ -5548,12 +5816,12 @@ mod tests {
         assert_eq!(count_unknown_warnings(&capture), 0, "{out}");
     }
 
-    /// BOX-028: `hooks_on_resume` under `[session]` or a `[tasks.*]` entry
-    /// is read into the spec, and no unknown-field warning names it.
+    /// BOX-028: `hooks_on_resume` under `[defaults.session]` or a `[tasks.*]`
+    /// entry is read into the spec, and no unknown-field warning names it.
     #[test]
     fn hooks_on_resume_entry_key_is_not_reported_unknown() {
         for body in [
-            "[session]\nhooks_on_resume = true\n",
+            "[defaults.session]\nhooks_on_resume = true\n",
             "[tasks.lint]\nbash = \"true\"\nhooks_on_resume = true\n",
         ] {
             let dir = tempdir().unwrap();
@@ -5566,12 +5834,15 @@ mod tests {
         let dir = tempdir().unwrap();
         std::fs::write(
             dir.path().join(MFILE_NAME),
-            "[session]\nhooks_on_resume = true\nbogus = 1\n",
+            "[defaults.session]\nhooks_on_resume = true\nbogus = 1\n",
         )
         .unwrap();
         let capture = Diags::of(&File::from_dir(dir.path()).expect("the file reads"));
         let out = capture.contents();
-        assert!(out.contains("unknown fields in [session] section"), "{out}");
+        assert!(
+            out.contains("unknown fields in [defaults.session] section"),
+            "{out}"
+        );
         assert!(out.contains("bogus"), "{out}");
         assert!(!out.contains("hooks_on_resume"), "{out}");
     }
@@ -5639,6 +5910,16 @@ mod tests {
     /// content and the line.
     #[test]
     fn legacy_hints_are_returned_not_printed() {
+        // These hints are the grace window's. Past it the legacy table is
+        // refused, and nothing reads it to give a hint.
+        if crate::legacy::past_grace(crate::legacy::this_release()) {
+            let refused = File::from_toml_bytes(b"[session]\npackages = [\"git\"]\n");
+            assert!(
+                matches!(refused, Err(Error::LegacyTable { .. })),
+                "{refused:?}"
+            );
+            return;
+        }
         let dir = tempdir().unwrap();
         std::fs::write(
             dir.path().join(MFILE_NAME),
@@ -6042,10 +6323,16 @@ bash = \"true\"
             [upstream]
             branch = \"main\"
         "};
+        // Past the grace window a legacy key is refused before the link
+        // table is checked, so only the control case applies.
+        let past = crate::legacy::past_grace(crate::legacy::this_release());
         for (what, bytes, table, line) in [
             ("no legacy key", &control[..], "[upstream]", "line 3"),
             ("a legacy vars key", &legacy[..], "[upstream]", "line 4"),
         ] {
+            if past && what != "no legacy key" {
+                continue;
+            }
             let err = File::from_toml_bytes(bytes).unwrap_err();
             assert!(matches!(err, Error::LinkConfig { .. }), "{what}: {err:?}");
             let msg = err.to_string();
@@ -6063,6 +6350,9 @@ bash = \"true\"
             [[upstream.sideload]]
             branch = \"main\"
         "};
+        if past {
+            return;
+        }
         let err = File::from_toml_bytes(sideload).unwrap_err();
         assert!(matches!(err, Error::LinkConfig { .. }), "{err:?}");
         let msg = err.to_string();

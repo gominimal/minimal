@@ -964,6 +964,15 @@ pub enum BepWarning {
         /// The variable the spec sets.
         variable: String,
     },
+    /// BEP-011: the box spec's environment sets a trust variable that a
+    /// box with its own `trusted_cas` gets from its trust store, so the
+    /// spec's value stays and tools that read it do not trust those CAs.
+    TrustEnvShadowsTrustedCas {
+        /// The variable the spec sets.
+        variable: String,
+        /// Whether the box also gets the proxy's root.
+        proxy: bool,
+    },
 }
 
 /// The trust variables a box with the proxy's root gets (BEP-011): the
@@ -984,6 +993,16 @@ impl fmt::Display for BepWarning {
                 f,
                 "This box sets {variable} itself, so tools that read it will not \
                  trust the proxy's certificate."
+            ),
+            Self::TrustEnvShadowsTrustedCas { variable, proxy } => write!(
+                f,
+                "This box sets {variable} itself, so tools that read it will not \
+                 trust the CAs in its trusted_cas{}.",
+                if *proxy {
+                    " or the proxy's certificate"
+                } else {
+                    ""
+                }
             ),
         }
     }
@@ -1147,11 +1166,16 @@ pub fn check_activation(
 impl ActivationPlan {
     /// Adds a warning for each trust variable (BEP-011) that the box spec's
     /// environment sets, in [`TRUST_ENV_VARIABLES`] order, when the box gets
-    /// the proxy's root. The spec's value stays, so a tool that reads that
-    /// variable does not trust the proxy. `spec_env` is the names of the
-    /// variables the spec sets. A box without the root gets no warning.
-    pub fn warn_spec_trust_env<'a>(&mut self, spec_env: impl IntoIterator<Item = &'a str>) {
-        if !self.inject_ca {
+    /// the proxy's root or trusts CAs of its own (`trusted_cas`). The spec's
+    /// value stays, so a tool that reads that variable does not trust the
+    /// proxy or those CAs. `spec_env` is the names of the variables the spec
+    /// sets. A box with neither gets no warning.
+    pub fn warn_spec_trust_env<'a>(
+        &mut self,
+        spec_env: impl IntoIterator<Item = &'a str>,
+        trusted_cas: bool,
+    ) {
+        if !self.inject_ca && !trusted_cas {
             return;
         }
         let set: std::collections::BTreeSet<&str> = spec_env.into_iter().collect();
@@ -1162,8 +1186,14 @@ impl ActivationPlan {
                     variable,
                     "box spec sets a trust variable, so its value stays"
                 );
-                self.warnings.push(BepWarning::TrustEnvSetBySpec {
-                    variable: variable.to_string(),
+                let variable = variable.to_string();
+                self.warnings.push(if trusted_cas {
+                    BepWarning::TrustEnvShadowsTrustedCas {
+                        variable,
+                        proxy: self.inject_ca,
+                    }
+                } else {
+                    BepWarning::TrustEnvSetBySpec { variable }
                 });
             }
         }
@@ -2296,7 +2326,7 @@ mod tests {
         };
         let mut plan = check_activation(&spec, HostFacts::LOCAL, GITHUB_HOSTS).expect("accepted");
         assert!(plan.inject_ca);
-        plan.warn_spec_trust_env(["PATH", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"]);
+        plan.warn_spec_trust_env(["PATH", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"], false);
         assert_eq!(
             plan.warnings,
             vec![
@@ -2322,8 +2352,36 @@ mod tests {
         let spec = ActivationSpec { bep: &bep, ..spec };
         let mut plan = check_activation(&spec, HostFacts::LOCAL, GITHUB_HOSTS).expect("accepted");
         let before = plan.warnings.clone();
-        plan.warn_spec_trust_env(["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"]);
+        plan.warn_spec_trust_env(["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"], false);
         assert_eq!(plan.warnings, before);
+
+        // A box with `trusted_cas` of its own gets them from its trust
+        // store, so the spec's value shadows them, with no proxy root too.
+        let mut plan = check_activation(&spec, HostFacts::LOCAL, GITHUB_HOSTS).expect("accepted");
+        assert!(!plan.inject_ca);
+        let before = plan.warnings.len();
+        plan.warn_spec_trust_env(["REQUESTS_CA_BUNDLE"], true);
+        assert_eq!(
+            plan.warnings[before..],
+            [BepWarning::TrustEnvShadowsTrustedCas {
+                variable: "REQUESTS_CA_BUNDLE".into(),
+                proxy: false,
+            }]
+        );
+        assert_eq!(
+            plan.warnings[before].to_string(),
+            "This box sets REQUESTS_CA_BUNDLE itself, so tools that read it will not \
+             trust the CAs in its trusted_cas."
+        );
+        let both = BepWarning::TrustEnvShadowsTrustedCas {
+            variable: "SSL_CERT_FILE".into(),
+            proxy: true,
+        };
+        assert_eq!(
+            both.to_string(),
+            "This box sets SSL_CERT_FILE itself, so tools that read it will not \
+             trust the CAs in its trusted_cas or the proxy's certificate."
+        );
     }
 
     /// BEP-010: `off` with `proxy_env = true` is refused with exit 3,

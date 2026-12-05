@@ -341,7 +341,7 @@ box that holds it returns to `running`. These terms follow the decision in
 - **NET-026** WHEN `min` connects to a daemon THE SYSTEM SHALL discover the hostname-proxy port in use and print it.
   tier:     T0
   verify:   cargo nextest run -p minimal min_prints_discovered_proxy_port
-  <!-- S2b/AC1; prose 16; event-driven; `min ls` prints the port on its `HOSTNAME PROXY:` row on every host, and that row is where the test reads it; the activate host line (NET-142) carries it only in its proxy form, since on a host with native DNS deployed the line names no port -->
+  <!-- S2b/AC1; prose 16; event-driven; `min ls` prints the port on its `HOSTNAME PROXY:` row on every host, and that row is where the test reads it; the activate host line (NET-142) carries it only in its proxy form, since on a host with native DNS deployed the line names no port; for a script, the port the daemon reports (the one its boxes dial) is `hostname_proxy_port` in `min host show <host> -o json`, which spec 28 defines under BCLI-048 (gominimal/minimal#3937) -->
 
 - **NET-027** WHILE two daemons run on one machine THE SYSTEM SHALL route both daemons' box hostnames at the same time.
   tier:     T0
@@ -475,15 +475,15 @@ box that holds it returns to `running`. These terms follow the decision in
   verify:   just test-shell
   <!-- S7a/AC4; prose 36; ubiquitous -->
 
-- **NET-057** WHILE two VMs run THE SYSTEM SHALL show the VM per box in `min ls`.
+- **NET-057** WHILE two VMs run THE SYSTEM SHALL show the VM per box in `min box list -o wide` and in its machine-readable output.
   tier:     T0
   verify:   cargo nextest run -p minimal ls_shows_vm_per_box
-  <!-- S7b/AC1; prose 37; state-driven -->
+  <!-- S7b/AC1; prose 37; state-driven; the VM is the box's host, shown in the HOST column of `-o wide` and always as `host` in `-o json`. `min ls` shows the `min box list --all` table, so the same holds there (Karl's ruling on gominimal/minimal#3937, 2026-12-02). `min ls` also names each VM's host rows by that VM -->
 
-- **NET-152** THE SYSTEM SHALL list in `min ls` the boxes of every VM the user created, a stopped VM included, and mark each box on a stopped VM as stopped.
+- **NET-152** THE SYSTEM SHALL list in `min box list --all` the boxes of every VM the user created, a stopped VM included, and mark each box on a stopped VM as stopped.
   tier:     T0
-  verify:   cargo nextest run -p minimal ls_lists_boxes_on_stopped_vm
-  <!-- S7a, S7b; ubiquitous; a box whose VM is stopped still exists and still holds its name and files, so leaving it out of the listing hides state the user must act on to start or destroy it -->
+  verify:   cargo nextest run -p minimal box_list_lists_boxes_on_stopped_vm box_list_lists_exited_box_on_stopped_vm
+  <!-- S7a, S7b; ubiquitous; every box includes one that exited before its VM stopped (gominimal/minimal#3985): the VM host daemon keeps each box in its state dir until the box is destroyed, an own-address box in its registry and a box with no row in its kept boxes file, and the listing reads both. A box with no row is kept from the id the VM host daemon mints for it, with no name until a hold names it, so an unnamed `host_ip` or `none` box is listed too (gominimal/minimal#3988). A reconcile, which runs for every VM that keeps such a box, forgets a kept box the guest no longer lists, once the grace for its create has passed, so a box the guest reaped on its own, a create that failed after its mint, and an unused mint are not listed (gominimal/minimal#3989); moved from `min ls` to `min box list --all`, whose table `min ls` shows (Karl's ruling B on gominimal/minimal#3937, 2026-12-02); a listing scoped to one project has no project root to match a stopped VM's records against, so it leaves them out; a box whose VM is stopped still exists and still holds its name and files, so leaving it out of the listing hides state the user must act on to start or destroy it -->
 
 - **NET-058** WHEN `min session attach`, `min box exec`, `min box show <box> --network`, `min box rm --force` or `min net forward` names a box THE SYSTEM SHALL resolve the VM that holds the box from the box name, without a global flag.
   tier:     T0
