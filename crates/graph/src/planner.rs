@@ -1617,14 +1617,15 @@ mod tests {
     // EXPERIMENT (draft PR, not for merge): which replace_on_cycle specs make_reachable brings
     // into a plan, cycle or not.
     //
-    // In the branch for a spec that is not cached, the loop over build_deps and runtime_deps
-    // pushes the CHILD onto `path` before it recurses into the child. The child then finds
-    // itself in `path`, so its "We've found a cycle!" check is true for every uncached child
-    // reached from an uncached parent, and its replace_on_cycle spec is brought in whether a
-    // cycle exists or not. The branch for a cached spec pushes the parent.
+    // Before the fix in make_reachable, in the branch for a spec that is not cached, the loop
+    // over build_deps and runtime_deps pushed the CHILD onto `path` before it recursed into
+    // the child. The child then found itself in `path`, so its "We've found a cycle!" check
+    // was true for every uncached child reached from an uncached parent, and its
+    // replace_on_cycle spec was brought in whether a cycle existed or not. The branch for a
+    // cached spec pushed the parent, and with the fix both branches push the parent.
     //
     // Each test prints one line that starts with "SHADOW-EXP" (the nextest ci profile shows
-    // the output of these tests) and asserts what the planner does today:
+    // the output of these tests) and asserts the plan with the fix:
     //   breakers       replace_on_cycle specs in the plan when it ends
     //   eager_breakers replace_on_cycle specs make_reachable brought in, before the first phase
     //   used           replace_on_cycle specs that stand in for a package in some build box
@@ -1935,9 +1936,9 @@ mod tests {
         let dp = shadow_graph(SHADOW_CHAIN4);
         let run = shadow_run("chain4", &dp, "top", &[]);
 
-        // Today: the replace_on_cycle spec of "y" is ready one phase before "y", so "x" gets a
-        // first build with it in the place of "y", and "top" is built once, on that first
-        // build of "x". No cycle exists.
+        // Before the fix: the replace_on_cycle spec of "y" was ready one phase before "y", so
+        // "x" got a first build with it in the place of "y", and "top" was built once, on that
+        // first build of "x". No cycle exists.
         //
         // With the fix: no replace_on_cycle spec, no first build, and four plain builds.
         assert_eq!(run.eager_breakers, 0);
@@ -2758,13 +2759,25 @@ mod tests {
         assert_eq!(pkgs.len(), 49);
         assert_eq!(breakers.len(), 29);
 
-        // Nothing cached. With the fix make_reachable brings in 19 of the 29.
+        // Nothing cached. With the fix make_reachable brings in 19 of the 29, and the other 10
+        // come in through the cycles that next() finds when no build is ready. The plan must
+        // still finish: a cycle whose two ends have no replace_on_cycle spec would end it in
+        // PlanErr::Cycles, which the eager pull before the fix never reached.
         let cold = shadow_run("bootstrap-cold", &dp, "leaf", &[]);
         assert_eq!(cold.eager_breakers, 19);
+        assert!(cold.plan.is_ok(), "bootstrap-cold: {:?}", cold.plan);
+        assert_eq!(cold.breakers, 29);
+        assert_eq!(cold.used, 29);
 
         // Only the 29 replace_on_cycle specs cached.
         let seeds = shadow_run("bootstrap-cold-seeds-cached", &dp, "leaf", &breakers);
         assert_eq!(seeds.eager_breakers, 19);
+        assert!(
+            seeds.plan.is_ok(),
+            "bootstrap-cold-seeds-cached: {:?}",
+            seeds.plan
+        );
+        assert_eq!(seeds.used, 29);
 
         // With the fix, the replace_on_cycle spec of the one package that is not cached is
         // brought in only when that package reaches itself through the cached packages.
@@ -2798,6 +2811,7 @@ mod tests {
             let rest: Vec<BuildSpecRef> = pkgs.iter().copied().filter(|b| *b != missing).collect();
             let run = shadow_run(&format!("bootstrap-all-but-{name}"), &dp, "leaf", &rest);
             assert_eq!(run.eager_breakers, expected, "{name}");
+            assert!(run.plan.is_ok(), "bootstrap-all-but-{name}: {:?}", run.plan);
 
             let with_seeds: Vec<BuildSpecRef> = rest.iter().chain(&breakers).copied().collect();
             let run = shadow_run(
@@ -2807,6 +2821,11 @@ mod tests {
                 &with_seeds,
             );
             assert_eq!(run.eager_breakers, expected, "{name}");
+            assert!(
+                run.plan.is_ok(),
+                "bootstrap-all-but-{name}-seeds-cached: {:?}",
+                run.plan
+            );
         }
     }
 }
