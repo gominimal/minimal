@@ -8055,12 +8055,12 @@ fn stored_spec_root_refusal_words_each_unknown_root() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn derived_task_type_refused_at_expansion_and_admission() {
     use mfile::box_types::{BoxTypeError, BoxTypes};
-    use mfile::expand::{Layers, check_constraints, expand, expandable_type};
+    use mfile::expand::{Layers, expand, expandable_type};
 
     const FILE: &str = r#"
         [box_types.ci]
         extends = "task"
-        constraints = { pty_enabled = false, restart = "never" }
+        constraints = { pty_enabled = false }
 
         [boxes.lint-flat]
         type = "ci"
@@ -8105,23 +8105,31 @@ async fn derived_task_type_refused_at_expansion_and_admission() {
             type_defaults: resolved.defaults.clone(),
             ..Layers::default()
         };
-        let expansion = expand(entry, &layers).expect("the entry expands");
-
-        // Refused at expansion.
-        let err = check_constraints(entry, &expansion, &resolved)
-            .expect_err("the entry breaks the type's constraint");
-        assert_eq!(err.exit_code(), 3, "{name}");
+        // Refused at expansion: a task-rooted entry never has a terminal
+        // (#4044).
+        let err = expand(entry, &layers).expect_err("the expansion refuses a terminal");
+        assert!(
+            matches!(&err, mfile::Error::TerminalExcluded { root: "task", .. }),
+            "{name}: {err:?}"
+        );
+        assert_eq!(err.exit_code(), Some(3), "{name}");
         let text = err.to_string();
         for word in [
             format!("`[boxes.{name}]`"),
             format!("`{key}`"),
-            "`[box_types.ci]`".to_owned(),
+            "`task`".to_owned(),
         ] {
             assert!(
                 text.contains(&word),
                 "{name}: expansion names {word}: {text}"
             );
         }
+        // The spec another client sends: the entry without the key, then
+        // the key set.
+        let mut unchecked = entry.clone();
+        unchecked.body.remove("pty_enabled");
+        unchecked.body.remove("io");
+        let expansion = expand(&unchecked, &layers).expect("the entry expands");
 
         // Refused again at the daemon, which receives the spec unchecked.
         let mut spec = task_spec(name, None);
@@ -8140,6 +8148,10 @@ async fn derived_task_type_refused_at_expansion_and_admission() {
         }
         spec["box"]["type"] = serde_json_lenient::json!(resolved.name);
         spec["type"] = serde_json_lenient::json!({ "root": resolved.root });
+        match key {
+            "pty_enabled" => spec["pty_enabled"] = serde_json_lenient::json!(true),
+            _ => spec["io"]["pty_enabled"] = serde_json_lenient::json!(true),
+        }
 
         let before = mngr.list_boxes(None).await.unwrap().len();
         let err = mngr
