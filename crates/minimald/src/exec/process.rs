@@ -491,7 +491,8 @@ fn shell_word(s: &str) -> String {
 ///
 /// # Errors
 ///
-/// When the task cannot be read, there is no such task, or it is refused.
+/// When the task cannot be read, there is no such task, or it is refused. A
+/// refusal is a [`RefusedWith`] exit 3, which the bridge ends the exec with.
 pub(super) fn declared_task(
     ctx: &mut mctx::Context,
     graph: graph::Graph,
@@ -501,8 +502,14 @@ pub(super) fn declared_task(
         .task(graph, name)
         .map_err(|e| io::Error::other(e.to_string()))?
         .ok_or_else(|| io::Error::other(format!("No such task: {name}")))?;
-    crate::task_patches::refuse_patches_outside_home(name, &task.patch)
-        .map_err(io::Error::other)?;
+    // BCLI-010: a refusal for the project's configuration exits 3, as the
+    // task-box path's does (`EXIT_CONFIG`).
+    crate::task_patches::refuse_patches_outside_home(name, &task.patch).map_err(|message| {
+        io::Error::other(RefusedWith {
+            exit: u32::from(crate::env::EXIT_CONFIG),
+            message,
+        })
+    })?;
     Ok((task, graph))
 }
 

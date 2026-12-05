@@ -3035,7 +3035,7 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_MIN_FAILURE: u8 = 125;
 /// The code `min task run` exits with when the project configuration
 /// (`minimal.toml` or a package file) is not valid.
-const EXIT_CONFIG: u8 = 3;
+pub(crate) const EXIT_CONFIG: u8 = 3;
 
 /// The code a refused run exits with for the error that refused it: a
 /// configuration error (a package layer included) is [`EXIT_CONFIG`], a
