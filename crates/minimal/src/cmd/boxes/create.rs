@@ -9589,7 +9589,7 @@ mod tests {
         assert!(!needed.native_store_usable);
         // The selection says what needs it.
         let stored = SelectedLoadouts {
-            loadouts: vec![tool_loadout("[\"anthropic-oauth-token\"]")],
+            loadouts: vec![tool_loadout("[\"claude-code-oauth-token\"]")],
             ..Default::default()
         };
         let hosts_only = SelectedLoadouts {
@@ -9749,7 +9749,7 @@ mod tests {
         fn rule(&self) {
             std::fs::write(
                 self.config.path().join("minimal/config.toml"),
-                "[secret-store-rules.anthropic-oauth-token]\nauthorities = [\"api.anthropic.com\"]\n\
+                "[secret-store-rules.claude-code-oauth-token]\nauthorities = [\"api.anthropic.com\"]\n\
                  header = \"Authorization\"\nprefix = \"Bearer \"\n",
             )
             .unwrap();
@@ -9760,7 +9760,7 @@ mod tests {
                 self.config.path().join("minimal/user_policy.toml"),
                 format!(
                     "[credential-rules]\nrules = [{{ project = {:?}, credential = {{ source = \
-                     \"store\", store = \"keychain\", id = \"anthropic-oauth-token\" }}, \
+                     \"store\", store = \"keychain\", id = \"claude-code-oauth-token\" }}, \
                      action = \"allow\" }}]\n",
                     self.root
                 ),
@@ -9811,7 +9811,7 @@ mod tests {
         f.rule();
         f.approve();
         let checks = f
-            .check(tool_loadout("[\"anthropic-oauth-token\"]"))
+            .check(tool_loadout("[\"claude-code-oauth-token\"]"))
             .unwrap();
         let hosts = checks.policy.egress.unwrap().allow_dns_hosts.unwrap();
         assert!(hosts.contains(&"api.anthropic.com".to_owned()), "{hosts:?}");
@@ -9828,7 +9828,7 @@ mod tests {
         let sub = f.root.join("crates").join("inner");
         std::fs::create_dir_all(&sub).unwrap();
         let checks = f
-            .check_from(&sub, tool_loadout("[\"anthropic-oauth-token\"]"))
+            .check_from(&sub, tool_loadout("[\"claude-code-oauth-token\"]"))
             .expect("the rule for the root covers a run from below it");
         assert_eq!(checks.store_grants.len(), 1);
         // A rule that names the subdirectory is not the project's rule.
@@ -9836,14 +9836,14 @@ mod tests {
             f.config.path().join("minimal/user_policy.toml"),
             format!(
                 "[credential-rules]\nrules = [{{ project = {:?}, credential = {{ source = \
-                 \"store\", store = \"keychain\", id = \"anthropic-oauth-token\" }}, \
+                 \"store\", store = \"keychain\", id = \"claude-code-oauth-token\" }}, \
                  action = \"allow\" }}]\n",
                 sub
             ),
         )
         .unwrap();
         let err = f
-            .check_from(&sub, tool_loadout("[\"anthropic-oauth-token\"]"))
+            .check_from(&sub, tool_loadout("[\"claude-code-oauth-token\"]"))
             .unwrap_err();
         assert!(
             err.downcast_ref::<crate::credential_approval::CredentialRefusal>()
@@ -9865,7 +9865,7 @@ mod tests {
         for table in [
             format!(
                 "[credential-rules]\nrules = [{{ project = {:?}, credential = {{ source = \"store\", \
-                 store = \"keychain\", id = \"anthropic-oauth-token\" }}, action = \"allow\" }}]\n",
+                 store = \"keychain\", id = \"claude-code-oauth-token\" }}, action = \"allow\" }}]\n",
                 f.root
             ),
             "[credential-rules]\naction_for_unspecified = \"allow\"\n".to_owned(),
@@ -9873,7 +9873,7 @@ mod tests {
             std::fs::write(f.root.join(mfile::MFILE_NAME), format!("{base}\n{table}")).unwrap();
             // No terminal and no `--no-input` answer: `check` never asks.
             let err = f
-                .check(tool_loadout("[\"anthropic-oauth-token\"]"))
+                .check(tool_loadout("[\"claude-code-oauth-token\"]"))
                 .unwrap_err();
             let refused = err
                 .downcast_ref::<crate::credential_approval::CredentialRefusal>()
@@ -9888,7 +9888,7 @@ mod tests {
         let f = LoadoutCreate::new();
         let spec: toml::Table = toml::from_str(
             "[secrets.CLAUDE_CODE_OAUTH_TOKEN]\nsource = \"store\"\nstore = \"keychain\"\n\
-             id = \"anthropic-oauth-token\"\n",
+             id = \"claude-code-oauth-token\"\n",
         )
         .unwrap();
         let global = crate::GlobalArgs {
@@ -9916,14 +9916,14 @@ mod tests {
         f.rule();
         // No terminal and no rule: refused with exit 2, naming the rule to add.
         let err = f
-            .check(tool_loadout("[\"anthropic-oauth-token\"]"))
+            .check(tool_loadout("[\"claude-code-oauth-token\"]"))
             .unwrap_err();
         let refused = err
             .downcast_ref::<crate::credential_approval::CredentialRefusal>()
             .expect("an approval refusal");
         assert_eq!(refused.exit_code(), 2);
         assert!(
-            refused.to_string().contains("anthropic-oauth-token"),
+            refused.to_string().contains("claude-code-oauth-token"),
             "{refused}"
         );
     }
@@ -9934,13 +9934,13 @@ mod tests {
         let f = LoadoutCreate::new();
         f.approve();
         let err = f
-            .check(tool_loadout("[\"anthropic-oauth-token\"]"))
+            .check(tool_loadout("[\"claude-code-oauth-token\"]"))
             .unwrap_err();
         let refused = err.downcast_ref::<GrantNotDelivered>().expect("exit 3");
         assert!(
-            refused
-                .to_string()
-                .contains("min secret set anthropic-oauth-token --service anthropic-oauth-token"),
+            refused.to_string().contains(
+                "min secret set claude-code-oauth-token --service claude-code-oauth-token"
+            ),
             "{refused}"
         );
     }
@@ -9966,11 +9966,11 @@ mod tests {
         f.rule();
         f.approve();
         let selected = SelectedLoadouts {
-            loadouts: vec![tool_loadout("[\"anthropic-oauth-token\"]")],
+            loadouts: vec![tool_loadout("[\"claude-code-oauth-token\"]")],
             ..Default::default()
         };
         let checked = f
-            .check(tool_loadout("[\"anthropic-oauth-token\"]"))
+            .check(tool_loadout("[\"claude-code-oauth-token\"]"))
             .unwrap();
         let expanded = session_box_expansion(
             &f.root,
@@ -9985,24 +9985,24 @@ mod tests {
         .expect("the entry expands");
         assert_eq!(
             expanded.spec["secrets"]["CLAUDE_CODE_OAUTH_TOKEN"]["id"].as_str(),
-            Some("anthropic-oauth-token")
+            Some("claude-code-oauth-token")
         );
         assert_eq!(expanded.loadout_services.len(), 1);
         assert!(expanded.loadout_services[0].left_out.is_none());
     }
 
     /// The service's own grant: `CLAUDE_CODE_OAUTH_TOKEN` reading the item
-    /// `anthropic-oauth-token`.
+    /// `claude-code-oauth-token`.
     fn service_grant() -> boxes::core::bep::SecretGrants {
         boxes::core::bep::SecretGrants::from([(
             "CLAUDE_CODE_OAUTH_TOKEN".into(),
-            store_reference("anthropic-oauth-token"),
+            store_reference("claude-code-oauth-token"),
         )])
     }
 
     fn service_rule(authorities: &[&str], prefix: Option<&str>) -> boxes::core::bep::StoreRules {
         boxes::core::bep::StoreRules::from([(
-            "anthropic-oauth-token".into(),
+            "claude-code-oauth-token".into(),
             boxes::core::bep::StoreRuleConfig {
                 store: None,
                 authorities: authorities.iter().map(|a| (*a).to_owned()).collect(),
@@ -10031,7 +10031,7 @@ mod tests {
                 boxes::core::bep::SESSION_SECRETS_TABLE,
             )
         };
-        let command = "`min secret set anthropic-oauth-token --service anthropic-oauth-token`";
+        let command = "`min secret set claude-code-oauth-token --service claude-code-oauth-token`";
         // No rule.
         let err = accept(
             &bep::store::MemorySecretStore::default(),
@@ -10083,17 +10083,18 @@ mod tests {
     #[test]
     fn derived_grant_reads_a_rule_as_secret_list_reads_it() {
         let mut rules = service_rule(&["API.Anthropic.com:443"], Some("Bearer "));
-        rules.get_mut("anthropic-oauth-token").unwrap().header = Some("authorization".into());
-        let rule = &rules["anthropic-oauth-token"];
-        let missing = check_service_rule("CLAUDE_CODE_OAUTH_TOKEN", "anthropic-oauth-token", rule)
-            .expect("the same hosts and header in other spellings");
+        rules.get_mut("claude-code-oauth-token").unwrap().header = Some("authorization".into());
+        let rule = &rules["claude-code-oauth-token"];
+        let missing =
+            check_service_rule("CLAUDE_CODE_OAUTH_TOKEN", "claude-code-oauth-token", rule)
+                .expect("the same hosts and header in other spellings");
         assert!(missing.is_empty(), "{missing:?}");
         // Another port is another authority.
         let other = service_rule(&["api.anthropic.com:8443"], Some("Bearer "));
         check_service_rule(
             "CLAUDE_CODE_OAUTH_TOKEN",
-            "anthropic-oauth-token",
-            &other["anthropic-oauth-token"],
+            "claude-code-oauth-token",
+            &other["claude-code-oauth-token"],
         )
         .unwrap_err();
     }
@@ -10103,9 +10104,10 @@ mod tests {
     #[test]
     fn derived_grant_uses_rule_as_written_and_names_missing_authority() {
         let rules = service_rule(&[], Some("Bearer "));
-        let rule = &rules["anthropic-oauth-token"];
-        let missing = check_service_rule("CLAUDE_CODE_OAUTH_TOKEN", "anthropic-oauth-token", rule)
-            .expect("a rule that only lacks a host is not refused");
+        let rule = &rules["claude-code-oauth-token"];
+        let missing =
+            check_service_rule("CLAUDE_CODE_OAUTH_TOKEN", "claude-code-oauth-token", rule)
+                .expect("a rule that only lacks a host is not refused");
         assert_eq!(missing, ["api.anthropic.com"]);
         // The rule stands: the creation accepts it as it is.
         let egress = egress_of(&["api.anthropic.com"]);
@@ -10123,7 +10125,7 @@ mod tests {
         assert_eq!(accepted, rules);
         // A grant that is not the service's own is checked by no rule.
         assert!(
-            check_service_rule("OTHER", "anthropic-oauth-token", rule)
+            check_service_rule("OTHER", "claude-code-oauth-token", rule)
                 .unwrap()
                 .is_empty()
         );

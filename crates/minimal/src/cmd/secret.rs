@@ -2907,7 +2907,7 @@ attributes:
 
     /// `EXISTING`, with the rule under the name of the service it matches.
     fn existing_service() -> String {
-        EXISTING.replace("claude", "anthropic-oauth-token")
+        EXISTING.replace("claude", "claude-code-oauth-token")
     }
 
     fn no_ask(_: &str) -> anyhow::Result<bool> {
@@ -3063,9 +3063,9 @@ attributes:
         let (result, _) = set_with_rule(
             &store,
             &[
-                "anthropic-oauth-token",
+                "claude-code-oauth-token",
                 "--service",
-                "anthropic-oauth-token",
+                "claude-code-oauth-token",
             ],
             &proxy,
             ValueSource::Stdin,
@@ -3080,7 +3080,7 @@ attributes:
         assert!(
             String::from_utf8(written)
                 .unwrap()
-                .contains("[secret-store-rules.anthropic-oauth-token]")
+                .contains("[secret-store-rules.claude-code-oauth-token]")
         );
         assert_eq!(after, before, "only the user config.toml changed");
         assert_eq!(
@@ -3106,7 +3106,7 @@ attributes:
                 None,
             ),
             (
-                "anthropic-oauth-token",
+                "claude-code-oauth-token",
                 &["api.anthropic.com"],
                 "Authorization",
                 Some("Bearer "),
@@ -3153,9 +3153,9 @@ attributes:
                 "min",
                 "secret",
                 "set",
-                "anthropic-oauth-token",
+                "claude-code-oauth-token",
                 "--service",
-                "anthropic-oauth-token",
+                "claude-code-oauth-token",
             ];
             argv.extend_from_slice(flags);
             assert!(crate::Cli::try_parse_from(argv).is_err(), "{flags:?}");
@@ -3202,7 +3202,7 @@ attributes:
                 let mut out = Vec::new();
                 let err = run_set_with_rule(
                     &store,
-                    &set_args(&["anthropic-oauth-token", "--service", name]),
+                    &set_args(&["claude-code-oauth-token", "--service", name]),
                     &proxy,
                     source,
                     &mut no_terminal,
@@ -3223,19 +3223,20 @@ attributes:
             }
             // The args check that `cmd_secret_set` runs first refuses it too.
             assert!(
-                refuse_set_args(&set_args(&["anthropic-oauth-token", "--service", name])).is_err()
+                refuse_set_args(&set_args(&["claude-code-oauth-token", "--service", name]))
+                    .is_err()
             );
         }
-        assert!(store.value("anthropic-oauth-token").is_none());
+        assert!(store.value("claude-code-oauth-token").is_none());
         assert!(!path.exists());
 
         let Err(err) = crate::Cli::try_parse_from([
             "min",
             "secret",
             "set",
-            "anthropic-oauth-token",
+            "claude-code-oauth-token",
             "--preset",
-            "anthropic-oauth-token",
+            "claude-code-oauth-token",
         ]) else {
             panic!("--preset is retired");
         };
@@ -3243,12 +3244,12 @@ attributes:
         assert_eq!(err.exit_code(), 2);
         assert!(
             err.to_string().contains(
-                "--preset is replaced by --service. Run the command again with --service anthropic-oauth-token"
+                "--preset is replaced by --service. Run the command again with --service claude-code-oauth-token"
             ),
             "{err}"
         );
-        // The old `anthropic` preset is the `anthropic-oauth-token` service.
-        // A preset no service matches, and a bare `--preset`, list the
+        // A preset no service matches, `anthropic` included, and a bare
+        // `--preset`, list the
         // services rather than name one that does not exist.
         let names = services::SERVICE_LIBRARY
             .iter()
@@ -3263,7 +3264,7 @@ attributes:
                     "min",
                     "secret",
                     "set",
-                    "anthropic-oauth-token",
+                    "claude-code-oauth-token",
                     "--preset",
                     "github",
                 ][..],
@@ -3276,20 +3277,21 @@ attributes:
                     "min",
                     "secret",
                     "set",
-                    "anthropic-oauth-token",
+                    "claude-code-oauth-token",
                     "--preset",
                     "anthropic",
                 ][..],
-                "--preset is replaced by --service. Run the command again with \
-                 --service anthropic-oauth-token"
-                    .to_owned(),
+                format!(
+                    "--preset is replaced by --service, and there is no service named anthropic. \
+                     Run the command again with --service <name>, where <name> is one of: {names}"
+                ),
             ),
             (
                 &[
                     "min",
                     "secret",
                     "set",
-                    "anthropic-oauth-token",
+                    "claude-code-oauth-token",
                     "--preset",
                     "claude-code",
                 ],
@@ -3303,7 +3305,7 @@ attributes:
                     "min",
                     "secret",
                     "set",
-                    "anthropic-oauth-token",
+                    "claude-code-oauth-token",
                     "--preset",
                     "linear",
                 ],
@@ -3313,7 +3315,13 @@ attributes:
                 ),
             ),
             (
-                &["min", "secret", "set", "anthropic-oauth-token", "--preset"],
+                &[
+                    "min",
+                    "secret",
+                    "set",
+                    "claude-code-oauth-token",
+                    "--preset",
+                ],
                 format!(
                     "--preset is replaced by --service. Run the command again with \
                      --service <name>, where <name> is one of: {names}"
@@ -3431,9 +3439,9 @@ attributes:
         let (result, out) = set_with_rule(
             &store,
             &[
-                "anthropic-oauth-token",
+                "claude-code-oauth-token",
                 "--service",
-                "anthropic-oauth-token",
+                "claude-code-oauth-token",
             ],
             &proxy,
             ValueSource::Terminal,
@@ -3445,20 +3453,20 @@ attributes:
         );
         let text = format!("{:#}", result.expect_err("declined"));
         assert!(
-            text.contains("the rule for anthropic-oauth-token is unchanged"),
+            text.contains("the rule for claude-code-oauth-token is unchanged"),
             "{text}"
         );
         assert!(
-            text.contains("`min secret set anthropic-oauth-token` without rule flags"),
+            text.contains("`min secret set claude-code-oauth-token` without rule flags"),
             "{text}"
         );
         assert!(out.is_empty());
-        assert!(store.value("anthropic-oauth-token").is_none());
+        assert!(store.value("claude-code-oauth-token").is_none());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), existing_service());
         assert_eq!(
             shown,
             [format!(
-                "{} has a different secret-store rule for anthropic-oauth-token.\n\
+                "{} has a different secret-store rule for claude-code-oauth-token.\n\
                  Current rule:\n  authorities: api.anthropic.com\n  injection:   header x-api-key\n  consent:     none\n\
                  New rule:\n  authorities: api.anthropic.com\n  injection:   header Authorization, prefix \"Bearer \"\n  consent:     none",
                 path.display()
@@ -3471,9 +3479,9 @@ attributes:
         let (result, out) = set_with_rule(
             &store,
             &[
-                "anthropic-oauth-token",
+                "claude-code-oauth-token",
                 "--service",
-                "anthropic-oauth-token",
+                "claude-code-oauth-token",
             ],
             &proxy,
             ValueSource::Terminal,
@@ -3485,15 +3493,15 @@ attributes:
         );
         result.unwrap();
         assert_eq!(asked, 1);
-        assert_eq!(out, "anthropic-oauth-token\n");
+        assert_eq!(out, "claude-code-oauth-token\n");
         assert_eq!(
-            store.value("anthropic-oauth-token").as_deref(),
+            store.value("claude-code-oauth-token").as_deref(),
             Some(&b"typed"[..])
         );
         let rules = written_rules(&path);
         // The rule carries no consent (BEP-094).
         assert_eq!(
-            rules.get("anthropic-oauth-token"),
+            rules.get("claude-code-oauth-token"),
             Some(&header_rule(
                 "api.anthropic.com",
                 "Authorization",
@@ -3506,9 +3514,9 @@ attributes:
         let (result, _) = set_with_rule(
             &store,
             &[
-                "anthropic-oauth-token",
+                "claude-code-oauth-token",
                 "--service",
-                "anthropic-oauth-token",
+                "claude-code-oauth-token",
             ],
             &proxy,
             ValueSource::Terminal,
@@ -3526,7 +3534,7 @@ attributes:
         std::fs::write(&path, existing_service()).unwrap();
         let store = MemorySecretStore::default();
         store
-            .set("anthropic-oauth-token", b"old", &proxy)
+            .set("claude-code-oauth-token", b"old", &proxy)
             .expect("the old value is stored");
         for source in [
             ValueSource::Stdin,
@@ -3537,9 +3545,9 @@ attributes:
             let err = run_set_with_rule(
                 &store,
                 &set_args(&[
-                    "anthropic-oauth-token",
+                    "claude-code-oauth-token",
                     "--service",
-                    "anthropic-oauth-token",
+                    "claude-code-oauth-token",
                 ]),
                 &proxy,
                 source,
@@ -3571,7 +3579,7 @@ attributes:
             assert!(out.is_empty());
         }
         assert_eq!(
-            store.value("anthropic-oauth-token").as_deref(),
+            store.value("claude-code-oauth-token").as_deref(),
             Some(&b"old"[..])
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), existing_service());
@@ -3588,9 +3596,9 @@ attributes:
             let (result, out) = set_with_rule(
                 &store,
                 &[
-                    "anthropic-oauth-token",
+                    "claude-code-oauth-token",
                     "--service",
-                    "anthropic-oauth-token",
+                    "claude-code-oauth-token",
                     flag,
                 ],
                 &proxy,
@@ -3599,13 +3607,13 @@ attributes:
                 &mut no_confirm,
             );
             result.unwrap();
-            assert_eq!(out, "anthropic-oauth-token\n");
+            assert_eq!(out, "claude-code-oauth-token\n");
             let rules = written_rules(&path);
             // The rule changes from `x-api-key` to a Bearer `Authorization`
             // with no prompt, and the hand-set `ask` stays (review finding
             // 4371881769).
             assert_eq!(
-                rules.get("anthropic-oauth-token"),
+                rules.get("claude-code-oauth-token"),
                 Some(&header_rule(
                     "api.anthropic.com",
                     "Authorization",
@@ -3615,7 +3623,7 @@ attributes:
             assert!(rules.contains_key("other"));
         }
         assert_eq!(
-            store.value("anthropic-oauth-token").as_deref(),
+            store.value("claude-code-oauth-token").as_deref(),
             Some(&b"typed"[..])
         );
     }
@@ -3774,7 +3782,7 @@ attributes:
         let (_dir, proxy) = proxy();
         let store = MemorySecretStore::default();
         for c in ['*', '?', '[', '{', '\\'] {
-            let id = format!("anthropic-oauth-token{c}");
+            let id = format!("claude-code-oauth-token{c}");
             for flags in [
                 vec!["--service", "anthropic-api-key"],
                 vec![
@@ -3803,7 +3811,7 @@ attributes:
                 );
             }
         }
-        assert_eq!(store.value("anthropic-oauth-token"), None);
+        assert_eq!(store.value("claude-code-oauth-token"), None);
     }
 
     // Review finding 4759543025: when the store cannot say whether the item
@@ -3848,9 +3856,9 @@ attributes:
         let (result, out) = set_with_rule(
             &UnansweredStore,
             &[
-                "anthropic-oauth-token",
+                "claude-code-oauth-token",
                 "--service",
-                "anthropic-oauth-token",
+                "claude-code-oauth-token",
                 "--yes",
             ],
             &proxy,
@@ -3861,7 +3869,7 @@ attributes:
         assert_eq!(
             format!("{:#}", result.expect_err("no answer")),
             format!(
-                "min secret set cannot tell whether it stored anthropic-oauth-token. The rule for anthropic-oauth-token in {} \
+                "min secret set cannot tell whether it stored claude-code-oauth-token. The rule for claude-code-oauth-token in {} \
                  is back as it was: Secret Service did not answer in 60 s. Secret Service can \
                  still make the change, or it made a part of it. Run the command again.",
                 path.display()
@@ -3870,7 +3878,7 @@ attributes:
         assert!(out.is_empty());
 
         let args = SecretRmArgs {
-            id: "anthropic-oauth-token".into(),
+            id: "claude-code-oauth-token".into(),
             store: None,
             yes: false,
         };
@@ -3880,7 +3888,7 @@ attributes:
                 "{:#}",
                 run_rm(&UnansweredStore, &args, &mut out).unwrap_err()
             ),
-            "min secret rm cannot tell whether it removed anthropic-oauth-token: Secret Service did not answer \
+            "min secret rm cannot tell whether it removed claude-code-oauth-token: Secret Service did not answer \
              in 60 s. Secret Service can still make the change, or it made a part of it. Run \
              the command again."
         );
@@ -3898,9 +3906,9 @@ attributes:
         let (result, out) = set_with_rule(
             &RefusingStore,
             &[
-                "anthropic-oauth-token",
+                "claude-code-oauth-token",
                 "--service",
-                "anthropic-oauth-token",
+                "claude-code-oauth-token",
                 "--yes",
             ],
             &proxy,
@@ -3910,7 +3918,7 @@ attributes:
         );
         let text = format!("{:#}", result.expect_err("store failed"));
         assert!(
-            text.starts_with("min secret set did not store anthropic-oauth-token"),
+            text.starts_with("min secret set did not store claude-code-oauth-token"),
             "{text}"
         );
         assert!(text.contains("is back as it was"), "{text}");
@@ -3923,9 +3931,9 @@ attributes:
         let (result, _) = set_with_rule(
             &RefusingStore,
             &[
-                "anthropic-oauth-token",
+                "claude-code-oauth-token",
                 "--service",
-                "anthropic-oauth-token",
+                "claude-code-oauth-token",
             ],
             &proxy,
             ValueSource::Stdin,
@@ -3940,13 +3948,15 @@ attributes:
         let inline = "secret-store-rules = {}\n";
         std::fs::write(&path, inline).unwrap();
         let store = MemorySecretStore::default();
-        store.set("anthropic-oauth-token", b"old", &proxy).unwrap();
+        store
+            .set("claude-code-oauth-token", b"old", &proxy)
+            .unwrap();
         let (result, out) = set_with_rule(
             &store,
             &[
-                "anthropic-oauth-token",
+                "claude-code-oauth-token",
                 "--service",
-                "anthropic-oauth-token",
+                "claude-code-oauth-token",
             ],
             &proxy,
             ValueSource::Stdin,
@@ -3956,14 +3966,14 @@ attributes:
         let text = format!("{:#}", result.expect_err("rule failed"));
         assert!(
             text.starts_with(
-                "min secret set stored nothing: it did not write the rule for anthropic-oauth-token"
+                "min secret set stored nothing: it did not write the rule for claude-code-oauth-token"
             ),
             "{text}"
         );
         assert!(text.contains("inline table"), "{text}");
         assert!(out.is_empty());
         assert_eq!(
-            store.value("anthropic-oauth-token").as_deref(),
+            store.value("claude-code-oauth-token").as_deref(),
             Some(&b"old"[..])
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), inline);
@@ -4112,7 +4122,7 @@ attributes:
     // ---- BEP-079 (--service), BEP-093 to BEP-098, BEP-053: a rule file that
     // `min` cannot replace, and the failures around it ----
 
-    const SERVICE: &str = "anthropic-oauth-token";
+    const SERVICE: &str = "claude-code-oauth-token";
     /// The value the tests store. It must never appear in what is printed
     /// (CFW-005).
     const SECRET: &str = "hunter2-the-secret-value";

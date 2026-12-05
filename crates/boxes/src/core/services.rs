@@ -74,21 +74,7 @@ pub const SERVICE_LIBRARY: &[Service] = &[
             header: "x-api-key",
             prefix: None,
         },
-        alternates: &["anthropic-oauth-token"],
-    },
-    // The OAuth token of a Claude subscription, which Claude Code reads
-    // from `CLAUDE_CODE_OAUTH_TOKEN` and sends as a bearer token (Karl's
-    // owner ruling of 2026-12-02 on spec 24's roster).
-    Service {
-        name: "anthropic-oauth-token",
-        env: Some("CLAUDE_CODE_OAUTH_TOKEN"),
-        hosts: &["api.anthropic.com"],
-        secret: ServiceSecret::Store {
-            authorities: &["api.anthropic.com"],
-            header: "Authorization",
-            prefix: Some("Bearer "),
-        },
-        alternates: &["anthropic-api-key"],
+        alternates: &["claude-code-oauth-token"],
     },
     // The claude.ai connectors' MCP proxy, with no secret. Its own entry,
     // and opt-in, since a connector reaches the user's data in other
@@ -105,13 +91,27 @@ pub const SERVICE_LIBRARY: &[Service] = &[
     // inference, account information and Remote Control to
     // api.anthropic.com (Karl's owner ruling of 2026-12-03 on spec 24's
     // roster, from the probes of a box on 0.8.0-dev.778). The secret comes
-    // from `anthropic-oauth-token` or `anthropic-api-key`.
+    // from `claude-code-oauth-token` or `anthropic-api-key`.
     Service {
         name: "claude-code",
         env: None,
         hosts: &["api.anthropic.com", "platform.claude.com"],
         secret: ServiceSecret::None,
         alternates: &[],
+    },
+    // The OAuth token of a Claude subscription, which Claude Code reads
+    // from `CLAUDE_CODE_OAUTH_TOKEN` and sends as a bearer token (Karl's
+    // owner ruling of 2026-12-02 on spec 24's roster).
+    Service {
+        name: "claude-code-oauth-token",
+        env: Some("CLAUDE_CODE_OAUTH_TOKEN"),
+        hosts: &["api.anthropic.com"],
+        secret: ServiceSecret::Store {
+            authorities: &["api.anthropic.com"],
+            header: "Authorization",
+            prefix: Some("Bearer "),
+        },
+        alternates: &["anthropic-api-key"],
     },
     Service {
         name: "cloudflare-api-token",
@@ -324,14 +324,7 @@ mod tests {
                 Some("ANTHROPIC_API_KEY"),
                 &["api.anthropic.com"],
                 Some(("x-api-key", None)),
-                &["anthropic-oauth-token"],
-            ),
-            (
-                "anthropic-oauth-token",
-                Some("CLAUDE_CODE_OAUTH_TOKEN"),
-                &["api.anthropic.com"],
-                Some(("Authorization", Some("Bearer "))),
-                &["anthropic-api-key"],
+                &["claude-code-oauth-token"],
             ),
             (
                 "claude-ai-connectors",
@@ -346,6 +339,13 @@ mod tests {
                 &["api.anthropic.com", "platform.claude.com"],
                 None,
                 &[],
+            ),
+            (
+                "claude-code-oauth-token",
+                Some("CLAUDE_CODE_OAUTH_TOKEN"),
+                &["api.anthropic.com"],
+                Some(("Authorization", Some("Bearer "))),
+                &["anthropic-api-key"],
             ),
             (
                 "cloudflare-api-token",
