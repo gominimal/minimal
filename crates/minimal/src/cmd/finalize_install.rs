@@ -607,14 +607,49 @@ pub(crate) fn parse_ct_mark_mask(value: &str) -> Result<u32, String> {
 /// this host (NET-122's removal). The script reads no daemon, so it works
 /// with nothing running, and every step of it tolerates what is already
 /// gone, so it succeeds on a clean host. With `--show --script` it prints
-/// the script and runs nothing.
+/// the script and runs nothing. On a host whose service is a shared one
+/// it does neither ([`undo_action`]).
 fn cmd_finalize_install_undo(show: bool) -> Result<(), anyhow::Error> {
     let script = crate::resolver::undo_command();
-    if show {
-        print!("{script}");
-        return Ok(());
+    match undo_action(
+        show,
+        crate::resolver::shared_service_undo_refusal_on_this_host(),
+    ) {
+        UndoAction::Refuse(refusal) => {
+            eprintln!("min finalize-install: {refusal}");
+            exit(1);
+        }
+        UndoAction::Print => {
+            print!("{script}");
+            Ok(())
+        }
+        UndoAction::Run => run_as_root(&script, UNDO_SCRIPT_POINTER),
     }
-    run_as_root(&script, UNDO_SCRIPT_POINTER)
+}
+
+/// What `--undo` does on a host.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UndoAction {
+    /// Nothing: the reason is printed and the command fails.
+    Refuse(String),
+    /// Print the removal script and run nothing (`--show --script`).
+    Print,
+    /// Run the removal script as root.
+    Run,
+}
+
+/// [`UndoAction`] for `--undo`, with `show` for `--show --script` and
+/// `shared_refusal` the host's shared-service refusal when it has one. A
+/// shared service (the macOS package's) is the package's to remove, not
+/// one of its users' to undo, and that holds for the printed script too:
+/// `--undo --show --script | sudo sh` would otherwise remove what plain
+/// `--undo` refuses to. Pure, so the order is unit-tested.
+pub(crate) fn undo_action(show: bool, shared_refusal: Option<String>) -> UndoAction {
+    match (shared_refusal, show) {
+        (Some(refusal), _) => UndoAction::Refuse(refusal),
+        (None, true) => UndoAction::Print,
+        (None, false) => UndoAction::Run,
+    }
 }
 
 /// Exits with `code` once stdout and stderr are flushed: `std::process::exit`
@@ -867,16 +902,36 @@ async fn names_item_on_this_host(global: &GlobalArgs) -> Item {
             .await;
         }
     };
-    let Some((port, bound)) = answerer else {
-        // No port to point a script at yet: the item waits on a daemon,
-        // and never blocks the items the script can carry without one.
-        let cause = match held_no_channel {
-            Some(port) => crate::resolver::port_held_no_channel_warning(port),
-            None => NO_PORT.to_string(),
-        };
-        return reinstall_or_waiting(global, held_no_channel, cause).await;
-    };
     let (detection, answerer_step) = crate::cmd::session::advisory_host_reads(global).await;
+    let (port, bound) = match answerer {
+        Some(found) => found,
+        None => {
+            // No daemon of this user's reports a port. An installed service
+            // serves the zone with no user daemon at all (the macOS
+            // package's shared one, or one operator's own on Linux or
+            // macOS): the host's hook names the port, and the service
+            // answers there. That is the port to judge by. Otherwise there
+            // is no port to point a script at yet: the item waits on a
+            // daemon, and never blocks the items the script can carry
+            // without one.
+            match hook_port_answering(detection.0.port, crate::resolver::answerer_bound_at).await {
+                Some(found) => found,
+                None => {
+                    let cause = match held_no_channel {
+                        Some(port) => crate::resolver::port_held_no_channel_warning(port),
+                        None => NO_PORT.to_string(),
+                    };
+                    return reinstall_or_waiting_over(
+                        &detection,
+                        &answerer_step,
+                        held_no_channel,
+                        cause,
+                    )
+                    .await;
+                }
+            }
+        }
+    };
     // The range read the live-surface verdict makes, so the item names the
     // same missing facts the surface line reports.
     let range_present =
@@ -896,6 +951,20 @@ async fn names_item_on_this_host(global: &GlobalArgs) -> Item {
     names_item(verdict, port)
 }
 
+/// The port the names item judges by when no daemon reports one: the
+/// host hook's `hook_port`, bound, when the zone answers there
+/// (`answers_at`, [`crate::resolver::answerer_bound_at`] on a host). No
+/// hook port is no port, and nothing is asked; a port where nothing
+/// answers is none either.
+async fn hook_port_answering<F, Fut>(hook_port: Option<u16>, answers_at: F) -> Option<(u16, bool)>
+where
+    F: FnOnce(u16) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let port = hook_port?;
+    answers_at(port).await.then_some((port, true))
+}
+
 /// The names item when no daemon reports a port its channel reaches — no
 /// daemon answered in time, none runs, or none reports a port (D3472).
 /// When the installed DNS service is stale or not running and `min
@@ -908,14 +977,27 @@ async fn reinstall_or_waiting(
     cause: String,
 ) -> Item {
     let (detection, answerer_step) = crate::cmd::session::advisory_host_reads(global).await;
+    reinstall_or_waiting_over(&detection, &answerer_step, held_no_channel, cause).await
+}
+
+/// [`reinstall_or_waiting`] over reads the caller already made.
+async fn reinstall_or_waiting_over(
+    detection: &(
+        crate::resolver::Hook,
+        Option<String>,
+        crate::resolver::RangeStep,
+    ),
+    answerer_step: &crate::resolver::AnswererStep,
+    held_no_channel: Option<u16>,
+    cause: String,
+) -> Item {
     if answerer_step.reinstall_offered() {
         let service_port = held_no_channel.unwrap_or(minvmd::net::answerer::DEFAULT_ANSWERER_PORT);
         let range_present =
-            crate::resolver::live_name_surface_with_range_at(&detection, Some(service_port), false)
+            crate::resolver::live_name_surface_with_range_at(detection, Some(service_port), false)
                 .await
                 .and_then(|verdict| verdict.range_present);
-        if let Some(item) = reinstall_item(&detection, service_port, range_present, &answerer_step)
-        {
+        if let Some(item) = reinstall_item(detection, service_port, range_present, answerer_step) {
             return item;
         }
     }
@@ -3172,6 +3254,51 @@ mod tests {
         assert_eq!(undo_flags_refusal(&args(true, true, true)), None);
         assert_eq!(undo_flags_refusal(&args(false, false, true)), None);
         assert_eq!(undo_flags_refusal(&args(true, false, false)), None);
+    }
+
+    /// With no daemon reporting a port, the names item judges by the host
+    /// hook's port when the zone answers there, as an installed service
+    /// answers with no daemon running, on either platform; with no hook
+    /// port nothing is asked, and a silent port is no port.
+    #[tokio::test]
+    async fn names_item_judges_by_the_hook_port_where_the_zone_answers() {
+        let asked = std::cell::Cell::new(None::<u16>);
+        let answers = |port: u16| {
+            asked.set(Some(port));
+            async { true }
+        };
+        assert_eq!(
+            hook_port_answering(Some(5354), answers).await,
+            Some((5354, true))
+        );
+        assert_eq!(asked.get(), Some(5354), "the hook's port is the one asked");
+        asked.set(None);
+        let answers = |port: u16| {
+            asked.set(Some(port));
+            async { true }
+        };
+        assert_eq!(hook_port_answering(None, answers).await, None);
+        assert_eq!(asked.get(), None, "no hook port, nothing asked");
+        let silent = |_: u16| async { false };
+        assert_eq!(hook_port_answering(Some(5354), silent).await, None);
+    }
+
+    /// On a host whose service is the shared one, `--undo` refuses with or
+    /// without `--show --script`: the printed script would remove the same
+    /// service plain `--undo` refuses to. Elsewhere `--show --script`
+    /// prints and plain `--undo` runs.
+    #[test]
+    fn finalize_install_undo_refuses_a_shared_service_before_printing() {
+        let shared = || Some("the shared service's refusal".to_string());
+        for show in [true, false] {
+            assert_eq!(
+                undo_action(show, shared()),
+                UndoAction::Refuse("the shared service's refusal".to_string()),
+                "show: {show}"
+            );
+        }
+        assert_eq!(undo_action(true, None), UndoAction::Print);
+        assert_eq!(undo_action(false, None), UndoAction::Run);
     }
 
     /// NET-122: without a terminal the run goes through `sudo -n`, and when
