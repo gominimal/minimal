@@ -209,35 +209,21 @@ impl<SF: SourceFetcher> Backend for LocalBackend<SF> {
                 })
                 .ok();
             });
-            let mut b = op::SpecBuild {
-                override_deps: Some(dep_paths.into_iter().collect()),
-                spec: &bsr,
-                remote_fetcher: &shared.backend.sf,
-                stdout_writer: log_sink.as_ref().map(
-                    |s| -> Box<dyn tokio::io::AsyncWrite + Unpin + Send + Sync> {
-                        Box::new(SinkWriter::new(s.clone(), dr.inner_idx(), false))
-                    },
-                ),
-                stderr_writer: log_sink.as_ref().map(
-                    |s| -> Box<dyn tokio::io::AsyncWrite + Unpin + Send + Sync> {
-                        Box::new(SinkWriter::new(s.clone(), dr.inner_idx(), true))
-                    },
-                ),
-                cancel: shared.backend.cancel.clone(),
-                cpu_weight: Some(
-                    ((3 * cost + 60 + depended_on_by * cost.max(1) * 25) as u64).min(10000),
-                ),
-                build_box: shared.backend.build_boxes.as_ref().map(|boxes| {
-                    boxes.build_box(
-                        &name,
-                        op::build_box::declared_packages(&shared.graph, &bsr),
-                        &spec_hash,
-                        true,
-                    )
-                }),
-                patched: false,
-                needs_decide: shared.backend.needs_decide,
-            };
+            let build_box = shared.backend.build_boxes.as_ref().map(|boxes| {
+                boxes.build_box(
+                    &name,
+                    op::build_box::declared_packages(&shared.graph, &bsr),
+                    &spec_hash,
+                    true,
+                )
+            });
+            let mut b = shared.backend.spec_build(
+                &bsr,
+                dep_paths.into_iter().collect(),
+                dr.inner_idx(),
+                ((3 * cost + 60 + depended_on_by * cost.max(1) * 25) as u64).min(10000),
+                build_box,
+            );
 
             // The run ends the build box when the build ends, and also when
             // this task is aborted before then.
@@ -465,6 +451,40 @@ impl<SF: SourceFetcher> LocalBackend<SF> {
         self.needs_decide = true;
     }
 
+    /// The spec build this backend runs for `spec`, handed `override_deps`,
+    /// its log lines sent as build `log_idx`, in `build_box` when the builds
+    /// run for a box. It is never patched, and [`Self::needs_decide`] reaches
+    /// it here.
+    fn spec_build<'a>(
+        &'a self,
+        spec: &'a BuildSpecRef,
+        override_deps: std::collections::BTreeSet<PathBuf>,
+        log_idx: usize,
+        cpu_weight: u64,
+        build_box: Option<op::BuildBox>,
+    ) -> op::SpecBuild<'a, SF> {
+        op::SpecBuild {
+            override_deps: Some(override_deps),
+            spec,
+            remote_fetcher: &self.sf,
+            stdout_writer: self.log_sink.as_ref().map(
+                |s| -> Box<dyn tokio::io::AsyncWrite + Unpin + Send + Sync> {
+                    Box::new(SinkWriter::new(s.clone(), log_idx, false))
+                },
+            ),
+            stderr_writer: self.log_sink.as_ref().map(
+                |s| -> Box<dyn tokio::io::AsyncWrite + Unpin + Send + Sync> {
+                    Box::new(SinkWriter::new(s.clone(), log_idx, true))
+                },
+            ),
+            cancel: self.cancel.clone(),
+            cpu_weight: Some(cpu_weight),
+            build_box,
+            patched: false,
+            needs_decide: self.needs_decide,
+        }
+    }
+
     /// The build boxes every spec build of this backend runs in, if the
     /// builds run for a box (NET-155).
     pub fn build_boxes(&self) -> Option<&std::sync::Arc<dyn op::BuildBoxes>> {
@@ -502,5 +522,93 @@ impl<SF: SourceFetcher> LocalBackend<SF> {
                 .collect(),
             result,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use decode::Layer;
+    use indoc::indoc;
+
+    /// A fetcher no test here reaches: no build runs.
+    #[derive(Debug)]
+    struct NoFetch;
+
+    impl SourceFetcher for NoFetch {
+        async fn download_web(
+            &self,
+            _url: &str,
+            _sha256: &str,
+            _op: &OpTracker,
+        ) -> anyhow::Result<PathBuf> {
+            unreachable!("no source is fetched")
+        }
+
+        async fn download_gcs(
+            &self,
+            _bucket_id: String,
+            _file: &str,
+            _sha256: &str,
+            _op: &OpTracker,
+        ) -> anyhow::Result<PathBuf> {
+            unreachable!("no source is fetched")
+        }
+    }
+
+    /// The backend's `needs_decide` reaches the spec build it makes for each
+    /// build, through the constructor every caller uses: unset by default,
+    /// so `mip`'s and `min`'s builds keep the network, and set once a build
+    /// service asks. The spec build is handed its dependencies and is never
+    /// patched, the two other inputs of op's choice of network.
+    #[test]
+    fn needs_decide_reaches_the_spec_build_of_each_build() {
+        let layer = Layer::new_for_test(
+            indoc! {r#"
+                let {BuildSpec, ..} = import "minimal.ncl" in
+                { name = "declares-nothing", build_deps = [], cmd = "" } | BuildSpec
+            "#}
+            .to_string(),
+        )
+        .unwrap_or_else(|e| {
+            e.report_to_stderr();
+            panic!("spec parsing failed")
+        });
+        let graph = Graph::new().ingest(layer).unwrap();
+        let bsr = *graph.by_name("declares-nothing").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut orch = LocalBackend::new_orchestrator(
+            dir.path().to_path_buf(),
+            None,
+            NoFetch,
+            1,
+            graph.clone(),
+            Cache::<LocalDir>::at_dir(dir.path()).unwrap(),
+            None,
+            None,
+            None,
+            tokio_util::sync::CancellationToken::new(),
+            None,
+        )
+        .unwrap();
+
+        let sb = orch
+            .backend
+            .spec_build(&bsr, Default::default(), 0, 1, None);
+        assert!(
+            !sb.needs_decide,
+            "a backend nobody asked keeps today's network"
+        );
+        assert!(sb.override_deps.is_some() && !sb.patched && sb.build_box.is_none());
+
+        orch.backend.needs_decide();
+        let sb = orch
+            .backend
+            .spec_build(&bsr, Default::default(), 0, 1, None);
+        assert!(
+            sb.needs_decide,
+            "the build service's choice reaches the build"
+        );
+        assert!(sb.override_deps.is_some() && !sb.patched && sb.build_box.is_none());
     }
 }
