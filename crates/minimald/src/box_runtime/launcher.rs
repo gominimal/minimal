@@ -1025,8 +1025,9 @@ pub(super) fn launch_mountinfo(knob: Option<String>) -> Option<String> {
 }
 
 /// Reads the one line the box's pre-exec closure reported into the
-/// sandbox's `/run`, and says what it means: which cover the box took over
-/// the classifier tree the launch bound for its join, or the errno that
+/// sandbox's `/run/.minimal` (`sandbox::DAEMON_RUN_DIR_NAME`), and says what
+/// it means: which cover the box took over the classifier tree the launch
+/// bound for its join, or the errno that
 /// killed the closure before the program ran — the `127` the spawn then
 /// reports, whose stderr is the session's own terminal and reaches no
 /// daemon log without this file.
@@ -1041,26 +1042,35 @@ pub(super) fn launch_mountinfo(knob: Option<String>) -> Option<String> {
 /// until the deadline even after a line was read. A report that never
 /// appears is itself a finding — a box that could not say what it did still
 /// ran — and it is warned, not debugged: a leaf-bearing box whose closure
-/// could not write `/run` is exactly the state this channel exists to
+/// could not write its report is exactly the state this channel exists to
 /// catch. Runs off the launch's critical path (`crate::traced::spawn`ed), so
 /// a session is never held up by what its box did in its first
 /// milliseconds.
 ///
 /// `watch` is how long the launch's own watch waits; [`CLOSURE_REPORT_WATCH`]
 /// is the production one, and a test drives the same code with a shorter
-/// one.
+/// one. The window opens when `released` resolves: at once for a box with
+/// no start gate, at the gate's release for one held at a gate. A held box
+/// can still fail at its exec, and that line is appended only after the
+/// release, so the report stays readable for as long as the gate holds the
+/// program, and is taken a window after the release whether the exec failed
+/// or worked.
 pub(super) async fn report_box_closure(
     report: std::path::PathBuf,
     session: String,
     watch: std::time::Duration,
+    released: impl std::future::Future<Output = ()> + Send,
 ) {
-    let deadline = std::time::Instant::now() + watch;
+    let started = std::time::Instant::now();
+    let mut released = std::pin::pin!(released);
+    // `None` while a start gate still holds the program.
+    let mut deadline: Option<std::time::Instant> = None;
     // The lines this closure has left so far, so a replacement or an
     // appended line is logged as the new finding it is rather than skipped
     // as a repeat — and a line already said is not said twice.
     let mut seen: Vec<String> = Vec::new();
     loop {
-        match tokio::fs::read_to_string(&report).await {
+        match read_closure_report(&report).await {
             Ok(content) => {
                 for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
                     if seen.iter().any(|s| s == line) {
@@ -1086,7 +1096,7 @@ pub(super) async fn report_box_closure(
                 return;
             }
         }
-        if std::time::Instant::now() > deadline {
+        if deadline.is_some_and(|deadline| std::time::Instant::now() > deadline) {
             if seen.is_empty() {
                 tracing::warn!(
                     session = %session,
@@ -1099,16 +1109,77 @@ pub(super) async fn report_box_closure(
                 );
             }
             // The box's fate is known by the deadline either way: the closure
-            // writes within its first milliseconds, so the watch's whole
-            // window without a new line is a closure that execed — or one
-            // that never got to write, which the warn above just said. The
-            // removal is owed now, and the box's fate is the only thing that
-            // ever owed it.
+            // execs within its first milliseconds after the release, so the
+            // watch's whole window from then without a new line is a closure
+            // that execed — or one that never got to write, which the warn
+            // above just said. The removal is owed now, and the box's fate is
+            // the only thing that ever owed it.
             let _ = tokio::fs::remove_file(&report).await;
             return;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        // Read often while the closure is likely to write — its first window
+        // and the window after the release — and less often while a gate
+        // holds a program that has said what it had to say before the gate.
+        let poll = if deadline.is_none() && started.elapsed() > watch {
+            std::time::Duration::from_millis(250)
+        } else {
+            std::time::Duration::from_millis(25)
+        };
+        if deadline.is_some() {
+            tokio::time::sleep(poll).await;
+        } else {
+            tokio::select! {
+                () = &mut released => deadline = Some(std::time::Instant::now() + watch),
+                () = tokio::time::sleep(poll) => {}
+            }
+        }
     }
+}
+
+/// Resolves once every gate that holds the box's program has been released or
+/// dropped: the moment from which the program may exec.
+fn gates_released(
+    gates: [Option<&sandbox::StartGate>; 2],
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    let waits: Vec<_> = gates
+        .into_iter()
+        .flatten()
+        .map(sandbox::StartGate::released)
+        .collect();
+    async move {
+        for wait in waits {
+            wait.await;
+        }
+    }
+}
+
+/// The most of a closure report the watch reads: the closure writes a line or
+/// three, each well under a kilobyte.
+const CLOSURE_REPORT_MAX_BYTES: u64 = 64 * 1024;
+
+/// Reads the closure report at `report`, refusing anything but the regular
+/// file the closure writes: the open does not follow a symlink at the name
+/// (`O_NOFOLLOW`), does not wait for a writer when the name is a FIFO
+/// (`O_NONBLOCK`, which a regular file's reads ignore), and what it opened
+/// must be a regular file. At most [`CLOSURE_REPORT_MAX_BYTES`] are read.
+async fn read_closure_report(report: &std::path::Path) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt as _;
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(report)
+        .await?;
+    if !file.metadata().await?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "the closure report is not a regular file",
+        ));
+    }
+    let mut content = String::new();
+    file.take(CLOSURE_REPORT_MAX_BYTES)
+        .read_to_string(&mut content)
+        .await?;
+    Ok(content)
 }
 
 /// How long a launch watches its box's closure report: the closure writes
@@ -1944,8 +2015,9 @@ impl BoxLauncher for SandboxLauncher {
         if let Some(leaf) = leaf.as_ref() {
             let report = env.closure_report_path(leaf);
             let session = session_label.clone();
+            let released = gates_released([start_gate.as_ref(), namespace_gate.as_ref()]);
             crate::traced::spawn(async move {
-                report_box_closure(report, session, CLOSURE_REPORT_WATCH).await
+                report_box_closure(report, session, CLOSURE_REPORT_WATCH, released).await
             });
         }
 

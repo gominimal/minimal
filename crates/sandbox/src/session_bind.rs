@@ -638,11 +638,46 @@ fn resolve_or_create(
                 is_file,
                 contents: b"",
             };
-            walk(root, view, rel, Some(make))?;
+            match walk(root, view, rel, Some(make)) {
+                // Under a root daemon a tree is an idmapped bind that maps
+                // only the box's ids, so the namespace's root, which this
+                // closure still is, cannot own a new entry there and the
+                // kernel refuses the make. It is made again as the box's ids,
+                // which own the tree.
+                Err(e) if e.raw_os_error() == Some(libc::EOVERFLOW) => {
+                    as_box_fs_ids(|| walk(root, view, rel, Some(make)))?;
+                }
+                other => other?,
+            }
             resolve(root, view, rel)
         }
         other => other,
     }
+}
+
+/// Runs `f` with the filesystem ids of the box user ([`crate::config::BOX_UID`],
+/// [`crate::config::BOX_GID`]) and puts the caller's back after it. Only the
+/// filesystem ids change, so the process keeps its other ids and, once they
+/// are back, the capabilities they gave it (`capabilities(7)`: a filesystem
+/// uid back at 0 restores the file capabilities the permitted set holds).
+/// `setfsuid(2)` and `setfsgid(2)` are async-signal-safe.
+fn as_box_fs_ids<T>(f: impl FnOnce() -> T) -> T {
+    // SAFETY: `setfsgid(2)` and `setfsuid(2)` take an id and cannot fail in a
+    // way that matters here: each returns the id the caller held before,
+    // which is put back below.
+    let (gid, uid) = unsafe {
+        (
+            libc::setfsgid(crate::config::BOX_GID),
+            libc::setfsuid(crate::config::BOX_UID),
+        )
+    };
+    let out = f();
+    // SAFETY: as above, with the ids the caller held.
+    unsafe {
+        libc::setfsuid(uid as libc::uid_t);
+        libc::setfsgid(gid as libc::gid_t);
+    }
+    out
 }
 
 /// Binds a clone of the tree `source` holds onto the object `target` holds,

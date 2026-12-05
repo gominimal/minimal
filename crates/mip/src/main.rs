@@ -203,6 +203,11 @@ async fn main() -> Result<(), Error> {
 
     let cli = Cli::parse();
 
+    // mip runs boxes for the person who started it: as root, a box maps onto
+    // root's own ids, as it always has, and is never refused for lacking what
+    // the box kernel ids need. Before any sandbox is made, so it cannot fail.
+    let _ = sandbox::set_root_box_ids(sandbox::RootBoxIds::Caller);
+
     let result = run_cli(cli).await;
 
     if let Err(e) = result {
