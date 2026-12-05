@@ -29640,7 +29640,7 @@ fn secret_set_help_names_each_service_with_its_variable() {
     let help = rendered_help(&["secret", "set"]);
     for (name, env) in [
         ("anthropic-api-key", "ANTHROPIC_API_KEY"),
-        ("anthropic-oauth-token", "CLAUDE_CODE_OAUTH_TOKEN"),
+        ("claude-code-oauth-token", "CLAUDE_CODE_OAUTH_TOKEN"),
         ("cloudflare-api-token", "CLOUDFLARE_API_TOKEN"),
         ("linear-api-key", "LINEAR_API_KEY"),
         ("sentry-auth-token", "SENTRY_AUTH_TOKEN"),
@@ -29952,7 +29952,7 @@ async fn box_spec_entry_shows_the_hosts_each_service_added() {
 fn spec_project_with_loadout() -> (tempfile::TempDir, GlobalArgs) {
     let (project, global) = spec_project(
         "[sessions.default]\nnetwork = { mode = \"own_ip\", \
-         bep = { steering = \"proxy_env\" }, uses = [\"anthropic-oauth-token\"] }\n",
+         bep = { steering = \"proxy_env\" }, uses = [\"claude-code-oauth-token\"] }\n",
     );
     let config = global.config_dir.clone().unwrap().join("minimal");
     std::fs::create_dir_all(config.join("loadouts")).unwrap();
@@ -29964,7 +29964,7 @@ fn spec_project_with_loadout() -> (tempfile::TempDir, GlobalArgs) {
     .unwrap();
     std::fs::write(
         config.join("config.toml"),
-        "[secret-store-rules.anthropic-oauth-token]\nauthorities = [\"api.anthropic.com\"]\n\
+        "[secret-store-rules.claude-code-oauth-token]\nauthorities = [\"api.anthropic.com\"]\n\
          header = \"Authorization\"\nprefix = \"Bearer \"\n",
     )
     .unwrap();
@@ -30018,7 +30018,7 @@ async fn box_spec_shows_service_hosts_and_derived_grants_with_source() {
     assert_eq!(
         sources["network.egress.allow_dns_hosts[api.anthropic.com]"],
         serde_json_lenient::json!([
-            "the service anthropic-oauth-token, which [sessions.default] uses"
+            "the service claude-code-oauth-token, which [sessions.default] uses"
         ]),
         "{doc}"
     );
@@ -30026,13 +30026,13 @@ async fn box_spec_shows_service_hosts_and_derived_grants_with_source() {
     assert_eq!(
         sources["secrets.CLAUDE_CODE_OAUTH_TOKEN"],
         serde_json_lenient::json!([
-            "the service anthropic-oauth-token, which [sessions.default] uses"
+            "the service claude-code-oauth-token, which [sessions.default] uses"
         ]),
         "{doc}"
     );
     assert_eq!(
         doc["spec"]["secrets"]["CLAUDE_CODE_OAUTH_TOKEN"]["id"],
-        "anthropic-oauth-token"
+        "claude-code-oauth-token"
     );
 }
 
@@ -30049,7 +30049,7 @@ async fn box_spec_shows_each_grant_asker_and_approval_state() {
     let rule = |action: &str| {
         format!(
             "[credential-rules]\nrules = [{{ project = {:?}, credential = {{ source = \"store\", \
-             store = \"keychain\", id = \"anthropic-oauth-token\" }}, action = \"{action}\" }}]\n",
+             store = \"keychain\", id = \"claude-code-oauth-token\" }}, action = \"{action}\" }}]\n",
             std::fs::canonicalize(project.path()).unwrap()
         )
     };

@@ -53,6 +53,7 @@ pub use finalize_install::*;
 pub use list::*;
 pub use net::*;
 pub use project::*;
+pub use secret::SecretRuleConflict;
 pub use secret::{cmd_secret_list, cmd_secret_rm, cmd_secret_set};
 pub use session::*;
 pub use types::{BoxTypeNotFound, BoxTypesCause, BoxTypesInvalid};
