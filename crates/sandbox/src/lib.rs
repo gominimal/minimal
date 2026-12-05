@@ -1925,13 +1925,14 @@ pub const FIRST_UNHANDED_FD: libc::c_int = 3;
 /// container runtime's default profile, can answer `EPERM` or any other
 /// error), the fallback reads `/proc/self/fd` and marks each descriptor it
 /// lists, one `fcntl` pair per open descriptor. Where `/proc/self/fd`
-/// cannot be read either, it tries every descriptor number up to the most the
-/// process could have opened. Each fallback does the same job, so no answer
-/// from `close_range` stops a box from starting.
+/// cannot be read either, it tries every descriptor number below 2^20, the
+/// kernel's default `fs.nr_open`. Each fallback does the same job, so no
+/// answer from `close_range` alone stops a box from starting.
 ///
 /// # Errors
 ///
-/// A descriptor that is open could not be marked.
+/// A descriptor that is open could not be marked, or the number walk would
+/// have to go past 2^20 (`EOVERFLOW`; see [`mark_fds_cloexec_by_number`]).
 ///
 /// # Safety
 ///
@@ -2116,11 +2117,17 @@ fn descriptor_number(name: &[u8]) -> Option<libc::c_int> {
 }
 
 /// [`mark_fds_cloexec_from`] where neither `close_range(2)` nor
-/// `/proc/self/fd` serves: one `fcntl` pair per descriptor number. A
+/// `/proc/self/fd` serves: one `fcntl` pair per descriptor number below
+/// the kernel's default `fs.nr_open` (2^20), about a tenth of a second. A
 /// descriptor can be open above the current hard limit, which a process may
-/// lower after opening it, but not above the most any hard limit could have
-/// been, so the walk ends at the higher of the hard limit and the kernel's
-/// default `fs.nr_open`.
+/// lower after opening it, so the walk does not stop at the limit.
+///
+/// A hard limit above 2^20 is refused with `EOVERFLOW` rather than walked: a
+/// container runtime whose service sets `LimitNOFILE=infinity` gets
+/// `fs.nr_open`, which systemd raises to about 2^30, and a billion `fcntl`
+/// calls would hold the spawn for minutes before the exec. Failing names the
+/// problem; a walk that stopped at 2^20 would leave any descriptor above it
+/// open across the exec.
 ///
 /// # Safety
 ///
@@ -2130,6 +2137,21 @@ unsafe fn mark_fds_cloexec_by_number(first: libc::c_int) -> std::io::Result<()> 
     /// The kernel's default `fs.nr_open`: the most a hard limit can be
     /// raised to unless that sysctl was raised too.
     const NR_OPEN_DEFAULT: libc::rlim_t = 1 << 20;
+    // SAFETY: as this function's own contract.
+    unsafe { mark_fds_cloexec_by_number_below(first, NR_OPEN_DEFAULT) }
+}
+
+/// [`mark_fds_cloexec_by_number`] with the bound as an argument, so a test
+/// can reach the refusal without a hard limit above 2^20.
+///
+/// # Safety
+///
+/// As [`mark_fds_cloexec_from`].
+#[cfg(target_os = "linux")]
+unsafe fn mark_fds_cloexec_by_number_below(
+    first: libc::c_int,
+    most: libc::rlim_t,
+) -> std::io::Result<()> {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -2137,8 +2159,10 @@ unsafe fn mark_fds_cloexec_by_number(first: libc::c_int) -> std::io::Result<()> 
     // SAFETY: `getrlimit(2)` writes one `rlimit` that outlives the call; on
     // failure the zeroed limit leaves the default bound.
     unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
-    let end =
-        libc::c_int::try_from(limit.rlim_max.max(NR_OPEN_DEFAULT)).unwrap_or(libc::c_int::MAX);
+    if limit.rlim_max > most {
+        return Err(std::io::Error::from_raw_os_error(libc::EOVERFLOW));
+    }
+    let end = libc::c_int::try_from(most).unwrap_or(libc::c_int::MAX);
     for fd in first..end {
         // SAFETY: as this function's own contract.
         unsafe { mark_fd_cloexec(fd) }?;
@@ -9775,7 +9799,14 @@ mod inherited_fd_tests {
         assert_eq!(held_by_child(Some(mark_fds_cloexec_from)), [0, 1, 2]);
         // The fallbacks for a kernel without CLOSE_RANGE_CLOEXEC, run directly.
         assert_eq!(held_by_child(Some(listed)), [0, 1, 2]);
-        assert_eq!(held_by_child(Some(mark_fds_cloexec_by_number)), [0, 1, 2]);
+        // The number walk refuses a hard limit above 2^20, which some hosts
+        // set, so its child lowers its limit first.
+        let by_number = held_by_child_after(|| {
+            lower_open_file_limit()?;
+            // SAFETY: the walk is async-signal-safe.
+            unsafe { mark_fds_cloexec_by_number(FIRST_UNHANDED_FD) }
+        });
+        assert_eq!(by_number, [0, 1, 2]);
         drop(held);
     }
 
@@ -9965,6 +9996,9 @@ mod inherited_fd_tests {
                 libc::syscall(libc::SYS_getdents64, -1, std::ptr::null_mut::<u8>(), 0usize)
             };
             filter_in_force(refused)?;
+            // The number walk refuses a hard limit above 2^20, which some
+            // hosts set.
+            lower_open_file_limit()?;
             // SAFETY: `mark_fds_cloexec_from` is async-signal-safe.
             unsafe { mark_fds_cloexec_from(FIRST_UNHANDED_FD) }
         });
@@ -10016,6 +10050,49 @@ mod inherited_fd_tests {
         // SAFETY: far above any descriptor this test binary opens; F_GETFD on
         // it is `EBADF` and nothing is changed.
         unsafe { mark_fd_cloexec(1 << 19) }.expect("a closed descriptor is skipped");
+    }
+
+    /// The number walk refuses a hard limit above its bound instead of
+    /// walking it, and the refusal stops the exec. The bound is lowered to 16
+    /// here, as a stand-in for a hard limit above 2^20 that an unprivileged
+    /// test cannot raise to; the child's hard limit is 32.
+    #[test]
+    fn a_hard_limit_above_the_walk_bound_fails_the_mark() {
+        let mut command = std::process::Command::new("/bin/true");
+        let closure = || -> std::io::Result<()> {
+            lower_open_file_limit()?;
+            // SAFETY: the walk is async-signal-safe.
+            unsafe { mark_fds_cloexec_by_number_below(FIRST_UNHANDED_FD, 16) }?;
+            // A walk that ran despite the bound: report it as such rather than
+            // exec.
+            Err(std::io::Error::from_raw_os_error(libc::ECANCELED))
+        };
+        // SAFETY: the closure makes only async-signal-safe calls.
+        unsafe {
+            command.pre_exec(closure);
+        }
+        let error = command.spawn().expect_err("the closure never execs");
+        assert_eq!(
+            error.raw_os_error(),
+            Some(libc::EOVERFLOW),
+            "a hard limit above the bound must fail the mark: {error}"
+        );
+    }
+
+    /// The control for [`a_hard_limit_above_the_walk_bound_fails_the_mark`]:
+    /// with the same hard limit of 32 and a bound above it, the walk runs and
+    /// the child holds only its standard streams, the descriptor at 64 above
+    /// its limit included.
+    #[test]
+    fn a_hard_limit_within_the_walk_bound_is_walked() {
+        let held = inheritable_fd();
+        let held_after = held_by_child_after(|| {
+            lower_open_file_limit()?;
+            // SAFETY: the walk is async-signal-safe.
+            unsafe { mark_fds_cloexec_by_number_below(FIRST_UNHANDED_FD, 1 << 10) }
+        });
+        assert_eq!(held_after, [0, 1, 2]);
+        drop(held);
     }
 
     /// Marked, not closed: the spawn's own pipe still carries a failed exec
