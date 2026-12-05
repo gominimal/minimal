@@ -348,7 +348,7 @@ pub(super) const POST_RECEIVE: &str = r#"#!/bin/sh
                         [ -d "$WORK_TREE/.git" ] && [ ! -L "$WORK_TREE/.git" ]
                 }
                 stop() {
-                    echo "remote repository configuration changed during the push; moved refs without checking out" >&2
+                    echo "remote repository configuration changed during the push, so the session's files were not updated. The refs moved: in the session, run git status, and if it lists changes no one made there, run git reset --hard (it discards uncommitted changes)" >&2
                     exit 0
                 }
                 g() {
@@ -373,7 +373,10 @@ pub(super) const POST_RECEIVE: &str = r#"#!/bin/sh
                 # the worktree. post-receive runs after the refs moved, so a
                 # first push that includes HEAD's own branch already reads as
                 # born, and that branch is the one checked out.
-                cur=$(g symbolic-ref -q HEAD)
+                # Checked here, in this shell: `stop` inside the command
+                # substitution below would end only the substitution.
+                unchanged || stop
+                cur=$(git --git-dir="$GIT_DIR_ABS" --work-tree="$WORK_TREE" symbolic-ref -q HEAD)
                 born=
                 detached_moved=
                 g rev-parse -q --verify HEAD >/dev/null && born=yes
@@ -663,6 +666,9 @@ mod tests {
         }
         let guard = "unchanged || stop";
         assert!(POST_RECEIVE.contains(guard));
+        // `stop` must run in the hook's own shell: in a command
+        // substitution its exit would end only the substitution.
+        assert!(!POST_RECEIVE.contains("$(g "), "a g call inside $(...)");
         let control = POST_RECEIVE.replace(guard, "true");
         for (hook, guarded) in [(POST_RECEIVE, true), (control.as_str(), false)] {
             let fixture = Hostile::new();
@@ -718,8 +724,8 @@ mod tests {
     /// A push to the checked-out branch while the index stages a different
     /// submodule commit than the old tip records: the hook leaves the
     /// checkout alone, so the staged commit stays, and the push lands. The
-    /// control is the same push with the index diff leaving gitlinks out,
-    /// as before: its checkout puts the old commit back.
+    /// control is the same push with the index diff leaving gitlinks out
+    /// (`--ignore-submodules=all`): its checkout puts the old commit back.
     #[test]
     fn a_push_keeps_a_staged_submodule_commit() {
         if !git_available() {

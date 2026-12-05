@@ -30,13 +30,18 @@
 //!   or grow it in between. Git's listing of it is read up to
 //!   [`MAX_NAME_OUTPUT`], and the overrides it calls for must fit in a
 //!   child's environment ([`MAX_DRIVER_NAME`], [`MAX_OVERRIDE_BYTES`]);
-//! * are bracketed by [`BoxRepo::recheck`], which reads the layout and the
-//!   configuration files again right before and right after each command
-//!   and refuses it (or discards its answer) when they no longer match what
-//!   the overrides were derived from. The box can still change them between
-//!   the last check and git's own read: git opens them by path, and the box
-//!   owns them while it runs, so this narrows the window and cannot close
-//!   it;
+//! * are checked again against what the overrides were derived from,
+//!   where a command could run a driver. The at-risk assessment brackets
+//!   each of its commands with [`BoxRepo::recheck`], which rereads the
+//!   layout and the configuration files and refuses the command (or
+//!   discards its answer) on any difference. A push relies instead on its
+//!   post-receive hook, which compares the files with the bytes the daemon
+//!   checked before each git command it runs (its diff and checkout).
+//!   Receive-pack, upload-pack and `git init` are not rechecked: they run no
+//!   driver, and `git init` has no repository yet. The box can still change
+//!   the files between the last check and git's own read: git opens them by
+//!   path, and the box owns them while it runs, so this narrows the window
+//!   and cannot close it;
 //! * are refused on a host whose git is older than [`MIN_GIT`], which
 //!   ignores `GIT_CONFIG_COUNT` and `GIT_CONFIG_GLOBAL` without an error and
 //!   so would apply the repository's settings again. The version is asked

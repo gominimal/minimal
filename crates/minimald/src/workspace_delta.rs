@@ -430,9 +430,9 @@ async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaRes
                 detail = refusal.detail().unwrap_or_default(),
                 "workspace repository not assessed"
             );
-            // The host's git is not the repository's: as before, the
-            // fallback may answer. Any other refusal is of a repository
-            // that exists and may hold commits no one pushed.
+            // An old or missing host git says nothing about the repository,
+            // so the activation delta may answer. Any other refusal is of a
+            // repository that exists and may hold commits no one pushed.
             return Err(match refusal {
                 Refusal::OldGit(_) | Refusal::HostGit(_) => {
                     VcsDecline::GitFailed(refusal.to_string())
