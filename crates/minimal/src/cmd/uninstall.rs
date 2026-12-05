@@ -100,14 +100,31 @@ pub(crate) fn curl_pointer() -> String {
     )
 }
 
-/// What an exit 1 from the removal means. sudo has already granted root
-/// (`sudo -v`), so the 1 is the script's: macOS kept the service account.
-pub(crate) fn exit_one_note() -> String {
+/// The removal's exit code when everything but the service account is gone
+/// (`uninstall.sh` says which codes it ends with).
+pub(crate) const ACCOUNT_KEPT: i32 = 3;
+
+/// What [`ACCOUNT_KEPT`] from the removal means: macOS kept the service
+/// account.
+pub(crate) fn account_kept_note() -> String {
     format!(
-        "min uninstall: the removal exited 1: everything else is gone, and the service \
-         account _minimal stays, because macOS deletes an account only for a session with \
-         Full Disk Access. Run the command the line above names from a Terminal that has it, \
-         or push {PACKAGE_UNINSTALLER} as a root script through your MDM agent, which has it.\n"
+        "min uninstall: the removal exited {ACCOUNT_KEPT}: everything else is gone, and the \
+         service account _minimal stays, because macOS deletes an account only for a session \
+         with Full Disk Access. Run the command the line above names from a Terminal that has \
+         it, or push {PACKAGE_UNINSTALLER} as a root script through your MDM agent, which has \
+         it.\n"
+    )
+}
+
+/// What any other failed exit from the removal means. `sudo -v` granted
+/// root, but a sudoers with `timestamp_timeout=0` asks again before the
+/// removal, and a password refused there ends it with sudo's 1 before
+/// anything is removed. Otherwise the removal stopped, and said why.
+pub(crate) fn not_finished_note(code: i32) -> String {
+    format!(
+        "min uninstall: the removal exited {code} and did not finish. The lines above say what \
+         stays. If sudo asked for a password again and did not take it, nothing was removed. \
+         Run min uninstall again once the cause is fixed.\n"
     )
 }
 
@@ -192,8 +209,10 @@ pub(crate) fn uninstall_on(
     // A sudoers with `timestamp_timeout=0` asks once more here; the
     // credential is otherwise cached from the -v above.
     let code = host.run(&argv)?.unwrap_or(1);
-    if code == 1 {
-        err.write_all(exit_one_note().as_bytes())?;
+    match code {
+        0 => {}
+        ACCOUNT_KEPT => err.write_all(account_kept_note().as_bytes())?,
+        _ => err.write_all(not_finished_note(code).as_bytes())?,
     }
     Ok(code)
 }
@@ -567,22 +586,62 @@ mod tests {
 
     #[test]
     fn the_removals_exit_status_passes_through() {
-        for (exit, want) in [(Some(0), 0), (Some(1), 1), (Some(3), 3), (None, 1)] {
+        for (exit, want) in [
+            (Some(0), 0),
+            (Some(1), 1),
+            (Some(3), 3),
+            (Some(2), 2),
+            (None, 1),
+        ] {
             let mut host = Fake {
                 exit,
                 ..package(false)
             };
             let (code, _, err) = run(&mut host, &args(true, false), false);
             assert_eq!(code.unwrap(), want, "{exit:?}");
-            // Exit 1 is the one with a meaning to explain: no Full Disk
-            // Access, so the account stays.
-            if want == 1 {
-                assert!(err.contains("Full Disk Access"), "{err}");
-                assert!(err.contains("MDM agent"), "{err}");
-            } else {
-                assert_eq!(err, "");
+            match want {
+                0 => assert_eq!(err, ""),
+                // Exit 3 alone means the account stays: no Full Disk Access.
+                3 => {
+                    assert!(
+                        err.contains("removal exited 3: everything else is gone"),
+                        "{err}"
+                    );
+                    assert!(err.contains("Full Disk Access"), "{err}");
+                    assert!(err.contains("MDM agent"), "{err}");
+                }
+                // Any other code says nothing about the account: sudo's own
+                // 1 (a password refused at a second prompt) removed nothing.
+                _ => {
+                    assert!(
+                        err.contains(&format!("removal exited {want} and did not finish")),
+                        "{err}"
+                    );
+                    assert!(!err.contains("everything else is gone"), "{err}");
+                    assert!(!err.contains("Full Disk Access"), "{err}");
+                }
             }
         }
+    }
+
+    /// The package's uninstaller ends with [`ACCOUNT_KEPT`] when only the
+    /// account is left: the code this command explains.
+    #[test]
+    fn the_account_code_is_the_uninstallers() {
+        let script = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../packaging/macos/pkg/scripts/uninstall.sh"),
+        )
+        .expect("packaging/macos/pkg/scripts/uninstall.sh must be readable");
+        let tail = script
+            .split("if [ \"$account_left\" -eq 1 ]; then\n    echo \"$account_note\" >&2\n")
+            .nth(1)
+            .expect("the uninstaller reports a kept account last");
+        assert!(
+            tail.trim_start()
+                .starts_with(&format!("exit {ACCOUNT_KEPT}\n")),
+            "{tail}"
+        );
     }
 
     fn node(uid: u32, mode: u32, kind: char) -> NodeFacts {

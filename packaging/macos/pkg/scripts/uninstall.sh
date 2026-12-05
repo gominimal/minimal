@@ -13,6 +13,12 @@
 # too.
 #
 #   sudo "/Library/Application Support/minimal/uninstall.sh"
+#
+# Exit 0: all of it is gone. Exit 3: all of it but the service account and
+# its group, which macOS deletes only for a session with Full Disk Access.
+# Exit 1: it was not run as root, there was nothing to remove, or a file of
+# the payload stays because a link is on its way (the receipt and the list
+# stay too, so this runs again once the link is gone).
 set -u
 # Only the base system's tools, wherever this was started from: sudo keeps
 # the caller's PATH, and a directory a user owns may be first on it.
@@ -81,23 +87,81 @@ fi
 # The payload, by the receipt. `pkgutil --files` lists files, directories and
 # symlinks alike (`--only-files` skips symlinks: git-remote-min would stay);
 # files and links first, then directories deepest first.
+#
+# A directory on the way to a listed path can be a user's: on a Mac where
+# Homebrew made /usr/local/share or /usr/local/lib, that user owns it, and
+# can put a link to any directory in the place of one of ours under it.
+# Root's rm would follow the link and delete files of the payload's names
+# in a directory that user cannot write. So an entry with a link on its way
+# is left as it is, and named.
+# --- removal: begin ---
+# The first directory on the way from BASE to the entry REL that is a
+# link, printed; fails when there is none. REL itself is not on its way.
+link_on_way() {
+    _way="$1"
+    _rest="$2"
+    while :; do
+        case "$_rest" in */*) ;; *) return 1 ;; esac
+        _way="$_way/${_rest%%/*}"
+        _rest="${_rest#*/}"
+        if [ -L "$_way" ]; then
+            echo "$_way"
+            return 0
+        fi
+    done
+}
+# Removes the files and links that the list on standard input names under
+# BASE, and prints each one it leaves because a link is on its way.
+remove_files() {
+    while IFS= read -r f; do
+        p="$1/$f"
+        if link="$(link_on_way "$1" "$f")"; then
+            echo "$p (through the link $link)"
+            continue
+        fi
+        # The package places links to files (git-remote-min, bep), never to
+        # a directory: a link to a directory here is someone else's.
+        if [ -L "$p" ] && [ -d "$p" ]; then
+            echo "$p (a link to a directory, which the package never places)"
+            continue
+        fi
+        if [ -d "$p" ] && [ ! -L "$p" ]; then continue; fi
+        rm -f "$p"
+    done
+}
+# Removes the empty directories that the list on standard input (deepest
+# first) names under BASE, and prints each one it leaves because a link is
+# on its way. The standard directories stay, empty or not: every shell's
+# PATH names /usr/local/bin, and other software keeps its own files beside
+# ours.
+remove_dirs() {
+    while IFS= read -r d; do
+        case "$d" in usr|usr/local|usr/local/bin|usr/local/lib|usr/local/share|Library) continue ;; esac
+        p="$1/$d"
+        if link="$(link_on_way "$1" "$d")"; then
+            echo "$p (through the link $link)"
+            continue
+        fi
+        if [ -d "$p" ] && [ ! -L "$p" ]; then rmdir "$p" 2>/dev/null || true; fi
+    done
+}
+# --- removal: end ---
 loc=""
 if [ "$receipt" -eq 1 ]; then loc="$(pkgutil --pkg-info "$id" | sed -n 's/^location: //p')"; fi
 base="/${loc#/}"
 base="${base%/}"
-payload | while IFS= read -r f; do
-    p="$base/$f"
-    if [ -d "$p" ] && [ ! -L "$p" ]; then continue; fi
-    rm -f "$p"
-done
-payload | sort -r | while IFS= read -r d; do
-    # The standard directories stay, empty or not: every shell's PATH names
-    # /usr/local/bin, and other software keeps its own files beside ours.
-    case "$d" in usr|usr/local|usr/local/bin|usr/local/lib|usr/local/share|Library) continue ;; esac
-    p="$base/$d"
-    if [ -d "$p" ] && [ ! -L "$p" ]; then rmdir "$p" 2>/dev/null || true; fi
-done
+left="$(payload | remove_files "$base")"
+left_dirs="$(payload | sort -r | remove_dirs "$base")"
+if [ -n "$left_dirs" ]; then left="${left:+$left
+}$left_dirs"; fi
 rmdir /Library/PrivilegedHelperTools 2>/dev/null || true
+account_note="minimal: the service account $role and its group are still on this Mac: macOS refused to delete the account from this session (it needs Full Disk Access). From a Terminal that has it, run: sudo sysadminctl -deleteUser $role -keepHome && sudo dscl . -delete /Groups/$role"
+if [ -n "$left" ]; then
+    # The receipt, the list and this script stay, so it can run again.
+    printf 'minimal: these stay, because a directory on the way to each is a link, which root does not follow here:\n%s\nRemove the link, or put the directory it stands for back, then run this again: sudo "%s/uninstall.sh"\n' "$left" "$support" >&2
+    if [ "$account_left" -eq 1 ]; then echo "$account_note" >&2; fi
+    exit 1
+fi
 # Last, this script and its list.
 rm -f "$support/payload-files" "$support/uninstall.sh"
 rmdir "$support" 2>/dev/null || true
@@ -108,6 +172,6 @@ else
     echo "minimal: removed from this Mac (an install that did not finish: there was no receipt); each user's own state under their home stays"
 fi
 if [ "$account_left" -eq 1 ]; then
-    echo "minimal: the service account $role and its group are still on this Mac: macOS refused to delete the account from this session (it needs Full Disk Access). From a Terminal that has it, run: sudo sysadminctl -deleteUser $role -keepHome && sudo dscl . -delete /Groups/$role" >&2
-    exit 1
+    echo "$account_note" >&2
+    exit 3
 fi

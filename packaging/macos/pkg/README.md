@@ -82,8 +82,11 @@ What an MDM administrator should know:
 - **Removal** is `sudo "/Library/Application Support/minimal/uninstall.sh"`, pushed as
   a root script through the MDM agent, which holds Full Disk Access and so
   can delete the role account. It also forgets the receipt. With no Full
-  Disk Access it removes everything but the account and exits 1; an MDM
-  reports that as a failed policy, so push it through the agent. A person
+  Disk Access it removes everything but the account and exits 3; an MDM
+  reports that as a failed policy, so push it through the agent. It exits
+  1, and removes nothing behind it, where a directory on the way to a file
+  of the package is a link (a user who owns `/usr/local/share` can put one
+  there); it names each such file and runs again once the link is gone. A person
   at the Mac runs `min uninstall`: it says what goes for every user, asks
   `[y/N]`, and runs the same script with sudo by that absolute path (no
   uninstall script is on `PATH`, and root runs nothing from `/usr/local`).
@@ -259,6 +262,6 @@ These come from the proposal's open questions.
   Root over ssh can where a person turned Remote Login on in System
   Settings, which grants the ssh service the permission. The service turned
   on any other way has no grant, and root over it cannot. The script then
-  removes everything else and exits 1. Its message names the command for a
+  removes everything else and exits 3. Its message names the command for a
   session that can.
   The uninstaller package runs the same script and so has the same limit.

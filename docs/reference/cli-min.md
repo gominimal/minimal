@@ -1255,11 +1255,13 @@ Mac? [y/N]`, then runs `sudo "/Library/Application Support/minimal/uninstall.sh"
 by that absolute path. It runs `sudo -v` first, so sudo asks for an
 administrator's password before the removal starts. When sudo grants no root,
 the command says so, removes nothing, and exits with sudo's status. Otherwise
-it exits with the removal's status. Exit 1 from the removal means
+it exits with the removal's status. Exit 3 from the removal means
 macOS kept the service account: deleting an account needs Full Disk Access,
 even as root. Everything else is gone. Run the command the removal printed
 from a Terminal that has Full Disk Access, or push the uninstaller through
-your MDM agent. Before it runs anything as root, the command checks that the
+your MDM agent. Any other failing status means the removal did not finish:
+its message says what stays, and the command runs again once the cause is
+fixed. Before it runs anything as root, the command checks that the
 uninstaller and each directory above it belong to root and that no group or
 other user can write them, and refuses with exit 1 when one does not. The
 refusal names the uninstaller package, `minimal-uninstall-<version>.pkg`,

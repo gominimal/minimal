@@ -47,7 +47,12 @@ if ! pkgutil --pkg-info "$id" >/dev/null 2>&1 && [ ! -f "$support/payload-files"
 fi
 /bin/sh "$here/uninstall.sh"
 status=$?
-# uninstall.sh forgets the receipt as its last step; said again here so the
-# package's contract does not rest on a line in another file.
-pkgutil --forget "$id" >/dev/null 2>&1 || true
+# uninstall.sh forgets the receipt as its last step once the payload is
+# gone (exit 0, or 3 with only the service account left); said again here
+# so the package's contract does not rest on a line in another file. On
+# exit 1 a file of the payload may stay, and the receipt stays with it, so
+# the removal can run again.
+case "$status" in
+    0 | 3) pkgutil --forget "$id" >/dev/null 2>&1 || true ;;
+esac
 exit "$status"
