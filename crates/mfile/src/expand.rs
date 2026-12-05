@@ -816,6 +816,8 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
         .zip(&resolved)
         .map(|((origin, table), own)| (origin.clone(), own.as_ref().unwrap_or(*table)))
         .collect();
+    refuse_unapplied_keys(entry, &ordered)?;
+    check_terminal(entry, &ordered)?;
     let mut expansion = fold(&ordered);
     merge_vars(entry, &ordered, &layers.host_vars, &mut expansion)?;
     secret_name_warnings(entry, loadouts, &mut expansion);
@@ -842,8 +844,198 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
     expansion.report.implicit = entry.implicit;
     expansion.report.client_config_cas = client_config_cas;
     check_keys(entry, &expansion)?;
+    fold_flat_name(entry, &mut expansion)?;
     check_file_exports(entry, &expansion)?;
     Ok(expansion)
+}
+
+/// Moves an entry's flat `name` to `box.name`, the box's written name, as
+/// the architecture's example writes it (#4067). A spec that sets both
+/// keys to one value keeps it. Two different values are refused with exit
+/// 3, naming each key and the layer that set it. [`check_keys`] has
+/// already checked that each is a string.
+fn fold_flat_name(entry: &BoxEntry, expansion: &mut Expansion) -> Result<(), Error> {
+    let Some(name) = expansion.spec.remove("name") else {
+        return Ok(());
+    };
+    let name_origin = expansion.report.values.remove("name");
+    let nested = expansion
+        .spec
+        .get("box")
+        .and_then(|b| b.get("name"))
+        .cloned();
+    match nested {
+        Some(nested) if nested != name => {
+            let flat_at = name_origin.as_ref().and_then(ValueOrigin::first);
+            let nested_at = expansion
+                .report
+                .values
+                .get("box")
+                .and_then(ValueOrigin::first);
+            Err(Error::NameSetTwice {
+                flat_layer: layer_words(entry, flat_at),
+                nested_layer: layer_words(entry, nested_at),
+                flat: name.as_str().unwrap_or_default().to_owned(),
+                nested: nested.as_str().unwrap_or_default().to_owned(),
+                in_project_file: in_project_file(flat_at),
+            })
+        }
+        Some(_) => Ok(()),
+        None => {
+            let table = expansion
+                .spec
+                .entry("box")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if let Some(table) = table.as_table_mut() {
+                table.insert("name".to_owned(), name);
+            }
+            if let Some(origin) = name_origin {
+                expansion
+                    .report
+                    .values
+                    .entry("box".to_owned())
+                    .or_insert(origin);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Refuses a `pty_enabled`, flat or under `[io]`, that the entry's built-in
+/// root excludes (BOX-160, #4044): `false` for a `session`-rooted entry,
+/// which always has a terminal, and `true` for a `task`-rooted one, which
+/// never has one. A value equal to the root's passes. The check runs in the
+/// expansion, so `min box spec` refuses what a start refuses.
+///
+/// It reads `ordered`, the layers before the fold, so a value that a later
+/// layer's `io` table drops by replacing the table is still checked. For
+/// each spelling, the last layer that sets it to true or false decides: a
+/// later layer that sets the root's own value overrides an earlier one.
+fn check_terminal(entry: &BoxEntry, ordered: &[(Origin, &toml::Table)]) -> Result<(), Error> {
+    let (root, terminal) = match entry.root {
+        Some(root @ "session") => (root, true),
+        Some(root @ "task") => (root, false),
+        _ => return Ok(()),
+    };
+    for (key, section) in [("pty_enabled", None), ("io.pty_enabled", Some("io"))] {
+        let last = ordered.iter().rev().find_map(|(origin, table)| {
+            let table = match section {
+                Some(section) => table.get(section)?.as_table()?,
+                None => *table,
+            };
+            // Only a true or false value supersedes a lower one, so a
+            // malformed value cannot hide an excluded one. `check_keys`
+            // refuses a malformed value that the fold keeps.
+            table
+                .get("pty_enabled")
+                .and_then(toml::Value::as_bool)
+                .map(|value| (origin, value))
+        });
+        let Some((origin, value)) = last else {
+            continue;
+        };
+        if value == terminal {
+            continue;
+        }
+        return Err(Error::TerminalExcluded {
+            key: key.to_owned(),
+            layer: layer_words(entry, Some(origin)),
+            root,
+            in_project_file: in_project_file(Some(origin)),
+        });
+    }
+    Ok(())
+}
+
+/// The keys that another key replaces or duplicates, top-level and under
+/// their section (#4038). They are not box settings: [`check_keys`]
+/// refuses them in the expanded spec, and [`refuse_unapplied_keys`] in
+/// each layer before the fold, with [`unknown_key`]'s hint where one
+/// exists.
+const REPLACED_KEYS: &[&str] = &[
+    "box.type",
+    "execution.exec",
+    "install.packages",
+    "loadouts",
+    "profile",
+];
+
+/// The keys that the architecture's `box.toml` specifies and this release
+/// does not implement yet, top-level or under their section. Each stays a
+/// key of the schema ([`SPEC_KEYS`], [`crate::spec`]'s sections), so the
+/// projection and a stored spec are unchanged, and any layer that sets one
+/// is refused with exit 3 as not supported yet ([`refuse_unapplied_keys`],
+/// #4038). Until a key ships and leaves this list, the user documentation
+/// must not describe it as usable.
+///
+/// Each key's owner issue is the condition for taking it off this list:
+/// `volumes` docs/specs/27-spec-box-volumes; `nesting` gominimal/inbox#568;
+/// `file_imports` gominimal/arch#163 and gominimal/inbox#678;
+/// `github_imports` #4072; `github_token_mode` #4073; `otel`
+/// gominimal/inbox#515; `machine` and `on_oom` gominimal/inbox#698;
+/// `restart` gominimal/inbox#678; the `io.*_mimetype` keys #4074;
+/// `install.raw_packages` #4075; an entry's `params` gominimal/arch#100.
+pub const NOT_SUPPORTED_YET: &[&str] = &[
+    "box.volumes",
+    "execution.on_oom",
+    "execution.restart",
+    "file_imports",
+    "github_imports",
+    "github_token_mode",
+    "install.raw_packages",
+    "io.stderr_mimetype",
+    "io.stdin_mimetype",
+    "io.stdout_mimetype",
+    "machine",
+    "nesting",
+    "on_oom",
+    "otel",
+    "params",
+    "restart",
+    "volumes",
+];
+
+/// Refuses a key of [`NOT_SUPPORTED_YET`] or [`REPLACED_KEYS`], or an
+/// `upstream` from any layer but the top-level `[upstream]` table, in any
+/// layer of `ordered`, before the fold, naming the layer that set it. The fold replaces a table whole with
+/// a more specific layer's, so `[defaults.execution] restart` under an
+/// entry's own `[execution]` table never reaches the expanded spec, and
+/// [`check_keys`] alone would not see it (#4038).
+fn refuse_unapplied_keys(
+    entry: &BoxEntry,
+    ordered: &[(Origin, &toml::Table)],
+) -> Result<(), Error> {
+    for (origin, table) in ordered {
+        let mut keys: Vec<String> = Vec::new();
+        for (key, value) in table.iter() {
+            keys.push(key.clone());
+            if let Some(inner) = value.as_table() {
+                keys.extend(inner.keys().map(|sub| format!("{key}.{sub}")));
+            }
+        }
+        keys.sort();
+        let refused = keys.into_iter().find_map(|key| {
+            let problem = if NOT_SUPPORTED_YET.contains(&key.as_str()) {
+                SpecKeyProblem::NotSupportedYet
+            } else if REPLACED_KEYS.contains(&key.as_str()) {
+                unknown_key(&key)
+            } else if key == "upstream" && origin.layer != Layer::Upstream {
+                SpecKeyProblem::Unknown
+            } else {
+                return None;
+            };
+            Some((key, problem))
+        });
+        if let Some((key, problem)) = refused {
+            return Err(Error::InvalidSpecKey {
+                key,
+                layer: layer_words(entry, Some(origin)),
+                problem,
+                in_project_file: in_project_file(Some(origin)),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Why a service of the Service Library does not fit a box (BOX-241). One
@@ -2701,6 +2893,13 @@ pub(crate) const fn value_words(value: &toml::Value) -> &'static str {
 /// BOX-049, the top-level sections of a Box Spec, and the keys a type's
 /// defaults set.
 ///
+/// The keys of [`NOT_SUPPORTED_YET`] are here, as the architecture's
+/// `box.toml` defines them, and [`refuse_unapplied_keys`] refuses each one
+/// in every layer. A key that only duplicates or replaces another, such as
+/// a flat `name`, is not here (#4038). `upstream` is here for the
+/// top-level `[upstream]` table alone: [`check_keys`] refuses it from any
+/// other layer.
+///
 /// This table is an interim. The interim table goes when
 /// <https://github.com/gominimal/minimal/issues/3096> lands: BOX-076
 /// replaces it with the full Box Spec schema. Two more residuals of this
@@ -2732,7 +2931,6 @@ const SPEC_KEYS: &[(&str, Shape)] = &[
     ("lifecycle_hooks", Shape::List),
     ("lifetime", Shape::Str),
     ("loadout_mode", Shape::Str),
-    ("loadouts", Shape::List),
     ("machine", Shape::Table),
     ("name", Shape::Str),
     ("nesting", Shape::Table),
@@ -2743,7 +2941,6 @@ const SPEC_KEYS: &[(&str, Shape)] = &[
     ("params", Shape::Table),
     ("patch", Shape::Table),
     ("patches", Shape::TableOrList),
-    ("profile", Shape::Str),
     ("pty_enabled", Shape::Bool),
     ("restart", Shape::Str),
     ("secrets", Shape::Table),
@@ -2767,8 +2964,13 @@ fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
     for key in keys {
         let value = &expansion.spec[key.as_str()];
         let origin = expansion.report.values.get(key.as_str());
+        let from_upstream = origin
+            .and_then(ValueOrigin::first)
+            .is_some_and(|o| o.layer == Layer::Upstream);
         let problem = match SPEC_KEYS.iter().find(|(k, _)| k == key) {
-            None => SpecKeyProblem::Unknown,
+            None => unknown_key(key),
+            // Only the top-level `[upstream]` table sets the registry pin.
+            Some(_) if key.as_str() == "upstream" && !from_upstream => SpecKeyProblem::Unknown,
             Some((_, shape)) => match shape.mismatch(value) {
                 None if key.as_str() == "upstream" => {
                     check_upstream(entry, value, origin)?;
@@ -2788,10 +2990,14 @@ fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
                             .and_then(|rest| rest.split('.').next())
                             .and_then(|sub| expansion.report.network.get(sub))
                             .or_else(|| origin.and_then(ValueOrigin::first));
+                        let problem = match bad.problem {
+                            SpecKeyProblem::Unknown => unknown_key(&bad.key),
+                            other => other,
+                        };
                         return Err(Error::InvalidSpecKey {
                             key: bad.key,
                             layer: layer_words(entry, at),
-                            problem: bad.problem,
+                            problem,
                             in_project_file: in_project_file(at),
                         });
                     }
@@ -2811,6 +3017,32 @@ fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
         });
     }
     Ok(())
+}
+
+/// The problem with `key`, a dotted path that is not a box setting: a hint
+/// that names the key's replacement, for a key that a release or a
+/// committed `minimal.toml` used (#4038), else [`SpecKeyProblem::Unknown`].
+fn unknown_key(key: &str) -> SpecKeyProblem {
+    let hint = match key {
+        "profile" => {
+            "Profiles were removed. Remove `profile`, and list the packages \
+             the box needs in `packages` of the same table."
+        }
+        "install.packages" => {
+            "An entry's packages are its `packages` key. Move the list to \
+             `packages` in the same table."
+        }
+        "execution.exec" => {
+            "A task entry's command is its `exec` key. Move the value to \
+             `exec` in the same table."
+        }
+        "box.type" => {
+            "An entry's Box Type is its `type` key. Move the value to `type` \
+             in the same table."
+        }
+        _ => return SpecKeyProblem::Unknown,
+    };
+    SpecKeyProblem::Removed { hint }
 }
 
 /// The keys of an `[upstream]` table, the registry pin. Each takes a
@@ -2978,12 +3210,12 @@ mod tests {
             [defaults]
             packages = ["git", "ripgrep"]
             timeout = "2h"
-            machine = { cpus = 2, memory = "4G" }
+            execution = { timeout = 2, hooks_on_resume = true }
 
             [defaults.session]
             packages = ["helix", "git"]
             timeout = "8h"
-            machine = { cpus = 4 }
+            execution = { timeout = 4 }
 
             [sessions.dev]
             packages = ["fish"]
@@ -2998,8 +3230,11 @@ mod tests {
             ["git", "ripgrep", "helix", "fish"]
         );
         assert_eq!(dev.spec["timeout"].as_str(), Some("8h"));
-        // The more specific table replaces the whole table: no `memory`.
-        assert_eq!(dev.spec["machine"], toml::Value::Table(table("cpus = 4")));
+        // The more specific table replaces the whole table: no `hooks_on_resume`.
+        assert_eq!(
+            dev.spec["execution"],
+            toml::Value::Table(table("timeout = 4"))
+        );
         assert_eq!(dev.spec["type"].as_str(), Some("session"));
 
         // A task gets `[defaults]` but not `[defaults.session]`.
@@ -3007,8 +3242,8 @@ mod tests {
         assert_eq!(strings(lint.spec.get("packages")), ["git", "ripgrep"]);
         assert_eq!(lint.spec["timeout"].as_str(), Some("2h"));
         assert_eq!(
-            lint.spec["machine"],
-            toml::Value::Table(table("cpus = 2\nmemory = \"4G\""))
+            lint.spec["execution"],
+            toml::Value::Table(table("timeout = 2\nhooks_on_resume = true"))
         );
         assert!(!lint.spec.contains_key("session"), "{:?}", lint.spec);
         assert_eq!(strings(lint.spec.get("exec")), ["cargo", "clippy"]);
@@ -3266,7 +3501,7 @@ mod tests {
             [defaults]
             packages = ["d"]
             timeout = "1s"
-            machine = { cpus = 3 }
+            execution = { timeout = 3 }
 
             [defaults.session]
             packages = ["ds"]
@@ -3287,7 +3522,7 @@ mod tests {
                 ),
                 (
                     "session".to_owned(),
-                    table("packages = [\"u\"]\ntimeout = \"4s\"\npty_enabled = false"),
+                    table("packages = [\"u\"]\ntimeout = \"4s\"\nexec_enabled = false"),
                 ),
                 (
                     "rust-dev".to_owned(),
@@ -3299,7 +3534,7 @@ mod tests {
                 ),
             ],
             loadouts: one(table("packages = [\"l\", \"u\"]\ntimeout = \"7s\"")),
-            overrides: table("timeout = \"8s\"\nmachine = { memory = \"1G\" }"),
+            overrides: table("timeout = \"8s\"\nexecution = { hooks_on_resume = true }"),
             ..Layers::default()
         };
         let all = expand_in(file, "dev", layers()).expect("expands");
@@ -3309,10 +3544,10 @@ mod tests {
         );
         assert_eq!(all.spec["timeout"].as_str(), Some("8s"));
         assert_eq!(
-            all.spec["machine"],
-            toml::Value::Table(table("memory = \"1G\""))
+            all.spec["execution"],
+            toml::Value::Table(table("hooks_on_resume = true"))
         );
-        assert_eq!(all.spec["pty_enabled"].as_bool(), Some(false));
+        assert_eq!(all.spec["exec_enabled"].as_bool(), Some(false));
         // The `[upstream]` layer is the registry pin: the spec's one
         // `upstream` table, as minimal.toml writes it.
         assert_eq!(
@@ -3331,7 +3566,10 @@ mod tests {
         l.overrides = toml::Table::new();
         let e = expand_in(file, "dev", l.clone()).expect("expands");
         assert_eq!(e.spec["timeout"].as_str(), Some("7s"));
-        assert_eq!(e.spec["machine"], toml::Value::Table(table("cpus = 3")));
+        assert_eq!(
+            e.spec["execution"],
+            toml::Value::Table(table("timeout = 3"))
+        );
         l.loadouts = one(toml::Table::new());
         let e = expand_in(file, "dev", l.clone()).expect("expands");
         assert_eq!(e.spec["timeout"].as_str(), Some("3s"));
@@ -3397,7 +3635,7 @@ mod tests {
 
         [defaults.session]
         packages = ["helix"]
-        machine = { memory = "4G", cpus = 2 }
+        execution = { hooks_on_resume = true, timeout = 2 }
 
         [sessions.dev]
         packages = ["fish", "git"]
@@ -3654,9 +3892,9 @@ mod tests {
                 timeout = "30m"
                 type = "session"
 
-                [machine]
-                cpus = 2
-                memory = "4G"
+                [execution]
+                hooks_on_resume = true
+                timeout = 2
 
                 [network]
                 mode = "own_ip"
@@ -3691,14 +3929,17 @@ mod tests {
             packages.clone(),
             packages.clone(),
             proptest::option::of("[0-9]{1,2}h"),
-            proptest::option::of(any::<bool>()),
+            // A session always has a terminal (BOX-160).
+            proptest::option::of(Just(true)),
             proptest::option::of(1u8..16),
         )
             .prop_map(|(defaults, entry, timeout, pty, cpus)| {
                 let list = |p: &[String]| format!("{p:?}");
                 let mut file = format!("[defaults]\npackages = {}\n", list(&defaults));
                 if let Some(cpus) = cpus {
-                    file.push_str(&format!("machine = {{ cpus = {cpus}, memory = \"2G\" }}\n"));
+                    file.push_str(&format!(
+                        "execution = {{ timeout = {cpus}, hooks_on_resume = true }}\n"
+                    ));
                 }
                 file.push_str(&format!("[sessions.dev]\npackages = {}\n", list(&entry)));
                 if let Some(t) = timeout {
@@ -3805,19 +4046,17 @@ mod tests {
             (
                 "[sessions.dev]\nupstream = { colour = \"red\" }\n",
                 Layers::default(),
-                "`[sessions.dev]` in minimal.toml sets `upstream.colour`, which is \
-                 not an `[upstream]` setting. The `[upstream]` settings are \
-                 `repo_url`, `branch`, `commit` and `build_cache_url`. Remove the \
-                 key or correct its name.",
+                "`[sessions.dev]` in minimal.toml sets `upstream`, which is not a \
+                 box setting. Remove the key or correct its name.",
             ),
             (
                 "[tasks.lint]\nexec = \"cargo clippy\"\n",
                 Layers {
-                    overrides: table("machine = 4"),
+                    overrides: table("execution = 4"),
                     ..Layers::default()
                 },
-                "a command-line flag sets `machine` to a whole number, but \
-                 `machine` takes a table. Fix the value.",
+                "a command-line flag sets `execution` to a whole number, but \
+                 `execution` takes a table. Fix the value.",
             ),
         ];
         for (file, layers, message) in cases {
@@ -3856,23 +4095,476 @@ mod tests {
         // Every key a built-in type's defaults set, and the Box Spec
         // sections an entry can set, are box settings.
         let ok = expand_in(
-            "[sessions.dev]\nio = { stdin_mimetype = \"text/plain\" }\n\
-             [[sessions.dev.file_imports]]\nsrc = \"a\"\ndst = \"/a\"\n\
+            "[sessions.dev]\nio = { exec_enabled = true }\n\
+             box = { name = \"web\", lifetime = \"until_stopped\" }\n\
+             execution = { hooks_on_resume = true, timeout = \"1h\" }\n\
              [sessions.dev.env_vars]\nmy_var = \"1\"\n",
             "dev",
             Layers {
                 type_defaults: vec![(
                     "session".to_owned(),
-                    table(
-                        "loadout_mode = \"open\"\nexec_enabled = true\n\
-                         restart = \"never\"\ngithub_token_mode = \"none\"\n\
-                         nesting = { allowed = true }",
-                    ),
+                    table("loadout_mode = \"open\"\nexec_enabled = true"),
                 )],
                 ..Layers::default()
             },
         );
         assert!(ok.is_ok(), "{ok:?}");
+    }
+
+    // #4067: an entry's flat `name` is the box's written name, as the
+    // architecture's example writes it. The expansion moves it to
+    // `box.name`. The same value in both keys is kept, and two different
+    // values are refused with exit 3, naming each key and its layer.
+    #[test]
+    fn flat_name_folds_into_box_name() {
+        let e = expand_in(
+            "[sessions.dev]\nname = \"docs-preview\"\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect("a flat name expands");
+        assert!(!e.spec.contains_key("name"), "{:?}", e.spec);
+        assert_eq!(e.spec["box"]["name"].as_str(), Some("docs-preview"));
+        assert_eq!(
+            e.report.values["box"],
+            ValueOrigin::Value(Origin::of(Layer::Entry))
+        );
+        let bytes = e.spec_bytes().expect("writes");
+        assert!(bytes.contains("[box]\nname = \"docs-preview\""), "{bytes}");
+
+        // With other `[box]` keys, and the same value in both keys.
+        let e = expand_in(
+            "[defaults]\nname = \"web\"\n\
+             [sessions.dev]\nbox = { name = \"web\", lifetime = \"until_stopped\" }\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect("one value in both keys expands");
+        assert_eq!(e.spec["box"]["name"].as_str(), Some("web"));
+        assert_eq!(e.spec["box"]["lifetime"].as_str(), Some("until_stopped"));
+        assert!(!e.spec.contains_key("name"));
+
+        let err = expand_in(
+            "[defaults]\nname = \"web\"\n[sessions.dev]\nbox = { name = \"api\" }\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect_err("two names are refused");
+        assert_eq!(err.exit_code(), Some(3));
+        assert!(err.is_in_project_file());
+        assert_eq!(
+            err.to_string(),
+            "`[defaults]` in minimal.toml sets `name` to \"web\", and `[sessions.dev]` \
+             in minimal.toml sets `box.name` to \"api\". Both set the box's name. Remove \
+             one of them, or give them the same value."
+        );
+
+        // A name that is not a string is refused by its shape.
+        let err = expand_in("[sessions.dev]\nname = 5\n", "dev", Layers::default())
+            .expect_err("not a string");
+        assert_eq!(
+            err.to_string(),
+            "`[sessions.dev]` in minimal.toml sets `name` to a whole number, but \
+             `name` takes a string. Fix the value."
+        );
+    }
+
+    // BOX-160, #4044: `pty_enabled`, flat or under `[io]`, follows the
+    // entry's built-in root. A session-rooted entry that sets `false`, or a
+    // task-rooted one that sets `true`, is refused with exit 3, naming the
+    // key, the layer that set it and the root. The root's own value passes.
+    #[test]
+    fn pty_enabled_against_built_in_root_exit3() {
+        const TYPES: &str = "[box_types.dev]\nextends = \"session\"\n\
+                             [box_types.ci]\nextends = \"task\"\n";
+        let session = "A session always has a terminal. Remove";
+        let task = "A task never has a terminal. Remove";
+        for (setting, key) in [
+            ("pty_enabled = {v}", "pty_enabled"),
+            ("io = {{ pty_enabled = {v} }}", "io.pty_enabled"),
+        ] {
+            let set = |v: bool| {
+                setting
+                    .replace("{v}", &v.to_string())
+                    .replace("{{", "{")
+                    .replace("}}", "}")
+            };
+            // (file, entry, layer, root, refused value)
+            let cases = [
+                (
+                    format!("[sessions.dev]\n{}\n", set(false)),
+                    "dev",
+                    "`[sessions.dev]`",
+                    "session",
+                    false,
+                ),
+                (
+                    format!("[defaults.session]\n{}\n[sessions.dev]\n", set(false)),
+                    "dev",
+                    "`[defaults.session]`",
+                    "session",
+                    false,
+                ),
+                (
+                    format!("{TYPES}[boxes.web]\ntype = \"dev\"\n{}\n", set(false)),
+                    "web",
+                    "`[boxes.web]`",
+                    "session",
+                    false,
+                ),
+                (
+                    format!("[tasks.lint]\nexec = \"x\"\n{}\n", set(true)),
+                    "lint",
+                    "`[tasks.lint]`",
+                    "task",
+                    true,
+                ),
+                (
+                    format!("[defaults]\n{}\n[tasks.lint]\nexec = \"x\"\n", set(true)),
+                    "lint",
+                    "`[defaults]`",
+                    "task",
+                    true,
+                ),
+                (
+                    format!(
+                        "{TYPES}[boxes.check]\ntype = \"ci\"\nexec = \"x\"\n{}\n",
+                        set(true)
+                    ),
+                    "check",
+                    "`[boxes.check]`",
+                    "task",
+                    true,
+                ),
+            ];
+            for (file, name, layer, root, value) in cases {
+                let err = expand_in(&file, name, Layers::default()).expect_err(&file);
+                assert_eq!(err.exit_code(), Some(3), "{err}");
+                assert!(err.is_in_project_file(), "{err}");
+                let (has, fix) = if root == "task" {
+                    (task, "false")
+                } else {
+                    (session, "true")
+                };
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "{layer} in minimal.toml sets `{key}` to `{value}`, but the entry's \
+                         built-in type is `{root}`. {has} `{key}`, or set it to `{fix}`."
+                    ),
+                    "{file}"
+                );
+                // The root's own value is accepted.
+                let ok = file.replace(&set(value), &set(!value));
+                expand_in(&ok, name, Layers::default()).unwrap_or_else(|e| panic!("{ok}: {e}"));
+            }
+        }
+        // A more specific layer's `io` table replaces the lower one whole,
+        // so the lower `io.pty_enabled` is not in the expanded spec. It is
+        // refused in the layer that set it all the same.
+        for (file, name, layer, root, value) in [
+            (
+                "[defaults.io]\npty_enabled = false\n[sessions.dev.io]\nexec_enabled = true\n",
+                "dev",
+                "`[defaults]`",
+                "session",
+                false,
+            ),
+            (
+                "[defaults.task.io]\npty_enabled = true\n\
+                 [tasks.lint]\nexec = \"x\"\nio = { exec_enabled = true }\n",
+                "lint",
+                "`[defaults.task]`",
+                "task",
+                true,
+            ),
+        ] {
+            let err = expand_in(file, name, Layers::default()).expect_err(file);
+            assert!(matches!(err, Error::TerminalExcluded { .. }), "{err:?}");
+            let (has, fix) = if root == "task" {
+                (task, "false")
+            } else {
+                (session, "true")
+            };
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{layer} in minimal.toml sets `io.pty_enabled` to `{value}`, but the \
+                     entry's built-in type is `{root}`. {has} `io.pty_enabled`, or set it \
+                     to `{fix}`."
+                ),
+                "{file}"
+            );
+        }
+        // A malformed value does not hide a lower excluded one (CodeRabbit
+        // on #4067).
+        let err = expand_in(
+            "[defaults.io]\npty_enabled = false\n\
+             [defaults.session.io]\npty_enabled = \"yes\"\n\
+             [sessions.dev.io]\nexec_enabled = true\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect_err("the lower false is refused");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "`[defaults]` in minimal.toml sets `io.pty_enabled` to `false`, but the \
+                 entry's built-in type is `session`. {session} `io.pty_enabled`, or set it \
+                 to `true`."
+            )
+        );
+        // A malformed value the fold keeps is refused by its shape.
+        let err = expand_in(
+            "[sessions.dev.io]\npty_enabled = \"yes\"\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect_err("a malformed value is refused");
+        assert!(
+            matches!(&err, Error::InvalidSpecKey { key, .. } if key == "io.pty_enabled"),
+            "{err:?}"
+        );
+        // A later layer that sets the root's own value overrides.
+        expand_in(
+            "[defaults.io]\npty_enabled = false\n[sessions.dev.io]\npty_enabled = true\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect("the entry's own value overrides");
+
+        // A type's defaults are named as their layer.
+        let err = expand_in(
+            "[sessions.dev]\n",
+            "dev",
+            Layers {
+                type_defaults: vec![("dev".to_owned(), table("pty_enabled = false"))],
+                ..Layers::default()
+            },
+        )
+        .expect_err("a session type's default cannot drop the terminal");
+        assert_eq!(
+            err.to_string(),
+            "the `defaults` table of `[box_types.dev]` sets `pty_enabled` to `false`, but the entry's \
+             built-in type is `session`. A session always has a terminal. Remove \
+             `pty_enabled`, or set it to `true`."
+        );
+    }
+
+    // #4038: a key that the architecture's `box.toml` specifies and this
+    // release does not implement yet is refused as not supported yet, flat
+    // or under its section, in every layer and for every root. A key that
+    // another key replaces is not a box setting, with a hint where one
+    // exists. A more specific layer's table that replaces a lower one whole
+    // does not hide a refused key: it is refused in the layer that set it.
+    #[test]
+    fn unimplemented_keys_exit3_not_a_box_setting() {
+        let not_yet = |key: &str| {
+            format!("which this release does not support yet. Remove `{key}` to start the box.")
+        };
+        let replaced = |hint: &str| format!("which is not a box setting. {hint}");
+        let generic = "Remove the key or correct its name.";
+        let cases: Vec<(&str, &str, String)> = vec![
+            ("volumes = [\"dev\"]", "volumes", not_yet("volumes")),
+            (
+                "box = { volumes = [\"dev\"] }",
+                "box.volumes",
+                not_yet("box.volumes"),
+            ),
+            (
+                "file_imports = [{ path = \"a\" }]",
+                "file_imports",
+                not_yet("file_imports"),
+            ),
+            (
+                "github_imports = [{ repo = \"r\" }]",
+                "github_imports",
+                not_yet("github_imports"),
+            ),
+            (
+                "nesting = { allowed = true }",
+                "nesting",
+                not_yet("nesting"),
+            ),
+            (
+                "github_token_mode = \"user\"",
+                "github_token_mode",
+                not_yet("github_token_mode"),
+            ),
+            ("otel = { enabled = true }", "otel", not_yet("otel")),
+            ("machine = { cpus = 2 }", "machine", not_yet("machine")),
+            ("on_oom = \"kill\"", "on_oom", not_yet("on_oom")),
+            (
+                "execution = { on_oom = \"kill\" }",
+                "execution.on_oom",
+                not_yet("execution.on_oom"),
+            ),
+            ("restart = \"never\"", "restart", not_yet("restart")),
+            (
+                "execution = { restart = \"never\" }",
+                "execution.restart",
+                not_yet("execution.restart"),
+            ),
+            (
+                "params = { mode = { default = \"x\" } }",
+                "params",
+                not_yet("params"),
+            ),
+            (
+                "install = { raw_packages = [\"a\"] }",
+                "install.raw_packages",
+                not_yet("install.raw_packages"),
+            ),
+            (
+                "io = { stdin_mimetype = \"text/plain\" }",
+                "io.stdin_mimetype",
+                not_yet("io.stdin_mimetype"),
+            ),
+            (
+                "io = { stdout_mimetype = \"text/plain\" }",
+                "io.stdout_mimetype",
+                not_yet("io.stdout_mimetype"),
+            ),
+            (
+                "io = { stderr_mimetype = \"text/plain\" }",
+                "io.stderr_mimetype",
+                not_yet("io.stderr_mimetype"),
+            ),
+            (
+                "profile = \"dev\"",
+                "profile",
+                replaced(
+                    "Profiles were removed. Remove `profile`, and list the packages \
+                     the box needs in `packages` of the same table.",
+                ),
+            ),
+            (
+                "install = { packages = [\"git\"] }",
+                "install.packages",
+                replaced(
+                    "An entry's packages are its `packages` key. Move the list to \
+                     `packages` in the same table.",
+                ),
+            ),
+            (
+                "box = { type = \"session\" }",
+                "box.type",
+                replaced(
+                    "An entry's Box Type is its `type` key. Move the value to `type` \
+                     in the same table.",
+                ),
+            ),
+            ("loadouts = [\"ed\"]", "loadouts", replaced(generic)),
+            (
+                "execution = { exec = \"x\" }",
+                "execution.exec",
+                replaced(
+                    "A task entry's command is its `exec` key. Move the value to \
+                     `exec` in the same table.",
+                ),
+            ),
+        ];
+        for (setting, key, tail) in &cases {
+            for (file, name, layer) in [
+                (
+                    format!("[sessions.dev]\n{setting}\n"),
+                    "dev",
+                    "[sessions.dev]",
+                ),
+                (
+                    format!("[tasks.lint]\nexec = \"x\"\n{setting}\n"),
+                    "lint",
+                    "[tasks.lint]",
+                ),
+                (
+                    format!("[defaults]\n{setting}\n[sessions.dev]\n"),
+                    "dev",
+                    "[defaults]",
+                ),
+                (
+                    format!("[defaults.task]\n{setting}\n[tasks.lint]\nexec = \"x\"\n"),
+                    "lint",
+                    "[defaults.task]",
+                ),
+            ] {
+                let err = expand_in(&file, name, Layers::default()).expect_err(&file);
+                assert_eq!(err.exit_code(), Some(3), "{err}");
+                assert_eq!(
+                    err.to_string(),
+                    format!("`{layer}` in minimal.toml sets `{key}`, {tail}"),
+                    "{file}"
+                );
+            }
+        }
+        for (file, name, layer, key, tail) in [
+            (
+                "[defaults.execution]\nrestart = \"always\"\n\
+                 [sessions.dev.execution]\ntimeout = \"1h\"\n",
+                "dev",
+                "[defaults]",
+                "execution.restart",
+                not_yet("execution.restart"),
+            ),
+            (
+                "[defaults.session.box]\nloadout_mode = \"open\"\nvolumes = [\"dev\"]\n\
+                 [sessions.dev.box]\nname = \"web\"\n",
+                "dev",
+                "[defaults.session]",
+                "box.volumes",
+                not_yet("box.volumes"),
+            ),
+            (
+                "[defaults.task.io]\nstdin_mimetype = \"text/plain\"\n\
+                 [tasks.lint]\nexec = \"x\"\nio = { exec_enabled = true }\n",
+                "lint",
+                "[defaults.task]",
+                "io.stdin_mimetype",
+                not_yet("io.stdin_mimetype"),
+            ),
+            (
+                "[defaults.execution]\nexec = \"x\"\n\
+                 [tasks.lint]\nexec = \"x\"\nexecution = { timeout = 5 }\n",
+                "lint",
+                "[defaults]",
+                "execution.exec",
+                replaced(
+                    "A task entry's command is its `exec` key. Move the value to \
+                     `exec` in the same table.",
+                ),
+            ),
+        ] {
+            let err = expand_in(file, name, Layers::default()).expect_err(file);
+            assert_eq!(err.exit_code(), Some(3), "{err}");
+            assert_eq!(
+                err.to_string(),
+                format!("`{layer}` in minimal.toml sets `{key}`, {tail}"),
+                "{file}"
+            );
+        }
+        // A supported key that a more specific table replaces still does.
+        let e = expand_in(
+            "[defaults.execution]\ntimeout = \"2h\"\n\
+             [sessions.dev.execution]\nhooks_on_resume = true\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect("a replaced supported key expands");
+        assert_eq!(
+            e.spec["execution"],
+            toml::Value::Table(table("hooks_on_resume = true"))
+        );
+        // `upstream` is the top-level `[upstream]` table's alone.
+        let err = expand_in(
+            "[defaults]\nupstream = { commit = \"abc\" }\n[sessions.dev]\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect_err("a layer cannot set the registry pin");
+        assert_eq!(
+            err.to_string(),
+            "`[defaults]` in minimal.toml sets `upstream`, which is not a box \
+             setting. Remove the key or correct its name."
+        );
     }
 
     // BOX-065: a project's client sections are left out of the spec and
@@ -3927,7 +4619,7 @@ mod tests {
         };
         assert_eq!(value("upstream"), Origin::of(Layer::Upstream));
         assert_eq!(value("lifetime"), Origin::type_defaults("session"));
-        assert_eq!(value("machine"), Origin::of(Layer::DefaultsType));
+        assert_eq!(value("execution"), Origin::of(Layer::DefaultsType));
         assert_eq!(value("network"), Origin::of(Layer::Entry));
         assert_eq!(value("pty_enabled"), Origin::of(Layer::Entry));
         assert_eq!(value("timeout"), Origin::of(Layer::Overrides));
@@ -4389,36 +5081,36 @@ mod tests {
         [box_types.ci]
         extends = "task"
         defaults = { packages = ["git"] }
-        constraints = { pty_enabled = false, restart = ["never", "on-failure"], network = { mode = "none" } }
+        constraints = { exec_enabled = false, state_key = ["never", "on-failure"], network = { mode = "none" } }
 
         [box_types.ci-small]
         extends = "ci"
-        constraints = { packages = ["git", "make"], restart = "never" }
+        constraints = { packages = ["git", "make"], state_key = "never", lifetime = "until_complete" }
 
         [defaults.ci]
-        restart = "always"
+        state_key = "always"
 
         [boxes.ok]
         type = "ci-small"
         packages = ["make"]
-        restart = "never"
+        state_key = "never"
         network = { mode = "none" }
 
         [boxes.pty]
         type = "ci"
-        pty_enabled = true
+        exec_enabled = true
 
         [boxes.from-defaults]
         type = "ci"
 
         [boxes.extra]
         type = "ci-small"
-        restart = "never"
+        state_key = "never"
         packages = ["curl"]
 
         [boxes.small-always]
         type = "ci-small"
-        restart = "always"
+        state_key = "always"
     "#;
 
     // BOX-061: the expanded spec is checked against the type's constraints
@@ -4431,20 +5123,20 @@ mod tests {
 
         // The entry's own table.
         let (_, checked) = expand_checked(CONSTRAINED_FILE, "pty", "", "");
-        let err = checked.expect_err("pty_enabled = true is outside the type");
+        let err = checked.expect_err("exec_enabled = true is outside the type");
         assert_eq!(err.exit_code(), 3);
         assert_eq!(
             err.to_string(),
-            "`[boxes.pty]` in minimal.toml sets `pty_enabled` to `true`. \
-             `[box_types.ci]` allows only `false` for `pty_enabled`. Change the value."
+            "`[boxes.pty]` in minimal.toml sets `exec_enabled` to `true`. \
+             `[box_types.ci]` allows only `false` for `exec_enabled`. Change the value."
         );
 
         // `[defaults.<type>]`.
         let (_, checked) = expand_checked(CONSTRAINED_FILE, "from-defaults", "", "");
         assert_eq!(
-            checked.expect_err("restart = always").to_string(),
-            "`[defaults.ci]` in minimal.toml sets `restart` to `\"always\"`. \
-             `[box_types.ci]` allows only `\"never\"` or `\"on-failure\"` for `restart`. \
+            checked.expect_err("state_key = always").to_string(),
+            "`[defaults.ci]` in minimal.toml sets `state_key` to `\"always\"`. \
+             `[box_types.ci]` allows only `\"never\"` or `\"on-failure\"` for `state_key`. \
              Change the value."
         );
 
@@ -4462,9 +5154,9 @@ mod tests {
         // constraint is checked first.
         let (_, checked) = expand_checked(CONSTRAINED_FILE, "small-always", "", "");
         assert_eq!(
-            checked.expect_err("restart = always").to_string(),
-            "`[boxes.small-always]` in minimal.toml sets `restart` to `\"always\"`. \
-             `[box_types.ci-small]` allows only `\"never\"` for `restart`. \
+            checked.expect_err("state_key = always").to_string(),
+            "`[boxes.small-always]` in minimal.toml sets `state_key` to `\"always\"`. \
+             `[box_types.ci-small]` allows only `\"never\"` for `state_key`. \
              Change the value."
         );
 
@@ -4482,14 +5174,18 @@ mod tests {
         // The check runs after the override layer: an override can break a
         // constraint, and an override can repair a value an earlier layer
         // set.
-        let (_, checked) = expand_checked(CONSTRAINED_FILE, "ok", "", "pty_enabled = true");
+        let (_, checked) = expand_checked(CONSTRAINED_FILE, "ok", "", "exec_enabled = true");
         let msg = checked.expect_err("override breaks").to_string();
         assert!(
-            msg.starts_with("a command-line flag sets `pty_enabled`"),
+            msg.starts_with("a command-line flag sets `exec_enabled`"),
             "{msg}"
         );
-        let (_, checked) =
-            expand_checked(CONSTRAINED_FILE, "from-defaults", "", "restart = \"never\"");
+        let (_, checked) = expand_checked(
+            CONSTRAINED_FILE,
+            "from-defaults",
+            "",
+            "state_key = \"never\"",
+        );
         checked.expect("the override sets an allowed value last");
 
         // A selected loadout is named as its layer. A `task`-rooted entry
@@ -4507,14 +5203,14 @@ mod tests {
         // A setting under its section is checked as the flat key is.
         for (setting, key, value, allowed) in [
             (
-                "execution = { restart = \"always\" }",
-                "execution.restart",
-                "\"always\"",
-                "`[box_types.ci-small]` allows only `\"never\"`",
+                "box = { lifetime = \"until_stopped\" }",
+                "box.lifetime",
+                "\"until_stopped\"",
+                "`[box_types.ci-small]` allows only `\"until_complete\"`",
             ),
             (
-                "io = { pty_enabled = true }",
-                "io.pty_enabled",
+                "io = { exec_enabled = true }",
+                "io.exec_enabled",
                 "true",
                 "`[box_types.ci]` allows only `false`",
             ),
@@ -4539,35 +5235,29 @@ mod tests {
         let file = r#"
             [box_types.ci-io]
             extends = "task"
-            constraints = { io = { pty_enabled = false }, install = { packages = ["git"] } }
+            constraints = { io = { exec_enabled = false }, box = { lifetime = "until_complete" } }
 
             [boxes.x]
             type = "ci-io"
-            pty_enabled = true
+            exec_enabled = true
         "#;
         let (_, checked) = expand_checked(file, "x", "", "");
         assert_eq!(
-            checked.expect_err("flat pty_enabled").to_string(),
-            "`[boxes.x]` in minimal.toml sets `pty_enabled` to `true`. \
-             `[box_types.ci-io]` allows only `false` for `pty_enabled`. Change the value."
+            checked.expect_err("flat exec_enabled").to_string(),
+            "`[boxes.x]` in minimal.toml sets `exec_enabled` to `true`. \
+             `[box_types.ci-io]` allows only `false` for `exec_enabled`. Change the value."
         );
-        let (_, checked) =
-            expand_checked(file, "x", "", "pty_enabled = false\npackages = [\"jq\"]");
-        assert_eq!(
-            checked.expect_err("flat packages").to_string(),
-            "a command-line flag adds `\"jq\"` to `packages`. \
-             `[box_types.ci-io]` allows only `\"git\"` in `packages`. Change the value."
+        let (_, checked) = expand_checked(
+            file,
+            "x",
+            "",
+            "exec_enabled = false\nlifetime = \"until_stopped\"",
         );
-
-        // A built-in type ships its own constraints: a task has no PTY.
-        let file = "[tasks.x]\npty_enabled = true\n";
-        let (_, checked) = expand_checked(file, "x", "", "");
-        let err = checked.expect_err("a task with a PTY");
-        assert_eq!(err.exit_code(), 3);
         assert_eq!(
-            err.to_string(),
-            "`[tasks.x]` in minimal.toml sets `pty_enabled` to `true`. \
-             The built-in type `task` allows only `false` for `pty_enabled`. Change the value."
+            checked.expect_err("flat lifetime").to_string(),
+            "a command-line flag sets `lifetime` to `\"until_stopped\"`. \
+             `[box_types.ci-io]` allows only `\"until_complete\"` for `lifetime`. \
+             Change the value."
         );
     }
 
@@ -4595,11 +5285,11 @@ mod tests {
             layer_values in prop::collection::vec(prop::option::of(small_value()), 4),
         ) {
             let mut file = format!(
-                "[box_types.outer]\nextends = \"session\"\nconstraints = {{ restart = {outer} }}\n\
-                 [box_types.inner]\nextends = \"outer\"\nconstraints = {{ restart = {constraint} }}\n"
+                "[box_types.outer]\nextends = \"session\"\nconstraints = {{ state_key = {outer} }}\n\
+                 [box_types.inner]\nextends = \"outer\"\nconstraints = {{ state_key = {constraint} }}\n"
             );
             let set = |v: &Option<toml::Value>| {
-                v.as_ref().map(|v| format!("restart = {v}\n")).unwrap_or_default()
+                v.as_ref().map(|v| format!("state_key = {v}\n")).unwrap_or_default()
             };
             file.push_str(&format!("[defaults.inner]\n{}", set(&layer_values[0])));
             file.push_str(&format!("[boxes.dev]\ntype = \"inner\"\n{}", set(&layer_values[1])));
@@ -4608,7 +5298,7 @@ mod tests {
             prop_assume!(BoxTypes::from_file(&doc).is_ok());
             let (expansion, checked) =
                 expand_checked(&file, "dev", &set(&layer_values[2]), &set(&layer_values[3]));
-            let inside = expansion.spec.get("restart").is_none_or(|v| {
+            let inside = expansion.spec.get("state_key").is_none_or(|v| {
                 crate::box_types::admitted(&constraint).contains(v)
                     && crate::box_types::admitted(&outer).contains(v)
             });
@@ -4623,7 +5313,7 @@ mod tests {
                     "the loadout `l`",
                     "a command-line flag",
                 ][layer];
-                prop_assert!(msg.starts_with(&format!("{words} sets `restart`")), "{}", msg);
+                prop_assert!(msg.starts_with(&format!("{words} sets `state_key`")), "{}", msg);
                 prop_assert!(msg.contains("`[box_types.inner]`"), "{}", msg);
             }
         }
@@ -6055,7 +6745,6 @@ mod tests {
     const GRANTS_FILE: &str = r#"
         [box_types.release]
         extends = "task"
-        defaults = { github_token_mode = "installation" }
 
         [sessions.dev.secrets.GH]
         source = "broker"
@@ -6086,8 +6775,8 @@ mod tests {
     "#;
 
     // BOX-071: before the projection is canonicalised, each `github:*`
-    // grant's omitted `mode` is filled from the type's
-    // `github_token_mode`, an omitted `network.quic443` with `auto` and an
+    // grant's omitted `mode` is filled from the token mode of the type's
+    // built-in root, an omitted `network.quic443` with `auto` and an
     // omitted `bep.steering` with `dns`, so the digest binds the effective
     // values. A value the spec sets is kept. The spec bytes keep only what
     // a layer set.
@@ -6148,8 +6837,8 @@ mod tests {
         let (_, ship, _) = projected("ship");
         assert_eq!(
             mode(&ship, "GH"),
-            s("installation"),
-            "the type's token mode"
+            s("user"),
+            "the token mode of the type's built-in root"
         );
         let (_, set, _) = projected("set");
         assert_eq!(mode(&set, "GH"), s("installation"));
