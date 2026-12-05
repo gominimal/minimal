@@ -1339,10 +1339,12 @@ text before it, such as `"Bearer "`. `--basic-auth user` or
 
 When `<ID>` is the name of an entry of the Service Library, which `min` holds,
 `min secret set <ID>` writes the rule from that entry. The rule is a copy, so
-a later change to the library does not change it. Such a name takes no
-`--authority`, `--header`, `--prefix` or `--basic-auth`: the command refuses
-them with exit code 3, because the library sets the rule. Store a secret with
-a rule of your own under another name. The entries are:
+a later change to the library does not change it. Such a name takes no rule
+of its own: the command refuses `--authority` with `--header` or
+`--basic-auth` with exit code 3, because the library sets the rule. Store a
+secret with a rule of your own under another name. As for any name,
+`--authority` without `--header` or `--basic-auth` is a usage error, exit
+code 2. The entries are:
 
 | Service | Variable | Authorities | Injection |
 |---|---|---|---|

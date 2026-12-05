@@ -1099,9 +1099,10 @@ Setting secrets
   - IF `<id>` names an entry of the Service Library whose secret is a deep module's sign-in, or an entry without a secret, THEN THE SYSTEM SHALL refuse the command before reading the value. The refusal of a sign-in names `min auth login`. The refusal of an entry without a secret names `network.uses` and `--allow-service`.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_library_name_refusals
-  - IF `<id>` names an entry of the Service Library and `--authority`, `--header`, `--prefix` or `--basic-auth` is given THEN THE SYSTEM SHALL refuse the command before reading the value, with exit 3, and name the flags, say that the library sets the entry's rule, and tell the person to store a rule of their own under another name.
+  - IF `<id>` names an entry of the Service Library and a rule is given, `--authority` with `--header` or `--basic-auth`, THEN THE SYSTEM SHALL refuse the command before reading the value, with exit 3, and name the flags, say that the library sets the entry's rule, and tell the person to store a rule of their own under another name.
     tier:   T0
     verify: cargo nextest run -p minimal secret_set_library_name_refusals
+    <!-- unwanted; printed text. A rule flag given without the flags it needs (`--authority` alone, or `--header` without `--authority`) is a usage error, exit 2, for any name, before this check. -->
     <!-- Owner ruling, Karl, 2026-12-05, agreed with Norrie and Mike: `min secret set` has no `--service`. A name of a stored-secret entry gets that entry's rule, and the entry's name is the item the derived grant references (BEP-103). A library name with rule flags is refused, so one name never carries two rules. -->
   - WHEN `min secret list` lists an item whose identifier is the name of a stored-secret service THE SYSTEM SHALL name the service and say whether the item's rule sends the value only to the entry's authorities, in the entry's injection form, with header names compared in any case.
     tier:   T0

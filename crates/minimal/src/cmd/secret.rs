@@ -368,7 +368,7 @@ fn requested_rule(args: &SecretSetArgs) -> anyhow::Result<Option<StoreRuleConfig
     .into_iter()
     .filter_map(|(given, flag)| given.then_some(flag))
     .collect();
-    if services::service(&args.id).is_some() {
+    if let Some(entry) = services::service(&args.id) {
         if !flags.is_empty() {
             return Err(SecretRuleConflict {
                 message: format!(
@@ -381,7 +381,7 @@ fn requested_rule(args: &SecretSetArgs) -> anyhow::Result<Option<StoreRuleConfig
             }
             .into());
         }
-        return service_rule(&args.id).map(Some);
+        return service_rule(entry).map(Some);
     }
     if flags.is_empty() {
         return Ok(None);
@@ -396,18 +396,13 @@ fn requested_rule(args: &SecretSetArgs) -> anyhow::Result<Option<StoreRuleConfig
     }))
 }
 
-/// The rule `set` writes for the library service `name`: a copy of the
+/// The rule `set` writes for the library service `entry`: a copy of the
 /// entry's authorities and injection form, so a later change to the library
 /// never widens where a stored value goes (gominimal/arch#209). A service
 /// whose secret is a sign-in, and a service with no secret, are refused,
 /// before the value is read.
-fn service_rule(name: &str) -> anyhow::Result<StoreRuleConfig> {
-    let Some(entry) = services::service(name) else {
-        bail!(
-            "min secret set has no service named {name}. The services are {}.",
-            services::service_names().join(", ")
-        );
-    };
+fn service_rule(entry: &services::Service) -> anyhow::Result<StoreRuleConfig> {
+    let name = entry.name;
     match entry.secret {
         ServiceSecret::Store {
             authorities,
@@ -743,6 +738,15 @@ fn plan_rule(
         );
     }
     if !(target.confirm)(&change)? {
+        // A library name's rule is the library's, so `set` under that name
+        // always writes it. A rule of your own lives under another name.
+        if services::service(id).is_some() {
+            bail!(
+                "min secret set stored nothing, and the rule for {id} is unchanged. \
+                 {id} is a service of the library, so `min secret set {id}` always writes the \
+                 library's rule. To keep your rule, store the secret under another name."
+            );
+        }
         bail!(
             "min secret set stored nothing, and the rule for {id} is unchanged. \
              To keep the rule and store the value, run `min secret set {id}` without rule flags."
@@ -2246,7 +2250,7 @@ mod tests {
         assert!(!check("control", header_rule(module_host, "x-check", None)).is_empty());
         for entry in boxes::core::services::SERVICE_LIBRARY {
             if matches!(entry.secret, ServiceSecret::Store { .. }) {
-                let rule = service_rule(entry.name).expect("a stored-secret entry gives a rule");
+                let rule = service_rule(entry).expect("a stored-secret entry gives a rule");
                 let refused = check(entry.name, rule);
                 assert!(refused.is_empty(), "{}: {refused:?}", entry.name);
             }
@@ -3290,6 +3294,20 @@ attributes:
         ]))
         .expect("a name of your own takes rule flags");
 
+        // A rule flag given without the flags it needs is a usage error,
+        // exit 2, for a library name as for any other.
+        let Err(err) = crate::Cli::try_parse_from([
+            "min",
+            "secret",
+            "set",
+            "anthropic-api-key",
+            "--authority",
+            "api.anthropic.com",
+        ]) else {
+            panic!("--authority needs --header or --basic-auth");
+        };
+        assert_eq!(err.exit_code(), 2);
+
         for flag in ["--service", "--preset"] {
             let Err(err) = crate::Cli::try_parse_from([
                 "min",
@@ -3399,6 +3417,42 @@ attributes:
         assert_eq!(std::fs::read_to_string(&path).unwrap(), EXISTING);
     }
 
+    // A secret of your own, declined: the rule stays, and running the
+    // command without rule flags keeps it and stores the value.
+    #[test]
+    fn secret_set_declined_custom_rule_says_how_to_keep_it() {
+        let (_dir, proxy) = proxy();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let store = MemorySecretStore::default();
+        std::fs::write(&path, EXISTING).unwrap();
+        let (result, out) = set_with_rule(
+            &store,
+            &[
+                "claude",
+                "--authority",
+                "api.example.com",
+                "--header",
+                "X-Other",
+            ],
+            &proxy,
+            ValueSource::Terminal,
+            &path,
+            &mut |_: &str| Ok(false),
+        );
+        let text = format!("{:#}", result.expect_err("declined"));
+        assert!(
+            text.contains(
+                "the rule for claude is unchanged. To keep the rule and store the value, run \
+                 `min secret set claude` without rule flags."
+            ),
+            "{text}"
+        );
+        assert!(out.is_empty());
+        assert!(store.value("claude").is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), EXISTING);
+    }
+
     #[test]
     fn secret_set_shows_rule_change_and_asks() {
         let (_dir, proxy) = proxy();
@@ -3425,8 +3479,14 @@ attributes:
             text.contains("the rule for claude-code-oauth-token is unchanged"),
             "{text}"
         );
+        // A library name's rule is the library's, so the way to keep another
+        // rule is another name.
         assert!(
-            text.contains("`min secret set claude-code-oauth-token` without rule flags"),
+            text.contains(
+                "claude-code-oauth-token is a service of the library, so `min secret set \
+                 claude-code-oauth-token` always writes the library's rule. To keep your rule, \
+                 store the secret under another name."
+            ),
             "{text}"
         );
         assert!(out.is_empty());
