@@ -33,6 +33,65 @@ run="$support/run"
 new_user=0
 new_group=0
 
+# The service is serving when launchd's job has a process and that process
+# holds UDP 127.0.0.1:7656, with nobody but launchd beside it. "The job is
+# running" alone does not say so: when another program holds the port,
+# launchd still starts the job, with an unbound socket, and reports it
+# running for the few milliseconds it takes the program to fail its own
+# bind and exit (5 ms on the farm's Macs, gominimal/minfarm issue 212). The
+# port's holders are the kernel's word, and the job's pid is launchd's; a
+# name is neither, so no holder is judged by what it calls itself.
+#
+# The readers below take what launchctl and lsof print on standard input
+# and run no command, so packaging/macos/pkg/pkg_test.sh runs them, as they
+# are here, on output captured from macOS. It reads the lines between the
+# two markers.
+# --- readers: begin ---
+# The job's pid, from `launchctl print system/<label>`, when the job is
+# running. Only the job's own lines are read: they sit one tab in. A nested
+# section (sockets, coalitions) is indented further and has a `state` of
+# its own, which may come first.
+job_pid_from() {
+    awk '
+        /^\tstate = / && state == "" { state = substr($0, index($0, "=") + 2) }
+        /^\tpid = / && pid == "" { pid = $3 }
+        END { if (state == "running" && pid ~ /^[0-9]+$/) print pid }'
+}
+# The pids that hold exactly 127.0.0.1:7656, from `lsof -nP -iUDP:7656`, one
+# a line. A socket on another address, or one that only sends to the port
+# (its name is `<address>->127.0.0.1:7656`), is not a holder.
+port_pids_from() {
+    awk 'NR > 1 && $NF == "127.0.0.1:7656" { print $2 }' | sort -u
+}
+# Whether the job JOB serves the port, given HOLDERS (port_pids_from's
+# lines): it holds it, and nobody else does but launchd (pid 1, which keeps
+# the socket it hands the job).
+holders_serve() {
+    case "$1" in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "$2" | grep -qx "$1" || return 1
+    if printf '%s\n' "$2" | grep -vx -e "$1" -e 1 | grep -q .; then return 1; fi
+    return 0
+}
+# The first holder of UDP port 7656 that is neither launchd nor the job JOB,
+# as a person reads it, from `lsof -nP -iUDP:7656`: on 127.0.0.1, or on
+# every address (`*:7656`, IPv4 or IPv6), which can keep launchd from
+# binding 127.0.0.1:7656 at all.
+foreign_holder_from() {
+    awk -v job="$1" 'NR > 1 && ($NF == "127.0.0.1:7656" || $NF == "*:7656") && $2 != 1 && $2 != job { print $1 " (pid " $2 ", user " $3 ")"; exit }'
+}
+# --- readers: end ---
+job_pid() { launchctl print system/dev.gominimal.zone 2>/dev/null | job_pid_from; }
+port_pids() { /usr/sbin/lsof -nP -iUDP:7656 2>/dev/null | port_pids_from; }
+# Prints the serving process's pid, and succeeds, when the service is
+# serving; fails when it is not, or when the question could not be asked.
+serving() {
+    [ -S "$run/answerer.sock" ] || return 1
+    _pid="$(job_pid)"
+    _holders="$(port_pids)" || return 1
+    holders_serve "$_pid" "$_holders" || return 1
+    echo "$_pid"
+}
+
 # The preinstall stopped the two services and moved an earlier install's
 # program aside (Minimal.app.old). Should this script fail:
 # - on an upgrade, the earlier program goes back and the services start
@@ -65,8 +124,9 @@ restore() {
         # back only when the earlier service is seen running again, on the
         # port launchd holds for it.
         sleep 2
-        if launchctl print system/dev.gominimal.zone 2>/dev/null | grep -q 'state = running' \
-            && /usr/sbin/lsof -nP -iUDP:7656 2>/dev/null | awk 'NR > 1 && $3 != "root" && $3 != "'"$role"'" { bad = 1 } NR > 1 { held = 1 } END { exit (bad || !held) }'; then
+        # The same test as for a new install (serving(), above), but for the
+        # socket file, which an earlier release may not make.
+        if holders_serve "$(job_pid)" "$(port_pids)"; then
             printf 'nameserver 127.0.0.1\nport 7656\n' > /etc/resolver/min.internal
             chmod 0644 /etc/resolver/min.internal
         fi
@@ -320,39 +380,7 @@ else
     launchctl bootstrap system "$zone" \
         || { echo "minimal: launchd did not load the DNS service (if it is switched off in System Settings > General > Login Items, switch it on there and install again)" >&2; exit 1; }
 fi
-# The service is serving when launchd's job has a process and that process
-# holds UDP 127.0.0.1:7656, with nobody but launchd beside it. "The job is
-# running" alone does not say so: when another program holds the port,
-# launchd still starts the job, with an unbound socket, and reports it
-# running for the few milliseconds it takes the program to fail its own
-# bind and exit (5 ms on the farm's Macs, gominimal/minfarm issue 212). The
-# port's holders are the kernel's word, and the job's pid is launchd's; a
-# name is neither, so no holder is judged by what it calls itself.
-job_pid() {
-    launchctl print system/dev.gominimal.zone 2>/dev/null | awk '
-        $1 == "state" && $2 == "=" && state == "" { state = $3 }
-        $1 == "pid" && $2 == "=" && pid == "" { pid = $3 }
-        END { if (state == "running" && pid != "") print pid }'
-}
-# The pids that hold exactly 127.0.0.1:7656, one a line. A socket on another
-# address, or one that only sends to the port, is not a holder.
-port_pids() {
-    /usr/sbin/lsof -nP -iUDP:7656 2>/dev/null \
-        | awk 'NR > 1 && $NF == "127.0.0.1:7656" { print $2 }' | sort -u
-}
-# Prints the serving process's pid, and succeeds, when the service is
-# serving; fails when it is not, or when the question could not be asked.
-serving() {
-    [ -S "$run/answerer.sock" ] || return 1
-    _pid="$(job_pid)"
-    case "$_pid" in ''|*[!0-9]*) return 1 ;; esac
-    _holders="$(port_pids)" || return 1
-    printf '%s\n' "$_holders" | grep -qx "$_pid" || return 1
-    # Anyone else on the port but launchd (pid 1, which keeps the socket it
-    # hands the job): not ours to point every user at.
-    if printf '%s\n' "$_holders" | grep -vx -e "$_pid" -e 1 | grep -q .; then return 1; fi
-    echo "$_pid"
-}
+# 5a. Wait for the service to serve (serving(), defined at the top).
 i=0
 served=""
 while [ "$i" -lt 20 ]; do
@@ -376,8 +404,7 @@ if [ -z "$served" ]; then
     # it up.
     rm -f /etc/resolver/min.internal
     # A holder that is neither launchd nor the job's own process.
-    holder="$(/usr/sbin/lsof -nP -iUDP:7656 2>/dev/null \
-        | awk -v job="$(job_pid)" 'NR > 1 && $NF == "127.0.0.1:7656" && $2 != 1 && $2 != job { print $1 " (pid " $2 ", user " $3 ")"; exit }')"
+    holder="$(/usr/sbin/lsof -nP -iUDP:7656 2>/dev/null | foreign_holder_from "$(job_pid)")"
     if [ -n "$holder" ]; then
         echo "minimal: $holder holds UDP port 7656, which the DNS service for boxes answers on. Stop that program and install again: until then box names (<box>.min.internal) do not resolve" >&2
     else
