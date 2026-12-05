@@ -3,8 +3,9 @@
 //!
 //! Each entry has the hosts the service needs and at most one secret form:
 //! a stored secret's authorities and injection form, or the deep module
-//! whose sign-in the service uses. `min secret set <name> --service <name>`
-//! copies a stored-secret entry into the user's `[secret-store-rules]`.
+//! whose sign-in the service uses. `min secret set <name>`, for a name of a
+//! stored-secret entry, copies that entry into the user's
+//! `[secret-store-rules]`.
 //!
 //! The library has the trust of the `min` binary. Nothing reads it from a
 //! project, a loadout or a spec, and a change to an entry's hosts,
@@ -38,7 +39,7 @@ pub enum ServiceSecret {
 /// One entry of the Service Library.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Service {
-    /// The name `--service` and `uses` take.
+    /// The name that `min secret set` and `uses` take.
     pub name: &'static str,
     /// The service's un-credentialed hosts. A deep-module entry lists none
     /// of the module's own hosts: those are the module's (`bep::module`), and

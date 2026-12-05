@@ -1623,8 +1623,8 @@ impl std::fmt::Display for GrantNotDelivered {
                 f,
                 "Cannot create the box: the secret {grant} reads the item {item} from the \
                  host's secret store, and no rule in [secret-store-rules] in your config.toml \
-                 names that item. Run `min secret set {item} --service {item}` to store the \
-                 item and write its rule."
+                 names that item. Run `min secret set {item}` to store the item and write its \
+                 rule."
             ),
             Self::NoStoreRule { grant, item, table } => write!(
                 f,
@@ -1639,8 +1639,8 @@ impl std::fmt::Display for GrantNotDelivered {
                 f,
                 "Cannot create the box: the secret {grant} is the service {item}, and the \
                  rule for {item} in [secret-store-rules] in your config.toml registers other \
-                 hosts or another injection form than the service. Run `min secret set {item} \
-                 --service {item}` to replace the rule."
+                 hosts or another injection form than the service. Run `min secret set {item}` \
+                 to replace the rule."
             ),
             Self::StoreUnavailable {
                 grant,
@@ -1660,7 +1660,7 @@ impl std::fmt::Display for GrantNotDelivered {
                 f,
                 "Cannot create the box: the secret {grant} reads the item {item} from the \
                  host's secret store, and no secret named {item} is stored in {place}. Run \
-                 `min secret set {item} --service {item}`, then create the box again."
+                 `min secret set {item}`, then create the box again."
             ),
             Self::ItemNotStored {
                 grant,
@@ -1704,7 +1704,7 @@ impl std::fmt::Display for GrantNotDelivered {
 impl std::error::Error for GrantNotDelivered {}
 
 /// Whether `item` is the name of a Service Library entry whose secret is a
-/// stored value, so `min secret set <item> --service <item>` supplies it.
+/// stored value, so `min secret set <item>` supplies it.
 fn is_stored_service(item: &str) -> bool {
     use boxes::core::services::{ServiceSecret, service};
     service(item).is_some_and(|entry| matches!(entry.secret, ServiceSecret::Store { .. }))
@@ -9938,9 +9938,9 @@ mod tests {
             .unwrap_err();
         let refused = err.downcast_ref::<GrantNotDelivered>().expect("exit 3");
         assert!(
-            refused.to_string().contains(
-                "min secret set claude-code-oauth-token --service claude-code-oauth-token"
-            ),
+            refused
+                .to_string()
+                .contains("min secret set claude-code-oauth-token"),
             "{refused}"
         );
     }
@@ -10031,7 +10031,7 @@ mod tests {
                 boxes::core::bep::SESSION_SECRETS_TABLE,
             )
         };
-        let command = "`min secret set claude-code-oauth-token --service claude-code-oauth-token`";
+        let command = "`min secret set claude-code-oauth-token`";
         // No rule.
         let err = accept(
             &bep::store::MemorySecretStore::default(),

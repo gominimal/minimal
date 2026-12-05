@@ -743,7 +743,7 @@ After this ships, a developer on a stock install with no identity plane runs ses
 - **BOX-239** WHEN an entry is expanded THE SYSTEM SHALL accept in `network.uses` a list of names of the Service Library's services, and merge `uses` like the other `network` keys. The `uses` of a more specific layer is the whole list, and `uses = []` drops the list.
   tier:     T0
   verify:   cargo nextest run -p minimal network_uses_merges_as_a_network_key
-  <!-- gominimal/arch#209, Named services: the library is `boxes::core::services`, and BEP-079's `--service` copies its stored-secret entries into rules. -->
+  <!-- gominimal/arch#209, Named services: the library is `boxes::core::services`, and BEP-079's `min secret set <name>` copies the stored-secret entry of that name into a rule. -->
   - IF `network.uses` is not a list of names, or names a service that the library does not hold, THEN THE SYSTEM SHALL fail with exit 3, naming `network.uses`, the name and the library's services.
     tier:   T0
     verify: cargo nextest run -p mfile network_uses_names_library_services

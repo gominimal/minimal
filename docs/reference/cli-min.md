@@ -1320,7 +1320,6 @@ the store that holds the key.
 ```
 min secret set <ID>
 min secret set <ID> --authority <HOST[:PORT]>... (--header <NAME> [--prefix <TEXT>] | --basic-auth <FIELD>) [--yes]
-min secret set <ID> --service <NAME> [--yes]
 min secret list
 min secret rm <ID> [--yes]
 ```
@@ -1338,9 +1337,12 @@ proxy can send the value to, and the form it sends it in. Repeat `--authority` f
 text before it, such as `"Bearer "`. `--basic-auth user` or
 `--basic-auth password` sends it as that field of HTTP basic authentication.
 
-`--service <NAME>` writes the rule from an entry of the Service Library, which
-`min` holds. The rule is a copy, so a later change to the library
-does not change it. The entries are:
+When `<ID>` is the name of an entry of the Service Library, which `min` holds,
+`min secret set <ID>` writes the rule from that entry. The rule is a copy, so
+a later change to the library does not change it. Such a name takes no
+`--authority`, `--header`, `--prefix` or `--basic-auth`: the command refuses
+them with exit code 3, because the library sets the rule. Store a secret with
+a rule of your own under another name. The entries are:
 
 | Service | Variable | Authorities | Injection |
 |---|---|---|---|
@@ -1353,8 +1355,8 @@ does not change it. The entries are:
 `Variable` is the environment variable the provider's tools read the secret
 from. It tells apart the services that send a secret the same way.
 
-The two `anthropic-` services are two forms of one provider's credential, and
-both send it to `api.anthropic.com`. A token for a gateway that
+`anthropic-api-key` and `claude-code-oauth-token` are two forms of one
+provider's credential, and both send it to `api.anthropic.com`. A token for a gateway that
 `ANTHROPIC_BASE_URL` names has no service: write its rule with `--authority`
 for the gateway's host.
 
@@ -1362,7 +1364,7 @@ The library also has `github`, whose secret is your GitHub sign-in, read from
 `GH_TOKEN`, and whose hosts are those of the GitHub module. Its hosts also
 include `release-assets.githubusercontent.com`, where a release download from
 github.com redirects. The proxy does not send a secret to that host.
-`min secret set` refuses `--service github` and names `min auth login`.
+`min secret set github` refuses and names `min auth login`.
 
 These services give hosts only. They do not hold a secret.
 
