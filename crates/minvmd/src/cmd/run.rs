@@ -540,11 +540,6 @@ const MIRROR_SWITCH_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// forwarder answers are one status line and a short body.
 const MIRROR_SWITCH_MAX_ANSWER: usize = 16 * 1024;
 
-/// The body gvproxy's forwarder answers an expose with when it already
-/// holds a forward at the listener: the goal state holds.
-#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
-const SWITCH_ALREADY_BOUND: &str = "proxy already running";
-
 /// The body gvproxy's forwarder answers an unexpose with when it holds no
 /// forward at the listener: the goal state holds.
 #[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
@@ -558,7 +553,10 @@ const SWITCH_NOT_BOUND: &str = "proxy not found";
 /// Each bind goes through the egress gate's publish ledger at the node's
 /// switch address ([`crate::net::egress_gate::MirrorLedger`]), noted before
 /// the expose. So the gate tracks the connections the forward carries and
-/// admits the node's replies on them. An unbind closes the listener first,
+/// admits the node's replies on them. The switch's `proxy already running`
+/// answer counts as bound only when the ledger already held this bind, as
+/// in [`proxy_reclaim_publisher`]; otherwise the bind fails and its note
+/// goes. An unbind closes the listener first,
 /// then drops the note and resets the connections the gate tracked at that
 /// port, and no other port's.
 #[derive(Debug)]
@@ -592,7 +590,9 @@ impl crate::box_registry::MirrorBinder for SwitchMirrorBinder {
         );
         let result = match post_switch_forwarder(&self.switch_sock, "expose", &body) {
             Ok((status, _)) if (200..300).contains(&status) => Ok(()),
-            Ok((500, answer)) if answer.trim() == SWITCH_ALREADY_BOUND => Ok(()),
+            Ok((status, answer)) if crate::net::switch_already_bound(status, &answer) && !noted => {
+                Ok(())
+            }
             Ok((_, answer)) if answer.contains("address already in use") => {
                 Err(MirrorBindError::Occupied)
             }
@@ -600,13 +600,29 @@ impl crate::box_registry::MirrorBinder for SwitchMirrorBinder {
                 "the switch answered the expose with HTTP {status}: {:?}",
                 answer.trim()
             ))),
-            Err(error) => Err(MirrorBindError::Unanswered(format!(
+            Err(SwitchNoAnswer {
+                error,
+                written: true,
+            }) => Err(MirrorBindError::Unanswered(format!(
                 "the expose went unanswered: {error}"
             ))),
+            Err(SwitchNoAnswer {
+                error,
+                written: false,
+            }) if noted => Err(MirrorBindError::Failed(format!(
+                "the expose was not sent: {error}"
+            ))),
+            Err(SwitchNoAnswer {
+                error,
+                written: false,
+            }) => Err(MirrorBindError::Unanswered(format!(
+                "the expose was not sent, and an earlier one may have bound: {error}"
+            ))),
         };
-        // A note this bind made goes when the switch bound nothing. An
-        // unanswered expose may have bound, so its note stays for the
-        // mirror's retry or undo.
+        // A note this bind made goes when the switch bound nothing, and an
+        // expose that was not sent bound nothing. A written expose left
+        // unanswered may have bound, so its note stays for the mirror's
+        // retry or undo, and a note an earlier bind left stays with it.
         if noted
             && matches!(
                 result,
@@ -630,7 +646,7 @@ impl crate::box_registry::MirrorBinder for SwitchMirrorBinder {
                     answer.trim()
                 ));
             }
-            Err(error) => {
+            Err(SwitchNoAnswer { error, .. }) => {
                 return MirrorUnbind::Unanswered(format!("the unexpose went unanswered: {error}"));
             }
         }
@@ -644,6 +660,17 @@ impl crate::box_registry::MirrorBinder for SwitchMirrorBinder {
     }
 }
 
+/// A forwarder exchange with the switch that came to no answer: the error,
+/// and whether a byte of the request was written. `written` is `true` from
+/// the first write that takes a byte, so a write that fails part-way counts
+/// as written and one that fails before any byte does not.
+#[derive(Debug)]
+#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
+struct SwitchNoAnswer {
+    error: std::io::Error,
+    written: bool,
+}
+
 /// One forwarder exchange with the switch at `switch_sock`: `verb` posted
 /// with the JSON `body`, answered by a status and a body, bounded by
 /// [`MIRROR_SWITCH_TIMEOUT`] per read and write. Blocking: the node mirror
@@ -653,9 +680,49 @@ fn post_switch_forwarder(
     switch_sock: &std::path::Path,
     verb: &str,
     body: &str,
+) -> Result<(u16, String), SwitchNoAnswer> {
+    let mut switch = match std::os::unix::net::UnixStream::connect(switch_sock) {
+        Ok(switch) => switch,
+        Err(error) => {
+            return Err(SwitchNoAnswer {
+                error,
+                written: false,
+            });
+        }
+    };
+    let mut written = false;
+    switch_exchange(&mut switch, verb, body, &mut written)
+        .map_err(|error| SwitchNoAnswer { error, written })
+}
+
+/// Writes all of `bytes` as `write_all` does, retrying an interrupted
+/// write, and sets `written` once a write takes a byte. Not `write_all`:
+/// its error loses how much was written, and a write that took no byte bound
+/// nothing. Each write's outcome goes through the rule the gate's async
+/// writer shares ([`crate::net::count_switch_write`]).
+#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
+fn write_counting(
+    out: &mut impl std::io::Write,
+    bytes: &[u8],
+    written: &mut bool,
+) -> std::io::Result<()> {
+    let mut unsent = bytes;
+    while !unsent.is_empty() {
+        crate::net::count_switch_write(out.write(unsent), &mut unsent, written)?;
+    }
+    Ok(())
+}
+
+/// The exchange of [`post_switch_forwarder`] on a connected `switch`.
+/// `written` is set once a write takes a byte of the request.
+#[cfg_attr(not(minvmd_libkrun), allow(dead_code))]
+fn switch_exchange(
+    switch: &mut std::os::unix::net::UnixStream,
+    verb: &str,
+    body: &str,
+    written: &mut bool,
 ) -> std::io::Result<(u16, String)> {
-    use std::io::{Read as _, Write as _};
-    let mut switch = std::os::unix::net::UnixStream::connect(switch_sock)?;
+    use std::io::Read as _;
     switch.set_read_timeout(Some(MIRROR_SWITCH_TIMEOUT))?;
     switch.set_write_timeout(Some(MIRROR_SWITCH_TIMEOUT))?;
     let request = format!(
@@ -663,7 +730,7 @@ fn post_switch_forwarder(
          Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    switch.write_all(request.as_bytes())?;
+    write_counting(switch, request.as_bytes(), written)?;
     let mut answer = Vec::with_capacity(256);
     let mut chunk = [0u8; 1024];
     loop {
@@ -3346,12 +3413,21 @@ pub(crate) fn proxy_reclaim_publisher(
         );
         let result = match post_switch_forwarder(&switch_sock, "expose", &body) {
             Ok((status, _)) if (200..300).contains(&status) => Ok(()),
-            Ok((500, answer)) if answer.trim() == SWITCH_ALREADY_BOUND && !noted => Ok(()),
+            Ok((status, answer)) if crate::net::switch_already_bound(status, &answer) && !noted => {
+                Ok(())
+            }
             Ok((status, answer)) => Err(format!(
                 "the switch answered the expose with HTTP {status}: {:?}",
                 answer.trim()
             )),
-            Err(error) => Err(format!("the expose went unanswered: {error}")),
+            Err(SwitchNoAnswer {
+                error,
+                written: true,
+            }) => Err(format!("the expose went unanswered: {error}")),
+            Err(SwitchNoAnswer {
+                error,
+                written: false,
+            }) => Err(format!("the expose was not sent: {error}")),
         };
         if noted && result.is_err() {
             ledger.forget_bind(listener, preferred, node);
@@ -4136,6 +4212,104 @@ fn await_publish_report(
 
 #[cfg(test)]
 mod tests {
+    /// A writer that refuses its first write as interrupted, then takes at
+    /// most three bytes a call.
+    struct Hiccup {
+        interrupted: bool,
+        got: Vec<u8>,
+    }
+
+    impl std::io::Write for Hiccup {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            let took = bytes.len().min(3);
+            self.got
+                .extend_from_slice(bytes.get(..took).unwrap_or_default());
+            Ok(took)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_interrupted_write_is_retried_and_the_request_goes_whole() {
+        let mut out = Hiccup {
+            interrupted: false,
+            got: Vec::new(),
+        };
+        let mut written = false;
+        super::write_counting(&mut out, b"POST /x", &mut written)
+            .expect("an interrupted write is retried");
+        assert_eq!(out.got, b"POST /x");
+        assert!(written);
+    }
+
+    /// A writer that takes at most `takes` bytes in all, then answers every
+    /// write with `then`: an error of that kind, or `None` for a write that
+    /// takes no byte.
+    struct Breaks {
+        takes: usize,
+        then: Option<std::io::ErrorKind>,
+        got: Vec<u8>,
+    }
+
+    impl std::io::Write for Breaks {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.takes == 0 {
+                return self.then.map_or(Ok(0), |kind| Err(kind.into()));
+            }
+            let took = bytes.len().min(self.takes);
+            self.takes -= took;
+            self.got
+                .extend_from_slice(bytes.get(..took).unwrap_or_default());
+            Ok(took)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A request counts as written from the first write that takes a byte:
+    /// a first write that fails, or takes no byte, leaves it unwritten, and a
+    /// write that fails part-way leaves it written.
+    #[test]
+    fn a_request_counts_as_written_only_once_a_write_takes_a_byte() {
+        for (then, kind) in [
+            (
+                Some(std::io::ErrorKind::BrokenPipe),
+                std::io::ErrorKind::BrokenPipe,
+            ),
+            (None, std::io::ErrorKind::WriteZero),
+        ] {
+            let mut out = Breaks {
+                takes: 0,
+                then,
+                got: Vec::new(),
+            };
+            let mut written = false;
+            let error = super::write_counting(&mut out, b"POST /x", &mut written)
+                .expect_err("the first write took no byte");
+            assert_eq!(error.kind(), kind);
+            assert!(!written, "a request no write took a byte of is not written");
+            assert!(out.got.is_empty());
+        }
+        let mut out = Breaks {
+            takes: 3,
+            then: Some(std::io::ErrorKind::BrokenPipe),
+            got: Vec::new(),
+        };
+        let mut written = false;
+        let error = super::write_counting(&mut out, b"POST /x", &mut written)
+            .expect_err("the write failed part-way");
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert!(written, "a write that fails part-way counts as written");
+        assert_eq!(out.got, b"POS");
+    }
+
     // BEP-043: the daemon's start path sends a live box's revocation to the
     // proxy's control socket under the home directory.
     #[test]
@@ -6338,7 +6512,8 @@ mod tests {
 
     /// A stand-in switch: answers each forwarder request on `sock` with the
     /// next of `answers` (status, body), and sends every request it read,
-    /// head and body, on the returned channel.
+    /// head and body, on the returned channel. A status of `0` is no answer
+    /// at all: the request is read and the connection closed.
     fn fake_switch(
         sock: &std::path::Path,
         answers: Vec<(u16, &'static str)>,
@@ -6371,6 +6546,9 @@ mod tests {
                 }
                 sent.send(String::from_utf8_lossy(&request).into_owned())
                     .expect("send the request");
+                if status == 0 {
+                    continue;
+                }
                 let answer = format!(
                     "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
@@ -6450,6 +6628,135 @@ mod tests {
             None,
             "the unbind drops the note"
         );
+    }
+
+    // NET-138: the switch's answer for a listener it already holds counts as
+    // bound only when the ledger already held this bind. A bind that made its
+    // note fails on that answer and drops the note; the retry of a bind whose
+    // expose was written and went unanswered, whose note stayed, takes it as
+    // bound. An expose that was not sent (the connect fails) drops a note it
+    // made, and keeps a note an earlier bind left.
+    #[test]
+    fn switch_mirror_binder_takes_already_running_only_for_a_bind_it_noted_before() {
+        use crate::box_registry::{MirrorBindError, MirrorBinder as _};
+        const HELD: (u16, &str) = (500, "proxy already running for tcp on 127.0.64.9:8080\n");
+        const NO_ANSWER: (u16, &str) = (0, "");
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let sock = dir.path().join("switch.sock");
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let _entered = runtime.enter();
+        let registry = crate::box_registry::BoxRegistry::new(switch::DEFAULT_SUBNET);
+        let node = std::net::Ipv4Addr::new(192, 168, 127, 2);
+        let binder = super::SwitchMirrorBinder {
+            switch_sock: sock.clone(),
+            node,
+            table: registry.table(),
+        };
+        // The same binder with no switch at its socket: every connect fails.
+        let unreachable = super::SwitchMirrorBinder {
+            switch_sock: dir.path().join("nothing.sock"),
+            node,
+            table: registry.table(),
+        };
+        let ledger =
+            crate::net::egress_gate::TestMirrorLedger::attach(&registry.table(), sock.clone());
+        let fresh = std::net::Ipv4Addr::new(127, 0, 64, 9);
+        let retried = std::net::Ipv4Addr::new(127, 0, 64, 10);
+        let unsent = std::net::Ipv4Addr::new(127, 0, 64, 11);
+        let kept = std::net::Ipv4Addr::new(127, 0, 64, 12);
+        let requests = fake_switch(&sock, vec![HELD, NO_ANSWER, HELD, HELD, NO_ANSWER, HELD]);
+
+        assert!(
+            matches!(binder.bind(fresh, 8080), Err(MirrorBindError::Failed(_))),
+            "a listener the switch holds for a forward the ledger did not hold is not this bind"
+        );
+        requests.recv().expect("the first expose");
+        assert_eq!(
+            ledger.dials(fresh, 8080),
+            None,
+            "the failed bind drops the note it made"
+        );
+
+        // Written, then unanswered: the note stays, and the retry is bound.
+        assert!(matches!(
+            binder.bind(retried, 8080),
+            Err(MirrorBindError::Unanswered(_))
+        ));
+        requests.recv().expect("the unanswered expose");
+        assert_eq!(ledger.dials(retried, 8080), Some(node));
+        assert_eq!(
+            binder.bind(retried, 8080),
+            Ok(()),
+            "the retry of an unanswered bind finds its forward in place"
+        );
+        requests.recv().expect("the retried expose");
+        assert_eq!(ledger.dials(retried, 8080), Some(node));
+
+        // Not sent: the note it made goes, and a later answer that the switch
+        // holds the listener is not this bind.
+        assert!(matches!(
+            unreachable.bind(unsent, 8080),
+            Err(MirrorBindError::Failed(_))
+        ));
+        assert_eq!(ledger.dials(unsent, 8080), None);
+        assert!(matches!(
+            binder.bind(unsent, 8080),
+            Err(MirrorBindError::Failed(_))
+        ));
+        requests.recv().expect("the expose after the unsent one");
+        assert_eq!(ledger.dials(unsent, 8080), None);
+
+        // Written and unanswered, then not sent: the note stays through the
+        // unsent try, and the next answer that the switch holds it is bound.
+        assert!(matches!(
+            binder.bind(kept, 8080),
+            Err(MirrorBindError::Unanswered(_))
+        ));
+        requests.recv().expect("the unanswered expose");
+        assert!(matches!(
+            unreachable.bind(kept, 8080),
+            Err(MirrorBindError::Unanswered(_))
+        ));
+        assert_eq!(ledger.dials(kept, 8080), Some(node));
+        assert_eq!(binder.bind(kept, 8080), Ok(()));
+        requests.recv().expect("the expose after the unsent one");
+        assert_eq!(ledger.dials(kept, 8080), Some(node));
+    }
+
+    // NET-138: the reclaim publisher's error says whether its expose was
+    // sent. A connect that fails sent nothing; an expose the switch read and
+    // left unanswered went unanswered. Either way the note it made goes.
+    #[test]
+    fn a_reclaim_publish_says_whether_its_expose_was_sent() {
+        const NO_ANSWER: (u16, &str) = (0, "");
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let sock = dir.path().join("switch.sock");
+        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+        let _entered = runtime.enter();
+        let registry = crate::box_registry::BoxRegistry::new(switch::DEFAULT_SUBNET);
+        let node = std::net::Ipv4Addr::new(192, 168, 127, 2);
+        let ledger =
+            crate::net::egress_gate::TestMirrorLedger::attach(&registry.table(), sock.clone());
+        let listener = std::net::Ipv4Addr::LOCALHOST;
+
+        let mut unreachable =
+            super::proxy_reclaim_publisher(dir.path().join("nothing.sock"), node, registry.table());
+        let error = unreachable(18080, 28080).expect_err("no switch answers");
+        assert!(
+            error.starts_with("the expose was not sent: "),
+            "a connect that fails is not sent: {error}"
+        );
+        assert_eq!(ledger.dials(listener, 18080), None);
+
+        let requests = fake_switch(&sock, vec![NO_ANSWER]);
+        let mut publish = super::proxy_reclaim_publisher(sock.clone(), node, registry.table());
+        let error = publish(18080, 28080).expect_err("the switch left it unanswered");
+        requests.recv().expect("the expose");
+        assert!(
+            error.starts_with("the expose went unanswered: "),
+            "an expose the switch read went unanswered: {error}"
+        );
+        assert_eq!(ledger.dials(listener, 18080), None);
     }
 
     // NET-138: the upkeep opens the node's mirror only while the whole-range
