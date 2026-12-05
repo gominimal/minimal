@@ -944,6 +944,16 @@ mod tests {
         let (_, hints) = settled(&with_profile, IN_GRACE).expect("inside grace");
         assert_eq!(hints, std::slice::from_ref(&legacy));
 
+        // From the refusing release on, a `profile` under `[defaults]` is
+        // still no legacy spelling: the legacy pass leaves it in place, so
+        // the expansion's "Profiles were removed" hint is the one the user
+        // reads, never a legacy refusal that points at `[defaults.task]`.
+        let only_profile = "[defaults]\nprofile = \"old\"\n";
+        let mut at_refusal = doc(only_profile);
+        let found = canonicalize(&mut at_refusal, "0.9.0").expect("not refused at 0.9.0");
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(at_refusal["defaults"]["profile"].as_str(), Some("old"));
+
         // The loaded file gives the task its state key from either spelling.
         let (file, hints) = settled(src, IN_GRACE).expect("inside grace");
         assert_eq!(hints, [legacy]);
