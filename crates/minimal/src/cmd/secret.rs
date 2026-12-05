@@ -3279,6 +3279,22 @@ attributes:
         .expect_err("a library name takes no rule flags");
         assert!(conflict.downcast_ref::<SecretRuleConflict>().is_some());
         assert_eq!(SecretRuleConflict::EXIT_CODE, 3);
+        // A rule given with a sign-in name or a hosts-only name is the rule
+        // conflict too, whatever the entry's secret.
+        for name in ["github", "claude-code"] {
+            let err = refuse_set_args(&set_args(&[
+                name,
+                "--authority",
+                "api.example.com",
+                "--header",
+                "X-Key",
+            ]))
+            .expect_err("a library name takes no rule");
+            assert!(
+                err.downcast_ref::<SecretRuleConflict>().is_some(),
+                "{name}: {err:#}"
+            );
+        }
         assert!(store.value("anthropic-api-key").is_none());
         assert!(!path.exists());
 
