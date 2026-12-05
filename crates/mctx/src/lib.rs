@@ -2530,7 +2530,15 @@ mod tests {
             .checkout_branch(&repo, "main")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("repository on this machine"), "{err}");
+        assert!(
+            err.contains("only from an https, http, ssh or git URL"),
+            "{err}"
+        );
+        // Worded as the graph's own report words it, not as a Rust struct.
+        assert!(
+            err.starts_with(&format!("the upstream or sideload '{repo}' is refused: ")),
+            "{err}"
+        );
 
         // Unconfined, the clone is tried, and fails for its own reason.
         let host = context_naming_fakepkgs(
@@ -2545,7 +2553,7 @@ mod tests {
             .checkout_branch(&repo, "main")
             .unwrap_err()
             .to_string();
-        assert!(!err.contains("repository on this machine"), "{err}");
+        assert!(!err.contains("only from an https"), "{err}");
     }
 
     /// inbox#1245: a context confined to a box's workspace refuses to edit a

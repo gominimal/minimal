@@ -2188,7 +2188,7 @@ async fn compose_refuses_an_upstream_repository_on_this_machine() {
 
     let msg = err.to_string();
     assert!(
-        msg.contains(&repo) && msg.contains("repository on this machine"),
+        msg.contains(&repo) && msg.contains("only from an https, http, ssh or git URL"),
         "the refusal names the link and why, got {msg:?}"
     );
     // The daemon's checkouts live under its state or cache directory.

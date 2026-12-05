@@ -110,6 +110,16 @@ impl Error {
         }
     }
 
+    /// [`Error::report_to`]'s text with no colour and no leading `Error: `,
+    /// for a caller that carries the error on as a message of its own.
+    pub fn message(&self) -> String {
+        let mut buf = codespan_reporting::term::termcolor::Buffer::no_color();
+        self.report_to(&mut buf);
+        let text = String::from_utf8_lossy(buf.as_slice());
+        let text = text.trim_end();
+        text.strip_prefix("Error: ").unwrap_or(text).to_string()
+    }
+
     /// Writes a human-friendly representation of the error to standard out.
     pub fn report_to_stderr(&self) {
         common::report_to_stderr(|w| self.report_to(w));
@@ -219,7 +229,7 @@ pub use graph::Graph;
 
 mod confine;
 mod loader;
-pub use confine::{BoxScope, LocalLinks, is_local_remote};
+pub use confine::{BoxScope, LocalLinks};
 pub use loader::{ChainLoader, LayerCache, LayerCacheDir, SourceProvider};
 
 pub mod wire;

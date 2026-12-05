@@ -483,9 +483,9 @@ impl<'lc, SP: SourceProvider, LC: LayerCache> ChainLoader<'lc, SP, LC> {
     }
 
     /// Loads a single layer from the given origin, using the cache where possible.
-    /// `declared_in` is the directory of the layer that names `upstream`
-    /// (`None` for the leaf). Gives back the layer and the directory it was
-    /// read from.
+    /// `declared_in` is the bound the layer that names `upstream` was read
+    /// beneath (`None` for the leaf). Gives back the layer and its own bound
+    /// (for a load not made for a box, the directory it was read from).
     fn load_layer(
         &mut self,
         upstream: &Upstream,
@@ -500,6 +500,11 @@ impl<'lc, SP: SourceProvider, LC: LayerCache> ChainLoader<'lc, SP, LC> {
         };
         let origin = link.as_spec_origin().unwrap();
         let src_path = self.resolve_source(&origin)?;
+        // The directory the daemon trusts that this layer is read beneath.
+        let bound = match &self.scope {
+            Some(scope) => scope.bound_for(&link, &src_path, declared_in),
+            None => src_path.clone(),
+        };
         let load_opts = LoadOptions {
             minimal_lib_path: self.minimal_lib_path.clone(),
             from: origin.clone(),
@@ -513,17 +518,17 @@ impl<'lc, SP: SourceProvider, LC: LayerCache> ChainLoader<'lc, SP, LC> {
             .get(&load_opts)
             .map_err(|e| Error::Fetch(format!("layer-cache fetch: {:?}", e)))?
         {
-            Ok((layer, src_path))
+            Ok((layer, bound))
         } else {
             let layer = match &self.scope {
-                Some(scope) => Layer::new_within(scope.bound_for(&src_path), &src_path, &load_opts),
+                Some(_) => Layer::new_within(&bound, &src_path, &load_opts),
                 None => Layer::new(&src_path, &load_opts),
             }
             .map_err(Error::Decode)?;
             if let Err(e) = self.lc.insert(load_opts, &layer) {
                 tracing::warn!("Failed to cache layer for origin {:?}: {:?}", origin, e);
             }
-            Ok((layer, src_path))
+            Ok((layer, bound))
         }
     }
 
@@ -570,7 +575,7 @@ impl<'lc, SP: SourceProvider, LC: LayerCache> ChainLoader<'lc, SP, LC> {
     pub fn load_chain(&mut self, leaf: LinkConfig) -> Result<Graph, Error> {
         let mut layers = Vec::with_capacity(6);
         let mut cursor = Some(Upstream::from_link(leaf));
-        // The directory of the layer that named `cursor` and its sideloads.
+        // The bound of the layer that named `cursor` and its sideloads.
         let mut declared_in: Option<PathBuf> = None;
 
         while let Some(upstream) = cursor.take() {
@@ -585,8 +590,8 @@ impl<'lc, SP: SourceProvider, LC: LayerCache> ChainLoader<'lc, SP, LC> {
                 layers.push(layer);
             }
 
-            let (layer, src_path) = self.load_layer(&upstream, None, declared_in.as_deref())?;
-            declared_in = Some(src_path);
+            let (layer, bound) = self.load_layer(&upstream, None, declared_in.as_deref())?;
+            declared_in = Some(bound);
             cursor = Self::next_upstream(&layer, &upstream.link.as_spec_origin().unwrap())?;
             layers.push(layer);
         }
@@ -1758,7 +1763,10 @@ mod tests {
         let (link, reason) = assert_link_refused(load_for_box(&mut sp, &ws));
 
         assert_eq!(link, "/srv/repos/pkgs");
-        assert!(reason.contains("repository on this machine"), "{reason}");
+        assert!(
+            reason.contains("only from an https, http, ssh or git URL"),
+            "{reason}"
+        );
         let host = load_on_host(&mut sp, &ws).unwrap();
         assert_eq!(package_names(&host), vec!["outside-only", "mine"]);
     }
@@ -1832,7 +1840,91 @@ mod tests {
                 .to_string()
         );
         assert!(!reason.contains(&checkout_path), "{reason}");
-        assert!(reason.contains("only inside the project"), "{reason}");
+        assert!(reason.contains("`..`"), "{reason}");
+        assert!(reason.contains("only inside that repository"), "{reason}");
+    }
+
+    /// A checkout whose layer names a directory in its own repository.
+    /// `extras` holds the package `extra-pkg`.
+    fn workspace_on_a_checkout_naming(
+        dir: &str,
+    ) -> (TempDir, PathBuf, PathBuf, SourceProviderFake) {
+        let (tmp, ws, _) = workspace_beside_a_layer();
+        let remote = LinkConfig::Git {
+            repo: "https://example.com/pkgs.git".to_string(),
+            branch: None,
+            locked_commit: Some("abc123".to_string()),
+        };
+        std::fs::write(
+            ws.join(MFILE_NAME),
+            "[upstream]\nrepo = \"https://example.com/pkgs.git\"\nlocked_commit = \"abc123\"\n",
+        )
+        .unwrap();
+        let checkout = TempDir::new().unwrap();
+        write_package(checkout.path(), "upstream-pkg");
+        std::fs::create_dir(checkout.path().join("extras")).unwrap();
+        write_package(&checkout.path().join("extras"), "extra-pkg");
+        std::fs::write(
+            checkout.path().join(MFILE_NAME),
+            format!("[upstream]\ndir = {dir:?}\n"),
+        )
+        .unwrap();
+        let checkout_path = checkout.path().to_path_buf();
+        let sp = SourceProviderFake(HashMap::from_iter([(remote, checkout)]));
+        (tmp, ws, checkout_path, sp)
+    }
+
+    /// A checkout's layer that names a directory in its own repository is
+    /// followed beneath the checkout, `..` that stays inside it included.
+    #[test]
+    fn box_chain_follows_a_dir_in_the_upstream_repository() {
+        for dir in ["extras", ".minimal/../extras"] {
+            let (_tmp, ws, _checkout, mut sp) = workspace_on_a_checkout_naming(dir);
+
+            let graph = load_for_box(&mut sp, &ws)
+                .unwrap_or_else(|e| panic!("{dir}: a dir in the repository loads: {e:?}"));
+
+            assert_eq!(
+                package_names(&graph),
+                vec!["extra-pkg", "upstream-pkg", "mine"],
+                "{dir}"
+            );
+        }
+    }
+
+    /// A directory in the checkout that is a symlink out of it is refused,
+    /// naming the directory as the layer wrote it and that the repository
+    /// must change. On the host the same chain follows the link (the
+    /// negative control).
+    #[test]
+    fn box_chain_refuses_a_dir_in_the_upstream_repository_that_is_a_symlink() {
+        let (_tmp, ws, checkout, mut sp) = workspace_on_a_checkout_naming("linked");
+        let outside = ws.parent().unwrap().join("outside");
+        std::os::unix::fs::symlink(&outside, checkout.join("linked")).unwrap();
+
+        let (link, reason) = assert_link_refused(load_for_box(&mut sp, &ws));
+
+        assert_eq!(link, "linked");
+        assert!(reason.contains("symlink"), "{reason}");
+        assert!(reason.contains("The repository must"), "{reason}");
+        assert!(
+            !reason.contains(&checkout.display().to_string()),
+            "{reason}"
+        );
+        let host = load_on_host(&mut sp, &ws).unwrap();
+        assert!(package_names(&host).contains(&"outside-only".to_string()));
+    }
+
+    /// An absolute `dir` in a checkout's layer, outside the checkout, is
+    /// refused as written, saying the repository must change.
+    #[test]
+    fn box_chain_refuses_an_absolute_dir_outside_the_upstream_repository() {
+        let (_tmp, ws, _checkout, mut sp) = workspace_on_a_checkout_naming("/srv/pkgs");
+
+        let (link, reason) = assert_link_refused(load_for_box(&mut sp, &ws));
+
+        assert_eq!(link, "/srv/pkgs");
+        assert!(reason.contains("only inside that repository"), "{reason}");
     }
 
     /// The leaf's own `minimal.toml` is read beneath the workspace too: one

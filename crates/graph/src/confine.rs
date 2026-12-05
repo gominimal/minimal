@@ -3,7 +3,8 @@
 //! The daemon loads a box's package graph from the box's workspace, which the
 //! box controls, and from every link its layers name: `[upstream]` and each
 //! sideload. A link to a directory on the daemon's machine is followed only
-//! beneath the workspace, and a link to a repository git reaches without the
+//! beneath the workspace, or, when a repository's layer names it, beneath
+//! that repository's checkout. A link to a repository git reaches without the
 //! network (a path, `file://`, or a remote helper such as `ext::`) is
 //! refused, since cloning one reads whatever that repository leads to (its
 //! object alternates, a `.git` file naming another directory). A repository
@@ -38,6 +39,14 @@ pub struct BoxScope {
     local_links: LocalLinks,
 }
 
+/// Where a `dir` link is followed: the box's own project, or the checkout of
+/// the repository whose layer names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Within {
+    Project,
+    Repository,
+}
+
 impl BoxScope {
     /// A load for the box whose workspace is `root`, a directory the daemon
     /// made and trusts.
@@ -45,16 +54,10 @@ impl BoxScope {
         Self { root, local_links }
     }
 
-    /// The box's workspace.
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     /// Refuses `link` unless the box may follow it: a directory beneath the
     /// workspace once its `..` is resolved by name, reached through no
-    /// symlink, or a repository
-    /// by a network URL. The refusal names the link as the layer wrote it
-    /// and why, and reads nothing at the place it names.
+    /// symlink, or a repository by a network URL. The refusal names the link
+    /// as the layer wrote it and why, and reads nothing at the place it names.
     pub fn check_link(&self, link: &LinkConfig) -> Result<(), Error> {
         self.resolve_link(link).map(|_| ())
     }
@@ -62,16 +65,19 @@ impl BoxScope {
     /// [`Self::check_link`], giving back the link the load follows: a
     /// directory beneath the workspace with its `..` resolved by name
     /// (`.minimal/../pkgs` is `pkgs`), and any other link as it is.
-    pub fn resolve_link(&self, link: &LinkConfig) -> Result<LinkConfig, Error> {
+    fn resolve_link(&self, link: &LinkConfig) -> Result<LinkConfig, Error> {
         self.resolve_link_from(link, None)
     }
 
-    /// [`Self::resolve_link`] for a link named by the layer read from
-    /// `declared_in` (a checkout, or a directory the scope followed): a
-    /// relative `dir` was joined onto that layer's directory when its file
-    /// was read, and a refusal shows it relative to that directory again, as
-    /// the layer wrote it, rather than the daemon's own path to the layer.
-    pub fn resolve_link_from(
+    /// [`Self::resolve_link`] for a link named by a layer read beneath
+    /// `declared_in`, the bound [`Self::bound_for`] gave that layer. When
+    /// that bound is a repository's checkout, a `dir` the layer names is
+    /// followed beneath the checkout as a `dir` in the project is beneath
+    /// the workspace: `..` resolved by name and no symlink on the way. A
+    /// relative `dir` was joined onto the declaring file's directory when the
+    /// file was read, so a refusal shows it relative to the checkout, never
+    /// by the daemon's path to it.
+    pub(crate) fn resolve_link_from(
         &self,
         link: &LinkConfig,
         declared_in: Option<&Path>,
@@ -90,41 +96,54 @@ impl BoxScope {
         }
     }
 
-    /// The trusted directory a layer at `dir` (resolved from a link this
-    /// scope accepted) is read beneath: the workspace for a directory in it,
-    /// else `dir` itself (a checkout the daemon made, or a directory the
-    /// scope follows).
-    pub fn bound_for<'a>(&'a self, dir: &'a Path) -> &'a Path {
-        if dir.starts_with(&self.root) {
-            &self.root
-        } else {
-            dir
+    /// The trusted directory the layer at `src` is read beneath
+    /// ([`decode::Layer::new_within`]). `link` is the link this scope
+    /// resolved to `src`, and `declared_in` the bound of the layer that named
+    /// it. A layer in the workspace is read beneath the workspace, a
+    /// directory in a repository's checkout beneath that checkout, and any
+    /// other layer (a checkout, or a directory the scope follows) beneath
+    /// itself.
+    pub(crate) fn bound_for(
+        &self,
+        link: &LinkConfig,
+        src: &Path,
+        declared_in: Option<&Path>,
+    ) -> PathBuf {
+        if src.starts_with(&self.root) {
+            return self.root.clone();
+        }
+        match (link, declared_in) {
+            (LinkConfig::Dir { .. }, Some(bound)) if src.starts_with(bound) => bound.to_path_buf(),
+            _ => src.to_path_buf(),
         }
     }
 
     fn resolve_dir(&self, dir: &str, declared_in: Option<&Path>) -> Result<PathBuf, Error> {
         let path = Path::new(dir);
-        let refuse = |shown: &Path, reason: &str| Error::LinkRefused {
+        let refuse = |shown: &Path, reason: String| Error::LinkRefused {
             link: shown.display().to_string(),
-            reason: reason.to_string(),
+            reason,
         };
+        // The checkout of the repository whose layer names this link, if the
+        // layer comes from one.
+        let checkout =
+            declared_in.filter(|b| !b.as_os_str().is_empty() && !b.starts_with(&self.root));
         // A relative `dir` was joined onto the declaring file's directory
-        // when the file was read: show it under the workspace, or under the
-        // layer outside it that declared it, never by the daemon's path to
-        // that layer.
-        let Ok(rel) = path.strip_prefix(&self.root) else {
-            let shown = declared_in
-                .filter(|layer| !layer.as_os_str().is_empty())
-                .and_then(|layer| path.strip_prefix(layer).ok())
-                .unwrap_or(path);
-            return Err(refuse(
-                shown,
-                "a session follows an upstream or sideload directory only inside the \
-                 project; move it into the project, or name the layer by its repository URL",
-            ));
+        // when the file was read: show it under the workspace or the
+        // checkout, never by the daemon's path to either.
+        let (base, within, rel) = if let Ok(rel) = path.strip_prefix(&self.root) {
+            (self.root.as_path(), Within::Project, rel)
+        } else if let Some(checkout) = checkout
+            && let Ok(rel) = path.strip_prefix(checkout)
+        {
+            (checkout, Within::Repository, rel)
+        } else if checkout.is_some() {
+            return Err(refuse(path, outside_reason(Within::Repository)));
+        } else {
+            return Err(refuse(path, outside_reason(Within::Project)));
         };
         // `..` is resolved by name, against the directories written before
-        // it, and may not climb above the workspace. Every directory of the
+        // it, and may not climb above the base. Every directory of the
         // result is then checked for a symlink, and the load reads the
         // result, so no name the kernel resolves differently is followed.
         let mut normal = PathBuf::new();
@@ -136,22 +155,20 @@ impl BoxScope {
                 _ => {
                     return Err(refuse(
                         rel,
-                        "it leads out of the project through `..`, and a session follows an \
-                         upstream or sideload directory only inside the project",
+                        format!(
+                            "it leads out through `..`. {}",
+                            capitalized(&outside_reason(within))
+                        ),
                     ));
                 }
             }
         }
-        let mut at = self.root.clone();
+        let mut at = base.to_path_buf();
         for component in normal.components() {
             at.push(component);
             match std::fs::symlink_metadata(&at) {
                 Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(refuse(
-                        &normal,
-                        "a directory on its way is a symlink, which a session does not \
-                         follow; replace the link with the directory itself",
-                    ));
+                    return Err(refuse(&normal, symlink_reason(within)));
                 }
                 Ok(_) => {}
                 // A directory that does not exist has nothing to read; the
@@ -160,9 +177,46 @@ impl BoxScope {
             }
         }
         if normal.as_os_str().is_empty() {
-            return Ok(self.root.clone());
+            return Ok(base.to_path_buf());
         }
-        Ok(self.root.join(normal))
+        Ok(base.join(normal))
+    }
+}
+
+/// Why a `dir` that leaves the project, or the repository whose layer names
+/// it, is refused, and what the person reading it can do.
+fn outside_reason(within: Within) -> String {
+    match within {
+        Within::Project => "a session follows an upstream or sideload directory only inside the \
+                            project. Move the directory into the project, or name the layer by \
+                            its repository URL."
+            .to_string(),
+        Within::Repository => "a session follows a directory that a repository's layer names \
+                               only inside that repository. The repository must change to name \
+                               a directory inside it."
+            .to_string(),
+    }
+}
+
+/// `reason` as a sentence of its own, its first letter a capital.
+fn capitalized(reason: &str) -> String {
+    let mut chars = reason.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// Why a `dir` reached through a symlink is refused.
+fn symlink_reason(within: Within) -> String {
+    match within {
+        Within::Project => "a directory on its way is a symlink. A session does not follow a \
+                            symlink here. Replace the link with the directory itself."
+            .to_string(),
+        Within::Repository => "a directory on its way is a symlink. A session does not follow a \
+                               symlink here. The repository must replace the link with the \
+                               directory itself."
+            .to_string(),
     }
 }
 
@@ -170,8 +224,8 @@ fn check_remote(repo: &str) -> Result<(), Error> {
     if is_local_remote(repo) {
         return Err(Error::LinkRefused {
             link: decode::without_credentials(repo),
-            reason: "it names a repository on this machine, which a session does not clone; \
-                     name the repository by a network URL (https, ssh or git)"
+            reason: "a session clones a repository only from an https, http, ssh or git URL. \
+                     Name the repository by such a URL."
                 .to_string(),
         });
     }
@@ -184,7 +238,7 @@ fn check_remote(repo: &str) -> Result<(), Error> {
 /// `<scheme>://...` by its scheme, `<transport>::<address>` as a remote
 /// helper, `[user@]host:path` (a colon before any slash) as ssh, and
 /// anything else as a local path.
-pub fn is_local_remote(url: &str) -> bool {
+fn is_local_remote(url: &str) -> bool {
     if let Some((scheme, _)) = url.split_once("://") {
         return !matches!(
             scheme.to_ascii_lowercase().as_str(),
@@ -386,10 +440,72 @@ mod tests {
                 .unwrap_err(),
         );
         assert_eq!(link, "file:///srv/pkgs");
-        assert!(reason.contains("repository on this machine"), "{reason}");
+        assert!(
+            reason.contains("only from an https, http, ssh or git URL"),
+            "{reason}"
+        );
         scope(ws.path())
             .check_link(&git("https://github.com/gominimal/pkgs"))
             .unwrap();
+    }
+
+    /// A `dir` named by a layer read beneath a repository's checkout is
+    /// followed beneath that checkout, and the layer it leads to is read
+    /// beneath the checkout too.
+    #[test]
+    fn a_directory_in_the_declaring_repository_is_followed() {
+        let ws = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(checkout.path().join("extras")).unwrap();
+        let link = dir(&checkout.path().join(".minimal").join("..").join("extras"));
+
+        let resolved = scope(ws.path())
+            .resolve_link_from(&link, Some(checkout.path()))
+            .unwrap();
+
+        let extras = checkout.path().join("extras");
+        assert_eq!(resolved, dir(&extras));
+        assert_eq!(
+            scope(ws.path()).bound_for(&resolved, &extras, Some(checkout.path())),
+            checkout.path()
+        );
+        // Named by a layer in the workspace, the same directory is refused.
+        let (_, reason) = refusal(scope(ws.path()).check_link(&link).unwrap_err());
+        assert!(reason.contains("only inside the project"), "{reason}");
+    }
+
+    #[test]
+    fn a_directory_that_climbs_out_of_the_declaring_repository_is_refused() {
+        let ws = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+
+        let (link, reason) = refusal(
+            scope(ws.path())
+                .resolve_link_from(
+                    &dir(&checkout.path().join("..").join("elsewhere")),
+                    Some(checkout.path()),
+                )
+                .unwrap_err(),
+        );
+
+        assert_eq!(
+            link,
+            Path::new("..").join("elsewhere").display().to_string()
+        );
+        assert!(reason.contains("`..`"), "{reason}");
+        assert!(reason.contains("The repository must change"), "{reason}");
+    }
+
+    /// Every reason is whole sentences, one fact each: none joins two with
+    /// a semicolon.
+    #[test]
+    fn refusal_reasons_join_no_facts_with_a_semicolon() {
+        for within in [Within::Project, Within::Repository] {
+            for reason in [outside_reason(within), symlink_reason(within)] {
+                assert!(!reason.contains(';'), "{reason}");
+                assert!(reason.ends_with('.'), "{reason}");
+            }
+        }
     }
 
     #[test]

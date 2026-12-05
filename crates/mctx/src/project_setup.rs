@@ -98,13 +98,10 @@ impl ProjectSetup {
             branch: None,
             locked_commit: None,
         };
-        match scope.check_link(&link) {
-            Ok(()) => None,
-            Err(graph::Error::LinkRefused { link, reason }) => Some(op::Error::Other(
-                anyhow::anyhow!("the upstream or sideload '{link}' is refused: {reason}"),
-            )),
-            Err(other) => Some(op::Error::Other(anyhow::anyhow!("{other:?}"))),
-        }
+        scope
+            .check_link(&link)
+            .err()
+            .map(|e| op::Error::Other(anyhow::anyhow!("{}", e.message())))
     }
 }
 
@@ -173,7 +170,7 @@ impl op::ProjectEnv for ProjectSetup {
                 target,
             ),
         }
-        .map_err(|e| op::Error::Other(anyhow::anyhow!("loading package graph: {e:?}")))
+        .map_err(|e| op::Error::Other(anyhow::anyhow!("loading package graph: {}", e.message())))
     }
 
     fn invalidate_remote_index(&mut self) {
