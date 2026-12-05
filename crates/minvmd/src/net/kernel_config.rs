@@ -2634,6 +2634,7 @@ pub(crate) fn alias_state(
 ) -> AliasState {
     let listeners = host_exposures::minimal_listeners(
         hostname_proxy,
+        crate::net::answerer::hook_port(),
         baseline_alias_ports,
         ALIAS_FETCH_PROTOCOL,
     );
