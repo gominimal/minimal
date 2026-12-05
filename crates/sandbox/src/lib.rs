@@ -2005,6 +2005,7 @@ fn exec_box_program(
     // SAFETY: `mark_fds_cloexec_from` is async-signal-safe, and the
     // descriptors it marks are this child's own copies.
     if let Err(e) = unsafe { mark_fds_cloexec_from(FIRST_UNHANDED_FD) } {
+<<<<<<< HEAD
         exit_child("marking inherited descriptors close-on-exec", &e, &exit);
     }
     // A program that must not be the PID namespace's first process runs
@@ -2015,6 +2016,13 @@ fn exec_box_program(
         // async-signal-safe: it forks, then only calls `sigaction`, `kill`,
         // `waitpid` and `_exit`.
         unsafe { init::fork_into_init(init_end.as_ref()) };
+=======
+        exit_child(
+            "marking inherited descriptors close-on-exec",
+            &e,
+            closure_report,
+        );
+>>>>>>> fe1b316 (fix(minimald,sandbox): a box process starts with only its standard streams (#3987))
     }
     // `command_from_closure` replaces the program with this closure; exec
     // into the real program so the spawn runs what the caller asked for, now
@@ -2054,6 +2062,253 @@ pub const PROGRAM_NOT_FOUND_CODE: i32 = 127;
 /// The status of a box's first process whose program was found but cannot
 /// be executed.
 pub const PROGRAM_NOT_EXECUTABLE_CODE: i32 = 126;
+
+/// The first descriptor a box process is not handed on purpose: 0, 1 and 2
+/// are its standard streams, and every launch and injection hands it nothing
+/// else.
+#[cfg(target_os = "linux")]
+pub const FIRST_UNHANDED_FD: libc::c_int = 3;
+
+/// Marks every descriptor from `first` up close-on-exec, so the exec that
+/// follows hands the program none of them (inbox#1341).
+///
+/// A process forked from the daemon holds a copy of every descriptor the
+/// daemon had open at the fork, and the exec keeps each one that is not
+/// close-on-exec. The daemon creates its own descriptors close-on-exec, but a
+/// library can create one without the flag, and a box must not depend on
+/// every library getting that right: a descriptor the box was never meant to
+/// have is the box's to use. So the last step before a box's program runs
+/// marks the rest of the table, whatever it holds.
+///
+/// Marked, not closed: whatever runs between this and the exec still has its
+/// descriptors — the closure's report file, and the pipe the spawn reports a
+/// failed exec on — and the exec itself closes them all. `close_range(2)`
+/// with `CLOSE_RANGE_CLOEXEC` does it in one call on Linux 5.11 and later.
+/// When it fails for any reason (an older kernel answers `ENOSYS` or
+/// `EINVAL`, and a seccomp filter the daemon runs under, such as an older
+/// container runtime's default profile, can answer `EPERM` or any other
+/// error), the fallback reads `/proc/self/fd` and marks each descriptor it
+/// lists, one `fcntl` pair per open descriptor. Where `/proc/self/fd`
+/// cannot be read either, it tries every descriptor number up to the most the
+/// process could have opened. Each fallback does the same job, so no answer
+/// from `close_range` stops a box from starting.
+///
+/// # Errors
+///
+/// A descriptor that is open could not be marked.
+///
+/// # Safety
+///
+/// Only async-signal-safe syscalls (`close_range`, `open`, `getdents64`,
+/// `close`, `getrlimit`, `fcntl`) are made and nothing is allocated, so
+/// this is safe to call from a
+/// pre-exec closure. It is `unsafe` because it changes descriptors the
+/// calling process may share with code that expects them to survive an exec.
+#[cfg(target_os = "linux")]
+pub unsafe fn mark_fds_cloexec_from(first: libc::c_int) -> std::io::Result<()> {
+    /// `CLOSE_RANGE_CLOEXEC`, `include/uapi/linux/close_range.h`.
+    const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+    let Ok(from) = libc::c_uint::try_from(first) else {
+        return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+    };
+    // SAFETY: `close_range(2)` reads only its three integer arguments.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            from,
+            libc::c_uint::MAX,
+            CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    // SAFETY: as this function's own contract.
+    match unsafe { mark_fds_cloexec_listed(first) } {
+        Some(marked) => marked,
+        // SAFETY: as this function's own contract.
+        None => unsafe { mark_fds_cloexec_by_number(first) },
+    }
+}
+
+/// Marks `fd` close-on-exec if it is open and not marked yet. A closed
+/// descriptor (`EBADF`) is not an error; any other failure to read or set
+/// the flag is, since the descriptor may be open and would then go with the
+/// exec.
+///
+/// # Safety
+///
+/// As [`mark_fds_cloexec_from`].
+#[cfg(target_os = "linux")]
+unsafe fn mark_fd_cloexec(fd: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: `fcntl(2)` on a descriptor number; a closed one is `EBADF`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::EBADF) => Ok(()),
+            _ => Err(error),
+        };
+    }
+    if flags & libc::FD_CLOEXEC != 0 {
+        return Ok(());
+    }
+    // SAFETY: as above, on a descriptor the call just found open.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// [`mark_fds_cloexec_from`] where `close_range(2)` fails: marks each
+/// descriptor from `first` up that `/proc/self/fd` lists, so the cost is one
+/// `fcntl` pair per open descriptor, whatever the open-file limit. `None`
+/// when the directory cannot be opened (no `/proc`, or a `/proc` of another
+/// pid namespace) or read (a seccomp filter that refuses `getdents64`), for
+/// the caller to fall back on; marking is idempotent, so the fallback may
+/// revisit what a partial listing marked. A descriptor the listing found but
+/// could not mark is an error, not a fallback.
+///
+/// # Safety
+///
+/// As [`mark_fds_cloexec_from`].
+#[cfg(target_os = "linux")]
+unsafe fn mark_fds_cloexec_listed(first: libc::c_int) -> Option<std::io::Result<()>> {
+    // SAFETY: `open(2)` on a constant path.
+    let dir = unsafe {
+        libc::open(
+            c"/proc/self/fd".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if dir < 0 {
+        return None;
+    }
+    // SAFETY: `dir` is the descriptor just opened, read and closed here only.
+    let marked = unsafe { mark_listed_in(dir, first) };
+    // SAFETY: as above.
+    unsafe { libc::close(dir) };
+    match marked {
+        Ok(()) => Some(Ok(())),
+        Err(ListFailure::Read) => None,
+        Err(ListFailure::Mark(error)) => Some(Err(error)),
+    }
+}
+
+/// Why [`mark_listed_in`] stopped: the directory could not be read, which
+/// the caller falls back from, or a listed descriptor could not be marked,
+/// which it reports.
+#[cfg(target_os = "linux")]
+enum ListFailure {
+    Read,
+    Mark(std::io::Error),
+}
+
+/// The listing loop of [`mark_fds_cloexec_listed`]: `getdents64(2)` into a
+/// buffer on the stack, each name parsed as a descriptor number.
+///
+/// # Safety
+///
+/// As [`mark_fds_cloexec_from`]; `dir` is an open directory descriptor.
+#[cfg(target_os = "linux")]
+unsafe fn mark_listed_in(dir: libc::c_int, first: libc::c_int) -> Result<(), ListFailure> {
+    /// Where a `linux_dirent64`'s record length and name sit:
+    /// `d_ino` (8 bytes), `d_off` (8), `d_reclen` (2), `d_type` (1), `d_name`.
+    const RECLEN_AT: usize = 16;
+    const NAME_AT: usize = 19;
+    // Eight-byte aligned, as the kernel lays the records out.
+    let mut buf = [0u64; 512];
+    loop {
+        // SAFETY: `getdents64(2)` writes at most the buffer's length into the
+        // buffer, which outlives the call.
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_getdents64,
+                dir,
+                buf.as_mut_ptr(),
+                std::mem::size_of_val(&buf),
+            )
+        };
+        let Ok(n) = usize::try_from(n) else {
+            return Err(ListFailure::Read);
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        // SAFETY: the kernel filled the first `n` bytes, all within `buf`.
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+        let mut at = 0;
+        while let Some(record) = bytes.get(at..) {
+            let (Some(&lo), Some(&hi)) = (record.get(RECLEN_AT), record.get(RECLEN_AT + 1)) else {
+                break;
+            };
+            let reclen = usize::from(u16::from_ne_bytes([lo, hi]));
+            if reclen == 0 {
+                break;
+            }
+            if let Some(fd) = record
+                .get(NAME_AT..reclen)
+                .and_then(descriptor_number)
+                .filter(|&fd| fd >= first && fd != dir)
+            {
+                // SAFETY: as this function's own contract.
+                unsafe { mark_fd_cloexec(fd) }.map_err(ListFailure::Mark)?;
+            }
+            at += reclen;
+        }
+    }
+}
+
+/// The descriptor a `/proc/self/fd` entry names: its NUL-terminated name as
+/// a decimal number, or `None` for `.`, `..` and anything else.
+#[cfg(target_os = "linux")]
+fn descriptor_number(name: &[u8]) -> Option<libc::c_int> {
+    let digits = name.split(|&b| b == 0).next()?;
+    if digits.is_empty() {
+        return None;
+    }
+    let mut fd: libc::c_int = 0;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        fd = fd
+            .checked_mul(10)?
+            .checked_add(libc::c_int::from(b - b'0'))?;
+    }
+    Some(fd)
+}
+
+/// [`mark_fds_cloexec_from`] where neither `close_range(2)` nor
+/// `/proc/self/fd` serves: one `fcntl` pair per descriptor number. A
+/// descriptor can be open above the current hard limit, which a process may
+/// lower after opening it, but not above the most any hard limit could have
+/// been, so the walk ends at the higher of the hard limit and the kernel's
+/// default `fs.nr_open`.
+///
+/// # Safety
+///
+/// As [`mark_fds_cloexec_from`].
+#[cfg(target_os = "linux")]
+unsafe fn mark_fds_cloexec_by_number(first: libc::c_int) -> std::io::Result<()> {
+    /// The kernel's default `fs.nr_open`: the most a hard limit can be
+    /// raised to unless that sysctl was raised too.
+    const NR_OPEN_DEFAULT: libc::rlim_t = 1 << 20;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `getrlimit(2)` writes one `rlimit` that outlives the call; on
+    // failure the zeroed limit leaves the default bound.
+    unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) };
+    let end =
+        libc::c_int::try_from(limit.rlim_max.max(NR_OPEN_DEFAULT)).unwrap_or(libc::c_int::MAX);
+    for fd in first..end {
+        // SAFETY: as this function's own contract.
+        unsafe { mark_fd_cloexec(fd) }?;
+    }
+    Ok(())
+}
 
 /// The first descriptor a box process is not handed on purpose: 0, 1 and 2
 /// are its standard streams, and every launch and injection hands it nothing
@@ -9975,6 +10230,7 @@ int main(int argc, char **argv) {
 }
 
 #[cfg(all(test, target_os = "linux"))]
+<<<<<<< HEAD
 mod unstarted_program_tests {
     //! The status a box's first process exits with when its program does
     //! not start, against one that starts and exits on its own.
@@ -10032,6 +10288,8 @@ mod unstarted_program_tests {
 }
 
 #[cfg(all(test, target_os = "linux"))]
+=======
+>>>>>>> fe1b316 (fix(minimald,sandbox): a box process starts with only its standard streams (#3987))
 mod inherited_fd_tests {
     //! What a program started after [`mark_fds_cloexec_from`] holds: its
     //! standard streams, and none of the descriptors its parent held without
