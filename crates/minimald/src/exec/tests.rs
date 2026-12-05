@@ -158,8 +158,8 @@ fn the_client_env_answers_inherit_and_drops_names() {
     }
 }
 
-/// inbox#778: a client that resolved the task itself (`min session run`)
-/// read the project on its own host. An `inherit` only the session's copy
+/// inbox#778: a client that resolved the task itself (a `min` that sends
+/// the task's arguments on the request) read the project on its own host. An `inherit` only the session's copy
 /// declares never passed the user's `[vars]` policy there, so the run is
 /// refused, naming the task and the variable, and the daemon's own
 /// environment is never read for it.
@@ -7016,10 +7016,11 @@ fn an_exec_task_run_refuses_a_patch_outside_home() {
     );
 }
 
-/// BCLI-010: the exec-channel task run (`min session run`, which passes the
-/// channel's status through) ends a task refused for a patch entry outside
-/// `~/` with exit 3, as the task-box path does, and names the refusal on
-/// stderr. Any other spawn failure still ends with 1.
+/// The exec-channel task run (a `min` that sends the task's arguments on the
+/// request, or a box that is not a task box) ends a refused task with the
+/// task-box path's exit and `error:` line: 3 for a patch entry outside
+/// `~/`, 4 for no such task. Any other spawn failure still ends with 1 and
+/// says the spawn failed.
 #[tokio::test]
 async fn an_exec_task_run_refused_for_a_patch_outside_home_ends_with_3() {
     use futures::StreamExt as _;
@@ -7028,11 +7029,20 @@ async fn an_exec_task_run_refused_for_a_patch_outside_home_ends_with_3() {
          patch.dir.\"/etc\" = \"read-only\"\n",
     );
     let graph = ctx.graph_from_all_packages().unwrap();
+    let missing = super::process::declared_task(&mut ctx, graph, "gone").unwrap_err();
+    assert_eq!(super::bridge::spawn_failure_exit(&missing), 4);
+    assert_eq!(
+        super::bridge::no_start_notice(&missing),
+        "error: no such task 'gone'\n"
+    );
+    let graph = ctx.graph_from_all_packages().unwrap();
     let err = super::process::declared_task(&mut ctx, graph, "abs").unwrap_err();
     assert_eq!(super::bridge::spawn_failure_exit(&err), 3);
+    let plain = std::io::Error::other("no sandbox");
+    assert_eq!(super::bridge::spawn_failure_exit(&plain), 1);
     assert_eq!(
-        super::bridge::spawn_failure_exit(&std::io::Error::other("no sandbox")),
-        1
+        super::bridge::no_start_notice(&plain),
+        "failed to spawn process: no sandbox\n"
     );
 
     let stream = futures::stream::iter(vec![Err::<super::testing::MockProcess, _>(err)]).boxed();
@@ -7054,7 +7064,9 @@ async fn an_exec_task_run_refused_for_a_patch_outside_home_ends_with_3() {
     let mut stderr = String::new();
     client_stderr.read_to_string(&mut stderr).await.unwrap();
     assert!(
-        stderr.contains("refused task 'abs': its `patch.dir` entry `/etc` is not under `~/`"),
+        stderr
+            .contains("error: refused task 'abs': its `patch.dir` entry `/etc` is not under `~/`"),
         "{stderr}"
     );
+    assert!(!stderr.contains("failed to spawn"), "{stderr}");
 }

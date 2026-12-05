@@ -491,25 +491,32 @@ fn shell_word(s: &str) -> String {
 ///
 /// # Errors
 ///
-/// When the task cannot be read, there is no such task, or it is refused. A
-/// refusal is a [`RefusedWith`] exit 3, which the bridge ends the exec with.
+/// A [`RefusedWith`], whose exit the bridge ends the exec with, as the
+/// task-box path exits for the same three cases: the task cannot be read
+/// (the code `refusal_exit_code` gives the error, 3 for a configuration
+/// error), there is no such task (4), or it is refused for a patch entry (3).
 pub(super) fn declared_task(
     ctx: &mut mctx::Context,
     graph: graph::Graph,
     name: &str,
 ) -> io::Result<(mfile::Task, graph::Graph)> {
-    let (task, graph) = ctx
-        .task(graph, name)
-        .map_err(|e| io::Error::other(e.to_string()))?
-        .ok_or_else(|| io::Error::other(format!("No such task: {name}")))?;
-    // BCLI-010: a refusal for the project's configuration exits 3, as the
-    // task-box path's does (`EXIT_CONFIG`).
-    crate::task_patches::refuse_patches_outside_home(name, &task.patch).map_err(|message| {
+    let refused = |exit: u8, message: String| {
         io::Error::other(RefusedWith {
-            exit: u32::from(crate::env::EXIT_CONFIG),
+            exit: u32::from(exit),
             message,
         })
-    })?;
+    };
+    let (task, graph) = ctx
+        .task(graph, name)
+        .map_err(|e| refused(crate::env::refusal_exit_code(&e), e.to_string()))?
+        .ok_or_else(|| {
+            let name = crate::env::one_line(name);
+            refused(crate::env::EXIT_NOT_FOUND, format!("no such task '{name}'"))
+        })?;
+    // A refusal for the project's configuration exits 3 here, as it does on
+    // the task-box path.
+    crate::task_patches::refuse_patches_outside_home(name, &task.patch)
+        .map_err(|message| refused(crate::env::EXIT_CONFIG, message))?;
     Ok((task, graph))
 }
 
