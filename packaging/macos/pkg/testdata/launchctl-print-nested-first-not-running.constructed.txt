@@ -1,0 +1,87 @@
+system/com.apple.Kerberos.kdc = {
+	active count = 0
+	path = /System/Library/LaunchDaemons/com.apple.Kerberos.kdc.plist
+	type = LaunchDaemon
+	spawn constraints = {
+		state = running
+		pid = 999
+	}
+
+	state = not running
+
+	program = /System/Library/PrivateFrameworks/Heimdal.framework/Helpers/kdc
+	arguments = {
+		/System/Library/PrivateFrameworks/Heimdal.framework/Helpers/kdc
+	}
+
+	default environment = {
+		PATH => /usr/bin:/bin:/usr/sbin:/sbin
+	}
+
+	environment = {
+		OSLogRateLimit => 64
+		MallocSpaceEfficient => 1
+		XPC_SERVICE_NAME => com.apple.Kerberos.kdc
+	}
+
+	domain = system
+	minimum runtime = 10
+	base minimum runtime = 10
+	exit timeout = 5
+	runs = 0
+	last exit code = (never exited)
+
+	semaphores = {
+		other service enabled: com.apple.smbd => 1
+		other service enabled: com.apple.screensharing => 1
+		other service enabled: com.apple.AppleFileServer => 1
+	}
+
+	event triggers = {
+		com.apple.launchd.PathState => {
+			keepalive = 0
+			service = com.apple.Kerberos.kdc
+			stream = com.apple.fsevents.matching
+			monitor = com.apple.UserEventAgent-System
+			descriptor = {
+				"PathState" => {
+					"/etc/Kerberos.kdc.launchd" => true
+					"/Library/Preferences/edu.mit.Kerberos.krb5kdc.launchd" => true
+				}
+			}
+		}
+	}
+
+	endpoints = {
+		"org.h5l.kdc" = {
+			port = 0x0
+			active = 0
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 1
+		}
+	}
+
+	event channels = {
+		"com.apple.fsevents.matching" = {
+			port = 0x0
+			active = 0
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 1
+		}
+	}
+
+	spawn type = daemon (3)
+	jetsam priority = 40
+	jetsam memory limit (active, soft) = 15 MB
+	jetsam memory limit (inactive, soft) = 15 MB
+	jetsamproperties category = daemon
+	jetsam thread limit = 32
+	cpumon = default
+	exponential throttling grace limit = 10
+
+	properties = supports transactions | inferred program | system service | exponential throttling | tle system
+}
