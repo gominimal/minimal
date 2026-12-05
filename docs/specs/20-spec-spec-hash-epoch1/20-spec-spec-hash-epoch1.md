@@ -6,7 +6,7 @@ owner: bryan-minimal
 epic: gominimal/inbox#583
 arch: https://github.com/gominimal/arch/blob/90e3c006ebf048c27e4894216f7a889bd63cde21/architecture.md#d31--the-build-spec-hash-keyspace-contract-and-epochs
 arch_sha: "90e3c006ebf048c27e4894216f7a889bd63cde21"
-updated: 2026-12-03
+updated: 2026-12-05
 ---
 
 # EPOCH — spec-hash epoch 1: an injective, machine-checked BuildSpec encoding
@@ -710,7 +710,10 @@ build-infra operator. Release manager.
   runtime-dependency edges, has a package with build steps and no package
   with a `replace_on_cycle` spec THEN THE SYSTEM SHALL refuse the graph at
   load with an error that names the packages of the loop, since no order
-  of first builds exists for it.
+  of first builds exists for it. Each closed path is a loop of its own, so
+  a loop that lies inside a larger cycle whose other packages have
+  `replace_on_cycle` specs is refused, and so is a package's edge to
+  itself.
   tier:     T0
   verify:   cargo nextest run -p graph epoch1_cycle_with_no_order_is_refused
   - IF a loop of inline `replace_on_cycle` specs has a spec with build
@@ -1007,7 +1010,12 @@ list finds one that is too short.
 A loop of dependencies with a package that has build steps and no package
 with a `replace_on_cycle` spec has no order of first builds: each first
 build in it waits on another. The loader refuses such a loop and names
-its packages (EPOCH-038, [build §7][arch-b7]). A loop of inline specs in
+its packages (EPOCH-038, [build §7][arch-b7]). A loop is any closed path,
+not the whole cycle: in a cycle of A, B and C where only B has a
+`replace_on_cycle` spec, A and C that depend on each other form a loop
+of their own, since the first build of A takes the first build of C and
+that of C takes the first build of A (EPOCH-031). A package that depends
+on itself is a loop of one edge. A loop of inline specs in
 which a spec has build steps is refused for the same reason. Each inline
 spec of the Minimal Public Registry is `prebuilt`, so no such loop exists
 there.
