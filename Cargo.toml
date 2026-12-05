@@ -174,6 +174,8 @@ jaq-all = "0.3.0"
 json-subscriber = "0.3"
 libc = "0.2"
 lzma-rs = "0.3"
+# EXPERIMENT (exp/hydrate-extract-ab): streaming xz decoder for the A/B.
+lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz", "optimization"] }
 
 # From crates.io, not a git rev: the published nickel-lang-parser ships its
 # LALRPOP grammar pre-generated, while a git checkout regenerates it in the
