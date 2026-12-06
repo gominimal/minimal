@@ -2121,7 +2121,10 @@ fn descriptor_number(name: &[u8]) -> Option<libc::c_int> {
 /// `/proc/self/fd` serves: one `fcntl` pair per descriptor number below
 /// the kernel's default `fs.nr_open` (2^20), about a tenth of a second. A
 /// descriptor can be open above the current hard limit, which a process may
-/// lower after opening it, so the walk does not stop at the limit.
+/// lower after opening it, so the walk does not stop at the limit. It stops
+/// at 2^20 whatever the limit was: the check below reads the hard limit in
+/// force now, so a descriptor above 2^20, opened before the limit was
+/// lowered from above 2^20, is not marked.
 ///
 /// A hard limit above 2^20 is refused with `EOVERFLOW` rather than walked: a
 /// container runtime whose service sets `LimitNOFILE=infinity` gets
