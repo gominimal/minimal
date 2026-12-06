@@ -341,6 +341,35 @@ fn layer_root(layer_dir: &Path) -> Result<PathBuf, Error> {
     }
 }
 
+/// [layer_root] for a layer that must lie beneath `bound`, a directory the
+/// caller trusts (inbox#1258): a layer directory that resolves, links
+/// followed, outside `bound` is refused as an [Error::LinkOutside] naming it
+/// by its path under `bound`. The root is resolved once, here, so a link
+/// swapped in for the layer directory after an earlier check cannot move
+/// the confinement out of `bound`.
+fn layer_root_within(layer_dir: &Path, bound: &Path) -> Result<PathBuf, Error> {
+    let outside = || Error::LinkOutside {
+        link: layer_dir
+            .strip_prefix(bound)
+            .unwrap_or(layer_dir)
+            .to_path_buf(),
+        root: bound.to_path_buf(),
+    };
+    match layer_dir.canonicalize() {
+        Ok(root) if root.starts_with(bound.canonicalize()?) => Ok(root),
+        Ok(_) => Err(outside()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let root = normalize_path(layer_dir)?;
+            if root.starts_with(normalize_path(bound)?) {
+                Ok(root)
+            } else {
+                Err(outside())
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Refuses a Nickel program that has read a file from disk outside `root`
 /// (canonical, see [layer_root]) and the minimal library at `lib_path`.
 ///
@@ -382,7 +411,23 @@ impl Confinement {
     /// is given it. Refuses, before Nickel reads anything, an entry or an
     /// import that leaves the layer (see [confine_imports]).
     pub fn new(layer_dir: &Path, entries: &[PathBuf], lib_path: &Path) -> Result<Self, Error> {
-        let root = layer_root(layer_dir)?;
+        Self::confine(layer_root(layer_dir)?, entries, lib_path)
+    }
+
+    /// [Confinement::new] for a layer that must lie beneath `bound` (see
+    /// [layer_root_within]): its root is refused unless it is beneath
+    /// `bound`, so the check after loading never runs against a root that a
+    /// swapped link moved out of it.
+    pub fn new_within(
+        layer_dir: &Path,
+        bound: &Path,
+        entries: &[PathBuf],
+        lib_path: &Path,
+    ) -> Result<Self, Error> {
+        Self::confine(layer_root_within(layer_dir, bound)?, entries, lib_path)
+    }
+
+    fn confine(root: PathBuf, entries: &[PathBuf], lib_path: &Path) -> Result<Self, Error> {
         confine_imports(entries, &root, lib_path)?;
         Ok(Self {
             root,
@@ -544,13 +589,38 @@ impl Loader {
         args: Option<&args::ArgsSet>,
         opts: &LoadOptions,
     ) -> Result<Self, Error> {
+        Self::all_pkgs(layer_dir.as_ref(), None, args, opts)
+    }
+
+    /// [Loader::new_with_all_pkgs] for a layer that must lie beneath
+    /// `bound`, a directory the caller trusts (inbox#1258). The layer is
+    /// confined to its directory as resolved when its confinement is made
+    /// ([Confinement::new_within]), and that directory must be beneath
+    /// `bound`: a layer directory swapped for a link out of `bound` before
+    /// then is refused, and one swapped after it is caught by the checks
+    /// that every file read lies under that directory.
+    pub fn new_with_all_pkgs_within(
+        bound: &Path,
+        layer_dir: &Path,
+        args: Option<&args::ArgsSet>,
+        opts: &LoadOptions,
+    ) -> Result<Self, Error> {
+        Self::all_pkgs(layer_dir, Some(bound), args, opts)
+    }
+
+    fn all_pkgs(
+        layer_dir: &Path,
+        bound: Option<&Path>,
+        args: Option<&args::ArgsSet>,
+        opts: &LoadOptions,
+    ) -> Result<Self, Error> {
         // Every file the generated toplevel imports; see [confine_imports].
         let mut entries: Vec<PathBuf> = Vec::new();
         let mut src = String::with_capacity(2048);
         src.push_str("let {layer, ..} = import \"minimal.ncl\" in\n");
         src.push_str("layer {\n");
         src.push_str("\tbuilds = [\n");
-        for pb in build_decls_in_dir(layer_dir.as_ref().join("packages"))?.into_iter() {
+        for pb in build_decls_in_dir(layer_dir.join("packages"))?.into_iter() {
             src.push_str("\t\timport \"");
             src.push_str(pb.to_str().unwrap());
             src.push_str("\",\n");
@@ -558,7 +628,7 @@ impl Loader {
         }
         src.push_str("\t],\n");
 
-        match std::fs::read_dir(layer_dir.as_ref().join("profiles")) {
+        match std::fs::read_dir(layer_dir.join("profiles")) {
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     return Err(e.into());
@@ -579,7 +649,7 @@ impl Loader {
             }
         }
         src.push_str("\tstacks = [\n");
-        match std::fs::read_dir(layer_dir.as_ref().join("stacks")) {
+        match std::fs::read_dir(layer_dir.join("stacks")) {
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     return Err(e.into());
@@ -600,7 +670,7 @@ impl Loader {
         src.push_str("\t],\n");
 
         src.push_str("\tcontainers = [\n");
-        match std::fs::read_dir(layer_dir.as_ref().join("containers")) {
+        match std::fs::read_dir(layer_dir.join("containers")) {
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     return Err(e.into());
@@ -624,7 +694,12 @@ impl Loader {
 
         // The layer's own files may import each other and the minimal
         // library, and nothing else.
-        let confinement = Confinement::new(layer_dir.as_ref(), &entries, &opts.minimal_lib_path)?;
+        let confinement = match bound {
+            Some(bound) => {
+                Confinement::new_within(layer_dir, bound, &entries, &opts.minimal_lib_path)?
+            }
+            None => Confinement::new(layer_dir, &entries, &opts.minimal_lib_path)?,
+        };
 
         let confined = LoadOptions {
             minimal_lib_path: opts.minimal_lib_path.clone(),
@@ -1089,6 +1164,56 @@ mod tests {
         ));
         assert!(link.ends_with("layer/packages/p/build.ncl"), "{text}");
         assert!(!text.contains(SECRET), "{text}");
+    }
+
+    /// A package whose `build.ncl` loads, named [SECRET].
+    const SECRET_PACKAGE: &str = "let {BuildSpec, ..} = import \"minimal.ncl\" in\n\
+                                  { name = \"secret-marker-xyz\" } | BuildSpec\n";
+
+    /// inbox#1258: loaded beneath a bound, a layer directory that is a link
+    /// out of the bound is refused before anything in it is read: the
+    /// confinement is not moved to where the link leads, as it would be for
+    /// a link swapped in after the caller's own check. Loaded without the
+    /// bound, the same directory is read (the negative control).
+    #[cfg(unix)]
+    #[test]
+    fn layer_directory_linked_out_of_the_bound_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = layer_with_package(dir.path(), SECRET_PACKAGE);
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let link = ws.join("pkgs");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let (shown, text) = link_refusal(Loader::new_with_all_pkgs_within(
+            &ws,
+            &link,
+            None,
+            &LoadOptions::for_test(),
+        ));
+
+        assert_eq!(shown, std::path::Path::new("pkgs"), "{text}");
+        assert!(!text.contains(SECRET), "{text}");
+        load_ok_finish(load_ok(Loader::new_with_all_pkgs(
+            &link,
+            None,
+            &LoadOptions::for_test(),
+        )));
+    }
+
+    /// inbox#1258: a layer directory beneath the bound loads as it does
+    /// without one.
+    #[test]
+    fn layer_directory_beneath_the_bound_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = layer_with_package(dir.path(), SECRET_PACKAGE);
+
+        load_ok_finish(load_ok(Loader::new_with_all_pkgs_within(
+            dir.path(),
+            &layer,
+            None,
+            &LoadOptions::for_test(),
+        )));
     }
 
     /// A helper inside the package, a sibling package reached with `..`, and

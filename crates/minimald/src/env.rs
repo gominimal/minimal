@@ -3051,6 +3051,7 @@ fn refusal_exit_code(e: &Error) -> u8 {
             | graph::Error::ConflictingStack { .. }
             | graph::Error::ConflictingContainer { .. }
             | graph::Error::UpstreamNotPinned { .. }
+            | graph::Error::LinkRefused { .. }
             | graph::Error::NoSuchOutput { .. } => EXIT_CONFIG,
             graph::Error::NoSuchPkg { .. }
             | graph::Error::NoSuchProfile { .. }

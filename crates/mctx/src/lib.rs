@@ -606,6 +606,7 @@ impl Context {
             self.daemon.stdlib_dir.clone(),
             self.mfile.clone(),
             self.repo_dir()?.to_path_buf(),
+            self.mfile_edit_root.clone(),
         ))
     }
 
@@ -855,23 +856,38 @@ impl Context {
     pub fn graph_from_all_packages_with_target(&mut self, target: Target) -> Result<Graph, Error> {
         let start = SystemTime::now();
         let repo_dir = self.repo_dir()?;
-        let res = Graph::new_from_chain(
-            self.vcs_manager(),
-            &mut graph::LayerCacheDir(self.daemon.config.layer_cache_dir()),
-            LinkConfig::Dir {
-                dir: repo_dir
-                    .to_str()
-                    .ok_or_else(|| {
-                        Error::Other(anyhow!(
-                            "repo path is not valid UTF-8: {}",
-                            repo_dir.display()
-                        ))
-                    })?
-                    .to_string(),
-            },
-            self.daemon.stdlib_dir.clone(),
-            target,
-        )
+        let leaf = LinkConfig::Dir {
+            dir: repo_dir
+                .to_str()
+                .ok_or_else(|| {
+                    Error::Other(anyhow!(
+                        "repo path is not valid UTF-8: {}",
+                        repo_dir.display()
+                    ))
+                })?
+                .to_string(),
+        };
+        let mut layer_cache = graph::LayerCacheDir(self.daemon.config.layer_cache_dir());
+        // A context confined to a box's workspace loads the graph on the
+        // box's behalf (inbox#1258): every link is judged, and every layer
+        // read beneath a directory the daemon trusts.
+        let res = match self.mfile_edit_root.as_ref() {
+            Some(root) => Graph::new_from_chain_within(
+                self.vcs_manager(),
+                &mut layer_cache,
+                leaf,
+                self.daemon.stdlib_dir.clone(),
+                target,
+                graph::BoxScope::new(root.clone(), self.daemon.config.box_local_links()),
+            ),
+            None => Graph::new_from_chain(
+                self.vcs_manager(),
+                &mut layer_cache,
+                leaf,
+                self.daemon.stdlib_dir.clone(),
+                target,
+            ),
+        }
         .map_err(|e| e.into());
         tracing::trace!("graph parse/load took {:?}", start.elapsed());
 
@@ -2400,6 +2416,148 @@ mod tests {
         );
     }
 
+    /// A context over `workspace`, whose `minimal.toml` names the fakepkgs
+    /// fixture, outside the workspace, as its upstream directory; confined to
+    /// the workspace as the daemon confines a box's context when `confined`.
+    fn context_naming_fakepkgs(
+        state: &Path,
+        workspace: &Path,
+        confined: bool,
+        local_links: graph::LocalLinks,
+    ) -> Context {
+        let manifest = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+        std::fs::write(
+            workspace.join("minimal.toml"),
+            format!(
+                "[upstream]\ndir = {:?}\n",
+                manifest.join("testdata").join("fakepkgs").to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        let config = ConfigBuilder::new()
+            .with_state_dir(state.to_path_buf())
+            .with_repo_dir(workspace.to_path_buf())
+            .with_stdlib_dir(manifest.join("../stdlib/minimal-ncl"))
+            .with_box_local_links(local_links)
+            .build()
+            .unwrap();
+        let mut ctx = Context::new_with_strategy(
+            config,
+            MFileSearchStrategy::Within(workspace.to_path_buf()),
+        )
+        .unwrap();
+        if confined {
+            ctx.confine_mfile_edits_to(workspace.to_path_buf());
+        }
+        ctx
+    }
+
+    /// inbox#1258: a context confined to a box's workspace refuses an
+    /// upstream directory outside the workspace. The same project loads on
+    /// the host (unconfined), and confined when the daemon follows local
+    /// links.
+    #[test]
+    fn a_confined_graph_refuses_an_upstream_directory_outside_the_workspace() {
+        let state = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+
+        let mut ctx = context_naming_fakepkgs(
+            state.path(),
+            workspace.path(),
+            true,
+            graph::LocalLinks::Refuse,
+        );
+        let err = ctx.graph_from_all_packages().unwrap_err();
+
+        let shown = err.to_string();
+        assert!(
+            matches!(&err, Error::Graph(g) if matches!(**g, graph::Error::LinkRefused { .. })),
+            "error: {shown}"
+        );
+        assert!(
+            shown.contains("fakepkgs") && shown.contains("only inside the project"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("uroot"),
+            "the refusal names a package outside: {shown}"
+        );
+
+        let mut host = context_naming_fakepkgs(
+            state.path(),
+            workspace.path(),
+            false,
+            graph::LocalLinks::Refuse,
+        );
+        let graph = host.graph_from_all_packages().unwrap();
+        assert!(graph.by_name("uroot").is_some());
+
+        let mut follows = context_naming_fakepkgs(
+            state.path(),
+            workspace.path(),
+            true,
+            graph::LocalLinks::Follow,
+        );
+        let graph = follows.graph_from_all_packages().unwrap();
+        assert!(graph.by_name("uroot").is_some());
+    }
+
+    /// inbox#1258: the project setup of a confined context (`min update`,
+    /// `min init` in a box) refuses a repository on this machine before
+    /// anything clones it.
+    #[test]
+    fn a_confined_project_setup_refuses_a_repository_on_this_machine() {
+        use op::ProjectEnv as _;
+
+        let state = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let repo = workspace
+            .path()
+            .join("no-such-repo")
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let ctx = context_naming_fakepkgs(
+            state.path(),
+            workspace.path(),
+            true,
+            graph::LocalLinks::Refuse,
+        );
+        let err = ctx
+            .project_setup()
+            .unwrap()
+            .checkout_branch(&repo, "main")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("only from an https, http, ssh or git URL"),
+            "{err}"
+        );
+        // Worded as the graph's own report words it (after op::Error's own
+        // `other: ` prefix), not as a Rust struct.
+        assert!(
+            err.contains(&format!("the upstream or sideload '{repo}' is refused: ")),
+            "{err}"
+        );
+        assert!(!err.contains("LinkRefused"), "{err}");
+
+        // Unconfined, the clone is tried, and fails for its own reason.
+        let host = context_naming_fakepkgs(
+            state.path(),
+            workspace.path(),
+            false,
+            graph::LocalLinks::Refuse,
+        );
+        let err = host
+            .project_setup()
+            .unwrap()
+            .checkout_branch(&repo, "main")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("only from an https"), "{err}");
+    }
+
     /// inbox#1245: a context confined to a box's workspace refuses to edit a
     /// `minimal.toml` that links out of it, and leaves both files as they
     /// were.
@@ -2439,8 +2597,10 @@ mod tests {
             .build()
             .unwrap();
         let mut ctx = Context::new(config).unwrap();
-        ctx.confine_mfile_edits_to(workspace.path().to_path_buf());
+        // The graph is loaded before the context is confined: confined, its
+        // read of the linked file would be refused too (inbox#1258).
         let graph = ctx.graph_from_all_packages().unwrap();
+        ctx.confine_mfile_edits_to(workspace.path().to_path_buf());
 
         let err = ctx
             .add_deps(&graph, ["uroot"], AddDepMode::BuildPackages)

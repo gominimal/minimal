@@ -1,0 +1,526 @@
+//! What a package graph loaded on a box's behalf may follow (inbox#1258).
+//!
+//! The daemon loads a box's package graph from the box's workspace, which the
+//! box controls, and from every link its layers name: `[upstream]` and each
+//! sideload. A link to a directory on the daemon's machine is followed only
+//! beneath the workspace, or, when a repository's layer names it, beneath
+//! that repository's checkout. A link to a repository git reaches without the
+//! network (a path, `file://`, or a remote helper such as `ext::`) is
+//! refused, since cloning one reads whatever that repository leads to (its
+//! object alternates, a `.git` file naming another directory). A repository
+//! by a network URL is cloned over the network even when its host is this
+//! machine (`ssh://localhost/...`, `http://127.0.0.1/...`): that is the
+//! daemon fetching a remote with its own credentials, as it does for any
+//! network remote, not a read of the daemon's files. A host-side load, where
+//! the user chose the project, follows every link as before.
+
+use mfile::LinkConfig;
+use std::path::{Component, Path, PathBuf};
+
+use crate::Error;
+
+/// How a graph loaded on a box's behalf treats a link to a directory
+/// outside the box's workspace, or to a repository on the daemon's machine.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LocalLinks {
+    /// Refuse it. What every daemon does: the user's host-side policy, the
+    /// only place an allowance could come from, does not reach the daemon.
+    #[default]
+    Refuse,
+    /// Follow it, as a host-side load does.
+    Follow,
+}
+
+/// The box a graph is loaded for: its workspace, the leaf layer, and how a
+/// link out of it is treated.
+#[derive(Debug, Clone)]
+pub struct BoxScope {
+    root: PathBuf,
+    local_links: LocalLinks,
+}
+
+/// Where a `dir` link is followed: the box's own project, or the checkout of
+/// the repository whose layer names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Within {
+    Project,
+    Repository,
+}
+
+impl BoxScope {
+    /// A load for the box whose workspace is `root`, a directory the daemon
+    /// made and trusts.
+    pub fn new(root: PathBuf, local_links: LocalLinks) -> Self {
+        Self { root, local_links }
+    }
+
+    /// Refuses `link` unless the box may follow it: a directory beneath the
+    /// workspace once its `..` is resolved by name, reached through no
+    /// symlink, or a repository by a network URL. The refusal names the link
+    /// as the layer wrote it and why, and reads nothing at the place it names.
+    pub fn check_link(&self, link: &LinkConfig) -> Result<(), Error> {
+        self.resolve_link(link).map(|_| ())
+    }
+
+    /// [`Self::check_link`], giving back the link the load follows: a
+    /// directory beneath the workspace with its `..` resolved by name
+    /// (`.minimal/../pkgs` is `pkgs`), and any other link as it is.
+    fn resolve_link(&self, link: &LinkConfig) -> Result<LinkConfig, Error> {
+        self.resolve_link_from(link, None)
+    }
+
+    /// [`Self::resolve_link`] for a link named by a layer read beneath
+    /// `declared_in`, the bound [`Self::bound_for`] gave that layer. When
+    /// that bound is a repository's checkout, a `dir` the layer names is
+    /// followed beneath the checkout as a `dir` in the project is beneath
+    /// the workspace: `..` resolved by name and no symlink on the way. A
+    /// relative `dir` was joined onto the declaring file's directory when the
+    /// file was read, so a refusal shows it relative to the checkout, never
+    /// by the daemon's path to it.
+    pub(crate) fn resolve_link_from(
+        &self,
+        link: &LinkConfig,
+        declared_in: Option<&Path>,
+    ) -> Result<LinkConfig, Error> {
+        if self.local_links == LocalLinks::Follow {
+            return Ok(link.clone());
+        }
+        match link {
+            LinkConfig::Dir { dir } => Ok(LinkConfig::Dir {
+                dir: self
+                    .resolve_dir(dir, declared_in)?
+                    .to_string_lossy()
+                    .into_owned(),
+            }),
+            LinkConfig::Git { repo, .. } => check_remote(repo).map(|()| link.clone()),
+        }
+    }
+
+    /// The trusted directory the layer at `src` is read beneath
+    /// ([`decode::Layer::new_within`]). `link` is the link this scope
+    /// resolved to `src`, and `declared_in` the bound of the layer that named
+    /// it. A layer in the workspace is read beneath the workspace, a
+    /// directory in a repository's checkout beneath that checkout, and any
+    /// other layer (a checkout, or a directory the scope follows) beneath
+    /// itself.
+    pub(crate) fn bound_for(
+        &self,
+        link: &LinkConfig,
+        src: &Path,
+        declared_in: Option<&Path>,
+    ) -> PathBuf {
+        if src.starts_with(&self.root) {
+            return self.root.clone();
+        }
+        match (link, declared_in) {
+            (LinkConfig::Dir { .. }, Some(bound)) if src.starts_with(bound) => bound.to_path_buf(),
+            _ => src.to_path_buf(),
+        }
+    }
+
+    fn resolve_dir(&self, dir: &str, declared_in: Option<&Path>) -> Result<PathBuf, Error> {
+        let path = Path::new(dir);
+        let refuse = |shown: &Path, reason: String| Error::LinkRefused {
+            link: shown.display().to_string(),
+            reason,
+        };
+        // The checkout of the repository whose layer names this link, if the
+        // layer comes from one.
+        let checkout =
+            declared_in.filter(|b| !b.as_os_str().is_empty() && !b.starts_with(&self.root));
+        // A relative `dir` was joined onto the declaring file's directory
+        // when the file was read: show it under the workspace or the
+        // checkout, never by the daemon's path to either.
+        let (base, within, rel) = if let Ok(rel) = path.strip_prefix(&self.root) {
+            (self.root.as_path(), Within::Project, rel)
+        } else if let Some(checkout) = checkout
+            && let Ok(rel) = path.strip_prefix(checkout)
+        {
+            (checkout, Within::Repository, rel)
+        } else if checkout.is_some() {
+            return Err(refuse(path, outside_reason(Within::Repository)));
+        } else {
+            return Err(refuse(path, outside_reason(Within::Project)));
+        };
+        // `..` is resolved by name, against the directories written before
+        // it, and may not climb above the base. Every directory of the
+        // result is then checked for a symlink, and the load reads the
+        // result, so no name the kernel resolves differently is followed.
+        let mut normal = PathBuf::new();
+        for component in rel.components() {
+            match component {
+                Component::Normal(name) => normal.push(name),
+                Component::CurDir => {}
+                Component::ParentDir if normal.pop() => {}
+                _ => {
+                    return Err(refuse(
+                        rel,
+                        format!(
+                            "it leads out through `..`. {}",
+                            capitalized(&outside_reason(within))
+                        ),
+                    ));
+                }
+            }
+        }
+        let mut at = base.to_path_buf();
+        for component in normal.components() {
+            at.push(component);
+            match std::fs::symlink_metadata(&at) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(refuse(&normal, symlink_reason(within)));
+                }
+                Ok(_) => {}
+                // A directory that does not exist has nothing to read; the
+                // load finds no layer there.
+                Err(_) => break,
+            }
+        }
+        if normal.as_os_str().is_empty() {
+            return Ok(base.to_path_buf());
+        }
+        Ok(base.join(normal))
+    }
+}
+
+/// Why a `dir` that leaves the project, or the repository whose layer names
+/// it, is refused, and what the person reading it can do.
+fn outside_reason(within: Within) -> String {
+    match within {
+        Within::Project => "a session follows an upstream or sideload directory only inside the \
+                            project. Move the directory into the project, or name the layer by \
+                            its repository URL."
+            .to_string(),
+        Within::Repository => "a session follows a directory that a repository's layer names \
+                               only inside that repository. The repository must change to name \
+                               a directory inside it."
+            .to_string(),
+    }
+}
+
+/// `reason` as a sentence of its own, its first letter a capital.
+fn capitalized(reason: &str) -> String {
+    let mut chars = reason.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// Why a `dir` reached through a symlink is refused.
+fn symlink_reason(within: Within) -> String {
+    match within {
+        Within::Project => "a directory on its way is a symlink. A session does not follow a \
+                            symlink here. Replace the link with the directory itself."
+            .to_string(),
+        Within::Repository => "a directory on its way is a symlink. A session does not follow a \
+                               symlink here. The repository must replace the link with the \
+                               directory itself."
+            .to_string(),
+    }
+}
+
+fn check_remote(repo: &str) -> Result<(), Error> {
+    if is_local_remote(repo) {
+        return Err(Error::LinkRefused {
+            link: decode::without_credentials(repo),
+            reason: "a session clones a repository only from an https, http, ssh or git URL. \
+                     Name the repository by such a URL."
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Whether git would take `url` as a repository on this machine, or hand it
+/// to a transport other than the network ones (https, http, ssh, git), rather
+/// than fetch it over the network. Mirrors git's own reading of a remote:
+/// `<scheme>://...` by its scheme, `<transport>::<address>` as a remote
+/// helper, `[user@]host:path` (a colon before any slash) as ssh, and
+/// anything else as a local path.
+fn is_local_remote(url: &str) -> bool {
+    if let Some((scheme, _)) = url.split_once("://") {
+        return !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "https" | "http" | "ssh" | "git" | "git+ssh" | "ssh+git"
+        );
+    }
+    if url.contains("::") {
+        return true;
+    }
+    match (url.find(':'), url.find('/')) {
+        (Some(colon), Some(slash)) => slash < colon,
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_remotes_are_not_local() {
+        for url in [
+            "https://github.com/gominimal/pkgs",
+            "HTTPS://github.com/gominimal/pkgs",
+            "http://example.com/r.git",
+            "ssh://git@example.com/r.git",
+            "git://example.com/r.git",
+            "git+ssh://example.com/r.git",
+            "git@github.com:gominimal/pkgs.git",
+            "example.com:r.git",
+            // A loopback host is still reached over the network (see the
+            // module docs).
+            "ssh://localhost/srv/repos/pkgs",
+            "localhost:/srv/repos/pkgs",
+            "http://127.0.0.1:8080/pkgs.git",
+        ] {
+            assert!(!is_local_remote(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn local_and_helper_remotes_are_local() {
+        for url in [
+            "/srv/repos/pkgs",
+            "../pkgs",
+            "./pkgs",
+            "pkgs",
+            "~/pkgs",
+            "file:///srv/repos/pkgs",
+            "FILE:///srv/repos/pkgs",
+            "ext::sh -c true",
+            "fd::3",
+            "https::example.com/r.git",
+            "./a:b",
+        ] {
+            assert!(is_local_remote(url), "{url}");
+        }
+    }
+
+    fn scope(root: &Path) -> BoxScope {
+        BoxScope::new(root.to_path_buf(), LocalLinks::Refuse)
+    }
+
+    fn dir(path: &Path) -> LinkConfig {
+        LinkConfig::Dir {
+            dir: path.to_str().unwrap().to_string(),
+        }
+    }
+
+    fn refusal(err: Error) -> (String, String) {
+        match err {
+            Error::LinkRefused { link, reason } => (link, reason),
+            other => panic!("not a link refusal: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_directory_inside_the_workspace_is_followed() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("vendor").join("pkgs")).unwrap();
+
+        scope(ws.path())
+            .check_link(&dir(&ws.path().join("vendor").join("pkgs")))
+            .unwrap();
+        scope(ws.path()).check_link(&dir(ws.path())).unwrap();
+    }
+
+    #[test]
+    fn a_directory_outside_the_workspace_is_refused_as_written() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+
+        let (link, reason) = refusal(
+            scope(ws.path())
+                .check_link(&dir(outside.path()))
+                .unwrap_err(),
+        );
+
+        assert_eq!(link, outside.path().display().to_string());
+        assert!(reason.contains("only inside the project"), "{reason}");
+    }
+
+    #[test]
+    fn a_directory_reached_through_dot_dot_is_refused() {
+        let ws = tempfile::tempdir().unwrap();
+
+        let (link, reason) = refusal(
+            scope(ws.path())
+                .check_link(&dir(&ws.path().join("..").join("pkgs")))
+                .unwrap_err(),
+        );
+
+        assert_eq!(link, Path::new("..").join("pkgs").display().to_string());
+        assert!(reason.contains("`..`"), "{reason}");
+    }
+
+    #[test]
+    fn dot_dot_that_stays_inside_the_workspace_is_resolved_by_name() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".minimal")).unwrap();
+        std::fs::create_dir_all(ws.path().join("pkgs")).unwrap();
+
+        let resolved = scope(ws.path())
+            .resolve_link(&dir(&ws.path().join(".minimal").join("..").join("pkgs")))
+            .unwrap();
+
+        assert_eq!(resolved, dir(&ws.path().join("pkgs")));
+        assert_eq!(
+            scope(ws.path()).resolve_link(&dir(ws.path())).unwrap(),
+            dir(ws.path()),
+            "the workspace itself resolves to itself"
+        );
+    }
+
+    #[test]
+    fn dot_dot_that_climbs_out_of_the_workspace_is_refused() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join(".minimal")).unwrap();
+        let written = Path::new(".minimal").join("..").join("..").join("outside");
+
+        let (link, reason) = refusal(
+            scope(ws.path())
+                .check_link(&dir(&ws.path().join(&written)))
+                .unwrap_err(),
+        );
+
+        assert_eq!(link, written.display().to_string());
+        assert!(reason.contains("`..`"), "{reason}");
+    }
+
+    /// The symlink check runs on the resolved path: `a/../pkgs` where
+    /// `pkgs` is a link out is refused.
+    #[test]
+    fn a_resolved_directory_that_is_a_symlink_is_refused() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("a")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), ws.path().join("pkgs")).unwrap();
+
+        let (link, reason) = refusal(
+            scope(ws.path())
+                .check_link(&dir(&ws.path().join("a").join("..").join("pkgs")))
+                .unwrap_err(),
+        );
+
+        assert_eq!(link, "pkgs");
+        assert!(reason.contains("symlink"), "{reason}");
+    }
+
+    #[test]
+    fn a_directory_reached_through_a_symlink_is_refused() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), ws.path().join("vendor")).unwrap();
+
+        let (link, reason) = refusal(
+            scope(ws.path())
+                .check_link(&dir(&ws.path().join("vendor").join("pkgs")))
+                .unwrap_err(),
+        );
+
+        assert_eq!(link, Path::new("vendor").join("pkgs").display().to_string());
+        assert!(reason.contains("symlink"), "{reason}");
+    }
+
+    #[test]
+    fn a_local_repository_is_refused_and_a_network_one_followed() {
+        let ws = tempfile::tempdir().unwrap();
+        let git = |repo: &str| LinkConfig::Git {
+            repo: repo.to_string(),
+            branch: None,
+            locked_commit: Some("abc123".to_string()),
+        };
+
+        let (link, reason) = refusal(
+            scope(ws.path())
+                .check_link(&git("file:///srv/pkgs"))
+                .unwrap_err(),
+        );
+        assert_eq!(link, "file:///srv/pkgs");
+        assert!(
+            reason.contains("only from an https, http, ssh or git URL"),
+            "{reason}"
+        );
+        scope(ws.path())
+            .check_link(&git("https://github.com/gominimal/pkgs"))
+            .unwrap();
+    }
+
+    /// A `dir` named by a layer read beneath a repository's checkout is
+    /// followed beneath that checkout, and the layer it leads to is read
+    /// beneath the checkout too.
+    #[test]
+    fn a_directory_in_the_declaring_repository_is_followed() {
+        let ws = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(checkout.path().join("extras")).unwrap();
+        let link = dir(&checkout.path().join(".minimal").join("..").join("extras"));
+
+        let resolved = scope(ws.path())
+            .resolve_link_from(&link, Some(checkout.path()))
+            .unwrap();
+
+        let extras = checkout.path().join("extras");
+        assert_eq!(resolved, dir(&extras));
+        assert_eq!(
+            scope(ws.path()).bound_for(&resolved, &extras, Some(checkout.path())),
+            checkout.path()
+        );
+        // Named by a layer in the workspace, the same directory is refused.
+        let (_, reason) = refusal(scope(ws.path()).check_link(&link).unwrap_err());
+        assert!(reason.contains("only inside the project"), "{reason}");
+    }
+
+    #[test]
+    fn a_directory_that_climbs_out_of_the_declaring_repository_is_refused() {
+        let ws = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+
+        let (link, reason) = refusal(
+            scope(ws.path())
+                .resolve_link_from(
+                    &dir(&checkout.path().join("..").join("elsewhere")),
+                    Some(checkout.path()),
+                )
+                .unwrap_err(),
+        );
+
+        assert_eq!(
+            link,
+            Path::new("..").join("elsewhere").display().to_string()
+        );
+        assert!(reason.contains("`..`"), "{reason}");
+        assert!(reason.contains("The repository must change"), "{reason}");
+    }
+
+    /// Every reason is whole sentences, one fact each: none joins two with
+    /// a semicolon.
+    #[test]
+    fn refusal_reasons_join_no_facts_with_a_semicolon() {
+        for within in [Within::Project, Within::Repository] {
+            for reason in [outside_reason(within), symlink_reason(within)] {
+                assert!(!reason.contains(';'), "{reason}");
+                assert!(reason.ends_with('.'), "{reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn follow_accepts_every_link() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let follow = BoxScope::new(ws.path().to_path_buf(), LocalLinks::Follow);
+
+        follow.check_link(&dir(outside.path())).unwrap();
+        follow
+            .check_link(&LinkConfig::Git {
+                repo: "/srv/pkgs".to_string(),
+                branch: None,
+                locked_commit: Some("abc123".to_string()),
+            })
+            .unwrap();
+    }
+}
