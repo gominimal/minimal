@@ -571,14 +571,19 @@ mod assess_seam {
 
     /// Runs the action a test set for `root` at `point`, if any.
     pub(super) fn reached(root: &Path, point: Point) {
-        let action = ACTIONS
+        if let Some(action) = take(root, point) {
+            action();
+        }
+    }
+
+    /// The action set for `root` at `point` that no assessment reached,
+    /// removed.
+    pub(super) fn take(root: &Path, point: Point) -> Option<Action> {
+        ACTIONS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_mut()
-            .and_then(|actions| actions.remove(&(root.to_path_buf(), point)));
-        if let Some(action) = action {
-            action();
-        }
+            .and_then(|actions| actions.remove(&(root.to_path_buf(), point)))
     }
 }
 
@@ -1366,11 +1371,14 @@ mod tests {
 
     /// A gitlink removed while the assessment runs (a reset in the box to a
     /// commit without the submodule, after the status and before the
-    /// gitlink listings) is caught by the listings read before the status:
-    /// otherwise the status, which hides the submodule, and the listings,
-    /// which no longer show it, read as a clean repository with nothing
-    /// unpushed. The control: assessed once the reset is done, the
-    /// submodule's directory is untracked work, so it never reads clean.
+    /// gitlink listings read after it) cannot make the assessment read clean:
+    /// the listings read before the status decline it, so it never reaches
+    /// the status, and the reset set for after the status is still pending.
+    /// Without that first check, the status (which hides the submodule) and
+    /// the later listings (which no longer show it) would answer no
+    /// uncommitted files and no unpushed commits. The control: once the
+    /// reset is done, the submodule's directory is untracked work, so a
+    /// fresh assessment never reads clean.
     #[tokio::test]
     async fn a_gitlink_removed_during_the_assessment_is_caught() {
         use crate::box_git::test_fixture::{git_available, plain_git, run};
@@ -1419,6 +1427,9 @@ mod tests {
             matches!(&declined, Err(VcsDecline::Unassessed(why)) if why.contains("submodules")),
             "{declined:?}"
         );
+        let reset = assess_seam::take(&root, assess_seam::Point::AfterStatus)
+            .expect("the assessment declined before its status");
+        reset();
 
         let after = vcs_at_risk_or_why(&root).await;
         assert!(
