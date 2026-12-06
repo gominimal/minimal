@@ -238,7 +238,8 @@ fn check_remote(repo: &str) -> Result<(), Error> {
 /// to a transport other than the network ones (https, http, ssh, git), rather
 /// than fetch it over the network. Mirrors git's own reading of a remote:
 /// `<scheme>://...` by its scheme, `<transport>::<address>` as a remote
-/// helper, `[user@]host:path` (a colon before any slash) as ssh, and
+/// helper when `<transport>` is the remote's leading run of URL scheme
+/// characters, `[user@]host:path` (a colon before any slash) as ssh, and
 /// anything else as a local path.
 fn is_local_remote(url: &str) -> bool {
     if let Some((scheme, _)) = url.split_once("://") {
@@ -247,7 +248,7 @@ fn is_local_remote(url: &str) -> bool {
             "https" | "http" | "ssh" | "git" | "git+ssh" | "ssh+git"
         );
     }
-    if url.contains("::") {
+    if names_a_remote_helper(url) {
         return true;
     }
     match (url.find(':'), url.find('/')) {
@@ -255,6 +256,18 @@ fn is_local_remote(url: &str) -> bool {
         (Some(_), None) => false,
         (None, _) => true,
     }
+}
+
+/// Whether git hands `url` to a remote helper: its leading run of URL
+/// scheme characters (a letter or digit, then letters, digits, `+`, `-`
+/// and `.`), empty or not, is followed by `::`. A `::` further on, as in
+/// a bracketed IPv6 host (`git@[2001:db8::1]:pkgs.git`), is not one.
+fn names_a_remote_helper(url: &str) -> bool {
+    let transport = url
+        .char_indices()
+        .find(|&(i, c)| !(c.is_ascii_alphanumeric() || (i > 0 && matches!(c, '+' | '-' | '.'))))
+        .map_or(url.len(), |(i, _)| i);
+    url[transport..].starts_with("::")
 }
 
 #[cfg(test)]
@@ -277,6 +290,10 @@ mod tests {
             "ssh://localhost/srv/repos/pkgs",
             "localhost:/srv/repos/pkgs",
             "http://127.0.0.1:8080/pkgs.git",
+            // A `::` that does not follow the leading scheme characters is
+            // not a remote helper: a bracketed IPv6 host is ssh.
+            "git@[2001:db8::1]:pkgs.git",
+            "[2001:db8::1]:pkgs.git",
         ] {
             assert!(!is_local_remote(url), "{url}");
         }
@@ -295,6 +312,9 @@ mod tests {
             "ext::sh -c true",
             "fd::3",
             "https::example.com/r.git",
+            "a+b.c-d::x",
+            "1x::y",
+            "::x",
             "./a:b",
         ] {
             assert!(is_local_remote(url), "{url}");
