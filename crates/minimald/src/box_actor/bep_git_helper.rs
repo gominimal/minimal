@@ -17,6 +17,13 @@
 //! empty `helper` that clears the list, and then the shipped helper. No git
 //! configuration file in the box is touched. The daemon rewrites the helper
 //! on every start of the box. A start without a usable grant removes it.
+//!
+//! A box with no GitHub grant gets a hint helper in its place
+//! ([`HINT_REL`]). It gives git no credential, so git asks the box's own
+//! helpers first and the terminal last, as it would without it. It only
+//! prints, on stderr, how a box gets a GitHub token. Its entries follow
+//! every helper the box configures and clear none, so a helper of the box's
+//! own that answers keeps git from running it.
 
 use std::io::Write as _;
 use std::os::fd::{AsRawFd as _, FromRawFd as _};
@@ -35,6 +42,14 @@ pub(crate) const HELPER_REL: &str = ".local/state/minimal/git-credential-minimal
 /// box's home. git does not read it: the launch sets the same entries in
 /// the box environment. It is there for a person in the box to read.
 pub(crate) const HELPER_CONFIG_REL: &str = ".local/state/minimal/git-credential.gitconfig";
+
+/// The hint helper of a box with no GitHub grant, relative to the box's home.
+pub(crate) const HINT_REL: &str = ".local/state/minimal/git-credential-minimal-hint";
+
+/// The line the hint helper prints when git asks for a credential for a
+/// GitHub host and nothing before it gave one.
+pub(crate) const HINT: &str = "minimal: this box holds no GitHub token. To give a new box one, \
+run `min auth login` on your computer and add \"github\" to network.uses in minimal.toml.";
 
 /// The helper's log, relative to the box's home: one line per answer,
 /// naming the host and never the value.
@@ -79,24 +94,43 @@ fn helper_entries() -> Vec<(String, String)> {
         .collect()
 }
 
+/// The git configuration entries that add the hint helper after every
+/// helper git read before it, for each grant host. No entry clears a helper.
+fn hint_entries() -> Vec<(String, String)> {
+    grant_hosts()
+        .into_iter()
+        .map(|host| {
+            (
+                format!("credential.https://{host}.helper"),
+                format!("!\"$HOME/{HINT_REL}\""),
+            )
+        })
+        .collect()
+}
+
 /// The command-scope git configuration a launch puts in the environment of
 /// the box with home `home` (BEP-015): `GIT_CONFIG_COUNT` and a
 /// `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` pair for each entry of
 /// [`helper_entries`]. The pairs start at index `first`, so the entries that
 /// the box environment already holds stay in front of them. `sealed` is the
-/// sealed values this launch places in the box environment. Empty when the
-/// box home holds no helper that answers with one of them, so a box without
-/// a usable grant keeps its own helpers. A helper that an earlier start
-/// wrote, and that this start did not replace or remove, does not count.
+/// sealed values this launch places in the box environment. When the box
+/// home holds no helper that answers with one of them, the entries are the
+/// hint helper's ([`hint_entries`]) where the home holds it, and none
+/// otherwise, so a box without a usable grant keeps its own helpers. A
+/// helper that an earlier start wrote, and that this start did not replace
+/// or remove, does not count.
 pub(crate) fn launch_git_config_env<'a>(
     home: &Path,
     first: usize,
     sealed: impl IntoIterator<Item = &'a str>,
 ) -> Vec<(String, String)> {
-    if !holds_current_helper(home, sealed) {
+    let entries = if holds_current_helper(home, sealed) {
+        helper_entries()
+    } else if holds_hint(home) {
+        hint_entries()
+    } else {
         return Vec::new();
-    }
-    let entries = helper_entries();
+    };
     let mut env = Vec::with_capacity(entries.len() * 2 + 1);
     for (offset, (key, value)) in entries.into_iter().enumerate() {
         let index = first + offset;
@@ -107,9 +141,19 @@ pub(crate) fn launch_git_config_env<'a>(
     env.push(("GIT_CONFIG_COUNT".to_string(), count.to_string()));
     tracing::debug!(
         hosts = ?grant_hosts(),
-        "set the git credential helper as the sole helper for the grant hosts"
+        "set the git credential helper for the grant hosts"
     );
     env
+}
+
+/// Whether the box home `home` holds, as a regular file under directories
+/// that are not symbolic links, the hint helper that [`install`] writes.
+fn holds_hint(home: &Path) -> bool {
+    let Ok(Some(dir)) = real_dir(home, HELPER_DIR_REL, false) else {
+        return false;
+    };
+    dir.read_file(file_name(HINT_REL), HELPER_READ_MAX_BYTES)
+        .is_ok_and(|body| body == hint_script().as_bytes())
 }
 
 /// The largest helper file that [`holds_current_helper`] reads.
@@ -133,8 +177,8 @@ fn holds_current_helper<'a>(home: &Path, sealed: impl IntoIterator<Item = &'a st
 /// What [`install`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Installed {
-    /// The box has no GitHub grant, so it gets no helper. A helper from an
-    /// earlier start is removed.
+    /// The box has no GitHub grant, so it gets the hint helper in place of
+    /// the helper. A helper from an earlier start is removed.
     NoGrant,
     /// The sealed value holds a character a shell or git can read as code,
     /// so no helper is written. A helper from an earlier start is removed.
@@ -166,8 +210,15 @@ pub(crate) fn install(
 ) -> std::io::Result<Installed> {
     let Some(delivery) = deliveries.first() else {
         remove_helper(home)?;
+        made_dir(home, HELPER_DIR_REL)?.write_atomically(
+            file_name(HINT_REL),
+            hint_script().as_bytes(),
+            0o755,
+        )?;
+        tracing::debug!(hosts = ?grant_hosts(), "wrote the git credential hint helper");
         return Ok(Installed::NoGrant);
     };
+    remove_hint(home)?;
     if !is_inert(&delivery.sealed) {
         tracing::warn!(
             variable = %delivery.variable,
@@ -224,6 +275,22 @@ fn remove_helper(home: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Removes the hint helper that an earlier start wrote, so a box that holds a
+/// grant runs no hint.
+fn remove_hint(home: &Path) -> std::io::Result<()> {
+    let Some(dir) = real_dir(home, HELPER_DIR_REL, false)? else {
+        return Ok(());
+    };
+    match dir.unlink(file_name(HINT_REL)) {
+        Ok(()) => {
+            tracing::debug!(file = HINT_REL, "removed the git credential hint helper");
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// The last component of the home-relative path `rel`.
@@ -434,11 +501,10 @@ fn is_inert(sealed: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// The helper: a POSIX shell script that answers git's `get` for an
-/// `https` request to a grant host, and stays silent for anything else, so
-/// git asks its next helper or gives up.
-fn helper_script(sealed: &str) -> String {
-    let hosts = bep::module::GITHUB
+/// The grant hosts as a shell `case` pattern: each host as git names it,
+/// with and without the HTTPS port.
+fn host_pattern() -> String {
+    bep::module::GITHUB
         .hosts
         .iter()
         .flat_map(|authority| {
@@ -450,7 +516,45 @@ fn helper_script(sealed: &str) -> String {
             }
         })
         .collect::<Vec<_>>()
-        .join("|");
+        .join("|")
+}
+
+/// The hint helper: a POSIX shell script that, for git's `get` for an
+/// `https` request to a grant host, prints [`HINT`] on stderr and gives no
+/// credential. git then asks its next helper or the terminal. It does
+/// nothing for any other request.
+fn hint_script() -> String {
+    let hosts = host_pattern();
+    format!(
+        r#"#!/bin/sh
+# Written by minimald for this box, which holds no GitHub grant. Edits are lost.
+# It gives git no credential. It says how a box gets a GitHub token.
+[ "$1" = get ] || exit 0
+protocol=
+host=
+while IFS= read -r line; do
+  [ -z "$line" ] && break
+  case "$line" in
+    protocol=*) protocol=${{line#protocol=}} ;;
+    host=*) host=${{line#host=}} ;;
+  esac
+done
+[ "$protocol" = https ] || exit 0
+case "$host" in
+  {hosts}) ;;
+  *) exit 0 ;;
+esac
+printf '%s\n' '{HINT}' >&2
+exit 0
+"#
+    )
+}
+
+/// The helper: a POSIX shell script that answers git's `get` for an
+/// `https` request to a grant host, and stays silent for anything else, so
+/// git asks its next helper or gives up.
+fn helper_script(sealed: &str) -> String {
+    let hosts = host_pattern();
     format!(
         r#"#!/bin/sh
 # Written by minimald for this box's GitHub grant. Edits are lost.
