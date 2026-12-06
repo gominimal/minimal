@@ -1137,8 +1137,48 @@ pub(crate) fn should_warm_host_cache(use_minvmd: bool) -> bool {
     client::client_host_kind(use_minvmd) != paths::HostKind::Minvmd
 }
 
+/// Whether the user typed the old `--session` spelling of `min add --box`.
+/// `typed` is the process argv. clap gives the alias no trace in the
+/// parsed args, so this counts every typed `--session` word, before and
+/// after a `--`. A package list can hold a literal `--session` (the list
+/// is a trailing var arg), so the words that clap put in the package list
+/// do not count.
+pub(crate) fn typed_add_session_flag(typed: &[String], packages: &[String]) -> bool {
+    let is_session = |arg: &&String| arg.as_str() == "--session";
+    typed.iter().filter(is_session).count() > packages.iter().filter(is_session).count()
+}
+
+/// The line `min add --session` prints on stderr before it does what
+/// `min add --box` does. 0.8 keeps `--session` as a hidden alias.
+pub(crate) fn add_session_renamed_hint(packages: &[String]) -> String {
+    format!(
+        "min add --session is now --box. min add --box {} does the same. \
+         0.9 removes --session.",
+        packages.join(" ")
+    )
+}
+
+/// The line `min add --box` prints on stderr after it writes the packages
+/// to `minimal.toml`. The host-side add does not install into a running
+/// box. Inside a box, the helper's `min add` with no flag adds to the box
+/// itself.
+pub(crate) fn add_box_note(packages: &[String]) -> String {
+    format!(
+        "A box that already exists does not get these packages. \
+         Each new session box has them. To add them to a running box, \
+         run min add {} inside that box.",
+        packages.join(" ")
+    )
+}
+
 /// Add packages as dependencies to the project's `minimal.toml`.
 pub async fn cmd_add(global: &GlobalArgs, args: AddArgs) -> Result<(), mctx::Error> {
+    let typed = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    if args.kind.in_box && typed_add_session_flag(&typed, &args.packages) {
+        eprintln!("{}", add_session_renamed_hint(&args.packages));
+    }
     let config = build_config(global)?;
     let mut ctx = match mctx::Context::new(config) {
         Ok(ctx) => ctx,
@@ -1193,7 +1233,7 @@ pub async fn cmd_add(global: &GlobalArgs, args: AddArgs) -> Result<(), mctx::Err
             graph.top_levels.clone(),
             mctx::AddDepMode::TaskPackages { name: task },
         )?,
-        AddKind { session: true, .. } => {
+        AddKind { in_box: true, .. } => {
             ctx.add_deps(
                 &graph,
                 graph.top_levels.clone(),
@@ -1202,13 +1242,7 @@ pub async fn cmd_add(global: &GlobalArgs, args: AddArgs) -> Result<(), mctx::Err
             // The host-side add updates `minimal.toml`; unlike the
             // in-box helper it does not install into a running box.
             // Qualify the success line so it is not read as a live install.
-            eprintln!(
-                "Note: this updated minimal.toml. It does not change a \
-                 running session box. Session boxes that start after this \
-                 change get the package. To add it to a running box, run \
-                 `min add --box {}` inside that box.",
-                args.packages.join(" ")
-            );
+            eprintln!("{}", add_box_note(&args.packages));
         }
         _ => unreachable!(),
     }
@@ -1705,5 +1739,113 @@ mod init_tests {
                 "the .minimal file is unchanged"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod add_tests {
+    use super::*;
+
+    fn add_args(argv: &[&str]) -> Result<AddArgs, clap::Error> {
+        use clap::Parser as _;
+        let cli = crate::Cli::try_parse_from(std::iter::once("min").chain(argv.iter().copied()))?;
+        match cli.command {
+            Some(crate::Command::Add(args)) => Ok(args),
+            _ => panic!("not an add command"),
+        }
+    }
+
+    /// `min add --box` is the flag. 0.8 keeps `--session` as a hidden alias
+    /// that does the same, and `cmd_add` prints the rename hint for it.
+    #[test]
+    fn add_box_parses_and_session_still_works_hidden() {
+        let args = add_args(&["add", "--box", "ripgrep"]).expect("--box parses");
+        assert!(args.kind.in_box);
+        assert_eq!(args.packages, ["ripgrep"]);
+        let args = add_args(&["add", "--session", "ripgrep"]).expect("--session still parses");
+        assert!(args.kind.in_box, "--session is --box");
+        assert_eq!(args.packages, ["ripgrep"]);
+        for other in ["--runtime", "--build"] {
+            let err = add_args(&["add", other, "--session", "ripgrep"])
+                .err()
+                .unwrap_or_else(|| panic!("{other} and --session conflict"));
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+            let err = err.to_string();
+            assert!(
+                !err.contains("--session"),
+                "the conflict leaves out --session:\n{err}"
+            );
+        }
+        let err = add_args(&["add", "ripgrep"]).expect_err("min add needs one kind flag");
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        let err = err.to_string();
+        assert!(err.contains("--box"), "the error names --box:\n{err}");
+        assert!(
+            !err.contains("--session"),
+            "the error leaves out --session:\n{err}"
+        );
+
+        let help = {
+            use clap::Parser as _;
+            crate::Cli::try_parse_from(["min", "add", "--help"])
+                .map(|_| ())
+                .expect_err("--help ends the parse")
+                .to_string()
+        };
+        assert!(
+            help.contains("--box"),
+            "min add --help shows --box:\n{help}"
+        );
+        assert!(
+            !help.contains("--session"),
+            "min add --help hides --session:\n{help}"
+        );
+    }
+
+    #[test]
+    fn add_session_hint_names_the_box_command() {
+        let packages = ["ripgrep".to_owned(), "jq".to_owned()];
+        assert_eq!(
+            add_session_renamed_hint(&packages),
+            "min add --session is now --box. min add --box ripgrep jq does the same. \
+             0.9 removes --session."
+        );
+        assert_eq!(
+            add_box_note(&packages),
+            "A box that already exists does not get these packages. Each new session \
+             box has them. To add them to a running box, run min add ripgrep jq \
+             inside that box."
+        );
+    }
+
+    /// The hint prints for a typed `--session`, not for `--box`, and not
+    /// for a literal `--session` in the package list.
+    #[test]
+    fn add_session_hint_follows_the_typed_flag() {
+        let argv = |words: &[&str]| words.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+        assert!(typed_add_session_flag(
+            &argv(&["min", "add", "--session", "ripgrep"]),
+            &argv(&["ripgrep"])
+        ));
+        assert!(!typed_add_session_flag(
+            &argv(&["min", "add", "--box", "ripgrep"]),
+            &argv(&["ripgrep"])
+        ));
+        assert!(!typed_add_session_flag(
+            &argv(&["min", "add", "--box", "ripgrep", "--session"]),
+            &argv(&["ripgrep", "--session"])
+        ));
+        assert!(!typed_add_session_flag(
+            &argv(&["min", "add", "--box", "--", "--session"]),
+            &argv(&["--session"])
+        ));
+        assert!(typed_add_session_flag(
+            &argv(&["min", "add", "--session", "--", "ripgrep", "--session"]),
+            &argv(&["ripgrep", "--session"])
+        ));
+        assert!(!typed_add_session_flag(
+            &argv(&["min", "add", "--box", "--", "ripgrep", "--session"]),
+            &argv(&["ripgrep", "--session"])
+        ));
     }
 }
