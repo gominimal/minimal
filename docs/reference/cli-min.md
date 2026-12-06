@@ -1725,6 +1725,12 @@ tool or dependency, and refresh local checkouts of upstream packages and
 the embedded standard library. See the [mip reference](./cli-mip.md) for
 details.
 
+When the repository's `origin` remote is on github.com, `min init` also writes
+`uses = ["github"]` under `[defaults.network]`. Each box then gets GitHub's
+hosts, and after you run `min auth login` it gets the GitHub token too. A box
+created before you sign in starts without the token, and git in it says how to
+get one. See [`network.uses`](./minimal-dot-toml.md).
+
 `min update` is not a self-update. It re-pins the project's `[upstream]` link
 (and any sideloads) in `minimal.toml` to the current head of each tracking
 branch — rewriting `locked_commit` and leaving the file modified in your
