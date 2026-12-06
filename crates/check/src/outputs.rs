@@ -75,9 +75,8 @@ impl crate::GraphBasedChecker for OutputTypesValid {
 /// One package's output-types walk: its outputs in declaration order, the
 /// target arch, what names its cached build, the cache, the check cache and
 /// the cancel token. Built under the graph's guard, run on the blocking pool
-/// without it: the walk opens and ELF-parses every output file (about half a
-/// millisecond each from a cold page cache), which inline held the thread
-/// that polls every in-flight package's checkers.
+/// without it: the walk opens and ELF-parses every output file, about half a
+/// millisecond each from a cold page cache.
 struct OutputTypesScan {
     outputs: Vec<(String, BuildOutput)>,
     arch: Arch,
@@ -1212,19 +1211,7 @@ mod tests {
     async fn output_types_valid_fails_a_malformed_binary_off_the_polling_thread() {
         let tmpdir = make_tmp_dir("types_malformed");
         let ctx = make_ctx(&tmpdir, vec![]);
-        let graph = graph_with_pkg(
-            r#"
-            let {BuildSpec, OutputBin, ..} = import "minimal.ncl" in
-            {
-                name = "malformed",
-                build_deps = [],
-                cmd = "",
-                outputs = {
-                    bin = {glob = "bin/*", allow_missing_interpreter = false} | OutputBin,
-                },
-            } | BuildSpec
-            "#,
-        );
+        let graph = pkg_with_executable_output("malformed");
         staged_build(&ctx, &graph, "malformed", |root| {
             std::fs::write(root.join("bin/tool"), b"not an executable")
                 .expect("write malformed binary");
@@ -1264,8 +1251,10 @@ mod tests {
         std::fs::remove_dir_all(&tmpdir).expect("cleanup test tmp dir");
     }
 
-    /// A package with one binary output, `bin/*`, for the output-types tests.
-    fn pkg_with_binary_output(name: &str) -> Arc<RwLock<Graph>> {
+    /// A package with one executable output, `bin/*` declared `OutputBin`,
+    /// for the output-types tests. Unlike `pkg_with_bin_output`'s
+    /// `OutputData`, a file there must be an ELF binary or a `#!` script.
+    fn pkg_with_executable_output(name: &str) -> Arc<RwLock<Graph>> {
         graph_with_pkg(&format!(
             r#"
             let {{BuildSpec, OutputBin, ..}} = import "minimal.ncl" in
@@ -1321,7 +1310,7 @@ mod tests {
     async fn output_types_valid_cancelled_before_the_cache_read_never_passes() {
         let tmpdir = make_tmp_dir("types_cancel_first");
         let ctx = make_ctx(&tmpdir, vec![]);
-        let graph = pkg_with_binary_output("empty");
+        let graph = pkg_with_executable_output("empty");
         staged_build(&ctx, &graph, "empty", |_| {}).await;
         let scan = output_types_scan(&ctx, &graph, "empty").await;
 
@@ -1348,7 +1337,7 @@ mod tests {
     async fn output_types_valid_cancelled_mid_walk_never_passes() {
         let tmpdir = make_tmp_dir("types_cancel_mid");
         let ctx = make_ctx(&tmpdir, vec![]);
-        let graph = pkg_with_binary_output("two");
+        let graph = pkg_with_executable_output("two");
         staged_build(&ctx, &graph, "two", |root| {
             std::fs::write(root.join("bin/a"), b"#!/bin/sh\necho a\n").expect("write a");
             std::fs::write(root.join("bin/b"), b"#!/bin/sh\necho b\n").expect("write b");
