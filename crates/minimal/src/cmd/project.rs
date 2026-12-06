@@ -1211,13 +1211,14 @@ pub async fn cmd_add(global: &GlobalArgs, args: AddArgs) -> Result<(), mctx::Err
                 mctx::AddDepMode::SessionPackages,
             )?;
             // The host-side add updates `minimal.toml`; unlike the
-            // in-session helper it does not install into a running session.
+            // in-box helper it does not install into a running box.
             // Qualify the success line so it is not read as a live install.
             eprintln!(
-                "Note: this updated minimal.toml; a running session is \
-                 not modified. The package will be present in sessions \
-                 activated after this change; to add it to an already-running \
-                 session, run `min add --session` from inside that session."
+                "Note: this updated minimal.toml. It does not change a \
+                 running session box. Session boxes that start after this \
+                 change get the package. To add it to a running box, run \
+                 `min add --box {}` inside that box.",
+                args.packages.join(" ")
             );
         }
         _ => unreachable!(),
