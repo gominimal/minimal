@@ -131,16 +131,18 @@ impl BoxScope {
         // A relative `dir` was joined onto the declaring file's directory
         // when the file was read: show it under the workspace or the
         // checkout, never by the daemon's path to either.
-        let (base, within, rel) = if let Ok(rel) = path.strip_prefix(&self.root) {
-            (self.root.as_path(), Within::Project, rel)
-        } else if let Some(checkout) = checkout
-            && let Ok(rel) = path.strip_prefix(checkout)
-        {
-            (checkout, Within::Repository, rel)
-        } else if checkout.is_some() {
-            return Err(refuse(path, outside_reason(Within::Repository)));
-        } else {
-            return Err(refuse(path, outside_reason(Within::Project)));
+        // A repository's layer is held to its checkout alone: a `dir` it
+        // names in the workspace is refused too, as one anywhere else outside
+        // the checkout is.
+        let (base, within, rel) = match checkout {
+            Some(checkout) => match path.strip_prefix(checkout) {
+                Ok(rel) => (checkout, Within::Repository, rel),
+                Err(_) => return Err(refuse(path, outside_reason(Within::Repository))),
+            },
+            None => match path.strip_prefix(&self.root) {
+                Ok(rel) => (self.root.as_path(), Within::Project, rel),
+                Err(_) => return Err(refuse(path, outside_reason(Within::Project))),
+            },
         };
         // `..` is resolved by name, against the directories written before
         // it, and may not climb above the base. Every directory of the
@@ -494,6 +496,28 @@ mod tests {
         );
         assert!(reason.contains("`..`"), "{reason}");
         assert!(reason.contains("The repository must change"), "{reason}");
+    }
+
+    /// A repository's layer is held to its checkout: a directory in the
+    /// box's workspace that it names is refused as one outside the
+    /// repository, though the project itself may name that directory.
+    #[test]
+    fn a_directory_in_the_workspace_named_by_a_repository_is_refused() {
+        let ws = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let private = ws.path().join("private-layer");
+        std::fs::create_dir_all(&private).unwrap();
+
+        let (link, reason) = refusal(
+            scope(ws.path())
+                .resolve_link_from(&dir(&private), Some(checkout.path()))
+                .unwrap_err(),
+        );
+
+        assert_eq!(link, private.display().to_string());
+        assert!(reason.contains("only inside that repository"), "{reason}");
+        // The negative control: named by the project, the directory is followed.
+        scope(ws.path()).check_link(&dir(&private)).unwrap();
     }
 
     /// Every reason is whole sentences, one fact each: none joins two with
