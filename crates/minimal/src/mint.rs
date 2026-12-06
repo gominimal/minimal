@@ -1004,7 +1004,8 @@ mod host_key {
 
 #[cfg(target_os = "linux")]
 mod host_key {
-    use bep::secret_items::{Items, SessionItems};
+    use bep::host_items::HostItems;
+    use bep::secret_items::Items;
     use zeroize::Zeroizing;
 
     use super::{CLIENT_KEY_ACCOUNT, CLIENT_KEY_LABEL, CLIENT_KEY_SERVICE, ClientKeyError};
@@ -1016,11 +1017,11 @@ mod host_key {
     ];
 
     pub(super) fn find() -> Result<Option<Zeroizing<Vec<u8>>>, ClientKeyError> {
-        find_in(&SessionItems::new())
+        find_in(&HostItems::new())
     }
 
     pub(super) fn store(secret: &str) -> Result<(), ClientKeyError> {
-        store_in(&SessionItems::new(), secret)
+        store_in(&HostItems::new(), secret)
     }
 
     /// The kept item's text. Every failure is [`ClientKeyError::Store`]: a
@@ -2963,6 +2964,16 @@ pub(crate) mod tests {
             "[secret-store-rules.npm-token]\n\
              authorities = [\"registry.npmjs.org\"]\n\
              header = \"Authorization\"\n\
+             prefix = \"Bearer \"\n",
+        )
+        .unwrap();
+        // Only the organization configuration keeps `action` (BEP-094).
+        std::fs::create_dir_all(organization.parent().unwrap()).unwrap();
+        std::fs::write(
+            &organization,
+            "[secret-store-rules.npm-token]\n\
+             authorities = [\"registry.npmjs.org\"]\n\
+             header = \"Authorization\"\n\
              prefix = \"Bearer \"\n\
              action = \"deny\"\n",
         )
@@ -2973,8 +2984,9 @@ pub(crate) mod tests {
             err.to_string(),
             format!(
                 "min did not mint a store handle for npm-token: the store rules that bep serve \
-                 reads from {} set action = \"deny\" for npm-token.",
-                bep_config.display()
+                 reads from {} and {} set action = \"deny\" for npm-token.",
+                bep_config.display(),
+                organization.display()
             )
         );
     }

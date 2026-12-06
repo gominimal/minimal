@@ -2,12 +2,14 @@
 //! (BEP-088, BEP-089).
 //!
 //! [`SecretService`] generates each proxy key as a software P-256 key and
-//! holds its private half in Secret Service through
-//! [`secret_items`](crate::secret_items), as [`signin`](crate::signin) holds
-//! the sign-in. Each item has one attribute, `service`, whose value is the
-//! role's label in its slot (see [`Role::slot_label`]). Secret Service holds no key non-exportable and
-//! has no control per program, so a program running as the proxy's user can
-//! read these keys.
+//! holds its private half in the host's items
+//! ([`host_items`](crate::host_items)), as [`signin`](crate::signin) holds
+//! the sign-in: in Secret Service, or in Minimal's encrypted file store on
+//! a host that has no Secret Service. Each item has one attribute, `service`,
+//! whose value is the role's label in its slot (see [`Role::slot_label`]).
+//! Neither store holds a key non-exportable or has a control per program,
+//! so a program running as the proxy's user can read these keys. Each key
+//! names the store that holds it ([`HeldKey::store`]).
 //!
 //! A locked keyring and a Secret Service that this session cannot reach are
 //! [`KeyError::Locked`] and [`KeyError::Unreachable`]. Neither removes or
@@ -21,24 +23,23 @@ use base64::Engine as _;
 use p256::{PublicKey, SecretKey};
 use zeroize::Zeroizing;
 
+use crate::host_items::HostItems;
 use crate::keys::{HeldKey, KeyError, KeyStore, Role, Slot, missing_in};
 use crate::seal::ProxyPublicKey;
-use crate::secret_items::{Cause, Items, SessionItems};
+use crate::secret_items::{Cause, Items, Place};
 
 /// The one attribute of each item. Its value is the role's slot label.
 const ATTRIBUTE: &str = "service";
 
-/// The store name in the log lines.
-const STORE: &str = "secret-service";
-
-/// The proxy's keys in Secret Service.
+/// The proxy's software keys in the host's items.
 #[derive(Debug, Clone, Default)]
-pub struct SecretService<I = SessionItems> {
+pub struct SecretService<I = HostItems> {
     items: I,
 }
 
 impl SecretService {
-    /// The store in the user's Secret Service.
+    /// The store in the user's Secret Service, or in Minimal's encrypted
+    /// file store on a host that has no Secret Service.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -53,12 +54,16 @@ impl<I: Items> SecretService<I> {
         Self { items }
     }
 
-    /// The private half held for `role` in `slot`, or `None`.
+    /// The private half held for `role` in `slot`, or `None`. On a host
+    /// whose Secret Service this session cannot reach, `None` is the
+    /// answer only when the encrypted file store holds the key. Otherwise
+    /// the answer is [`KeyError::Unreachable`], because a keyring out of
+    /// reach can hold the key (BEP-089).
     fn lookup(&self, role: Role, slot: Slot) -> Result<Option<SecretKey>, KeyError> {
         let label = role.slot_label(slot);
         let Some(held) = self
             .items
-            .lookup(&[(ATTRIBUTE, &label)])
+            .lookup_everywhere(&[(ATTRIBUTE, &label)])
             .map_err(|cause| failure(role, &cause))?
         else {
             return Ok(None);
@@ -94,6 +99,15 @@ impl<I: Items> SecretService<I> {
             })
     }
 
+    /// The store that holds the item for `role` in `slot`.
+    fn place(&self, role: Role, slot: Slot) -> Result<Place, KeyError> {
+        let label = role.slot_label(slot);
+        self.items
+            .place(&[(ATTRIBUTE, &label)])
+            .map(|place| place.unwrap_or(Place::SecretService))
+            .map_err(|cause| failure(role, &cause))
+    }
+
     /// Removes the item for `role` in `slot`. An empty slot is not an error.
     fn clear(&self, role: Role, slot: Slot) -> Result<(), KeyError> {
         let label = role.slot_label(slot);
@@ -110,6 +124,7 @@ fn failure(role: Role, cause: &Cause) -> KeyError {
     match cause {
         Cause::Locked(_) => KeyError::Locked { role, detail },
         Cause::Unreachable(_) | Cause::NoProvider(_) => KeyError::Unreachable { role, detail },
+        Cause::Files(_) => KeyError::FileStore { role, detail },
         // A provider that does not answer in time can hold the key, so it
         // is not the headless host that has no Secret Service.
         _ => KeyError::Store { role, detail },
@@ -119,7 +134,7 @@ fn failure(role: Role, cause: &Cause) -> KeyError {
 fn unreadable(role: Role) -> KeyError {
     KeyError::Store {
         role,
-        detail: "Secret Service holds an item for this key that is not a P-256 private key".into(),
+        detail: "the item held for this key is not a P-256 private key".into(),
     }
 }
 
@@ -133,11 +148,15 @@ fn random_secret() -> Result<SecretKey, getrandom::Error> {
     }
 }
 
-/// A software key that Secret Service holds. The private half is in this
-/// process's memory while the proxy runs, and zeroed on drop.
+/// A software key that Secret Service or Minimal's encrypted file store
+/// holds. The
+/// private half is in this process's memory while the proxy runs, and
+/// zeroed on drop.
 pub struct SecretServiceKey {
     role: Role,
     secret: SecretKey,
+    /// The store that holds the key.
+    place: Place,
 }
 
 impl std::fmt::Debug for SecretServiceKey {
@@ -154,7 +173,7 @@ impl HeldKey for SecretServiceKey {
     }
 
     fn store(&self) -> Option<&'static str> {
-        Some("secret-service")
+        Some(self.place.name())
     }
 
     fn public(&self) -> ProxyPublicKey {
@@ -202,8 +221,13 @@ impl<I: Items> KeyStore for SecretService<I> {
         let Some(secret) = self.lookup(role, Slot::Held)? else {
             return Ok(None);
         };
-        let key = SecretServiceKey { role, secret };
-        tracing::info!(role = %role, fingerprint = %key.public().kid(), store = STORE, "loaded a proxy key");
+        let place = self.place(role, Slot::Held)?;
+        let key = SecretServiceKey {
+            role,
+            secret,
+            place,
+        };
+        tracing::info!(role = %role, fingerprint = %key.public().kid(), store = place.name(), "loaded a proxy key");
         Ok(Some(key))
     }
 
@@ -213,8 +237,23 @@ impl<I: Items> KeyStore for SecretService<I> {
             detail: format!("the random source failed: {err}"),
         })?;
         self.store(role, slot, &secret)?;
-        let key = SecretServiceKey { role, secret };
-        tracing::info!(role = %role, fingerprint = %key.public().kid(), store = STORE, "generated a proxy key");
+        // A failed generation leaves no key in the slot. The key is
+        // stored, so a failure to read where it went takes it out again.
+        let place = match self.place(role, slot) {
+            Ok(place) => place,
+            Err(err) => {
+                if let Err(kept) = self.clear(role, slot) {
+                    tracing::warn!(role = %role, error = %kept, "a proxy key that was not read back stays in its store");
+                }
+                return Err(err);
+            }
+        };
+        let key = SecretServiceKey {
+            role,
+            secret,
+            place,
+        };
+        tracing::info!(role = %role, fingerprint = %key.public().kid(), store = place.name(), "generated a proxy key");
         Ok(key)
     }
 

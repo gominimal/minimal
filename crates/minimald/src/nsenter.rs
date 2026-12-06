@@ -582,9 +582,10 @@ impl Injection {
         cmd.arg("--").arg(&self.program).args(&self.args);
 
         // SAFETY: the closure runs in the forked child between `fork` and
-        // `exec`, where only async-signal-safe calls are legal. `dup2` and
-        // `fcntl` are both on that list, and the closure allocates nothing and
-        // touches no lock. It borrows only `pidfd`, which it owns.
+        // `exec`, where only async-signal-safe calls are legal. `dup2`,
+        // `fcntl` and `close_range` are all on that list, and the closure
+        // allocates nothing and touches no lock. It borrows only `pidfd`,
+        // which it owns.
         //
         // std installs the child's stdio before running pre_exec closures, so
         // fds 0-2 are already final and fd 3 is free to claim.
@@ -601,7 +602,11 @@ impl Injection {
                 } else if libc::dup2(raw, PIDFD_FD) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
-                Ok(())
+                // The shim is handed its standard streams and the pidfd, and
+                // nothing else the daemon holds (inbox#1341): it joins the
+                // box's namespaces, so a descriptor it carried would be inside
+                // the box with it.
+                sandbox::mark_fds_cloexec_from(PIDFD_FD + 1)
             });
         }
 
@@ -899,6 +904,18 @@ pub fn shim_main(args: ShimArgs) -> Result<i32, NsenterError> {
             // OnceLock, valid and immutable for the program's lifetime.
             sandbox::install_socket_family_filter(socket_family_filter)?;
             Ok(())
+        });
+
+        cmd.pre_exec(|| {
+            // The program is handed its standard streams and nothing else
+            // (inbox#1341). The daemon that started this shim may have held a
+            // descriptor that is not close-on-exec, and the shim kept it
+            // through its own exec; whatever it is, it does not go into the
+            // box. Marked rather than closed, so the spawn's own pipe still
+            // reports a failed exec.
+            // SAFETY: `mark_fds_cloexec_from` is async-signal-safe and marks
+            // only this forked child's own descriptors.
+            sandbox::mark_fds_cloexec_from(sandbox::FIRST_UNHANDED_FD)
         });
     }
 

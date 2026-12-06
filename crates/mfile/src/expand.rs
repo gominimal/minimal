@@ -49,6 +49,7 @@ use crate::box_types::{
 use crate::entry::{BoxEntry, EntryTable};
 use crate::error::{EntryHeader, SpecKeyProblem};
 use crate::spec::{DECLARED_BY, HookDeclarer};
+use crate::trusted_ca::TrustedCaSource;
 
 /// The built-in Box Types. A `[defaults.<name>]` table for one of these,
 /// or for a project type, is that type's defaults, not a `[defaults]` key.
@@ -108,11 +109,14 @@ pub enum Layer {
     Loadouts,
     /// The creating command's command-line overrides.
     Overrides,
+    /// The client configuration (config.toml): its `trusted_cas`, which
+    /// joins every box whatever its `loadout_mode`.
+    ClientConfig,
 }
 
 impl Layer {
     /// Every layer, in the order the fold applies them (BOX-064).
-    pub const ORDER: [Layer; 7] = [
+    pub const ORDER: [Layer; 8] = [
         Layer::Upstream,
         Layer::TypeDefaults,
         Layer::Defaults,
@@ -120,6 +124,7 @@ impl Layer {
         Layer::Entry,
         Layer::Loadouts,
         Layer::Overrides,
+        Layer::ClientConfig,
     ];
 }
 
@@ -168,6 +173,89 @@ impl Origin {
     }
 }
 
+/// Who set a value (BOX-238): the project, by its root path, or the loadout,
+/// by its name. It is host-specific, so it is reported beside the spec and
+/// never in the spec's bytes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Principal {
+    /// The project whose `minimal.toml` set the value, by its root.
+    Project(std::path::PathBuf),
+    /// The selected loadout that set the value.
+    Loadout(String),
+}
+
+impl Origin {
+    /// The principal that set a value of this origin in the project at
+    /// `root` (BOX-238). A value from `[upstream]` or from the defaults of a
+    /// built-in Box Type has none: neither layer has a project or a loadout.
+    /// A value from the command line has none either.
+    #[must_use]
+    pub fn principal(&self, root: &std::path::Path) -> Option<Principal> {
+        match self.layer {
+            // The client configuration is neither a project nor a loadout.
+            Layer::Upstream | Layer::Overrides | Layer::ClientConfig => None,
+            Layer::TypeDefaults => {
+                let builtin = self
+                    .box_type
+                    .as_deref()
+                    .is_some_and(|name| BUILTIN_BOX_TYPES.contains(&name));
+                (!builtin).then(|| Principal::Project(root.to_path_buf()))
+            }
+            Layer::Defaults | Layer::DefaultsType | Layer::Entry => {
+                Some(Principal::Project(root.to_path_buf()))
+            }
+            Layer::Loadouts => self.loadout.clone().map(Principal::Loadout),
+        }
+    }
+}
+
+impl ExpansionReport {
+    /// The principal of each value of the expansion, by the key the report
+    /// names it with: a top-level key of the spec, `env_vars.<NAME>`, or
+    /// `network.<key>` (BOX-238). A list of origins gives each one once. A
+    /// value with no principal has an empty list. The report is not in the
+    /// spec's bytes, and neither is this.
+    #[must_use]
+    pub fn principals(
+        &self,
+        root: &std::path::Path,
+    ) -> std::collections::BTreeMap<String, Vec<Principal>> {
+        let mut out: std::collections::BTreeMap<String, Vec<Principal>> =
+            std::collections::BTreeMap::new();
+        fn add(
+            out: &mut std::collections::BTreeMap<String, Vec<Principal>>,
+            root: &std::path::Path,
+            key: String,
+            origin: &Origin,
+        ) {
+            let list = out.entry(key).or_default();
+            if let Some(principal) = origin.principal(root)
+                && !list.contains(&principal)
+            {
+                list.push(principal);
+            }
+        }
+        for (key, value) in &self.values {
+            match value {
+                ValueOrigin::Value(origin) => add(&mut out, root, key.clone(), origin),
+                ValueOrigin::List(origins) => {
+                    out.entry(key.clone()).or_default();
+                    for origin in origins {
+                        add(&mut out, root, key.clone(), origin);
+                    }
+                }
+            }
+        }
+        for (name, origin) in &self.env_vars {
+            add(&mut out, root, format!("{ENV_VARS_KEY}.{name}"), origin);
+        }
+        for (key, origin) in &self.network {
+            add(&mut out, root, format!("network.{key}"), origin);
+        }
+        out
+    }
+}
+
 /// Where the value of one top-level key came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueOrigin {
@@ -211,6 +299,11 @@ pub struct ExpansionReport {
     /// Whether the expanded entry is the implicit default session entry,
     /// which the file does not declare (BOX-165).
     pub implicit: bool,
+    /// The canonical PEM of each certificate the client configuration's
+    /// `trusted_cas` names, in its order, whether or not an earlier layer
+    /// names it too. Only these may reach the trust store of the machine
+    /// around the box, which every box on that machine shares.
+    pub client_config_cas: Vec<String>,
 }
 
 /// The parts of a variable name that make it look like a secret's, upper
@@ -369,6 +462,82 @@ pub struct Layers {
     /// "store"` reference to its item (BOX-071). The client fills this
     /// from its own configuration, never from the project file.
     pub store_rules: BTreeMap<String, StoreRule>,
+    /// The `trusted_cas` items of the client configuration, the
+    /// organization's file and the user's together, as written: each a
+    /// table with one of `keychain`, `file` or `pem`. They form the
+    /// [`Layer::ClientConfig`] layer, which applies whatever the box's
+    /// `loadout_mode`. The client writes a relative `file` against the
+    /// directory of the config.toml that names it before it fills this.
+    pub client_trusted_cas: Vec<toml::Value>,
+    /// Reads the `keychain` and `file` items of `trusted_cas`. `None`
+    /// reads only `pem` items, and refuses any other.
+    pub trusted_ca_resolver: Option<CaResolver>,
+    /// What the client knows of the host and the command, which decides
+    /// whether a loadout's service fits the box (BOX-241).
+    pub service_facts: ServiceFacts,
+}
+
+/// Reads the certificates that a `keychain` or `file` item of a layer's
+/// `trusted_cas` names. The client implements it with the host's files and
+/// native store, so the fold does no I/O of its own.
+pub trait TrustedCaResolver: Send + Sync {
+    /// The bytes of each source `item` names: PEM text with one or more
+    /// certificates, or one DER certificate. `origin` is the layer that
+    /// names the item, which a relative `file` is relative to. Expansion
+    /// checks and rewrites what this returns.
+    ///
+    /// # Errors
+    ///
+    /// Why the item cannot be read, in the user's words.
+    fn resolve(&self, origin: &Origin, item: &TrustedCaSource) -> Result<Vec<Vec<u8>>, String>;
+}
+
+/// A shared [`TrustedCaResolver`], as [`Layers`] holds one. Two are equal
+/// when they are the same resolver.
+#[derive(Clone)]
+pub struct CaResolver(pub std::sync::Arc<dyn TrustedCaResolver>);
+
+impl std::fmt::Debug for CaResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CaResolver")
+    }
+}
+
+impl PartialEq for CaResolver {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// What decides whether a service that a loadout names fits the box
+/// (BOX-241). The client fills it from the command line and the host. The
+/// default takes a service everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServiceFacts {
+    /// The command carries `--deny-all-egress`.
+    pub deny_all_egress: bool,
+    /// A proxy serves the box, so it can carry a grant.
+    pub proxy_serves: bool,
+    /// The host's native secret store can be used.
+    pub native_store_usable: bool,
+    /// The box's lookups go through a resolver that steers a credentialed
+    /// name to the proxy, which `dns` and `both` steering need.
+    pub box_zone_resolver: bool,
+    /// The network of the box is `none` once the command line is applied, as
+    /// `--network none` makes it over a project's own mode.
+    pub network_none: bool,
+}
+
+impl Default for ServiceFacts {
+    fn default() -> Self {
+        Self {
+            deny_all_egress: false,
+            proxy_serves: true,
+            native_store_usable: true,
+            box_zone_resolver: true,
+            network_none: false,
+        }
+    }
 }
 
 /// The layer of one selected loadout.
@@ -485,6 +654,55 @@ pub struct Expansion {
     /// with the layer that carried it, in layer order. The caller warns
     /// about each one. Never in the spec bytes or the report.
     pub ignored_sections: Vec<(String, Origin)>,
+    /// The sealed grants that a service in `network.uses` derived (BEP-103),
+    /// in service order, and each one that a declared grant of the same
+    /// variable beat.
+    pub derived_grants: Vec<DerivedGrant>,
+    /// The `[network]` of each selected loadout that BOX-064's gate admits,
+    /// checked and set aside (BOX-239). The spec holds none of it: the client
+    /// joins the egress lists after the last layer (BOX-240).
+    pub loadout_network: Vec<LoadoutNetwork>,
+    /// Each service that a selected loadout names, once, with whether the
+    /// box took it or left it out whole (BOX-241).
+    pub loadout_services: Vec<LoadoutService>,
+}
+
+/// A loadout's `[network]` table (BOX-239).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadoutNetwork {
+    /// The loadout's name.
+    pub loadout: String,
+    /// The hosts of `egress.allow_dns_hosts`.
+    pub allow_dns_hosts: Vec<String>,
+    /// The subnets of `egress.allow_subnets`.
+    pub allow_subnets: Vec<String>,
+}
+
+/// A service that a loadout names and what the box did with it (BOX-241).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadoutService {
+    /// The loadout that named it first.
+    pub loadout: String,
+    /// The service.
+    pub service: String,
+    /// The variable of the grant it derived, when the box took it and it has
+    /// a secret form.
+    pub grant: Option<String>,
+    /// Why the box left it out, with its hosts and its grant. `None` when the
+    /// box took it.
+    pub left_out: Option<String>,
+}
+
+/// A `[secrets]` grant that a service of `network.uses` derived (BEP-103).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedGrant {
+    /// The variable the grant is delivered under.
+    pub variable: String,
+    /// The service that derived it.
+    pub service: String,
+    /// Whether a declared `broker` or `store` entry of the same variable beat
+    /// the derived grant, so none was added (BEP-103, BOX-243).
+    pub declared_instead: bool,
 }
 
 impl Expansion {
@@ -555,17 +773,67 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
     };
     // BOX-179: one layer for each loadout, so each hook it declares, and
     // each value it sets, carries its name.
+    // BOX-239: a loadout's `[network]` is checked and set aside. It is no key
+    // of the layer, so BOX-048's rule for `network` does not apply to it.
+    let mut loadout_network = Vec::new();
+    let mut loadout_uses: Vec<(String, Vec<String>)> = Vec::new();
+    let mut stripped: Vec<toml::Table> = Vec::with_capacity(loadouts.len());
     for l in loadouts {
-        ordered.push((Origin::loadout(&l.name), &l.table));
+        let mut table = l.table.clone();
+        if let Some(network) = table.remove("network") {
+            let (listed, uses) = read_loadout_network(l, &network)?;
+            loadout_network.push(listed);
+            loadout_uses.push((l.name.clone(), uses));
+        }
+        stripped.push(table);
+    }
+    for (l, table) in loadouts.iter().zip(&stripped) {
+        ordered.push((Origin::loadout(&l.name), table));
     }
     ordered.push((Origin::of(Layer::Overrides), &layers.overrides));
+    let client = client_config_layer(layers);
+    ordered.push((Origin::of(Layer::ClientConfig), &client));
     check_project_declarers(entry, &ordered)?;
     // BOX-206, BOX-207: every layer sets its variables in one `env_vars`
     // table, under a POSIX-shaped name. Both are checked before the fold.
     check_var_tables(entry, &ordered, loadouts)?;
+    // Each layer's `trusted_cas` sources become one `pem` item per
+    // certificate before the fold, so the union is by certificate and each
+    // item keeps the layer that named it.
+    refuse_infrastructure_cas(entry, &ordered)?;
+    let resolved = resolve_trusted_cas(entry, &ordered, layers, unix_now())?;
+    // Found by its layer, not its position, so no layer added after it can
+    // reach the store every box on the host shares.
+    let client_config_cas = ordered
+        .iter()
+        .zip(&resolved)
+        .find(|((origin, _), _)| origin.layer == Layer::ClientConfig)
+        .and_then(|(_, own)| own.as_ref())
+        .and_then(trusted_ca_pems)
+        .unwrap_or_default();
+    let ordered: Vec<(Origin, &toml::Table)> = ordered
+        .iter()
+        .zip(&resolved)
+        .map(|((origin, table), own)| (origin.clone(), own.as_ref().unwrap_or(*table)))
+        .collect();
+    refuse_unapplied_keys(entry, &ordered)?;
+    check_terminal(entry, &ordered)?;
     let mut expansion = fold(&ordered);
     merge_vars(entry, &ordered, &layers.host_vars, &mut expansion)?;
     secret_name_warnings(entry, loadouts, &mut expansion);
+    // BEP-103: each service of `network.uses` that has a secret form derives
+    // one grant, before the store references take the client's authorities.
+    derive_service_grants(&mut expansion)?;
+    expansion.loadout_network = loadout_network;
+    // BOX-241, BOX-243: the services that the loadouts name.
+    take_loadout_services(
+        entry,
+        &ordered,
+        loadouts,
+        &loadout_uses,
+        layers.service_facts,
+        &mut expansion,
+    )?;
     // BOX-071: the store references carry the client's authorities, so
     // the daemon projects the same `secret_grants` from the spec it
     // receives. The omitted values the digest binds are filled by the
@@ -574,9 +842,755 @@ pub fn expand(entry: &BoxEntry, layers: &Layers) -> Result<Expansion, Error> {
     refuse_store_authorities(entry, &ordered, &expansion.spec)?;
     write_store_authorities(&mut expansion.spec, &layers.store_rules);
     expansion.report.implicit = entry.implicit;
+    expansion.report.client_config_cas = client_config_cas;
     check_keys(entry, &expansion)?;
+    fold_flat_name(entry, &mut expansion)?;
     check_file_exports(entry, &expansion)?;
     Ok(expansion)
+}
+
+/// Moves an entry's flat `name` to `box.name`, the box's written name, as
+/// the architecture's example writes it (#4067). A spec that sets both
+/// keys to one value keeps it. Two different values are refused with exit
+/// 3, naming each key and the layer that set it. [`check_keys`] has
+/// already checked that each is a string.
+fn fold_flat_name(entry: &BoxEntry, expansion: &mut Expansion) -> Result<(), Error> {
+    let Some(name) = expansion.spec.remove("name") else {
+        return Ok(());
+    };
+    let name_origin = expansion.report.values.remove("name");
+    let nested = expansion
+        .spec
+        .get("box")
+        .and_then(|b| b.get("name"))
+        .cloned();
+    match nested {
+        Some(nested) if nested != name => {
+            let flat_at = name_origin.as_ref().and_then(ValueOrigin::first);
+            let nested_at = expansion
+                .report
+                .values
+                .get("box")
+                .and_then(ValueOrigin::first);
+            Err(Error::NameSetTwice {
+                flat_layer: layer_words(entry, flat_at),
+                nested_layer: layer_words(entry, nested_at),
+                flat: name.as_str().unwrap_or_default().to_owned(),
+                nested: nested.as_str().unwrap_or_default().to_owned(),
+                in_project_file: in_project_file(flat_at),
+            })
+        }
+        Some(_) => Ok(()),
+        None => {
+            let table = expansion
+                .spec
+                .entry("box")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if let Some(table) = table.as_table_mut() {
+                table.insert("name".to_owned(), name);
+            }
+            if let Some(origin) = name_origin {
+                expansion
+                    .report
+                    .values
+                    .entry("box".to_owned())
+                    .or_insert(origin);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Refuses a `pty_enabled`, flat or under `[io]`, that the entry's built-in
+/// root excludes (BOX-160, #4044): `false` for a `session`-rooted entry,
+/// which always has a terminal, and `true` for a `task`-rooted one, which
+/// never has one. A value equal to the root's passes. The check runs in the
+/// expansion, so `min box spec` refuses what a start refuses.
+///
+/// It reads `ordered`, the layers before the fold, so a value that a later
+/// layer's `io` table drops by replacing the table is still checked. For
+/// each spelling, the last layer that sets it to true or false decides: a
+/// later layer that sets the root's own value overrides an earlier one.
+fn check_terminal(entry: &BoxEntry, ordered: &[(Origin, &toml::Table)]) -> Result<(), Error> {
+    let (root, terminal) = match entry.root {
+        Some(root @ "session") => (root, true),
+        Some(root @ "task") => (root, false),
+        _ => return Ok(()),
+    };
+    for (key, section) in [("pty_enabled", None), ("io.pty_enabled", Some("io"))] {
+        let last = ordered.iter().rev().find_map(|(origin, table)| {
+            let table = match section {
+                Some(section) => table.get(section)?.as_table()?,
+                None => *table,
+            };
+            // Only a true or false value supersedes a lower one, so a
+            // malformed value cannot hide an excluded one. `check_keys`
+            // refuses a malformed value that the fold keeps.
+            table
+                .get("pty_enabled")
+                .and_then(toml::Value::as_bool)
+                .map(|value| (origin, value))
+        });
+        let Some((origin, value)) = last else {
+            continue;
+        };
+        if value == terminal {
+            continue;
+        }
+        return Err(Error::TerminalExcluded {
+            key: key.to_owned(),
+            layer: layer_words(entry, Some(origin)),
+            root,
+            in_project_file: in_project_file(Some(origin)),
+        });
+    }
+    Ok(())
+}
+
+/// The keys that another key replaces or duplicates, top-level and under
+/// their section (#4038). They are not box settings: [`check_keys`]
+/// refuses them in the expanded spec, and [`refuse_unapplied_keys`] in
+/// each layer before the fold, with [`unknown_key`]'s hint where one
+/// exists.
+const REPLACED_KEYS: &[&str] = &[
+    "box.type",
+    "execution.exec",
+    "install.packages",
+    "loadouts",
+    "profile",
+];
+
+/// The keys that the architecture's `box.toml` specifies and this release
+/// does not implement yet, top-level or under their section. Each stays a
+/// key of the schema ([`SPEC_KEYS`], [`crate::spec`]'s sections), so the
+/// projection and a stored spec are unchanged, and any layer that sets one
+/// is refused with exit 3 as not supported yet ([`refuse_unapplied_keys`],
+/// #4038). Until a key ships and leaves this list, the user documentation
+/// must not describe it as usable.
+///
+/// Each key's owner issue is the condition for taking it off this list:
+/// `volumes` docs/specs/27-spec-box-volumes; `nesting` gominimal/inbox#568;
+/// `file_imports` gominimal/arch#163 and gominimal/inbox#678;
+/// `github_imports` #4072; `github_token_mode` #4073; `otel`
+/// gominimal/inbox#515; `machine` and `on_oom` gominimal/inbox#698;
+/// `restart` gominimal/inbox#678; the `io.*_mimetype` keys #4074;
+/// `install.raw_packages` #4075; an entry's `params` gominimal/arch#100.
+pub const NOT_SUPPORTED_YET: &[&str] = &[
+    "box.volumes",
+    "execution.on_oom",
+    "execution.restart",
+    "file_imports",
+    "github_imports",
+    "github_token_mode",
+    "install.raw_packages",
+    "io.stderr_mimetype",
+    "io.stdin_mimetype",
+    "io.stdout_mimetype",
+    "machine",
+    "nesting",
+    "on_oom",
+    "otel",
+    "params",
+    "restart",
+    "volumes",
+];
+
+/// Refuses a key of [`NOT_SUPPORTED_YET`] or [`REPLACED_KEYS`], or an
+/// `upstream` from any layer but the top-level `[upstream]` table, in any
+/// layer of `ordered`, before the fold, naming the layer that set it. The fold replaces a table whole with
+/// a more specific layer's, so `[defaults.execution] restart` under an
+/// entry's own `[execution]` table never reaches the expanded spec, and
+/// [`check_keys`] alone would not see it (#4038).
+fn refuse_unapplied_keys(
+    entry: &BoxEntry,
+    ordered: &[(Origin, &toml::Table)],
+) -> Result<(), Error> {
+    for (origin, table) in ordered {
+        let mut keys: Vec<String> = Vec::new();
+        for (key, value) in table.iter() {
+            keys.push(key.clone());
+            if let Some(inner) = value.as_table() {
+                keys.extend(inner.keys().map(|sub| format!("{key}.{sub}")));
+            }
+        }
+        keys.sort();
+        let refused = keys.into_iter().find_map(|key| {
+            let problem = if NOT_SUPPORTED_YET.contains(&key.as_str()) {
+                SpecKeyProblem::NotSupportedYet
+            } else if REPLACED_KEYS.contains(&key.as_str()) {
+                unknown_key(&key)
+            } else if key == "upstream" && origin.layer != Layer::Upstream {
+                SpecKeyProblem::Unknown
+            } else {
+                return None;
+            };
+            Some((key, problem))
+        });
+        if let Some((key, problem)) = refused {
+            return Err(Error::InvalidSpecKey {
+                key,
+                layer: layer_words(entry, Some(origin)),
+                problem,
+                in_project_file: in_project_file(Some(origin)),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Why a service of the Service Library does not fit a box (BOX-241). One
+/// answer to "can this box take it", for the box's own `uses` and for a
+/// loadout's services. Each caller decides what to do with a misfit: a loadout
+/// leaves the service out whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceMisfit {
+    /// A layer below delivers the variable of the service's grant as a plain
+    /// value.
+    PlainValue {
+        /// The layer, as a message names it.
+        layer: String,
+        /// The variable.
+        variable: String,
+    },
+    /// A layer below delivers the variable as a `client_env` entry or a
+    /// sealed grant, declared or derived.
+    GrantDelivered {
+        /// Who delivers it, as a message names it.
+        by: String,
+        /// How: it copies the value, or gives a sealed grant.
+        how: &'static str,
+        /// The variable.
+        variable: String,
+    },
+    /// The mode is `none`, or the command carries `--deny-all-egress`.
+    NoNetwork,
+    /// The box is `host_ip` with an egress section, so it can declare no name
+    /// rule and the service's hosts cannot join its egress.
+    NoNameRules,
+    /// No proxy serves the box, so it cannot carry a grant.
+    NoProxy,
+    /// The grant needs the host's native secret store, and it is unusable.
+    NoNativeStore,
+    /// The steering is `dns` or `both`, and the host has no box DNS resolver.
+    NoResolver,
+}
+
+impl std::fmt::Display for ServiceMisfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PlainValue { layer, variable } => write!(
+                f,
+                "{layer} delivers {variable} as a plain value. Remove it there to take the \
+                 service from the loadout"
+            ),
+            Self::GrantDelivered { by, how, variable } => write!(f, "{by} {how} as {variable}"),
+            Self::NoNetwork => {
+                f.write_str("the box has no network, or the command carries --deny-all-egress")
+            }
+            Self::NoNameRules => f.write_str(
+                "a host_ip box can declare no name rule, so the service's hosts cannot join \
+                 its egress",
+            ),
+            Self::NoProxy => f.write_str("no proxy serves the box, so it cannot carry the grant"),
+            Self::NoNativeStore => f.write_str("this host cannot use its native secret store"),
+            Self::NoResolver => f.write_str(
+                "the steering is dns or both and this host has no box DNS resolver. Set \
+                 steering = \"proxy_env\" in a project layer to take the service",
+            ),
+        }
+    }
+}
+
+/// What [`service_fits`] reads beyond the expansion's spec.
+pub struct ServiceContext<'a> {
+    /// The expansion so far: its spec and the grants it derived.
+    pub expansion: &'a Expansion,
+    /// The variables that layers below the loadouts set as plain values, each
+    /// with the layer, as a message names it.
+    pub plain: &'a [(String, String)],
+    /// The layer that sets `[secrets]`, as a message names it.
+    pub secrets_layer: &'a str,
+    /// What the client knows of the host and the command.
+    pub facts: ServiceFacts,
+    /// The box's own `uses` already derived this service's grant, so no layer
+    /// delivering the variable is a conflict.
+    pub already_held: bool,
+}
+
+/// The variable and the `[secrets]` grant that `service` derives, or `None`
+/// for a service with no secret form (BEP-103). A stored secret is a store
+/// reference to the item named for the service, in the host's store. A
+/// module's secret is the module's broker grant at the breadth of the
+/// sign-in, `github:user-token`.
+#[must_use]
+pub fn service_grant(
+    service: &boxes::core::services::Service,
+) -> Option<(&'static str, toml::Table)> {
+    use boxes::core::services::ServiceSecret;
+    let variable = service.env?;
+    let mut grant = toml::Table::new();
+    match service.secret {
+        ServiceSecret::Store { .. } => {
+            grant.insert("source".to_owned(), "store".into());
+            grant.insert("store".to_owned(), boxes::core::bep::NATIVE_STORE.into());
+            grant.insert("id".to_owned(), service.name.into());
+        }
+        ServiceSecret::Module { module: "github" } => {
+            grant.insert("source".to_owned(), "broker".into());
+            grant.insert(
+                "scopes".to_owned(),
+                toml::Value::Array(vec!["github:user-token".into()]),
+            );
+        }
+        ServiceSecret::Module { .. } | ServiceSecret::None => return None,
+    }
+    Some((variable, grant))
+}
+
+/// Whether the box can take `service`: add its hosts and give it its secret
+/// (BOX-241). The one answer for the box's own `uses` and a loadout's
+/// services, in this order:
+///
+/// 1. a layer below delivers the variable of its grant;
+/// 2. the mode is `none`, or the command carries `--deny-all-egress`;
+/// 3. it would add a name to a box that can declare no name rule;
+/// 4. the host cannot carry the grant: no proxy, an unusable native store
+///    that it needs, or `dns` or `both` steering with no box resolver.
+///
+/// # Errors
+///
+/// The first [`ServiceMisfit`] that applies.
+pub fn service_fits(
+    service: &boxes::core::services::Service,
+    ctx: &ServiceContext<'_>,
+) -> Result<(), ServiceMisfit> {
+    use boxes::core::services::ServiceSecret;
+    let spec = &ctx.expansion.spec;
+    let has_grant = !matches!(service.secret, ServiceSecret::None) && service.env.is_some();
+    let variable = service.env.filter(|_| has_grant);
+    if let Some(variable) = variable.filter(|_| !ctx.already_held) {
+        if let Some((_, layer)) = ctx.plain.iter().find(|(var, _)| var == variable) {
+            return Err(ServiceMisfit::PlainValue {
+                layer: layer.clone(),
+                variable: variable.to_owned(),
+            });
+        }
+        if let Some(grant) = spec
+            .get("secrets")
+            .and_then(toml::Value::as_table)
+            .and_then(|secrets| secrets.get(variable))
+        {
+            let derived = ctx
+                .expansion
+                .derived_grants
+                .iter()
+                .any(|d| d.variable == variable && !d.declared_instead);
+            return Err(ServiceMisfit::GrantDelivered {
+                by: if derived {
+                    "a service in network.uses".to_owned()
+                } else {
+                    ctx.secrets_layer.to_owned()
+                },
+                how: match grant.get("source").and_then(toml::Value::as_str) {
+                    Some("client_env") => "copies it from your environment",
+                    _ => "gives it as a sealed grant",
+                },
+                variable: variable.to_owned(),
+            });
+        }
+    }
+    let network = spec.get("network");
+    // The spec still holds a legacy spelling here, since `canonicalize` runs
+    // after the expansion: read the mode, and the egress keys, as it will.
+    let mode = network
+        .and_then(|network| network.get("mode"))
+        .and_then(toml::Value::as_str)
+        .and_then(crate::network::canonical_mode);
+    if mode == Some("none") || ctx.facts.network_none || ctx.facts.deny_all_egress {
+        return Err(ServiceMisfit::NoNetwork);
+    }
+    let has_egress = network.is_some_and(|network| {
+        network.get("egress").is_some()
+            || crate::network::FLAT_EGRESS_KEYS
+                .iter()
+                .any(|(flat, _)| network.get(*flat).is_some())
+    });
+    if mode == Some("host_ip") && has_egress {
+        return Err(ServiceMisfit::NoNameRules);
+    }
+    if variable.is_some() {
+        if !ctx.facts.proxy_serves {
+            return Err(ServiceMisfit::NoProxy);
+        }
+        if matches!(service.secret, ServiceSecret::Store { .. }) && !ctx.facts.native_store_usable {
+            return Err(ServiceMisfit::NoNativeStore);
+        }
+        // An unset steering is `dns` (BEP-016).
+        let steering = network
+            .and_then(|network| network.get("bep"))
+            .and_then(|bep| bep.get("steering"))
+            .and_then(toml::Value::as_str);
+        if matches!(steering, None | Some("dns" | "both")) && !ctx.facts.box_zone_resolver {
+            return Err(ServiceMisfit::NoResolver);
+        }
+    }
+    Ok(())
+}
+
+/// Derives one `[secrets]` grant for each service of `network.uses` that has
+/// a secret form, under the variable of its library entry (BEP-103). A
+/// derived grant is a requirement as a declared one is. For a stored secret
+/// it is a store reference to the item named for the service, in the host's
+/// store. For a module's secret it is the module's broker grant at the
+/// breadth of the sign-in, `github:user-token`.
+///
+/// - A `broker` or `store` entry of the same variable is declared, and beats
+///   the derived grant: none is derived, and the service still adds its hosts.
+/// - A `client_env` entry of the variable is refused.
+/// - A variable that `env_vars` also sets is refused (BOX-243).
+///
+/// # Errors
+///
+/// [`Error::DerivedGrantConflictsWithClientEnv`] and
+/// [`Error::OneNameTwoDeliveries`]. Both exit 3.
+fn derive_service_grants(expansion: &mut Expansion) -> Result<(), Error> {
+    use boxes::core::services::service;
+    let uses: Vec<String> = expansion
+        .spec
+        .get("network")
+        .and_then(toml::Value::as_table)
+        .and_then(|network| network.get("uses"))
+        .and_then(toml::Value::as_array)
+        .map(|names| {
+            names
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let plain_names: Vec<String> = expansion
+        .spec
+        .get(ENV_VARS_KEY)
+        .and_then(toml::Value::as_table)
+        .map(|vars| vars.keys().cloned().collect())
+        .unwrap_or_default();
+    // BOX-243: one name, one delivery, for the grants the layers declare.
+    if let Some(secrets) = expansion
+        .spec
+        .get("secrets")
+        .and_then(toml::Value::as_table)
+    {
+        for (name, grant) in secrets {
+            if plain_names.contains(name) {
+                return Err(Error::OneNameTwoDeliveries {
+                    name: name.clone(),
+                    plain: "[env_vars]".to_owned(),
+                    sealed: format!(
+                        "a `{}` entry of [secrets]",
+                        grant
+                            .get("source")
+                            .and_then(toml::Value::as_str)
+                            .unwrap_or("secrets")
+                    ),
+                });
+            }
+        }
+    }
+    for name in uses {
+        let Some(entry) = service(&name) else {
+            continue;
+        };
+        let Some((variable, grant)) = service_grant(entry) else {
+            continue;
+        };
+        let declared = expansion
+            .spec
+            .get("secrets")
+            .and_then(toml::Value::as_table)
+            .and_then(|secrets| secrets.get(variable))
+            .and_then(|grant| grant.get("source"))
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned);
+        match declared.as_deref() {
+            Some("client_env") => {
+                return Err(Error::DerivedGrantConflictsWithClientEnv {
+                    variable: variable.to_owned(),
+                    service: name,
+                });
+            }
+            Some(_) => {
+                expansion.derived_grants.push(DerivedGrant {
+                    variable: variable.to_owned(),
+                    service: name,
+                    declared_instead: true,
+                });
+                continue;
+            }
+            None => {}
+        }
+        if plain_names.iter().any(|plain| plain == variable) {
+            return Err(Error::OneNameTwoDeliveries {
+                name: variable.to_owned(),
+                plain: "[env_vars]".to_owned(),
+                sealed: format!("the service {name} in network.uses"),
+            });
+        }
+        if let Some(secrets) = expansion
+            .spec
+            .entry("secrets".to_owned())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+        {
+            secrets.insert(variable.to_owned(), toml::Value::Table(grant));
+        }
+        // A `[secrets]` that only a service made has the origin of the `uses`
+        // that named it, so the report names who set it (BOX-238).
+        let uses_origin = expansion
+            .report
+            .network
+            .get("uses")
+            .cloned()
+            .unwrap_or_else(|| Origin::of(Layer::Entry));
+        expansion
+            .report
+            .values
+            .entry("secrets".to_owned())
+            .or_insert(ValueOrigin::Value(uses_origin));
+        expansion.derived_grants.push(DerivedGrant {
+            variable: variable.to_owned(),
+            service: name,
+            declared_instead: false,
+        });
+    }
+    Ok(())
+}
+
+/// Reads and checks a loadout's `[network]` table (BOX-239): `uses`, and
+/// `egress` with `allow_dns_hosts` and `allow_subnets`, and no other key.
+///
+/// # Errors
+///
+/// [`Error::LoadoutNetworkKey`] and [`Error::LoadoutUnknownService`]. Both
+/// exit 3 and name the loadout.
+fn read_loadout_network(
+    loadout: &LoadoutLayer,
+    network: &toml::Value,
+) -> Result<(LoadoutNetwork, Vec<String>), Error> {
+    let file = loadout_file(&loadout.name, loadout.path.as_deref());
+    let key_error = |key: &str| Error::LoadoutNetworkKey {
+        loadout_file: file.clone(),
+        key: format!("`{key}`"),
+    };
+    let Some(network) = network.as_table() else {
+        return Err(key_error("network"));
+    };
+    let mut listed = LoadoutNetwork {
+        loadout: loadout.name.clone(),
+        ..LoadoutNetwork::default()
+    };
+    let mut uses = Vec::new();
+    for (key, value) in network {
+        match key.as_str() {
+            "uses" => {
+                let names = value
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .map(toml::Value::as_str)
+                            .collect::<Option<Vec<_>>>()
+                    })
+                    .and_then(|names| names)
+                    .ok_or_else(|| key_error("network.uses"))?;
+                for name in names {
+                    if boxes::core::services::service(name).is_none() {
+                        return Err(Error::LoadoutUnknownService {
+                            loadout_file: file.clone(),
+                            name: name.to_owned(),
+                            known: boxes::core::services::service_names().join(", "),
+                        });
+                    }
+                    uses.push(name.to_owned());
+                }
+            }
+            "egress" => {
+                let Some(egress) = value.as_table() else {
+                    return Err(key_error("network.egress"));
+                };
+                for (key, value) in egress {
+                    let list = match key.as_str() {
+                        "allow_dns_hosts" => &mut listed.allow_dns_hosts,
+                        "allow_subnets" => &mut listed.allow_subnets,
+                        other => return Err(key_error(&format!("network.egress.{other}"))),
+                    };
+                    let items = value
+                        .as_array()
+                        .map(|items| {
+                            items
+                                .iter()
+                                .map(|item| item.as_str().map(str::to_owned))
+                                .collect::<Option<Vec<_>>>()
+                        })
+                        .and_then(|items| items)
+                        .ok_or_else(|| key_error(&format!("network.egress.{key}")))?;
+                    list.extend(items);
+                }
+            }
+            other => return Err(key_error(&format!("network.{other}"))),
+        }
+    }
+    Ok((listed, uses))
+}
+
+/// Decides, for each service that a selected loadout names, whether the box
+/// takes it or leaves it out whole, with its hosts and its grant (BOX-241).
+/// A service the box takes derives its grant as the box's own `uses` does
+/// (BEP-103). Two loadouts that name one service give one decision.
+///
+/// A service is left out where:
+/// 1. a layer below the loadouts delivers the variable name of its grant, as a
+///    plain value, a `client_env` entry, or a declared or derived sealed grant;
+/// 2. the mode is `none`, or the command carries `--deny-all-egress`;
+/// 3. it would add a name to a box that can declare no name rule;
+/// 4. the host cannot carry the grant: no proxy serves the box, a native store
+///    is needed and unusable, or the steering is `dns` or `both` with no box
+///    resolver.
+///
+/// A variable of a loadout that has the name of a grant of a layer or of any
+/// loadout's service is refused first (BOX-243).
+///
+/// # Errors
+///
+/// [`Error::OneNameTwoDeliveries`] and [`Error::DerivedGrantConflictsWithClientEnv`].
+fn take_loadout_services(
+    entry: &BoxEntry,
+    ordered: &[(Origin, &toml::Table)],
+    loadouts: &[LoadoutLayer],
+    loadout_uses: &[(String, Vec<String>)],
+    facts: ServiceFacts,
+    expansion: &mut Expansion,
+) -> Result<(), Error> {
+    use boxes::core::services::{ServiceSecret, service};
+    if loadout_uses.iter().all(|(_, uses)| uses.is_empty()) {
+        return Ok(());
+    }
+    let grant_variable = |name: &str| {
+        service(name)
+            .filter(|entry| !matches!(entry.secret, ServiceSecret::None))
+            .and_then(|entry| entry.env)
+    };
+    // BOX-243: a variable of a loadout never has the name of a grant, even
+    // one that BOX-241 then leaves out.
+    let layer_grants: Vec<String> = expansion
+        .spec
+        .get("secrets")
+        .and_then(toml::Value::as_table)
+        .map(|secrets| secrets.keys().cloned().collect())
+        .unwrap_or_default();
+    let loadout_grants: Vec<(&str, &str)> = loadout_uses
+        .iter()
+        .flat_map(|(_, uses)| uses.iter())
+        .filter_map(|name| grant_variable(name).map(|variable| (variable, name.as_str())))
+        .collect();
+    for (origin, layer) in ordered.iter().filter(|(o, _)| o.layer == Layer::Loadouts) {
+        let Some(vars) = layer.get(ENV_VARS_KEY).and_then(toml::Value::as_table) else {
+            continue;
+        };
+        let name_of = origin.loadout.as_deref().unwrap_or_default();
+        let file = loadouts.iter().find(|l| l.name == name_of).map_or_else(
+            || loadout_file(name_of, None),
+            |l| loadout_file(&l.name, l.path.as_deref()),
+        );
+        for var in vars.keys() {
+            let sealed = if layer_grants.contains(var) {
+                Some(format!("a grant in [secrets] named {var}"))
+            } else {
+                loadout_grants
+                    .iter()
+                    .find(|(variable, _)| variable == var)
+                    .map(|(_, service)| format!("the service {service} that a loadout names"))
+            };
+            if let Some(sealed) = sealed {
+                return Err(Error::OneNameTwoDeliveries {
+                    name: var.clone(),
+                    plain: file.clone(),
+                    sealed,
+                });
+            }
+        }
+    }
+    // What the layers below the loadouts deliver, by variable and by layer.
+    let layer_words = |origin: &Origin| {
+        let (table, file) = var_place(entry, origin, loadouts);
+        table.map_or(file.clone(), |table| format!("{table} in {file}"))
+    };
+    let mut plain: Vec<(String, String)> = Vec::new();
+    for (origin, layer) in ordered.iter().filter(|(o, _)| o.layer != Layer::Loadouts) {
+        if let Some(vars) = layer.get(ENV_VARS_KEY).and_then(toml::Value::as_table) {
+            plain.extend(vars.keys().map(|var| (var.clone(), layer_words(origin))));
+        }
+    }
+    let secrets_layer = match expansion.report.values.get("secrets") {
+        Some(ValueOrigin::Value(origin)) => layer_words(origin),
+        _ => "a layer's [secrets]".to_owned(),
+    };
+    let mut seen: Vec<String> = Vec::new();
+    for (loadout, uses) in loadout_uses {
+        for name in uses {
+            if seen.contains(name) {
+                continue;
+            }
+            seen.push(name.clone());
+            let Some(entry_service) = service(name) else {
+                continue;
+            };
+            let variable = grant_variable(name);
+            // The box's own `uses` already derived this service's grant.
+            let already = variable.is_some_and(|variable| {
+                expansion
+                    .derived_grants
+                    .iter()
+                    .any(|d| d.variable == variable && d.service == *name && !d.declared_instead)
+            });
+            let fits = service_fits(
+                entry_service,
+                &ServiceContext {
+                    expansion,
+                    plain: &plain,
+                    secrets_layer: &secrets_layer,
+                    facts,
+                    already_held: already,
+                },
+            );
+            let left_out = fits.as_ref().err().map(ToString::to_string);
+            let mut grant_variable_taken = None;
+            if fits.is_ok()
+                && !already
+                && let Some((variable, grant)) = service_grant(entry_service)
+                && let Some(secrets) = expansion
+                    .spec
+                    .entry("secrets".to_owned())
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                    .as_table_mut()
+            {
+                secrets.insert(variable.to_owned(), toml::Value::Table(grant));
+                grant_variable_taken = Some(variable.to_owned());
+                expansion
+                    .report
+                    .values
+                    .entry("secrets".to_owned())
+                    .or_insert(ValueOrigin::Value(Origin::loadout(loadout)));
+            }
+            expansion.loadout_services.push(LoadoutService {
+                loadout: loadout.clone(),
+                service: name.clone(),
+                grant: grant_variable_taken,
+                left_out,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The path of one `[[file_exports]]` item: its `path` key, or the item
@@ -640,9 +1654,34 @@ pub fn export_path_in_project(path: &str) -> bool {
     below_root
 }
 
+/// Whether `name` is `.git` as a client's filesystem may read it: in any
+/// letter case, and with the code points that macOS HFS+ ignores in a
+/// name taken out (BOX-234). An export never writes into such a folder.
+#[must_use]
+pub fn is_git_dir_name(name: &str) -> bool {
+    let folded: String = name.chars().filter(|c| !is_hfs_ignorable(*c)).collect();
+    folded.eq_ignore_ascii_case(".git")
+}
+
+/// The code points that HFS+ leaves out when it compares two names, as git
+/// lists them for the same check (`is_hfs_dotgit`).
+fn is_hfs_ignorable(c: char) -> bool {
+    matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}')
+}
+
+/// Whether an export path has a component named `.git`, in any letter
+/// case (BOX-234).
+#[must_use]
+pub fn export_path_has_git_dir(path: &str) -> bool {
+    std::path::Path::new(path).components().any(|component| {
+        matches!(component, std::path::Component::Normal(name)
+            if name.to_str().is_some_and(is_git_dir_name))
+    })
+}
+
 /// Refuses a `[[file_exports]]` path that is absolute, has a `..`
-/// component, or names the project root itself (BOX-189), so the box is
-/// never created. Exits 3.
+/// component, or names the project root itself (BOX-189), or that has a
+/// `.git` component (BOX-234), so the box is never created. Exits 3.
 fn check_file_exports(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
     let Some(items) = expansion
         .spec
@@ -659,7 +1698,8 @@ fn check_file_exports(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Err
         let Some(path) = file_export_path(item) else {
             continue;
         };
-        if !export_path_in_project(path) {
+        let outside = !export_path_in_project(path);
+        if outside || export_path_has_git_dir(path) {
             let origin = origins.and_then(|o| o.get(i)).or_else(|| {
                 expansion
                     .report
@@ -667,9 +1707,12 @@ fn check_file_exports(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Err
                     .get("file_exports")
                     .and_then(ValueOrigin::first)
             });
-            return Err(Error::ExportOutsideProject {
-                path: path.to_owned(),
-                layer: layer_words(entry, origin),
+            let path = path.to_owned();
+            let layer = layer_words(entry, origin);
+            return Err(if outside {
+                Error::ExportOutsideProject { path, layer }
+            } else {
+                Error::ExportIntoGitDir { path, layer }
             });
         }
     }
@@ -712,6 +1755,166 @@ fn refuse_store_authorities(
         }
     }
     Ok(())
+}
+
+/// The key of the CAs a box trusts.
+pub const TRUSTED_CAS_KEY: &str = "trusted_cas";
+
+/// The key of the CAs the box's provider adds. No layer sets it.
+pub const INFRASTRUCTURE_CAS_KEY: &str = "infrastructure_cas";
+
+/// The [`Layer::ClientConfig`] layer: the client configuration's
+/// `trusted_cas`, and nothing else. Empty when it lists none.
+fn client_config_layer(layers: &Layers) -> toml::Table {
+    let mut table = toml::Table::new();
+    if !layers.client_trusted_cas.is_empty() {
+        table.insert(
+            TRUSTED_CAS_KEY.to_owned(),
+            toml::Value::Array(layers.client_trusted_cas.clone()),
+        );
+    }
+    table
+}
+
+/// The time now, in seconds since the Unix epoch, that each trusted CA's
+/// validity is checked against.
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Refuses a layer that sets `infrastructure_cas`, which only the box's
+/// provider adds: the first in layer order. Exits 3.
+fn refuse_infrastructure_cas(
+    entry: &BoxEntry,
+    ordered: &[(Origin, &toml::Table)],
+) -> Result<(), Error> {
+    match ordered
+        .iter()
+        .find(|(_, layer)| layer.contains_key(INFRASTRUCTURE_CAS_KEY))
+    {
+        Some((origin, _)) => Err(Error::InfrastructureCasSet {
+            layer: layer_words(entry, Some(origin)),
+            in_project_file: in_project_file(Some(origin)),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Whether `layer` may add to `trusted_cas`: the project's layers, a
+/// selected loadout and the client configuration. A Box Type's defaults
+/// and the command line may not.
+fn may_trust_cas(layer: Layer) -> bool {
+    !matches!(layer, Layer::TypeDefaults | Layer::Overrides)
+}
+
+/// Each layer of `ordered` with its `trusted_cas` read: one `{ pem = ... }`
+/// item for each certificate its sources hold, each once, in the order of
+/// the sources and then of the certificates in each. `None` for a layer
+/// that sets no `trusted_cas`, which the fold reads as it is.
+///
+/// A `pem` item is read as it is. A `keychain` or `file` item is read by
+/// [`Layers::trusted_ca_resolver`]. Each certificate must be a CA within its
+/// validity at `now`, and is written in canonical PEM.
+fn resolve_trusted_cas(
+    entry: &BoxEntry,
+    ordered: &[(Origin, &toml::Table)],
+    layers: &Layers,
+    now: i64,
+) -> Result<Vec<Option<toml::Table>>, Error> {
+    let mut out = Vec::with_capacity(ordered.len());
+    for (origin, layer) in ordered {
+        let Some(value) = layer.get(TRUSTED_CAS_KEY) else {
+            out.push(None);
+            continue;
+        };
+        let words = || layer_words(entry, Some(origin));
+        if !may_trust_cas(origin.layer) {
+            return Err(Error::TrustedCasNotHere {
+                layer: words(),
+                in_project_file: in_project_file(Some(origin)),
+            });
+        }
+        let toml::Value::Array(items) = value else {
+            return Err(Error::InvalidSpecKey {
+                key: TRUSTED_CAS_KEY.to_owned(),
+                layer: words(),
+                problem: SpecKeyProblem::WrongShape {
+                    expected: Shape::List.words(),
+                    found: value_words(value),
+                },
+                in_project_file: in_project_file(Some(origin)),
+            });
+        };
+        let mut pems: Vec<String> = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            let refused = |problem: crate::TrustedCaProblem| Error::TrustedCaRefused {
+                layer: words(),
+                item: index + 1,
+                problem: Box::new(problem),
+                in_project_file: in_project_file(Some(origin)),
+            };
+            let source = TrustedCaSource::from_value(item)
+                .map_err(|why| refused(crate::TrustedCaProblem::Item(why)))?;
+            let texts = match (&source, &layers.trusted_ca_resolver) {
+                (TrustedCaSource::Pem(text), _) => vec![text.as_bytes().to_vec()],
+                (_, Some(resolver)) => resolver.0.resolve(origin, &source).map_err(|why| {
+                    refused(crate::TrustedCaProblem::Unread {
+                        source: source.words(),
+                        why,
+                    })
+                })?,
+                (_, None) => {
+                    return Err(refused(crate::TrustedCaProblem::Unread {
+                        source: source.words(),
+                        why: "this command reads only `pem` items".to_owned(),
+                    }));
+                }
+            };
+            for text in texts {
+                let canonical =
+                    crate::trusted_ca::canonical_cas(&text, now).map_err(|problem| {
+                        refused(crate::TrustedCaProblem::Invalid {
+                            source: source.words(),
+                            problem,
+                        })
+                    })?;
+                for pem in canonical {
+                    if !pems.contains(&pem) {
+                        pems.push(pem);
+                    }
+                }
+            }
+        }
+        let mut table = (*layer).clone();
+        let items = pems
+            .into_iter()
+            .map(|pem| {
+                let mut item = toml::Table::new();
+                item.insert("pem".to_owned(), toml::Value::String(pem));
+                toml::Value::Table(item)
+            })
+            .collect();
+        table.insert(TRUSTED_CAS_KEY.to_owned(), toml::Value::Array(items));
+        out.push(Some(table));
+    }
+    Ok(out)
+}
+
+/// The `pem` of each `trusted_cas` item of an expanded spec, in list
+/// order. `None` when the spec has no `trusted_cas` list.
+#[must_use]
+pub fn trusted_ca_pems(spec: &toml::Table) -> Option<Vec<String>> {
+    spec.get(TRUSTED_CAS_KEY)
+        .and_then(toml::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("pem").and_then(toml::Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        })
 }
 
 /// The one spec key `upstream` that the `[upstream]` table sets. It is the
@@ -1001,7 +2204,8 @@ fn loadout_mode(
 /// The client sections that a project file can carry but never sets. The
 /// fold leaves each one out of the spec and lists it in
 /// [`Expansion::ignored_sections`], so the caller can warn (BOX-065).
-pub const IGNORED_SECTIONS: [&str; 3] = [
+pub const IGNORED_SECTIONS: [&str; 4] = [
+    "credential-rules",
     "loadout-file-rules",
     "package-file-rules",
     "secret-store-rules",
@@ -1033,6 +2237,9 @@ fn fold(ordered: &[(Origin, &toml::Table)]) -> Expansion {
         spec,
         report,
         ignored_sections,
+        derived_grants: Vec::new(),
+        loadout_network: Vec::new(),
+        loadout_services: Vec::new(),
     }
 }
 
@@ -1118,8 +2325,11 @@ fn check_project_declarers(
 /// leaves it out, and [`merge_vars`] merges it by variable name (BOX-180).
 pub const ENV_VARS_KEY: &str = "env_vars";
 
-/// The keys that held a layer's variables before `env_vars`. A layer that
-/// sets one as its own key fails the expansion (BOX-206).
+/// The keys that held a layer's variables before `env_vars`. The read of a
+/// file or a loadout moves them to `env_vars` first
+/// ([`crate::legacy::fold_var_keys`]), so a layer that still sets one as
+/// its own key has a shape that 0.7 did not read either, or never passed
+/// through that read. It fails the expansion (BOX-206).
 pub const RETIRED_VAR_KEYS: [&str; 2] = ["vars", "vars_lenient"];
 
 /// One variable as the merge holds it.
@@ -1213,6 +2423,7 @@ fn var_place(
             (None, loadout_file(name, path))
         }
         Layer::Overrides => (None, "a command-line flag".to_owned()),
+        Layer::ClientConfig => (None, "config.toml".to_owned()),
     }
 }
 
@@ -1441,7 +2652,7 @@ fn secret_name_warnings(entry: &BoxEntry, loadouts: &[LoadoutLayer], expansion: 
                 .iter()
                 .find(|l| origin.loadout.as_deref() == Some(l.name.as_str()))
                 .and_then(|l| l.path.clone()),
-            Layer::Overrides => None,
+            Layer::Overrides | Layer::ClientConfig => None,
             Layer::TypeDefaults
                 if BUILTIN_BOX_TYPES.contains(&origin.box_type.as_deref().unwrap_or_default()) =>
             {
@@ -1682,6 +2893,13 @@ pub(crate) const fn value_words(value: &toml::Value) -> &'static str {
 /// BOX-049, the top-level sections of a Box Spec, and the keys a type's
 /// defaults set.
 ///
+/// The keys of [`NOT_SUPPORTED_YET`] are here, as the architecture's
+/// `box.toml` defines them, and [`refuse_unapplied_keys`] refuses each one
+/// in every layer. A key that only duplicates or replaces another, such as
+/// a flat `name`, is not here (#4038). `upstream` is here for the
+/// top-level `[upstream]` table alone: [`check_keys`] refuses it from any
+/// other layer.
+///
 /// This table is an interim. The interim table goes when
 /// <https://github.com/gominimal/minimal/issues/3096> lands: BOX-076
 /// replaces it with the full Box Spec schema. Two more residuals of this
@@ -1713,7 +2931,6 @@ const SPEC_KEYS: &[(&str, Shape)] = &[
     ("lifecycle_hooks", Shape::List),
     ("lifetime", Shape::Str),
     ("loadout_mode", Shape::Str),
-    ("loadouts", Shape::List),
     ("machine", Shape::Table),
     ("name", Shape::Str),
     ("nesting", Shape::Table),
@@ -1724,12 +2941,12 @@ const SPEC_KEYS: &[(&str, Shape)] = &[
     ("params", Shape::Table),
     ("patch", Shape::Table),
     ("patches", Shape::TableOrList),
-    ("profile", Shape::Str),
     ("pty_enabled", Shape::Bool),
     ("restart", Shape::Str),
     ("secrets", Shape::Table),
     ("state_key", Shape::Str),
     ("timeout", Shape::Duration),
+    ("trusted_cas", Shape::List),
     ("type", Shape::Str),
     ("upstream", Shape::Table),
     ("volumes", Shape::StrList),
@@ -1747,8 +2964,13 @@ fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
     for key in keys {
         let value = &expansion.spec[key.as_str()];
         let origin = expansion.report.values.get(key.as_str());
+        let from_upstream = origin
+            .and_then(ValueOrigin::first)
+            .is_some_and(|o| o.layer == Layer::Upstream);
         let problem = match SPEC_KEYS.iter().find(|(k, _)| k == key) {
-            None => SpecKeyProblem::Unknown,
+            None => unknown_key(key),
+            // Only the top-level `[upstream]` table sets the registry pin.
+            Some(_) if key.as_str() == "upstream" && !from_upstream => SpecKeyProblem::Unknown,
             Some((_, shape)) => match shape.mismatch(value) {
                 None if key.as_str() == "upstream" => {
                     check_upstream(entry, value, origin)?;
@@ -1768,10 +2990,14 @@ fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
                             .and_then(|rest| rest.split('.').next())
                             .and_then(|sub| expansion.report.network.get(sub))
                             .or_else(|| origin.and_then(ValueOrigin::first));
+                        let problem = match bad.problem {
+                            SpecKeyProblem::Unknown => unknown_key(&bad.key),
+                            other => other,
+                        };
                         return Err(Error::InvalidSpecKey {
                             key: bad.key,
                             layer: layer_words(entry, at),
-                            problem: bad.problem,
+                            problem,
                             in_project_file: in_project_file(at),
                         });
                     }
@@ -1791,6 +3017,32 @@ fn check_keys(entry: &BoxEntry, expansion: &Expansion) -> Result<(), Error> {
         });
     }
     Ok(())
+}
+
+/// The problem with `key`, a dotted path that is not a box setting: a hint
+/// that names the key's replacement, for a key that a release or a
+/// committed `minimal.toml` used (#4038), else [`SpecKeyProblem::Unknown`].
+fn unknown_key(key: &str) -> SpecKeyProblem {
+    let hint = match key {
+        "profile" => {
+            "Profiles were removed. Remove `profile`, and list the packages \
+             the box needs in `packages` of the same table."
+        }
+        "install.packages" => {
+            "An entry's packages are its `packages` key. Move the list to \
+             `packages` in the same table."
+        }
+        "execution.exec" => {
+            "A task entry's command is its `exec` key. Move the value to \
+             `exec` in the same table."
+        }
+        "box.type" => {
+            "An entry's Box Type is its `type` key. Move the value to `type` \
+             in the same table."
+        }
+        _ => return SpecKeyProblem::Unknown,
+    };
+    SpecKeyProblem::Removed { hint }
 }
 
 /// The keys of an `[upstream]` table, the registry pin. Each takes a
@@ -1859,7 +3111,7 @@ fn in_project_file(origin: Option<&Origin>) -> bool {
     };
     match origin.layer {
         Layer::Upstream | Layer::Defaults | Layer::DefaultsType | Layer::Entry => true,
-        Layer::Loadouts | Layer::Overrides => false,
+        Layer::Loadouts | Layer::Overrides | Layer::ClientConfig => false,
         Layer::TypeDefaults => {
             !BUILTIN_BOX_TYPES.contains(&origin.box_type.as_deref().unwrap_or_default())
         }
@@ -1898,6 +3150,7 @@ fn layer_words(entry: &BoxEntry, origin: Option<&Origin>) -> String {
             None => "a selected loadout".to_owned(),
         },
         Layer::Overrides => "a command-line flag".to_owned(),
+        Layer::ClientConfig => "config.toml".to_owned(),
     }
 }
 
@@ -1957,12 +3210,12 @@ mod tests {
             [defaults]
             packages = ["git", "ripgrep"]
             timeout = "2h"
-            machine = { cpus = 2, memory = "4G" }
+            execution = { timeout = 2, hooks_on_resume = true }
 
             [defaults.session]
             packages = ["helix", "git"]
             timeout = "8h"
-            machine = { cpus = 4 }
+            execution = { timeout = 4 }
 
             [sessions.dev]
             packages = ["fish"]
@@ -1977,8 +3230,11 @@ mod tests {
             ["git", "ripgrep", "helix", "fish"]
         );
         assert_eq!(dev.spec["timeout"].as_str(), Some("8h"));
-        // The more specific table replaces the whole table: no `memory`.
-        assert_eq!(dev.spec["machine"], toml::Value::Table(table("cpus = 4")));
+        // The more specific table replaces the whole table: no `hooks_on_resume`.
+        assert_eq!(
+            dev.spec["execution"],
+            toml::Value::Table(table("timeout = 4"))
+        );
         assert_eq!(dev.spec["type"].as_str(), Some("session"));
 
         // A task gets `[defaults]` but not `[defaults.session]`.
@@ -1986,8 +3242,8 @@ mod tests {
         assert_eq!(strings(lint.spec.get("packages")), ["git", "ripgrep"]);
         assert_eq!(lint.spec["timeout"].as_str(), Some("2h"));
         assert_eq!(
-            lint.spec["machine"],
-            toml::Value::Table(table("cpus = 2\nmemory = \"4G\""))
+            lint.spec["execution"],
+            toml::Value::Table(table("timeout = 2\nhooks_on_resume = true"))
         );
         assert!(!lint.spec.contains_key("session"), "{:?}", lint.spec);
         assert_eq!(strings(lint.spec.get("exec")), ["cargo", "clippy"]);
@@ -2238,13 +3494,14 @@ mod tests {
                 Layer::Entry,
                 Layer::Loadouts,
                 Layer::Overrides,
+                Layer::ClientConfig,
             ]
         );
         let file = r#"
             [defaults]
             packages = ["d"]
             timeout = "1s"
-            machine = { cpus = 3 }
+            execution = { timeout = 3 }
 
             [defaults.session]
             packages = ["ds"]
@@ -2265,7 +3522,7 @@ mod tests {
                 ),
                 (
                     "session".to_owned(),
-                    table("packages = [\"u\"]\ntimeout = \"4s\"\npty_enabled = false"),
+                    table("packages = [\"u\"]\ntimeout = \"4s\"\nexec_enabled = false"),
                 ),
                 (
                     "rust-dev".to_owned(),
@@ -2277,7 +3534,7 @@ mod tests {
                 ),
             ],
             loadouts: one(table("packages = [\"l\", \"u\"]\ntimeout = \"7s\"")),
-            overrides: table("timeout = \"8s\"\nmachine = { memory = \"1G\" }"),
+            overrides: table("timeout = \"8s\"\nexecution = { hooks_on_resume = true }"),
             ..Layers::default()
         };
         let all = expand_in(file, "dev", layers()).expect("expands");
@@ -2287,10 +3544,10 @@ mod tests {
         );
         assert_eq!(all.spec["timeout"].as_str(), Some("8s"));
         assert_eq!(
-            all.spec["machine"],
-            toml::Value::Table(table("memory = \"1G\""))
+            all.spec["execution"],
+            toml::Value::Table(table("hooks_on_resume = true"))
         );
-        assert_eq!(all.spec["pty_enabled"].as_bool(), Some(false));
+        assert_eq!(all.spec["exec_enabled"].as_bool(), Some(false));
         // The `[upstream]` layer is the registry pin: the spec's one
         // `upstream` table, as minimal.toml writes it.
         assert_eq!(
@@ -2309,7 +3566,10 @@ mod tests {
         l.overrides = toml::Table::new();
         let e = expand_in(file, "dev", l.clone()).expect("expands");
         assert_eq!(e.spec["timeout"].as_str(), Some("7s"));
-        assert_eq!(e.spec["machine"], toml::Value::Table(table("cpus = 3")));
+        assert_eq!(
+            e.spec["execution"],
+            toml::Value::Table(table("timeout = 3"))
+        );
         l.loadouts = one(toml::Table::new());
         let e = expand_in(file, "dev", l.clone()).expect("expands");
         assert_eq!(e.spec["timeout"].as_str(), Some("3s"));
@@ -2375,7 +3635,7 @@ mod tests {
 
         [defaults.session]
         packages = ["helix"]
-        machine = { memory = "4G", cpus = 2 }
+        execution = { hooks_on_resume = true, timeout = 2 }
 
         [sessions.dev]
         packages = ["fish", "git"]
@@ -2632,9 +3892,9 @@ mod tests {
                 timeout = "30m"
                 type = "session"
 
-                [machine]
-                cpus = 2
-                memory = "4G"
+                [execution]
+                hooks_on_resume = true
+                timeout = 2
 
                 [network]
                 mode = "own_ip"
@@ -2654,6 +3914,9 @@ mod tests {
             spec: reversed,
             report: first.report.clone(),
             ignored_sections: Vec::new(),
+            derived_grants: Vec::new(),
+            loadout_network: Vec::new(),
+            loadout_services: Vec::new(),
         };
         assert_eq!(reversed.spec_bytes().expect("writes"), bytes);
     }
@@ -2666,14 +3929,17 @@ mod tests {
             packages.clone(),
             packages.clone(),
             proptest::option::of("[0-9]{1,2}h"),
-            proptest::option::of(any::<bool>()),
+            // A session always has a terminal (BOX-160).
+            proptest::option::of(Just(true)),
             proptest::option::of(1u8..16),
         )
             .prop_map(|(defaults, entry, timeout, pty, cpus)| {
                 let list = |p: &[String]| format!("{p:?}");
                 let mut file = format!("[defaults]\npackages = {}\n", list(&defaults));
                 if let Some(cpus) = cpus {
-                    file.push_str(&format!("machine = {{ cpus = {cpus}, memory = \"2G\" }}\n"));
+                    file.push_str(&format!(
+                        "execution = {{ timeout = {cpus}, hooks_on_resume = true }}\n"
+                    ));
                 }
                 file.push_str(&format!("[sessions.dev]\npackages = {}\n", list(&entry)));
                 if let Some(t) = timeout {
@@ -2780,19 +4046,17 @@ mod tests {
             (
                 "[sessions.dev]\nupstream = { colour = \"red\" }\n",
                 Layers::default(),
-                "`[sessions.dev]` in minimal.toml sets `upstream.colour`, which is \
-                 not an `[upstream]` setting. The `[upstream]` settings are \
-                 `repo_url`, `branch`, `commit` and `build_cache_url`. Remove the \
-                 key or correct its name.",
+                "`[sessions.dev]` in minimal.toml sets `upstream`, which is not a \
+                 box setting. Remove the key or correct its name.",
             ),
             (
                 "[tasks.lint]\nexec = \"cargo clippy\"\n",
                 Layers {
-                    overrides: table("machine = 4"),
+                    overrides: table("execution = 4"),
                     ..Layers::default()
                 },
-                "a command-line flag sets `machine` to a whole number, but \
-                 `machine` takes a table. Fix the value.",
+                "a command-line flag sets `execution` to a whole number, but \
+                 `execution` takes a table. Fix the value.",
             ),
         ];
         for (file, layers, message) in cases {
@@ -2831,23 +4095,476 @@ mod tests {
         // Every key a built-in type's defaults set, and the Box Spec
         // sections an entry can set, are box settings.
         let ok = expand_in(
-            "[sessions.dev]\nio = { stdin_mimetype = \"text/plain\" }\n\
-             [[sessions.dev.file_imports]]\nsrc = \"a\"\ndst = \"/a\"\n\
+            "[sessions.dev]\nio = { exec_enabled = true }\n\
+             box = { name = \"web\", lifetime = \"until_stopped\" }\n\
+             execution = { hooks_on_resume = true, timeout = \"1h\" }\n\
              [sessions.dev.env_vars]\nmy_var = \"1\"\n",
             "dev",
             Layers {
                 type_defaults: vec![(
                     "session".to_owned(),
-                    table(
-                        "loadout_mode = \"open\"\nexec_enabled = true\n\
-                         restart = \"never\"\ngithub_token_mode = \"none\"\n\
-                         nesting = { allowed = true }",
-                    ),
+                    table("loadout_mode = \"open\"\nexec_enabled = true"),
                 )],
                 ..Layers::default()
             },
         );
         assert!(ok.is_ok(), "{ok:?}");
+    }
+
+    // #4067: an entry's flat `name` is the box's written name, as the
+    // architecture's example writes it. The expansion moves it to
+    // `box.name`. The same value in both keys is kept, and two different
+    // values are refused with exit 3, naming each key and its layer.
+    #[test]
+    fn flat_name_folds_into_box_name() {
+        let e = expand_in(
+            "[sessions.dev]\nname = \"docs-preview\"\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect("a flat name expands");
+        assert!(!e.spec.contains_key("name"), "{:?}", e.spec);
+        assert_eq!(e.spec["box"]["name"].as_str(), Some("docs-preview"));
+        assert_eq!(
+            e.report.values["box"],
+            ValueOrigin::Value(Origin::of(Layer::Entry))
+        );
+        let bytes = e.spec_bytes().expect("writes");
+        assert!(bytes.contains("[box]\nname = \"docs-preview\""), "{bytes}");
+
+        // With other `[box]` keys, and the same value in both keys.
+        let e = expand_in(
+            "[defaults]\nname = \"web\"\n\
+             [sessions.dev]\nbox = { name = \"web\", lifetime = \"until_stopped\" }\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect("one value in both keys expands");
+        assert_eq!(e.spec["box"]["name"].as_str(), Some("web"));
+        assert_eq!(e.spec["box"]["lifetime"].as_str(), Some("until_stopped"));
+        assert!(!e.spec.contains_key("name"));
+
+        let err = expand_in(
+            "[defaults]\nname = \"web\"\n[sessions.dev]\nbox = { name = \"api\" }\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect_err("two names are refused");
+        assert_eq!(err.exit_code(), Some(3));
+        assert!(err.is_in_project_file());
+        assert_eq!(
+            err.to_string(),
+            "`[defaults]` in minimal.toml sets `name` to \"web\", and `[sessions.dev]` \
+             in minimal.toml sets `box.name` to \"api\". Both set the box's name. Remove \
+             one of them, or give them the same value."
+        );
+
+        // A name that is not a string is refused by its shape.
+        let err = expand_in("[sessions.dev]\nname = 5\n", "dev", Layers::default())
+            .expect_err("not a string");
+        assert_eq!(
+            err.to_string(),
+            "`[sessions.dev]` in minimal.toml sets `name` to a whole number, but \
+             `name` takes a string. Fix the value."
+        );
+    }
+
+    // BOX-160, #4044: `pty_enabled`, flat or under `[io]`, follows the
+    // entry's built-in root. A session-rooted entry that sets `false`, or a
+    // task-rooted one that sets `true`, is refused with exit 3, naming the
+    // key, the layer that set it and the root. The root's own value passes.
+    #[test]
+    fn pty_enabled_against_built_in_root_exit3() {
+        const TYPES: &str = "[box_types.dev]\nextends = \"session\"\n\
+                             [box_types.ci]\nextends = \"task\"\n";
+        let session = "A session always has a terminal. Remove";
+        let task = "A task never has a terminal. Remove";
+        for (setting, key) in [
+            ("pty_enabled = {v}", "pty_enabled"),
+            ("io = {{ pty_enabled = {v} }}", "io.pty_enabled"),
+        ] {
+            let set = |v: bool| {
+                setting
+                    .replace("{v}", &v.to_string())
+                    .replace("{{", "{")
+                    .replace("}}", "}")
+            };
+            // (file, entry, layer, root, refused value)
+            let cases = [
+                (
+                    format!("[sessions.dev]\n{}\n", set(false)),
+                    "dev",
+                    "`[sessions.dev]`",
+                    "session",
+                    false,
+                ),
+                (
+                    format!("[defaults.session]\n{}\n[sessions.dev]\n", set(false)),
+                    "dev",
+                    "`[defaults.session]`",
+                    "session",
+                    false,
+                ),
+                (
+                    format!("{TYPES}[boxes.web]\ntype = \"dev\"\n{}\n", set(false)),
+                    "web",
+                    "`[boxes.web]`",
+                    "session",
+                    false,
+                ),
+                (
+                    format!("[tasks.lint]\nexec = \"x\"\n{}\n", set(true)),
+                    "lint",
+                    "`[tasks.lint]`",
+                    "task",
+                    true,
+                ),
+                (
+                    format!("[defaults]\n{}\n[tasks.lint]\nexec = \"x\"\n", set(true)),
+                    "lint",
+                    "`[defaults]`",
+                    "task",
+                    true,
+                ),
+                (
+                    format!(
+                        "{TYPES}[boxes.check]\ntype = \"ci\"\nexec = \"x\"\n{}\n",
+                        set(true)
+                    ),
+                    "check",
+                    "`[boxes.check]`",
+                    "task",
+                    true,
+                ),
+            ];
+            for (file, name, layer, root, value) in cases {
+                let err = expand_in(&file, name, Layers::default()).expect_err(&file);
+                assert_eq!(err.exit_code(), Some(3), "{err}");
+                assert!(err.is_in_project_file(), "{err}");
+                let (has, fix) = if root == "task" {
+                    (task, "false")
+                } else {
+                    (session, "true")
+                };
+                assert_eq!(
+                    err.to_string(),
+                    format!(
+                        "{layer} in minimal.toml sets `{key}` to `{value}`, but the entry's \
+                         built-in type is `{root}`. {has} `{key}`, or set it to `{fix}`."
+                    ),
+                    "{file}"
+                );
+                // The root's own value is accepted.
+                let ok = file.replace(&set(value), &set(!value));
+                expand_in(&ok, name, Layers::default()).unwrap_or_else(|e| panic!("{ok}: {e}"));
+            }
+        }
+        // A more specific layer's `io` table replaces the lower one whole,
+        // so the lower `io.pty_enabled` is not in the expanded spec. It is
+        // refused in the layer that set it all the same.
+        for (file, name, layer, root, value) in [
+            (
+                "[defaults.io]\npty_enabled = false\n[sessions.dev.io]\nexec_enabled = true\n",
+                "dev",
+                "`[defaults]`",
+                "session",
+                false,
+            ),
+            (
+                "[defaults.task.io]\npty_enabled = true\n\
+                 [tasks.lint]\nexec = \"x\"\nio = { exec_enabled = true }\n",
+                "lint",
+                "`[defaults.task]`",
+                "task",
+                true,
+            ),
+        ] {
+            let err = expand_in(file, name, Layers::default()).expect_err(file);
+            assert!(matches!(err, Error::TerminalExcluded { .. }), "{err:?}");
+            let (has, fix) = if root == "task" {
+                (task, "false")
+            } else {
+                (session, "true")
+            };
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{layer} in minimal.toml sets `io.pty_enabled` to `{value}`, but the \
+                     entry's built-in type is `{root}`. {has} `io.pty_enabled`, or set it \
+                     to `{fix}`."
+                ),
+                "{file}"
+            );
+        }
+        // A malformed value does not hide a lower excluded one (CodeRabbit
+        // on #4067).
+        let err = expand_in(
+            "[defaults.io]\npty_enabled = false\n\
+             [defaults.session.io]\npty_enabled = \"yes\"\n\
+             [sessions.dev.io]\nexec_enabled = true\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect_err("the lower false is refused");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "`[defaults]` in minimal.toml sets `io.pty_enabled` to `false`, but the \
+                 entry's built-in type is `session`. {session} `io.pty_enabled`, or set it \
+                 to `true`."
+            )
+        );
+        // A malformed value the fold keeps is refused by its shape.
+        let err = expand_in(
+            "[sessions.dev.io]\npty_enabled = \"yes\"\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect_err("a malformed value is refused");
+        assert!(
+            matches!(&err, Error::InvalidSpecKey { key, .. } if key == "io.pty_enabled"),
+            "{err:?}"
+        );
+        // A later layer that sets the root's own value overrides.
+        expand_in(
+            "[defaults.io]\npty_enabled = false\n[sessions.dev.io]\npty_enabled = true\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect("the entry's own value overrides");
+
+        // A type's defaults are named as their layer.
+        let err = expand_in(
+            "[sessions.dev]\n",
+            "dev",
+            Layers {
+                type_defaults: vec![("dev".to_owned(), table("pty_enabled = false"))],
+                ..Layers::default()
+            },
+        )
+        .expect_err("a session type's default cannot drop the terminal");
+        assert_eq!(
+            err.to_string(),
+            "the `defaults` table of `[box_types.dev]` sets `pty_enabled` to `false`, but the entry's \
+             built-in type is `session`. A session always has a terminal. Remove \
+             `pty_enabled`, or set it to `true`."
+        );
+    }
+
+    // #4038: a key that the architecture's `box.toml` specifies and this
+    // release does not implement yet is refused as not supported yet, flat
+    // or under its section, in every layer and for every root. A key that
+    // another key replaces is not a box setting, with a hint where one
+    // exists. A more specific layer's table that replaces a lower one whole
+    // does not hide a refused key: it is refused in the layer that set it.
+    #[test]
+    fn unimplemented_keys_exit3_not_a_box_setting() {
+        let not_yet = |key: &str| {
+            format!("which this release does not support yet. Remove `{key}` to start the box.")
+        };
+        let replaced = |hint: &str| format!("which is not a box setting. {hint}");
+        let generic = "Remove the key or correct its name.";
+        let cases: Vec<(&str, &str, String)> = vec![
+            ("volumes = [\"dev\"]", "volumes", not_yet("volumes")),
+            (
+                "box = { volumes = [\"dev\"] }",
+                "box.volumes",
+                not_yet("box.volumes"),
+            ),
+            (
+                "file_imports = [{ path = \"a\" }]",
+                "file_imports",
+                not_yet("file_imports"),
+            ),
+            (
+                "github_imports = [{ repo = \"r\" }]",
+                "github_imports",
+                not_yet("github_imports"),
+            ),
+            (
+                "nesting = { allowed = true }",
+                "nesting",
+                not_yet("nesting"),
+            ),
+            (
+                "github_token_mode = \"user\"",
+                "github_token_mode",
+                not_yet("github_token_mode"),
+            ),
+            ("otel = { enabled = true }", "otel", not_yet("otel")),
+            ("machine = { cpus = 2 }", "machine", not_yet("machine")),
+            ("on_oom = \"kill\"", "on_oom", not_yet("on_oom")),
+            (
+                "execution = { on_oom = \"kill\" }",
+                "execution.on_oom",
+                not_yet("execution.on_oom"),
+            ),
+            ("restart = \"never\"", "restart", not_yet("restart")),
+            (
+                "execution = { restart = \"never\" }",
+                "execution.restart",
+                not_yet("execution.restart"),
+            ),
+            (
+                "params = { mode = { default = \"x\" } }",
+                "params",
+                not_yet("params"),
+            ),
+            (
+                "install = { raw_packages = [\"a\"] }",
+                "install.raw_packages",
+                not_yet("install.raw_packages"),
+            ),
+            (
+                "io = { stdin_mimetype = \"text/plain\" }",
+                "io.stdin_mimetype",
+                not_yet("io.stdin_mimetype"),
+            ),
+            (
+                "io = { stdout_mimetype = \"text/plain\" }",
+                "io.stdout_mimetype",
+                not_yet("io.stdout_mimetype"),
+            ),
+            (
+                "io = { stderr_mimetype = \"text/plain\" }",
+                "io.stderr_mimetype",
+                not_yet("io.stderr_mimetype"),
+            ),
+            (
+                "profile = \"dev\"",
+                "profile",
+                replaced(
+                    "Profiles were removed. Remove `profile`, and list the packages \
+                     the box needs in `packages` of the same table.",
+                ),
+            ),
+            (
+                "install = { packages = [\"git\"] }",
+                "install.packages",
+                replaced(
+                    "An entry's packages are its `packages` key. Move the list to \
+                     `packages` in the same table.",
+                ),
+            ),
+            (
+                "box = { type = \"session\" }",
+                "box.type",
+                replaced(
+                    "An entry's Box Type is its `type` key. Move the value to `type` \
+                     in the same table.",
+                ),
+            ),
+            ("loadouts = [\"ed\"]", "loadouts", replaced(generic)),
+            (
+                "execution = { exec = \"x\" }",
+                "execution.exec",
+                replaced(
+                    "A task entry's command is its `exec` key. Move the value to \
+                     `exec` in the same table.",
+                ),
+            ),
+        ];
+        for (setting, key, tail) in &cases {
+            for (file, name, layer) in [
+                (
+                    format!("[sessions.dev]\n{setting}\n"),
+                    "dev",
+                    "[sessions.dev]",
+                ),
+                (
+                    format!("[tasks.lint]\nexec = \"x\"\n{setting}\n"),
+                    "lint",
+                    "[tasks.lint]",
+                ),
+                (
+                    format!("[defaults]\n{setting}\n[sessions.dev]\n"),
+                    "dev",
+                    "[defaults]",
+                ),
+                (
+                    format!("[defaults.task]\n{setting}\n[tasks.lint]\nexec = \"x\"\n"),
+                    "lint",
+                    "[defaults.task]",
+                ),
+            ] {
+                let err = expand_in(&file, name, Layers::default()).expect_err(&file);
+                assert_eq!(err.exit_code(), Some(3), "{err}");
+                assert_eq!(
+                    err.to_string(),
+                    format!("`{layer}` in minimal.toml sets `{key}`, {tail}"),
+                    "{file}"
+                );
+            }
+        }
+        for (file, name, layer, key, tail) in [
+            (
+                "[defaults.execution]\nrestart = \"always\"\n\
+                 [sessions.dev.execution]\ntimeout = \"1h\"\n",
+                "dev",
+                "[defaults]",
+                "execution.restart",
+                not_yet("execution.restart"),
+            ),
+            (
+                "[defaults.session.box]\nloadout_mode = \"open\"\nvolumes = [\"dev\"]\n\
+                 [sessions.dev.box]\nname = \"web\"\n",
+                "dev",
+                "[defaults.session]",
+                "box.volumes",
+                not_yet("box.volumes"),
+            ),
+            (
+                "[defaults.task.io]\nstdin_mimetype = \"text/plain\"\n\
+                 [tasks.lint]\nexec = \"x\"\nio = { exec_enabled = true }\n",
+                "lint",
+                "[defaults.task]",
+                "io.stdin_mimetype",
+                not_yet("io.stdin_mimetype"),
+            ),
+            (
+                "[defaults.execution]\nexec = \"x\"\n\
+                 [tasks.lint]\nexec = \"x\"\nexecution = { timeout = 5 }\n",
+                "lint",
+                "[defaults]",
+                "execution.exec",
+                replaced(
+                    "A task entry's command is its `exec` key. Move the value to \
+                     `exec` in the same table.",
+                ),
+            ),
+        ] {
+            let err = expand_in(file, name, Layers::default()).expect_err(file);
+            assert_eq!(err.exit_code(), Some(3), "{err}");
+            assert_eq!(
+                err.to_string(),
+                format!("`{layer}` in minimal.toml sets `{key}`, {tail}"),
+                "{file}"
+            );
+        }
+        // A supported key that a more specific table replaces still does.
+        let e = expand_in(
+            "[defaults.execution]\ntimeout = \"2h\"\n\
+             [sessions.dev.execution]\nhooks_on_resume = true\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect("a replaced supported key expands");
+        assert_eq!(
+            e.spec["execution"],
+            toml::Value::Table(table("hooks_on_resume = true"))
+        );
+        // `upstream` is the top-level `[upstream]` table's alone.
+        let err = expand_in(
+            "[defaults]\nupstream = { commit = \"abc\" }\n[sessions.dev]\n",
+            "dev",
+            Layers::default(),
+        )
+        .expect_err("a layer cannot set the registry pin");
+        assert_eq!(
+            err.to_string(),
+            "`[defaults]` in minimal.toml sets `upstream`, which is not a box \
+             setting. Remove the key or correct its name."
+        );
     }
 
     // BOX-065: a project's client sections are left out of the spec and
@@ -2902,7 +4619,7 @@ mod tests {
         };
         assert_eq!(value("upstream"), Origin::of(Layer::Upstream));
         assert_eq!(value("lifetime"), Origin::type_defaults("session"));
-        assert_eq!(value("machine"), Origin::of(Layer::DefaultsType));
+        assert_eq!(value("execution"), Origin::of(Layer::DefaultsType));
         assert_eq!(value("network"), Origin::of(Layer::Entry));
         assert_eq!(value("pty_enabled"), Origin::of(Layer::Entry));
         assert_eq!(value("timeout"), Origin::of(Layer::Overrides));
@@ -2931,6 +4648,9 @@ mod tests {
             spec: e.spec.clone(),
             report: ExpansionReport::default(),
             ignored_sections: Vec::new(),
+            derived_grants: Vec::new(),
+            loadout_network: Vec::new(),
+            loadout_services: Vec::new(),
         };
         assert_eq!(bytes, only_spec.spec_bytes().expect("writes"));
         for word in [
@@ -3361,36 +5081,36 @@ mod tests {
         [box_types.ci]
         extends = "task"
         defaults = { packages = ["git"] }
-        constraints = { pty_enabled = false, restart = ["never", "on-failure"], network = { mode = "none" } }
+        constraints = { exec_enabled = false, state_key = ["never", "on-failure"], network = { mode = "none" } }
 
         [box_types.ci-small]
         extends = "ci"
-        constraints = { packages = ["git", "make"], restart = "never" }
+        constraints = { packages = ["git", "make"], state_key = "never", lifetime = "until_complete" }
 
         [defaults.ci]
-        restart = "always"
+        state_key = "always"
 
         [boxes.ok]
         type = "ci-small"
         packages = ["make"]
-        restart = "never"
+        state_key = "never"
         network = { mode = "none" }
 
         [boxes.pty]
         type = "ci"
-        pty_enabled = true
+        exec_enabled = true
 
         [boxes.from-defaults]
         type = "ci"
 
         [boxes.extra]
         type = "ci-small"
-        restart = "never"
+        state_key = "never"
         packages = ["curl"]
 
         [boxes.small-always]
         type = "ci-small"
-        restart = "always"
+        state_key = "always"
     "#;
 
     // BOX-061: the expanded spec is checked against the type's constraints
@@ -3403,20 +5123,20 @@ mod tests {
 
         // The entry's own table.
         let (_, checked) = expand_checked(CONSTRAINED_FILE, "pty", "", "");
-        let err = checked.expect_err("pty_enabled = true is outside the type");
+        let err = checked.expect_err("exec_enabled = true is outside the type");
         assert_eq!(err.exit_code(), 3);
         assert_eq!(
             err.to_string(),
-            "`[boxes.pty]` in minimal.toml sets `pty_enabled` to `true`. \
-             `[box_types.ci]` allows only `false` for `pty_enabled`. Change the value."
+            "`[boxes.pty]` in minimal.toml sets `exec_enabled` to `true`. \
+             `[box_types.ci]` allows only `false` for `exec_enabled`. Change the value."
         );
 
         // `[defaults.<type>]`.
         let (_, checked) = expand_checked(CONSTRAINED_FILE, "from-defaults", "", "");
         assert_eq!(
-            checked.expect_err("restart = always").to_string(),
-            "`[defaults.ci]` in minimal.toml sets `restart` to `\"always\"`. \
-             `[box_types.ci]` allows only `\"never\"` or `\"on-failure\"` for `restart`. \
+            checked.expect_err("state_key = always").to_string(),
+            "`[defaults.ci]` in minimal.toml sets `state_key` to `\"always\"`. \
+             `[box_types.ci]` allows only `\"never\"` or `\"on-failure\"` for `state_key`. \
              Change the value."
         );
 
@@ -3434,9 +5154,9 @@ mod tests {
         // constraint is checked first.
         let (_, checked) = expand_checked(CONSTRAINED_FILE, "small-always", "", "");
         assert_eq!(
-            checked.expect_err("restart = always").to_string(),
-            "`[boxes.small-always]` in minimal.toml sets `restart` to `\"always\"`. \
-             `[box_types.ci-small]` allows only `\"never\"` for `restart`. \
+            checked.expect_err("state_key = always").to_string(),
+            "`[boxes.small-always]` in minimal.toml sets `state_key` to `\"always\"`. \
+             `[box_types.ci-small]` allows only `\"never\"` for `state_key`. \
              Change the value."
         );
 
@@ -3454,14 +5174,18 @@ mod tests {
         // The check runs after the override layer: an override can break a
         // constraint, and an override can repair a value an earlier layer
         // set.
-        let (_, checked) = expand_checked(CONSTRAINED_FILE, "ok", "", "pty_enabled = true");
+        let (_, checked) = expand_checked(CONSTRAINED_FILE, "ok", "", "exec_enabled = true");
         let msg = checked.expect_err("override breaks").to_string();
         assert!(
-            msg.starts_with("a command-line flag sets `pty_enabled`"),
+            msg.starts_with("a command-line flag sets `exec_enabled`"),
             "{msg}"
         );
-        let (_, checked) =
-            expand_checked(CONSTRAINED_FILE, "from-defaults", "", "restart = \"never\"");
+        let (_, checked) = expand_checked(
+            CONSTRAINED_FILE,
+            "from-defaults",
+            "",
+            "state_key = \"never\"",
+        );
         checked.expect("the override sets an allowed value last");
 
         // A selected loadout is named as its layer. A `task`-rooted entry
@@ -3479,14 +5203,14 @@ mod tests {
         // A setting under its section is checked as the flat key is.
         for (setting, key, value, allowed) in [
             (
-                "execution = { restart = \"always\" }",
-                "execution.restart",
-                "\"always\"",
-                "`[box_types.ci-small]` allows only `\"never\"`",
+                "box = { lifetime = \"until_stopped\" }",
+                "box.lifetime",
+                "\"until_stopped\"",
+                "`[box_types.ci-small]` allows only `\"until_complete\"`",
             ),
             (
-                "io = { pty_enabled = true }",
-                "io.pty_enabled",
+                "io = { exec_enabled = true }",
+                "io.exec_enabled",
                 "true",
                 "`[box_types.ci]` allows only `false`",
             ),
@@ -3511,35 +5235,29 @@ mod tests {
         let file = r#"
             [box_types.ci-io]
             extends = "task"
-            constraints = { io = { pty_enabled = false }, install = { packages = ["git"] } }
+            constraints = { io = { exec_enabled = false }, box = { lifetime = "until_complete" } }
 
             [boxes.x]
             type = "ci-io"
-            pty_enabled = true
+            exec_enabled = true
         "#;
         let (_, checked) = expand_checked(file, "x", "", "");
         assert_eq!(
-            checked.expect_err("flat pty_enabled").to_string(),
-            "`[boxes.x]` in minimal.toml sets `pty_enabled` to `true`. \
-             `[box_types.ci-io]` allows only `false` for `pty_enabled`. Change the value."
+            checked.expect_err("flat exec_enabled").to_string(),
+            "`[boxes.x]` in minimal.toml sets `exec_enabled` to `true`. \
+             `[box_types.ci-io]` allows only `false` for `exec_enabled`. Change the value."
         );
-        let (_, checked) =
-            expand_checked(file, "x", "", "pty_enabled = false\npackages = [\"jq\"]");
-        assert_eq!(
-            checked.expect_err("flat packages").to_string(),
-            "a command-line flag adds `\"jq\"` to `packages`. \
-             `[box_types.ci-io]` allows only `\"git\"` in `packages`. Change the value."
+        let (_, checked) = expand_checked(
+            file,
+            "x",
+            "",
+            "exec_enabled = false\nlifetime = \"until_stopped\"",
         );
-
-        // A built-in type ships its own constraints: a task has no PTY.
-        let file = "[tasks.x]\npty_enabled = true\n";
-        let (_, checked) = expand_checked(file, "x", "", "");
-        let err = checked.expect_err("a task with a PTY");
-        assert_eq!(err.exit_code(), 3);
         assert_eq!(
-            err.to_string(),
-            "`[tasks.x]` in minimal.toml sets `pty_enabled` to `true`. \
-             The built-in type `task` allows only `false` for `pty_enabled`. Change the value."
+            checked.expect_err("flat lifetime").to_string(),
+            "a command-line flag sets `lifetime` to `\"until_stopped\"`. \
+             `[box_types.ci-io]` allows only `\"until_complete\"` for `lifetime`. \
+             Change the value."
         );
     }
 
@@ -3567,11 +5285,11 @@ mod tests {
             layer_values in prop::collection::vec(prop::option::of(small_value()), 4),
         ) {
             let mut file = format!(
-                "[box_types.outer]\nextends = \"session\"\nconstraints = {{ restart = {outer} }}\n\
-                 [box_types.inner]\nextends = \"outer\"\nconstraints = {{ restart = {constraint} }}\n"
+                "[box_types.outer]\nextends = \"session\"\nconstraints = {{ state_key = {outer} }}\n\
+                 [box_types.inner]\nextends = \"outer\"\nconstraints = {{ state_key = {constraint} }}\n"
             );
             let set = |v: &Option<toml::Value>| {
-                v.as_ref().map(|v| format!("restart = {v}\n")).unwrap_or_default()
+                v.as_ref().map(|v| format!("state_key = {v}\n")).unwrap_or_default()
             };
             file.push_str(&format!("[defaults.inner]\n{}", set(&layer_values[0])));
             file.push_str(&format!("[boxes.dev]\ntype = \"inner\"\n{}", set(&layer_values[1])));
@@ -3580,7 +5298,7 @@ mod tests {
             prop_assume!(BoxTypes::from_file(&doc).is_ok());
             let (expansion, checked) =
                 expand_checked(&file, "dev", &set(&layer_values[2]), &set(&layer_values[3]));
-            let inside = expansion.spec.get("restart").is_none_or(|v| {
+            let inside = expansion.spec.get("state_key").is_none_or(|v| {
                 crate::box_types::admitted(&constraint).contains(v)
                     && crate::box_types::admitted(&outer).contains(v)
             });
@@ -3595,7 +5313,7 @@ mod tests {
                     "the loadout `l`",
                     "a command-line flag",
                 ][layer];
-                prop_assert!(msg.starts_with(&format!("{words} sets `restart`")), "{}", msg);
+                prop_assert!(msg.starts_with(&format!("{words} sets `state_key`")), "{}", msg);
                 prop_assert!(msg.contains("`[box_types.inner]`"), "{}", msg);
             }
         }
@@ -3674,16 +5392,39 @@ mod tests {
 
     /// A selected-loadouts layer that sets each part a loadout carries.
     fn whole_loadout() -> toml::Table {
-        table(
+        let mut t = table(
             "packages = [\"zellij\"]\n\
              patches = { \"~/.bashrc\" = \"alias l=ls\" }\n\
              env_vars = { EDITOR = \"hx\" }\n\
              lifecycle_hooks = [{ on = \"start\", run = \"echo hi\" }]\n",
-        )
+        );
+        t.insert(
+            TRUSTED_CAS_KEY.to_owned(),
+            toml::Value::Array(vec![pem_item(&LOADOUT_CA)]),
+        );
+        t
+    }
+
+    /// The CA that [`whole_loadout`] trusts, as PEM.
+    static LOADOUT_CA: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| crate::trusted_ca::test_certs::root("Loadout CA").pem);
+
+    /// A `trusted_cas` item `{ pem = <pem> }`.
+    fn pem_item(pem: &str) -> toml::Value {
+        toml::Value::Table(toml::Table::from_iter([(
+            "pem".to_owned(),
+            toml::Value::String(pem.to_owned()),
+        )]))
     }
 
     /// The keys of [`whole_loadout`].
-    const LOADOUT_KEYS: [&str; 4] = ["packages", "patches", "env_vars", "lifecycle_hooks"];
+    const LOADOUT_KEYS: [&str; 5] = [
+        "packages",
+        "patches",
+        "env_vars",
+        "lifecycle_hooks",
+        TRUSTED_CAS_KEY,
+    ];
 
     /// Asserts that `expansion` carries no part of [`whole_loadout`].
     fn assert_no_loadout(expansion: &Expansion, what: &str) {
@@ -4427,66 +6168,110 @@ mod tests {
         assert!(!written.contains_key("vars") && !written.contains_key("vars_lenient"));
     }
 
-    // BOX-206: a layer that sets `vars` or `vars_lenient` as its own key
-    // fails with exit 3, naming the file, the table and the key, and the
-    // move to `env_vars`.
+    /// Reads `file` as a load reads it, with its legacy spellings in their
+    /// new places, and expands its entry `name`. Returns the expansion and
+    /// the hints the read gave.
+    fn expand_read(file: &str, name: &str) -> (Expansion, Vec<String>) {
+        let mut doc = table(file);
+        let hints = crate::legacy::canonicalize(&mut doc, "0.8.0-dev.412.gd9915d40")
+            .expect("inside the grace window")
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let bytes = toml::to_string(&doc).expect("writes");
+        let types = BoxTypes::from_file(&doc).expect("the types resolve");
+        let entries = read_entries(bytes.as_bytes()).expect("entries read");
+        let entry = entries
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap_or_else(|| panic!("entry {name} read"));
+        let resolved = expandable_type(entry, &types).expect("the type resolves");
+        let project_types = types.project().keys().cloned().collect();
+        let defaults = doc
+            .get("defaults")
+            .and_then(toml::Value::as_table)
+            .cloned()
+            .unwrap_or_default();
+        let layers = Layers {
+            type_defaults: resolved.defaults,
+            type_constraints: resolved.constraints,
+            ..Layers::default()
+        }
+        .with_file_defaults(&defaults, entry.box_type.as_deref(), &project_types);
+        (expand(entry, &layers).expect("the entry expands"), hints)
+    }
+
+    // BOX-206, owner ruling 2026-12-03 (#3971): a layer of minimal.toml that
+    // sets `vars` or `vars_lenient` as its own key reads it as its
+    // `env_vars` on 0.8, with a hint that names the table and the change.
+    // A loadout layer that still carries one when it reaches the expansion
+    // is refused: the loadout's read moves it first.
     #[test]
-    fn retired_var_keys_refused_exit3() {
-        let project = |table: &str, key: &str| {
-            format!(
-                "{table} in minimal.toml sets `{key}`. This key is no longer read. \
-                 Move its variables to `env_vars` in {table}."
-            )
+    fn retired_var_keys_read_as_env_vars_with_hint() {
+        let hint = |table: &str, key: &str| match key {
+            "vars" => format!(
+                "hint: Rename `vars` to `env_vars` in {table} in minimal.toml. \
+                 Release 0.9.0 and later refuse `vars`."
+            ),
+            _ => format!(
+                "hint: Move each `vars_lenient` entry to `env_vars` as \
+                 `<name> = <value>` in {table} in minimal.toml. Release 0.9.0 \
+                 and later refuse `vars_lenient`."
+            ),
         };
         let cases = [
             (
-                "the entry",
                 "[sessions.dev]\nvars = { A = \"1\" }\n",
                 "dev",
-                project("`[sessions.dev]`", "vars"),
+                hint("`[sessions.dev]`", "vars"),
             ),
             (
-                "[defaults]",
-                "[defaults]\nvars_lenient = [{ name = \"my.var\", value = \"1\" }]\n[sessions.dev]\n",
+                "[defaults]\nvars_lenient = [{ name = \"A\", value = \"1\" }]\n[sessions.dev]\n",
                 "dev",
-                project("`[defaults]`", "vars_lenient"),
+                hint("`[defaults]`", "vars_lenient"),
             ),
             (
-                "[defaults.task]",
                 "[defaults.task]\nvars = { A = \"1\" }\n[tasks.lint]\nexec = \"true\"\n",
                 "lint",
-                project("`[defaults.task]`", "vars"),
+                hint("`[defaults.task]`", "vars"),
             ),
             (
-                "a task entry",
                 "[tasks.lint]\nexec = \"true\"\nvars = { A = \"1\" }\n",
                 "lint",
-                project("`[tasks.lint]`", "vars"),
+                hint("`[tasks.lint]`", "vars"),
+            ),
+            (
+                "[tasks.lint]\nexec = \"true\"\n[tasks.lint.vars]\nA = \"1\"\n",
+                "lint",
+                hint("`[tasks.lint]`", "vars"),
+            ),
+            (
+                "[box_types.web]\nextends = \"session\"\ndefaults = { vars = { A = \"1\" } }\n\
+                 [boxes.site]\ntype = \"web\"\n",
+                "site",
+                hint("the `defaults` table of `[box_types.web]`", "vars"),
             ),
         ];
-        for (what, file, name, msg) in cases {
-            let err = expand_in(file, name, Layers::default()).expect_err(what);
-            assert!(
-                matches!(err, Error::RetiredVarKey { .. }),
-                "{what}: {err:?}"
-            );
-            assert!(err.is_in_project_file(), "{what}: {err:?}");
-            assert_eq!(err.exit_code(), Some(3), "{what}");
-            assert_eq!(err.to_string(), msg, "{what}");
+        for (file, name, want) in cases {
+            let (e, hints) = expand_read(file, name);
+            assert_eq!(hints, [want], "{file}");
+            assert_eq!(e.spec["env_vars"]["A"].as_str(), Some("1"), "{file}");
+            assert!(!e.spec.contains_key("vars"), "{file}");
         }
 
-        // A project Box Type's defaults.
-        let typed = "[box_types.web]\nextends = \"session\"\ndefaults = { vars = { A = \"1\" } }\n\
-                     [boxes.site]\ntype = \"web\"\n";
-        let err = expand_typed_with(typed, "site", toml::Table::new())
-            .expect("the type resolves")
-            .expect_err("the type's defaults set vars");
+        // A legacy `[session]` reads its `vars` before it moves.
+        let mut doc = table("[session]\nvars = { A = \"1\" }\n");
+        let hints = crate::legacy::canonicalize(&mut doc, "0.8.0-dev.412.gd9915d40")
+            .expect("inside the grace window");
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[1].to_string(), hint("`[session]`", "vars"));
         assert_eq!(
-            err.to_string(),
-            project("the `defaults` table of `[box_types.web]`", "vars")
+            doc["defaults"]["session"]["env_vars"]["A"].as_str(),
+            Some("1")
         );
 
-        // A loadout file, named by its path.
+        // A loadout layer that still carries `vars` is refused, named by its
+        // path.
         let open = "[sessions.dev]\nloadout_mode = \"open\"\n";
         let path = std::path::PathBuf::from("/home/u/.config/minimal/loadouts/ed.toml");
         let layers = Layers {
@@ -4498,6 +6283,7 @@ mod tests {
             ..Layers::default()
         };
         let err = expand_in(open, "dev", layers.clone()).expect_err("the loadout sets vars");
+        assert!(matches!(err, Error::RetiredVarKey { .. }), "{err:?}");
         assert!(!err.is_in_project_file(), "{err:?}");
         assert_eq!(err.exit_code(), Some(3));
         assert_eq!(
@@ -4520,14 +6306,6 @@ mod tests {
         )
         .expect("the names are variables");
         assert_eq!(e.spec["env_vars"]["vars"].as_str(), Some("1"));
-
-        // A legacy `[session]` is refused under its own name, before it
-        // reads as `[defaults.session]`.
-        let mut doc = table("[session]\nvars = { A = \"1\" }\n");
-        let err = crate::legacy::canonicalize(&mut doc, "0.8.0-dev.412.gd9915d40")
-            .expect_err("the legacy table sets vars");
-        assert_eq!(err.exit_code(), Some(3));
-        assert_eq!(err.to_string(), project("`[session]`", "vars"));
     }
 
     // BOX-207: an `env_vars` name that is empty, holds a character other
@@ -4967,7 +6745,6 @@ mod tests {
     const GRANTS_FILE: &str = r#"
         [box_types.release]
         extends = "task"
-        defaults = { github_token_mode = "installation" }
 
         [sessions.dev.secrets.GH]
         source = "broker"
@@ -4998,8 +6775,8 @@ mod tests {
     "#;
 
     // BOX-071: before the projection is canonicalised, each `github:*`
-    // grant's omitted `mode` is filled from the type's
-    // `github_token_mode`, an omitted `network.quic443` with `auto` and an
+    // grant's omitted `mode` is filled from the token mode of the type's
+    // built-in root, an omitted `network.quic443` with `auto` and an
     // omitted `bep.steering` with `dns`, so the digest binds the effective
     // values. A value the spec sets is kept. The spec bytes keep only what
     // a layer set.
@@ -5060,8 +6837,8 @@ mod tests {
         let (_, ship, _) = projected("ship");
         assert_eq!(
             mode(&ship, "GH"),
-            s("installation"),
-            "the type's token mode"
+            s("user"),
+            "the token mode of the type's built-in root"
         );
         let (_, set, _) = projected("set");
         assert_eq!(mode(&set, "GH"), s("installation"));
@@ -5191,6 +6968,51 @@ mod tests {
         }
     }
 
+    // BOX-234: an export path with a `.git` component, in any letter
+    // case or with a code point that HFS+ ignores in it, fails the expansion with exit 3, quoting the path. A name that
+    // only starts or ends with `.git` expands.
+    #[test]
+    fn export_path_into_git_dir_refused_exit3() {
+        for bad in [
+            ".git",
+            ".git/hooks/pre-commit",
+            "sub/.GIT/config",
+            "a/.Git",
+            "./.git/",
+            ".g\u{200c}it/config",
+            "\u{feff}.GIT/hooks",
+        ] {
+            let file = format!(
+                "[tasks.build]\nexec = \"make\"\n[[tasks.build.file_exports]]\npath = '{bad}'\n"
+            );
+            let err = expand_in(&file, "build", Layers::default())
+                .expect_err("an export into a .git folder is refused");
+            assert!(
+                matches!(&err, Error::ExportIntoGitDir { path, .. } if path == bad),
+                "{bad}: {err:?}"
+            );
+            assert_eq!(err.exit_code(), Some(3), "{bad}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "`[tasks.build]` in minimal.toml exports `{bad}`, which is \
+                     inside a .git folder. An export never writes into a .git \
+                     folder. Give the path of a file or folder outside every \
+                     .git folder."
+                )
+            );
+        }
+        for good in [".gitignore", "out/.github", "x.git", ".git-cache/a"] {
+            let file = format!(
+                "[tasks.build]\nexec = \"make\"\n[[tasks.build.file_exports]]\npath = {good:?}\n"
+            );
+            assert!(
+                expand_in(&file, "build", Layers::default()).is_ok(),
+                "{good} expands"
+            );
+        }
+    }
+
     // BOX-189: an export path that is absolute, has a `..` component, or
     // names the project root fails the expansion with exit 3, quoting the
     // path. A path inside the project expands.
@@ -5243,6 +7065,1046 @@ mod tests {
         assert_eq!(
             file_export_paths(&ok.spec),
             vec!["dist/out.txt".to_owned(), "./reports".to_owned()]
+        );
+    }
+
+    // --- trusted_cas -----------------------------------------------------
+
+    use crate::trusted_ca::test_certs::{params, root, self_signed};
+    use crate::trusted_ca::{CaProblem, canonical_pem};
+
+    /// The `pem` of each `trusted_cas` item of `e`, and the origin of each.
+    fn trusted(e: &Expansion) -> (Vec<String>, Vec<Origin>) {
+        let pems = trusted_ca_pems(&e.spec).unwrap_or_default();
+        let origins = match e.report.values.get(TRUSTED_CAS_KEY) {
+            Some(ValueOrigin::List(origins)) => origins.clone(),
+            None => Vec::new(),
+            other => panic!("a list origin: {other:?}"),
+        };
+        assert_eq!(pems.len(), origins.len(), "one origin for each item");
+        (pems, origins)
+    }
+
+    /// A resolver that reads each `file` and `keychain` item from a map, by
+    /// the item's name, and records the layer of each read.
+    #[derive(Default)]
+    struct MapResolver {
+        texts: BTreeMap<String, Vec<u8>>,
+        asked: std::sync::Mutex<Vec<(Layer, String)>>,
+    }
+
+    impl TrustedCaResolver for MapResolver {
+        fn resolve(&self, origin: &Origin, item: &TrustedCaSource) -> Result<Vec<Vec<u8>>, String> {
+            let name = match item {
+                TrustedCaSource::File(n) | TrustedCaSource::Keychain(n) => n.clone(),
+                TrustedCaSource::Pem(_) => panic!("a pem item is read without the resolver"),
+            };
+            self.asked
+                .lock()
+                .unwrap()
+                .push((origin.layer, name.clone()));
+            self.texts
+                .get(&name)
+                .map(|t| vec![t.clone()])
+                .ok_or_else(|| format!("no such file: {name}"))
+        }
+    }
+
+    // Each layer's sources become one canonical `pem` item for each
+    // certificate before the fold. The lists add up in layer order, each
+    // certificate once, and each item keeps the layer that named it: the
+    // project, an open box's loadout and the client configuration.
+    #[test]
+    fn trusted_cas_add_up_one_item_per_certificate() {
+        let [a, b, c, d] = ["A", "B", "C", "D"].map(root);
+        let file = format!(
+            "[defaults]\ntrusted_cas = [{{ pem = '''{a}''' }}]\n\
+             [sessions.dev]\ntrusted_cas = [{{ file = \"bundle.pem\" }}, {{ pem = '''{a}''' }}]\n",
+            a = a.pem
+        );
+        let mut loadout = toml::Table::new();
+        loadout.insert(
+            TRUSTED_CAS_KEY.to_owned(),
+            toml::Value::Array(vec![pem_item(&c.pem), pem_item(&b.pem)]),
+        );
+        let resolver = std::sync::Arc::new(MapResolver {
+            texts: BTreeMap::from([
+                // A PEM bundle and a DER certificate.
+                (
+                    "bundle.pem".to_owned(),
+                    format!("{}{}", a.pem, b.pem).into_bytes(),
+                ),
+                ("Corp Root".to_owned(), d.der.clone()),
+            ]),
+            ..MapResolver::default()
+        });
+        let (entry, layers) = typed_layers(&file, "dev", |l| {
+            l.loadouts = one(loadout);
+            l.client_trusted_cas = vec![
+                toml::Value::Table(table("keychain = \"Corp Root\"")),
+                pem_item(&a.pem),
+            ];
+            l.trusted_ca_resolver = Some(CaResolver(resolver.clone()));
+        });
+        let e = expand(&entry, &layers).expect("expands");
+        let (pems, origins) = trusted(&e);
+        assert_eq!(
+            pems,
+            [&a, &b, &c, &d].map(|m| canonical_pem(&m.der)).to_vec(),
+            "layer order, then the order in each source, each once"
+        );
+        assert_eq!(
+            origins,
+            vec![
+                Origin::of(Layer::Defaults),
+                Origin::of(Layer::Entry),
+                Origin::loadout("l"),
+                Origin::of(Layer::ClientConfig),
+            ]
+        );
+        assert_eq!(
+            *resolver.asked.lock().unwrap(),
+            vec![
+                (Layer::Entry, "bundle.pem".to_owned()),
+                (Layer::ClientConfig, "Corp Root".to_owned()),
+            ]
+        );
+        // The report keeps the client configuration's own list: `A` too,
+        // which the project named first, and no CA only a project or a
+        // loadout names.
+        assert_eq!(
+            e.report.client_config_cas,
+            [&d, &a].map(|m| canonical_pem(&m.der)).to_vec()
+        );
+        // Each item is a table with its `pem` alone.
+        for item in e.spec[TRUSTED_CAS_KEY].as_array().unwrap() {
+            assert_eq!(item.as_table().map(toml::Table::len), Some(1));
+        }
+        // The same layers give the same bytes.
+        let again = expand(&entry, &layers).expect("expands");
+        assert_eq!(e.spec_bytes().unwrap(), again.spec_bytes().unwrap());
+    }
+
+    // A sealed box takes no loadout's CAs. The client configuration's CAs
+    // join every box, whatever its `loadout_mode`.
+    #[test]
+    fn client_cas_join_a_sealed_box_and_loadout_cas_do_not() {
+        let client = root("Client");
+        let file = "[sessions.locked]\nloadout_mode = \"sealed\"\n\
+                    [sessions.dev]\nloadout_mode = \"open\"\n";
+        for (name, want) in [("locked", 1), ("dev", 2)] {
+            let (entry, layers) = typed_layers(file, name, |l| {
+                l.loadouts = one(whole_loadout());
+                l.client_trusted_cas = vec![pem_item(&client.pem)];
+            });
+            let e = expand(&entry, &layers).expect("expands");
+            let (pems, origins) = trusted(&e);
+            assert_eq!(pems.len(), want, "{name}");
+            assert_eq!(pems.last(), Some(&canonical_pem(&client.der)), "{name}");
+            assert_eq!(
+                origins.last(),
+                Some(&Origin::of(Layer::ClientConfig)),
+                "{name}"
+            );
+            assert_eq!(
+                origins.iter().any(|o| o.layer == Layer::Loadouts),
+                name == "dev",
+                "{name}"
+            );
+        }
+    }
+
+    // A Box Type's defaults and the command line cannot add a CA.
+    #[test]
+    fn type_defaults_and_overrides_cannot_trust_cas() {
+        let ca = root("A");
+        let mut with_ca = toml::Table::new();
+        with_ca.insert(
+            TRUSTED_CAS_KEY.to_owned(),
+            toml::Value::Array(vec![pem_item(&ca.pem)]),
+        );
+        let file = "[sessions.dev]\n";
+        let cases: [(Layers, &str, bool); 3] = [
+            (
+                Layers {
+                    type_defaults: vec![("session".to_owned(), with_ca.clone())],
+                    ..Layers::default()
+                },
+                "the built-in `session` box type sets `trusted_cas`.",
+                false,
+            ),
+            (
+                Layers {
+                    type_defaults: vec![("ci".to_owned(), with_ca.clone())],
+                    ..Layers::default()
+                },
+                "the `defaults` table of `[box_types.ci]` sets `trusted_cas`.",
+                true,
+            ),
+            (
+                Layers {
+                    overrides: with_ca.clone(),
+                    ..Layers::default()
+                },
+                "a command-line flag sets `trusted_cas`.",
+                false,
+            ),
+        ];
+        for (layers, start, in_project) in cases {
+            let err = expand_in(file, "dev", layers).expect_err("refused");
+            assert!(matches!(err, Error::TrustedCasNotHere { .. }), "{err:?}");
+            assert_eq!(err.exit_code(), Some(3));
+            assert_eq!(err.is_in_project_file(), in_project, "{err}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{start} Only minimal.toml, a loadout and config.toml add \
+                     trusted CAs. Remove the key, and list the CA in one of those."
+                )
+            );
+        }
+    }
+
+    // No layer sets `infrastructure_cas`: the box's provider adds it.
+    #[test]
+    fn infrastructure_cas_is_refused_from_every_layer() {
+        let ca = root("A");
+        let mut infra = toml::Table::new();
+        infra.insert(
+            INFRASTRUCTURE_CAS_KEY.to_owned(),
+            toml::Value::Array(vec![pem_item(&ca.pem)]),
+        );
+        let file = format!(
+            "[sessions.dev]\nloadout_mode = \"open\"\n\n[sessions.own]\ninfrastructure_cas = [{{ pem = '''{}''' }}]\n\
+             [sessions.def]\n",
+            ca.pem
+        );
+        let def_file = format!("{file}[defaults.session]\ninfrastructure_cas = []\n");
+        let cases: Vec<(&str, &str, Layers, &str, bool)> = vec![
+            (
+                file.as_str(),
+                "own",
+                Layers::default(),
+                "`[sessions.own]` in minimal.toml",
+                true,
+            ),
+            (
+                def_file.as_str(),
+                "def",
+                Layers::default(),
+                "`[defaults.session]` in minimal.toml",
+                true,
+            ),
+            (
+                file.as_str(),
+                "dev",
+                Layers {
+                    loadouts: one(infra.clone()),
+                    ..Layers::default()
+                },
+                "the loadout `l`",
+                false,
+            ),
+            (
+                file.as_str(),
+                "dev",
+                Layers {
+                    overrides: infra.clone(),
+                    ..Layers::default()
+                },
+                "a command-line flag",
+                false,
+            ),
+            (
+                file.as_str(),
+                "dev",
+                Layers {
+                    type_defaults: vec![("session".to_owned(), infra.clone())],
+                    ..Layers::default()
+                },
+                "the built-in `session` box type",
+                false,
+            ),
+        ];
+        for (file, name, layers, layer, in_project) in cases {
+            let err = expand_in(file, name, layers).expect_err("refused");
+            assert!(matches!(err, Error::InfrastructureCasSet { .. }), "{err:?}");
+            assert_eq!(err.exit_code(), Some(3), "{layer}");
+            assert_eq!(err.is_in_project_file(), in_project, "{layer}");
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{layer} sets `infrastructure_cas`. `infrastructure_cas` is \
+                     added by the box's provider; no minimal.toml, loadout or \
+                     configuration may set it. Remove the key. To have the box \
+                     trust a CA, list it in `trusted_cas`."
+                )
+            );
+        }
+    }
+
+    // An item that names no single source, one that cannot be read, and
+    // one that holds no valid CA are each refused, naming the item and its
+    // layer.
+    #[test]
+    fn a_bad_trusted_ca_item_is_refused_exit3() {
+        let leaf = self_signed(params("leaf", false, (2020, 1, 1), (2040, 1, 1)));
+        let old = self_signed(params("old", true, (2010, 1, 1), (2011, 1, 1)));
+        let resolver = CaResolver(std::sync::Arc::new(MapResolver {
+            texts: BTreeMap::from([("leaf.pem".to_owned(), leaf.pem.clone().into_bytes())]),
+            ..MapResolver::default()
+        }));
+        let entry_with = |items: &str| format!("[sessions.dev]\ntrusted_cas = {items}\n");
+        let with_resolver = || Layers {
+            trusted_ca_resolver: Some(resolver.clone()),
+            ..Layers::default()
+        };
+        let cases: Vec<(String, Layers, String)> = vec![
+            (
+                entry_with("[{ file = \"a\", pem = \"b\" }]"),
+                Layers::default(),
+                "Item 1 of `trusted_cas` in `[sessions.dev]` in minimal.toml must set \
+                 exactly one of `keychain`, `file` or `pem`, and sets none or more than \
+                 one. Write the item as one of `{ keychain = \"<name>\" }`, \
+                 `{ file = \"<path>\" }` or `{ pem = \"<text>\" }`."
+                    .to_owned(),
+            ),
+            (
+                entry_with("[{ path = \"a\" }]"),
+                Layers::default(),
+                "Item 1 of `trusted_cas` in `[sessions.dev]` in minimal.toml sets `path`, \
+                 but an item sets only one of `keychain`, `file` or `pem`. Write the item \
+                 as one of `{ keychain = \"<name>\" }`, `{ file = \"<path>\" }` or \
+                 `{ pem = \"<text>\" }`."
+                    .to_owned(),
+            ),
+            (
+                entry_with("[{ file = \"leaf.pem\" }]"),
+                Layers::default(),
+                "`[sessions.dev]` in minimal.toml trusts `file = \"leaf.pem\"` in \
+                 `trusted_cas`, which cannot be read: this command reads only `pem` \
+                 items. Fix the item or remove it."
+                    .to_owned(),
+            ),
+            (
+                entry_with("[{ keychain = \"Missing\" }]"),
+                with_resolver(),
+                "`[sessions.dev]` in minimal.toml trusts `keychain = \"Missing\"` in \
+                 `trusted_cas`, which cannot be read: no such file: Missing. Fix the \
+                 item or remove it."
+                    .to_owned(),
+            ),
+            (
+                entry_with("[{ file = \"leaf.pem\" }]"),
+                with_resolver(),
+                "`[sessions.dev]` in minimal.toml trusts `file = \"leaf.pem\"` in \
+                 `trusted_cas`, but the certificate `CN=leaf` is not a CA certificate \
+                 (its basic constraints do not say `CA:TRUE`). Each item must hold only \
+                 CA certificates that are valid now. Fix the item or remove it."
+                    .to_owned(),
+            ),
+            (
+                entry_with(&format!("[{{ pem = '''{}''' }}]", old.pem)),
+                Layers::default(),
+                "`[sessions.dev]` in minimal.toml trusts a `pem` item in `trusted_cas`, \
+                 but the certificate `CN=old` expired at 2011-01-01T00:00:00Z. Each item \
+                 must hold only CA certificates that are valid now. Fix the item or \
+                 remove it."
+                    .to_owned(),
+            ),
+        ];
+        for (file, layers, msg) in cases {
+            let err = expand_in(&file, "dev", layers).expect_err("refused");
+            assert!(matches!(err, Error::TrustedCaRefused { .. }), "{err:?}");
+            assert_eq!(err.exit_code(), Some(3), "{msg}");
+            assert!(err.is_in_project_file(), "{msg}");
+            assert_eq!(err.to_string(), msg);
+        }
+
+        // A private key in a `pem` item is refused as such.
+        let ca = root("A");
+        let file = entry_with(&format!(
+            "[{{ pem = '''{}{}''' }}]",
+            ca.pem,
+            ca.key.serialize_pem()
+        ));
+        let err = expand_in(&file, "dev", Layers::default()).expect_err("refused");
+        assert!(
+            matches!(
+                &err,
+                Error::TrustedCaRefused { problem, .. } if matches!(
+                    &**problem,
+                    crate::TrustedCaProblem::Invalid {
+                        problem: CaProblem::NotCertificate(_),
+                        ..
+                    }
+                )
+            ),
+            "{err:?}"
+        );
+
+        // A loadout's or the client configuration's bad item does not say
+        // that minimal.toml fails to load.
+        let (entry, layers) = typed_layers("[sessions.dev]\n", "dev", |l| {
+            l.client_trusted_cas = vec![toml::Value::String("ca.pem".to_owned())];
+        });
+        let err = expand(&entry, &layers).expect_err("refused");
+        assert!(!err.is_in_project_file());
+        assert!(
+            err.to_string()
+                .starts_with("Item 1 of `trusted_cas` in config.toml is a string, but"),
+            "{err}"
+        );
+
+        // A `trusted_cas` that is not a list is refused as a wrong shape.
+        let err =
+            expand_in(&entry_with("\"ca.pem\""), "dev", Layers::default()).expect_err("refused");
+        assert!(
+            matches!(&err, Error::InvalidSpecKey { key, .. } if key == TRUSTED_CAS_KEY),
+            "{err:?}"
+        );
+    }
+
+    // ---- BEP-103, BOX-243: the grants that `network.uses` derives ----
+
+    /// Expands the entry `name` of `file` with no other layers.
+    fn expand_uses(file: &str, name: &str) -> Result<Expansion, Error> {
+        let Ok(entries) = crate::entry::read_entries(file.as_bytes()) else {
+            return Err(Error::NotFound);
+        };
+        let entry = entries
+            .iter()
+            .find(|e| e.name == name)
+            .ok_or(Error::NotFound)?;
+        let layers = Layers::default().with_file_defaults(
+            &toml::Table::new(),
+            entry.box_type.as_deref(),
+            &std::collections::BTreeSet::new(),
+        );
+        expand(entry, &layers)
+    }
+
+    #[test]
+    fn uses_derives_one_grant_per_service_secret() {
+        let e = expand_uses(
+            "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"github\", \
+             \"anthropic-oauth-token\", \"claude-code\"] }\n",
+            "dev",
+        )
+        .unwrap();
+        let secrets = e.spec["secrets"].as_table().unwrap();
+        // A module's secret is the sign-in's grant, and a stored secret is a
+        // reference to the item named for the service. A hosts-only service
+        // derives none.
+        assert_eq!(
+            secrets["GH_TOKEN"],
+            toml::Value::try_from(toml::toml! {
+                source = "broker"
+                scopes = ["github:user-token"]
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            secrets["CLAUDE_CODE_OAUTH_TOKEN"],
+            toml::Value::try_from(toml::toml! {
+                source = "store"
+                store = "keychain"
+                id = "anthropic-oauth-token"
+            })
+            .unwrap()
+        );
+        assert_eq!(secrets.len(), 2, "{secrets:?}");
+        assert_eq!(
+            e.derived_grants
+                .iter()
+                .map(|g| (g.variable.as_str(), g.service.as_str(), g.declared_instead))
+                .collect::<Vec<_>>(),
+            [
+                ("GH_TOKEN", "github", false),
+                ("CLAUDE_CODE_OAUTH_TOKEN", "anthropic-oauth-token", false)
+            ]
+        );
+        // A service sets no key of `network` but its hosts and grant.
+        assert_eq!(e.spec["network"]["mode"].as_str(), Some("own_ip"));
+        assert_eq!(e.spec["network"].as_table().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn declared_grant_beats_derived_grant() {
+        let e = expand_uses(
+            "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"github\"] }\n\
+             [sessions.dev.secrets.GH_TOKEN]\nsource = \"broker\"\n\
+             scopes = [\"github:repo:acme/app:contents:ro\"]\n",
+            "dev",
+        )
+        .unwrap();
+        // The narrowed declared grant stays, and the service derives none.
+        assert_eq!(
+            e.spec["secrets"]["GH_TOKEN"]["scopes"],
+            toml::Value::Array(vec!["github:repo:acme/app:contents:ro".into()])
+        );
+        assert_eq!(
+            e.derived_grants,
+            [DerivedGrant {
+                variable: "GH_TOKEN".into(),
+                service: "github".into(),
+                declared_instead: true
+            }]
+        );
+        // The service still adds its hosts: `uses` stays in the spec for the
+        // client to resolve.
+        assert!(e.spec["network"]["uses"].as_array().is_some());
+    }
+
+    #[test]
+    fn derived_grant_conflicts_with_client_env_of_same_name() {
+        let err = expand_uses(
+            "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"github\"] }\n\
+             [sessions.dev.secrets.GH_TOKEN]\nsource = \"client_env\"\n",
+            "dev",
+        )
+        .expect_err("refused");
+        assert_eq!(err.exit_code(), Some(3));
+        let text = err.to_string();
+        assert!(
+            text.contains("GH_TOKEN") && text.contains("github"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn one_name_two_deliveries_refused_exit3() {
+        // A declared grant and a plain value of one name.
+        let err = expand_uses(
+            "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"github\"] }\n\
+             [sessions.dev.secrets.TOKEN]\nsource = \"broker\"\n\
+             scopes = [\"github:user-token\"]\n\
+             [sessions.dev.env_vars]\nTOKEN = \"plain\"\n",
+            "dev",
+        )
+        .expect_err("refused");
+        assert_eq!(err.exit_code(), Some(3));
+        let text = err.to_string();
+        assert!(
+            text.contains("TOKEN") && text.contains("[env_vars]"),
+            "{text}"
+        );
+        // A derived grant and a plain value of its variable.
+        let err = expand_uses(
+            "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"github\"] }\n\
+             [sessions.dev.env_vars]\nGH_TOKEN = \"plain\"\n",
+            "dev",
+        )
+        .expect_err("refused");
+        assert_eq!(err.exit_code(), Some(3));
+        assert!(err.to_string().contains("the service github"), "{err}");
+    }
+
+    #[test]
+    fn declared_sealed_grant_beats_derived_one() {
+        // Two sealed grants of one name: the declared one stays and the
+        // report says so.
+        let e = expand_uses(
+            "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"anthropic-oauth-token\"] }\n\
+             [sessions.dev.secrets.CLAUDE_CODE_OAUTH_TOKEN]\nsource = \"store\"\n\
+             store = \"keychain\"\nid = \"claude\"\n",
+            "dev",
+        )
+        .unwrap();
+        assert_eq!(
+            e.spec["secrets"]["CLAUDE_CODE_OAUTH_TOKEN"]["id"].as_str(),
+            Some("claude")
+        );
+        assert!(e.derived_grants.iter().all(|g| g.declared_instead));
+    }
+
+    // ---- BOX-239 to BOX-241, BOX-243: a loadout's `[network]` table ----
+
+    fn loadout(name: &str, body: &str) -> LoadoutLayer {
+        LoadoutLayer::new(name, body.parse::<toml::Table>().expect("loadout parses"))
+    }
+
+    /// Expands the entry `dev` of `file` with `loadouts` selected.
+    fn expand_with_loadouts(
+        file: &str,
+        loadouts: Vec<LoadoutLayer>,
+        facts: ServiceFacts,
+    ) -> Result<Expansion, Error> {
+        let Ok(entries) = crate::entry::read_entries(file.as_bytes()) else {
+            return Err(Error::NotFound);
+        };
+        let entry = entries
+            .iter()
+            .find(|e| e.name == "dev")
+            .ok_or(Error::NotFound)?;
+        let mut layers = Layers::default().with_file_defaults(
+            &toml::Table::new(),
+            entry.box_type.as_deref(),
+            &std::collections::BTreeSet::new(),
+        );
+        layers.loadouts = loadouts;
+        layers.service_facts = facts;
+        expand(entry, &layers)
+    }
+
+    const OPEN_BOX: &str = "[sessions.dev]\nloadout_mode = \"open\"\n\
+        network = { mode = \"own_ip\" }\n";
+
+    #[test]
+    fn loadout_network_table_holds_uses_and_two_egress_lists() {
+        let e = expand_with_loadouts(
+            OPEN_BOX,
+            vec![loadout(
+                "claude",
+                "[network]\nuses = [\"claude-code\"]\n[network.egress]\n\
+                 allow_dns_hosts = [\"a.example\"]\nallow_subnets = [\"10.0.0.0/8\"]\n",
+            )],
+            ServiceFacts::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            e.loadout_network,
+            [LoadoutNetwork {
+                loadout: "claude".into(),
+                allow_dns_hosts: vec!["a.example".into()],
+                allow_subnets: vec!["10.0.0.0/8".into()],
+            }]
+        );
+        // The table is no key of a layer: the spec holds none of it.
+        assert_eq!(e.spec["network"]["mode"].as_str(), Some("own_ip"));
+        assert!(e.spec["network"].get("egress").is_none());
+        assert!(e.spec["network"].get("uses").is_none());
+    }
+
+    #[test]
+    fn loadout_network_other_key_refused_exit3() {
+        for (body, key) in [
+            ("[network]\nmode = \"none\"\n", "network.mode"),
+            ("[network]\ningress = []\n", "network.ingress"),
+            ("[network.bep]\nsteering = \"dns\"\n", "network.bep"),
+            (
+                "[network.egress]\nallow_protocols = [\"tcp\"]\n",
+                "network.egress.allow_protocols",
+            ),
+            (
+                "[network.egress]\ndeny_subnets = [\"10.0.0.0/8\"]\n",
+                "network.egress.deny_subnets",
+            ),
+        ] {
+            let err = expand_with_loadouts(
+                OPEN_BOX,
+                vec![loadout("claude", body)],
+                ServiceFacts::default(),
+            )
+            .expect_err(key);
+            assert_eq!(err.exit_code(), Some(3), "{key}");
+            let text = err.to_string();
+            assert!(text.contains("the loadout `claude`"), "{text}");
+            assert!(text.contains(key), "{text}");
+        }
+    }
+
+    #[test]
+    fn loadout_unknown_service_refused_exit3() {
+        let err = expand_with_loadouts(
+            OPEN_BOX,
+            vec![loadout("claude", "[network]\nuses = [\"openai\"]\n")],
+            ServiceFacts::default(),
+        )
+        .expect_err("unknown");
+        assert_eq!(err.exit_code(), Some(3));
+        let text = err.to_string();
+        assert!(
+            text.contains("the loadout `claude`") && text.contains("openai"),
+            "{text}"
+        );
+        assert!(text.contains("github"), "{text}");
+    }
+
+    #[test]
+    fn non_open_loadout_mode_ignores_loadout_network() {
+        // A sealed box applies no loadout, so even a loadout whose table
+        // would be refused is not read.
+        let e = expand_with_loadouts(
+            "[sessions.dev]\nloadout_mode = \"sealed\"\nnetwork = { mode = \"own_ip\" }\n",
+            vec![loadout(
+                "claude",
+                "[network]\nmode = \"none\"\nuses = [\"github\"]\n",
+            )],
+            ServiceFacts::default(),
+        )
+        .unwrap();
+        assert!(e.loadout_network.is_empty());
+        assert!(e.loadout_services.is_empty());
+        assert!(e.spec.get("secrets").is_none());
+    }
+
+    #[test]
+    fn loadout_service_resolves_like_box_uses_or_is_left_out() {
+        let claude = || {
+            loadout(
+                "claude",
+                "[network]\nuses = [\"anthropic-oauth-token\", \"claude-code\"]\n",
+            )
+        };
+        // Taken: the grant is derived as the box's own `uses` derives it, and
+        // a hosts-only service derives none.
+        let e = expand_with_loadouts(OPEN_BOX, vec![claude()], ServiceFacts::default()).unwrap();
+        assert_eq!(
+            e.spec["secrets"]["CLAUDE_CODE_OAUTH_TOKEN"]["id"].as_str(),
+            Some("anthropic-oauth-token")
+        );
+        let summary: Vec<_> = e
+            .loadout_services
+            .iter()
+            .map(|s| (s.service.as_str(), s.grant.as_deref(), s.left_out.is_some()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                (
+                    "anthropic-oauth-token",
+                    Some("CLAUDE_CODE_OAUTH_TOKEN"),
+                    false
+                ),
+                ("claude-code", None, false)
+            ]
+        );
+        // Left out whole where the mode is none, or --deny-all-egress.
+        let none = "[sessions.dev]\nloadout_mode = \"open\"\nnetwork = { mode = \"none\" }\n";
+        let e = expand_with_loadouts(none, vec![claude()], ServiceFacts::default()).unwrap();
+        assert!(e.spec.get("secrets").is_none());
+        assert!(e.loadout_services.iter().all(|s| s.left_out.is_some()));
+        let deny = ServiceFacts {
+            deny_all_egress: true,
+            ..ServiceFacts::default()
+        };
+        let e = expand_with_loadouts(OPEN_BOX, vec![claude()], deny).unwrap();
+        assert!(e.spec.get("secrets").is_none());
+        assert!(e.loadout_services.iter().all(|s| s.left_out.is_some()));
+    }
+
+    #[test]
+    fn loadout_grant_yields_to_layer_that_delivers_the_name() {
+        let claude = || loadout("claude", "[network]\nuses = [\"anthropic-oauth-token\"]\n");
+        for (file, how) in [
+            (
+                "[sessions.dev]\nloadout_mode = \"open\"\nnetwork = { mode = \"own_ip\" }\n\
+                 [sessions.dev.env_vars]\nCLAUDE_CODE_OAUTH_TOKEN = \"plain\"\n",
+                "plain value",
+            ),
+            (
+                "[sessions.dev]\nloadout_mode = \"open\"\nnetwork = { mode = \"own_ip\" }\n\
+                 [sessions.dev.secrets.CLAUDE_CODE_OAUTH_TOKEN]\nsource = \"client_env\"\n",
+                "your environment",
+            ),
+            (
+                "[sessions.dev]\nloadout_mode = \"open\"\nnetwork = { mode = \"own_ip\" }\n\
+                 [sessions.dev.secrets.CLAUDE_CODE_OAUTH_TOKEN]\nsource = \"store\"\n\
+                 store = \"keychain\"\nid = \"mine\"\n",
+                "sealed grant",
+            ),
+        ] {
+            let e = expand_with_loadouts(file, vec![claude()], ServiceFacts::default()).unwrap();
+            let left = e.loadout_services[0].left_out.as_deref().expect("left out");
+            assert!(left.contains(how), "{left}");
+            assert!(left.contains("[sessions.dev]"), "names the layer: {left}");
+            // The layer's own value stands.
+            assert_ne!(
+                e.spec
+                    .get("secrets")
+                    .and_then(|s| s.get("CLAUDE_CODE_OAUTH_TOKEN"))
+                    .and_then(|g| g.get("id"))
+                    .and_then(toml::Value::as_str),
+                Some("anthropic-oauth-token")
+            );
+        }
+    }
+
+    #[test]
+    fn loadout_service_left_out_where_host_cannot_carry_grant() {
+        let claude = || loadout("claude", "[network]\nuses = [\"anthropic-oauth-token\"]\n");
+        for facts in [
+            ServiceFacts {
+                proxy_serves: false,
+                ..ServiceFacts::default()
+            },
+            ServiceFacts {
+                native_store_usable: false,
+                ..ServiceFacts::default()
+            },
+        ] {
+            let e = expand_with_loadouts(OPEN_BOX, vec![claude()], facts).unwrap();
+            assert!(e.loadout_services[0].left_out.is_some(), "{facts:?}");
+            assert!(e.spec.get("secrets").is_none());
+        }
+        // `dns` steering with no box resolver.
+        let dns = "[sessions.dev]\nloadout_mode = \"open\"\n\
+                   network = { mode = \"own_ip\", bep = { steering = \"dns\" } }\n";
+        let facts = ServiceFacts {
+            box_zone_resolver: false,
+            ..ServiceFacts::default()
+        };
+        let e = expand_with_loadouts(dns, vec![claude()], facts).unwrap();
+        let left = e.loadout_services[0].left_out.as_deref().expect("left out");
+        assert!(left.contains("proxy_env"), "{left}");
+        // A hosts-only service needs no grant, so the same host takes it.
+        let hosts = loadout("h", "[network]\nuses = [\"claude-code\"]\n");
+        let e = expand_with_loadouts(dns, vec![hosts], facts).unwrap();
+        assert!(e.loadout_services[0].left_out.is_none());
+    }
+
+    #[test]
+    fn loadout_service_left_out_for_box_without_name_rules() {
+        let host_ip = "[sessions.dev]\nloadout_mode = \"open\"\n\
+                       network = { mode = \"host_ip\", egress = { allow_dns_hosts = [\"a.example\"] } }\n";
+        let e = expand_with_loadouts(
+            host_ip,
+            vec![loadout("claude", "[network]\nuses = [\"claude-code\"]\n")],
+            ServiceFacts::default(),
+        )
+        .unwrap();
+        let left = e.loadout_services[0].left_out.as_deref().expect("left out");
+        assert!(left.contains("no name rule"), "{left}");
+    }
+
+    #[test]
+    fn two_loadouts_naming_one_service_give_one_grant() {
+        let uses = "[network]\nuses = [\"anthropic-oauth-token\"]\n";
+        let e = expand_with_loadouts(
+            OPEN_BOX,
+            vec![loadout("a", uses), loadout("b", uses)],
+            ServiceFacts::default(),
+        )
+        .unwrap();
+        assert_eq!(e.loadout_services.len(), 1);
+        assert_eq!(e.spec["secrets"].as_table().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn loadout_variable_named_like_grant_refused_exit3() {
+        // A variable of a loadout named like a grant of a layer.
+        let err = expand_with_loadouts(
+            "[sessions.dev]\nloadout_mode = \"open\"\nnetwork = { mode = \"own_ip\" }\n\
+             [sessions.dev.secrets.TOKEN]\nsource = \"client_env\"\n",
+            vec![loadout("l", "[env_vars]\nTOKEN = \"x\"\n")],
+            ServiceFacts::default(),
+        )
+        .expect_err("refused");
+        assert_eq!(err.exit_code(), Some(3));
+        // Or like the grant of any loadout's service, even one that would be
+        // left out.
+        let none = "[sessions.dev]\nloadout_mode = \"open\"\nnetwork = { mode = \"none\" }\n";
+        let err = expand_with_loadouts(
+            none,
+            vec![
+                loadout("a", "[network]\nuses = [\"github\"]\n"),
+                loadout("b", "[env_vars]\nGH_TOKEN = \"x\"\n"),
+            ],
+            ServiceFacts::default(),
+        )
+        .expect_err("refused");
+        assert_eq!(err.exit_code(), Some(3));
+        assert!(err.to_string().contains("GH_TOKEN"), "{err}");
+    }
+
+    // ---- BOX-238: the principal of each value ----
+
+    #[test]
+    fn expansion_reports_principal_per_value_outside_spec_bytes() {
+        let root = std::path::Path::new("/work/app");
+        let e = expand_with_loadouts(
+            "[sessions.dev]\nloadout_mode = \"open\"\npackages = [\"git\"]\n\
+             network = { mode = \"own_ip\" }\n",
+            vec![loadout("tool", "[env_vars]\nFROM_TOOL = \"1\"\n")],
+            ServiceFacts::default(),
+        )
+        .unwrap();
+        let principals = e.report.principals(root);
+        // The project by its root, and the loadout by its name.
+        assert_eq!(
+            principals["packages"],
+            [Principal::Project(root.to_path_buf())]
+        );
+        assert_eq!(
+            principals["env_vars.FROM_TOOL"],
+            [Principal::Loadout("tool".into())]
+        );
+        assert_eq!(
+            principals["network.mode"],
+            [Principal::Project(root.to_path_buf())]
+        );
+        // The root is host-specific and is never in the spec's bytes.
+        let bytes = e.spec_bytes().unwrap();
+        assert!(!bytes.contains("/work/app"), "{bytes}");
+    }
+
+    #[test]
+    fn expansion_reports_no_principal_for_upstream_and_builtin_type_defaults() {
+        let root = std::path::Path::new("/work/app");
+        let upstream = Origin::of(Layer::Upstream);
+        assert_eq!(upstream.principal(root), None);
+        assert_eq!(Origin::type_defaults("session").principal(root), None);
+        // A type the project declares is the project's.
+        assert_eq!(
+            Origin::type_defaults("mine").principal(root),
+            Some(Principal::Project(root.to_path_buf()))
+        );
+        // A command-line flag is no project and no loadout.
+        assert_eq!(Origin::of(Layer::Overrides).principal(root), None);
+    }
+
+    // ---- the shared answer to "can this box take this service" ----
+
+    #[test]
+    fn box_uses_and_loadout_derive_the_same_grant() {
+        // One grant-building function: the box's own `uses` and a loadout
+        // give each service the same grant under the same variable.
+        for service in boxes::core::services::SERVICE_LIBRARY {
+            let by_box = expand_uses(
+                &format!(
+                    "[sessions.dev]\nnetwork = {{ mode = \"own_ip\", uses = [{:?}] }}\n",
+                    service.name
+                ),
+                "dev",
+            )
+            .unwrap();
+            let by_loadout = expand_with_loadouts(
+                OPEN_BOX,
+                vec![loadout(
+                    "l",
+                    &format!("[network]\nuses = [{:?}]\n", service.name),
+                )],
+                ServiceFacts::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                by_box.spec.get("secrets"),
+                by_loadout.spec.get("secrets"),
+                "{}",
+                service.name
+            );
+            assert_eq!(
+                service_grant(service),
+                by_box
+                    .spec
+                    .get("secrets")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|secrets| secrets.iter().next())
+                    .and_then(|(variable, grant)| {
+                        let variable = service.env.filter(|env| env == variable)?;
+                        Some((variable, grant.as_table()?.clone()))
+                    }),
+                "{}",
+                service.name
+            );
+        }
+    }
+
+    #[test]
+    fn service_fits_names_the_first_reason_that_applies() {
+        let spec = |mode: &str| {
+            let mut e = expand_uses(
+                &format!("[sessions.dev]\nnetwork = {{ mode = {mode:?} }}\n"),
+                "dev",
+            )
+            .unwrap();
+            e.spec.entry("x").or_insert(toml::Value::Boolean(true));
+            e
+        };
+        let fits = |e: &Expansion, name: &str, facts: ServiceFacts| {
+            service_fits(
+                boxes::core::services::service(name).unwrap(),
+                &ServiceContext {
+                    expansion: e,
+                    plain: &[],
+                    secrets_layer: "[sessions.dev]",
+                    facts,
+                    already_held: false,
+                },
+            )
+        };
+        let own_ip = spec("own_ip");
+        assert_eq!(
+            fits(&own_ip, "anthropic-oauth-token", ServiceFacts::default()),
+            Ok(())
+        );
+        assert_eq!(
+            fits(&spec("none"), "claude-code", ServiceFacts::default()),
+            Err(ServiceMisfit::NoNetwork)
+        );
+        let no_proxy = ServiceFacts {
+            proxy_serves: false,
+            ..ServiceFacts::default()
+        };
+        assert_eq!(
+            fits(&own_ip, "anthropic-oauth-token", no_proxy),
+            Err(ServiceMisfit::NoProxy)
+        );
+        // A service with no grant needs no proxy.
+        assert_eq!(fits(&own_ip, "claude-code", no_proxy), Ok(()));
+        // The mode comes before the host's facts.
+        assert_eq!(
+            fits(&spec("none"), "anthropic-oauth-token", no_proxy),
+            Err(ServiceMisfit::NoNetwork)
+        );
+    }
+
+    // BOX-241: the legacy spellings of a mode and of the egress keys, and a
+    // command-line `--network none`, are the same boxes as their current forms.
+    #[test]
+    fn service_fits_reads_legacy_spellings_and_the_network_flag() {
+        let claude = || loadout("claude", "[network]\nuses = [\"claude-code\"]\n");
+        let left = |file: &str, facts: ServiceFacts| {
+            expand_with_loadouts(file, vec![claude()], facts)
+                .unwrap()
+                .loadout_services[0]
+                .left_out
+                .clone()
+        };
+        // `no-net` is `none`.
+        let no_net = "[sessions.dev]\nloadout_mode = \"open\"\nnetwork = { mode = \"no-net\" }\n";
+        assert!(left(no_net, ServiceFacts::default()).is_some());
+        // A flat egress key is an egress section, so a host_ip box has no name rule.
+        let flat = "[sessions.dev]\nloadout_mode = \"open\"\n\
+                    network = { mode = \"host-net\", egress_allow_dns = [\"a.example\"] }\n";
+        let reason = left(flat, ServiceFacts::default()).expect("left out");
+        assert!(reason.contains("no name rule"), "{reason}");
+        // `--network none` over a project that declares `own_ip`.
+        let flagged = ServiceFacts {
+            network_none: true,
+            ..ServiceFacts::default()
+        };
+        assert!(left(OPEN_BOX, flagged).is_some());
+        assert!(left(OPEN_BOX, ServiceFacts::default()).is_none());
+    }
+
+    #[test]
+    fn generated_grants_have_an_origin_in_the_report() {
+        let root = std::path::Path::new("/work/app");
+        // A `[secrets]` that only the box's own `uses` made is the project's.
+        let e = expand_uses(
+            "[sessions.dev]\nnetwork = { mode = \"own_ip\", uses = [\"github\"] }\n",
+            "dev",
+        )
+        .unwrap();
+        assert_eq!(
+            e.report.principals(root)["secrets"],
+            [Principal::Project(root.to_path_buf())]
+        );
+        // One that only a loadout's service made is the loadout's.
+        let e = expand_with_loadouts(
+            OPEN_BOX,
+            vec![loadout(
+                "tool",
+                "[network]\nuses = [\"anthropic-oauth-token\"]\n",
+            )],
+            ServiceFacts::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            e.report.principals(root)["secrets"],
+            [Principal::Loadout("tool".into())]
         );
     }
 }

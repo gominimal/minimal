@@ -34,6 +34,7 @@ mod project;
 mod secret;
 mod session;
 pub mod types;
+mod uninstall;
 
 // The Ctrl-C cleanup (`arm_activation_interrupt`) withdraws the row the
 // activation registered with the VM host daemon; the withdrawal lives with
@@ -42,6 +43,7 @@ pub(crate) use box_verbs::{daemon_host_kind, vm_host_control_sock, withdraw_box_
 // The `min box spec` render, for the in-process daemon tests.
 #[cfg(test)]
 pub(crate) use box_spec::box_spec_to;
+pub(crate) use box_spec::one_line_string;
 
 pub use admin::*;
 pub use auth::{cmd_auth_login, cmd_auth_logout, cmd_auth_status};
@@ -55,6 +57,7 @@ pub use project::*;
 pub use secret::{cmd_secret_list, cmd_secret_rm, cmd_secret_set};
 pub use session::*;
 pub use types::{BoxTypeNotFound, BoxTypesCause, BoxTypesInvalid};
+pub use uninstall::{UninstallNeedsYes, cmd_uninstall};
 
 pub async fn run(mut cli: Cli) -> Result<(), anyhow::Error> {
     // A command with no `--provider` takes `MIN_PROVIDER`, then the
@@ -166,6 +169,7 @@ fn needs_provider(command: Option<&Command>) -> bool {
             Command::Loadout(_)
                 | Command::Type(_)
                 | Command::FinalizeInstall(FinalizeInstallArgs { undo: true, .. })
+                | Command::Uninstall(_)
                 | Command::Proxy(ProxyArgs {
                     socket: Some(_),
                     ..
@@ -270,6 +274,7 @@ fn command_verb(command: Option<&Command>) -> &'static str {
         },
         Some(Command::Net(_)) => "net forward",
         Some(Command::FinalizeInstall(_)) => "finalize-install",
+        Some(Command::Uninstall(_)) => "uninstall",
         Some(Command::Dirs) => "dirs",
         Some(Command::Doctor) => "doctor",
         Some(Command::Bug(_)) => "bug",
@@ -578,6 +583,7 @@ pub(crate) async fn run_command(cli: Cli) -> Result<(), anyhow::Error> {
             command: NetCommand::Forward(args),
         })) => cmd_net_forward(&cli.global_args, args).await,
         Some(Command::FinalizeInstall(args)) => cmd_finalize_install(&cli.global_args, args).await,
+        Some(Command::Uninstall(args)) => cmd_uninstall(&cli.global_args, args),
         Some(Command::Dirs) => dirs::cmd_dirs(&cli.global_args),
         Some(Command::Doctor) => doctor::cmd_doctor(),
         Some(Command::Bug(args)) => diag::cmd_bug(&cli.global_args, args).await,
@@ -1795,6 +1801,11 @@ mod tests {
             command(&["proxy", "--socket", "/s"]).as_ref()
         ));
         assert!(super::needs_provider(command(&["proxy"]).as_ref()));
+        // `min uninstall` reads the package receipt, not a host.
+        assert!(!super::needs_provider(command(&["uninstall"]).as_ref()));
+        assert!(!super::shows_native_boxes_notice(
+            command(&["uninstall"]).as_ref()
+        ));
     }
 
     /// BEP-082: a Ctrl-C during a `host_ip` activation withdraws the box's
@@ -1877,7 +1888,8 @@ mod tests {
             bound_ports: std::collections::BTreeSet::new(),
             ends_with_run: false,
             sealed_deliveries: Vec::new(),
-            root_certificate: None,
+            infrastructure_cas: Vec::new(),
+            host_trusted_cas: Vec::new(),
             box_type: None,
             parent: None,
             project_root: None,
@@ -1885,6 +1897,7 @@ mod tests {
             project_name: None,
             entry: None,
             name_origin: boxes::NameOrigin::Written,
+            created_before_0_8: false,
         };
         super::withdraw_interrupted_box(Some(control_sock), &record, &guard.host_ip_box_id).await;
         let requests = server.join().unwrap();

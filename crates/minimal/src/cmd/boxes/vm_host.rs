@@ -1458,7 +1458,8 @@ mod tests {
             bound_ports: std::collections::BTreeSet::new(),
             ends_with_run: false,
             sealed_deliveries: Vec::new(),
-            root_certificate: None,
+            infrastructure_cas: Vec::new(),
+            host_trusted_cas: Vec::new(),
             box_type: None,
             parent: None,
             project_root: None,
@@ -1466,6 +1467,7 @@ mod tests {
             project_name: None,
             entry: None,
             name_origin: boxes::NameOrigin::Written,
+            created_before_0_8: false,
         };
         let ssh_sock = dir.path().join("ssh.sock");
         resume_box_row(&ssh_sock, Some(&record))
@@ -1538,7 +1540,8 @@ mod tests {
             bound_ports: std::collections::BTreeSet::new(),
             ends_with_run: false,
             sealed_deliveries: Vec::new(),
-            root_certificate: None,
+            infrastructure_cas: Vec::new(),
+            host_trusted_cas: Vec::new(),
             box_type: None,
             parent: None,
             project_root: None,
@@ -1546,6 +1549,7 @@ mod tests {
             project_name: None,
             entry: None,
             name_origin: boxes::NameOrigin::Written,
+            created_before_0_8: false,
         };
         let error = resume_box_row(&dir.path().join("ssh.sock"), Some(&record))
             .await
@@ -2413,7 +2417,8 @@ mod tests {
             bound_ports: std::collections::BTreeSet::new(),
             ends_with_run: false,
             sealed_deliveries: Vec::new(),
-            root_certificate: None,
+            infrastructure_cas: Vec::new(),
+            host_trusted_cas: Vec::new(),
             box_type: None,
             parent: None,
             project_root: None,
@@ -2421,6 +2426,7 @@ mod tests {
             project_name: None,
             entry: None,
             name_origin: boxes::NameOrigin::Written,
+            created_before_0_8: false,
         };
         assert!(
             !holds_name(&record),
@@ -2555,7 +2561,8 @@ mod tests {
             bound_ports: std::collections::BTreeSet::new(),
             ends_with_run: false,
             sealed_deliveries: Vec::new(),
-            root_certificate: None,
+            infrastructure_cas: Vec::new(),
+            host_trusted_cas: Vec::new(),
             box_type: None,
             parent: None,
             project_root: None,
@@ -2563,6 +2570,7 @@ mod tests {
             project_name: None,
             entry: None,
             name_origin: boxes::NameOrigin::Written,
+            created_before_0_8: false,
         };
         assert!(holds_name(&record), "a host_ip box holds its name");
 

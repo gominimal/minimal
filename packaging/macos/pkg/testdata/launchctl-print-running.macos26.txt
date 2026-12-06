@@ -1,0 +1,131 @@
+system/com.apple.netbiosd = {
+	active count = 1
+	path = /System/Library/LaunchDaemons/com.apple.netbiosd.plist
+	type = LaunchDaemon
+	state = running
+
+	program = /usr/sbin/netbiosd
+	arguments = {
+		/usr/sbin/netbiosd
+	}
+
+	default environment = {
+		PATH => /usr/bin:/bin:/usr/sbin:/sbin
+	}
+
+	environment = {
+		OSLogRateLimit => 64
+		MallocSpaceEfficient => 1
+		XPC_SERVICE_NAME => com.apple.netbiosd
+	}
+
+	domain = system
+	username = _netbios
+
+	minimum runtime = 10
+	base minimum runtime = 10
+	exit timeout = 5
+	nice = 20
+	runs = 4
+	pid = 84344
+	immediate reason = xpc event
+	forks = 0
+	execs = 1
+	initialized = 1
+	trampolined = 1
+	started suspended = 0
+	proxy started suspended = 0
+	checked allocations = 0 (queried = 1)
+	checked allocations reason = no host
+	checked allocations flags = 0x0
+	last exit code = 0
+
+	event triggers = {
+		default route keepalive => {
+			keepalive = 1
+			service = com.apple.netbiosd
+			stream = com.apple.reachability
+			monitor = com.apple.UserEventAgent-System
+			descriptor = {
+				"KeepAlive" => true
+				"Target" => "0.0.0.0"
+			}
+		}
+	}
+
+	event channels = {
+		"com.apple.reachability" = {
+			port = 0x1dd03
+			active = 0
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 0
+		}
+	}
+
+	sockets = {
+		"NetbiosDatagramServices" = {
+			type = datagram
+			node name = 0.0.0.0
+			service name = netbios-dgm
+			family = ipv4
+			protocol = udp
+
+			sockets = {
+				33 (no bytes to read)
+			}
+
+			active = 1
+			passive = 1
+			bonjour = 0
+			ipv4v6 = 0
+			receive_packet_info = 0
+		}
+		"NetbiosNameServices" = {
+			type = datagram
+			node name = 0.0.0.0
+			service name = netbios-ns
+			family = ipv4
+			protocol = udp
+
+			sockets = {
+				36 (no bytes to read)
+			}
+
+			active = 1
+			passive = 1
+			bonjour = 0
+			ipv4v6 = 0
+			receive_packet_info = 0
+		}
+	}
+
+	resource coalition = {
+		ID = 417
+		type = resource
+		state = active
+		active count = 1
+		name = com.apple.netbiosd
+	}
+
+	jetsam coalition = {
+		ID = 418
+		type = jetsam
+		state = active
+		active count = 1
+		name = com.apple.netbiosd
+	}
+
+	spawn type = daemon (3)
+	jetsam priority = 40
+	jetsam memory limit (active, soft) = 30 MB
+	jetsam memory limit (inactive, soft) = 30 MB
+	jetsamproperties category = daemon
+	jetsam thread limit = 32
+	cpumon = default
+	exponential throttling grace limit = 10
+	job state = running
+
+	properties = low priority i/o | supports transactions | inferred program | system service | exponential throttling | tle system
+}

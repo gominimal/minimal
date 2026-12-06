@@ -145,6 +145,12 @@ pub const GVPROXY_FILE: &str = "gvproxy-min";
 /// install.
 pub const PACKAGE_GVPROXY_BIN: &str = "/usr/bin/gvproxy-min";
 
+/// Where the macOS system package places the switch binary. macOS seals
+/// `/usr/bin`, so a machine-wide package there installs under `/usr/local/bin`
+/// (`packaging/macos`); without this path a package-only Mac finds no switch
+/// and its VM boots without guest egress.
+pub const LOCAL_PACKAGE_GVPROXY_BIN: &str = "/usr/local/bin/gvproxy-min";
+
 /// Operator-provisioned system-wide install path for the switch binary: the
 /// final fallback when neither a user-local nor a system package install
 /// exists.
@@ -175,8 +181,9 @@ fn installer_bin_dir() -> Option<PathBuf> {
 
 /// Resolve the switch binary an install placed on this host: an existing
 /// user-local install (`<bin-dir>/gvproxy-min`, where the curl|sh installer
-/// stamps it), else the system package install ([`PACKAGE_GVPROXY_BIN`]), else
-/// the operator-provisioned [`DEFAULT_GVPROXY_BIN`].
+/// stamps it), else the system package install ([`PACKAGE_GVPROXY_BIN`], or
+/// [`LOCAL_PACKAGE_GVPROXY_BIN`] where the macOS package puts it), else the
+/// operator-provisioned [`DEFAULT_GVPROXY_BIN`].
 ///
 /// One definition shared by `minimald` (which spawns the switch for native
 /// own-IP sessions) and `minvmd` (the host switch supervisor), so the two
@@ -189,10 +196,76 @@ fn installer_bin_dir() -> Option<PathBuf> {
 pub fn installed_gvproxy_bin() -> PathBuf {
     resolve_installed(
         installer_bin_dir(),
-        Path::new(PACKAGE_GVPROXY_BIN),
+        &package_install(&system_package_candidates()),
         Path::new(DEFAULT_GVPROXY_BIN),
         Path::new(LEGACY_SYSTEM_GVPROXY_BIN),
     )
+}
+
+/// Where a system package may have put the switch binary on this platform.
+/// `/usr/bin` is the system's own on every platform. `/usr/local/bin` is
+/// offered on macOS only, where the package installs there, and only when
+/// [`root_keeps`] it: on a Mac whose `/usr/local/bin` belongs to a user
+/// (Homebrew's Intel layout) any file there is that user's to replace, and a
+/// daemon of another user must not run it.
+fn system_package_candidates() -> Vec<&'static Path> {
+    let mut candidates = vec![Path::new(PACKAGE_GVPROXY_BIN)];
+    if cfg!(target_os = "macos") && root_keeps(Path::new(LOCAL_PACKAGE_GVPROXY_BIN)) {
+        candidates.push(Path::new(LOCAL_PACKAGE_GVPROXY_BIN));
+    }
+    candidates
+}
+
+/// Whether only root can change what `path` names: the file and every
+/// directory above it, up to `/`, are root's, none is writable by group or
+/// others, and none is a link. A user who owns any directory on the way
+/// (`/usr/local` on some Macs) can rename the one below it and put another
+/// tree in its place, so one parent is not enough. A path that is not
+/// absolute, or a file that is absent or cannot be read, is not kept.
+fn root_keeps(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    root_keeps_by(path, |p| {
+        std::fs::symlink_metadata(p).ok().map(|m| Node {
+            uid: m.uid(),
+            mode: m.mode(),
+            is_file: m.file_type().is_file(),
+            is_dir: m.file_type().is_dir(),
+        })
+    })
+}
+
+/// What [`root_keeps`] reads of one path, without following a link: a link
+/// is neither a file nor a directory.
+#[derive(Debug, Clone, Copy)]
+struct Node {
+    uid: u32,
+    mode: u32,
+    is_file: bool,
+    is_dir: bool,
+}
+
+/// [`root_keeps`] over `stat`, which reads a path's [`Node`] (`None` when
+/// it cannot). Pure over `stat`.
+fn root_keeps_by(path: &Path, stat: impl Fn(&Path) -> Option<Node>) -> bool {
+    let closed = |p: &Path, file: bool| {
+        stat(p).is_some_and(|n| {
+            n.uid == 0 && n.mode & 0o022 == 0 && if file { n.is_file } else { n.is_dir }
+        })
+    };
+    path.is_absolute()
+        && closed(path, true)
+        && path.ancestors().skip(1).all(|dir| closed(dir, false))
+}
+
+/// The system package's copy: the first of `candidates` that exists, else the
+/// first, which then fails the caller's own existence check.
+fn package_install(candidates: &[&Path]) -> PathBuf {
+    candidates
+        .iter()
+        .find(|path| path.exists())
+        .or(candidates.first())
+        .map(|path| path.to_path_buf())
+        .unwrap_or_default()
 }
 
 /// The resolution itself, with every probed location passed in.
@@ -1053,6 +1126,126 @@ mod tests {
             resolve_installed(Some(bin), &package, &system, &legacy),
             want
         );
+    }
+
+    /// A binary in a directory a user owns is that user's to replace, so it
+    /// is not offered to another user's daemon (differential review, F1).
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn a_binary_only_root_can_change_is_kept_and_a_users_is_not() {
+        // The system's own tools: root's file in root's directory. Read
+        // through its links first: on Linux `/bin` is a link to `usr/bin`,
+        // and the check keeps no path that runs through a link.
+        let ls = std::fs::canonicalize("/bin/ls").expect("the system has an ls");
+        assert!(root_keeps(&ls), "{}", ls.display());
+        #[cfg(target_os = "linux")]
+        assert!(
+            !root_keeps(Path::new("/bin/ls")) || !Path::new("/bin").is_symlink(),
+            "a directory that is a link is not root's directory"
+        );
+        // A file this test wrote, in a directory it owns.
+        let tmp = tempfile::tempdir().unwrap();
+        let mine = tmp.path().join(GVPROXY_FILE);
+        std::fs::write(&mine, b"anyone's").unwrap();
+        // Root running the tests owns the file, but the temp dir's parent
+        // chain is still not the point: only the uid-0 case could pass, and
+        // then the file really is root's.
+        if std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&mine).unwrap()) != 0 {
+            assert!(!root_keeps(&mine));
+        }
+        assert!(!root_keeps(&tmp.path().join("absent")));
+        // A link to a root-owned program is not the program.
+        let link = tmp.path().join("ls");
+        std::os::unix::fs::symlink("/bin/ls", &link).unwrap();
+        assert!(!root_keeps(&link));
+    }
+
+    /// Every directory up to `/` is checked, not the file's own alone: a
+    /// user who owns `/usr/local` can swap `/usr/local/bin` under a check
+    /// that stops there (review of the macOS package, finding on root_keeps).
+    #[test]
+    fn a_user_owned_directory_anywhere_above_the_file_is_not_roots() {
+        let program = Path::new("/usr/local/bin/gvproxy-min");
+        let root_dir = Node {
+            uid: 0,
+            mode: 0o40755,
+            is_file: false,
+            is_dir: true,
+        };
+        let root_file = Node {
+            uid: 0,
+            mode: 0o100755,
+            is_file: true,
+            is_dir: false,
+        };
+        // Every node root's and closed, except the one `odd` names.
+        let tree = |odd: &'static str, node: Option<Node>| {
+            move |p: &Path| {
+                if p == Path::new(odd) {
+                    node
+                } else if p == program {
+                    Some(root_file)
+                } else {
+                    Some(root_dir)
+                }
+            }
+        };
+        assert!(root_keeps_by(program, tree("/nowhere", None)));
+        let users = Node {
+            uid: 501,
+            ..root_dir
+        };
+        let open = Node {
+            mode: 0o40775,
+            ..root_dir
+        };
+        let link = Node {
+            is_dir: false,
+            ..root_dir
+        };
+        for dir in ["/usr/local/bin", "/usr/local", "/usr", "/"] {
+            for (what, node) in [
+                ("a user's", Some(users)),
+                ("group-writable", Some(open)),
+                ("a link", Some(link)),
+                ("unreadable", None),
+            ] {
+                assert!(
+                    !root_keeps_by(program, tree(dir, node)),
+                    "{dir} {what} must not be kept"
+                );
+            }
+        }
+        // A world-writable directory with the sticky bit is refused too, as
+        // the privileged step refuses it: the check reads owners and write
+        // bits, and a sticky bit changes neither.
+        let sticky = Node {
+            mode: 0o41777,
+            ..root_dir
+        };
+        assert!(!root_keeps_by(program, tree("/usr/local", Some(sticky))));
+        // A relative path names nothing fixed.
+        assert!(!root_keeps_by(
+            Path::new("usr/local/bin/gvproxy-min"),
+            tree("/nowhere", None)
+        ));
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn the_macos_package_path_is_found_when_the_linux_one_is_absent() {
+        // The macOS package cannot write /usr/bin; its copy under
+        // /usr/local/bin must resolve, and a Linux package's copy still wins
+        // where both exist.
+        let tmp = tempfile::tempdir().unwrap();
+        let usr_bin = tmp.path().join("usr-bin-gvproxy-min");
+        let usr_local_bin = tmp.path().join("usr-local-bin-gvproxy-min");
+        assert_eq!(package_install(&[&usr_bin, &usr_local_bin]), usr_bin);
+        std::fs::write(&usr_local_bin, b"macOS package").unwrap();
+        assert_eq!(package_install(&[&usr_bin, &usr_local_bin]), usr_local_bin);
+        std::fs::write(&usr_bin, b"Linux package").unwrap();
+        assert_eq!(package_install(&[&usr_bin, &usr_local_bin]), usr_bin);
+        assert!(LOCAL_PACKAGE_GVPROXY_BIN.ends_with(GVPROXY_FILE));
     }
 
     #[cfg_attr(miri, ignore)]

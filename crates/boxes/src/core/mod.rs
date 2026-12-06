@@ -11,6 +11,7 @@ pub mod loopback;
 pub mod policy;
 pub mod primitives;
 pub mod record;
+pub mod services;
 pub mod source;
 pub mod switch_request;
 pub mod zone_answer;

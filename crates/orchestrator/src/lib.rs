@@ -152,6 +152,11 @@ impl<B: Backend> Orchestrator<B> {
                     .cmp(&s.get(b).unwrap().depended_on_by)
                     .reverse()
             });
+            // Each deliverable runs in a "build" span of its own under `span`,
+            // so the downloads, materializes and sandbox spans of different
+            // packages nest under the package they belong to instead of
+            // being siblings under the activation.
+            let graph = shared_hnd.graph().await;
             // Spawn tasks for all runnables
             for dr in runnables.into_iter() {
                 let deliverable = s.get_mut(&dr).unwrap();
@@ -162,7 +167,7 @@ impl<B: Backend> Orchestrator<B> {
                     state::DeliverableInner::Build {
                         bsr,
                         spec_hash,
-                        full_build: _,
+                        full_build,
                         cost: _,
                         dependencies,
                     } => pending.spawn(tracing::Instrument::instrument(
@@ -176,7 +181,14 @@ impl<B: Backend> Orchestrator<B> {
                             dependencies: dependencies.clone(),
                         }
                         .run(),
-                        span.clone(),
+                        deliverable_span(
+                            &span,
+                            DeliverableKind::Build,
+                            &graph,
+                            bsr,
+                            spec_hash,
+                            Some(*full_build),
+                        ),
                     )),
                     state::DeliverableInner::CacheFill { bsr, spec_hash } => {
                         pending.spawn(tracing::Instrument::instrument(
@@ -189,7 +201,14 @@ impl<B: Backend> Orchestrator<B> {
                                 spec_hash: spec_hash.clone(),
                             }
                             .run(),
-                            span.clone(),
+                            deliverable_span(
+                                &span,
+                                DeliverableKind::CacheFill,
+                                &graph,
+                                bsr,
+                                spec_hash,
+                                None,
+                            ),
                         ))
                     }
                     state::DeliverableInner::Subset {
@@ -207,11 +226,19 @@ impl<B: Backend> Orchestrator<B> {
                             build: *build,
                         }
                         .run(),
-                        span.clone(),
+                        deliverable_span(
+                            &span,
+                            DeliverableKind::Subset,
+                            &graph,
+                            &subset.from,
+                            spec_hash,
+                            None,
+                        ),
                     )),
                 };
                 deliverable.state = DeliverableState::InProgress(abort_handle);
             }
+            drop(graph);
             drop(s);
 
             if let Some(task_result) = pending.join_next().await {
@@ -307,6 +334,61 @@ impl<B: Backend> Orchestrator<B> {
             })
             .collect())
     }
+}
+
+/// What a deliverable's span says it does: the `kind` field of its "build" span.
+#[derive(Debug, Clone, Copy)]
+enum DeliverableKind {
+    Build,
+    CacheFill,
+    Subset,
+}
+
+impl DeliverableKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            DeliverableKind::Build => "build",
+            DeliverableKind::CacheFill => "cache_fill",
+            DeliverableKind::Subset => "subset",
+        }
+    }
+}
+
+/// The span a deliverable's task runs in: one per deliverable, named by the
+/// package and its Build Spec Hash (a build is a build box named by that
+/// hash, arch specs/registry D-13), so everything the task does (downloads,
+/// materializes, the sandbox) nests under it.
+///
+/// A subset is named by the package it is cut from; `spec_hash` is always
+/// the deliverable's own hash. `full_build` is recorded for builds only
+/// (false: a cycle-breaker build).
+fn deliverable_span(
+    parent: &tracing::Span,
+    kind: DeliverableKind,
+    graph: &Graph,
+    bsr: &BuildSpecRef,
+    spec_hash: &SpecHash,
+    full_build: Option<bool>,
+) -> tracing::Span {
+    let build = graph.get(bsr);
+    let span = tracing::info_span!(
+        parent: parent,
+        "build",
+        package = build.map_or("", |b| b.name.as_str()),
+        spec_hash = %spec_hash.0.to_hex(),
+        target = build.map_or("", |b| b.target.as_ref()),
+        kind = kind.as_str(),
+        full_build = tracing::field::Empty,
+    );
+    if let Some(full) = full_build {
+        span.record("full_build", full);
+    }
+    // A subscriber that filters this span out still gets the task's own
+    // spans under the activation, not as roots of traces of their own.
+    if span.is_disabled() {
+        return parent.clone();
+    }
+    span
 }
 
 /// Adapter encapsulating the state needed when calling out to the generic backend for a build.
@@ -519,5 +601,215 @@ mod dangling_tests {
         let (built, result) = orchestrator(&g, dir.path()).run(masked).await;
         result.unwrap();
         assert_eq!(built.len(), 3, "a, b and top built");
+    }
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+    use crate::ids::DeliverableRef;
+    use decode::Layer;
+    use graph::{BinProvider, BuildSpecRef, Graph, SubsetInput};
+    use indoc::indoc;
+    use lcache::{Cache, LocalDir};
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Mutex;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+    use tracing_subscriber::registry::LookupSpan;
+
+    /// A span as the recorder saw it: its name, its fields, and its parent.
+    #[derive(Debug, Clone, Default)]
+    struct Seen {
+        name: &'static str,
+        fields: HashMap<&'static str, String>,
+        parent: Option<u64>,
+    }
+
+    struct FieldsOf<'a>(&'a mut HashMap<&'static str, String>);
+
+    impl Visit for FieldsOf<'_> {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name(), format!("{value:?}"));
+        }
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name(), value.to_string());
+        }
+    }
+
+    /// Records every span this test's subscriber opens, keyed by id.
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<Mutex<HashMap<u64, Seen>>>);
+
+    impl<S: tracing::Subscriber + for<'a> LookupSpan<'a>> tracing_subscriber::Layer<S> for Recorder {
+        fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+            let mut seen = Seen {
+                name: attrs.metadata().name(),
+                parent: ctx
+                    .span(id)
+                    .and_then(|s| s.parent())
+                    .map(|p| p.id().into_u64()),
+                ..Default::default()
+            };
+            attrs.record(&mut FieldsOf(&mut seen.fields));
+            self.0.lock().unwrap().insert(id.into_u64(), seen);
+        }
+        fn on_record(&self, id: &Id, values: &Record<'_>, _: Context<'_, S>) {
+            if let Some(seen) = self.0.lock().unwrap().get_mut(&id.into_u64()) {
+                values.record(&mut FieldsOf(&mut seen.fields));
+            }
+        }
+    }
+
+    impl Recorder {
+        /// True if `ancestor` is `id` or one of its parents.
+        fn descends_from(&self, mut id: u64, ancestor: u64) -> bool {
+            let spans = self.0.lock().unwrap();
+            loop {
+                if id == ancestor {
+                    return true;
+                }
+                match spans.get(&id).and_then(|s| s.parent) {
+                    Some(p) => id = p,
+                    None => return false,
+                }
+            }
+        }
+    }
+
+    /// Opens a span of its own inside every build and cache fill, standing in
+    /// for the backend's downloads and sandbox.
+    #[derive(Debug)]
+    struct Probe;
+
+    impl Backend for Probe {
+        type Artifact = ();
+        async fn build(
+            _: DeliverableRef,
+            _: BuildSpecRef,
+            _: SpecHash,
+            _: Vec<DeliverableRef>,
+            _: &mut SharedHandle<Self>,
+            _: &mut StateHandle<Self>,
+        ) -> Result<(), Error> {
+            let _probe = tracing::info_span!("probe.inner").entered();
+            Ok(())
+        }
+        async fn cache_hydrate(
+            _: DeliverableRef,
+            _: BuildSpecRef,
+            _: SpecHash,
+            _: &mut SharedHandle<Self>,
+            _: &mut StateHandle<Self>,
+        ) -> Result<(), Error> {
+            let _probe = tracing::info_span!("probe.inner").entered();
+            Ok(())
+        }
+        async fn materialize_subset(
+            _: DeliverableRef,
+            _: SubsetInput,
+            _: DeliverableRef,
+            _: SpecHash,
+            _: &mut SharedHandle<Self>,
+            _: &mut StateHandle<Self>,
+        ) -> Result<(), Error> {
+            unreachable!("no subsets in this graph")
+        }
+    }
+
+    #[derive(Debug)]
+    struct Listed(HashSet<BuildSpecRef>);
+
+    impl BinProvider for Listed {
+        fn exists(&self, bsr: &BuildSpecRef) -> bool {
+            self.0.contains(bsr)
+        }
+    }
+
+    /// Every deliverable runs in a "build" span of its own, named by its
+    /// package and spec hash, under the span that ran the orchestrator; what
+    /// the backend does for it nests under that span, not beside it.
+    #[tokio::test]
+    async fn each_deliverable_runs_in_a_build_span_named_by_package_and_spec_hash() {
+        let layer = Layer::new_for_test(
+            indoc! {
+                "
+                let {BuildSpec, ..} = import \"minimal.ncl\" in
+                let cached = { name = \"cached\", build_deps = [], cmd = \"\" } | BuildSpec in
+                { name = \"top\", build_deps = [cached], cmd = \"\" } | BuildSpec
+                "
+            }
+            .to_string(),
+        )
+        .unwrap_or_else(|e| {
+            e.report_to_stderr();
+            panic!("spec parsing failed")
+        });
+        let g = Graph::new().ingest(layer).unwrap();
+        let bsr_of = |name: &str| g.iter().find(|(_, b)| b.name == name).unwrap().0;
+        let (cached, top) = (bsr_of("cached"), bsr_of("top"));
+        let dir = tempfile::tempdir().unwrap();
+
+        // A subscriber of this test's own on this thread (the tokio::test
+        // runtime is single-threaded, so the spawned tasks run here too).
+        let recorder = Recorder::default();
+        let _default =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(recorder.clone()));
+        let activation = tracing::info_span!("activation");
+        let (built, result) = tracing::Instrument::instrument(
+            Orchestrator {
+                backend: Probe,
+                graph: g.clone(),
+                cache: Cache::<LocalDir>::at_dir(dir.path()).unwrap(),
+                daemon_id: None,
+            }
+            .run(Listed(HashSet::from([cached]))),
+            activation.clone(),
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(built.len(), 2);
+        let activation = activation.id().unwrap().into_u64();
+
+        let spans = recorder.0.lock().unwrap().clone();
+        let build_span = |bsr: &BuildSpecRef| {
+            let hash = g.spec_hash(bsr).0.to_hex().to_string();
+            let (id, seen) = spans
+                .iter()
+                .find(|(_, s)| s.name == "build" && s.fields.get("spec_hash") == Some(&hash))
+                .unwrap_or_else(|| panic!("no build span for {hash}: {spans:#?}"));
+            (*id, seen.clone())
+        };
+
+        let (top_id, top_span) = build_span(&top);
+        assert_eq!(top_span.fields["package"], "top");
+        assert_eq!(top_span.fields["kind"], "build");
+        assert_eq!(top_span.fields["full_build"], "true");
+        assert_eq!(top_span.parent, Some(activation));
+
+        let (cached_id, cached_span) = build_span(&cached);
+        assert_eq!(cached_span.fields["package"], "cached");
+        assert_eq!(cached_span.fields["kind"], "cache_fill");
+        assert!(!cached_span.fields.contains_key("full_build"));
+        assert_eq!(cached_span.parent, Some(activation));
+
+        // One probe per deliverable, each under its own deliverable's span.
+        let probes: Vec<u64> = spans
+            .iter()
+            .filter(|(_, s)| s.name == "probe.inner")
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(probes.len(), 2, "{spans:#?}");
+        for (deliverable, id) in [("top", top_id), ("cached", cached_id)] {
+            assert_eq!(
+                probes
+                    .iter()
+                    .filter(|p| recorder.descends_from(**p, id))
+                    .count(),
+                1,
+                "one probe under {deliverable}'s build span: {spans:#?}"
+            );
+        }
     }
 }

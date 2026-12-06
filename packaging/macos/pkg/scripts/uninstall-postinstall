@@ -1,0 +1,58 @@
+#!/bin/sh
+# postinstall of minimal-uninstall-<version>.pkg: the removal, as a package
+# an MDM can push. The package has no payload; this is all it does.
+#
+# It runs the uninstall.sh that came in this package, never the installed
+# copy, so it works where "/Library/Application Support/minimal/uninstall.sh"
+# was deleted. uninstall.sh works from the receipt dev.minimal.min, or from
+# the installed file list when a first install failed and left no receipt.
+# When both are gone but something only the installer makes is still here,
+# this package's own copy of the list stands in. When nothing of the
+# package is on the Mac there is nothing to remove, and that is a success:
+# a policy pushed to a whole fleet must not fail on the Macs that never had
+# minimal.
+#
+# A package with no payload leaves no receipt of its own, so after a run
+# `pkgutil --pkgs` lists neither minimal nor this.
+set -u
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+id=dev.minimal.min
+support="/Library/Application Support/minimal"
+here="$(cd "$(dirname "$0")" && pwd)"
+if ! pkgutil --pkg-info "$id" >/dev/null 2>&1 && [ ! -f "$support/payload-files" ]; then
+    # No receipt and no installed list. Only what this package's installer
+    # alone makes counts as a sign of the install: its support directory,
+    # its pkg-info (a failed first install removes its services again and
+    # leaves these two with the payload), its launchd jobs, the service's
+    # bundle, the resolver file. A program under /usr/local/bin may be
+    # anyone's, and without one of these the list would remove it.
+    found=0
+    for sign in "$support" /usr/local/share/minimal/pkg-info \
+        /Library/LaunchDaemons/dev.gominimal.zone.plist \
+        /Library/LaunchDaemons/dev.minimal.local-range.plist \
+        /Library/LaunchDaemons/dev.gominimal.zone.logcap.plist \
+        /Library/PrivilegedHelperTools/Minimal.app \
+        /etc/resolver/min.internal; do
+        if [ -e "$sign" ] || [ -L "$sign" ]; then found=1; fi
+    done
+    if [ "$found" -eq 0 ]; then
+        echo "minimal: not installed as a package on this Mac; nothing to remove"
+        exit 0
+    fi
+    # The list goes where uninstall.sh reads it, as the installer's
+    # postinstall places it: root's, in a directory only root writes.
+    install -d -m 0755 -o root -g wheel "$support" || exit 1
+    install -m 0644 -o root -g wheel "$here/payload-files" "$support/payload-files" || exit 1
+fi
+/bin/sh "$here/uninstall.sh"
+status=$?
+# uninstall.sh forgets the receipt as its last step once the payload is
+# gone (exit 0, or 3 with only the service account left); said again here
+# so the package's contract does not rest on a line in another file. On
+# exit 1 a file of the payload may stay, and the receipt stays with it, so
+# the removal can run again.
+case "$status" in
+    0 | 3) pkgutil --forget "$id" >/dev/null 2>&1 || true ;;
+esac
+exit "$status"

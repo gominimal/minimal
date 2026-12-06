@@ -1,0 +1,4 @@
+COMMAND   PID  USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
+launchd     1  root   38u  IPv4 0x66381bbd75182668      0t0  UDP 127.0.0.1:7656
+minzoned  812 _minimal  3u  IPv4 0x66381bbd75182668      0t0  UDP 127.0.0.1:7656
+Python  44138 dev      4u  IPv4 0xdb00a04720401726      0t0  UDP 127.0.0.1:54878->127.0.0.1:7656
