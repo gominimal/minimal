@@ -1010,8 +1010,9 @@ impl BoxActor {
         let obj = conf.record.object().await?;
         Self::create_dirs(&obj)?;
         // BEP-015: a GitHub grant box carries a git credential helper that
-        // answers with its sealed value. Written on every start, so a box
-        // from before the helper gets it too. A failed write removes a
+        // answers with its sealed value, and a box with no grant a hint
+        // helper that says how a box gets one. Written on every start, so a
+        // box from before the helper gets it too. A failed write removes a
         // helper from an earlier start. The box still starts: git then
         // sends no credential for the grant hosts, and a clone fails.
         let home = obj.home_path();
