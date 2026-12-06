@@ -1295,10 +1295,10 @@ impl BoxActor {
             .as_utf8_path()
             .as_std_path()
             .join("archives");
-        // Arm the workspace baseline once, before this session's first host
-        // launches; a host rebuilt on reattach reuses it rather than
-        // re-snapshotting the already-modified workspace. See
-        // [`WorkspaceBaseline`].
+        // The workspace baseline is armed at finalize. An actor that did not
+        // finalize the box arms it here, before its first host launches. A
+        // host rebuilt on reattach reuses it rather than re-snapshotting the
+        // already-modified workspace. See [`WorkspaceBaseline`].
         let delta = match &self.workspace_baseline {
             WorkspaceBaseline::Armed(delta) => delta.clone(),
             WorkspaceBaseline::Unarmed => {
