@@ -108,6 +108,12 @@ async fn prepare_build_boxes_with(
 /// filed: the box's builds follow its own rules. A box with a row, or one on
 /// a host with no VM, asks nothing. Nothing here stops the command that
 /// called it.
+///
+/// The box's own rules are admitted first, as an attach admits them before
+/// it starts the box ([`super::vm_host::rehold_held_name_before_attach`]): a
+/// VM host daemon that restarted, or one that an upgrade from 0.7 replaced,
+/// holds none for the box until then, and refuses the row without them
+/// (#3938).
 pub(crate) async fn register_missing_build_row(
     host: &crate::cmd::list::LocalHost,
     box_id: boxes::SessionId,
@@ -140,18 +146,43 @@ pub(crate) async fn register_missing_build_row(
         super::vm_host::control_sock_beside(&host.sock).as_deref(),
         box_id,
         &shown,
+        async || admit_box_rules(&host.sock, box_id).await,
         async |request| client.oneshot_rpc::<PrepareBuildBoxes>(request).await,
     )
     .await;
 }
 
+/// Admits the rules of the box `box_id` on the VM host daemon beside the
+/// daemon socket `sock`, from the box's record, as an attach does before it
+/// starts the box. A record that cannot be read admits nothing, and the
+/// registration then says what the VM host daemon answered.
+async fn admit_box_rules(sock: &Path, box_id: boxes::SessionId) {
+    match super::vm_host::attached_box_record(sock, box_id).await {
+        Ok(record) => {
+            super::vm_host::rehold_held_name_before_attach(
+                paths::HostKind::Minvmd,
+                sock,
+                box_id,
+                record.as_ref(),
+            )
+            .await;
+        }
+        Err(error) => tracing::info!(
+            error = %format!("{error:#}"),
+            "could not read the box's record to admit its rules"
+        ),
+    }
+}
+
 /// [`register_missing_build_row`] for the box `shown`, with `control_sock`
-/// the VM host daemon's and `send` to put the `PrepareBuildBoxes` request to
+/// the VM host daemon's, `admit` to admit the box's rules there before the
+/// row is asked for, and `send` to put the `PrepareBuildBoxes` request to
 /// the daemon. Returns whether the row was registered.
 async fn register_missing_build_row_with(
     control_sock: Option<&Path>,
     box_id: boxes::SessionId,
     shown: &minimald_rpc::ShowBoxResponse,
+    admit: impl AsyncFnOnce(),
     send: impl AsyncFnOnce(
         PrepareBuildBoxesRequest,
     ) -> anyhow::Result<Errorable<PrepareBuildBoxesResponse>>,
@@ -159,6 +190,7 @@ async fn register_missing_build_row_with(
     let (true, Some(sock)) = (shown.missing_build_row, control_sock) else {
         return false;
     };
+    admit().await;
     let request = BoxControlRequest::RegisterBuildRow(minimald_rpc::RegisterBuildRowRequest {
         session_id: box_id,
     });
@@ -168,8 +200,16 @@ async fn register_missing_build_row_with(
             .await
         {
             Ok(Ok(BoxControlReply::Registered(registered))) => registered.task_addresses,
+            Ok(Ok(BoxControlReply::Error { error })) => {
+                tracing::info!(
+                    box_id = %box_id,
+                    "the VM host daemon registered no row for the box's builds: {error}"
+                );
+                return false;
+            }
             Ok(Ok(reply)) => {
                 tracing::info!(
+                    box_id = %box_id,
                     ?reply,
                     "the VM host daemon registered no row for the box's builds"
                 );
@@ -177,6 +217,7 @@ async fn register_missing_build_row_with(
             }
             Ok(Err(error)) => {
                 tracing::info!(
+                    box_id = %box_id,
                     error = %format!("{error:#}"),
                     "could not register the row of the box's builds"
                 );
@@ -184,6 +225,7 @@ async fn register_missing_build_row_with(
             }
             Err(_elapsed) => {
                 tracing::info!(
+                    box_id = %box_id,
                     "the VM host daemon did not answer the registration of the row of the box's \
                      builds in time"
                 );
@@ -823,15 +865,39 @@ mod tests {
             }
         };
 
-        assert!(
-            !register_missing_build_row_with(Some(&sock), id, &shown(id, false), stand_in()).await
-        );
-        assert!(!register_missing_build_row_with(None, id, &shown(id, true), stand_in()).await);
-        assert!(sent.lock().unwrap().is_empty());
-        assert!(seen.lock().unwrap().is_empty());
+        // How many requests the VM host daemon had seen each time the box's
+        // rules were admitted.
+        let admitted = std::sync::Mutex::new(Vec::new());
+        let admit = || async || admitted.lock().unwrap().push(seen.lock().unwrap().len());
 
         assert!(
-            register_missing_build_row_with(Some(&sock), id, &shown(id, true), stand_in()).await
+            !register_missing_build_row_with(
+                Some(&sock),
+                id,
+                &shown(id, false),
+                admit(),
+                stand_in()
+            )
+            .await
+        );
+        assert!(
+            !register_missing_build_row_with(None, id, &shown(id, true), admit(), stand_in()).await
+        );
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(
+            admitted.lock().unwrap().is_empty(),
+            "a box with a row, or on a host with no VM, admits nothing"
+        );
+
+        assert!(
+            register_missing_build_row_with(Some(&sock), id, &shown(id, true), admit(), stand_in())
+                .await
+        );
+        assert_eq!(
+            *admitted.lock().unwrap(),
+            [0],
+            "the box's rules are admitted once, before the row is asked for (#3938)"
         );
         assert_eq!(
             *seen.lock().unwrap(),
@@ -869,7 +935,14 @@ mod tests {
             Ok(Errorable::Ok(PrepareBuildBoxesResponse {}))
         };
         assert!(
-            !register_missing_build_row_with(Some(&sock), id, &shown(id, true), stand_in).await
+            !register_missing_build_row_with(
+                Some(&sock),
+                id,
+                &shown(id, true),
+                async || {},
+                stand_in
+            )
+            .await
         );
         assert!(sent.lock().unwrap().is_empty());
     }

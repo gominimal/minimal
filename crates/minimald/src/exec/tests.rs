@@ -268,7 +268,8 @@ fn record_with(mode: boxes::NetworkMode) -> boxes::Record {
         // No run ever minted these records, so none ends with one.
         ends_with_run: false,
         sealed_deliveries: Vec::new(),
-        root_certificate: None,
+        infrastructure_cas: Vec::new(),
+        host_trusted_cas: Vec::new(),
         box_type: None,
         parent: None,
         project_root: None,
@@ -276,6 +277,7 @@ fn record_with(mode: boxes::NetworkMode) -> boxes::Record {
         project_name: None,
         entry: None,
         name_origin: boxes::NameOrigin::Written,
+        created_before_0_8: false,
     }
 }
 
@@ -6962,5 +6964,97 @@ async fn an_exec_or_run_refused_for_a_released_row_ends_with_1() {
     assert!(
         err.contains("the VM host released this box's network addresses"),
         "{err}"
+    );
+}
+
+/// The exec-channel task run refuses a task whose patch entry is not under
+/// `~/` before it builds anything, keeps a `~/` entry as declared, and
+/// leaves a task with no patches alone (inbox#602). An entry added to the
+/// project's file after the context was first built is refused the same way.
+#[test]
+fn an_exec_task_run_refuses_a_patch_outside_home() {
+    let (repo, _state, mut ctx) = crate::task_patches::fixture_ctx(
+        "[tasks.abs]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\
+         patch.dir.\"/etc\" = \"read-only\"\n\n\
+         [tasks.home]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\
+         patch.file.\"~/.toolrc\" = \"read-only\"\n\n\
+         [tasks.plain]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n",
+    );
+    let graph = ctx.graph_from_all_packages().unwrap();
+    let err = super::process::declared_task(&mut ctx, graph, "abs").unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("refused task 'abs': its `patch.dir` entry `/etc` is not under `~/`"),
+        "{err}"
+    );
+
+    let graph = ctx.graph_from_all_packages().unwrap();
+    let (task, _) = super::process::declared_task(&mut ctx, graph, "home").unwrap();
+    assert_eq!(
+        task.patch.file.keys().collect::<Vec<_>>(),
+        vec!["~/.toolrc"],
+        "a `~/` entry is kept as declared"
+    );
+
+    let graph = ctx.graph_from_all_packages().unwrap();
+    let (task, _) = super::process::declared_task(&mut ctx, graph, "plain").unwrap();
+    assert!(task.patch.dir.is_empty() && task.patch.file.is_empty());
+
+    // The box edits its copy of the file: `plain` now declares a host path.
+    let manifest = std::fs::read_to_string(repo.path().join("minimal.toml")).unwrap();
+    std::fs::write(
+        repo.path().join("minimal.toml"),
+        format!("{manifest}patch.file.\"/run/x.sock\" = \"read-write\"\n"),
+    )
+    .unwrap();
+    let mut ctx = ctx.cloned_reinit().unwrap();
+    let graph = ctx.graph_from_all_packages().unwrap();
+    let err = super::process::declared_task(&mut ctx, graph, "plain").unwrap_err();
+    assert!(
+        err.to_string().contains("`patch.file` entry `/run/x.sock`"),
+        "{err}"
+    );
+}
+
+/// BCLI-010: the exec-channel task run (`min session run`, which passes the
+/// channel's status through) ends a task refused for a patch entry outside
+/// `~/` with exit 3, as the task-box path does, and names the refusal on
+/// stderr. Any other spawn failure still ends with 1.
+#[tokio::test]
+async fn an_exec_task_run_refused_for_a_patch_outside_home_ends_with_3() {
+    use futures::StreamExt as _;
+    let (_repo, _state, mut ctx) = crate::task_patches::fixture_ctx(
+        "[tasks.abs]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\
+         patch.dir.\"/etc\" = \"read-only\"\n",
+    );
+    let graph = ctx.graph_from_all_packages().unwrap();
+    let err = super::process::declared_task(&mut ctx, graph, "abs").unwrap_err();
+    assert_eq!(super::bridge::spawn_failure_exit(&err), 3);
+    assert_eq!(
+        super::bridge::spawn_failure_exit(&std::io::Error::other("no sandbox")),
+        1
+    );
+
+    let stream = futures::stream::iter(vec![Err::<super::testing::MockProcess, _>(err)]).boxed();
+    let (_client_stdin, mut bridge_stdin) = duplex(1024);
+    let (mut bridge_stdout, _client_stdout) = duplex(1024);
+    let (mut bridge_stderr, mut client_stderr) = duplex(4096);
+    let exit = bridge(
+        "test",
+        stream,
+        &mut bridge_stdin,
+        &mut bridge_stdout,
+        &mut bridge_stderr,
+        client_lost(),
+        super::UnreadStdin::Keep,
+    )
+    .await;
+    assert_eq!(exit, u32::from(crate::env::EXIT_CONFIG));
+    drop(bridge_stderr);
+    let mut stderr = String::new();
+    client_stderr.read_to_string(&mut stderr).await.unwrap();
+    assert!(
+        stderr.contains("refused task 'abs': its `patch.dir` entry `/etc` is not under `~/`"),
+        "{stderr}"
     );
 }

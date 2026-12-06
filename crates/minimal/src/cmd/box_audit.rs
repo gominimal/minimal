@@ -177,51 +177,9 @@ pub(crate) fn children(parent: boxes::SessionId, known: &[KnownBox]) -> BTreeSet
 }
 
 /// `value` with every control character and every invisible format
-/// character escaped, so a field that a box controls cannot move the cursor,
-/// hide lines, set the terminal title or reorder the text a person reads.
+/// character escaped ([`boxes::terminal::printable`]).
 pub(crate) fn printable(value: &str) -> std::borrow::Cow<'_, str> {
-    if !value.chars().any(needs_escape) {
-        return std::borrow::Cow::Borrowed(value);
-    }
-    let mut escaped = String::with_capacity(value.len());
-    for c in value.chars() {
-        if needs_escape(c) {
-            escaped.extend(c.escape_default());
-        } else {
-            escaped.push(c);
-        }
-    }
-    std::borrow::Cow::Owned(escaped)
-}
-
-/// A control character (Cc), a format character (Cf, such as the
-/// bidirectional overrides and isolates), or a line or paragraph separator.
-fn needs_escape(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00AD}'
-                | '\u{0600}'..='\u{0605}'
-                | '\u{061C}'
-                | '\u{06DD}'
-                | '\u{070F}'
-                | '\u{0890}'..='\u{0891}'
-                | '\u{08E2}'
-                | '\u{180E}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{206F}'
-                | '\u{FEFF}'
-                | '\u{FFF9}'..='\u{FFFB}'
-                | '\u{110BD}'
-                | '\u{110CD}'
-                | '\u{13430}'..='\u{1343F}'
-                | '\u{1BCA0}'..='\u{1BCA3}'
-                | '\u{1D173}'..='\u{1D17A}'
-                | '\u{E0001}'
-                | '\u{E0020}'..='\u{E007F}'
-        )
+    boxes::terminal::printable(value)
 }
 
 /// Writes the entries whose subject is in `subjects`, and returns how many
@@ -754,7 +712,8 @@ mod tests {
             bound_ports: BTreeSet::new(),
             ends_with_run: false,
             sealed_deliveries: Vec::new(),
-            root_certificate: None,
+            infrastructure_cas: Vec::new(),
+            host_trusted_cas: Vec::new(),
             box_type: None,
             parent: parent.map(id),
             project_root: None,
@@ -762,6 +721,7 @@ mod tests {
             project_name: None,
             entry: None,
             name_origin: boxes::NameOrigin::Written,
+            created_before_0_8: false,
         }
     }
 

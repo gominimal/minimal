@@ -322,6 +322,15 @@ pub(crate) async fn complete_own_ip_attach(
                 dns::ProxyListenerState::for_switch(&control),
             )
         })
+        // NET-172: the names the gate refuses are kept under the box's id,
+        // for `min box show <box> --network`. A task launch has no
+        // reporter, and so no id to keep them under.
+        .map(|gate| match own_address {
+            Some(own) => {
+                gate.with_refused_name_log(crate::net::refused_names::log_for(own.session_id()))
+            }
+            None => gate,
+        })
         .map(Arc::new);
     // NET-163: a box with no policy still carries its name, so another box's
     // `allow_dns_hosts` can name it. A task launch (no `own_address`) owns no

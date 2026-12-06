@@ -154,44 +154,11 @@ async fn serve_list_sessions(
             // is the same silence the other surfaces read as "not a
             // host-address session", so one unreadable record fails no
             // listing.
-            let in_microvm = s.in_microvm().await;
-            let fact = crate::box_runtime::host_ip_enforcement_fact();
-            let opt_out = s.deny_all_opt_out().await;
-            let records = futures::future::join_all(infos.iter().map(|i| async {
-                mngr.get_record(BoxKeyPredicate::Id(i.id))
-                    .await
-                    .ok()
-                    .flatten()
-            }))
-            .await;
-            let enforcement: Vec<_> = records
-                .iter()
-                .map(|record| {
-                    record.as_ref().map(|record| {
-                        crate::box_runtime::displayed_host_ip_enforcement(
-                            in_microvm,
-                            record.network,
-                            classifier::verdict_of(record.policy.egress.as_ref()),
-                            &fact,
-                            record.host_ip_enforcement,
-                        )
-                    })
-                })
-                .collect();
-            // T110: each box's address and egress posture, from its record
-            // and the hostname registry. A box with no fact for a field
-            // leaves it `None`, so the listing shows `-` rather than an
-            // invented value.
-            let box_networks: std::collections::BTreeMap<_, _> = infos
-                .iter()
-                .zip(&records)
-                .map(|(i, record)| {
-                    (
-                        i.id,
-                        box_network_facts(&mngr, i.id, record.as_ref(), opt_out, in_microvm),
-                    )
-                })
-                .collect();
+            let ids: Vec<SessionId> = infos.iter().map(|i| i.id).collect();
+            let (enforcement, facts): (Vec<_>, Vec<_>) =
+                box_network_views(&s, &mngr, &ids).await.into_iter().unzip();
+            let box_networks: std::collections::BTreeMap<_, _> =
+                ids.iter().copied().zip(facts).collect();
             tracing::info!(
                 boxes = infos.len(),
                 with_address = box_networks
@@ -229,7 +196,7 @@ async fn serve_list_sessions(
                         project_path: Some(i.project_path),
                         status: i.status,
                         git: None,
-                        host_ip_enforcement: host_ip_enforcement.flatten(),
+                        host_ip_enforcement,
                         attrs: i.attrs.map(|a| minimald_rpc::RunningSessionAttrs {
                             last_stdout: a.stdout_last.map(|i| i.into()),
                             last_stdin: a.stdin_last.map(|i| i.into()),
@@ -251,6 +218,59 @@ async fn serve_list_sessions(
             })
         })
         .await
+}
+
+/// What a listing shows of each box in `ids`, in order: the egress
+/// enforcement beside its posture (NET-079), and its address and egress
+/// posture (T110). The enforcement is the box's own launch record, what the
+/// launch that produced this box decided about it, lowered by the daemon's
+/// one classifier fact and never raised above it. A box launched unenforced
+/// stays `none` for its life, whatever a later launch of another box
+/// decided; only a host-address box that has not launched yet shows the
+/// fact alone. [`crate::box_runtime::displayed_host_ip_enforcement`] shares
+/// the launch's own refusal gate, so a box the classifier refuses shows
+/// nothing here exactly as its launch refused it. The facts come from the
+/// record and the hostname registry, and a box with no fact for a field
+/// leaves it `None`, so a listing shows `-` rather than an invented value.
+/// A record that fails to read gives no enforcement and no posture:
+/// nothing said is the same silence the other surfaces read as "not a
+/// host-address box", so one unreadable record fails no listing.
+/// `ListSessions`, `ListBoxes` and `ShowBox` all read it, so the three
+/// replies agree (gominimal/minimal#3937).
+async fn box_network_views(
+    s: &ServerStateHandle,
+    mngr: &crate::box_manager::BoxManagerHandle,
+    ids: &[SessionId],
+) -> Vec<(
+    Option<minimald_rpc::HostIpEnforcement>,
+    minimald_rpc::BoxNetworkFacts,
+)> {
+    let in_microvm = s.in_microvm().await;
+    let fact = crate::box_runtime::host_ip_enforcement_fact();
+    let opt_out = s.deny_all_opt_out().await;
+    let records = futures::future::join_all(ids.iter().map(|id| async {
+        mngr.get_record(BoxKeyPredicate::Id(*id))
+            .await
+            .ok()
+            .flatten()
+    }))
+    .await;
+    ids.iter()
+        .zip(&records)
+        .map(|(id, record)| {
+            let enforcement = record.as_ref().and_then(|record| {
+                crate::box_runtime::displayed_host_ip_enforcement(
+                    in_microvm,
+                    record.network,
+                    classifier::verdict_of(record.policy.egress.as_ref()),
+                    &fact,
+                    record.host_ip_enforcement,
+                )
+            });
+            let facts = box_network_facts(mngr, *id, record.as_ref(), opt_out, in_microvm);
+            (enforcement, facts)
+        })
+        .collect()
 }
 
 /// The address a host-address box reports in the listing (T110): the
@@ -1849,6 +1869,52 @@ async fn serve_preview_prune(
         .await
 }
 
+/// Fills each entry's address, egress posture and enforcement from
+/// [`box_network_views`], and its title and last activity from the live
+/// attributes, so `min box list` and `min box show` show what
+/// `ListSessions` shows (gominimal/minimal#3937).
+async fn fill_box_networks(
+    s: &ServerStateHandle,
+    mngr: &crate::box_manager::BoxManagerHandle,
+    entries: &mut [minimald_rpc::BoxListingEntry],
+) {
+    // The listed id is a record's `box_id` where it has one; the views and
+    // the live attributes are keyed by the record id.
+    let listed: Vec<SessionId> = entries.iter().map(|entry| entry.box_id).collect();
+    let ids = match mngr.record_ids(&listed).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::debug!("the listed ids were not resolved to record ids: {e}");
+            listed
+        }
+    };
+    for (entry, (enforcement, facts)) in entries
+        .iter_mut()
+        .zip(box_network_views(s, mngr, &ids).await)
+    {
+        entry.host_ip_enforcement = enforcement;
+        entry.network = Some(facts);
+    }
+    // The title and the last terminal activity, from the live attributes
+    // `ListSessions` reports. A listing that fails leaves them unreported.
+    let attrs: std::collections::HashMap<SessionId, _> = match mngr.list().await {
+        Ok(infos) => infos
+            .into_iter()
+            .filter_map(|info| info.attrs.map(|attrs| (info.id, attrs)))
+            .collect(),
+        Err(e) => {
+            tracing::debug!("no live attributes for the box listing: {e}");
+            Default::default()
+        }
+    };
+    for (entry, id) in entries.iter_mut().zip(&ids) {
+        if let Some(attrs) = attrs.get(id) {
+            entry.title = attrs.title.as_ref().map(|(value, _)| value.clone());
+            entry.last_activity = attrs.stdout_last.or(attrs.stdin_last).map(Into::into);
+        }
+    }
+}
+
 /// `ListBoxes`: every retained box record on this host, in any state,
 /// optionally scoped to one project root (BOX-158).
 async fn serve_list_boxes(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), ConnectionError> {
@@ -1856,7 +1922,10 @@ async fn serve_list_boxes(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(),
         .handle_channel(c, async |req: minimald_rpc::ListBoxesRequest| {
             let mngr = s.sessions_manager().await;
             Ok(match mngr.list_boxes(req.project_root.as_ref()).await {
-                Ok(boxes) => Errorable::Ok(minimald_rpc::ListBoxesResponse { boxes }),
+                Ok(mut boxes) => {
+                    fill_box_networks(&s, &mngr, &mut boxes).await;
+                    Errorable::Ok(minimald_rpc::ListBoxesResponse { boxes })
+                }
                 Err(e) => Errorable::Err {
                     error: format!("The box records could not be read: {e}"),
                 },
@@ -1949,7 +2018,10 @@ async fn serve_show_box(s: ServerStateHandle, c: RuChannel<Msg>) -> Result<(), C
         .handle_channel(c, async |req: minimald_rpc::ShowBoxRequest| {
             let mngr = s.sessions_manager().await;
             Ok(match mngr.show_box(req.id).await {
-                Ok(Some(reply)) => Errorable::Ok(reply),
+                Ok(Some(mut reply)) => {
+                    fill_box_networks(&s, &mngr, std::slice::from_mut(&mut reply.record)).await;
+                    Errorable::Ok(reply)
+                }
                 Ok(None) => Errorable::Err {
                     error: format!(
                         "{} `{}`",
@@ -2258,6 +2330,21 @@ pub(crate) fn effective_policy_reply(
     }
 }
 
+/// The record id of the box that `id` names: its `box_id` first, its
+/// record id second, as [`crate::box_manager::BoxManagerHandle::record_ids`]
+/// resolves a listed id (gominimal/arch Addressing). An id no record names
+/// stays as it is, and the lookup that follows finds nothing.
+async fn record_id_of(
+    mngr: &crate::box_manager::BoxManagerHandle,
+    id: SessionId,
+) -> Result<SessionId, ConnectionError> {
+    let ids = mngr
+        .record_ids(&[id])
+        .await
+        .map_err(|e| ConnectionError::Internal(e.to_string()))?;
+    Ok(ids.first().copied().unwrap_or(id))
+}
+
 /// `GetEffectiveSessionPolicy`: the same record
 /// [`serve_get_session_policy`] serves, with the egress half resolved to what
 /// the gate enforces — the answer `min session policy` renders (NET-075).
@@ -2282,7 +2369,11 @@ async fn serve_get_effective_session_policy(
             let opt_out = s.deny_all_opt_out().await;
             let mngr = s.sessions_manager().await;
             let predicate = match req {
-                GetEffectiveSessionPolicyRequest::Id(id) => BoxKeyPredicate::Id(id),
+                // A box is named by its `box_id` (a VM guest's differs from
+                // its record id), as `ShowBox` resolves it.
+                GetEffectiveSessionPolicyRequest::Id(id) => {
+                    BoxKeyPredicate::Id(record_id_of(&mngr, id).await?)
+                }
                 GetEffectiveSessionPolicyRequest::Name(name) => BoxKeyPredicate::Name(name),
             };
             let record = mngr
@@ -2339,7 +2430,10 @@ async fn serve_get_live_ingress(
         .handle_channel(c, async |req| {
             let mngr = s.sessions_manager().await;
             let predicate = match req {
-                minimald_rpc::GetLiveIngressRequest::Id(id) => BoxKeyPredicate::Id(id),
+                // As `GetEffectiveSessionPolicy` resolves it.
+                minimald_rpc::GetLiveIngressRequest::Id(id) => {
+                    BoxKeyPredicate::Id(record_id_of(&mngr, id).await?)
+                }
                 minimald_rpc::GetLiveIngressRequest::Name(name) => BoxKeyPredicate::Name(name),
             };
             let session = mngr
@@ -2444,12 +2538,18 @@ async fn serve_get_session_runtime_facts(
                     // the registry's lock, a plain map lookup, so it never
                     // holds up the reply.
                     let shared_port_collisions = shared_port_collisions_of(&mngr, record.id);
+                    // NET-172: the names the box's egress refused, as the
+                    // box's DNS gate kept them.
+                    let (refused_names, refused_names_not_kept) =
+                        crate::net::refused_names::refused_names_of(record.id);
                     Ok(Errorable::Ok(minimald_rpc::BoxRuntimeFacts {
                         id: record.id,
                         host_ip_enforcement,
                         unaudited_listen_ports,
                         audit_log,
                         shared_port_collisions,
+                        refused_names,
+                        refused_names_not_kept,
                     }))
                 }
             }
@@ -2512,10 +2612,10 @@ async fn serve_get_session_hooks(
 
 /// `SessionDelta`: the session workspace's at-risk report — VCS-exact
 /// (uncommitted files, unpushed commits) when the tree is a git repository,
-/// the changed-since-activation rows otherwise. Best-effort by contract: an
-/// unknown session, a session without a running host, and a failed
-/// computation all answer `Unavailable` rather than an error — the client's
-/// destroy confirm renders with or without the listing.
+/// the changed-since-activation rows otherwise. A box without a running
+/// host is read from its kept tree. Best-effort by contract: an unknown
+/// box answers `Unavailable`, and a failed computation answers `Unchecked`
+/// with what failed, rather than an error.
 async fn serve_session_delta(
     s: ServerStateHandle,
     c: RuChannel<Msg>,
@@ -4648,6 +4748,45 @@ mod admission_refusal_tests {
             } => {
                 assert!(error.contains("io.pty_enabled"), "{error}");
                 assert!(error.contains("No box was created."), "{error}");
+                assert_eq!(exit_code, Some(3), "{error}");
+                assert_eq!(code, None);
+                assert_eq!(hint, None);
+            }
+            CreateSessionReply::Ok(reply) => panic!("the create is refused, not {reply:?}"),
+        }
+        let mngr = server.state.sessions_manager().await;
+        assert!(mngr.list_boxes(None).await.unwrap().is_empty());
+    }
+
+    // BOX-001: a spec whose type is built on another built-in type than the
+    // creating verb's reaches the client with exit code 3 and its text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn verb_root_refusal_reply_carries_exit_code() {
+        let server = TestServer::new().await;
+        let mut client = server.connect().await;
+        let mut req = create_session_req("ci-as-session", "/uwu");
+        req.config.creating_verb = minimald_rpc::CreatingVerb::Session;
+        req.spec = Some(serde_json_lenient::json!({
+            "v": 0,
+            "entry": "check",
+            "box": {"type": "ci"},
+            "type": {"root": "task"},
+            "install": {"packages": []},
+            "network": {"mode": "host_ip"},
+        }));
+        match client.call::<CreateSession>(&req).await {
+            CreateSessionReply::Err {
+                error,
+                code,
+                exit_code,
+                hint,
+            } => {
+                assert_eq!(
+                    error,
+                    "The box spec names the type `ci`, which extends the built-in type `task`, \
+                     and this command creates `session` boxes. No box was created. Run \
+                     `min task run check` to run a box of that type."
+                );
                 assert_eq!(exit_code, Some(3), "{error}");
                 assert_eq!(code, None);
                 assert_eq!(hint, None);

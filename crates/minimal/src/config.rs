@@ -215,13 +215,122 @@ pub struct ConfigSnapshot {
 
 /// The file a write to `path` changes: the target when `path` is a
 /// symlink, so the rename keeps the link. A dangling link stays `path`.
-fn write_target(path: &Path) -> PathBuf {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+///
+/// # Errors
+///
+/// A file that is the organization configuration, by a symlink or by its
+/// own path: `min secret` changes only the user's rules.
+fn write_target(path: &Path) -> Result<PathBuf, anyhow::Error> {
+    write_target_outside(path, Path::new(ORGANIZATION_CONFIG_PATH))
+}
+
+/// Where a write to `path` lands, for comparing two paths. A path that does
+/// not exist yet is resolved through its longest existing ancestor, and the
+/// rest is applied part by part: the write creates each missing directory
+/// as a real one, so a missing directory followed by `..` cancels out
+/// (#3983), and a part that exists is resolved before a `..` is applied to
+/// it, so a symlink followed by `..` goes where the kernel goes. The result
+/// is resolved again, so a symlink that the rest reaches after a `..` counts
+/// as well. A path with no existing ancestor is returned with
+/// its `.` and `..` applied by name.
+/// `None` when `passes` run out before the path settles: the guard then
+/// cannot tell where the write lands, and refuses it.
+fn resolved_for_write(path: &Path, passes: usize) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut current = path.to_path_buf();
+    // Each pass either resolves the path or removes a `..` or `.`, so the
+    // loop ends well within the bound; the bound only guards against a
+    // filesystem that changes under it.
+    for _ in 0..passes {
+        if let Ok(real) = std::fs::canonicalize(&current) {
+            return Some(real);
         }
-        _ => path.to_path_buf(),
+        let parts: Vec<Component<'_>> = current.components().collect();
+        let (base, rest) = (0..parts.len())
+            .rev()
+            .find_map(|at| {
+                let prefix: PathBuf = parts[..at].iter().collect();
+                std::fs::canonicalize(&prefix)
+                    .ok()
+                    .map(|real| (real, &parts[at..]))
+            })
+            .unwrap_or_else(|| (PathBuf::new(), &parts[..]));
+        let mut next = base;
+        for part in rest {
+            match part {
+                // The kernel follows a symlink before it applies the `..`
+                // after it, so a part that exists is resolved first. A
+                // missing directory is not a symlink, and the write creates
+                // it as a real one, so its `..` cancels it by name.
+                Component::ParentDir => {
+                    if let Ok(real) = std::fs::canonicalize(&next) {
+                        next = real;
+                    }
+                    next.pop();
+                }
+                Component::CurDir => {}
+                other => next.push(other),
+            }
+        }
+        if next == current {
+            return Some(next);
+        }
+        current = next;
     }
+    None
+}
+
+/// The passes [`resolved_for_write`] takes before the guard gives up.
+const RESOLVE_PASSES: usize = 64;
+
+/// [`write_target`], with the organization configuration at `organization`.
+fn write_target_outside(path: &Path, organization: &Path) -> Result<PathBuf, anyhow::Error> {
+    write_target_outside_within(path, organization, RESOLVE_PASSES)
+}
+
+/// [`write_target_outside`], resolving each path in at most `passes`.
+fn write_target_outside_within(
+    path: &Path,
+    organization: &Path,
+    passes: usize,
+) -> Result<PathBuf, anyhow::Error> {
+    // The file the shared writer replaces (CFW-010): the end of any chain of
+    // links, a file that does not exist yet included. The snapshot, and so the
+    // rollback, name that file and never the link.
+    let file = crate::client_file::target_of(path);
+    // A relative path is made absolute first, so a leading `..` past a
+    // missing directory is applied to the working directory and not lost.
+    let absolute = std::path::absolute(&file).map_err(|error| {
+        anyhow::anyhow!(
+            "min secret refused to write `{}`: its full path could not be worked out \
+             ({error}), so min cannot tell whether it is the organization configuration {}. \
+             Run the command again with --config-dir set to a full path",
+            path.display(),
+            organization.display()
+        )
+    })?;
+    let (Some(target), Some(organization_target)) = (
+        resolved_for_write(&absolute, passes),
+        resolved_for_write(organization, passes),
+    ) else {
+        anyhow::bail!(
+            "min secret refused to write `{}`: min could not work out where that path leads, \
+             so it cannot tell whether it is the organization configuration {}. Run the \
+             command again with --config-dir set to a full path with no `..` in it",
+            path.display(),
+            organization.display()
+        );
+    };
+    if target == organization_target {
+        anyhow::bail!(
+            "`{}` is the organization configuration {}, and min secret changes only your own \
+             rules. Make `{}` a file of your own, and run the command again",
+            path.display(),
+            organization.display(),
+            path.display()
+        );
+    }
+    Ok(file)
 }
 
 /// Write `rule` as the `[secret-store-rules.<id>]` rule of the client
@@ -239,7 +348,7 @@ pub fn write_store_rule(
     id: &str,
     rule: &boxes::core::bep::StoreRuleConfig,
 ) -> Result<ConfigSnapshot, anyhow::Error> {
-    let file = write_target(path);
+    let file = write_target(path)?;
     let before = match std::fs::read(&file) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -300,7 +409,7 @@ pub fn remove_store_rule(
     id: &str,
     confirmed: &boxes::core::bep::StoreRuleConfig,
 ) -> Result<Option<ConfigSnapshot>, anyhow::Error> {
-    let file = write_target(path);
+    let file = write_target(path)?;
     let before = match std::fs::read(&file) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -343,6 +452,23 @@ pub fn remove_store_rule(
         before: Some(before),
         written,
     }))
+}
+
+/// The lines of the `[secret-store-rules.<id>]` section for `rule`, as the
+/// person adds them to a client file that `min` cannot write (CFW-004). A rule
+/// holds the authorities and the injection form of an item and never its value
+/// (CFW-005).
+#[must_use]
+pub fn store_rule_lines(id: &str, rule: &boxes::core::bep::StoreRuleConfig) -> Vec<String> {
+    let mut rules = toml_edit::Table::new();
+    rules.set_implicit(true);
+    rules.insert(id, toml_edit::Item::Table(store_rule_table(rule)));
+    let mut doc = toml_edit::DocumentMut::new();
+    doc.insert(
+        boxes::core::bep::STORE_RULES_TABLE,
+        toml_edit::Item::Table(rules),
+    );
+    doc.to_string().lines().map(str::to_owned).collect()
 }
 
 /// `rule` as a TOML table, with the fields in the order the docs show.
@@ -404,26 +530,12 @@ pub fn restore_config(snapshot: &ConfigSnapshot) -> Result<(), anyhow::Error> {
     }
 }
 
-/// Replace the file at `path` with `bytes` in one rename, creating its
-/// directory when it is missing.
+/// Replace the client file at `path` with `bytes` by the one rule for client
+/// files ([`crate::client_file::replace`]). The error holds a
+/// [`crate::client_file::WriteError`], so a caller tells a file `min` cannot
+/// replace from a write that failed.
 fn write_config_bytes(path: &Path, bytes: &[u8]) -> Result<(), anyhow::Error> {
-    let dir = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("create `{}`: {e}", dir.display()))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)
-        .map_err(|e| anyhow::anyhow!("write `{}`: {e}", path.display()))?;
-    if let Ok(meta) = std::fs::metadata(path) {
-        // Keep the old file's mode. A failure leaves the default mode.
-        let _ = tmp.as_file().set_permissions(meta.permissions());
-    }
-    tmp.write_all(bytes)
-        .and_then(|()| tmp.as_file().sync_all())
-        .map_err(|e| anyhow::anyhow!("write `{}`: {e}", path.display()))?;
-    tmp.persist(path)
-        .map_err(|e| anyhow::anyhow!("write `{}`: {}", path.display(), e.error))?;
-    Ok(())
+    crate::client_file::replace(path, bytes).map_err(anyhow::Error::new)
 }
 
 /// The hosts of every deep module, for [`store_deny_set`].
@@ -500,9 +612,142 @@ pub fn acknowledged_in(paths: &[PathBuf]) -> Result<bool, anyhow::Error> {
     Ok(false)
 }
 
+/// The `trusted_cas` items of the organization and the user client
+/// configuration, the organization's first, each as a table with its one
+/// source, for [`mfile::expand::Layers::client_trusted_cas`]. Both lists
+/// apply: they add up. A relative `file` is made absolute against the
+/// directory of the `config.toml` that names it. A missing file names
+/// none.
+///
+/// Only `trusted_cas` is read, so a fault in another section of either
+/// file leaves the create to the read that needs that section.
+///
+/// # Errors
+///
+/// A file that exists but is not read or does not parse, or whose
+/// `trusted_cas` is not valid, naming its path.
+pub fn client_trusted_cas(global: &GlobalArgs) -> Result<Vec<toml::Value>, anyhow::Error> {
+    trusted_cas_in(&[
+        PathBuf::from(ORGANIZATION_CONFIG_PATH),
+        user_config_path(global),
+    ])
+}
+
+/// A client `config.toml` that does not parse, or whose `trusted_cas` is
+/// not valid. A create that reads it ends with exit 3, the code for invalid
+/// configuration. Its source is the read's error.
+#[derive(Debug)]
+pub struct TrustedCasConfigInvalid(pub boxes::client::config::ConfigError);
+
+impl std::fmt::Display for TrustedCasConfigInvalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the client configuration's `trusted_cas` is not valid")
+    }
+}
+
+impl std::error::Error for TrustedCasConfigInvalid {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// The `trusted_cas` items of each of `paths`, in order, as
+/// [`client_trusted_cas`] reads them.
+///
+/// # Errors
+///
+/// A file that exists but is not read or does not parse, or whose
+/// `trusted_cas` is not valid, naming its path.
+pub fn trusted_cas_in(paths: &[PathBuf]) -> Result<Vec<toml::Value>, anyhow::Error> {
+    use boxes::client::config::ConfigError;
+    let mut items = Vec::new();
+    for path in paths {
+        let read = boxes::client::config::read_trusted_cas(path).map_err(|e| match e {
+            ConfigError::Io { .. } => anyhow::Error::new(e),
+            invalid => anyhow::Error::new(TrustedCasConfigInvalid(invalid)),
+        })?;
+        let dir = path.parent().unwrap_or_else(|| Path::new("/"));
+        for mut item in read {
+            // `~` alone and `~/...` name the home directory. Any other
+            // name, `~certs` included, is relative to the file.
+            if let Some(file) = &item.file
+                && !(file == "~" || file.starts_with("~/"))
+                && Path::new(file).is_relative()
+            {
+                item.file = Some(dir.join(file).to_string_lossy().into_owned());
+            }
+            items.push(item.to_value());
+        }
+    }
+    tracing::debug!(
+        trusted_cas = items.len(),
+        "read the client configuration's trusted_cas"
+    );
+    Ok(items)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The organization's and the user's `trusted_cas` add up, the
+    /// organization's first, and a relative `file` is relative to the
+    /// directory of the config.toml that names it.
+    #[test]
+    fn trusted_cas_read_from_both_files_with_relative_files_made_absolute() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let org = dir.path().join("org").join("config.toml");
+        let user = dir.path().join("user").join("config.toml");
+        std::fs::create_dir_all(org.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+        std::fs::write(
+            &org,
+            "trusted_cas = [{ keychain = \"Corp Root\" }, { file = \"certs/ca.pem\" }, \
+             { file = \"~certs/ca.pem\" }]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &user,
+            "trusted_cas = [{ file = \"/abs/ca.pem\" }, { file = \"~/ca.pem\" }, { pem = \"x\" }]\n",
+        )
+        .unwrap();
+        let missing = dir.path().join("none").join("config.toml");
+        let items = trusted_cas_in(&[org.clone(), user, missing]).expect("reads");
+        let files: Vec<Option<&str>> = items
+            .iter()
+            .map(|item| item.get("file").and_then(toml::Value::as_str))
+            .collect();
+        // `~certs` is a name in the file's directory, not the home
+        // directory.
+        let relative = org.parent().unwrap().join("certs/ca.pem");
+        let tilde_named = org.parent().unwrap().join("~certs/ca.pem");
+        assert_eq!(
+            files,
+            [
+                None,
+                relative.to_str(),
+                tilde_named.to_str(),
+                Some("/abs/ca.pem"),
+                Some("~/ca.pem"),
+                None
+            ]
+        );
+        assert_eq!(
+            items[0].get("keychain").and_then(toml::Value::as_str),
+            Some("Corp Root")
+        );
+        assert_eq!(items[5].get("pem").and_then(toml::Value::as_str), Some("x"));
+
+        // An item with two sources fails the read, naming the file, as an
+        // invalid configuration.
+        std::fs::write(&org, "trusted_cas = [{ file = \"a\", pem = \"b\" }]\n").unwrap();
+        let err = trusted_cas_in(std::slice::from_ref(&org)).unwrap_err();
+        assert!(format!("{err:#}").contains("trusted_cas"), "{err:#}");
+        assert!(
+            err.downcast_ref::<TrustedCasConfigInvalid>().is_some(),
+            "{err:#}"
+        );
+    }
 
     /// BEP-057: the `[secrets]` table the refusal text names parses through
     /// the client configuration reader, so `min session` still starts, and
@@ -628,6 +873,165 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "# mine\n");
+    }
+
+    // A user configuration that is the organization's file, by a symlink
+    // or by its own path, is never written; an ordinary symlink is.
+    #[test]
+    fn write_target_refuses_the_organization_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let organization = dir.path().join("org.toml");
+        std::fs::write(&organization, "# org\n").unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&organization, &link).unwrap();
+        for path in [&link, &organization] {
+            let err = write_target_outside(path, &organization).expect_err("refused");
+            assert!(
+                format!("{err:#}").contains("organization configuration"),
+                "{err:#}"
+            );
+        }
+        let mine = dir.path().join("mine.toml");
+        std::fs::write(&mine, "# mine\n").unwrap();
+        let other = dir.path().join("other-link.toml");
+        std::os::unix::fs::symlink(&mine, &other).unwrap();
+        assert_eq!(
+            write_target_outside(&other, &organization).unwrap(),
+            std::fs::canonicalize(&mine).unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(&organization).unwrap(), "# org\n");
+
+        // A user directory that links to the organization's directory, with
+        // no organization file yet, is refused before the file is created;
+        // a missing file in a directory of the user's own is not.
+        let org_dir = dir.path().join("etc-minimal");
+        std::fs::create_dir(&org_dir).unwrap();
+        let user_dir = dir.path().join("user-minimal");
+        std::os::unix::fs::symlink(&org_dir, &user_dir).unwrap();
+        let err = write_target_outside(&user_dir.join("config.toml"), &org_dir.join("config.toml"))
+            .expect_err("refused");
+        assert!(
+            format!("{err:#}").contains("organization configuration"),
+            "{err:#}"
+        );
+        assert!(!org_dir.join("config.toml").exists());
+        let own = dir.path().join("own");
+        std::fs::create_dir(&own).unwrap();
+        assert!(
+            write_target_outside(&own.join("config.toml"), &org_dir.join("config.toml")).is_ok()
+        );
+    }
+
+    // #3983: a path that reaches the organization file through a directory
+    // that does not exist yet and `..` is refused. The write creates the
+    // missing directory, so the path would land on the organization file.
+    // A symlink reached after the `..` counts too, and a missing directory
+    // of the user's own is still allowed.
+    #[test]
+    fn write_target_refuses_the_organization_file_through_a_missing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let etc = dir.path().join("etc");
+        let org_dir = etc.join("minimal");
+        std::fs::create_dir_all(&org_dir).unwrap();
+        let organization = org_dir.join("config.toml");
+        std::fs::write(&organization, "# org\n").unwrap();
+        let through_missing = org_dir
+            .join("not-created")
+            .join("..")
+            .join("..")
+            .join("minimal")
+            .join("config.toml");
+        let deeper = org_dir
+            .join("a")
+            .join("b")
+            .join("..")
+            .join("..")
+            .join("config.toml");
+        let link = dir.path().join("org-link");
+        std::os::unix::fs::symlink(&org_dir, &link).unwrap();
+        let missing_then_link = dir
+            .path()
+            .join("not-created")
+            .join("..")
+            .join("org-link")
+            .join("config.toml");
+        // A symlink followed by `..`: the kernel follows the link first, so
+        // `link-to-child/..` is the organization directory, not `dir`.
+        let child = org_dir.join("child");
+        std::fs::create_dir(&child).unwrap();
+        let link_to_child = dir.path().join("link-to-child");
+        std::os::unix::fs::symlink(&child, &link_to_child).unwrap();
+        let link_then_up = dir
+            .path()
+            .join("not-created")
+            .join("..")
+            .join("link-to-child")
+            .join("..")
+            .join("config.toml");
+        for path in [&through_missing, &deeper, &missing_then_link, &link_then_up] {
+            let err = write_target_outside(path, &organization).expect_err("refused");
+            assert!(
+                format!("{err:#}").contains("organization configuration"),
+                "{}: {err:#}",
+                path.display()
+            );
+        }
+        assert!(!org_dir.join("not-created").exists());
+        // A relative path from the working directory: a missing first
+        // directory, then one `..` for it and one for each component of the
+        // working directory below the root, then the organization file's
+        // own components. The test does not change the working directory.
+        let cwd = std::env::current_dir().unwrap();
+        let depth = cwd
+            .components()
+            .filter(|part| matches!(part, std::path::Component::Normal(_)))
+            .count();
+        let mut relative = PathBuf::from("not-created").join("..");
+        for _ in 0..depth {
+            relative.push("..");
+        }
+        for part in organization.components() {
+            if let std::path::Component::Normal(name) = part {
+                relative.push(name);
+            }
+        }
+        assert!(relative.is_relative());
+        let err = write_target_outside(&relative, &organization).expect_err("refused");
+        assert!(
+            format!("{err:#}").contains("organization configuration"),
+            "{}: {err:#}",
+            relative.display()
+        );
+        // A path whose full path cannot be worked out is refused, naming
+        // --config-dir: `std::path::absolute` refuses an empty path.
+        let err = write_target_outside(Path::new(""), &organization).expect_err("refused");
+        let text = format!("{err:#}");
+        assert!(
+            text.starts_with(
+                "min secret refused to write ``: its full path could not be worked out ("
+            ) && text.ends_with(&format!(
+                "), so min cannot tell whether it is the organization configuration {}. \
+                     Run the command again with --config-dir set to a full path",
+                organization.display()
+            )),
+            "{text}"
+        );
+        let own = dir.path().join("home").join("not-yet").join("config.toml");
+        assert!(write_target_outside(&own, &organization).is_ok());
+        // A path the resolver cannot settle within its passes is refused:
+        // the guard does not compare a half-resolved path.
+        let err = write_target_outside_within(&own, &organization, 0).expect_err("refused");
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "min secret refused to write `{}`: min could not work out where that path \
+                 leads, so it cannot tell whether it is the organization configuration {}. Run \
+                 the command again with --config-dir set to a full path with no `..` in it",
+                own.display(),
+                organization.display()
+            )
+        );
+        assert_eq!(std::fs::read_to_string(&organization).unwrap(), "# org\n");
     }
 
     // `min secret rm`: the last rule goes with its table, other settings

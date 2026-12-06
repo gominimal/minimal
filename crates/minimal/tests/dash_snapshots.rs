@@ -94,7 +94,8 @@ fn record(name: Option<&str>, network: NetworkMode) -> boxes::Record {
         // No run ever minted these records, so none ends with one.
         ends_with_run: false,
         sealed_deliveries: Vec::new(),
-        root_certificate: None,
+        infrastructure_cas: Vec::new(),
+        host_trusted_cas: Vec::new(),
         box_type: None,
         parent: None,
         project_root: None,
@@ -102,6 +103,7 @@ fn record(name: Option<&str>, network: NetworkMode) -> boxes::Record {
         project_name: None,
         entry: None,
         name_origin: boxes::NameOrigin::Written,
+        created_before_0_8: false,
     }
 }
 

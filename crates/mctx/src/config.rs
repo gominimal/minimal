@@ -89,9 +89,9 @@ fn parse_remote_cache_url(raw: &str) -> Result<(AnyUrl, Option<String>), ConfigE
 /// [`crate::gate_task_patches`], the one gate both paths call.
 #[derive(Debug, Clone, Default)]
 pub enum TaskPatchPolicy {
-    /// Mount the entries as declared. The default, and what the daemon runs
-    /// with: a session's task patches are inbox#602, and the guest holds no
-    /// copy of the user's `user_policy.toml` to judge them against.
+    /// Mount the entries as declared. The default. The daemon sets its own
+    /// gate instead, since it holds no copy of the user's `user_policy.toml`
+    /// to judge them against (inbox#602).
     #[default]
     Ungated,
     /// Judge the entries with this gate. `mip` sets one that reads the

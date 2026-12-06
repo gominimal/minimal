@@ -140,15 +140,17 @@ pub(crate) fn effective_session_policy(
 pub(crate) const PACKAGE_CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// This session's workspace baseline for the shell-exit prompt's change
-/// detection, established once before the first host launches and reused
+/// detection, established once when the box is finalized (or, by an actor
+/// that did not finalize the box, before its first host launches) and reused
 /// across every host teardown and rebuild. Re-arming the baseline at each
 /// launch would re-snapshot an already-modified workspace when a "keep
 /// filesystem" exit is followed by a reattach, so the next exit would detect
 /// no changes and drop the save-then-delete option.
 pub(super) enum WorkspaceBaseline {
-    /// No host has launched yet; the baseline is armed on the first launch.
+    /// Not armed yet: armed at finalize, or on the first launch of an actor
+    /// that did not finalize the box.
     Unarmed,
-    /// Armed once at first launch and reused for the session's lifetime. Holds
+    /// Armed once and reused for the session's lifetime. Holds
     /// the arm result verbatim — including the `None` of a walk that timed out
     /// — so a rebuild never re-snapshots against a dirty tree.
     Armed(Option<Arc<DeltaSource>>),
@@ -161,6 +163,30 @@ impl fmt::Debug for WorkspaceBaseline {
         match self {
             Self::Unarmed => f.write_str("Unarmed"),
             Self::Armed(delta) => write!(f, "Armed(present: {})", delta.is_some()),
+        }
+    }
+}
+
+/// The baseline the box of `record` persisted when it was armed, bound to
+/// its tree at `root`. `None` when there is none, or it cannot be read.
+/// Unlike [`BoxActor::load_or_arm_baseline`] it never arms a fresh one, so
+/// a check of a box that is not running cannot call its changes clean.
+pub(super) async fn persisted_baseline(
+    record: &BoxRecordHandle,
+    root: &std::path::Path,
+) -> Option<Arc<DeltaSource>> {
+    let read = match record.load_delta_baseline().await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!(session_id = %record.id(), error = %e, "failed to read delta-baseline sidecar");
+            return None;
+        }
+    };
+    match workspace_delta::from_sidecar_bytes(&read?, root.to_path_buf()) {
+        Ok(delta) => delta,
+        Err(e) => {
+            tracing::warn!(session_id = %record.id(), error = %e, "unreadable delta-baseline sidecar");
+            None
         }
     }
 }
@@ -286,6 +312,9 @@ impl BoxActor {
         // park a tokio worker. Flavor-guarded because `block_in_place`
         // panics on a current-thread runtime.
         let declared_path = self.record.record().await?.project_path;
+        // The scaffold and the compose fetch for the box, so on a microVM
+        // the box's `trusted_cas` join the VM's own store first.
+        self.add_trusted_cas_to_vm_store().await;
         let scaffold_and_compose = || {
             self.scaffold_mfile_if_missing(&workspace_path)
                 .map_err(|e| std::io::Error::other(format!("scaffolding a default mfile: {e}")))?;
@@ -598,6 +627,19 @@ impl BoxActor {
                 {
                     let home = paths_obj.home_path();
                     materialize_patches_into_home(&patches_dir, &home, comp).await?;
+                }
+
+                // The workspace baseline is armed here, once the upload and
+                // the scaffold have filled the tree and before any hook or
+                // `min box exec` can change it. A later launch reuses it.
+                if matches!(self.workspace_baseline, WorkspaceBaseline::Unarmed) {
+                    let workspace_root = paths_obj
+                        .workspace_path()
+                        .as_utf8_path()
+                        .as_std_path()
+                        .to_path_buf();
+                    let delta = self.load_or_arm_baseline(workspace_root).await;
+                    self.workspace_baseline = WorkspaceBaseline::Armed(delta);
                 }
 
                 // Activate hooks run here — after the patches are in the
@@ -1154,7 +1196,8 @@ impl BoxActor {
     ///
     /// [`Config`]: mctx::Config
     pub(super) fn workspace_config(&self, wsp: &DaemonAbsPath) -> Result<mctx::Config, String> {
-        ConfigBuilder::new()
+        // A nested `run <task>` from a task's sandbox is gated (inbox#602).
+        crate::task_patches::config_builder()
             .with_repo_dir(wsp.as_utf8_path())
             .with_cache_dir(self.minimal_cache_dir.as_utf8_path())
             .with_state_dir(self.minimal_state_dir.as_utf8_path())
