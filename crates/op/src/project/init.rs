@@ -206,7 +206,54 @@ fn generate_mfile(
         content.push_str(", \"git\"");
     }
     content.push_str("]\n");
+    if origin_is_on_github(repo_dir) {
+        // The GitHub service gives every box the GitHub sign-in from
+        // `min auth login` and reach to GitHub's hosts. A box made with no
+        // sign-in held starts without the token, with the hosts kept.
+        content.push('\n');
+        content.push_str("[defaults.network]\n");
+        content.push_str("uses = [\"github\"]\n");
+    }
     content
+}
+
+/// Whether the `origin` remote of the git repository at `repo_dir` is on
+/// github.com. False when `git` cannot read it: no repository, no
+/// `origin`, or no `git`.
+fn origin_is_on_github(repo_dir: &Path) -> bool {
+    let Ok(output) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["config", "--get", "remote.origin.url"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    output.status.success() && is_github_url(String::from_utf8_lossy(&output.stdout).trim())
+}
+
+/// Whether the git remote URL `url` names a repository on github.com, in the
+/// https, `ssh://` or scp-like `git@github.com:` form.
+fn is_github_url(url: &str) -> bool {
+    let host = if let Some((scheme, rest)) = url.split_once("://") {
+        if !matches!(scheme, "https" | "http" | "ssh" | "git") {
+            return false;
+        }
+        let authority = rest.split('/').next().unwrap_or_default();
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        host_port.split(':').next().unwrap_or_default()
+    } else if let Some((user_host, _path)) = url.split_once(':') {
+        // scp-like syntax: `[user@]host:path`, with no slash before the colon.
+        if user_host.contains('/') {
+            return false;
+        }
+        user_host.rsplit_once('@').map_or(user_host, |(_, h)| h)
+    } else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("github.com")
 }
 
 #[cfg(test)]
@@ -381,6 +428,89 @@ mod tests {
                 "sqlite".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn is_github_url_reads_each_remote_form() {
+        for url in [
+            "https://github.com/gominimal/minimal.git",
+            "https://user@github.com/gominimal/minimal",
+            "git@github.com:gominimal/minimal.git",
+            "ssh://git@github.com/gominimal/minimal.git",
+            "ssh://git@github.com:22/gominimal/minimal.git",
+            "https://GitHub.com/gominimal/minimal",
+        ] {
+            assert!(is_github_url(url), "{url}");
+        }
+        for url in [
+            "https://gitlab.com/a/b.git",
+            "git@gitlab.com:a/b.git",
+            "https://github.com.example.com/a/b",
+            "https://example.com/github.com/a",
+            "/srv/git/repo.git",
+            "./github.com:repo",
+            "file:///github.com/a",
+            "",
+        ] {
+            assert!(!is_github_url(url), "{url}");
+        }
+    }
+
+    /// A git repository in a new directory, with `origin` at `url` when given.
+    fn repo_with_origin(url: Option<&str>) -> TempDir {
+        let dir = TempDir::new().unwrap();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        if let Some(url) = url {
+            git(&["remote", "add", "origin", url]);
+        }
+        dir
+    }
+
+    fn origin() -> SpecOrigin {
+        SpecOrigin::Repo(Repo::Git {
+            url: "u".to_string(),
+            rev: "r".to_string(),
+            tracking: None,
+        })
+    }
+
+    #[test]
+    fn generate_mfile_uses_github_when_origin_is_on_github() {
+        let repo = repo_with_origin(Some("git@github.com:gominimal/minimal.git"));
+
+        let out = generate_mfile(None, &origin(), repo.path());
+
+        assert!(
+            out.ends_with("\n[defaults.network]\nuses = [\"github\"]\n"),
+            "{out}"
+        );
+        let doc: toml_edit::DocumentMut = out.parse().expect("the generated file parses");
+        let network = doc["defaults"]["network"].as_table().unwrap();
+        // Only `uses`: no network mode is chosen for the project.
+        assert_eq!(network.len(), 1);
+    }
+
+    #[test]
+    fn generate_mfile_leaves_out_github_for_another_origin_or_none() {
+        for repo in [
+            repo_with_origin(Some("https://gitlab.com/a/b.git")),
+            repo_with_origin(None),
+        ] {
+            let out = generate_mfile(None, &origin(), repo.path());
+            assert!(!out.contains("network"), "{out}");
+        }
+        // Not a git repository at all.
+        let plain = TempDir::new().unwrap();
+        assert!(!generate_mfile(None, &origin(), plain.path()).contains("network"));
     }
 
     #[test]
