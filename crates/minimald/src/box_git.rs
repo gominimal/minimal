@@ -351,7 +351,16 @@ impl BoxRepo {
     ///
     /// A [`Refusal`]: no repository, or one the daemon does not use.
     pub(crate) fn open(root: &Path) -> Result<Self, Refusal> {
-        git_supported()?;
+        Self::open_with(root, git_supported)
+    }
+
+    /// [`Self::open`], with `supported` in place of the host's git version
+    /// check, so a test can stand in an old or missing git.
+    pub(crate) fn open_with(
+        root: &Path,
+        supported: impl FnOnce() -> Result<(), Refusal>,
+    ) -> Result<Self, Refusal> {
+        supported()?;
         let git_dir = root.join(".git");
         let configs = read_layout(&git_dir)?;
         let mut names = Vec::new();

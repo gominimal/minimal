@@ -251,7 +251,17 @@ pub(crate) async fn assess(
     root: PathBuf,
     delta: Option<Arc<DeltaSource>>,
 ) -> minimald_rpc::SessionDeltaResponse {
-    let git = match vcs_at_risk_or_why(&root).await {
+    assess_with(root, delta, crate::box_git::git_supported).await
+}
+
+/// [`assess`], with `supported` in place of the host's git version check
+/// ([`crate::box_git::git_supported`]), so a test can stand in an old git.
+async fn assess_with(
+    root: PathBuf,
+    delta: Option<Arc<DeltaSource>>,
+    supported: VersionCheck,
+) -> minimald_rpc::SessionDeltaResponse {
+    let git = match vcs_at_risk_with(&root, supported).await {
         Ok(vcs) => return vcs,
         Err(decline) => decline,
     };
@@ -405,9 +415,23 @@ async fn vcs_at_risk(root: &Path) -> Option<minimald_rpc::SessionDeltaResponse> 
 
 /// [`vcs_at_risk`], with the reason when the VCS mode gives no answer.
 async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaResponse, VcsDecline> {
+    vcs_at_risk_with(root, crate::box_git::git_supported).await
+}
+
+/// The host's git version check an assessment runs first.
+type VersionCheck = fn() -> Result<(), crate::box_git::Refusal>;
+
+/// [`vcs_at_risk_or_why`], with `supported` in place of the host's git
+/// version check.
+async fn vcs_at_risk_with(
+    root: &Path,
+    supported: VersionCheck,
+) -> Result<minimald_rpc::SessionDeltaResponse, VcsDecline> {
     use crate::box_git::Refusal;
     let open_root = root.to_path_buf();
-    let open = crate::traced::spawn_blocking(move || crate::box_git::BoxRepo::open(&open_root));
+    let open = crate::traced::spawn_blocking(move || {
+        crate::box_git::BoxRepo::open_with(&open_root, supported)
+    });
     let repo = match tokio::time::timeout(WALK_TIMEOUT, open).await {
         Err(_) => {
             return Err(VcsDecline::GitFailed(format!(
@@ -430,13 +454,16 @@ async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaRes
                 detail = refusal.detail().unwrap_or_default(),
                 "workspace repository not assessed"
             );
-            // An old or missing host git says nothing about the repository,
-            // so the activation delta may answer. Any other refusal is of a
-            // repository that exists and may hold commits no one pushed.
+            // The version check runs before `.git` is looked at. An old git
+            // in a workspace with a `.git` leaves a repository that may hold
+            // commits no one pushed, which the activation walk cannot see, so
+            // it is not assessed, as for any other refusal of a repository.
+            // A host git that cannot be run or read is left to the activation
+            // walk, as before the daemon checked versions.
+            let has_dot_git = std::fs::symlink_metadata(root.join(".git")).is_ok();
             return Err(match refusal {
-                Refusal::OldGit(_) | Refusal::HostGit(_) => {
-                    VcsDecline::GitFailed(refusal.to_string())
-                }
+                Refusal::OldGit(_) if !has_dot_git => VcsDecline::NoRepository,
+                Refusal::HostGit(_) => VcsDecline::GitFailed(refusal.to_string()),
                 _ => VcsDecline::Unassessed(refusal.to_string()),
             });
         }
@@ -1443,20 +1470,34 @@ mod tests {
     }
 
     /// A destroy of a running box whose repository the daemon did not
-    /// assess (here, one with a submodule) is not told the box is clean when
-    /// no file changed since activation: the walk leaves `.git` out, so it
-    /// cannot see an unpushed commit. The control: the same history without
-    /// the submodule is assessed and counts the commit.
+    /// assess (one with a submodule, or one on a host whose git is older
+    /// than the daemon uses) is not told the box is clean when no file
+    /// changed since activation: the walk leaves `.git` out, so it cannot
+    /// see an unpushed commit. The controls: the same history with neither
+    /// is assessed and counts the commit, and an old git in a workspace with
+    /// no `.git` leaves the answer to the walk.
     #[tokio::test]
     async fn assess_does_not_call_an_unassessed_repository_clean() {
+        use crate::box_git::Refusal;
         use crate::box_git::test_fixture::{git_available, plain_git, run};
         use minimald_rpc::SessionDeltaResponse as R;
+
+        /// What stops the assessment, if anything.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Case {
+            Submodule,
+            OldGit,
+            Neither,
+        }
+        fn old_git() -> Result<(), Refusal> {
+            Err(Refusal::OldGit("git version 2.31.0".to_owned()))
+        }
 
         if !git_available() {
             eprintln!("skipping: no git binary in this environment");
             return;
         }
-        for with_submodule in [true, false] {
+        for case in [Case::Submodule, Case::OldGit, Case::Neither] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().to_path_buf();
             let git = |args: &[&str]| {
@@ -1467,7 +1508,7 @@ mod tests {
             git(&["init", "-q", "-b", "main"]);
             write(&root, "top.txt", "t1");
             git(&["add", "top.txt"]);
-            if with_submodule {
+            if case == Case::Submodule {
                 let gitlink = format!("160000,{},sub", "1".repeat(40));
                 git(&["update-index", "--add", "--cacheinfo", &gitlink]);
             }
@@ -1482,28 +1523,47 @@ mod tests {
                 "the walk sees no change"
             );
 
-            let resp = assess(root.clone(), Some(delta)).await;
-            if with_submodule {
-                match resp {
+            let supported: VersionCheck = if case == Case::OldGit {
+                old_git
+            } else {
+                crate::box_git::git_supported
+            };
+            let resp = assess_with(root.clone(), Some(delta), supported).await;
+            match case {
+                Case::Submodule | Case::OldGit => match resp {
                     R::Unchecked { path, error } => {
                         assert_eq!(path, root.display().to_string());
+                        let why = if case == Case::Submodule {
+                            "submodules"
+                        } else {
+                            "2.31.0"
+                        };
                         assert!(
-                            error.contains("submodules") && error.contains("not pushed"),
-                            "{error}"
+                            error.contains(why) && error.contains("not pushed"),
+                            "{case:?}: {error}"
                         );
                     }
-                    other => panic!("expected Unchecked, got {other:?}"),
-                }
-            } else {
-                assert_eq!(
+                    other => panic!("{case:?}: expected Unchecked, got {other:?}"),
+                },
+                Case::Neither => assert_eq!(
                     resp,
                     R::Vcs {
                         uncommitted: vec![],
                         unpushed_commits: 2
                     }
-                );
+                ),
             }
         }
+
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "plain.txt", "p");
+        let delta = DeltaSource::arm(dir.path().to_path_buf())
+            .await
+            .expect("an armed baseline");
+        assert_eq!(
+            assess_with(dir.path().to_path_buf(), Some(delta), old_git).await,
+            R::ChangedSinceActivation { rows: vec![] }
+        );
     }
 
     /// A tracked path that is not UTF-8 (Linux allows one) does not stop the

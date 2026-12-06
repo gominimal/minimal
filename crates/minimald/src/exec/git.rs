@@ -463,7 +463,8 @@ fn pack_drop_env() -> BTreeSet<String> {
 
 /// The line a push leaves on stderr when the workspace's first repository
 /// could not be created; git's own message stays in the daemon's log.
-pub(super) const INIT_FAILED_NOTICE: &str = "session repository not created: git init failed\n";
+pub(super) const INIT_FAILED_NOTICE: &str = "session repository not created: git init failed; \
+                                               run git init in the session, then push again\n";
 
 /// Why a push's workspace got no new repository.
 #[derive(Debug)]
@@ -807,6 +808,10 @@ mod tests {
             "{failed:?}"
         );
         assert!(!super::INIT_FAILED_NOTICE.contains("cannot mkdir"));
+        // The line ends with what to do, as a refusal's does: a push into a
+        // workspace with a `.git` runs no `git init` of its own.
+        let remedy = format!("{}, then push again\n", Refusal::NoRepository.remedy());
+        assert!(super::INIT_FAILED_NOTICE.ends_with(&remedy), "{remedy:?}");
     }
 
     /// The first push into a workspace with no repository creates one only
