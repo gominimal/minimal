@@ -105,16 +105,12 @@ pub(super) async fn handle_git_receive(
             }
             Ok(Err(InitError::Failed(e))) => {
                 tracing::warn!(error = %e, "git init failed");
-                let _ = channel
-                    .extended_data(1, INIT_FAILED_NOTICE.as_bytes())
-                    .await;
-                let _ = channel.exit_status(1).await;
-                let _ = channel.eof().await;
-                let _ = channel.close().await;
+                end_with_notice(&channel, INIT_FAILED_NOTICE).await;
                 return;
             }
-            Err(_) => {
-                let _ = channel.close().await;
+            Err(e) => {
+                tracing::warn!(error = %e, "git-receive-pack aborted: git init stopped");
+                end_with_notice(&channel, NOT_CHECKED_NOTICE).await;
                 return;
             }
         }
@@ -130,14 +126,15 @@ pub(super) async fn handle_git_receive(
                 return;
             }
             None => {
-                let _ = channel.close().await;
+                tracing::warn!("session repository check stopped before it finished");
+                end_with_notice(&channel, NOT_CHECKED_NOTICE).await;
                 return;
             }
         };
         let hooks_tmp = TempDir::new().unwrap();
         if let Err(e) = write_checked_configs(hooks_tmp.path(), &repo).await {
             tracing::warn!(error = %e, "git-receive-pack aborted: writing its hooks failed");
-            let _ = channel.close().await;
+            end_with_notice(&channel, NOT_CHECKED_NOTICE).await;
             return;
         }
         tokio::fs::OpenOptions::new()
@@ -287,7 +284,8 @@ pub(super) async fn handle_git_upload(
                 return;
             }
             None => {
-                let _ = channel.close().await;
+                tracing::warn!("session repository check stopped before it finished");
+                end_with_notice(&channel, NOT_CHECKED_NOTICE).await;
                 return;
             }
         };
@@ -538,7 +536,19 @@ pub(super) fn refusal_notice(refusal: &Refusal) -> String {
 /// Tells the client why the session's repository is not used, and ends the
 /// channel.
 async fn refuse_repository(channel: &Channel<Msg>, refusal: &Refusal) {
-    let notice = refusal_notice(refusal);
+    end_with_notice(channel, &refusal_notice(refusal)).await;
+}
+
+/// The line a push or fetch leaves on stderr when the daemon could not
+/// finish checking the session's repository or preparing the push (a
+/// check that stopped, hooks it could not write); the cause stays in the
+/// daemon's log.
+pub(super) const NOT_CHECKED_NOTICE: &str =
+    "session repository not used: it could not be checked; try again\n";
+
+/// Ends the channel as a refused push or fetch: `notice` on stderr, exit
+/// status 1, end of file, close.
+async fn end_with_notice(channel: &Channel<Msg>, notice: &str) {
     let _ = channel.extended_data(1, notice.as_bytes()).await;
     let _ = channel.exit_status(1).await;
     let _ = channel.eof().await;

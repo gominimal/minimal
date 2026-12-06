@@ -453,8 +453,15 @@ async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaRes
     // repository with no commit yet has no HEAD to name.
     let has_head =
         head_exists(run_git_output(&repo, &["rev-parse", "--verify", "--quiet", "HEAD"]).await)?;
+    // A gitlink is looked for both before the status and after it, and
+    // either one declines: the status hides a submodule, so a gitlink
+    // removed while it ran (by a reset in the box, say) would otherwise
+    // leave an answer that never saw it.
+    if gitlink_recorded(&repo, has_head).await? {
+        return Err(submodules_declined());
+    }
     #[cfg(test)]
-    before_status_seam::reached(root);
+    assess_seam::reached(root, assess_seam::Point::BeforeStatus);
     let status = run_git(
         &repo,
         &[
@@ -465,21 +472,15 @@ async fn vcs_at_risk_or_why(root: &Path) -> Result<minimald_rpc::SessionDeltaRes
         ],
     )
     .await?;
+    #[cfg(test)]
+    assess_seam::reached(root, assess_seam::Point::AfterStatus);
     // `--ignore-submodules=all` above hides everything about a submodule:
     // a staged removal of one, and a gitlink staged by `git add` of an
     // embedded repository. So a repository with a gitlink in its index or
-    // in HEAD is not proven clean by it. Both are read after the status, so
-    // a gitlink staged before the status ran is still in the index here.
-    // Both listings are read as bytes: a path need not be UTF-8.
-    let mut gitlink = has_gitlink(&run_git_bytes(&repo, &["ls-files", "--stage", "-z"]).await?);
-    if !gitlink && has_head {
-        gitlink = has_gitlink(&run_git_bytes(&repo, &["ls-tree", "-r", "-z", "HEAD"]).await?);
-    }
-    if gitlink {
-        tracing::debug!("workspace repository has submodules; not assessed");
-        return Err(VcsDecline::Unassessed(
-            "its git repository has submodules, which are not checked".to_owned(),
-        ));
+    // in HEAD is not proven clean by it. Read after the status too, so a
+    // gitlink staged while the status ran is still in the index here.
+    if gitlink_recorded(&repo, has_head).await? {
+        return Err(submodules_declined());
     }
     let mut rev_list = vec!["rev-list"];
     if has_head {
@@ -518,36 +519,63 @@ fn head_exists(probe: Result<std::process::Output, VcsDecline>) -> Result<bool, 
     }
 }
 
-/// The test seam between the HEAD probe and the status of an assessment: a
-/// test changes the repository there, as a box may while it runs. Keyed by
-/// the workspace root, so tests running beside each other never meet.
+/// Whether the index, or HEAD when there is one, records a submodule (a
+/// gitlink). Both listings are read as bytes: a path need not be UTF-8.
+async fn gitlink_recorded(
+    repo: &Arc<crate::box_git::BoxRepo>,
+    has_head: bool,
+) -> Result<bool, VcsDecline> {
+    if has_gitlink(&run_git_bytes(repo, &["ls-files", "--stage", "-z"]).await?) {
+        return Ok(true);
+    }
+    Ok(has_head && has_gitlink(&run_git_bytes(repo, &["ls-tree", "-r", "-z", "HEAD"]).await?))
+}
+
+/// The decline of a repository that records a submodule.
+fn submodules_declined() -> VcsDecline {
+    tracing::debug!("workspace repository has submodules; not assessed");
+    VcsDecline::Unassessed("its git repository has submodules, which are not checked".to_owned())
+}
+
+/// The test seams of an assessment, around its status: a test changes the
+/// repository there, as a box may while it runs. Keyed by the workspace root
+/// and the point, so tests running beside each other never meet.
 #[cfg(test)]
-mod before_status_seam {
+mod assess_seam {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
     type Action = Box<dyn FnOnce() + Send>;
 
-    static ACTIONS: Mutex<Option<HashMap<PathBuf, Action>>> = Mutex::new(None);
+    /// Where in an assessment a seam is.
+    #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+    pub(super) enum Point {
+        /// After the HEAD probe and the first gitlink check.
+        BeforeStatus,
+        /// After the status, before the second gitlink check.
+        AfterStatus,
+    }
 
-    /// Runs `action` once, when the next assessment of `root` reaches the
-    /// seam.
-    pub(super) fn set(root: &Path, action: Action) {
+    static ACTIONS: Mutex<Option<HashMap<(PathBuf, Point), Action>>> = Mutex::new(None);
+
+    /// Runs `action` once, when the next assessment of `root` reaches
+    /// `point`.
+    pub(super) fn set(root: &Path, point: Point, action: Action) {
         ACTIONS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_or_insert_with(HashMap::new)
-            .insert(root.to_path_buf(), action);
+            .insert((root.to_path_buf(), point), action);
     }
 
-    /// Runs the action a test set for `root`, if any.
-    pub(super) fn reached(root: &Path) {
+    /// Runs the action a test set for `root` at `point`, if any.
+    pub(super) fn reached(root: &Path, point: Point) {
         let action = ACTIONS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_mut()
-            .and_then(|actions| actions.remove(root));
+            .and_then(|actions| actions.remove(&(root.to_path_buf(), point)));
         if let Some(action) = action {
             action();
         }
@@ -1312,8 +1340,9 @@ mod tests {
         git(&inner, &["commit", "-q", "-m", "inner"]);
 
         let add_root = root.clone();
-        before_status_seam::set(
+        assess_seam::set(
             &root,
+            assess_seam::Point::BeforeStatus,
             Box::new(move || {
                 let mut add = plain_git(&add_root);
                 add.args(["-c", "advice.addEmbeddedRepo=false", "add", "inner"]);
@@ -1333,6 +1362,73 @@ mod tests {
         assert!(!hidden.contains("inner"), "{hidden:?}");
         let plain = git(&root, &["status", "--porcelain=v1"]);
         assert!(plain.contains("A  inner"), "{plain:?}");
+    }
+
+    /// A gitlink removed while the assessment runs (a reset in the box to a
+    /// commit without the submodule, after the status and before the
+    /// gitlink listings) is caught by the listings read before the status:
+    /// otherwise the status, which hides the submodule, and the listings,
+    /// which no longer show it, read as a clean repository with nothing
+    /// unpushed. The control: assessed once the reset is done, the
+    /// submodule's directory is untracked work, so it never reads clean.
+    #[tokio::test]
+    async fn a_gitlink_removed_during_the_assessment_is_caught() {
+        use crate::box_git::test_fixture::{git_available, plain_git, run};
+        use minimald_rpc::SessionDeltaResponse as R;
+
+        if !git_available() {
+            eprintln!("skipping: no git binary in this environment");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        let inner = root.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let mut cmd = plain_git(cwd);
+            cmd.args(args);
+            run(cmd)
+        };
+        git(&root, &["init", "-q", "-b", "main"]);
+        write(&root, "top.txt", "t1");
+        git(&root, &["add", "top.txt"]);
+        git(&root, &["commit", "-q", "-m", "top"]);
+        git(&inner, &["init", "-q", "-b", "main"]);
+        write(&inner, "x.txt", "x");
+        git(&inner, &["add", "x.txt"]);
+        git(&inner, &["commit", "-q", "-m", "inner, never pushed"]);
+        git(
+            &root,
+            &["-c", "advice.addEmbeddedRepo=false", "add", "inner"],
+        );
+        git(&root, &["commit", "-q", "-m", "submodule"]);
+        git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+        let reset_root = root.clone();
+        assess_seam::set(
+            &root,
+            assess_seam::Point::AfterStatus,
+            Box::new(move || {
+                let mut reset = plain_git(&reset_root);
+                reset.args(["reset", "-q", "--mixed", "HEAD~1"]);
+                run(reset);
+            }),
+        );
+        let declined = vcs_at_risk_or_why(&root).await;
+        assert!(
+            matches!(&declined, Err(VcsDecline::Unassessed(why)) if why.contains("submodules")),
+            "{declined:?}"
+        );
+
+        let after = vcs_at_risk_or_why(&root).await;
+        assert!(
+            matches!(
+                &after,
+                Ok(R::Vcs { uncommitted, unpushed_commits: 0 })
+                    if uncommitted.iter().any(|row| row.contains("inner"))
+            ),
+            "{after:?}"
+        );
     }
 
     /// A destroy of a running box whose repository the daemon did not

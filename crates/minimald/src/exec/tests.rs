@@ -6920,6 +6920,7 @@ fn client_stderr_lines_do_not_name_the_daemon() {
         )),
         super::git::refusal_notice(&crate::box_git::Refusal::Changed),
         super::git::INIT_FAILED_NOTICE.to_owned(),
+        super::git::NOT_CHECKED_NOTICE.to_owned(),
         super::run::start_failed_notice("build", &"the session is gone"),
         super::run::start_failed_notice("check", &"the session is gone"),
         super::run::check_args_notice(&"unknown flag `--nope`"),
