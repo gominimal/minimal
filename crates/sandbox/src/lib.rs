@@ -5706,7 +5706,7 @@ int main(int argc, char **argv) {
     /// A directory that can hold a sandbox: one that is not `nodev` or
     /// `noexec`, since the sandbox remounts its rootfs and runs from it.
     #[cfg(target_os = "linux")]
-    fn sandbox_base_dir() -> Option<PathBuf> {
+    pub(crate) fn sandbox_base_dir() -> Option<PathBuf> {
         use nix::sys::statvfs::{FsFlags, statvfs};
         let target_tmp = std::env::var_os("CARGO_TARGET_DIR")
             .map(|dir| PathBuf::from(dir).join("tmp"))
