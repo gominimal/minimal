@@ -266,6 +266,20 @@ pub trait LayerCache {
 
     fn insert(&mut self, lo: LoadOptions, layer: &Layer) -> Result<(), Self::Error>;
     fn get(&mut self, lo: &LoadOptions) -> Result<Option<Layer>, Self::Error>;
+
+    /// [`Self::insert`] for a layer a load made on a box's behalf read
+    /// beneath its own directory ([`Layer::new_within`]). Kept apart from
+    /// the entries of [`Self::insert`]: a load not made for a box follows
+    /// every link a layer holds, so what it cached is never handed to a box.
+    /// The default caches nothing.
+    fn insert_within(&mut self, _lo: LoadOptions, _layer: &Layer) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    /// The entry [`Self::insert_within`] made for `lo`, if any. The default
+    /// has none.
+    fn get_within(&mut self, _lo: &LoadOptions) -> Result<Option<Layer>, Self::Error> {
+        Ok(None)
+    }
 }
 
 impl LayerCache for () {
@@ -296,6 +310,15 @@ impl LayerCacheDir {
             .join(format!("v{CACHE_FORMAT_VERSION}"))
             .join(lo.input_hash().to_hex().as_ref())
     }
+
+    /// Path of the entry for `lo` a load made on a box's behalf wrote
+    /// ([`LayerCache::insert_within`]), in a namespace of its own beside
+    /// [`Self::entry_path`]'s.
+    fn entry_path_within(&self, lo: &LoadOptions) -> PathBuf {
+        self.0
+            .join(format!("v{CACHE_FORMAT_VERSION}-within"))
+            .join(lo.input_hash().to_hex().as_ref())
+    }
 }
 
 /// How much of a poisoned layer-cache entry to quote into the warning that precedes
@@ -319,16 +342,13 @@ fn entry_head(bytes: &[u8]) -> String {
     }
 }
 
-impl LayerCache for LayerCacheDir {
-    type Error = ();
-
-    fn insert(&mut self, lo: LoadOptions, layer: &Layer) -> Result<(), Self::Error> {
+impl LayerCacheDir {
+    fn insert_at(&mut self, p: PathBuf, lo: LoadOptions, layer: &Layer) -> Result<(), ()> {
         // Its only safe to cache stuff that is pinned to a hash
         if !matches!(lo.from, SpecOrigin::Repo(_)) {
             return Ok(());
         }
 
-        let p = self.entry_path(&lo);
         if std::fs::exists(&p).unwrap_or(false) {
             return Ok(());
         }
@@ -355,9 +375,8 @@ impl LayerCache for LayerCacheDir {
 
         Ok(())
     }
-    fn get(&mut self, lo: &LoadOptions) -> Result<Option<Layer>, Self::Error> {
-        let p = self.entry_path(lo);
 
+    fn get_at(&mut self, p: PathBuf, lo: &LoadOptions) -> Result<Option<Layer>, ()> {
         if let Ok(bytes) = std::fs::read(&p) {
             // An entry we can't parse is a miss, not a failure: drop it and let the
             // caller re-evaluate from source. Propagating here would fail the whole
@@ -421,6 +440,27 @@ impl LayerCache for LayerCacheDir {
         } else {
             Ok(None)
         }
+    }
+}
+
+impl LayerCache for LayerCacheDir {
+    type Error = ();
+
+    fn insert(&mut self, lo: LoadOptions, layer: &Layer) -> Result<(), Self::Error> {
+        let p = self.entry_path(&lo);
+        self.insert_at(p, lo, layer)
+    }
+    fn get(&mut self, lo: &LoadOptions) -> Result<Option<Layer>, Self::Error> {
+        let p = self.entry_path(lo);
+        self.get_at(p, lo)
+    }
+    fn insert_within(&mut self, lo: LoadOptions, layer: &Layer) -> Result<(), Self::Error> {
+        let p = self.entry_path_within(&lo);
+        self.insert_at(p, lo, layer)
+    }
+    fn get_within(&mut self, lo: &LoadOptions) -> Result<Option<Layer>, Self::Error> {
+        let p = self.entry_path_within(lo);
+        self.get_at(p, lo)
     }
 }
 
@@ -513,23 +553,45 @@ impl<'lc, SP: SourceProvider, LC: LayerCache> ChainLoader<'lc, SP, LC> {
             confine_to: None,
         };
 
-        if let Some(layer) = self
-            .lc
-            .get(&load_opts)
-            .map_err(|e| Error::Fetch(format!("layer-cache fetch: {:?}", e)))?
-        {
-            Ok((layer, bound))
-        } else {
-            let layer = match &self.scope {
-                Some(_) => Layer::new_within(&bound, &src_path, &load_opts),
-                None => Layer::new(&src_path, &load_opts),
-            }
-            .map_err(Error::Decode)?;
-            if let Err(e) = self.lc.insert(load_opts, &layer) {
-                tracing::warn!("Failed to cache layer for origin {:?}: {:?}", origin, e);
-            }
-            Ok((layer, bound))
+        // Which entries this load may use. A load for a box takes only an
+        // entry a load for a box wrote, and only for a layer read beneath its
+        // own directory (a checkout), whose entry depends on nothing but the
+        // layer's own files. An entry a load not made for a box wrote followed
+        // every link the layer holds, a `minimal.toml` that links out of the
+        // checkout included, so it is never handed to a box.
+        enum Entries {
+            Host,
+            ForBox,
+            Skip,
         }
+        let entries = match &self.scope {
+            None => Entries::Host,
+            Some(_) if bound == src_path => Entries::ForBox,
+            Some(_) => Entries::Skip,
+        };
+        let cached = match entries {
+            Entries::Host => self.lc.get(&load_opts),
+            Entries::ForBox => self.lc.get_within(&load_opts),
+            Entries::Skip => Ok(None),
+        }
+        .map_err(|e| Error::Fetch(format!("layer-cache fetch: {:?}", e)))?;
+        if let Some(layer) = cached {
+            return Ok((layer, bound));
+        }
+        let layer = match &self.scope {
+            Some(_) => Layer::new_within(&bound, &src_path, &load_opts),
+            None => Layer::new(&src_path, &load_opts),
+        }
+        .map_err(Error::Decode)?;
+        let stored = match entries {
+            Entries::Host => self.lc.insert(load_opts, &layer),
+            Entries::ForBox => self.lc.insert_within(load_opts, &layer),
+            Entries::Skip => Ok(()),
+        };
+        if let Err(e) = stored {
+            tracing::warn!("Failed to cache layer for origin {:?}: {:?}", origin, e);
+        }
+        Ok((layer, bound))
     }
 
     /// Validates a layer's upstream reference and returns the next [Upstream] to load,
@@ -1948,5 +2010,124 @@ mod tests {
         assert!(!shown.contains("outside-only"), "error: {shown}");
         let host = load_on_host(&mut SourceProviderFake(HashMap::new()), &ws).unwrap();
         assert_eq!(package_names(&host), vec!["outside-only", "mine"]);
+    }
+
+    /// A checkout whose `minimal.toml` is a link to `elsewhere.toml` beside
+    /// the workspace, a file the load for a box must not read.
+    fn workspace_on_a_checkout_whose_minimal_toml_links_out()
+    -> (TempDir, PathBuf, SourceProviderFake) {
+        let (dir, ws, _) = workspace_beside_a_layer();
+        let remote = LinkConfig::Git {
+            repo: "https://example.com/pkgs.git".to_string(),
+            branch: None,
+            locked_commit: Some("abc123".to_string()),
+        };
+        std::fs::write(
+            ws.join(MFILE_NAME),
+            "[upstream]\nrepo = \"https://example.com/pkgs.git\"\nlocked_commit = \"abc123\"\n",
+        )
+        .unwrap();
+        let checkout = TempDir::new().unwrap();
+        write_package(checkout.path(), "upstream-pkg");
+        let elsewhere = dir.path().join("elsewhere.toml");
+        std::fs::write(&elsewhere, "# outside-secret\n").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, checkout.path().join(MFILE_NAME)).unwrap();
+        let sp = SourceProviderFake(HashMap::from_iter([(remote, checkout)]));
+        (dir, ws, sp)
+    }
+
+    fn load_for_box_cached(
+        sp: &mut SourceProviderFake,
+        lc: &mut LayerCacheDir,
+        ws: &std::path::Path,
+    ) -> Result<Graph, Error> {
+        Graph::new_from_chain_within(
+            sp,
+            lc,
+            dir_link(ws),
+            LoadOptions::for_test().minimal_lib_path,
+            Target::default(),
+            BoxScope::new(ws.to_path_buf(), crate::LocalLinks::Refuse),
+        )
+    }
+
+    /// A layer a load not made for a box cached is never handed to a load
+    /// for a box: the host load follows the checkout's `minimal.toml` out of
+    /// the checkout and caches the layer, and the box's load, on the same
+    /// cache, still reads the file beneath the checkout and is refused.
+    #[test]
+    fn box_chain_never_takes_a_layer_a_host_load_cached() {
+        let (_dir, ws, mut sp) = workspace_on_a_checkout_whose_minimal_toml_links_out();
+        let cache_dir = TempDir::new().unwrap();
+        let mut lc = LayerCacheDir(cache_dir.path().to_path_buf());
+
+        // The negative control: on the host the link is followed and the
+        // checkout's layer cached.
+        let host = Graph::new_from_chain(
+            &mut sp,
+            &mut lc,
+            dir_link(&ws),
+            LoadOptions::for_test().minimal_lib_path,
+            Target::default(),
+        )
+        .unwrap();
+        assert_eq!(package_names(&host), vec!["upstream-pkg", "mine"]);
+        assert!(
+            !files_under(cache_dir.path()).is_empty(),
+            "expected the host load to cache the checkout's layer"
+        );
+
+        let err = load_for_box_cached(&mut sp, &mut lc, &ws)
+            .expect_err("the box's load reads the link out and refuses it");
+
+        let shown = format!("{err:?}");
+        assert!(matches!(err, Error::Decode(_)), "error: {shown}");
+        assert!(!shown.contains("outside-secret"), "error: {shown}");
+    }
+
+    /// A load for a box still caches a checkout's layer it read beneath the
+    /// checkout, for the next load for a box, in a namespace of its own that
+    /// a load not made for a box never reads.
+    #[test]
+    fn box_chain_caches_a_checkouts_layer_for_the_next_box() {
+        let (_dir, ws, _) = workspace_beside_a_layer();
+        let remote = LinkConfig::Git {
+            repo: "https://example.com/pkgs.git".to_string(),
+            branch: None,
+            locked_commit: Some("abc123".to_string()),
+        };
+        std::fs::write(
+            ws.join(MFILE_NAME),
+            "[upstream]\nrepo = \"https://example.com/pkgs.git\"\nlocked_commit = \"abc123\"\n",
+        )
+        .unwrap();
+        let checkout = TempDir::new().unwrap();
+        write_package(checkout.path(), "upstream-pkg");
+        let mut sp = SourceProviderFake(HashMap::from_iter([(remote, checkout)]));
+        let cache_dir = TempDir::new().unwrap();
+        let mut lc = LayerCacheDir(cache_dir.path().to_path_buf());
+
+        let graph = load_for_box_cached(&mut sp, &mut lc, &ws).unwrap();
+        assert_eq!(package_names(&graph), vec!["upstream-pkg", "mine"]);
+
+        let entries = files_under(cache_dir.path());
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(
+            entries[0].parent().unwrap().file_name().unwrap(),
+            format!("v{CACHE_FORMAT_VERSION}-within").as_str()
+        );
+        // The next load for a box takes the entry: with the checkout's
+        // package made unreadable as Nickel, the cached layer still names it.
+        let checkout_path = sp.0.values().next().unwrap().path().to_path_buf();
+        std::fs::write(
+            checkout_path
+                .join("packages")
+                .join("upstream-pkg")
+                .join("build.ncl"),
+            "not nickel",
+        )
+        .unwrap();
+        let graph = load_for_box_cached(&mut sp, &mut lc, &ws).unwrap();
+        assert_eq!(package_names(&graph), vec!["upstream-pkg", "mine"]);
     }
 }
