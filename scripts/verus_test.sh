@@ -113,7 +113,7 @@ refused "VERUS_SEED='1;x' is refused" "$seed_words" 'VERUS_SEED=1;x'
 refused "VERUS_SEED='1 --x' is refused" "$seed_words" 'VERUS_SEED=1 --x'
 refused "a negative seed is refused" "$seed_words" VERUS_SEED=-1
 
-z3_words='is not the z3 beside verus'
+z3_words='is not the z3 beside Verus'
 reached "VERUS_Z3_PATH naming the release's z3 by absolute path is let through" - \
     VERUS_Z3_PATH="$root/release/z3"
 reached "VERUS_Z3_PATH naming it through a symlink is let through" - VERUS_Z3_PATH="$root/z3-link"

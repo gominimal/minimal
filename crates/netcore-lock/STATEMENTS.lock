@@ -9204,7 +9204,7 @@ axioms/REGISTRY.md:| Id | What became of it |
 
 ==== the verified count CI pins (scripts/verus.sh, or the script `--verus-script` names)
   expect netcore 716
-  the script, but for the other crates' counts: bff194a0dd54953ba8c123ca636a310affc070061cf1a7939afdeb893f13b9ce
+  the script, but for the other crates' counts: 72af2c88e13aa173a047dcb5ec12d89ced7d8a41ac2984fcec204be9df547508
 
 ==== the recorded runs of the controls (results/ beside this script; sha256 of each file)
   836356f88048ebc03deba1f9a3876fb104c8702cb65c6fffb6542343f331d104  results/README.md
@@ -9213,8 +9213,8 @@ axioms/REGISTRY.md:| Id | What became of it |
   eab7cd60a1aef1f4ef9970ebe1fed331efe9326d6bbbb42fc61d110487fbeb71  results/run-5.tsv
 
 ==== the gates themselves (sha256; a change here is reviewed in the script's own diff)
-  236ef733d482ca3250f1199c80e9abcc094fea495861d5667e03bde9f1d9cb92  statements.py
-  1eb91be32aefb13be0fc7245879c409925ceb0756998768ff8ddf4ea73482b62  statements_selftest.py
+  957e605440df425f2410e9100d7c9ef8bcbf888836dcbb965c5eccb231eb72e4  statements.py
+  0e05c31f497e2a7588be942b71c5684cc2d82c2f79734b93201b3ec0532947fd  statements_selftest.py
   742ea1defee94aabb531786826a9434ef0f3e065e954be1f9265315983ce5393  view.py
   52ab1650f034120b78d71a8657e255b52864f095784e5ef96265a3b57f577bd5  controls.py
   9da03cf5b93ca2968a522a968aab640dac151b55cea1ce162fdb3e94e166539a  scan.py

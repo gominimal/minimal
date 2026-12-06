@@ -93,16 +93,20 @@ if not os.path.isfile(VERUS_SCRIPT) and os.path.isfile(os.path.join(os.path.dirn
     VERUS_SCRIPT = os.path.join(os.path.dirname(HERE), "ci-verus", "verus.sh")
 COUNT_LINE = re.compile(r"expect netcore [0-9]+")
 OTHER_COUNT = re.compile(r"expect (?!netcore )[a-z][a-z0-9_-]* [0-9]+")
-# A command of the script that runs Verus with an option: `verus --version` asks what it is and checks nothing,
-# and `command -v verus` is not a run. Every other run must carry NO_CHEATING, the mode in which Verus itself
-# refuses assume, admit, external_body and their kin in any spelling (FORBIDDEN below is not relied on for them).
-# The script's digest changes when the flag goes, but as one sha256 line; this refuses its absence by name.
-# A run by a path (`./verus`, `/opt/verus/verus`) is a run as well; a longer name (`cargo-verus`, `verus_x`) is not.
-VERUS_RUN = re.compile(r"(?<![\w-])verus\s+(?!--version(?:\s|$))-")
+# A run of Verus in the script: the word `verus`, alone or ending a path (`./verus`, `/opt/verus/verus`), and
+# anything after it in its command, whatever that is (an option, a file, `$ARGS`). Not a run: `verus --version`,
+# which asks what it is and checks nothing, `command -v verus`, and the word with nothing after it in its command
+# (a line of the release's digest list). A longer name (`cargo-verus`, `verus_x`, `verus.sh`) is not the word.
+# Every run must carry NO_CHEATING, the mode in which Verus itself refuses assume, admit, external_body and their
+# kin in any spelling (FORBIDDEN below is not relied on for them). The script's digest changes when the flag goes,
+# but as one sha256 line; this refuses its absence by name. The check reads text, not the shell: prose in the
+# script names the tool `Verus`, since a lowercase `verus` followed by words, even in a quoted message, reads as
+# a run and is refused.
+VERUS_RUN = re.compile(r"""(?<![\w-])(?<!command -v )verus(?![\w./"'\\-])(?!\s+--version(?:\s|$))(?!\s*$)""")
 NO_CHEATING = "--no-cheating"
-# The gate reads a run of Verus by its bare word. A quoted word that names it (`"verus"`, `'/opt/verus/verus'`,
-# `"$dir/verus"`) is a run the shell makes and VERUS_RUN does not see, so the script may not hold one.
-QUOTED_VERUS = re.compile(r"""(["'])[^"'\s]*(?<![\w-])verus\1""")
+# A word that names Verus and goes on into a quote or an escape (`"verus"`, `"/opt/my tool/verus"`, `'$d/verus'`,
+# `verus\ `): the shell runs it, and this gate does not read quotes, so the script may not hold one.
+QUOTED_VERUS = re.compile(r"""(?<![\w-])verus["'\\]""")
 # A redirection (`>out`, `2> out`, `>>log`, `<in`): the shell takes it and its target, and Verus is given neither.
 REDIRECTION = re.compile(r"[0-9]*(?:<<<|<<|<>|>>|<|>)")
 
@@ -229,7 +233,7 @@ class Refused(Exception):
 
 
 def verus_runs(script):
-    """The commands of the CI script that run Verus with an option (VERUS_RUN): a command is its line and the
+    """The commands of the CI script that run Verus (VERUS_RUN): a command is its line and the
     lines a trailing backslash continues it on, and a line that is a comment is none."""
     commands, held = [], ""
     for line in script:
@@ -248,8 +252,10 @@ def verus_runs(script):
 def verus_arguments(command):
     """For each run of Verus in `command` (a command verus_runs gives), its words as the shell splits them: from
     the word that names Verus to the end of that command (`;`, `&`, `|`, a parenthesis) or a comment; None for
-    one whose text does not split (an open quote). A flag in a comment, or in the next command, is not Verus's,
-    and neither is a redirection or its target (`> --no-cheating` names a file)."""
+    one whose text does not split (an open quote) or that holds `<` or `>` anywhere but at the start of a word,
+    where a redirection is read (`src/lib.rs>` ends in one, which this does not take apart). A flag in a comment,
+    or in the next command, is not Verus's, and neither is a redirection or its target (`> --no-cheating` names
+    a file)."""
     runs = []
     for found in VERUS_RUN.finditer(command):
         lexer = shlex.shlex(command[found.start():], posix=True, punctuation_chars=";&|()")
@@ -265,6 +271,10 @@ def verus_arguments(command):
                     target = False
                     continue
                 redirection = REDIRECTION.match(word)
+                if re.search(r"[<>]", word[redirection.end() if redirection else 0:]):
+                    # an operator joined to the end of a word, or a second one in it: refused, not read
+                    words = None
+                    break
                 if redirection:
                     # the operator alone takes the next word as its target; joined to it, the target is in this word
                     target = redirection.end() == len(word)
@@ -1176,8 +1186,8 @@ def lock_text():
             refused.append(f"{VERUS_SCRIPT}: no command of the script runs verus")
         for line in script:
             if not line.lstrip().startswith("#") and QUOTED_VERUS.search(line):
-                refused.append(f"{VERUS_SCRIPT}: a quoted word that names verus, a run this gate does not read; "
-                               f"write it bare: {line.strip()[:120]}")
+                refused.append(f"{VERUS_SCRIPT}: a word that names verus inside quotes or before an escape, a run "
+                               f"this gate does not read; write it bare: {line.strip()[:120]}")
         for run in runs:
             if any(words is None or NO_CHEATING not in words[1:] for words in verus_arguments(run)):
                 refused.append(f"{VERUS_SCRIPT}: a run of verus without `{NO_CHEATING}`: {' '.join(run.split())[:120]}")

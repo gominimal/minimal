@@ -71,7 +71,7 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 failed=0
 
 if ! command -v verus >/dev/null 2>&1; then
-    echo "verus.sh: verus is not on PATH (want $VERUS_VERSION)" >&2
+    echo "verus.sh: Verus is not on PATH (want $VERUS_VERSION)" >&2
     exit 1
 fi
 have="$(verus --version 2>&1 | sed -n 's/^ *Version: *//p' | head -n 1)"
@@ -93,7 +93,7 @@ if [ -n "${VERUS_Z3_PATH+set}" ]; then
         /*) named="$(readlink -f "$VERUS_Z3_PATH" 2>/dev/null || true)" ;;
     esac
     if [ ! -f "$beside" ] || [ -z "$named" ] || [ "$named" != "$(readlink -f "$beside")" ]; then
-        echo "verus.sh: VERUS_Z3_PATH='$VERUS_Z3_PATH' is not the z3 beside verus ($beside); unset it" >&2
+        echo "verus.sh: VERUS_Z3_PATH='$VERUS_Z3_PATH' is not the z3 beside Verus ($beside); unset it" >&2
         exit 1
     fi
 fi
