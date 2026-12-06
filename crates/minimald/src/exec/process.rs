@@ -34,10 +34,11 @@ pub struct TaskExec {
     /// dropped name has to be named.
     pub drop_env: BTreeSet<String>,
     /// The client resolved the task's `env_vars` itself and said so
-    /// ([`minimald_rpc::taskenv::TASK_ENV_RESOLVED`]), as `min session run`
-    /// does (inbox#778). An `inherit` that [`Self::env`] and
-    /// [`Self::drop_env`] leave in the task's declarations then refuses the
-    /// run: the daemon's own environment never answers it.
+    /// ([`minimald_rpc::taskenv::TASK_ENV_RESOLVED`]), as a `min` that
+    /// sends the task's arguments on the request does (inbox#778). An
+    /// `inherit` that [`Self::env`] and [`Self::drop_env`] leave in the
+    /// task's declarations then refuses the run: the daemon's own
+    /// environment never answers it.
     pub client_resolved: bool,
     /// The client's invocation directory relative to the uploaded tree,
     /// already refused by [`minimald_rpc::exec::ExecRequest::parse`] if it

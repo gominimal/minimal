@@ -159,10 +159,10 @@ fn the_client_env_answers_inherit_and_drops_names() {
 }
 
 /// inbox#778: a client that resolved the task itself (a `min` that sends
-/// the task's arguments on the request) read the project on its own host. An `inherit` only the session's copy
-/// declares never passed the user's `[vars]` policy there, so the run is
-/// refused, naming the task and the variable, and the daemon's own
-/// environment is never read for it.
+/// the task's arguments on the request) read the project on its own host.
+/// An `inherit` only the session's copy declares never passed the user's
+/// `[vars]` policy there, so the run is refused, naming the task and the
+/// variable, and the daemon's own environment is never read for it.
 #[test]
 fn a_resolved_run_refuses_an_inherit_the_client_did_not_answer() {
     use super::{UnansweredInherit, overlay_client_env};
@@ -229,9 +229,9 @@ fn the_unanswered_inherit_refusal_names_both_causes_and_the_commands() {
     );
 }
 
-/// A client that did not mark the run resolved, as every caller but
-/// `min session run`, keeps the older behaviour: an inherit it did not
-/// answer stays for the sandbox to resolve.
+/// A client that did not mark the run resolved, as every caller but a
+/// `min` that sends the task's arguments on the request, keeps the older
+/// behaviour: an inherit it did not answer stays for the sandbox to resolve.
 #[test]
 fn an_unmarked_run_leaves_an_unanswered_inherit_as_before() {
     use super::overlay_client_env;
@@ -5884,8 +5884,9 @@ mod end_to_end {
 
     /// A task run that does not own its box leaves the session standing:
     /// the daemon ends only what the run owns, and the unflagged
-    /// spelling — what `min session run` sends, and what every client
-    /// from before the flag sent — keeps the box for whoever holds it.
+    /// spelling — what `min task run` sends for a task box's entrypoint, and
+    /// what every client from before the flag sent — keeps the box for
+    /// whoever holds it.
     /// After the exec has returned, and the moment a stray destroy would
     /// have needed, the session is still listed.
     #[tokio::test]
@@ -6937,11 +6938,11 @@ fn client_stderr_lines_do_not_name_the_daemon() {
 
 /// NET-138. An exec or a run refused because the VM host released the
 /// box's row ends its channel with 1, never the interactive attach's
-/// row-ended status, so `min session exec`, `min box exec` and
-/// `min session run`, which pass the channel's status through, never exit
-/// 253 for it. The exec (`BoxExec`) and the run (`TaskExec`) both turn
-/// `ensure_host`'s [`crate::box_actor::AttachError`] into the stream's
-/// error, as this stream carries it, and the bridge ends it with 1.
+/// row-ended status, so `min box exec` and `min task run`, which pass
+/// the channel's status through, never exit 253 for it. The exec
+/// (`BoxExec`) and the run (`TaskExec`) both turn `ensure_host`'s
+/// [`crate::box_actor::AttachError`] into the stream's error, as this
+/// stream carries it, and the bridge ends it with 1.
 #[tokio::test]
 async fn an_exec_or_run_refused_for_a_released_row_ends_with_1() {
     use futures::StreamExt as _;
@@ -7044,16 +7045,28 @@ async fn an_exec_task_run_whose_packages_do_not_load_ends_with_3() {
 
 /// An exec-channel task run (a `min` that sends the task's arguments on the
 /// request, or a box that is not a task box) ends a refused task with the
-/// task-box path's exit and `error:` line: 3 for a patch entry outside
-/// `~/`, 4 for no such task. Any other spawn failure still ends with 1 and
-/// says the spawn failed.
+/// task-box path's exit and `error:` line: 4 for no such task, the code
+/// `refusal_exit_code` gives a task that does not resolve (125 for a package
+/// the graph does not have, as `Context::task` reports it), and 3 for a patch
+/// entry outside `~/`. Any other spawn failure still ends with 1 and says
+/// the spawn failed.
 #[tokio::test]
-async fn an_exec_task_run_refused_for_a_patch_outside_home_ends_with_3() {
+async fn an_exec_task_run_refusal_exits_as_the_task_box_path_does() {
     use futures::StreamExt as _;
     let (_repo, _state, mut ctx) = crate::task_patches::fixture_ctx(
-        "[tasks.abs]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\
+        "[tasks.nopkg]\npackages = [\"nope\"]\nexec = \"/bbin/true\"\n\n\
+         [tasks.abs]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n\
          patch.dir.\"/etc\" = \"read-only\"\n",
     );
+    let graph = ctx.graph_from_all_packages().unwrap();
+    let unresolved = super::process::declared_task(&mut ctx, graph, "nopkg").unwrap_err();
+    assert_eq!(super::bridge::spawn_failure_exit(&unresolved), 125);
+    let notice = super::bridge::no_start_notice(&unresolved);
+    assert!(
+        notice.starts_with("error: ") && notice.contains("nope"),
+        "{notice}"
+    );
+    assert!(!notice.contains("failed to spawn"), "{notice}");
     let graph = ctx.graph_from_all_packages().unwrap();
     let missing = super::process::declared_task(&mut ctx, graph, "gone").unwrap_err();
     assert_eq!(super::bridge::spawn_failure_exit(&missing), 4);
