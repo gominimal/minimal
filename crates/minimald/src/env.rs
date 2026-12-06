@@ -3026,10 +3026,10 @@ fn start_dir_in_box(
 }
 
 /// The code `min task run` exits with when the task does not exist.
-const EXIT_NOT_FOUND: u8 = 4;
+pub(crate) const EXIT_NOT_FOUND: u8 = 4;
 /// The code `min task run` exits with when it refuses the task's arguments
 /// or an interactive task.
-const EXIT_USAGE: u8 = 2;
+pub(crate) const EXIT_USAGE: u8 = 2;
 /// The code `min task run` exits with when `min` itself fails, before or
 /// around the task.
 const EXIT_MIN_FAILURE: u8 = 125;
@@ -3041,7 +3041,7 @@ pub(crate) const EXIT_CONFIG: u8 = 3;
 /// configuration error (a package layer included) is [`EXIT_CONFIG`], a
 /// missing package, profile or stack is [`EXIT_NOT_FOUND`], and any other
 /// error is a failure of `min` itself.
-fn refusal_exit_code(e: &Error) -> u8 {
+pub(crate) fn refusal_exit_code(e: &Error) -> u8 {
     match e {
         Error::Config(_) | Error::Format(_) | Error::MFile(_) => EXIT_CONFIG,
         Error::Graph(g) => match **g {
@@ -5277,8 +5277,8 @@ exit $rc
         assert_eq!(sent, "exit:0\n");
     }
 
-    /// BCLI-010 (T62): a refusal for a project configuration error exits 3,
-    /// a missing package exits 4, and any other refusal exits 125.
+    /// T62: a refusal for a project configuration error exits 3, a missing
+    /// package exits 4, and any other refusal exits 125.
     #[test]
     fn refusal_exit_code_gives_a_config_error_exit_3() {
         let config = Error::Config(mctx::ConfigError::InvalidRemoteCacheUrl(String::new()));

@@ -34,10 +34,11 @@ pub struct TaskExec {
     /// dropped name has to be named.
     pub drop_env: BTreeSet<String>,
     /// The client resolved the task's `env_vars` itself and said so
-    /// ([`minimald_rpc::taskenv::TASK_ENV_RESOLVED`]), as `min session run`
-    /// does (inbox#778). An `inherit` that [`Self::env`] and
-    /// [`Self::drop_env`] leave in the task's declarations then refuses the
-    /// run: the daemon's own environment never answers it.
+    /// ([`minimald_rpc::taskenv::TASK_ENV_RESOLVED`]), as a `min` that
+    /// sends the task's arguments on the request does (inbox#778). An
+    /// `inherit` that [`Self::env`] and [`Self::drop_env`] leave in the
+    /// task's declarations then refuses the run: the daemon's own
+    /// environment never answers it.
     pub client_resolved: bool,
     /// The client's invocation directory relative to the uploaded tree,
     /// already refused by [`minimald_rpc::exec::ExecRequest::parse`] if it
@@ -491,8 +492,10 @@ fn shell_word(s: &str) -> String {
 ///
 /// # Errors
 ///
-/// When the task cannot be read, there is no such task, or it is refused. A
-/// refusal is a [`RefusedWith`] exit 3, which the bridge ends the exec with.
+/// A [`RefusedWith`], whose exit the bridge ends the exec with, as the
+/// task-box path exits for the same three cases: the task cannot be read
+/// (the code `refusal_exit_code` gives the error, 3 for a configuration
+/// error), there is no such task (4), or it is refused for a patch entry (3).
 pub(super) fn declared_task(
     ctx: &mut mctx::Context,
     graph: graph::Graph,
@@ -500,17 +503,48 @@ pub(super) fn declared_task(
 ) -> io::Result<(mfile::Task, graph::Graph)> {
     let (task, graph) = ctx
         .task(graph, name)
-        .map_err(|e| io::Error::other(e.to_string()))?
-        .ok_or_else(|| io::Error::other(format!("No such task: {name}")))?;
-    // BCLI-010: a refusal for the project's configuration exits 3, as the
-    // task-box path's does (`EXIT_CONFIG`).
-    crate::task_patches::refuse_patches_outside_home(name, &task.patch).map_err(|message| {
-        io::Error::other(RefusedWith {
-            exit: u32::from(crate::env::EXIT_CONFIG),
-            message,
-        })
-    })?;
+        .map_err(|e| refused(crate::env::refusal_exit_code(&e), e.to_string()))?
+        .ok_or_else(|| {
+            let name = crate::env::one_line(name);
+            refused(crate::env::EXIT_NOT_FOUND, format!("no such task '{name}'"))
+        })?;
+    // A refusal for the project's configuration exits 3 here, as it does on
+    // the task-box path.
+    crate::task_patches::refuse_patches_outside_home(name, &task.patch)
+        .map_err(|message| refused(crate::env::EXIT_CONFIG, message))?;
     Ok((task, graph))
+}
+
+/// A refusal that ends the exec with `exit` and prints `error: <message>`.
+fn refused(exit: u8, message: String) -> io::Error {
+    io::Error::other(RefusedWith {
+        exit: u32::from(exit),
+        message,
+    })
+}
+
+/// The graph of every package the box's project can reach. A load that fails
+/// ends the exec with the code the task-box path exits with for the same
+/// error: 3 for a package file or a layer that is not valid, 4 for a package
+/// that does not exist.
+pub(super) fn load_graph(ctx: &mut mctx::Context) -> io::Result<graph::Graph> {
+    ctx.graph_from_all_packages()
+        .map_err(|e| refused(crate::env::refusal_exit_code(&e), e.to_string()))
+}
+
+/// The client's arguments parsed against task `name`'s declared `args`.
+/// Arguments the task does not accept end the exec with 2, as the task-box
+/// path exits for them, and print the parser's message.
+pub(super) fn task_args(
+    name: &str,
+    task: &mfile::Task,
+    argv: &[String],
+) -> io::Result<Option<args::ArgsSet>> {
+    parse_task_args(name, task, argv).map_err(|message| {
+        let message = message.trim_end();
+        let message = message.strip_prefix("error: ").unwrap_or(message);
+        refused(crate::env::EXIT_USAGE, message.to_string())
+    })
 }
 
 /// Producer side of [`TaskExec::exec`]. Inlined in one async fn so that
@@ -536,8 +570,7 @@ pub(super) async fn task_producer(
         if let Some(task) = ctx.minimal_file().task(&exec.task)
             && task.action.as_echo().is_some()
         {
-            let parsed_args = parse_task_args(&exec.task, &task, &exec.args)
-                .map_err(|e| io::Error::other(e.to_string()))?;
+            let parsed_args = task_args(&exec.task, &task, &exec.args)?;
             let task = mctx::interpolate_task_strings(&task, parsed_args.as_ref())
                 .map_err(|e| io::Error::other(e.to_string()))?;
             let text = task.action.as_echo().unwrap_or_default().to_string();
@@ -570,19 +603,18 @@ pub(super) async fn task_producer(
         // graph construction) — run it on the blocking pool so it
         // doesn't stall the async executor.
         let (mut ctx, graph_result) = crate::traced::spawn_blocking(move || {
-            let r = ctx.graph_from_all_packages().map_err(|e| e.to_string());
+            let r = load_graph(&mut ctx);
             (ctx, r)
         })
         .await
         .map_err(io::Error::other)?;
-        let graph = graph_result.map_err(io::Error::other)?;
+        let graph = graph_result?;
         let (mut task, mut graph) = declared_task(&mut ctx, graph, &exec.task)?;
         // Parse the client's args against the task's declared schema. This
         // is where the schema is first available: the dispatch arm only has
         // the raw argv off the wire. An empty argv still parses, applying
         // the task's defaults — the all-defaults case the issue reports.
-        let parsed_args = parse_task_args(&exec.task, &task, &exec.args)
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        let parsed_args = task_args(&exec.task, &task, &exec.args)?;
         // Values the client resolved against the invoking shell win over the
         // task's own declarations. That is what turns `{ inherit = true }`
         // into something the daemon can apply: resolving it here would read
