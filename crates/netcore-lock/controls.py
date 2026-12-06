@@ -9,6 +9,9 @@ compiler. Verus runs of the copies are the lab's. Paths are relative to this fil
     controls.py --judge RUNDIR --cut-dir DIR --rlimit R --seed S|default [--crate SRC] [--run-id ID] [--rejudge TAG]
                                                          reads RUNDIR/<dir>/{jq.json,eq.txt}; writes results/<id>.tsv
                                                          (--rejudge keeps an existing one as <id>.before-TAG.tsv)
+    controls.py --judge-kani RUNDIR --cut-dir DIR [--run-id ID]
+                                                         reads RUNDIR/<dir>/kani/<harness>.txt for each harness a live
+                                                         control names; writes results/<id>.tsv (default kani-<n>)
     controls.py --confirm RUN                            confirmed = RUN where the run's places are within fail_in
     controls.py --format                                 controls.toml written again in the writer's layout
     controls.py --digests                                the runs that count, and each control's id, state, fail_in,
@@ -41,6 +44,16 @@ text, which the lock holds the digest of, is its whole parsed table but `confirm
 after it), each field at its default left out, written the same way. Each digest is the sha256 of its text in UTF-8.
 --judge writes places and costs sorted by file, line and name.
 
+A live verus control may also name Kani harnesses its edits must fail (--cut copies no other kind, so no other
+kind's pairing can be run): `kani`, a list of a harness's full name each, then optionally a space and the cargo
+features it needs (`kani-full` for a harness outside the default set). The Kani runs that count are the file's
+top-level `kani_runs`. --check requires of them: each names the crate's tree as it is; every such control has one
+row for each harness it names, on that tree, of the control's evidence digest as it is, run with those features,
+whose verdict is FAILED with a failed check named; no row is of another pairing; and each harness is one the
+list beside the lane's script names (scripts/kani-netcore-harnesses.txt), in a set its features reach. The `kani`
+field is part of the control's evidence text, so a changed pairing unbinds both its Kani rows and its Verus row.
+The copies a Kani run runs are the cut's (--cut), and the run is bound to its cut as a Verus run is.
+
 A field left out has its value in DEFAULTS, for every reader alike: a control with no `confirmed` is `seeded`.
 --confirm and --format write the file from its parsed tables (dump): the comment lines at its head, `runs`, then
 each table's fields one to a line in ORDER, none at its default, no blank line, each edit table inline on a line
@@ -62,15 +75,20 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FILE = HERE + '/controls.toml'
 PLACED = os.path.normpath(os.path.join(HERE, '..', 'netcore', 'src'))  # the crate, beside this one
 KEYS = {'id', 'module', 'edit', 'clause', 'what', 'fail_in', 'state', 'reason', 'confirmed', 'kind',
-        'harness', 'test'}
+        'harness', 'test', 'kani'}
 STATES = {'live', 'accepted', 'retired', 'not_cuttable', 'compiler'}
 KINDS = {'verus', 'kani', 'unit'}
 # A field left out of a table has this value; the canonical text leaves out a field that has it.
 DEFAULTS = {'kind': 'verus', 'clause': '', 'what': '', 'confirmed': 'seeded'}
 # The order dump writes a table's fields in.
-ORDER = ['id', 'module', 'kind', 'clause', 'what', 'fail_in', 'state', 'reason', 'confirmed', 'harness', 'test', 'edit']
+ORDER = ['id', 'module', 'kind', 'clause', 'what', 'fail_in', 'state', 'reason', 'confirmed', 'harness', 'test', 'kani',
+         'edit']
 # The columns of a run file, in order.
 COLUMNS = ['id', 'text', 'evidence', 'verdict', 'verified', 'errors', 'places', 'cost', 'note']
+# The columns of a Kani run file: one row for each harness a control names.
+KANI_COLUMNS = ['id', 'text', 'evidence', 'harness', 'features', 'verdict', 'failed']
+# The cargo features a harness outside the default set needs (scripts/kani.sh runs those sets with it).
+KANI_FEATURES = 'kani-full'
 # Verus's message for an error that is the solver's resource limit, as the whole first line of the error: the kind
 # of query (the saved outputs hold `function body check` and `while loop`), then the limit, then Verus's advice.
 RLIMIT = re.compile(r'error: [A-Za-z]+(?: [A-Za-z]+)*: resource limit \(rlimit\) exceeded(?:; .*)?')
@@ -120,6 +138,7 @@ def dump(doc, head):
                                           [k for k in ('file', 'text', 'replacement') if k in e] + sorted(
                                               set(e) - {'file', 'text', 'replacement'}))
     out = list(head) + ['runs = %s' % value(doc.get('runs', []))]
+    out += ['kani_runs = %s' % value(doc['kani_runs'])] if 'kani_runs' in doc else []
     for c in doc.get('control', []):
         out.append('[[control]]')
         for k in ORDER + sorted(set(c) - set(ORDER)):
@@ -152,11 +171,49 @@ def evidence_text(c):
     unit control its harness or test; as JSON, as canonical writes it. Its prose is not in it."""
     kept = {'edit': c.get('edit', []), 'fail_in': c.get('fail_in', []), 'kind': field(c, 'kind')}
     kept.update({k: c[k] for k in ('harness', 'test') if k in c and kept['kind'] != 'verus'})
+    # the Kani harnesses its edits must fail, when it names any: a changed pairing is other evidence
+    kept.update({'kani': c['kani']} if c.get('kani') else {})
     return json.dumps(kept, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
 
 
 def evidence(c):
     return hashlib.sha256(evidence_text(c).encode('utf-8')).hexdigest()
+
+
+def kani_pairs(c):
+    """The Kani harnesses a control's edits must fail, as [(harness, features)]: each entry of its kani field is a
+    harness's full name, then optionally a space and the cargo features the harness needs. None when the field is
+    not such a list, names a harness twice, or names two harnesses whose outputs would be one file (kani_log): the
+    runner would skip the second, and the judge would read the first's verdict for both."""
+    entries = c.get('kani', [])
+    if not (isinstance(entries, list) and all(isinstance(e, str) for e in entries)):
+        return None
+    pairs = []
+    for e in entries:
+        m = re.fullmatch(r'([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+)(?: ([a-z][a-z0-9-]*))?', e)
+        if not m:
+            return None
+        pairs.append((m.group(1), m.group(2) or ''))
+    names = [h for h, _ in pairs]
+    return pairs if len(set(names)) == len({kani_log(h) for h in names}) == len(pairs) else None
+
+
+def kani_listed(script):
+    """({harness: its set}, None) from the list of netcore's Kani harnesses, which is beside the lane's Verus script
+    (scripts/kani-netcore-harnesses.txt: set, cover, name), or (None, why)."""
+    beside_script = script or os.path.normpath(os.path.join(HERE, '..', '..', 'scripts', 'verus.sh'))
+    path = os.path.join(os.path.dirname(os.path.abspath(beside_script)), 'kani-netcore-harnesses.txt')
+    try:
+        lines = open(path, encoding='utf-8').read().split('\n')
+    except OSError as e:
+        return None, 'cannot read %s: %s' % (path, e)
+    rows = [l.split() for l in lines if l and not l.startswith('#')]
+    return {r[2]: r[0] for r in rows if len(r) == 3}, None
+
+
+def kani_log(harness):
+    """The file a run keeps a harness's output in, under the control's directory: kani/<this>."""
+    return re.sub(r'[^A-Za-z0-9]+', '_', harness) + '.txt'
 
 
 def read_run(run):
@@ -285,7 +342,7 @@ def check(crate, script=None, bind=True):
     bad = []
     seen = {}
     fns = functions(crate)
-    unk = set(doc) - {'runs', 'control'}
+    unk = set(doc) - {'runs', 'kani_runs', 'control'}
     if unk:
         bad.append('the file: unknown top-level keys %s' % sorted(unk))
     runs = doc.get('runs')
@@ -332,6 +389,12 @@ def check(crate, script=None, bind=True):
                     bad.append('%s: %s' % (cid, why))
         if not isinstance(field(c, 'confirmed'), str):
             bad.append('%s: confirmed is not text' % cid)
+        if 'kani' in c and (not kani_pairs(c) or st != 'live'):
+            bad.append('%s: kani is not a list of harnesses (a full name each, then optionally its features), each '
+                       'once and to an output file of its own, on a live control' % cid)
+        if 'kani' in c and kind != 'verus':
+            bad.append('%s: kani on a %s control: --cut copies only verus controls, so only their pairings can be run'
+                       % (cid, kind))
     # The runs that count: on this tree, one row for each live verus control, of its text as it is, a rejection
     # within its fail_in; and every theorem the index cites is the place of one of those rejections.
     tree = tree_hash(crate)
@@ -364,7 +427,7 @@ def check(crate, script=None, bind=True):
         if r.get('text') != 'tree %s' % tree:
             bad.append('%s: its row in %s is on %r; the crate is tree %s' % (cid, run, r.get('text'), tree))
         if r.get('evidence') != evidence(c):
-            bad.append('%s: its row in %s is of other evidence than the control (%s; edits, fail_in or kind); it is %s'
+            bad.append('%s: its row in %s is of other evidence than the control (%s; edits, fail_in, kind or kani); it is %s'
                        % (cid, run, r.get('evidence'), evidence(c)))
         ps = places_of(r.get('places', ''))
         if r.get('verdict') != 'rejected_within' or not within(c.get('fail_in', []), ps):
@@ -372,6 +435,66 @@ def check(crate, script=None, bind=True):
         hit |= {(f, fn) for f, ln, fn, imp in ps if not imp}
     for cid in sorted(set(rows) - set(bound), key=str):
         bad.append('%s: a row in %s, and no live verus control of that id' % (cid, rows[cid][0]))
+    # The Kani runs that count: for every live control that names Kani harnesses, one row for each, on this tree, of
+    # the control's evidence as it is, with the verdict FAILED: the harness sees the defect. A harness the list of
+    # the crate's harnesses does not name, or names in a set its features do not reach, cannot have been run.
+    kani_runs = doc.get('kani_runs', [])
+    if not (isinstance(kani_runs, list) and all(isinstance(r, str) and re.fullmatch(r'[A-Za-z0-9._-]+', r)
+                                               for r in kani_runs)):
+        bad.append('the file: kani_runs is not a list of the Kani run files that count, by name')
+        kani_runs = []
+    paired = {(c.get('id'), h): (c, f) for c in cs if bind and c.get('state') == 'live'
+              for h, f in (kani_pairs(c) or [])}
+    if paired:
+        listed, why = kani_listed(script)
+        if listed is None:
+            bad.append('the list of Kani harnesses: %s' % why)
+        for (cid, h), (c, f) in sorted(paired.items()):
+            if f not in ('', KANI_FEATURES):
+                bad.append('%s: %s with the features %r; the lane knows %r' % (cid, h, f, KANI_FEATURES))
+            elif listed is not None and h not in listed:
+                bad.append('%s: %s is not a harness the list of the crate\'s harnesses names' % (cid, h))
+            elif listed is not None and listed[h] != 'default' and f != KANI_FEATURES:
+                bad.append('%s: %s is in the set %r, which runs only with the features %s'
+                           % (cid, h, listed[h], KANI_FEATURES))
+        if not kani_runs:
+            bad.append('the file: %d controls name Kani harnesses, and kani_runs names no run'
+                       % len({cid for cid, _ in paired}))
+    krows = {}
+    for run in kani_runs if bind else []:
+        if not os.path.isfile(HERE + '/results/%s.tsv' % run):
+            bad.append('%s: no results/%s.tsv' % (run, run))
+            continue
+        head, rs = read_run(run)
+        if run_tree(head) != tree:
+            bad.append('%s: names the tree %s; the crate is %s' % (run, run_tree(head), tree))
+        for r in rs:
+            key = (r.get('id'), r.get('harness'))
+            if key in krows:
+                bad.append('%s: a second row of %s for %s (one is in %s)' % (run, key[0], key[1], krows[key][0]))
+            krows[key] = (run, r)
+    for key, (c, f) in sorted(paired.items()):
+        if not kani_runs:
+            break
+        if key not in krows:
+            bad.append('%s: no row for %s in the Kani runs that count' % key)
+            continue
+        run, r = krows[key]
+        if r.get('text') != 'tree %s' % tree:
+            bad.append('%s: its row for %s in %s is on %r; the crate is tree %s' % (key + (run, r.get('text'), tree)))
+        if r.get('evidence') != evidence(c):
+            bad.append('%s: its row for %s in %s is of other evidence than the control' % (key + (run,)))
+        if r.get('features', '') != f:
+            bad.append('%s: its row for %s in %s was run with the features %r, not %r'
+                       % (key + (run, r.get('features', ''), f)))
+        if r.get('verdict') != 'FAILED':
+            bad.append('%s: %s in %s is %s, not FAILED: the run does not show the harness seeing the edit'
+                       % (key + (run, r.get('verdict'))))
+        elif not r.get('failed', '').strip():
+            bad.append('%s: %s in %s is FAILED with no failed check named: a verifier that stopped (out of memory, '
+                       'say) is not the harness seeing the edit' % (key + (run,)))
+    for key in sorted(set(krows) - set(paired), key=str):
+        bad.append('%s: a row for %s in %s, and no live control pairs them' % (key + (krows[key][0],)))
     named, why = theorems(crate, script) if bind else (set(), None)
     if named is None:
         bad.append('statements.py --index does not read the crate: %s' % why)
@@ -380,7 +503,8 @@ def check(crate, script=None, bind=True):
             bad.append('%s: a theorem the index cites, and the place of no live control\'s recorded rejection' % name)
     live = sum(1 for c in cs if c.get('state') == 'live')
     print('--check: %d controls, %d live; crate %s (tree %s); runs %s: %s' % (
-        len(cs), live, crate, tree, ', '.join(runs) if bind else 'not read', 'clean' if not bad else '%d problems' % len(bad)))
+        len(cs), live, crate, tree, ', '.join(runs + kani_runs) if bind else 'not read',
+        'clean' if not bad else '%d problems' % len(bad)))
     for b in bad:
         print('  ' + b)
     return not bad
@@ -424,14 +548,36 @@ def where_fn():
     return beside('scan').where
 
 
+def bound_cut(rundir, cutdir, flag):
+    """The copies of the cut a run directory is of, [(control id, directory, evidence digest)], and the cut's first
+    line. Refused unless the cut names a digest for every copy and the run directory holds the cut's own copies.tsv."""
+    cut_text = open(cutdir + '/copies.tsv').read()
+    copies = [l.split('\t') for l in cut_text.split('\n') if l and not l.startswith('#')]
+    # each copy's evidence digest, as the cut wrote it: what the run ran. A cut that names none (one made before
+    # --cut wrote them, or by hand) is not judged: today's controls.toml is not what that run ran.
+    bare = [row[0] for row in copies if len(row) != 3 or not row[2]]
+    if bare:
+        sys.exit(flag + ': %s/copies.tsv names no evidence digest for %s: cut again (--cut writes them)'
+                 % (cutdir, ', '.join(bare[:5]) + (' ...' if len(bare) > 5 else '')))
+    copies = [tuple(row) for row in copies]
+    # the run must be of this cut. Verus's output names no source, so the run says it: the runner copies the cut's
+    # copies.tsv (the tree, and each copy's evidence digest) into the run directory before it runs, and a run
+    # directory that holds none, or another's, is refused. Without this, a run of an earlier cut with the same
+    # control ids would be judged under this cut's tree and digests, its places named in this cut's source.
+    try:
+        ran = open(rundir + '/copies.tsv').read()
+    except OSError:
+        sys.exit(flag + ': %s holds no copies.tsv: the run does not say which cut it ran (the runner copies the '
+                 'cut\'s copies.tsv into the run directory before it runs)' % rundir)
+    if ran != cut_text:
+        sys.exit(flag + ': %s/copies.tsv is not %s/copies.tsv: the run is of another cut' % (rundir, cutdir))
+    return copies, cut_text.split('\n', 1)[0]
+
+
 def judge(rundir, cutdir, crate, run_id, rejudge=None, rlimit=None, seed=None):
     where = where_fn()
     cs = {c['id']: c for c in load_file()}
-    copies = [l.rstrip('\n').split('\t') for l in open(cutdir + '/copies.tsv') if not l.startswith('#')]
-    # each copy's evidence digest, as the cut wrote it: what the run ran (a cut that names none: the file's now)
-    cut_digests = all(len(row) == 3 for row in copies)
-    copies = [(row[0], row[1], row[2] if cut_digests else evidence(cs[row[0]]) if row[0] in cs else '') for row in copies]
-    head = open(cutdir + '/copies.tsv').readline()
+    copies, head = bound_cut(rundir, cutdir, '--judge')
     cut_tree = head.rsplit(' tree ', 1)[1].strip() if ' tree ' in head else '?'
     # a run names only what it was on: the crate's tree (copies.tsv's header, the cut: observed), the verifier's
     # version (every copy's own JSON: observed) and the flags the run was given (stated: Verus writes neither)
@@ -532,8 +678,7 @@ def judge(rundir, cutdir, crate, run_id, rejudge=None, rlimit=None, seed=None):
     with open(outp, 'w') as w:
         w.write(header % run_id + '\n')
         w.write('\n'.join(run_info) + '\n')
-        w.write('# evidence: the sha256 of each control\'s evidence text (controls.py), %s\n' % (
-            'as the cut wrote it' if cut_digests else 'from controls.toml when judged: the cut names none'))
+        w.write('# evidence: the sha256 of each control\'s evidence text (controls.py), as the cut wrote it\n')
         w.write(COST + '\n')
         w.write('\t'.join(COLUMNS) + '\n')
         for cid, k, v, a, b, p, co, n in lines:
@@ -546,6 +691,74 @@ def judge(rundir, cutdir, crate, run_id, rejudge=None, rlimit=None, seed=None):
     for cid, msg in unknown:
         print('  %s: a place whose message names the resource limit but is not its message: %s' % (cid, msg))
     return not fails
+
+
+def judge_kani(rundir, cutdir, run_id):
+    """Reads a Kani run of the cut's copies into results/<run_id>.tsv: for each live control that names Kani
+    harnesses, and each harness, the last verdict Kani printed in RUNDIR/<dir>/kani/<harness file> (kani_log).
+    FAILED with a failed check named is the harness seeing the edit; SUCCESSFUL, no verdict, or no file is said as
+    it is and binds nothing. FAILED with no failed check is not_judged: Kani says FAILED when the verifier stops
+    with no result for any property (CBMC out of memory, say), which is not a check seeing the edit. A run the
+    runner did not see end by an exit of its own (its last line `# kani_controls.py: exit N`: stopped past --time,
+    killed by a signal, or no such line) is interrupted, whatever it printed before. A control whose evidence digest
+    is not the one the cut wrote is refused: its pairing (the harnesses, their features) is read from controls.toml,
+    and one changed after the cut is not what ran."""
+    cs = {c['id']: c for c in load_file()}
+    copies, head = bound_cut(rundir, cutdir, '--judge-kani')
+    cut_tree = head.rsplit(' tree ', 1)[1].strip() if ' tree ' in head else '?'
+    version = rundir + '/KANI-VERSION.txt'
+    said = open(version, encoding='utf-8', errors='replace').readline().strip() if os.path.isfile(version) else ''
+    if not run_id:
+        n = [int(m.group(1)) for f in os.listdir(HERE + '/results') for m in [re.match(r'^kani-(\d+)\.tsv$', f)] if m]
+        run_id = 'kani-%d' % (max(n, default=0) + 1)
+    outp = HERE + '/results/%s.tsv' % run_id
+    if os.path.exists(outp):
+        sys.exit('--judge-kani: %s exists; refused (nothing is overwritten)' % outp)
+    changed = [cid for cid, _, control in copies
+               if cs.get(cid) and cs[cid].get('state') == 'live' and kani_pairs(cs[cid]) and evidence(cs[cid]) != control]
+    if changed:
+        sys.exit('--judge-kani: %s changed after the cut (its evidence digest is not the one copies.tsv names): its '
+                 'pairing now is not what ran; nothing written' % ', '.join(changed[:5] + (['...'] if len(changed) > 5 else [])))
+    lines = []
+    for cid, d, control in copies:
+        c = cs.get(cid)
+        for harness, features in (kani_pairs(c) or []) if c and c.get('state') == 'live' else []:
+            log = rundir + '/' + d + '/kani/' + kani_log(harness)
+            if not os.path.isfile(log):
+                lines.append((cid, control, harness, features, 'not_run', ''))
+                continue
+            text = open(log, encoding='utf-8', errors='replace').read()
+            verdicts = re.findall(r'VERIFICATION:- (\w+)', text)
+            failed = re.search(r'(?m)^Failed Checks: (.*)$', text)
+            checks = re.sub(r'\s+', ' ', failed.group(1)).strip()[:140] if failed else ''
+            verdict = verdicts[-1] if verdicts else 'no_verdict'
+            ends = re.findall(r'(?m)^# kani_controls\.py: (.*)$', text)
+            if not ends or not re.fullmatch(r'exit \d+', ends[-1]):
+                verdict = 'interrupted'
+            lines.append((cid, control, harness, features, 'not_judged' if verdict == 'FAILED' and not checks
+                          else verdict, checks))
+    if not lines:
+        sys.exit('--judge-kani: no live control of the cut names a Kani harness; nothing written')
+    with open(outp, 'w') as w:
+        w.write('# run %s; tree %s; verifier Kani %s\n' % (
+            run_id, cut_tree, (said + ' (KANI-VERSION.txt in the run directory, as written)') if said
+            else 'unknown: the run directory holds no KANI-VERSION.txt'))
+        w.write('# evidence: the sha256 of each control\'s evidence text (controls.py), as the cut wrote it\n')
+        w.write('# verdict: the last verdict Kani printed for the harness on the control\'s copy; FAILED is the '
+                'harness seeing the edit, and is written only with a failed check named (not_judged otherwise), of a run that '
+                'ended by an exit of its own (interrupted otherwise)\n')
+        w.write('\t'.join(KANI_COLUMNS) + '\n')
+        for cid, control, harness, features, verdict, failed in lines:
+            w.write('\t'.join([cid, 'tree %s' % cut_tree, control, harness, features, verdict, failed]) + '\n')
+    import collections
+    print('--judge-kani: %s: %s' % (outp, dict(collections.Counter(l[4] for l in lines))))
+    for cid, _, harness, _, verdict, _ in lines:
+        if verdict != 'FAILED':
+            print('  %s: %s: %s' % (cid, harness, verdict))
+    if any(l[4] == 'interrupted' for l in lines):
+        print('  interrupted: the runner did not see the run end by an exit of its own (past --time, a signal, or no '
+              'end line); run the pairing again in a fresh run directory, with a longer --time or more --memory')
+    return all(l[4] == 'FAILED' for l in lines)
 
 
 def places_of(cell):
@@ -677,13 +890,15 @@ def main(a):
     if '--judge' in a:
         sys.exit(0 if judge(opt('--judge'), opt('--cut-dir'), crate, opt('--run-id'), opt('--rejudge'),
                             opt('--rlimit'), opt('--seed')) else 1)
+    if '--judge-kani' in a:
+        sys.exit(0 if judge_kani(opt('--judge-kani'), opt('--cut-dir'), opt('--run-id')) else 1)
     if '--confirm' in a:
         return confirm(opt('--confirm'))
     if '--format' in a:
         return format_file()
     if '--digests' in a:
         doc = load_doc()
-        json.dump({'runs': doc.get('runs'), 'control': [
+        json.dump({'runs': doc.get('runs'), 'kani_runs': doc.get('kani_runs', []), 'control': [
             {'id': c.get('id'), 'state': c.get('state'), 'fail_in': c.get('fail_in', []),
              'confirmed': field(c, 'confirmed'), 'digest': digest(c)} for c in doc.get('control', [])]}, sys.stdout)
         return

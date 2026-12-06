@@ -382,5 +382,6 @@ mod proofs {
             assert!(first <= u64::from(a) && u64::from(a) <= last);
             assert!(a != reserved[i]);
         }
+        kani::cover!(true);
     }
 }

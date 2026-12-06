@@ -2038,7 +2038,9 @@ impl KernelConfig {
             // answers its question. The kernel's reader reads it again with
             // the code cleared, for the question alone: the question is
             // consumed, so it does not hold its slot until it expires, and
-            // no address is offered.
+            // no address is offered. A failed reply the reader does not read
+            // with the code cleared either (a record cut short, say) is
+            // offered to no table, and its question waits out its window.
             dnsa::Answer::Unread(dnsa::Unread::Failed) => {
                 said.unread = Some(dnsa::Unread::Failed);
                 let mut cleared = datagram.to_vec();
@@ -2058,7 +2060,8 @@ impl KernelConfig {
                 return said;
             }
         };
-        said.cut = given.more || given.chain_cut;
+        // Of a failed reply no address is considered, so none is cut.
+        said.cut = said.unread.is_none() && (given.more || given.chain_cut);
         // The floor first, applied here: `answer::answer` does not floor, so
         // this call is what keeps an address of the plane or of the plan's own
         // block out of a box's DNS table, wherever the plan lies. For a plan
@@ -5014,6 +5017,179 @@ mod tests {
             ),
             "the question is gone"
         );
+    }
+
+    /// A failed reply the reader cannot read even with its code cleared is
+    /// offered to no table: its question is still there for a later reply.
+    #[test]
+    fn a_failed_reply_that_does_not_parse_leaves_its_question() {
+        let (config, row) = one_naming_row(&["example.org"]);
+        let from = SocketAddrV4::new(subnet().dns_server(), 53);
+        let now = netcore::time::Instant { ms: 1 };
+        let answer = crate::net::dns_pins::tests::dns_response(
+            "example.org.",
+            &[Ipv4Addr::new(203, 0, 113, 30)],
+        );
+        let mut cut_short = answer.clone();
+        cut_short[3] |= 2;
+        cut_short.truncate(answer.len() - 2);
+        assert!(
+            config
+                .record_question(
+                    row.octets(),
+                    false,
+                    subnet().dns_server().octets(),
+                    "example.org",
+                    0x522a,
+                    40000,
+                    now,
+                )
+                .is_some(),
+            "the question is asked"
+        );
+        let said = config.record_answer_said(from, row.octets(), 40000, &cut_short, now);
+        assert_eq!(said.unread, Some(dnsa::Unread::Failed));
+        assert!(said.taken.is_empty() && !said.cut);
+        assert!(
+            matches!(
+                config
+                    .record_answer(from, row.octets(), 40000, &answer, now)
+                    .as_slice(),
+                [Answer::Fates(fates, _)] if fates.len() == 1
+            ),
+            "the question was still held"
+        );
+    }
+
+    /// The same at the node's address, where a reply is offered to the node's
+    /// DNS table and to the cohort's: a failed reply frees the question it
+    /// answers in each and admits nothing in either.
+    #[test]
+    fn a_failed_reply_at_the_nodes_address_frees_its_question_in_either_table() {
+        let mut config = KernelConfig::new(subnet()).unwrap();
+        let naming = EgressPolicy {
+            allow_subnets: Some(Vec::new()),
+            allow_dns_hosts: Some(strings(&["example.org"])),
+            allow_protocols: None,
+            deny_subnets: None,
+        };
+        config.keep_member(
+            SessionId::from_bytes([0x74; 16]),
+            &MemberFacts {
+                policy: Some(&naming),
+                laned: false,
+            },
+            Some(1),
+        );
+        config.adopt_baseline(true, std::iter::empty(), strings(&["cache.example"]), &[]);
+        let node = Ipv4Addr::from(config.config.sources.plan().node()).octets();
+        let resolver = subnet().dns_server().octets();
+        let from = SocketAddrV4::new(subnet().dns_server(), 53);
+        let then = netcore::time::Instant { ms: 1 };
+        assert!(
+            config
+                .record_question(node, false, resolver, "cache.example", 7, 40000, then)
+                .is_some(),
+            "the node asks its own name"
+        );
+        assert!(
+            config
+                .record_question(node, true, resolver, "example.org", 0x522a, 40001, then)
+                .is_some(),
+            "the cohort asks its member's name"
+        );
+        let answered_at = Ipv4Addr::new(203, 0, 113, 30);
+        let failed = |mut reply: Vec<u8>| {
+            reply[3] |= 2;
+            reply
+        };
+        let later = netcore::time::Instant { ms: 3 };
+        let asked = |config: &KernelConfig| {
+            let node = config.node_tables.tables.lock().unwrap();
+            let cohort = config.cohort_pins.tables.lock().unwrap();
+            (
+                node.pins.asked_live(0, 7, 40000, later),
+                cohort.asked_live(0, 0x522a, 40001, later),
+            )
+        };
+        assert_eq!(asked(&config), (true, true));
+
+        let to_the_cohort = failed(crate::net::dns_pins::tests::dns_response(
+            "example.org.",
+            &[answered_at],
+        ));
+        let said = config.record_answer_said(from, node, 40001, &to_the_cohort, then);
+        assert_eq!(said.unread, Some(dnsa::Unread::Failed));
+        assert!(
+            matches!(
+                said.taken.as_slice(),
+                [Taken {
+                    whose: Whose::Cohort,
+                    answer: Answer::Fates(fates, _),
+                    ..
+                }] if fates.is_empty()
+            ),
+            "the cohort's question is consumed and no address offered"
+        );
+        assert_eq!(asked(&config), (true, false), "the node's is as it was");
+
+        let to_the_node = failed(crate::net::dns_pins::tests::dns_response_with(
+            7,
+            "cache.example.",
+            &[answered_at],
+        ));
+        let said = config.record_answer_said(from, node, 40000, &to_the_node, then);
+        assert_eq!(said.unread, Some(dnsa::Unread::Failed));
+        assert!(
+            matches!(
+                said.taken.as_slice(),
+                [Taken {
+                    whose: Whose::Node,
+                    answer: Answer::Fates(fates, _),
+                    ..
+                }] if fates.is_empty()
+            ),
+            "the node's question is consumed and no address offered"
+        );
+        assert_eq!(asked(&config), (false, false));
+
+        let admitted = u32::from(answered_at);
+        assert!(
+            !config
+                .node_tables
+                .tables
+                .lock()
+                .unwrap()
+                .pins
+                .admitted_live(admitted, later)
+        );
+        assert!(
+            !config
+                .cohort_pins
+                .tables
+                .lock()
+                .unwrap()
+                .admitted_live(admitted, later)
+        );
+    }
+
+    /// A reply with more addresses than the kernel's reader keeps is said to
+    /// be cut; a failed one, of which no address is considered, is not.
+    #[test]
+    fn a_reply_is_said_to_be_cut_only_when_its_addresses_are_considered() {
+        let (config, row) = one_naming_row(&["example.org"]);
+        let from = SocketAddrV4::new(subnet().dns_server(), 53);
+        let now = netcore::time::Instant { ms: 1 };
+        let many: Vec<Ipv4Addr> = (0..33).map(|i| Ipv4Addr::new(203, 0, 113, i)).collect();
+        let whole = crate::net::dns_pins::tests::dns_response("example.org.", &many);
+        let few = crate::net::dns_pins::tests::dns_response("example.org.", &many[..32]);
+        let mut failed = whole.clone();
+        failed[3] |= 3;
+        let said =
+            |datagram: &[u8]| config.record_answer_said(from, row.octets(), 40000, datagram, now);
+        assert!(said(&whole).cut, "33 addresses are one past what is kept");
+        assert!(!said(&few).cut);
+        assert!(!said(&failed).cut);
     }
 
     /// A frame toward a row the configuration holds and has no tables for is
