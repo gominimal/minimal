@@ -1264,12 +1264,17 @@ fn expand_entry(
     // BOX-244, BCLI-088: the facts that decide whether a loadout's service
     // fits the box are the creation's, so the render shows what a creation
     // does. The network mode is the one a creation would settle on.
-    let early_mode: boxes::NetworkMode = match overrides.network {
-        Some(flag) => flag.into(),
-        None if box_type == boxes::TASK_BOX_TYPE => crate::cli::default_network_mode().into(),
-        None => super::box_verbs::project_egress(&root, Some(&entry.name))?
+    let session_egress = if box_type == boxes::TASK_BOX_TYPE {
+        None
+    } else {
+        Some(super::box_verbs::project_egress(&root, Some(&entry.name))?)
+    };
+    let early_mode: boxes::NetworkMode = match (overrides.network, &session_egress) {
+        (Some(flag), _) => flag.into(),
+        (None, Some(egress)) => egress
             .mode
             .unwrap_or_else(|| crate::cli::default_network_mode().into()),
+        (None, None) => crate::cli::default_network_mode().into(),
     };
     let selected = crate::SelectedLoadouts {
         loadouts: active.loadouts,
@@ -1290,6 +1295,19 @@ fn expand_entry(
         None,
         super::box_verbs::selected_need_native_store(&selected),
     );
+    // BEP-104: the GitHub service of the box's own `uses` gives a grant only
+    // where the creation would, so the render shows what a creation does.
+    let service_facts = match &session_egress {
+        Some(egress) => super::box_verbs::with_github_sign_in(
+            service_facts,
+            &egress.uses,
+            &bep::signin::HostKeychain,
+        ),
+        None => mfile::expand::ServiceFacts {
+            github_grant: false,
+            ..service_facts
+        },
+    };
     let selected = crate::SelectedLoadouts {
         service_facts,
         ..selected
