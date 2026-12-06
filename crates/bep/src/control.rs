@@ -52,6 +52,17 @@
 //! is port 443. The registration goes into the [`crate::boxes::Boxes`] registry that the
 //! redeemer reads at each request.
 //!
+//! A box registration also goes into a file beside the socket,
+//! [`box_registrations_path`], before the proxy replies, and a `forget_box`
+//! takes it out. The file holds one JSON object for each box, a line each,
+//! in the form of the `register_box` request. It has the client key
+//! file's mode, ownership check and write by rename. The next bind restores
+//! every registration in it as held: a held registration decides no
+//! request. The `live_boxes` list below registers each held box it names
+//! and drops the rest, since a box it leaves out ended while the proxy was
+//! down. A box created before a restart so keeps its declared egress after
+//! it, with no new `register_box` (#4077).
+//!
 //! The operator's `bep --rotate-signing` asks the serving proxy for a new
 //! signing CA under the unchanged root and key identifier (BEP-061). The
 //! reply names the fingerprint of the signing CA it replaced and of the one
@@ -184,7 +195,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::audit::{Decision, Kind, LogReader, Mapping, Outcome, ReadBatch};
-use crate::boxes::{BoxRegistry, Boxes, Stance};
+use crate::boxes::{BoxEgress, BoxRegistry, Boxes, Stance};
 use crate::ca::{Ca, CaError, CaKey};
 use crate::handle::{self, ClientKeys, parse_authority};
 use crate::listener::bind_owner_only;
@@ -279,7 +290,16 @@ pub enum LiveBoxesRequest {
 
 /// Frees the keys of the boxes that ended with no `forget_box`: each box
 /// that `keys` held at its restore and that `box_ids` leaves out.
-fn live_boxes(box_ids: &[String], registry: &RwLock<ClientKeys>, keys: &KeyFile) -> Reply {
+///
+/// It also registers each box restored from [`box_registrations_path`] that
+/// `box_ids` names, and drops every other restored box (#4077).
+fn live_boxes(
+    box_ids: &[String],
+    registry: &RwLock<ClientKeys>,
+    keys: &KeyFile,
+    boxes: &Boxes,
+    box_file: &BoxFile,
+) -> Reply {
     let Some(live) = box_ids
         .iter()
         .map(|id| normalise_box_id(id))
@@ -287,6 +307,7 @@ fn live_boxes(box_ids: &[String], registry: &RwLock<ClientKeys>, keys: &KeyFile)
     else {
         return Reply::refused("a box id is not 32 hex digits");
     };
+    box_file.confirm(&live, boxes);
     match keys.reconcile(&live, registry) {
         Ok(_) => Reply::done(),
         Err(error) => Reply::refused(error),
@@ -667,6 +688,15 @@ fn normalise_box_id(text: &str) -> Option<String> {
 pub fn client_keys_path(control: &Path) -> PathBuf {
     let mut name = control.as_os_str().to_owned();
     name.push(".client-keys");
+    PathBuf::from(name)
+}
+
+/// The file that keeps the box registrations of the control socket at
+/// `control`: the socket path with `.boxes` added.
+#[must_use]
+pub fn box_registrations_path(control: &Path) -> PathBuf {
+    let mut name = control.as_os_str().to_owned();
+    name.push(".boxes");
     PathBuf::from(name)
 }
 
@@ -1196,53 +1226,14 @@ impl KeyFile {
         }
     }
 
-    /// Opens the file for reading, without following a symlink, and checks
-    /// the open handle: a regular file this user owns that no other user
-    /// can write. A missing file is `None`.
+    /// Opens the file for reading ([`open_kept`]). A missing file is
+    /// `None`.
     fn open(&self) -> io::Result<Option<std::fs::File>> {
-        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&self.path)
-        {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        let meta = file.metadata()?;
-        // SAFETY: geteuid reads the caller's effective uid. It has no side
-        // effects and cannot fail.
-        let own = unsafe { libc::geteuid() };
-        if !meta.is_file() || meta.uid() != own || meta.mode() & 0o022 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "{} must be a file that belongs to this user and is writable by this user only",
-                    self.path.display()
-                ),
-            ));
-        }
-        Ok(Some(file))
+        open_kept(&self.path)
     }
 
-    /// Writes `entries` to a new file at mode `0600`, syncs it, and renames
-    /// it over the file, so a crash leaves the old list or the new one.
+    /// Writes `entries` over the file ([`write_kept`]).
     fn write(&self, entries: &[Entry]) -> io::Result<()> {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut name = self.path.as_os_str().to_owned();
-        name.push(".new");
-        let staged = PathBuf::from(name);
-        match std::fs::remove_file(&staged) {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
-            _ => {}
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&staged)?;
         let mut text = String::new();
         for entry in entries {
             text.push_str(&entry.key);
@@ -1257,14 +1248,209 @@ impl KeyFile {
             }
             text.push('\n');
         }
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&staged, &self.path)?;
-        if let Some(dir) = self.path.parent() {
-            std::fs::File::open(dir)?.sync_all()?;
+        write_kept(&self.path, &text)
+    }
+}
+
+/// Opens the file at `path` for reading, without following a symlink, and
+/// checks the open handle: a regular file this user owns that no other user
+/// can write. A missing file is `None`.
+fn open_kept(path: &Path) -> io::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let meta = file.metadata()?;
+    // SAFETY: geteuid reads the caller's effective uid. It has no side
+    // effects and cannot fail.
+    let own = unsafe { libc::geteuid() };
+    if !meta.is_file() || meta.uid() != own || meta.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} must be a file that belongs to this user and is writable by this user only",
+                path.display()
+            ),
+        ));
+    }
+    Ok(Some(file))
+}
+
+/// Writes `text` to a new file at mode `0600`, syncs it, and renames it
+/// over the file at `path`, so a crash leaves the old text or the new one.
+fn write_kept(path: &Path, text: &str) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut name = path.as_os_str().to_owned();
+    name.push(".new");
+    let staged = PathBuf::from(name);
+    match std::fs::remove_file(&staged) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+        _ => {}
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&staged)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&staged, path)?;
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// One line of the box registrations file: a box's registration, in the
+/// form of the `register_box` request.
+#[derive(Debug, Serialize, Deserialize)]
+struct KeptBox {
+    box_id: String,
+    egress: Vec<String>,
+    stance: Stance,
+}
+
+/// The box registrations file, [`box_registrations_path`]. Its lock orders
+/// each change to the box registry with its file write, so the last write
+/// holds the newest registrations.
+#[derive(Debug)]
+struct BoxFile {
+    path: PathBuf,
+    order: Mutex<()>,
+}
+
+impl BoxFile {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            order: Mutex::new(()),
         }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.order.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Holds every registration in the file in `boxes` ([`Boxes::restore`])
+    /// and returns how many. A missing file holds none. A line that is not
+    /// a registration is skipped with a warning.
+    fn restore(&self, boxes: &Boxes) -> io::Result<usize> {
+        let _order = self.lock();
+        let Some(mut file) = open_kept(&self.path)? else {
+            return Ok(0);
+        };
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        let mut restored = 0;
+        for (number, line) in text.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let parsed = serde_json::from_str::<KeptBox>(line).ok().and_then(|kept| {
+                let box_id = normalise_box_id(&kept.box_id)?;
+                let egress = kept
+                    .egress
+                    .iter()
+                    .map(|a| parse_egress(a))
+                    .collect::<Option<Vec<_>>>()?;
+                Some((box_id, egress, kept.stance))
+            });
+            let Some((box_id, egress, stance)) = parsed else {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    line = number + 1,
+                    "skipped a box registration that does not parse"
+                );
+                continue;
+            };
+            boxes.restore(&box_id, egress, stance);
+            restored += 1;
+        }
+        Ok(restored)
+    }
+
+    /// Keeps the registration of `box_id`, then registers it in `boxes`. A
+    /// registration the file did not take is not registered.
+    fn register(
+        &self,
+        boxes: &Boxes,
+        box_id: &str,
+        egress: Vec<Authority<String>>,
+        stance: Stance,
+    ) -> io::Result<()> {
+        let _order = self.lock();
+        let mut next = boxes.kept();
+        next.retain(|(id, _)| id != box_id);
+        next.push((
+            box_id.to_owned(),
+            BoxEgress {
+                egress: egress.clone(),
+                stance,
+            },
+        ));
+        self.write(&next)?;
+        boxes.register(box_id, egress, stance);
         Ok(())
+    }
+
+    /// Forgets `box_id` in `boxes`, then writes the file. The forget takes
+    /// effect in memory first, so a failed write leaves the box only in the
+    /// file, until the `live_boxes` list of the next start drops it.
+    fn forget(&self, boxes: &Boxes, box_id: &str) {
+        let _order = self.lock();
+        if !boxes.forget(box_id) {
+            return;
+        }
+        if let Err(err) = self.write(&boxes.kept()) {
+            tracing::error!(path = %self.path.display(), %err, "did not record the end of a box registration");
+        }
+    }
+
+    /// Registers each restored box that `live` names, drops the rest
+    /// ([`Boxes::confirm`]), and writes the file when it dropped one.
+    fn confirm(&self, live: &BTreeSet<String>, boxes: &Boxes) {
+        let _order = self.lock();
+        let (registered, dropped) = boxes.confirm(live);
+        if registered + dropped > 0 {
+            tracing::info!(
+                registered,
+                dropped,
+                "registered the restored boxes that the live box list names"
+            );
+        }
+        if dropped == 0 {
+            return;
+        }
+        if let Err(err) = self.write(&boxes.kept()) {
+            tracing::error!(path = %self.path.display(), %err, "did not record the dropped box registrations");
+        }
+    }
+
+    /// Writes `kept` over the file ([`write_kept`]).
+    fn write(&self, kept: &[(String, BoxEgress)]) -> io::Result<()> {
+        let mut text = String::new();
+        for (box_id, registration) in kept {
+            let line = KeptBox {
+                box_id: box_id.clone(),
+                egress: registration
+                    .egress
+                    .iter()
+                    .map(|a| format!("{}:{}", a.host, a.port))
+                    .collect(),
+                stance: registration.stance,
+            };
+            text.push_str(&serde_json::to_string(&line).map_err(io::Error::other)?);
+            text.push('\n');
+        }
+        write_kept(&self.path, &text)
     }
 }
 
@@ -1282,19 +1468,33 @@ pub fn handle_line(line: &str, registry: &RwLock<ClientKeys>, boxes: &Boxes) -> 
     {
         return Reply::refused("this handler keeps no revocation and writes no record");
     }
-    handle_request(line, registry, boxes, &Revocations::default(), None, None)
+    handle_request(
+        line,
+        registry,
+        boxes,
+        &Revocations::default(),
+        None,
+        None,
+        None,
+    )
 }
 
 impl Records {
     /// Does one request line against these records.
     #[must_use]
     pub fn handle(&self, line: &str) -> Reply {
-        self.handle_keeping(line, None)
+        self.handle_keeping(line, None, None)
     }
 
     /// Does one request line against these records, and keeps each new
-    /// client key in `keys` before it is registered.
-    fn handle_keeping(&self, line: &str, keys: Option<&KeyFile>) -> Reply {
+    /// client key in `keys` and each box registration in `box_file` before
+    /// it is registered.
+    fn handle_keeping(
+        &self,
+        line: &str,
+        keys: Option<&KeyFile>,
+        box_file: Option<&BoxFile>,
+    ) -> Reply {
         handle_request(
             line,
             &self.registry,
@@ -1302,6 +1502,7 @@ impl Records {
             &self.revocations,
             self.audit.as_deref(),
             keys,
+            box_file,
         )
     }
 }
@@ -1345,8 +1546,8 @@ fn parse_key(key: &str) -> Result<Entry, Reply> {
     Entry::parse(key, unix_now()).ok_or_else(|| Reply::refused("the key is not a P-256 public key"))
 }
 
-/// Does one request line, and keeps each new client key in `keys` before
-/// it is registered.
+/// Does one request line, and keeps each new client key in `keys` and each
+/// box registration in `box_file` before it is registered.
 fn handle_request(
     line: &str,
     registry: &RwLock<ClientKeys>,
@@ -1354,6 +1555,7 @@ fn handle_request(
     revocations: &Revocations,
     audit: Option<&dyn AuditWriter>,
     keys: Option<&KeyFile>,
+    box_file: Option<&BoxFile>,
 ) -> Reply {
     let request: Request = match serde_json::from_str(line) {
         Ok(request) => request,
@@ -1449,14 +1651,29 @@ fn handle_request(
             else {
                 return Reply::refused("an egress authority is not `host` or `host:port`");
             };
-            boxes.register(&box_id, egress, stance);
+            match box_file {
+                Some(box_file) => {
+                    // Kept before it is registered, so a box the proxy
+                    // registers is a box the next start restores.
+                    if let Err(err) = box_file.register(boxes, &box_id, egress, stance) {
+                        tracing::error!(path = %box_file.path.display(), %err, "did not keep a box registration");
+                        return Reply::refused(format!("the proxy did not record the box: {err}"));
+                    }
+                }
+                None => boxes.register(&box_id, egress, stance),
+            }
             Reply::done()
         }
         Request::ForgetBox { box_id } => {
             let Some(box_id) = normalise_box_id(&box_id) else {
                 return Reply::refused("the box id is not 32 hex digits");
             };
-            boxes.forget(&box_id);
+            match box_file {
+                Some(box_file) => box_file.forget(boxes, &box_id),
+                None => {
+                    boxes.forget(&box_id);
+                }
+            }
             // The box ended, so the keys it used are free for the bound, and
             // a retired key it was the last user of is revoked.
             if let Some(keys) = keys {
@@ -1516,6 +1733,7 @@ pub struct Control {
     inner: UnixListener,
     records: Records,
     keys: Arc<KeyFile>,
+    box_file: Arc<BoxFile>,
     rotation: Option<Rotation>,
     recertification: Option<Recertification>,
     audit_dir: Option<Arc<Path>>,
@@ -1534,14 +1752,15 @@ impl std::fmt::Debug for Control {
 
 impl Control {
     /// Binds the control socket at `path`, mode `0600` in a `0700`
-    /// directory, and restores into `registry` every client key that
-    /// [`client_keys_path`] keeps.
+    /// directory, restores into `registry` every client key that
+    /// [`client_keys_path`] keeps, and holds in `boxes` every box
+    /// registration that [`box_registrations_path`] keeps.
     ///
     /// # Errors
     ///
     /// The I/O error of the directory, the bind or the mode change, and of
-    /// the registrations file's read. A registrations file that another
-    /// user owns, or that other users can write, is a
+    /// the read of either registrations file. A registrations file that
+    /// another user owns, or that other users can write, is a
     /// [`io::ErrorKind::PermissionDenied`] error.
     pub fn bind(path: &Path, registry: Registry, boxes: BoxRegistry) -> io::Result<Self> {
         Self::bind_with_key_bound(path, registry, boxes, KeyBound::default())
@@ -1572,6 +1791,13 @@ impl Control {
             path = %keys.path.display(),
             "restored the client key registrations"
         );
+        let box_file = BoxFile::new(box_registrations_path(path));
+        let held = box_file.restore(&boxes)?;
+        tracing::info!(
+            held,
+            path = %box_file.path.display(),
+            "restored the box registrations, held until the live box list names them"
+        );
         Ok(Self {
             inner,
             records: Records {
@@ -1580,6 +1806,7 @@ impl Control {
                 ..Records::default()
             },
             keys: Arc::new(keys),
+            box_file: Arc::new(box_file),
             rotation: None,
             recertification: None,
             audit_dir: None,
@@ -1652,6 +1879,7 @@ impl Control {
                 stream,
                 self.records.clone(),
                 Arc::clone(&self.keys),
+                Arc::clone(&self.box_file),
                 self.rotation.clone(),
                 self.recertification.clone(),
                 self.audit_dir.clone(),
@@ -1674,6 +1902,7 @@ async fn serve(
     stream: UnixStream,
     records: Records,
     keys: Arc<KeyFile>,
+    box_file: Arc<BoxFile>,
     rotation: Option<Rotation>,
     recertification: Option<Recertification>,
     audit_dir: Option<Arc<Path>>,
@@ -1721,9 +1950,17 @@ async fn serve(
         } else if let Ok(RevocationsRequest::RevokedBoxIds) = serde_json::from_str(&line) {
             write_reply(&mut write, &records.revoked_box_ids()).await
         } else if let Ok(LiveBoxesRequest::LiveBoxes { box_ids }) = serde_json::from_str(&line) {
-            write_reply(&mut write, &live_boxes(&box_ids, &records.registry, &keys)).await
+            let reply = live_boxes(
+                &box_ids,
+                &records.registry,
+                &keys,
+                &records.boxes,
+                &box_file,
+            );
+            write_reply(&mut write, &reply).await
         } else {
-            write_reply(&mut write, &records.handle_keeping(&line, Some(&keys))).await
+            let reply = records.handle_keeping(&line, Some(&keys), Some(&box_file));
+            write_reply(&mut write, &reply).await
         };
         if written.is_err() {
             return;
@@ -2521,6 +2758,10 @@ mod tests {
             ..KeyFile::new(keys.path.clone())
         };
         let restored = RwLock::new(ClientKeys::new());
+        let (boxes, box_file) = (
+            Boxes::new(),
+            BoxFile::new(dir.path().join("control.sock.boxes")),
+        );
         assert_eq!(restarted.restore(&restored, 50).unwrap(), 3);
         assert_eq!(held(&restored), [true, true, true, false]);
         let error = restarted
@@ -2534,7 +2775,7 @@ mod tests {
             RUNNING.to_uppercase()
         );
         let LiveBoxesRequest::LiveBoxes { box_ids } = serde_json::from_str(&line).unwrap();
-        let reply = live_boxes(&box_ids, &restored, &restarted);
+        let reply = live_boxes(&box_ids, &restored, &restarted, &boxes, &box_file);
         assert!(reply.ok, "{reply:?}");
         // The retired key is revoked, and the stranded box frees its key.
         assert_eq!(held(&restored), [false, true, true, false]);
@@ -2561,14 +2802,20 @@ mod tests {
         restarted
             .register_for(entry(6), &restored, 80, false, Some(STRANDED))
             .unwrap();
-        let reply = live_boxes(&box_ids, &restored, &restarted);
+        let reply = live_boxes(&box_ids, &restored, &restarted, &boxes, &box_file);
         assert!(reply.ok, "{reply:?}");
         let file = std::fs::read_to_string(&keys.path).unwrap();
         assert!(file.contains(&format!("boxes={STRANDED}")), "{file}");
         assert!(file.contains(&format!("boxes={RUNNING}")), "{file}");
 
         // A list with an id that is not a box id is refused.
-        let reply = live_boxes(&["not-a-box".to_owned()], &restored, &restarted);
+        let reply = live_boxes(
+            &["not-a-box".to_owned()],
+            &restored,
+            &restarted,
+            &boxes,
+            &box_file,
+        );
         assert!(!reply.ok, "{reply:?}");
     }
 

@@ -4014,8 +4014,12 @@ fn proxy_revoked_box_ids(path: &std::path::Path) -> std::io::Result<Vec<String>>
 const LIVE_BOXES_WAIT: Duration = Duration::from_secs(10);
 
 impl BoxRegistry {
-    /// The id of every box this registry holds, a live row or a kept
-    /// creation, as 32 lowercase hex digits, each once.
+    /// The id of every box this registry holds, as 32 lowercase hex
+    /// digits, each once: a live row, a kept creation, a box with no row
+    /// that is kept until its destroy ([`KEPT_BOXES_FILE`]), and a `host_ip`
+    /// box that a live registration name answers or that holds a
+    /// credentialed lane until its destroy. The proxy keeps the
+    /// registration of each box in the list across its restart (#4077).
     pub fn live_box_ids(&self) -> Vec<String> {
         let mut ids: BTreeSet<String> = self
             .rows
@@ -4029,6 +4033,14 @@ impl BoxRegistry {
                 .all()
                 .map(|creation| box_id_hex(creation.id())),
         );
+        ids.extend(
+            self.kept_box_set()
+                .keys()
+                .map(|box_id| box_id_hex(box_id.to_bytes())),
+        );
+        let host_ip = self.host_ip_id_set();
+        ids.extend(host_ip.credentialed.iter().copied().map(box_id_hex));
+        ids.extend(host_ip.by_name.values().map(|named| box_id_hex(named.id)));
         ids.into_iter().collect()
     }
 
@@ -16235,6 +16247,41 @@ mod tests {
         assert_eq!(
             server.join().unwrap(),
             [serde_json::json!({"op": "live_boxes", "box_ids": expected})]
+        );
+    }
+
+    // #4077: the live box list also names the boxes with no row: a
+    // `host_ip` box from its registration until its destroy, a stopped
+    // grant box included, and a box kept for an in-VM create. The proxy
+    // drops the registration of each box the list leaves out, so a box
+    // destroyed while it was down is not named.
+    #[test]
+    fn live_boxes_names_host_ip_boxes_until_their_destroy() {
+        let registry = BoxRegistry::new(SUBNET);
+        let registered = registry
+            .register_host_ip_box_as("registered", [0x51; 16])
+            .expect("no record holds the id");
+        let stopped = registry
+            .register_host_ip_box_as("stopped", [0x52; 16])
+            .expect("no record holds the id");
+        let stopped = boxes::SessionId::from_bytes(stopped);
+        assert!(registry.admit_host_ip_box_with_lane(stopped, None, true));
+        assert!(registry.retire_host_ip_box(stopped, HostIpBoxEnd::Stopped));
+        let destroyed = registry
+            .register_host_ip_box_as("destroyed", [0x53; 16])
+            .expect("no record holds the id");
+        let destroyed = boxes::SessionId::from_bytes(destroyed);
+        assert!(registry.admit_host_ip_box_with_lane(destroyed, None, true));
+        assert!(registry.retire_host_ip_box(destroyed, HostIpBoxEnd::Destroyed));
+        registry.keep_minted_box(boxes::BoxId::from_bytes([0x54; 16]));
+
+        assert_eq!(
+            registry.live_box_ids(),
+            [
+                super::box_id_hex(registered),
+                "52".repeat(16),
+                "54".repeat(16)
+            ]
         );
     }
 
