@@ -5746,7 +5746,14 @@ mod end_to_end {
             .await
             .expect("a task/run request should be accepted");
         assert!(out.stdout.is_empty(), "stdout: {:?}", out.stdout);
-        assert_ne!(out.exit_status, Some(0));
+        // It exits 2, as the task-box path does for arguments it refuses, and
+        // says what was wrong with them, not that a process failed to spawn.
+        assert_eq!(out.exit_status, Some(2));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.starts_with("error: "), "{stderr}");
+        assert!(!stderr.starts_with("error: error:"), "{stderr}");
+        assert!(stderr.contains("--nope"), "{stderr}");
+        assert!(!stderr.contains("failed to spawn"), "{stderr}");
     }
 
     /// NET-131: a box created for a run ends when the run's command
@@ -7017,6 +7024,25 @@ fn an_exec_task_run_refuses_a_patch_outside_home() {
 }
 
 /// The exec-channel task run (a `min` that sends the task's arguments on the
+/// request, or a box that is not a task box) ends a task whose package files
+/// do not load with 3, as the task-box path does, and with an `error:` line
+/// that says why rather than that a process failed to spawn.
+#[tokio::test]
+async fn an_exec_task_run_whose_packages_do_not_load_ends_with_3() {
+    let (repo, _state, mut ctx) = crate::task_patches::fixture_ctx(
+        "[tasks.t]\npackages = [\"uroot\"]\nexec = \"/bbin/true\"\n",
+    );
+    let broken = repo.path().join("packages").join("broken");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(broken.join("build.ncl"), "{ name = \"broken\", ").unwrap();
+    let err = super::process::load_graph(&mut ctx).unwrap_err();
+    assert_eq!(super::bridge::spawn_failure_exit(&err), 3, "{err}");
+    let notice = super::bridge::no_start_notice(&err);
+    assert!(notice.starts_with("error: "), "{notice}");
+    assert!(!notice.contains("failed to spawn"), "{notice}");
+}
+
+/// An exec-channel task run (a `min` that sends the task's arguments on the
 /// request, or a box that is not a task box) ends a refused task with the
 /// task-box path's exit and `error:` line: 3 for a patch entry outside
 /// `~/`, 4 for no such task. Any other spawn failure still ends with 1 and

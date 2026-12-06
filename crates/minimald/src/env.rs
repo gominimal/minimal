@@ -3029,7 +3029,7 @@ fn start_dir_in_box(
 pub(crate) const EXIT_NOT_FOUND: u8 = 4;
 /// The code `min task run` exits with when it refuses the task's arguments
 /// or an interactive task.
-const EXIT_USAGE: u8 = 2;
+pub(crate) const EXIT_USAGE: u8 = 2;
 /// The code `min task run` exits with when `min` itself fails, before or
 /// around the task.
 const EXIT_MIN_FAILURE: u8 = 125;
