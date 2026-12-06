@@ -380,14 +380,14 @@ build-infra operator. Release manager.
     requirement: nothing runs one yet, and its guard is the first open
     question.
     tier:   T0
-    verify: cargo nextest run -p orchestrator a_test_sees_the_output_tree_read_only
+    verify: cargo nextest run -p op a_test_sees_the_output_tree_read_only
   - IF a test writes into the output tree THEN THE SYSTEM SHALL fail the
     test, and the captured outputs SHALL be the bytes they were before the
     test ran. This boundary is what makes leaving `tests` out of the key
     safe: a test that could change the output tree would give two outputs
     under one key.
     tier:   T0
-    verify: cargo nextest run -p orchestrator a_test_that_writes_the_output_tree_fails
+    verify: cargo nextest run -p op a_test_that_writes_the_output_tree_fails
 
 - **EPOCH-011** WHEN the system computes a subset key THE SYSTEM SHALL use
   the epoch of the spec key it subsets.
