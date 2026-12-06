@@ -1886,9 +1886,10 @@ fn exec_box_program(
     // SAFETY: `mark_fds_cloexec_from` is async-signal-safe, and the
     // descriptors it marks are this child's own copies.
     if let Err(e) = unsafe { mark_fds_cloexec_from(FIRST_UNHANDED_FD) } {
-        exit_child(
+        exit_child_hinted(
             "marking inherited descriptors close-on-exec",
             &e,
+            cloexec_walk_refusal_hint(&e),
             closure_report,
         );
     }
@@ -2126,8 +2127,9 @@ fn descriptor_number(name: &[u8]) -> Option<libc::c_int> {
 /// container runtime whose service sets `LimitNOFILE=infinity` gets
 /// `fs.nr_open`, which systemd raises to about 2^30, and a billion `fcntl`
 /// calls would hold the spawn for minutes before the exec. Failing names the
-/// problem; a walk that stopped at 2^20 would leave any descriptor above it
-/// open across the exec.
+/// problem: the line the box's launch fails with says the hard limit is above
+/// 2^20 and how to lower it ([`cloexec_walk_refusal_hint`]). A walk that
+/// stopped at 2^20 would leave any descriptor above it open across the exec.
 ///
 /// # Safety
 ///
@@ -2168,6 +2170,24 @@ unsafe fn mark_fds_cloexec_by_number_below(
         unsafe { mark_fd_cloexec(fd) }?;
     }
     Ok(())
+}
+
+/// What a failed [`mark_fds_cloexec_from`] most likely means, for the line
+/// the box's launch fails with: `None` for any error but the number walk's
+/// refusal. Nothing else the mark calls returns `EOVERFLOW`: a failed
+/// `close_range(2)` or `/proc/self/fd` read is fallen back from, and
+/// `fcntl`'s `F_GETFD` and `F_SETFD` do not return it.
+#[cfg(target_os = "linux")]
+fn cloexec_walk_refusal_hint(err: &std::io::Error) -> Option<&'static str> {
+    if err.raw_os_error() != Some(libc::EOVERFLOW) {
+        return None;
+    }
+    Some(
+        "the daemon's hard open-file limit is above 1048576, the bound of the descriptor walk \
+         used where neither close_range(2) nor /proc/self/fd is available; start the daemon \
+         with a hard open-file limit of at most 1048576 (LimitNOFILE=1048576 in its service \
+         unit, or ulimit -Hn 1048576 in the shell that starts it)",
+    )
 }
 
 /// Takes the credentials every box process execs with: sets `no_new_privs`,
@@ -10077,6 +10097,39 @@ mod inherited_fd_tests {
             Some(libc::EOVERFLOW),
             "a hard limit above the bound must fail the mark: {error}"
         );
+        assert!(
+            cloexec_walk_refusal_hint(&error).is_some(),
+            "the refusal the walk returns is the one the launch line explains: {error}"
+        );
+    }
+
+    /// The walk's refusal reaches the person with what it means and what to
+    /// do: the hard limit, the bound, and how to lower the limit. Any other
+    /// failure of the mark keeps its plain line.
+    #[test]
+    fn the_walk_refusal_carries_a_hint_and_other_errors_do_not() {
+        let hint = cloexec_walk_refusal_hint(&std::io::Error::from_raw_os_error(libc::EOVERFLOW))
+            .expect("the walk's refusal is explained");
+        for names in [
+            "hard open-file limit is above 1048576",
+            "close_range(2)",
+            "LimitNOFILE=1048576",
+        ] {
+            assert!(hint.contains(names), "the hint names {names:?}: {hint}");
+        }
+        assert!(
+            hint.contains(&(1u32 << 20).to_string()),
+            "the hint's number is the walk's bound, 2^20: {hint}"
+        );
+        // What `mark_fd_cloexec` and `mark_fds_cloexec_from` return
+        // otherwise: a refused `fcntl`, a negative first descriptor.
+        for errno in [libc::EPERM, libc::EBADF, libc::EMFILE] {
+            assert_eq!(
+                cloexec_walk_refusal_hint(&std::io::Error::from_raw_os_error(errno)),
+                None,
+                "errno {errno} is not the walk's refusal"
+            );
+        }
     }
 
     /// The control for [`a_hard_limit_above_the_walk_bound_fails_the_mark`]:
