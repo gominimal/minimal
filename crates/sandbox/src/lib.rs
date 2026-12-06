@@ -2962,15 +2962,22 @@ impl std::fmt::Debug for RunOptions {
 /// Sets the [`RunOptions`] on the command of one invocation. The command
 /// starts in `current_dir` when it is set. The command gets a stdin pipe when
 /// `stdin` still holds a slot, and the slot moves out to the caller. So only
-/// the first invocation of a run gets the slot, and the later ones get none:
-/// they read `/dev/null`.
+/// the first invocation of a run gets the slot. Every invocation without one
+/// reads `/dev/null`: the later invocations of a run, and the first as well
+/// when the run's caller gave no slot.
 ///
-/// A command whose stdin is left unset inherits the daemon's own descriptor
-/// 0, which is not the box's under any daemon: it may be the terminal the
-/// daemon was started from, and a box must not read it. Under a root daemon
-/// the launch would also offer it to the box uid with the streams it does own
+/// A command whose stdin is left unset inherits descriptor 0 of the process
+/// that runs the box, which is not the box's: under `minimald` it may be the
+/// terminal the daemon was started from, and under `mip` it is the terminal
+/// of the person who started `mip`, which a build or a nested task run in
+/// `mip`'s process has no use for. Under a root daemon the launch would also
+/// offer it to the box uid with the streams it does own
 /// (`give_stdio_to_box_user`). So every invocation's stdin is one this
-/// function chose, under an unprivileged daemon too.
+/// function chose, whatever process runs the box.
+///
+/// This covers `run_with_cancel` and the runs built on it. A command that its
+/// caller takes from `Sandbox::command` and spawns itself, as `mip run` does,
+/// keeps the stdin that caller sets, or inherits the caller's own.
 ///
 /// # Errors
 ///
@@ -6671,12 +6678,22 @@ ff02::2\tip6-allrouters
     const CWD_PROBE_C: &str = r#"
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 int main(int argc, char **argv) {
     char dir[4096];
     if (!getcwd(dir, sizeof dir)) return 2;
     printf("cwd:%s\n", dir);
     fflush(stdout);
+    if (argc > 1 && strcmp(argv[1], "fd0") == 0) {
+        struct stat st;
+        if (fstat(0, &st) != 0) printf("fd0:closed\n");
+        else if (S_ISCHR(st.st_mode))
+            printf("fd0:chr:%u:%u\n", major(st.st_rdev), minor(st.st_rdev));
+        else if (S_ISFIFO(st.st_mode)) printf("fd0:fifo\n");
+        else printf("fd0:other\n");
+    }
     if (argc > 1 && strcmp(argv[1], "stdin") == 0) {
         char buf[4096];
         ssize_t n;
@@ -6933,6 +6950,133 @@ int main(int argc, char **argv) {
             1,
             "no invocation starts after the refused one"
         );
+    }
+
+    /// Set for the child test that
+    /// `a_run_without_a_slot_gives_its_first_invocation_dev_null` starts with a
+    /// held pipe as its stdin.
+    #[cfg(target_os = "linux")]
+    const SLOTLESS_RUN_CHILD: &str = "SANDBOX_TEST_SLOTLESS_RUN_CHILD";
+
+    /// A run whose caller gives no stdin slot gives its first invocation
+    /// `/dev/null` as stdin, not the stdin of the process that runs the box.
+    /// The run happens in a child test whose stdin is a pipe that this test
+    /// holds open, so a box that inherited it would see a pipe: the check
+    /// tells the two apart whatever this test's own stdin is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_without_a_slot_gives_its_first_invocation_dev_null() {
+        let exe = std::env::current_exe().expect("the test binary's path");
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "tests::slotless_run_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(SLOTLESS_RUN_CHILD, "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("starting the child test");
+        // Held open and never written until the child is done.
+        let held = child.stdin.take();
+        let out = child
+            .wait_with_output()
+            .expect("waiting for the child test");
+        drop(held);
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "the child test failed: {said}");
+        if said.contains("slotless-run-child: skipping") {
+            eprintln!("skipping a_run_without_a_slot_gives_its_first_invocation_dev_null: {said}");
+            return;
+        }
+        assert!(
+            said.contains("slotless-run-child: checked"),
+            "the child test ran no check: {said}"
+        );
+    }
+
+    /// The run of `a_run_without_a_slot_gives_its_first_invocation_dev_null`:
+    /// does nothing unless that test started it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slotless_run_child() {
+        use std::os::unix::fs::FileTypeExt;
+        if std::env::var_os(SLOTLESS_RUN_CHILD).is_none() {
+            return;
+        }
+        let own = fs::metadata("/proc/self/fd/0").expect("this process's stdin");
+        assert!(
+            own.file_type().is_fifo(),
+            "the child test's stdin is the parent's pipe"
+        );
+        if let Some(reason) = user_namespaces_restriction() {
+            println!("slotless-run-child: skipping: no user namespace: {reason}");
+            return;
+        }
+        let Some(base_dir) = sandbox_base_dir() else {
+            println!("slotless-run-child: skipping: no directory can hold a sandbox");
+            return;
+        };
+        let base = tempfile::tempdir_in(&base_dir).unwrap();
+        let src = base.path().join("probe.c");
+        fs::write(&src, CWD_PROBE_C).unwrap();
+        let rootfs = base.path().join("rootfs-src");
+        let usr_bin = rootfs.join("usr").join("bin");
+        fs::create_dir_all(&usr_bin).unwrap();
+        fs::create_dir_all(rootfs.join("usr").join("lib")).unwrap();
+        fs::create_dir_all(rootfs.join("etc")).unwrap();
+        match std::process::Command::new("gcc")
+            .args(["-static", "-o"])
+            .arg(usr_bin.join("probe"))
+            .arg(&src)
+            .status()
+        {
+            Ok(status) => assert!(status.success(), "gcc failed: {status:?}"),
+            Err(e) => {
+                println!("slotless-run-child: skipping: no gcc to build the probe with: {e}");
+                return;
+            }
+        }
+
+        let mut sandbox = Config::new("slotless-probe")
+            .with_rootfs(std::iter::once(SandboxMapped::Dir(rootfs)))
+            .with_dns(false)
+            .with_plan(network::NetPlan::isolated())
+            .build(base.path().join("sandbox"), ())
+            .await
+            .expect("building the sandbox");
+        let invocation = || Invocation {
+            executable: "/usr/bin/probe".to_string(),
+            args: vec!["fd0".to_string()],
+            envs: Default::default(),
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        sandbox
+            .run_with_cancel(
+                vec![invocation(), invocation()],
+                Some(&mut out),
+                Some(&mut err),
+                RunOptions::default(),
+            )
+            .await
+            .expect("the run passes");
+        let out = String::from_utf8_lossy(&out);
+        let seen: Vec<&str> = out.lines().filter(|l| l.starts_with("fd0:")).collect();
+        assert_eq!(
+            seen,
+            ["fd0:chr:1:3", "fd0:chr:1:3"],
+            "both invocations, the first included, read /dev/null (char 1:3); stderr: {}",
+            String::from_utf8_lossy(&err),
+        );
+        println!("slotless-run-child: checked");
     }
 
     /// A network whose teardown notes whether the spawn hook's value for that
