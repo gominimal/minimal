@@ -2588,9 +2588,8 @@ pub enum RootBoxIds {
         program: Option<&'static str>,
     },
     /// A root process that runs boxes for the person who started it (`mip`):
-    /// a box maps onto the process's own ids, root included, as every
-    /// process's boxes did before the box kernel ids. Such a box holds no
-    /// capability, and its kernel uid is the caller's own.
+    /// a box maps onto the process's own ids, root included. Such a box holds
+    /// no capability, and its kernel uid is the caller's own.
     Caller,
 }
 
