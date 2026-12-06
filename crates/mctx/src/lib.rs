@@ -531,6 +531,12 @@ impl Context {
     /// [`mfile::File::edit_exclusively_within`] and
     /// [`mfile::File::from_dir_within`]. Build the context itself with
     /// [`MFileSearchStrategy::Within`] so its first read is confined too.
+    ///
+    /// It also makes the context work on that box's behalf beyond its
+    /// `minimal.toml`: the package graph is loaded within the box
+    /// ([`graph::Graph::new_from_chain_within`]), so a link a layer names is
+    /// followed only as [`graph::BoxScope`] allows, and the project setup
+    /// (`init`, `update`) refuses a repository on this machine the same way.
     pub fn confine_mfile_edits_to(&mut self, root: PathBuf) {
         self.mfile_edit_root = Some(root);
     }

@@ -146,9 +146,10 @@ chain: for each `[upstream]` link the graph loader's
 to a filesystem path — a git upstream is cloned into the daemon's
 own checkouts dir (`~/.local/state/minimal/vcs/…`), a
 `LinkConfig::Dir` upstream is read at its path. The graph is loaded on
-the box's behalf: a `dir` link must name a directory inside the
-workspace (`..` resolved by name and kept inside it, no symlink on
-the way), a `repo` that git reaches without the network (a path,
+the box's behalf: a `dir` link in the project must name a directory
+inside the workspace, and one that a repository's layer names a
+directory inside that repository's checkout (`..` resolved by name
+and kept inside it, no symlink on the way), a `repo` that git reaches without the network (a path,
 `file://`, a remote helper) is refused, and every layer's
 `minimal.toml` is read beneath the workspace or the checkout it comes
 from (inbox#1258). A network URL is fetched over the network even when
